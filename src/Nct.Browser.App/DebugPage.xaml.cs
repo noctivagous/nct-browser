@@ -8,11 +8,19 @@ namespace Nct.Browser.App;
 /// and the server can never disagree. It refreshes once a second while open.
 /// New subsystems add a tab here as they land — the debug system is built
 /// along the way, with the browser.
+///
+/// The State, DOM, Fragments and Styles tabs are split vertically: NCT
+/// Browser on top, the Chrome for Testing reference (ChromeRef, over CDP)
+/// below, in the same text shapes, so the two are read against each other.
 /// </summary>
 public partial class DebugPage : ContentPage
 {
+    private static readonly HashSet<string> SplitTabs = new() { "State", "DOM", "Fragments", "Styles" };
+
     private string tab = "State";
     private bool timerRunning;
+    private int refreshSeq;
+    private bool chromeFetchInFlight;
 
     public DebugPage()
     {
@@ -47,12 +55,19 @@ public partial class DebugPage : ContentPage
 
     private void OnRefresh(object? sender, EventArgs e) => RefreshTab();
 
-    private void RefreshTab()
+    private async void RefreshTab()
     {
         var view = DebugBridge.Current.View;
         var isRender = tab == "Render";
-        TextScroll.IsVisible = !isRender;
+        var split = !isRender && SplitTabs.Contains(tab);
+        TextGrid.IsVisible = !isRender;
         RenderScroll.IsVisible = isRender;
+        NctHeader.IsVisible = split;
+        ChromeHeader.IsVisible = split;
+        ChromeScroll.IsVisible = split;
+        TextGrid.RowDefinitions[0] = new RowDefinition(split ? GridLength.Auto : new GridLength(0));
+        TextGrid.RowDefinitions[2] = new RowDefinition(split ? GridLength.Auto : new GridLength(0));
+        TextGrid.RowDefinitions[3] = new RowDefinition(split ? GridLength.Star : new GridLength(0));
         try
         {
             if (isRender)
@@ -80,6 +95,17 @@ public partial class DebugPage : ContentPage
             Content.Text = $"debug view failed: {ex.GetType().Name}: {ex.Message}";
             BrowserDebugLog.LogException("debug-window", ex);
         }
+
+        if (!split || chromeFetchInFlight) return;
+        chromeFetchInFlight = true;
+        var forTab = tab;
+        var seq = ++refreshSeq;
+        try
+        {
+            var chromeText = await ChromeRef.ForTabAsync(forTab);
+            if (seq == refreshSeq && tab == forTab) ChromeContent.Text = chromeText;
+        }
+        finally { chromeFetchInFlight = false; }
     }
 
     private void OnEval(object? sender, EventArgs e)
@@ -87,7 +113,7 @@ public partial class DebugPage : ContentPage
         var view = DebugBridge.Current.View;
         var script = EvalEntry.Text;
         if (view is null || string.IsNullOrWhiteSpace(script)) return;
-        TextScroll.IsVisible = true;
+        TextGrid.IsVisible = true;
         RenderScroll.IsVisible = false;
         try
         {

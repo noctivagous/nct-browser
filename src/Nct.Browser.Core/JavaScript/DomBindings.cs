@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using Nct.Layout.Browser;
+using Nct.Browser.Core.Debug;
+using Nct.Browser.Core.Lexbor;
 
 namespace Nct.Browser.Core.JavaScript;
 
@@ -13,7 +15,10 @@ namespace Nct.Browser.Core.JavaScript;
 ///
 /// v1 surface: document.getElementById / createElement / body /
 /// documentElement; element tagName, id, textContent, getAttribute,
-/// setAttribute, appendChild, remove. Wrapper identity is stable per context:
+/// setAttribute, appendChild, remove. Later additions: querySelector(All),
+/// parentElement, children, classList, events, lang, insertAdjacentHTML
+/// (Lexbor fragment parse), prepend, and a navigator global
+/// (language/languages). Wrapper identity is stable per context:
 /// the same node always yields the same JS object (cache + JSValueProtect);
 /// the private data is a GCHandle to the managed target, freed by the class
 /// finalize callback or at binding disposal.
@@ -59,6 +64,12 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callClassListRemove = CallClassListRemove;
     private static readonly CallAsFunctionCallback callClassListContains = CallClassListContains;
     private static readonly CallAsFunctionCallback callClassListToggle = CallClassListToggle;
+    private static readonly CallAsFunctionCallback callInsertAdjacentHTML = CallInsertAdjacentHTML;
+    private static readonly CallAsFunctionCallback callPrepend = CallPrepend;
+    private static readonly GetPropertyCallback getLang = GetLang;
+    private static readonly SetPropertyCallback setLang = SetLang;
+    private static readonly GetPropertyCallback getNavigatorLanguage = GetNavigatorLanguage;
+    private static readonly GetPropertyCallback getNavigatorLanguages = GetNavigatorLanguages;
     private static readonly GetPropertyCallback getEventType = GetEventType;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventCurrentTarget = GetEventCurrentTarget;
@@ -66,6 +77,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callStopPropagation = CallStopPropagation;
     private IntPtr elementClass;
     private IntPtr documentClass;
+    private IntPtr navigatorClass;
     private bool disposed;
 
     public DomBindings(IntPtr context, BrowserDocument document)
@@ -81,6 +93,37 @@ internal sealed class DomBindings : IDisposable
         var name = JSStringCreateWithUTF8CString("document");
         JSObjectSetProperty(context, global, name, documentObject, 0, out _);
         JSStringRelease(name);
+
+        navigatorClass = CreateClass("NctNavigator",
+        [
+            ("language", getNavigatorLanguage, null, 2),
+            ("languages", getNavigatorLanguages, null, 2)
+        ], []);
+        var navigatorObject = JSObjectMake(context, navigatorClass, IntPtr.Zero);
+        var navName = JSStringCreateWithUTF8CString("navigator");
+        JSObjectSetProperty(context, global, navName, navigatorObject, 0, out _);
+        JSStringRelease(navName);
+    }
+
+    // ---- navigator ------------------------------------------------------------
+
+    private static IntPtr GetNavigatorLanguage(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, "en-US");
+    }
+
+    private static IntPtr GetNavigatorLanguages(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var items = new[] { MakeString(ctx, "en-US"), MakeString(ctx, "en") };
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * items.Length);
+        try
+        {
+            Marshal.Copy(items, 0, buffer, items.Length);
+            return JSObjectMakeArray(ctx, (nuint)items.Length, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
 
     // ---- wrapper management -------------------------------------------------
@@ -190,7 +233,8 @@ internal sealed class DomBindings : IDisposable
         ("textContent", getTextContent, setTextContent, 0),
         ("parentElement", getParentElement, null, 2),
         ("children", getChildren, null, 2),
-        ("classList", getClassList, null, 2)
+        ("classList", getClassList, null, 2),
+        ("lang", getLang, setLang, 0)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
@@ -202,7 +246,9 @@ internal sealed class DomBindings : IDisposable
         ("querySelector", callQuerySelector, 0),
         ("querySelectorAll", callQuerySelectorAll, 0),
         ("addEventListener", callAddEventListener, 0),
-        ("removeEventListener", callRemoveEventListener, 0)
+        ("removeEventListener", callRemoveEventListener, 0),
+        ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
+        ("prepend", callPrepend, 0)
     ];
 
     private static IntPtr GetTagName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -297,6 +343,109 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target?.Node.Parent is { } parent)
             Guard(ctx, ref exception, () => target.Bindings.document.Remove(parent, target.Node));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetLang(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Node.GetAttribute("lang") ?? "");
+    }
+
+    private static bool SetLang(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "lang", ToManagedString(ctx, value)));
+    }
+
+    private static int IndexOfChild(BrowserDocument.Node parent, BrowserDocument.Node child)
+    {
+        var children = parent.Children;
+        for (int i = 0; i < children.Count; i++) if (children[i].Id == child.Id) return i;
+        return -1;
+    }
+
+    /// <summary>Parses the fragment with Lexbor (context = the element, or its
+    /// parent for beforebegin/afterend, per the HTML fragment algorithm),
+    /// builds the nodes through HtmlImport into this document, and inserts
+    /// them at the position. Mutations land in the façade journal like any
+    /// other edit.</summary>
+    private static IntPtr CallInsertAdjacentHTML(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeUndefined(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            var node = target.Node;
+            var position = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
+            var html = ToManagedString(ctx, ReadArg(arguments, 1));
+            BrowserDocument.Node parent;
+            BrowserDocument.Node contextNode;
+            int index;
+            switch (position)
+            {
+                case "beforebegin":
+                    if (node.Parent is not { } before) return;
+                    parent = before;
+                    contextNode = before.Kind == BrowserNodeKind.Element ? before : node;
+                    index = IndexOfChild(before, node);
+                    break;
+                case "afterbegin":
+                    parent = node; contextNode = node; index = 0;
+                    break;
+                case "beforeend":
+                    parent = node; contextNode = node; index = parent.Children.Count;
+                    break;
+                case "afterend":
+                    if (node.Parent is not { } after) return;
+                    parent = after;
+                    contextNode = after.Kind == BrowserNodeKind.Element ? after : node;
+                    index = IndexOfChild(after, node) + 1;
+                    break;
+                default:
+                    throw new ArgumentException($"insertAdjacentHTML: unsupported position '{position}'.");
+            }
+            var parsed = new LexborHtmlParser().ParseFragment(html, contextNode.Name ?? "body");
+            var diagnostics = new List<string>(parsed.Diagnostics);
+            int at = index;
+            foreach (var root in parsed.Nodes)
+            {
+                var created = HtmlImport.ImportSubtree(document, root, diagnostics);
+                if (created is null) continue;
+                if (at >= parent.Children.Count) document.Insert(parent, created);
+                else document.Insert(parent, created, at);
+                at++;
+            }
+            foreach (var diagnostic in diagnostics) BrowserDebugLog.Log("dom", $"insertAdjacentHTML: {diagnostic}");
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>ParentNode.prepend: inserts nodes (or strings, as text nodes)
+    /// at the start of the element, in argument order.</summary>
+    private static IntPtr CallPrepend(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            int at = 0;
+            for (int i = 0; i < (int)count; i++)
+            {
+                var arg = ReadArg(arguments, i);
+                var child = TargetOf(arg)?.Node ?? document.CreateText(ToManagedString(ctx, arg));
+                if (at >= target.Node.Children.Count) document.Insert(target.Node, child);
+                else document.Insert(target.Node, child, at);
+                at++;
+            }
+        });
         return JSValueMakeUndefined(ctx);
     }
 
@@ -693,6 +842,7 @@ internal sealed class DomBindings : IDisposable
         listeners.Clear();
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
+        if (navigatorClass != IntPtr.Zero) JSClassRelease(navigatorClass);
         if (classListClass != IntPtr.Zero) JSClassRelease(classListClass);
         if (eventClass != IntPtr.Zero) JSClassRelease(eventClass);
         // GCHandles are freed by OnFinalize as wrappers are collected after

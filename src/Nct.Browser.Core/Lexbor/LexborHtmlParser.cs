@@ -30,6 +30,32 @@ public sealed class LexborHtmlParser : IHtmlByteParser
     [DllImport("nctlexbor", CallingConvention = CallingConvention.Cdecl)]
     private static extern int nct_parse_html(byte[] data, UIntPtr length, EventCallback onEvent, AttrCallback onAttr, IntPtr ctx);
 
+    [DllImport("nctlexbor", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int nct_parse_fragment(byte[] data, UIntPtr length, [MarshalAs(UnmanagedType.LPUTF8Str)] string contextTag, EventCallback onEvent, AttrCallback onAttr, IntPtr ctx);
+
+    /// <summary>Parses an HTML fragment in the context of an element with the
+    /// given tag name (the fragment algorithm behind insertAdjacentHTML). The
+    /// result's roots are the fragment's top-level nodes, in order.</summary>
+    public ParsedHtml ParseFragment(string html, string contextTag)
+    {
+        if (!IsAvailable)
+            throw new NotSupportedException("The Lexbor native library (nctlexbor.dll) is not present in this build. Build it with src/Nct.Browser.Core/Lexbor/native/build-native.ps1.");
+        var data = Encoding.UTF8.GetBytes(html);
+        var builder = new Builder();
+        EventCallback onEvent = builder.OnEvent;
+        AttrCallback onAttr = builder.OnAttr;
+        int rc = nct_parse_fragment(data, (UIntPtr)data.Length, contextTag, onEvent, onAttr, IntPtr.Zero);
+        GC.KeepAlive(onEvent);
+        GC.KeepAlive(onAttr);
+        return rc switch
+        {
+            0 => builder.Build(),
+            2 => throw new InvalidOperationException("Lexbor failed to parse the fragment."),
+            4 => throw new InvalidOperationException("The fragment is nested too deeply for the import walk (limit 4096)."),
+            _ => throw new InvalidOperationException($"Lexbor fragment import failed (native code {rc}).")
+        };
+    }
+
     public ParsedHtml Parse(ReadOnlyMemory<byte> bytes, string? encodingOverride)
     {
         if (!IsAvailable)

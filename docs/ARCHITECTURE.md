@@ -63,7 +63,16 @@ if the conversion ever yields null.
 
 Reference comparison: tools/compare/ runs this browser beside Chrome
 for Testing (queried over CDP) and diffs element boxes by DOM path —
-Chrome is the reference; when the boxes match, ours are accurate.
+Chrome is the reference; when the boxes match, ours are accurate. The
+reference also lives inside the debug system: ChromeRef (in the app)
+reads Chrome's state, DOM, boxes and computed styles over CDP into the
+same text shapes as the NCT collectors, served at /chrome/* beside the
+NCT endpoints, and the debug window's State / DOM / Fragments / Styles
+tabs are split vertically — NCT on top, Chrome below. tools/compare/
+adds domdiff.py (DOM trees by path) and relations.py (sibling gaps and
+overlaps from ai-live-web-editor's layout analysis, run over both
+browsers' boxes; relations are offset-invariant, so a systematic shift
+cancels and real spacing differences stand out).
 
 ## Decisions
 

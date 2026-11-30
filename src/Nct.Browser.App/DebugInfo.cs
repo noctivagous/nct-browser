@@ -52,7 +52,7 @@ public static class DebugInfo
                 break;
             case BrowserNodeKind.Element:
                 var attrs = new StringBuilder();
-                foreach (var name in new[] { "id", "class", "href", "src", "rel", "style" })
+                foreach (var name in new[] { "id", "class", "href", "src", "rel", "style", "lang", "dir" })
                     if (node.GetAttribute(name) is { } value) attrs.Append($" {name}=\"{value}\"");
                 b.AppendLine($"{pad}<{node.Name}{attrs}> [{node.Id}]{(node.IsConnected ? "" : " (detached)")}");
                 break;

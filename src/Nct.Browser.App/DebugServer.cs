@@ -19,6 +19,10 @@ namespace Nct.Browser.App;
 ///   GET  /styles            computed styles per element
 ///   GET  /diagnostics       every diagnostic list
 ///   GET  /log               the debug log tail
+///   GET  /chrome/state      the Chrome for Testing reference, same shapes
+///   GET  /chrome/dom        as the NCT endpoints above, read live over CDP
+///   GET  /chrome/fragments  (127.0.0.1:9223); an "(unavailable: ...)" text
+///   GET  /chrome/styles     when Chrome is not running
 ///   GET  /screenshot.png    the page as the pipeline renders it (?w=width)
 ///   POST /navigate?url=     navigate the shell
 ///   POST /eval              body = script; runs in the page, returns result
@@ -91,6 +95,18 @@ public static class DebugServer
                     break;
                 case "/log":
                     await WriteTextAsync(context, DebugInfo.LogText());
+                    break;
+                case "/chrome/state":
+                    await WriteTextAsync(context, await ChromeRef.StateTextAsync());
+                    break;
+                case "/chrome/dom":
+                    await WriteTextAsync(context, await ChromeRef.DomDumpAsync());
+                    break;
+                case "/chrome/fragments":
+                    await WriteTextAsync(context, await ChromeRef.FragmentsTextAsync());
+                    break;
+                case "/chrome/styles":
+                    await WriteTextAsync(context, await ChromeRef.StylesDumpAsync());
                     break;
                 case "/screenshot.png":
                     var width = double.TryParse(request.QueryString["w"], out var w) && w > 0 ? w : 0;

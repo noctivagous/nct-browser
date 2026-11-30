@@ -14,9 +14,16 @@
             <Button x:Name="TabRender" Text="Render" Clicked="OnTab" />
             <Button Text="Refresh" Clicked="OnRefresh" />
         </HorizontalStackLayout>
-        <ScrollView x:Name="TextScroll" Grid.Row="1">
-            <Label x:Name="Content" FontFamily="Consolas" FontSize="12" />
-        </ScrollView>
+        <Grid x:Name="TextGrid" Grid.Row="1" RowDefinitions="0,*,0,0">
+            <Label x:Name="NctHeader" Grid.Row="0" Text="NCT Browser" FontSize="11" FontAttributes="Bold" IsVisible="False" />
+            <ScrollView x:Name="TextScroll" Grid.Row="1">
+                <Label x:Name="Content" FontFamily="Consolas" FontSize="12" />
+            </ScrollView>
+            <Label x:Name="ChromeHeader" Grid.Row="2" Text="Chrome for Testing (reference)" FontSize="11" FontAttributes="Bold" IsVisible="False" />
+            <ScrollView x:Name="ChromeScroll" Grid.Row="3" IsVisible="False">
+                <Label x:Name="ChromeContent" FontFamily="Consolas" FontSize="12" />
+            </ScrollView>
+        </Grid>
         <ScrollView x:Name="RenderScroll" Grid.Row="1" IsVisible="False">
             <VerticalStackLayout Spacing="6">
                 <Label x:Name="RenderCaption" FontSize="12" />

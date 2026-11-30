@@ -21,11 +21,18 @@ collectors (`DebugInfo`), so they can never disagree:
   State, DOM, Fragments, Styles, Diagnostics, Log and the pipeline's own
   Render, plus an eval box that runs script in the page. It refreshes once
   a second while open. New subsystems add their state here as they land.
+  The State, DOM, Fragments and Styles tabs are split vertically: NCT
+  Browser on top, the Chrome for Testing reference below, in the same
+  text shapes.
 - **Debug server** — `http://127.0.0.1:8797/` inside the app process:
   `/health /state /dom /fragments /styles /diagnostics /log
   /screenshot.png` to query the ACTUAL OPEN APP, and `POST /navigate?url=`,
   `POST /eval` (body = script), `POST /click?x=&y=`, `POST /log/clear` to
   drive it. Everything reads the live page view on the UI thread.
+  `/chrome/state /chrome/dom /chrome/fragments /chrome/styles` serve the
+  same collectors for Chrome for Testing, read live over CDP
+  (127.0.0.1:9223) — an "(unavailable: ...)" text when Chrome is not
+  running.
 - **Debug log** — `BrowserDebugLog` (Core): timestamped, categorised lines
   to a ring buffer and to `%LOCALAPPDATA%\NctBrowser\debug.log`
   (override with the `NCT_BROWSER_LOG` environment variable). Navigation,

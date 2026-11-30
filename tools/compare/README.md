@@ -56,6 +56,29 @@ refuses to compare (exit 2). Only then does it diff the boxes.
   mis-measurement.
 - **NCT box, not in chrome** — we produced a box Chrome does not have.
 
+## DOM and relations diffs
+
+```powershell
+python tools\compare\domdiff.py https://example.com/
+python tools\compare\relations.py https://example.com/
+```
+
+`domdiff.py` compares the two DOM trees by path: structure, the probed
+attributes (id, class, href, src, rel, style, lang, dir), and each
+element's own text. It answers "is it the same document".
+
+`relations.py` compares how the boxes RELATE — the gaps between
+siblings and the overlaps between elements — running
+ai-live-web-editor's layout analysis (`buildLayoutAnalysis`, vendored
+under `ale/` with one appended export, driven by `ale/analyze.mjs`
+under node) over both browsers' box lists. Chrome's boxes come from
+the CDP walker; NCT's come from the debug server's `/fragments` — the
+layout engine's own fragment border boxes, so the NCT side needs no
+separate probe. Relations are invariant to a uniform offset, so a
+systematic shift (window frame, scrollbar reservation) cancels out
+and real spacing differences stand out. Exit 0 = relations identical
+within tolerance (default 1px).
+
 ## Known systematic differences
 
 - **Fonts.** Chrome's default font and our measurer's default typeface

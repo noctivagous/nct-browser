@@ -93,7 +93,7 @@ $chrome = Get-Process chrome -ErrorAction SilentlyContinue |
 if (-not $chrome) {
     $chrome = Start-Process $chromeExe -ArgumentList @(
         '--remote-debugging-port=9223', '--user-data-dir=C:\dev\cft-profile',
-        '--no-first-run', '--no-default-browser-check', $Url) -PassThru
+        '--no-first-run', '--no-default-browser-check', '--hide-scrollbars', $Url) -PassThru
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
         $chrome = Get-Process chrome -ErrorAction SilentlyContinue |

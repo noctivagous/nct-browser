@@ -105,7 +105,7 @@ WALK_JS = r"""
 """
 
 
-def chrome_boxes(url, width):
+def chrome_boxes(url, width, height=900):
     targets = http_json(CDP_HTTP + "/json/list")
     page = next((t for t in targets if t.get("type") == "page"), None)
     if page is None:
@@ -114,7 +114,7 @@ def chrome_boxes(url, width):
     cdp.call("Page.enable")
     cdp.call("Runtime.enable")
     cdp.call("Emulation.setDeviceMetricsOverride",
-             width=width, height=900, deviceScaleFactor=1, mobile=False)
+             width=width, height=height, deviceScaleFactor=1, mobile=False)
     cdp.call("Page.navigate", url=url)
     cdp.wait_event("Page.loadEventFired", timeout=30)
     time.sleep(0.8)  # let load-time scripts settle the DOM
@@ -206,8 +206,9 @@ def main():
         print(f"nct side unreachable: {ex}", file=sys.stderr)
         return 2
     nct_width = int(str(nct_viewport).split("x")[0].strip())
+    nct_height = int(str(nct_viewport).split("x")[1].strip()) if "x" in str(nct_viewport) else 900
     try:
-        chrome_viewport, chrome = chrome_boxes(args.url, nct_width)
+        chrome_viewport, chrome = chrome_boxes(args.url, nct_width, nct_height)
     except Exception as ex:
         print(f"chrome side unreachable: {ex}", file=sys.stderr)
         return 2

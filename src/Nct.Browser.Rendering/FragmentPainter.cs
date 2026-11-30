@@ -12,15 +12,15 @@ namespace Nct.Browser.Rendering;
 /// </summary>
 public static class FragmentPainter
 {
-    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string fontFamily = "Arial", Func<string, SKImage?>? images = null)
+    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string fontFamily = "Arial", Func<string, SKImage?>? images = null, SKColor? background = null, double minHeight = 0)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(styles);
         int w = Math.Max(1, (int)Math.Ceiling(width));
-        int h = Math.Max(1, (int)Math.Ceiling(layout.ContentHeight));
+        int h = Math.Max(1, (int)Math.Ceiling(Math.Max(layout.ContentHeight, minHeight)));
         using var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
-        canvas.Clear(SKColors.White);
+        canvas.Clear(background ?? SKColors.White);
         Paint(canvas, layout, styles, fontFamily, images);
         using var image = SKImage.FromBitmap(bitmap);
         using var data = image.Encode(SKEncodedImageFormat.Png, 100);
@@ -31,8 +31,9 @@ public static class FragmentPainter
     /// bitmap for export). The caller owns clearing and scaling.</summary>
     /// <param name="images">Optional decoded-image lookup by source node id; a
     /// box fragment with an image draws it into its content box (object-fit: fill).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string fontFamily = "Arial", Func<string, SKImage?>? images = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string fontFamily = "Arial", Func<string, SKImage?>? images = null, SKColor? background = null)
     {
+        if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(styles);

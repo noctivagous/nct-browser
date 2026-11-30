@@ -127,3 +127,34 @@ __declspec(dllexport) int nct_parse_html(const unsigned char *data, size_t lengt
     lxb_html_document_destroy(document);
     return rc;
 }
+
+/*
+ * Fragment parsing for insertAdjacentHTML: parses html in the context of
+ * an element with the given tag name (the HTML fragment algorithm) and
+ * walks the resulting fragment's children through the same event stream
+ * as nct_parse_html. The context element is created detached in a
+ * throwaway document; only its tag/namespace steer the parse.
+ */
+__declspec(dllexport) int nct_parse_fragment(const unsigned char *data, size_t length,
+                                             const char *context_tag,
+                                             nct_event_cb on_event, nct_attr_cb on_attr, void *ctx)
+{
+    if (data == NULL || context_tag == NULL || on_event == NULL || on_attr == NULL) return 1;
+    lxb_html_document_t *document = lxb_html_document_create();
+    if (document == NULL) return 1;
+    lxb_dom_element_t *context = lxb_dom_document_create_element(
+        lxb_dom_interface_document(document),
+        (const lxb_char_t *) context_tag, strlen(context_tag), NULL);
+    if (context == NULL) {
+        lxb_html_document_destroy(document);
+        return 1;
+    }
+    lxb_dom_node_t *fragment = lxb_html_document_parse_fragment(document, context, data, length);
+    if (fragment == NULL) {
+        lxb_html_document_destroy(document);
+        return 2;
+    }
+    int rc = nct_walk(fragment, on_event, on_attr, ctx, 0);
+    lxb_html_document_destroy(document);
+    return rc;
+}

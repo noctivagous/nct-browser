@@ -97,6 +97,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
         {
             if (!string.Equals(element.Name, "img", StringComparison.OrdinalIgnoreCase)) continue;
+            if (images.ContainsKey(element.Id)) continue;
             if (element.GetAttribute("src") is not { Length: > 0 } src) continue;
             if (baseUri is null) { ImageDiagnostics.Add($"image not fetched (no base URI): {src}"); continue; }
             try
@@ -185,6 +186,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
             try { engine.Evaluate(source); }
             catch (JavaScriptException ex) { diagnostics.Add($"script {index}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {index} threw: {ex.Message}"); }
         }
+        // Scripts may have inserted <style> or <img> elements (example.com's
+        // script inserts its logo/paragraph styling exactly this way), so
+        // both collections run again over the mutated document; the document
+        // version has moved, so the next relayout recomputes the cascade.
+        await CollectAuthorStylesAsync(session.CurrentUri, cancellationToken);
+        await CollectImagesAsync(session.CurrentUri, cancellationToken);
         ScriptDiagnostics = diagnostics;
         return diagnostics;
     }
@@ -220,7 +227,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
         sheets.AddRange(authorSheets);
         styles = Cascade.Compute(document, sheets, new CssMediaContext(viewportWidth, viewportHeight));
         var boxes = BoxGeneration.Generate(document, styles, this);
-        layout = DocumentLayout.Layout(boxes, styles, viewportWidth, measurer);
+        layout = DocumentLayout.Layout(boxes, styles, viewportWidth, viewportHeight, measurer);
         laidOutVersion = document.Version;
         laidOutWidth = viewportWidth;
         laidOutHeight = viewportHeight;
@@ -245,20 +252,45 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
         return node is not null && jsEngine.DispatchClick(node);
     }
 
+    /// <summary>The page's canvas background: the html element's computed
+    /// background-color, propagated to the whole canvas per CSS (the body's
+    /// when html has none), white when the page sets neither.</summary>
+    public SKColor PageBackground()
+    {
+        var document = Document;
+        if (document is null || styles is null) return SKColors.White;
+        var root = document.DocumentNode.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+        if (root is not null && ColorOf(root) is { } rootColor) return rootColor;
+        var body = document.Descendants(document.DocumentNode)
+            .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase));
+        return body is not null && ColorOf(body) is { } bodyColor ? bodyColor : SKColors.White;
+
+        SKColor? ColorOf(BrowserDocument.Node element)
+        {
+            if (styles.TryGetValue(element.Id, out var style) && style.Get("background-color") is { } raw
+                && CssColor.TryParse(raw, out var color) && color.A > 0)
+                return new SKColor((byte)(color.R * 255), (byte)(color.G * 255), (byte)(color.B * 255), (byte)(color.A * 255));
+            return null;
+        }
+    }
+
     /// <summary>Paints at the given viewport width, relayouting first if needed.</summary>
     public void Paint(SKCanvas canvas, double viewportWidth)
     {
         ArgumentNullException.ThrowIfNull(canvas);
-        canvas.Clear(SKColors.White);
         if (Relayout(viewportWidth) is { } current && styles is not null)
-            FragmentPainter.Paint(canvas, current, styles, images: nodeId => images.TryGetValue(nodeId, out var image) ? image : null);
+            FragmentPainter.Paint(canvas, current, styles, images: nodeId => images.TryGetValue(nodeId, out var image) ? image : null, background: PageBackground());
+        else canvas.Clear(SKColors.White);
     }
 
-    /// <summary>Renders the current page to a PNG at the given width (export/tests).</summary>
+    /// <summary>Renders the current page to a PNG at the given width (export/tests).
+    /// The bitmap is at least the last known viewport height tall, filled with
+    /// the page background, so it compares against a browser viewport shot.</summary>
     public byte[] RenderPng(double viewportWidth)
     {
         var current = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
-        return FragmentPainter.RenderPng(current, styles!, viewportWidth, images: nodeId => images.TryGetValue(nodeId, out var image) ? image : null);
+        return FragmentPainter.RenderPng(current, styles!, viewportWidth, images: nodeId => images.TryGetValue(nodeId, out var image) ? image : null,
+            background: PageBackground(), minHeight: LastViewportHeight);
     }
 
     /// <summary>If the point hits a fragment whose node is inside an anchor with

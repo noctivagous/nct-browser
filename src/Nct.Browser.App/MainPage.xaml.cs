@@ -150,6 +150,12 @@ public partial class MainPage : ContentPage
             view.Paint(e.Surface.Canvas, e.Info.Width);
             if (view.Layout is { } layout)
             {
+                // The window area around the canvas takes the page's own
+                // background, so a short page doesn't sit on white.
+                var bg = view.PageBackground();
+                var mauiBg = new Color(bg.Red / 255f, bg.Green / 255f, bg.Blue / 255f, bg.Alpha / 255f);
+                if (BackgroundColor != mauiBg) BackgroundColor = mauiBg;
+                if (Scroller.BackgroundColor != mauiBg) Scroller.BackgroundColor = mauiBg;
                 SetStatus($"{view.CurrentUri} — {layout.Fragments.Count} fragments, content height {(int)Math.Ceiling(layout.ContentHeight)}px");
                 BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} dips {Surface.Width:F0}x{Surface.Height:F0} fragments={layout.Fragments.Count} contentHeight={layout.ContentHeight:F1}");
                 var heightDips = Math.Ceiling(layout.ContentHeight / Density);
