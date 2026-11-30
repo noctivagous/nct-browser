@@ -17,7 +17,9 @@ This tool compares, per text block (joined by DOM path):
 
 and classifies the first difference: available width differs / different
 font or fallback / measurement difference (shaping or spacing) /
-line-builder decision difference.
+line-builder decision difference. Blocks that exist on only one side
+are reported too — a Chrome block with no NCT lines is missing output,
+not a pass.
 
 Usage:
     python linediff.py <url> [--all] [--json out.json]
@@ -388,8 +390,23 @@ def main():
             print("\n".join(report))
             print()
             shown += 1
+    # The symmetric check: text blocks Chrome has that NCT produced no
+    # lines for at all. Without this pass the tool only ever graded what
+    # NCT emitted and could not see missing output (an element whose
+    # text never laid out, or a layout path that records no lines).
+    nct_paths = {b["path"] for b in nct["blocks"]}
+    chrome_only = 0
+    for block in chrome_blocks:
+        if block["path"] in nct_paths:
+            continue
+        chrome_only += 1
+        all_identical = False
+        first_line = block["lines"][0]["text"] if block["lines"] else ""
+        print(f"BLOCK {block['path']}: only in Chrome — NCT produced no lines for this text block")
+        print(f"  Chrome line 0: \"{first_line}\"  ({len(block['lines'])} line(s), content width {fmt(block['contentWidth'])})")
+        print()
     matched = sum(1 for b in nct["blocks"] if b["path"] in chrome_by_path)
-    print(f"blocks compared: {matched}  differing shown: {shown}")
+    print(f"blocks compared: {matched}  differing shown: {shown}  chrome-only: {chrome_only}")
     print("all blocks wrap identically" if all_identical else "wrap differences found")
     return 0 if all_identical else 1
 
