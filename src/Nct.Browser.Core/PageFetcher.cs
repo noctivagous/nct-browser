@@ -3,7 +3,7 @@ namespace Nct.Browser.Core;
 public sealed record FetchedPage(Uri FinalUri, int StatusCode, string? ContentType, string? CharacterSet, byte[] Bytes);
 
 /// <summary>Fetches pages as raw bytes. Decoding is the parser's job; the fetcher never interprets the body.</summary>
-public sealed class PageFetcher
+public class PageFetcher
 {
     private static readonly HttpClient Shared = CreateClient();
     private readonly HttpClient client;
@@ -15,7 +15,7 @@ public sealed class PageFetcher
         client.DefaultRequestHeaders.UserAgent.ParseAdd("NctBrowser/0.1");
         return client;
     }
-    public async Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    public virtual async Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(uri);
         using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseContentRead, cancellationToken);

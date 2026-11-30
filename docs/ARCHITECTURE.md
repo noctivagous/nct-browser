@@ -33,6 +33,56 @@ Navigation is generation-checked: a fetch that resolves after a newer
 navigation has started is discarded rather than published
 (`BrowserSession` in `Nct.Browser.Core`).
 
+## Page lifecycle
+
+One object owns a particular navigation end to end: `PageContext`
+(`Nct.Browser.Rendering`). It holds the navigation's document, final URL,
+generation, cancellation token, collected stylesheets/images/svg roots,
+JavaScript context, and layout snapshot (identified by generation +
+document version + viewport). `BrowserPageView` builds each navigation
+inside a fresh context — fetch, import, then stylesheet, image and svg
+collection, with a generation re-check after every asynchronous stage —
+and publishes it only when complete. Publishing is the replacement
+point: the previous context is disposed there (token cancelled, JS
+engine and images released) and a newer navigation cancels a still-
+building one so its fetches abort promptly.
+
+Replacement and failure policy: the last displayed page stays live until
+the new one is ready to publish. A failed or superseded navigation never
+clears or half-overwrites the displayed page; failures surface through
+the navigation exception and `BrowserPageView.LastNavigationError`.
+Painting, layout, hit testing and click dispatch read the published
+context only, so they cannot touch another page's document or stale
+geometry. `src/Nct.Browser.Checks` proves the overlap behavior
+deterministically with gated fake fetches (document, stylesheet and
+image stages, plus the failure policy).
+
+## Script scheduling
+
+`IJsEngine` carries a scheduling contract — a documented subset of the
+HTML event loop. Each engine (one per page context) has a task queue and
+a timer table (`JsTaskScheduler`); the DOM bindings register
+`setTimeout`/`setInterval` against it, `queueMicrotask` is defined on
+the platform's own promise queue, and `RunTasks` pumps due tasks with a
+microtask checkpoint after each. JavaScriptCore drains its promise jobs
+whenever the JS stack empties (verified empirically), so its checkpoint
+is structural. Disposal is total cancellation: pending tasks and timers
+are dropped and can never fire. The shell pumps the current page's queue
+on a 100 ms timer. Binding the same document twice is a no-op — an
+engine belongs to one document for its life, and rebinding would drop
+the page's listeners and timers. Ordering, cancellation and teardown are
+covered in `src/Nct.Browser.Checks`.
+
+## Privilege boundary
+
+The debug/evaluation surfaces are powerful and currently ungated; the
+inventory of privileged operations and the designed boundary (opt-in
+development mode, per-launch token, capabilities scoped to the page
+context's origin) live in [PRIVILEGE-BOUNDARY.md](PRIVILEGE-BOUNDARY.md).
+Until that design is implemented, this is a development browser for
+trusted content, not a browser that is safe for arbitrary untrusted
+pages.
+
 ## Debug system
 
 The browser carries its own debug system, built along the way rather than

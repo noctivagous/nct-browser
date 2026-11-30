@@ -17,7 +17,9 @@ namespace Nct.Browser.Core.JavaScript;
 /// documentElement; element tagName, id, textContent, getAttribute,
 /// setAttribute, appendChild, remove. Later additions: querySelector(All),
 /// parentElement, children, classList, events, lang, insertAdjacentHTML
-/// (Lexbor fragment parse), prepend, and a navigator global
+/// (Lexbor fragment parse), prepend, a navigator global, a window
+/// self-reference, the timer functions (setTimeout/setInterval and their
+/// clears, registered on the engine's task scheduler) and queueMicrotask
 /// (language/languages). Wrapper identity is stable per context:
 /// the same node always yields the same JS object (cache + JSValueProtect);
 /// the private data is a GCHandle to the managed target, freed by the class
@@ -36,6 +38,11 @@ internal sealed class DomBindings : IDisposable
     private IntPtr classListClass;
     private IntPtr eventClass;
     private readonly List<IntPtr> allocations = [];
+    private readonly JsTaskScheduler scheduler;
+    private IntPtr hostFunctionClass;
+    private IntPtr queueMicrotaskFunction;
+    private readonly List<IntPtr> hostFunctionObjects = [];
+    private readonly Dictionary<int, IntPtr> timerCallbacks = new();
 
     // Native callback delegates, rooted for the process lifetime: JSC calls
     // through these function pointers whenever script touches a wrapper.
@@ -65,6 +72,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callClassListContains = CallClassListContains;
     private static readonly CallAsFunctionCallback callClassListToggle = CallClassListToggle;
     private static readonly CallAsFunctionCallback callInsertAdjacentHTML = CallInsertAdjacentHTML;
+    private static readonly CallAsFunctionCallback callHostFunction = CallHostFunction;
     private static readonly CallAsFunctionCallback callPrepend = CallPrepend;
     private static readonly GetPropertyCallback getLang = GetLang;
     private static readonly SetPropertyCallback setLang = SetLang;
@@ -80,10 +88,11 @@ internal sealed class DomBindings : IDisposable
     private IntPtr navigatorClass;
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler)
     {
         this.context = context;
         this.document = document;
+        this.scheduler = scheduler;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
         classListClass = CreateClass("NctClassList", [], ClassListFunctions());
@@ -103,6 +112,135 @@ internal sealed class DomBindings : IDisposable
         var navName = JSStringCreateWithUTF8CString("navigator");
         JSObjectSetProperty(context, global, navName, navigatorObject, 0, out _);
         JSStringRelease(navName);
+
+        // window is the global object itself; the timer functions and
+        // queueMicrotask are the scheduling surface (see JsTaskScheduler).
+        SetGlobal("window", global);
+        hostFunctionClass = CreateHostFunctionClass();
+        SetGlobal("setTimeout", MakeHostFunction("setTimeout"));
+        SetGlobal("clearTimeout", MakeHostFunction("clearTimeout"));
+        SetGlobal("setInterval", MakeHostFunction("setInterval"));
+        SetGlobal("clearInterval", MakeHostFunction("clearInterval"));
+        queueMicrotaskFunction = CreateQueueMicrotaskFunction();
+        if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
+    }
+
+    private void SetGlobal(string name, IntPtr value)
+    {
+        var global = JSContextGetGlobalObject(context);
+        var jsName = JSStringCreateWithUTF8CString(name);
+        JSObjectSetProperty(context, global, jsName, value, 0, out _);
+        JSStringRelease(jsName);
+    }
+
+    // ---- timers and host functions -------------------------------------------
+    //
+    // setTimeout/setInterval are callable class instances whose private data
+    // names the function and points back at this bindings instance. The
+    // callback is protected for the timer's whole life and registered on the
+    // engine's task scheduler; nothing here runs JS directly — the scheduler
+    // (pumped by the host through IJsEngine.RunTasks) invokes the action,
+    // which calls the JS function. Disposal cancels every live timer and
+    // unprotects its callback: a replaced page's timers can never fire.
+
+    private sealed class HostFunction(DomBindings bindings, string name)
+    {
+        public DomBindings Bindings = bindings;
+        public string Name = name;
+    }
+
+    private IntPtr CreateHostFunctionClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctHostFunction"),
+            callAsFunction = Marshal.GetFunctionPointerForDelegate(callHostFunction),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr MakeHostFunction(string name)
+    {
+        var handle = GCHandle.Alloc(new HostFunction(this, name));
+        var obj = JSObjectMake(context, hostFunctionClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        hostFunctionObjects.Add(obj);
+        return obj;
+    }
+
+    private static IntPtr CallHostFunction(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var priv = JSObjectGetPrivate(function);
+        if (priv == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        var host = (HostFunction)GCHandle.FromIntPtr(priv).Target!;
+        var bindings = host.Bindings;
+        if (bindings.disposed) return JSValueMakeUndefined(ctx);
+        var args = new IntPtr[count];
+        for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
+        return host.Name switch
+        {
+            "setTimeout" => bindings.StartTimer(ctx, args, interval: false),
+            "setInterval" => bindings.StartTimer(ctx, args, interval: true),
+            "clearTimeout" or "clearInterval" => bindings.StopTimer(ctx, args),
+            _ => JSValueMakeUndefined(ctx),
+        };
+    }
+
+    private IntPtr StartTimer(IntPtr ctx, IntPtr[] args, bool interval)
+    {
+        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeNumber(ctx, 0);
+        var function = args[0];
+        var ms = args.Length > 1 ? JSValueToNumber(ctx, args[1], out _) : 0;
+        if (double.IsNaN(ms) || ms < 0) ms = 0;
+        JSValueProtect(context, function);
+        var id = 0;
+        var action = () =>
+        {
+            try
+            {
+                JSObjectCallAsFunction(context, function, JSContextGetGlobalObject(context), 0, IntPtr.Zero, out var ex);
+                if (ex != IntPtr.Zero) scheduler.Errors.Add($"timer {id}: {ToManagedString(context, ex)}");
+            }
+            finally { if (!interval) ReleaseTimerCallback(id); }
+        };
+        id = scheduler.Schedule(action, TimeSpan.FromMilliseconds(ms), interval ? TimeSpan.FromMilliseconds(ms) : null);
+        timerCallbacks[id] = function;
+        return JSValueMakeNumber(ctx, id);
+    }
+
+    private IntPtr StopTimer(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length > 0)
+        {
+            var id = (int)JSValueToNumber(ctx, args[0], out _);
+            scheduler.Cancel(id);
+            ReleaseTimerCallback(id);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void ReleaseTimerCallback(int id)
+    {
+        if (timerCallbacks.Remove(id, out var function)) JSValueUnprotect(context, function);
+    }
+
+    /// <summary>queueMicrotask is a Web API, not ECMAScript: define it on the
+    /// platform's own microtask queue — a resolved promise's then — so its
+    /// ordering against promise continuations is the platform's, not ours.</summary>
+    private IntPtr CreateQueueMicrotaskFunction()
+    {
+        var source = JSStringCreateWithUTF8CString("(function (fn) { Promise.resolve().then(fn); })");
+        try
+        {
+            var fn = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
+            if (ex != IntPtr.Zero || fn == IntPtr.Zero) return IntPtr.Zero;
+            JSValueProtect(context, fn);
+            return fn;
+        }
+        finally { JSStringRelease(source); }
     }
 
     // ---- navigator ------------------------------------------------------------
@@ -840,6 +978,12 @@ internal sealed class DomBindings : IDisposable
         classLists.Clear();
         foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var fn in list) JSValueUnprotect(context, fn);
         listeners.Clear();
+        foreach (var id in timerCallbacks.Keys.ToArray()) { scheduler.Cancel(id); ReleaseTimerCallback(id); }
+        timerCallbacks.Clear();
+        foreach (var obj in hostFunctionObjects) JSValueUnprotect(context, obj);
+        hostFunctionObjects.Clear();
+        if (queueMicrotaskFunction != IntPtr.Zero) { JSValueUnprotect(context, queueMicrotaskFunction); queueMicrotaskFunction = IntPtr.Zero; }
+        if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
         if (navigatorClass != IntPtr.Zero) JSClassRelease(navigatorClass);
@@ -892,6 +1036,10 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeBoolean(IntPtr ctx, bool value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArray(IntPtr ctx, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsFunction(IntPtr ctx, IntPtr obj, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern bool JSObjectIsFunction(IntPtr ctx, IntPtr obj);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSEvaluateScript(IntPtr ctx, IntPtr script, IntPtr thisObject, IntPtr sourceURL, int startingLineNumber, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNull(IntPtr ctx);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeUndefined(IntPtr ctx);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueProtect(IntPtr ctx, IntPtr value);

@@ -42,6 +42,14 @@ public partial class MainPage : ContentPage
     protected override void OnAppearing()
     {
         base.OnAppearing();
+        // Pump the page's script tasks (timers) while the shell is up; a
+        // task that changed the document makes the next paint relayout.
+        Dispatcher.StartTimer(TimeSpan.FromMilliseconds(100), () =>
+        {
+            try { if (view.PumpScriptTasks() > 0) Surface.InvalidateSurface(); }
+            catch (Exception ex) { BrowserDebugLog.LogException("shell", ex); }
+            return true;
+        });
         if (autoLoaded) return;
         autoLoaded = true;
         var text = UrlEntry.Text?.Trim();

@@ -10,6 +10,10 @@ namespace Nct.Browser.Core;
 public sealed class BrowserSession(IHtmlByteParser parser, PageFetcher? fetcher = null)
 {
     private readonly PageFetcher fetcher = fetcher ?? new PageFetcher();
+
+    /// <summary>The byte parser navigations import through (exposed so a
+    /// page-context pipeline can import into its own document slot).</summary>
+    public IHtmlByteParser Parser => parser;
     public BrowserDocumentSlot Documents { get; } = new();
     public int Generation { get; private set; }
     public Uri? CurrentUri { get; private set; }

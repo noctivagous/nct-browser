@@ -1,0 +1,109 @@
+using Nct.Browser.Core.JavaScript;
+using Nct.Layout.Browser;
+using SkiaSharp;
+
+namespace Nct.Browser.Rendering;
+
+/// <summary>
+/// One navigation's whole world: the document it imported, the URL it came
+/// from, its generation, its cancellation lifetime, the stylesheets, images
+/// and svg roots collected for it, its JavaScript context, and its layout
+/// snapshot. A page is built entirely inside its own context; only when the
+/// context is complete does BrowserPageView publish it as the current page,
+/// replacing (and disposing) the previous one. Until then the previously
+/// displayed page stays live and untouched — a slow or failed navigation
+/// never blanks or half-overwrites what the user is looking at.
+///
+/// This is the boundary the architecture discussion points at:
+/// document → rendering (the context owns the document and its derived
+/// snapshot, identified by generation + document version + viewport);
+/// shell → content (the context is where an origin and its permitted
+/// capabilities will attach — it is not itself a security sandbox);
+/// JavaScript → asynchronous work (callbacks and future event-loop tasks
+/// belong to a context and die with its cancellation token).
+/// </summary>
+public sealed class PageContext : IDisposable
+{
+    public PageContext(int generation, Uri? requestedUri)
+    {
+        Generation = generation;
+        RequestedUri = requestedUri;
+    }
+
+    /// <summary>Monotonic navigation generation within the owning view. A
+    /// context may publish only while its generation is the latest started.</summary>
+    public int Generation { get; }
+
+    /// <summary>The URI the navigation was started for.</summary>
+    public Uri? RequestedUri { get; }
+
+    /// <summary>The final URI after redirects (set when the fetch lands).</summary>
+    public Uri? Uri { get; internal set; }
+
+    /// <summary>The imported document (set when import completes; null while
+    /// the fetch is still in flight — a building context is never visible to
+    /// painting, hit testing or script callers, so they never see this null).</summary>
+    public BrowserDocument? Document { get; internal set; }
+
+    /// <summary>Cancelled when a newer navigation starts (while building) or
+    /// when the context is replaced/disposed. Every asynchronous stage of the
+    /// pipeline observes it and re-checks the generation before writing.</summary>
+    public CancellationTokenSource Cancellation { get; } = new();
+
+    public CancellationToken Token => Cancellation.Token;
+
+    // ---- Collected resources (this navigation's own) ----
+
+    internal List<CssStylesheet> AuthorSheets { get; } = [];
+    internal Dictionary<string, SKImage> Images { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, (double Width, double Height)> ImageSizes { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, BrowserDocument.Node> SvgRoots { get; } = new(StringComparer.Ordinal);
+    internal List<string> StyleDiagnostics { get; } = [];
+    internal List<string> ImageDiagnostics { get; } = [];
+
+    // ---- Script state ----
+
+    internal JavaScriptCoreEngine? JsEngine { get; set; }
+
+    // ---- Layout snapshot ----
+
+    internal IReadOnlyDictionary<string, ComputedStyle>? Styles { get; set; }
+    internal LayoutResult? Layout { get; set; }
+    internal long LaidOutVersion { get; set; } = -1;
+    internal double LaidOutWidth { get; set; }
+    internal double LaidOutHeight { get; set; }
+
+    /// <summary>Identifies the current layout snapshot: which navigation
+    /// produced it, from which document version, at which viewport. Hit
+    /// testing and painting only ever read the published context's snapshot,
+    /// so geometry from another page or a stale layout is unreachable.</summary>
+    public string LayoutSnapshotInfo => Layout is null
+        ? $"gen {Generation}: no layout"
+        : $"gen {Generation}, doc v{LaidOutVersion}, viewport {LaidOutWidth:0}x{LaidOutHeight:0}";
+
+    public bool IsDisposed { get; private set; }
+
+    /// <summary>Cancels pending work without releasing resources yet — a
+    /// superseded pipeline may still be unwinding through its stages. Safe
+    /// to call on a disposed context (a failed navigation disposes itself
+    /// while still registered as building; the next BeginContext must not
+    /// trip over it).</summary>
+    public void Cancel()
+    {
+        if (IsDisposed) return;
+        try { Cancellation.Cancel(); }
+        catch (ObjectDisposedException) { /* raced with Dispose */ }
+    }
+
+    public void Dispose()
+    {
+        if (IsDisposed) return;
+        IsDisposed = true;
+        Cancellation.Cancel();
+        JsEngine?.Dispose();
+        JsEngine = null;
+        foreach (var image in Images.Values) image.Dispose();
+        Images.Clear();
+        Cancellation.Dispose();
+    }
+}

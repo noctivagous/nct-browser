@@ -27,22 +27,31 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     public static bool IsAvailable => available.Value;
 
     private readonly object gate = new();
+    private readonly JsTaskScheduler scheduler = new();
     private IntPtr group;
     private IntPtr context;
     private DomBindings? dom;
+    private BrowserDocument? boundDocument;
     private bool disposed;
 
-    /// <summary>Installs (or replaces) the `document` global, bound to the given
-    /// managed document. Script mutations go through the document façade and its
-    /// mutation journal, like any other edit.</summary>
+    /// <summary>Installs the `document` global, bound to the given managed
+    /// document. Script mutations go through the document façade and its
+    /// mutation journal, like any other edit. Binding the SAME document
+    /// again is a no-op: an engine belongs to one document for its life
+    /// (one page context), and rebinding would dispose the bindings —
+    /// silently dropping the page's event listeners and pending timers.
+    /// Binding a different document replaces the bindings and everything
+    /// they registered.</summary>
     public void BindDocument(BrowserDocument document)
     {
         ArgumentNullException.ThrowIfNull(document);
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (dom is not null && ReferenceEquals(boundDocument, document)) return;
             dom?.Dispose();
-            dom = new DomBindings(context, document);
+            boundDocument = document;
+            dom = new DomBindings(context, document, scheduler);
         }
     }
 
@@ -95,6 +104,58 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    // ---- the scheduling contract (see IJsEngine) ----
+
+    public void QueueTask(Action task)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            scheduler.Post(task);
+        }
+    }
+
+    public int RunTasks(int maxTasks = 32)
+    {
+        lock (gate)
+        {
+            if (disposed) return 0;
+            return scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+        }
+    }
+
+    public void RunMicrotaskCheckpoint()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            RunMicrotaskCheckpointCore();
+        }
+    }
+
+    /// <summary>JavaScriptCore drains its promise-job (microtask) queue
+    /// whenever the JS stack empties — after every JSEvaluateScript and every
+    /// native callback return — so at any point where managed code holds the
+    /// lock, the queue is already drained and there is nothing to do. This
+    /// was verified empirically against the WinCairo build: a promise
+    /// continuation scheduled by one Evaluate has run by the next. The
+    /// checkpoint is therefore structural here; an engine without that
+    /// behavior would drain its queue in this method.</summary>
+    private void RunMicrotaskCheckpointCore() { }
+
+    public int PendingWorkCount
+    {
+        get { lock (gate) return scheduler.PendingCount; }
+    }
+
+    /// <summary>Errors thrown by tasks and timer callbacks, in order. A task
+    /// error never stops the pump; it lands here (and the page keeps going).</summary>
+    public IReadOnlyList<string> TaskErrors
+    {
+        get { lock (gate) return scheduler.Errors.ToArray(); }
+    }
+
     private object? Convert(IntPtr value)
     {
         if (value == IntPtr.Zero) return null;
@@ -134,6 +195,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             disposed = true;
             dom?.Dispose();
             dom = null;
+            scheduler.Clear();
             if (context != IntPtr.Zero) JSGlobalContextRelease(context);
             if (group != IntPtr.Zero) JSContextGroupRelease(group);
             context = group = IntPtr.Zero;

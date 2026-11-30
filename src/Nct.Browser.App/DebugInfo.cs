@@ -30,7 +30,9 @@ public static class DebugInfo
         b.AppendLine($"document: {(document is null ? "(none)" : $"version {document.Version}, structural {document.StructuralVersion}, journal base {document.JournalBaseVersion}")}");
         b.AppendLine($"last viewport: {view.LastViewportWidth} x {view.LastViewportHeight}");
         b.AppendLine($"layout: {(view.Layout is null ? "(none)" : $"{view.Layout.Fragments.Count} fragments, content height {view.Layout.ContentHeight:F1}")}");
-        b.AppendLine($"author sheets: {view.AuthorSheetCount}, images: {view.ImageCount}");
+        b.AppendLine($"author sheets: {view.AuthorSheetCount}, images: {view.ImageCount}, svgs: {view.SvgCount}");
+        b.AppendLine($"page context generation: {view.CurrentGeneration}, layout snapshot: {view.LayoutSnapshotInfo}");
+        if (view.LastNavigationError is { } navError) b.AppendLine($"last navigation error: {navError}");
         return b.ToString();
     }
 
