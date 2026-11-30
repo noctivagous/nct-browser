@@ -132,9 +132,13 @@ public partial class MainPage : ContentPage
         BackButton.IsEnabled = historyIndex > 0;
         ForwardButton.IsEnabled = historyIndex < history.Count - 1;
         appliedContentHeight = -1;
-        await Scroller.ScrollToAsync(0, 0, false);
+        // Invalidate FIRST and scroll unawaited: ScrollToAsync(0, 0) never
+        // completes when the view is already at the origin (observed live —
+        // the await parked here, the surface was never invalidated, and
+        // navigated pages kept the previous paint / no paint at all).
         BrowserDebugLog.Log("shell", $"navigation settled; invalidating surface (heightRequest={Surface.HeightRequest})");
         Surface.InvalidateSurface();
+        _ = Scroller.ScrollToAsync(0, 0, false);
     }
 
     private void OnPaintSurface(object? sender, SKPaintSurfaceEventArgs e)

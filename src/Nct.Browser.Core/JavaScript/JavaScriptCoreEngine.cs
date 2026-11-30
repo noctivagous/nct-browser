@@ -81,6 +81,10 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             var jsScript = JSStringCreateWithUTF8CString(script);
+            // A zero string means the UTF-8 conversion failed; evaluating a
+            // null script would silently no-op (the U+2019 bug — any script
+            // containing a right single quote vanished without a trace).
+            if (jsScript == IntPtr.Zero) throw new InvalidOperationException("JavaScriptCore could not convert the script text to UTF-8.");
             try
             {
                 var result = JSEvaluateScript(context, jsScript, IntPtr.Zero, IntPtr.Zero, 1, out var exception);
@@ -140,7 +144,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSContextGroupRelease(IntPtr group);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSGlobalContextCreateInGroup(IntPtr group, IntPtr globalObjectClass);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSGlobalContextRelease(IntPtr ctx);
-    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithUTF8CString(string str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithUTF8CString([MarshalAs(UnmanagedType.LPUTF8Str)] string str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSStringRelease(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSEvaluateScript(IntPtr ctx, IntPtr script, IntPtr thisObject, IntPtr sourceURL, int startingLineNumber, out IntPtr exception);

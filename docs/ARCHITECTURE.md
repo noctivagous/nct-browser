@@ -47,6 +47,24 @@ height inside its ScrollView, so the paint handler never fired and loaded
 pages showed blank; the log's paint entries (and their absence) are what
 separate "pipeline broken" from "surface never painted".
 
+Further findings, each made through the debug system itself: awaiting
+ScrollToAsync(0, 0) after a navigation never completes when the view is
+already at the origin, which parked the invalidate call behind it and
+left navigated pages unpainted — the shell now invalidates first and
+scrolls unawaited, and the debug server's /navigate likewise starts the
+navigation on the UI thread without awaiting it (awaiting through
+InvokeOnMainThreadAsync(Func<Task>) never returned; callers poll
+/state). And every string crossing into JavaScriptCore must marshal as
+LPUTF8Str: with the default ANSI marshaling, characters outside the
+system codepage were corrupted, and a script containing U+2019 (a right
+single quote, common in real text) became a null JSString and evaluated
+as a silent no-op — no exception, no diagnostic. Evaluate now throws
+if the conversion ever yields null.
+
+Reference comparison: tools/compare/ runs this browser beside Chrome
+for Testing (queried over CDP) and diffs element boxes by DOM path —
+Chrome is the reference; when the boxes match, ours are accurate.
+
 ## Decisions
 
 - JavaScript: JavaScriptCore from the WinCairo port, behind `IJsEngine` from

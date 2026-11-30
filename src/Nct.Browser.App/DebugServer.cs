@@ -104,8 +104,13 @@ public static class DebugServer
                 case "/navigate":
                     var url = request.QueryString["url"] ?? throw new ArgumentException("url query parameter required");
                     if (DebugBridge.Current.Navigate is not { } navigate) throw new InvalidOperationException("shell not registered");
-                    await MainThread.InvokeOnMainThreadAsync(() => navigate(new Uri(url)));
-                    await WriteJsonAsync(context, new { ok = true, url });
+                    // Start the navigation on the UI thread without awaiting its
+                    // completion here: awaiting the shell's async navigation
+                    // through InvokeOnMainThreadAsync(Func<Task>) never returns
+                    // (observed live: the handler parked, the navigation never
+                    // started). Callers poll /state for the settled page.
+                    await OnUiAsync(() => { _ = navigate(new Uri(url)); return true; });
+                    await WriteJsonAsync(context, new { ok = true, url, started = true });
                     break;
                 case "/eval":
                     string script;

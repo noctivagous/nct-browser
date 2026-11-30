@@ -101,6 +101,8 @@ public static class DebugInfo
         if (view is not null) foreach (var d in view.StyleDiagnostics) b.AppendLine(d);
         b.AppendLine("— images —");
         if (view is not null) foreach (var d in view.ImageDiagnostics) b.AppendLine(d);
+        b.AppendLine("— scripts (last run) —");
+        if (view is not null) foreach (var d2 in view.ScriptDiagnostics) b.AppendLine(d2);
         b.AppendLine("— layout —");
         if (view?.Layout is not null) foreach (var d in view.Layout.Diagnostics) b.AppendLine(d);
         b.AppendLine("— import + navigation (from the log) —");

@@ -45,6 +45,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
     /// <summary>Images decoded for the current page (debug surface).</summary>
     public int ImageCount => images.Count;
 
+    /// <summary>Diagnostics from the most recent RunScriptsAsync (debug surface).</summary>
+    public IReadOnlyList<string> ScriptDiagnostics { get; private set; } = [];
+
     public Uri? CurrentUri => session.CurrentUri;
     public BrowserDocument? Document => session.Documents.Current;
     public LayoutResult? Layout => layout;
@@ -163,7 +166,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
         var scripts = document.Descendants(document.DocumentNode)
             .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "script", StringComparison.OrdinalIgnoreCase))
             .ToArray();
-        if (scripts.Length == 0) return diagnostics;
+        if (scripts.Length == 0) { ScriptDiagnostics = diagnostics; return diagnostics; }
         var engine = EnsureEngine(document);
         BrowserDebugLog.Log("script", $"running {scripts.Length} script(s)");
         int index = 0;
@@ -182,6 +185,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
             try { engine.Evaluate(source); }
             catch (JavaScriptException ex) { diagnostics.Add($"script {index}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {index} threw: {ex.Message}"); }
         }
+        ScriptDiagnostics = diagnostics;
         return diagnostics;
     }
 
