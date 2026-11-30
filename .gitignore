@@ -5,3 +5,9 @@
 *.user
 *.suo
 artifacts/
+
+# Generated lexbor amalgamation and native build intermediates (see src/Nct.Browser.Core/Lexbor/native/README.md)
+src/Nct.Browser.Core/Lexbor/native/lexbor_html.h
+src/Nct.Browser.Core/Lexbor/native/*.obj
+src/Nct.Browser.Core/Lexbor/native/*.lib
+src/Nct.Browser.Core/Lexbor/native/*.exp

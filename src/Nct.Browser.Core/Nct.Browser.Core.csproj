@@ -6,5 +6,10 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\external\nct-layout-engine\csharp\Nct.Layout\Nct.Layout.csproj" />
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="10.0.0" />
+    <!-- The parser DLL is committed under Lexbor/native (see its README); copy it
+         beside the consuming app when present. Absence is supported: the parser
+         reports unavailable instead of failing the build. -->
+    <None Include="Lexbor\native\win-x64\nctlexbor.dll" Link="nctlexbor.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('Lexbor\native\win-x64\nctlexbor.dll')" />
   </ItemGroup>
 </Project>

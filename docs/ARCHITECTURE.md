@@ -38,8 +38,12 @@ navigation has started is discarded rather than published
 - JavaScript: JavaScriptCore from the WinCairo port, behind `IJsEngine` from
   day one. SpiderMonkey was evaluated and set aside (C++ JSAPI, no flat C ABI,
   would need a hand-written shim). Jint is the named managed fallback.
-- HTML/CSS parsing: Lexbor. No .NET binding exists; the P/Invoke binding is
-  written here, against the engine's `IHtmlByteParser` contract.
+- HTML parsing: Lexbor v2.7.0 (single-file amalgamation, modules=html,
+  port=windows_nt) behind a flat event-stream shim (`nctlexbor.dll`, sources in
+  `src/Nct.Browser.Core/Lexbor/native`), against the engine's `IHtmlByteParser`
+  contract. CSS text parsing is not wired yet: styles come from the UA sheet
+  and inline `style` attributes. This lexbor build does not skip a byte order
+  mark, so BOM handling and charset transcoding live in the managed parser.
 - Initial style invalidation is whole-document (engine architecture decision);
   scoped invalidation comes later with dependency tracking.
 - Doctype and template contents are currently dropped at import with

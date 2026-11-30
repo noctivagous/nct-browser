@@ -77,5 +77,76 @@ if (args[0] == "render" && args.Length == 2)
     return 0;
 }
 
-Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png>]");
+if (args[0] == "fetchrender" && args.Length == 3 && Uri.TryCreate(args[1], UriKind.Absolute, out var pageUri))
+{
+    // A real page through the whole stack: HTTP -> Lexbor -> document -> cascade
+    // -> boxes -> layout -> PNG.
+    var session = new BrowserSession(new LexborHtmlParser());
+    try
+    {
+        var result = await session.NavigateAsync(pageUri);
+        var sheet = CssStylesheet.CreateUserAgent();
+        var computed = Cascade.Compute(result.Document, sheet);
+        var boxes = BoxGeneration.Generate(result.Document, computed);
+        using var measurer = new HarfBuzzTextMeasurer();
+        var layout = DocumentLayout.Layout(boxes, computed, 1024, measurer);
+        var png = FragmentPainter.RenderPng(layout, computed, 1024);
+        File.WriteAllBytes(args[2], png);
+        Console.WriteLine($"rendered {png.Length} bytes from {session.CurrentUri}: {layout.Fragments.Count} fragments, height {(int)Math.Ceiling(layout.ContentHeight)} -> {args[2]}");
+        foreach (var diagnostic in result.Diagnostics.Take(10)) Console.WriteLine($"diagnostic: {diagnostic}");
+        foreach (var diagnostic in layout.Diagnostics.Take(10)) Console.WriteLine($"layout: {diagnostic}");
+    }
+    catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
+    catch (HttpRequestException ex) { Console.WriteLine($"fetch failed: {ex.Message}"); return 3; }
+    return 0;
+}
+
+if (args[0] == "fetchdump" && args.Length == 2 && Uri.TryCreate(args[1], UriKind.Absolute, out var dumpUri))
+{
+    var session = new BrowserSession(new LexborHtmlParser());
+    try
+    {
+        var result = await session.NavigateAsync(dumpUri);
+        void Dump(BrowserDocument.Node node, int depth)
+        {
+            foreach (var child in node.Children)
+            {
+                var label = child.Kind == BrowserNodeKind.Text ? $"text \"{(child.Text.Length > 40 ? child.Text[..40] : child.Text)}\""
+                    : child.Kind == BrowserNodeKind.Comment ? "comment"
+                    : $"<{child.Name}>";
+                Console.WriteLine($"{new string(' ', depth * 2)}{label}");
+                Dump(child, depth + 1);
+            }
+        }
+        Dump(result.Document.DocumentNode, 0);
+    }
+    catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
+    catch (HttpRequestException ex) { Console.WriteLine($"fetch failed: {ex.Message}"); return 3; }
+    return 0;
+}
+
+if (args[0] == "parsefile" && args.Length is 2 or 3)
+{
+    var session = new BrowserSession(new LexborHtmlParser());
+    try
+    {
+        var result = session.LoadBytes(File.ReadAllBytes(args[1]), args.Length == 3 ? args[2] : null);
+        void Dump(BrowserDocument.Node node, int depth)
+        {
+            foreach (var child in node.Children)
+            {
+                var label = child.Kind == BrowserNodeKind.Text ? $"text \"{(child.Text.Length > 40 ? child.Text[..40] : child.Text)}\""
+                    : child.Kind == BrowserNodeKind.Comment ? "comment"
+                    : $"<{child.Name}>";
+                Console.WriteLine($"{new string(' ', depth * 2)}{label}");
+                Dump(child, depth + 1);
+            }
+        }
+        Dump(result.Document.DocumentNode, 0);
+    }
+    catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
+    return 0;
+}
+
+Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file>]");
 return 1;

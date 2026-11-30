@@ -31,7 +31,9 @@ submodule under `external/nct-layout-engine`.
 ## Status
 
 Early scaffolding. The managed document, selectors, cascade, and transactional
-import are implemented and checked in the engine. The Lexbor and JavaScriptCore
-bindings are explicit stubs that throw `NotSupportedException` until the native
-libraries are configured; nothing silently falls back to a different parser or
-script engine. See `docs/ARCHITECTURE.md`.
+import are implemented and checked in the engine. The Lexbor binding is real:
+`fetch`, `fetchdump`, `fetchrender` and `parsefile` in the CLI run live pages
+and files through the whole pipeline to a painted PNG. The JavaScriptCore
+binding is still an explicit stub that throws `NotSupportedException`; nothing
+silently falls back to a different parser or script engine. See
+`docs/ARCHITECTURE.md`.
