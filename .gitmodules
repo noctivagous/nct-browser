@@ -1,0 +1,3 @@
+[submodule "external/nct-layout-engine"]
+	path = external/nct-layout-engine
+	url = https://github.com/noctivagous/nct-layout-engine.git
