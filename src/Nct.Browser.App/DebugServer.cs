@@ -87,6 +87,10 @@ public static class DebugServer
                 case "/fragments":
                     await WriteTextAsync(context, await OnUiAsync(() => DebugInfo.FragmentDump(DebugBridge.Current.View)));
                     break;
+                case "/lines":
+                    var linesJson = await OnUiAsync(() => DebugInfo.LinesJson(DebugBridge.Current.View));
+                    await WriteBytesAsync(context, Encoding.UTF8.GetBytes(linesJson), "application/json");
+                    break;
                 case "/styles":
                     await WriteTextAsync(context, await OnUiAsync(() => DebugInfo.StylesDump(DebugBridge.Current.View)));
                     break;

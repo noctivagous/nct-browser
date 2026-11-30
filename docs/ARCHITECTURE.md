@@ -124,6 +124,19 @@ overlaps from ai-live-web-editor's layout analysis, run over both
 browsers' boxes; relations are offset-invariant, so a systematic shift
 cancels and real spacing differences stand out).
 
+Line-level comparison: layout records every block-flow line
+(`LayoutResult.Lines` — bounds, baseline, the available interval it was
+broken against, and per-word fragments with placed width, word-only
+width, trailing-space advance and resolved face), served by the debug
+server at `/lines` as JSON. tools/compare/linediff.py joins those with
+Chrome's word ranges (DOM Range rects + platform fonts via CDP) and
+diagnoses the first differing wrap per block — typography, available
+width, measured advances, and each engine's accounted candidate width
+versus the space available. This tool found the trailing-space defect:
+the line builder charged a candidate word's trailing space against the
+fit test, breaking lines one space early whenever a word just fit;
+trailing space now hangs (LineItem.TrailingHang) as CSS requires.
+
 ## Decisions
 
 - JavaScript: JavaScriptCore from the WinCairo port, behind `IJsEngine` from

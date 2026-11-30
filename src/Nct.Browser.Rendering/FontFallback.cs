@@ -67,6 +67,23 @@ public static class FontFallback
         }
     }
 
+    /// <summary>The family name of the typeface that would actually shape the
+    /// first character of the text under the given face: the primary face
+    /// when it has the glyph, the platform fallback otherwise. (The primary
+    /// face's name alone misleads for fallback text — e.g. Han characters
+    /// under a system-ui face are shaped by the fallback, not Segoe UI.)</summary>
+    public static string FaceNameFor(string text, FontFace face)
+    {
+        var primary = FontResolver.Resolve(face);
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (primary.GetGlyph(rune.Value) != 0) return primary.FamilyName;
+            var fallback = SKFontManager.Default.MatchCharacter(rune.Value);
+            return fallback?.FamilyName ?? primary.FamilyName;
+        }
+        return primary.FamilyName;
+    }
+
     /// <summary>Shapes a segment with its typeface's cached HarfBuzz shaper.</summary>
     public static SKShaper.Result Shape(string text, SKTypeface typeface, float fontSize)
     {

@@ -79,6 +79,50 @@ systematic shift (window frame, scrollbar reservation) cancels out
 and real spacing differences stand out. Exit 0 = relations identical
 within tolerance (default 1px).
 
+## Line-level diff
+
+```powershell
+python tools\compare\linediff.py https://example.com/
+python tools\compare\linediff.py http://127.0.0.1:8793/text-parity.html --all
+```
+
+Element boxes can agree while the words inside wrap at different
+places. `linediff.py` compares, per text block (joined by DOM path):
+the resolved typography (family list, the typeface actually used —
+Chrome's platform fonts via `CSS.getPlatformFontsForNode`, NCT's
+per-fragment fallback-aware face — size, weight, style, line height,
+letter/word spacing), the available content width, each line's text,
+bounds, baseline and remaining width, and for the first differing line
+the four-point diagnosis: the measured width of the shared prefix, the
+break word and its preceding space on both sides, and the candidate
+width each engine accounted when it decided to wrap, versus the space
+available. The verdict classifies the difference: available width /
+different font or fallback / measurement difference / line-builder
+decision difference / boundary case (the deciding margin is under
+0.5px, where the two text stacks' rounding legitimately flips a wrap).
+
+NCT's side comes from `GET /lines` on the debug server: the layout
+engine records every block-flow line (`LayoutResult.Lines`) with its
+fragments' placed widths, word-only widths, trailing-space advances
+and resolved faces. Chrome's side word-ranges come from DOM Ranges
+over the live page (CJK characters are single tokens, matching NCT's
+segmentation). Lines inside flex/grid/table items and inline-blocks
+are not recorded yet.
+
+Fixtures live in `testpages/`: `text-parity.html` is the controlled
+page (explicit Arial / Courier New, fixed widths — measurement and
+line building with font availability held constant), and `wpt/` holds
+selected Web Platform Tests (css/css-text) served the same way, with
+`Ahem.ttf` installed per-user on the rig so both engines resolve the
+test font identically. Known results (2026-11-30): the fixture wraps
+identically except one Courier New line that is an exact boundary
+case; `wpt/trailing-ideographic-space-001.html` wraps identically;
+the `ch`-unit tests (`hanging-whitespace-004`, `white-space-normal-011`,
+`break-spaces-001`, `line-break-anywhere-001`) diverge at content
+width because NCT does not resolve the `ch` unit yet, and
+`break-spaces` / `word-break: break-all` / `line-break: anywhere` are
+unimplemented properties — feature gaps, not measurement differences.
+
 ## Known systematic differences
 
 - **Fonts.** Chrome's default font and our measurer's default typeface

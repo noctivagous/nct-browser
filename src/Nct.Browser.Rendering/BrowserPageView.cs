@@ -347,6 +347,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
     /// this on its own timer. Returns how many tasks ran.</summary>
     public int PumpScriptTasks(int maxTasks = 64) => current?.JsEngine?.RunTasks(maxTasks) ?? 0;
 
+    /// <summary>Measures text with the view's measurer — the same numbers
+    /// layout used. Exposed for the debug/comparison tooling.</summary>
+    public TextMeasure MeasureText(string text, double fontSize, FontFace face) => measurer.Measure(text, fontSize, face);
+
     /// <summary>Errors thrown by the current page's tasks and timer callbacks.</summary>
     public IReadOnlyList<string> ScriptTaskErrors => current?.JsEngine?.TaskErrors ?? [];
 
