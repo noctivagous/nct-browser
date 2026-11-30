@@ -1,0 +1,416 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using Nct.Layout.Browser;
+
+namespace Nct.Browser.Core.JavaScript;
+
+/// <summary>
+/// The DOM bindings: a `document` global whose objects are thin wrappers over
+/// BrowserDocument node identities — the engine architecture rule (wrappers
+/// refer to node identities; there is no second tree). Every mutation goes
+/// through the façade, so script changes land in the same mutation journal as
+/// any other edit and the next whole-document style/layout pass sees them.
+///
+/// v1 surface: document.getElementById / createElement / body /
+/// documentElement; element tagName, id, textContent, getAttribute,
+/// setAttribute, appendChild, remove. Wrapper identity is stable per context:
+/// the same node always yields the same JS object (cache + JSValueProtect);
+/// the private data is a GCHandle to the managed target, freed by the class
+/// finalize callback or at binding disposal.
+/// </summary>
+internal sealed class DomBindings : IDisposable
+{
+    private const string Lib = "JavaScriptCore";
+
+    private readonly IntPtr context;
+    private readonly BrowserDocument document;
+    private readonly Dictionary<string, IntPtr> wrappers = new(StringComparer.Ordinal);
+    private readonly List<IntPtr> allocations = [];
+
+    // Native callback delegates, rooted for the process lifetime: JSC calls
+    // through these function pointers whenever script touches a wrapper.
+    private static readonly GetPropertyCallback getTagName = GetTagName;
+    private static readonly GetPropertyCallback getId = GetId;
+    private static readonly SetPropertyCallback setId = SetId;
+    private static readonly GetPropertyCallback getTextContent = GetTextContent;
+    private static readonly SetPropertyCallback setTextContent = SetTextContent;
+    private static readonly CallAsFunctionCallback callGetAttribute = CallGetAttribute;
+    private static readonly CallAsFunctionCallback callSetAttribute = CallSetAttribute;
+    private static readonly CallAsFunctionCallback callAppendChild = CallAppendChild;
+    private static readonly CallAsFunctionCallback callRemove = CallRemove;
+    private static readonly GetPropertyCallback getDocumentElement = GetDocumentElement;
+    private static readonly GetPropertyCallback getBody = GetBody;
+    private static readonly CallAsFunctionCallback callGetElementById = CallGetElementById;
+    private static readonly CallAsFunctionCallback callCreateElement = CallCreateElement;
+    private static readonly FinalizeCallback finalizeCallback = OnFinalize;
+    private IntPtr elementClass;
+    private IntPtr documentClass;
+    private bool disposed;
+
+    public DomBindings(IntPtr context, BrowserDocument document)
+    {
+        this.context = context;
+        this.document = document;
+        elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
+        documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
+        var documentObject = MakeWrapper(documentClass, document.DocumentNode);
+        var global = JSContextGetGlobalObject(context);
+        var name = JSStringCreateWithUTF8CString("document");
+        JSObjectSetProperty(context, global, name, documentObject, 0, out _);
+        JSStringRelease(name);
+    }
+
+    // ---- wrapper management -------------------------------------------------
+
+    private sealed class Target(DomBindings bindings, BrowserDocument.Node node)
+    {
+        public DomBindings Bindings = bindings;
+        public BrowserDocument.Node Node = node;
+    }
+
+    private IntPtr MakeWrapper(IntPtr jsClass, BrowserDocument.Node node)
+    {
+        if (wrappers.TryGetValue(node.Id, out var cached)) return cached;
+        var handle = GCHandle.Alloc(new Target(this, node));
+        var obj = JSObjectMake(context, jsClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        wrappers[node.Id] = obj;
+        return obj;
+    }
+
+    internal IntPtr WrapElement(BrowserDocument.Node node) => MakeWrapper(elementClass, node);
+
+    private static Target? TargetOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (Target)GCHandle.FromIntPtr(priv).Target!;
+    }
+
+    // ---- class construction -------------------------------------------------
+
+    private IntPtr AllocUtf8(string value)
+    {
+        var bytes = Encoding.UTF8.GetBytes(value + '\0');
+        var ptr = Marshal.AllocHGlobal(bytes.Length);
+        Marshal.Copy(bytes, 0, ptr, bytes.Length);
+        allocations.Add(ptr);
+        return ptr;
+    }
+
+    private IntPtr BuildStaticValues((string Name, GetPropertyCallback? Get, SetPropertyCallback? Set, uint Attributes)[] entries)
+    {
+        var size = Marshal.SizeOf<JSStaticValue>();
+        var array = Marshal.AllocHGlobal(size * (entries.Length + 1));
+        allocations.Add(array);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            var entry = new JSStaticValue
+            {
+                name = AllocUtf8(entries[i].Name),
+                getProperty = entries[i].Get is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(entries[i].Get),
+                setProperty = entries[i].Set is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(entries[i].Set),
+                attributes = entries[i].Attributes
+            };
+            Marshal.StructureToPtr(entry, array + i * size, false);
+        }
+        Marshal.StructureToPtr(new JSStaticValue(), array + entries.Length * size, false);
+        return array;
+    }
+
+    private IntPtr BuildStaticFunctions((string Name, CallAsFunctionCallback Call, uint Attributes)[] entries)
+    {
+        var size = Marshal.SizeOf<JSStaticFunction>();
+        var array = Marshal.AllocHGlobal(size * (entries.Length + 1));
+        allocations.Add(array);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            var entry = new JSStaticFunction
+            {
+                name = AllocUtf8(entries[i].Name),
+                callAsFunction = Marshal.GetFunctionPointerForDelegate(entries[i].Call),
+                attributes = entries[i].Attributes
+            };
+            Marshal.StructureToPtr(entry, array + i * size, false);
+        }
+        Marshal.StructureToPtr(new JSStaticFunction(), array + entries.Length * size, false);
+        return array;
+    }
+
+    private IntPtr CreateClass(string name, (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] values, (string, CallAsFunctionCallback, uint)[] functions)
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8(name),
+            staticValues = BuildStaticValues(values),
+            staticFunctions = BuildStaticFunctions(functions),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback)
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private static void OnFinalize(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        if (priv == IntPtr.Zero) return;
+        var handle = GCHandle.FromIntPtr(priv);
+        if (handle.IsAllocated) handle.Free();
+    }
+
+    // ---- element surface ------------------------------------------------------
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ElementValues() =>
+    [
+        ("tagName", getTagName, null, 2),
+        ("id", getId, setId, 0),
+        ("textContent", getTextContent, setTextContent, 0)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
+    [
+        ("getAttribute", callGetAttribute, 0),
+        ("setAttribute", callSetAttribute, 0),
+        ("appendChild", callAppendChild, 0),
+        ("remove", callRemove, 0)
+    ];
+
+    private static IntPtr GetTagName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Node.Name ?? "");
+    }
+
+    private static IntPtr GetId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Node.GetAttribute("id") ?? "");
+    }
+
+    private static bool SetId(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "id", ToManagedString(ctx, value)));
+    }
+
+    private static IntPtr GetTextContent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return MakeString(ctx, "");
+        var node = target.Node;
+        if (node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment) return MakeString(ctx, node.Text);
+        var builder = new StringBuilder();
+        foreach (var descendant in target.Bindings.document.Descendants(node))
+            if (descendant.Kind == BrowserNodeKind.Text) builder.Append(descendant.Text);
+        return MakeString(ctx, builder.ToString());
+    }
+
+    private static bool SetTextContent(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            var node = target.Node;
+            if (node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment)
+            {
+                document.SetText(node, ToManagedString(ctx, value));
+                return;
+            }
+            foreach (var child in node.Children) document.Remove(node, child);
+            var text = ToManagedString(ctx, value);
+            if (text.Length > 0) document.Insert(node, document.CreateText(text));
+        });
+    }
+
+    private static IntPtr CallGetAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var value = target.Node.GetAttribute(ToManagedString(ctx, ReadArg(arguments, 0)));
+        return value is null ? JSValueMakeNull(ctx) : MakeString(ctx, value);
+    }
+
+    private static IntPtr CallSetAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && count >= 2)
+            Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node,
+                ToManagedString(ctx, ReadArg(arguments, 0)), ToManagedString(ctx, ReadArg(arguments, 1))));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAppendChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var childObject = ReadArg(arguments, 0);
+        var child = TargetOf(childObject);
+        if (child is null) return JSValueMakeNull(ctx);
+        Guard(ctx, ref exception, () => target.Bindings.document.Insert(target.Node, child.Node));
+        return childObject;
+    }
+
+    private static IntPtr CallRemove(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target?.Node.Parent is { } parent)
+            Guard(ctx, ref exception, () => target.Bindings.document.Remove(parent, target.Node));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    // ---- document surface -----------------------------------------------------
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DocumentValues() =>
+    [
+        ("documentElement", getDocumentElement, null, 2),
+        ("body", getBody, null, 2)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] DocumentFunctions() =>
+    [
+        ("getElementById", callGetElementById, 0),
+        ("createElement", callCreateElement, 0)
+    ];
+
+    private static IntPtr GetDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var root = target.Bindings.document.DocumentNode.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+        return root is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(root);
+    }
+
+    private static IntPtr GetBody(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var body = target.Bindings.document.Descendants(target.Bindings.document.DocumentNode)
+            .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase));
+        return body is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(body);
+    }
+
+    private static IntPtr CallGetElementById(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var found = target.Bindings.document.GetElementById(ToManagedString(ctx, ReadArg(arguments, 0)));
+        return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(found);
+    }
+
+    private static IntPtr CallCreateElement(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? created = null;
+        Guard(ctx, ref exception, () => created = target.Bindings.document.CreateElement(ToManagedString(ctx, ReadArg(arguments, 0))));
+        return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(created);
+    }
+
+    // ---- helpers ----------------------------------------------------------------
+
+    private static IntPtr ReadArg(IntPtr arguments, int index) => Marshal.ReadIntPtr(arguments, index * IntPtr.Size);
+
+    private static bool Guard(IntPtr ctx, ref IntPtr exception, Action action)
+    {
+        try { action(); return true; }
+        catch (Exception ex) { exception = MakeString(ctx, ex.Message); return false; }
+    }
+
+    private static IntPtr MakeString(IntPtr ctx, string value)
+    {
+        var jsString = JSStringCreateWithUTF8CString(value);
+        var result = JSValueMakeString(ctx, jsString);
+        JSStringRelease(jsString);
+        return result;
+    }
+
+    private static string ToManagedString(IntPtr ctx, IntPtr value)
+    {
+        var copy = JSValueToStringCopy(ctx, value, out _);
+        if (copy == IntPtr.Zero) return "";
+        try
+        {
+            var buffer = new byte[8192];
+            var length = JSStringGetUTF8CString(copy, buffer, (nuint)buffer.Length);
+            if (length > (nuint)buffer.Length)
+            {
+                buffer = new byte[length];
+                length = JSStringGetUTF8CString(copy, buffer, (nuint)buffer.Length);
+            }
+            return Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
+        }
+        finally { JSStringRelease(copy); }
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        foreach (var obj in wrappers.Values) JSValueUnprotect(context, obj);
+        wrappers.Clear();
+        if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
+        if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
+        // GCHandles are freed by OnFinalize as wrappers are collected after
+        // the unprotect above; freeing them here too would double-free.
+        foreach (var ptr in allocations) Marshal.FreeHGlobal(ptr);
+        allocations.Clear();
+    }
+
+    // ---- native -------------------------------------------------------------------
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JSStaticValue { public IntPtr name; public IntPtr getProperty; public IntPtr setProperty; public uint attributes; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JSStaticFunction { public IntPtr name; public IntPtr callAsFunction; public uint attributes; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JSClassDefinition
+    {
+        public int version; public uint attributes; public IntPtr className; public IntPtr parentClass;
+        public IntPtr staticValues; public IntPtr staticFunctions;
+        public IntPtr initialize; public IntPtr finalize; public IntPtr hasProperty; public IntPtr getProperty;
+        public IntPtr setProperty; public IntPtr deleteProperty; public IntPtr getPropertyNames;
+        public IntPtr callAsFunction; public IntPtr callAsConstructor; public IntPtr hasInstance; public IntPtr convertToType;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr GetPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate bool SetPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr CallAsFunctionCallback(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void FinalizeCallback(IntPtr obj);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSClassCreate(ref JSClassDefinition definition);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSClassRelease(IntPtr jsClass);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMake(IntPtr ctx, IntPtr jsClass, IntPtr data);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPrivate(IntPtr obj);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSContextGetGlobalObject(IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, uint attributes, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithUTF8CString(string str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSStringRelease(IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueToStringCopy(IntPtr ctx, IntPtr value, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeString(IntPtr ctx, IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNull(IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeUndefined(IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueProtect(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueUnprotect(IntPtr ctx, IntPtr value);
+}

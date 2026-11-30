@@ -21,6 +21,19 @@ public static class FragmentPainter
         using var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
         canvas.Clear(SKColors.White);
+        Paint(canvas, layout, styles, fontFamily);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    /// <summary>Paints the fragments onto any canvas (a live view surface, or a
+    /// bitmap for export). The caller owns clearing and scaling.</summary>
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string fontFamily = "Arial")
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(styles);
         using var typeface = SKFontManager.Default.MatchFamily(fontFamily) ?? SKTypeface.Default;
         using var fill = new SKPaint { IsAntialias = true };
         using var textPaint = new SKPaint { IsAntialias = true };
@@ -56,9 +69,6 @@ public static class FragmentPainter
                 canvas.DrawText(fragment.Text, (float)rect.X, (float)baselineY, SKTextAlign.Left, font, textPaint);
             }
         }
-        using var image = SKImage.FromBitmap(bitmap);
-        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
-        return data.ToArray();
     }
 
     private static SKColor? ParseColor(string? raw)

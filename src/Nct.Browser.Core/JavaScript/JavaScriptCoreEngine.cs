@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using Nct.Layout.Browser;
 
 namespace Nct.Browser.Core.JavaScript;
 
@@ -28,7 +29,22 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private readonly object gate = new();
     private IntPtr group;
     private IntPtr context;
+    private DomBindings? dom;
     private bool disposed;
+
+    /// <summary>Installs (or replaces) the `document` global, bound to the given
+    /// managed document. Script mutations go through the document façade and its
+    /// mutation journal, like any other edit.</summary>
+    public void BindDocument(BrowserDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            dom?.Dispose();
+            dom = new DomBindings(context, document);
+        }
+    }
 
     public JavaScriptCoreEngine()
     {
@@ -94,6 +110,8 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         {
             if (disposed) return;
             disposed = true;
+            dom?.Dispose();
+            dom = null;
             if (context != IntPtr.Zero) JSGlobalContextRelease(context);
             if (group != IntPtr.Zero) JSContextGroupRelease(group);
             context = group = IntPtr.Zero;

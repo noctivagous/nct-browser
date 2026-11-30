@@ -85,16 +85,13 @@ if (args[0] == "fetchrender" && args.Length == 3 && Uri.TryCreate(args[1], UriKi
     var session = new BrowserSession(new LexborHtmlParser());
     try
     {
-        var result = await session.NavigateAsync(pageUri);
-        var sheet = CssStylesheet.CreateUserAgent();
-        var computed = Cascade.Compute(result.Document, sheet);
-        var boxes = BoxGeneration.Generate(result.Document, computed);
-        using var measurer = new HarfBuzzTextMeasurer();
-        var layout = DocumentLayout.Layout(boxes, computed, 1024, measurer);
-        var png = FragmentPainter.RenderPng(layout, computed, 1024);
+        using var view = new BrowserPageView(session);
+        var diagnostics = await view.NavigateAsync(pageUri);
+        var png = view.RenderPng(1024);
+        var layout = view.Layout!;
         File.WriteAllBytes(args[2], png);
         Console.WriteLine($"rendered {png.Length} bytes from {session.CurrentUri}: {layout.Fragments.Count} fragments, height {(int)Math.Ceiling(layout.ContentHeight)} -> {args[2]}");
-        foreach (var diagnostic in result.Diagnostics.Take(10)) Console.WriteLine($"diagnostic: {diagnostic}");
+        foreach (var diagnostic in diagnostics.Take(10)) Console.WriteLine($"diagnostic: {diagnostic}");
         foreach (var diagnostic in layout.Diagnostics.Take(10)) Console.WriteLine($"layout: {diagnostic}");
     }
     catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
@@ -162,5 +159,37 @@ if (args[0] == "jseval" && args.Length == 2)
     return 0;
 }
 
-Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script>]");
+if (args[0] == "jsdom" && args.Length == 3)
+{
+    // Parse a file, bind its document into JavaScriptCore, run a script against
+    // the DOM, then show the mutated tree and the journal the script produced.
+    var session = new BrowserSession(new LexborHtmlParser());
+    try
+    {
+        var result = session.LoadBytes(File.ReadAllBytes(args[1]));
+        using var engine = new JavaScriptCoreEngine();
+        engine.BindDocument(result.Document);
+        var before = result.Document.Version;
+        var value = engine.Evaluate(args[2]);
+        Console.WriteLine($"script result: {(value is null ? "undefined/null" : $"{value} ({value.GetType().Name})")}");
+        Console.WriteLine($"document version {before} -> {result.Document.Version}; journal entries since load: {result.Document.Mutations.Count(m => m.Version > result.Document.JournalBaseVersion)}");
+        void Dump(BrowserDocument.Node node, int depth)
+        {
+            foreach (var child in node.Children)
+            {
+                var label = child.Kind == BrowserNodeKind.Text ? $"text \"{(child.Text.Length > 40 ? child.Text[..40] : child.Text)}\""
+                    : child.Kind == BrowserNodeKind.Comment ? "comment"
+                    : $"<{child.Name}>";
+                Console.WriteLine($"{new string(' ', depth * 2)}{label}");
+                Dump(child, depth + 1);
+            }
+        }
+        Dump(result.Document.DocumentNode, 0);
+    }
+    catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
+    catch (JavaScriptException ex) { Console.WriteLine($"js error: {ex.Message}"); return 4; }
+    return 0;
+}
+
+Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script>]");
 return 1;
