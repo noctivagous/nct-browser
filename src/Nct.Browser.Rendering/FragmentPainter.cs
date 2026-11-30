@@ -1,0 +1,98 @@
+using Nct.Layout;
+using Nct.Layout.Browser;
+using SkiaSharp;
+
+namespace Nct.Browser.Rendering;
+
+/// <summary>
+/// Paints a LayoutResult to a PNG: box fragments get their computed background and
+/// border, text fragments are drawn with the platform typeface at their measured
+/// size, in paint order. This is the v1 painter — no images, no shadows, uniform
+/// border width from the top edge.
+/// </summary>
+public static class FragmentPainter
+{
+    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string fontFamily = "Arial")
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(styles);
+        int w = Math.Max(1, (int)Math.Ceiling(width));
+        int h = Math.Max(1, (int)Math.Ceiling(layout.ContentHeight));
+        using var bitmap = new SKBitmap(w, h);
+        using var canvas = new SKCanvas(bitmap);
+        canvas.Clear(SKColors.White);
+        using var typeface = SKFontManager.Default.MatchFamily(fontFamily) ?? SKTypeface.Default;
+        using var fill = new SKPaint { IsAntialias = true };
+        using var textPaint = new SKPaint { IsAntialias = true };
+
+        foreach (var fragment in layout.Fragments)
+        {
+            var style = fragment.SourceNodeId is { } id && styles.TryGetValue(id, out var s) ? s : null;
+            var rect = fragment.BorderBox;
+            if (rect.Width <= 0 || rect.Height <= 0) continue;
+            var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
+            if (fragment.Text is null)
+            {
+                if (ParseColor(style?.Get("background-color")) is { } bg && bg.Alpha > 0)
+                {
+                    fill.Color = bg;
+                    canvas.DrawRect(skRect, fill);
+                }
+                double borderWidth = BorderWidth(style);
+                if (borderWidth > 0 && ParseColor(style?.Get("border-color")) is { } bc && bc.Alpha > 0)
+                {
+                    using var borderPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = (float)borderWidth, Color = bc };
+                    canvas.DrawRect(skRect, borderPaint);
+                }
+            }
+            else
+            {
+                double fontSize = fragment.FontSize > 0 ? fragment.FontSize : FontSizeOf(style);
+                using var font = new SKFont(typeface, (float)fontSize);
+                textPaint.Color = ParseColor(fragment.Color) ?? ParseColor(style?.Get("color")) ?? SKColors.Black;
+                var metrics = font.Metrics;
+                double lineHeight = metrics.Descent - metrics.Ascent;
+                double baselineY = rect.Y + (lineHeight > 0 ? rect.Height * (-metrics.Ascent / lineHeight) : -metrics.Ascent);
+                canvas.DrawText(fragment.Text, (float)rect.X, (float)baselineY, SKTextAlign.Left, font, textPaint);
+            }
+        }
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private static SKColor? ParseColor(string? raw)
+    {
+        if (raw is null) return null;
+        try
+        {
+            var color = CssColor.Parse(raw);
+            return new SKColor(
+                (byte)Math.Round(Math.Clamp(color.R, 0, 1) * 255),
+                (byte)Math.Round(Math.Clamp(color.G, 0, 1) * 255),
+                (byte)Math.Round(Math.Clamp(color.B, 0, 1) * 255),
+                (byte)Math.Round(Math.Clamp(color.A, 0, 1) * 255));
+        }
+        catch (FormatException) { return null; }
+    }
+
+    private static double BorderWidth(ComputedStyle? style)
+    {
+        var raw = style?.Get("border-width");
+        if (raw is null) return 0;
+        try
+        {
+            var edges = CssShorthand.ParseEdges(raw);
+            return edges.Top.Resolve(new CssLengthContext(16, 16, null, 0, 0)) ?? 0;
+        }
+        catch (FormatException) { return 0; }
+    }
+
+    private static double FontSizeOf(ComputedStyle? style)
+    {
+        var raw = style?.Get("font-size");
+        if (raw is null) return 16;
+        try { return CssLength.Parse(raw).Resolve(new CssLengthContext(16, 16, 16, 0, 0)) ?? 16; }
+        catch (FormatException) { return 16; }
+    }
+}

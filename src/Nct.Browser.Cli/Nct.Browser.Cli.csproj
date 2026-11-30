@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Nct.Browser.Core\Nct.Browser.Core.csproj" />
+    <ProjectReference Include="..\Nct.Browser.Rendering\Nct.Browser.Rendering.csproj" />
   </ItemGroup>
 </Project>
