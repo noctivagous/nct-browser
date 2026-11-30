@@ -1,4 +1,5 @@
 using Nct.Browser.Core;
+using Nct.Browser.Core.JavaScript;
 using Nct.Browser.Core.Lexbor;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
@@ -148,5 +149,18 @@ if (args[0] == "parsefile" && args.Length is 2 or 3)
     return 0;
 }
 
-Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file>]");
+if (args[0] == "jseval" && args.Length == 2)
+{
+    try
+    {
+        using var engine = new JavaScriptCoreEngine();
+        var result = engine.Evaluate(args[1]);
+        Console.WriteLine(result is null ? "undefined/null" : $"{result} ({result.GetType().Name})");
+    }
+    catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
+    catch (JavaScriptException ex) { Console.WriteLine($"js error: {ex.Message}"); return 4; }
+    return 0;
+}
+
+Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script>]");
 return 1;

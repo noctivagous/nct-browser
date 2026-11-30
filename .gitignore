@@ -11,3 +11,6 @@ src/Nct.Browser.Core/Lexbor/native/lexbor_html.h
 src/Nct.Browser.Core/Lexbor/native/*.obj
 src/Nct.Browser.Core/Lexbor/native/*.lib
 src/Nct.Browser.Core/Lexbor/native/*.exp
+
+# JavaScriptCore native bundle is obtained, not committed (see src/Nct.Browser.Core/JavaScript/native/README.md)
+src/Nct.Browser.Core/JavaScript/native/win-x64/*.dll

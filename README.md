@@ -14,7 +14,7 @@ submodule under `external/nct-layout-engine`.
 |---|---|---|
 | HTML parsing | Lexbor (native) behind `IHtmlByteParser` | binding in this repo; interface + import transaction in the engine |
 | Document, selectors, cascade, layout | Managed, in the engine | `external/nct-layout-engine/csharp/Nct.Layout/Browser` |
-| JavaScript | JavaScriptCore (WinCairo) behind `IJsEngine` | binding in this repo (not yet wired) |
+| JavaScript | JavaScriptCore (WinCairo) behind `IJsEngine` | binding in this repo; evaluate-only v1, DOM bindings pending |
 | Networking | .NET `HttpClient` | this repo (`Nct.Browser.Core`) |
 | Text shaping | HarfBuzzSharp behind the engine's measurement interface | this repo (not yet wired) |
 | Painting | SkiaSharp over the engine's fragment tree | shell (not yet built) |
@@ -23,7 +23,7 @@ submodule under `external/nct-layout-engine`.
 ## Projects
 
 - `src/Nct.Browser.Core` — navigation sessions, page fetching, and the host-side
-  binding stubs (Lexbor, JavaScriptCore). No UI dependencies.
+  native bindings (Lexbor, JavaScriptCore). No UI dependencies.
 - `src/Nct.Browser.Cli` — a console host for exercising the core: `demo` runs
   the managed document + cascade path end to end; `fetch <url>` fetches a page
   and attempts an import through the configured parser.
@@ -34,6 +34,6 @@ Early scaffolding. The managed document, selectors, cascade, and transactional
 import are implemented and checked in the engine. The Lexbor binding is real:
 `fetch`, `fetchdump`, `fetchrender` and `parsefile` in the CLI run live pages
 and files through the whole pipeline to a painted PNG. The JavaScriptCore
-binding is still an explicit stub that throws `NotSupportedException`; nothing
+binding is real for evaluation (no DOM bindings yet). Nothing
 silently falls back to a different parser or script engine. See
 `docs/ARCHITECTURE.md`.

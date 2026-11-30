@@ -11,5 +11,8 @@
          beside the consuming app when present. Absence is supported: the parser
          reports unavailable instead of failing the build. -->
     <None Include="Lexbor\native\win-x64\nctlexbor.dll" Link="nctlexbor.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('Lexbor\native\win-x64\nctlexbor.dll')" />
+    <!-- JavaScriptCore + dependency DLLs, when the developer has placed them
+         under JavaScript/native (not committed; see its README). -->
+    <None Include="JavaScript\native\win-x64\*.dll" TargetPath="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('JavaScript\native\win-x64')" />
   </ItemGroup>
 </Project>
