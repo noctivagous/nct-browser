@@ -192,24 +192,32 @@ def nct_boxes(url):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("url")
-    parser.add_argument("--width", type=int, default=1084)
+    parser.add_argument("--width", type=int, default=0,
+                        help="ignored; width comes from the NCT app's measured viewport")
     parser.add_argument("--tolerance", type=float, default=1.5)
     parser.add_argument("--json", dest="json_out", default=None)
     args = parser.parse_args()
 
-    try:
-        chrome_viewport, chrome = chrome_boxes(args.url, args.width)
-    except Exception as ex:
-        print(f"chrome side unreachable: {ex}", file=sys.stderr)
-        return 2
+    # NCT first: its measured layout viewport defines the width Chrome is
+    # pinned to, so the two viewports are comparable by construction.
     try:
         nct_viewport, nct = nct_boxes(args.url)
     except Exception as ex:
         print(f"nct side unreachable: {ex}", file=sys.stderr)
         return 2
+    nct_width = int(str(nct_viewport).split("x")[0].strip())
+    try:
+        chrome_viewport, chrome = chrome_boxes(args.url, nct_width)
+    except Exception as ex:
+        print(f"chrome side unreachable: {ex}", file=sys.stderr)
+        return 2
 
     print(f"url: {args.url}")
-    print(f"chrome viewport: {chrome_viewport}  nct last viewport: {nct_viewport}")
+    print(f"nct viewport: {nct_viewport}  chrome innerWidth: {chrome_viewport['w']}")
+    if abs(chrome_viewport["w"] - nct_width) > 1:
+        print("VIEWPORTS NOT COMPARABLE: widths differ by more than 1px; "
+              "re-run tools/compare/launch-side-by-side.ps1 to equalize them.")
+        return 2
 
     matched, mismatched, chrome_only, nct_only = [], [], [], []
     for path in sorted(set(chrome) | set(nct)):

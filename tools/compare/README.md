@@ -27,13 +27,24 @@ powershell -File tools\compare\launch-side-by-side.ps1 https://example.com/
 python tools\compare\compare.py https://example.com/ --json report.json
 ```
 
-`launch-side-by-side.ps1` starts both browsers if needed, places NCT on
-the left and Chrome on the right, and opens Chrome with
-`--remote-debugging-port=9223` and a dedicated profile
-(`C:\dev\cft-profile`). `compare.py` then navigates BOTH browsers itself
-(Chrome via CDP with an emulated viewport width, default 1084 — the NCT
-window's layout width; NCT via `POST /navigate` on its debug server),
-waits for load, and diffs the boxes.
+`launch-side-by-side.ps1` starts both browsers if needed and tiles
+them over the work area using the official calls properly:
+`SPI_GETWORKAREA` for the usable area,
+`DWMWA_EXTENDED_FRAME_BOUNDS` for each window's VISIBLE rect (the
+outer rect includes invisible resize borders and shadow — tiling by
+it overlaps), and `SetWindowPos` corrected by those margins, so the
+visible bounds touch but never overlap. It then width-adjusts the NCT
+window in a loop until the app's own reported layout viewport equals
+the target (auto: the largest width that fits both windows as equal
+halves). Chrome opens with `--remote-debugging-port=9223` and a
+dedicated profile (`C:\dev\cft-profile`).
+
+`compare.py` makes the tested viewports comparable by construction:
+it navigates NCT first (`POST /navigate` on its debug server), reads
+the app's MEASURED layout viewport from `/state`, pins Chrome to
+exactly that width via CDP `Emulation.setDeviceMetricsOverride`, and
+verifies Chrome's `window.innerWidth` matches within 1px — if not, it
+refuses to compare (exit 2). Only then does it diff the boxes.
 
 ## Reading the report
 
