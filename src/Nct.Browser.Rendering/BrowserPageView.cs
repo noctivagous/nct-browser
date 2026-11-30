@@ -1,4 +1,6 @@
+using System.Text;
 using Nct.Browser.Core;
+using Nct.Browser.Core.JavaScript;
 using Nct.Layout.Browser;
 using SkiaSharp;
 
@@ -6,16 +8,21 @@ namespace Nct.Browser.Rendering;
 
 /// <summary>
 /// The page-view session a shell hosts: one BrowserSession plus the render
-/// pipeline state (computed styles, current layout) for the loaded page.
-/// Navigate fetches and imports; Relayout runs cascade → boxes → layout at a
-/// viewport width; Paint draws the current fragments onto any canvas. Style
-/// invalidation is whole-document, matching the engine's current contract:
-/// any document version change makes the cached layout stale.
+/// pipeline state (author stylesheets, computed styles, current layout) for
+/// the loaded page. Navigate fetches and imports, then collects the page's
+/// author stylesheets — &lt;style&gt; element text and linked sheets, in
+/// document order — and parses them with the engine's CSS parser. RunScripts
+/// executes the page's scripts against the DOM bindings. Relayout runs
+/// cascade → boxes → layout at a viewport width; style invalidation is
+/// whole-document, matching the engine's contract: any document version
+/// change makes the cached layout stale.
 /// </summary>
 public sealed class BrowserPageView : IDisposable
 {
     private readonly BrowserSession session;
+    private readonly PageFetcher fetcher = new();
     private readonly HarfBuzzTextMeasurer measurer = new();
+    private List<CssStylesheet> authorSheets = [];
     private IReadOnlyDictionary<string, ComputedStyle>? styles;
     private LayoutResult? layout;
     private long laidOutVersion = -1;
@@ -27,13 +34,97 @@ public sealed class BrowserPageView : IDisposable
     public BrowserDocument? Document => session.Documents.Current;
     public LayoutResult? Layout => layout;
     public IReadOnlyDictionary<string, ComputedStyle>? Styles => styles;
+    /// <summary>Diagnostics from the last stylesheet collection (parse problems, failed fetches).</summary>
+    public List<string> StyleDiagnostics { get; } = [];
 
     public async Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
     {
         var result = await session.NavigateAsync(uri, cancellationToken);
+        await CollectAuthorStylesAsync(session.CurrentUri, cancellationToken);
         styles = null;
         layout = null;
         return result.Diagnostics;
+    }
+
+    /// <summary>Loads a page from bytes (files, tests): style elements apply;
+    /// linked sheets and external scripts need a base URI and are diagnosed.</summary>
+    public async Task<IReadOnlyList<string>> LoadBytesAsync(byte[] bytes, string? encodingOverride = null)
+    {
+        var result = session.LoadBytes(bytes, encodingOverride);
+        await CollectAuthorStylesAsync(null, default);
+        styles = null;
+        layout = null;
+        return result.Diagnostics;
+    }
+
+    private async Task CollectAuthorStylesAsync(Uri? baseUri, CancellationToken cancellationToken)
+    {
+        authorSheets = [];
+        StyleDiagnostics.Clear();
+        var document = Document;
+        if (document is null) return;
+        foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
+        {
+            if (string.Equals(element.Name, "style", StringComparison.OrdinalIgnoreCase))
+            {
+                authorSheets.Add(CssStylesheetParser.Parse(TextOf(element)));
+            }
+            else if (string.Equals(element.Name, "link", StringComparison.OrdinalIgnoreCase)
+                     && (element.GetAttribute("rel")?.Contains("stylesheet", StringComparison.OrdinalIgnoreCase) ?? false)
+                     && element.GetAttribute("href") is { Length: > 0 } href)
+            {
+                if (baseUri is null) { StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
+                try
+                {
+                    var fetched = await fetcher.FetchAsync(new Uri(baseUri, href), cancellationToken);
+                    authorSheets.Add(CssStylesheetParser.Parse(Decode(fetched)));
+                }
+                catch (Exception ex) { StyleDiagnostics.Add($"stylesheet fetch failed ({href}): {ex.Message}"); }
+            }
+        }
+        foreach (var sheet in authorSheets) StyleDiagnostics.AddRange(sheet.Diagnostics);
+    }
+
+    /// <summary>
+    /// Executes the page's scripts in document order against the DOM bindings:
+    /// inline script text, and src scripts fetched relative to the page URI.
+    /// defer/async are not honoured in v1 — everything runs after parsing, in
+    /// order. A failing script is diagnosed and the rest still run. Returns the
+    /// diagnostics. Layout goes stale automatically via the document version.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> RunScriptsAsync(CancellationToken cancellationToken = default)
+    {
+        var diagnostics = new List<string>();
+        var document = Document;
+        if (document is null) return diagnostics;
+        if (!JavaScriptCoreEngine.IsAvailable)
+        {
+            diagnostics.Add("JavaScriptCore is not present in this build; scripts skipped.");
+            return diagnostics;
+        }
+        var scripts = document.Descendants(document.DocumentNode)
+            .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "script", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        if (scripts.Length == 0) return diagnostics;
+        using var engine = new JavaScriptCoreEngine();
+        engine.BindDocument(document);
+        int index = 0;
+        foreach (var script in scripts)
+        {
+            index++;
+            string source;
+            if (script.GetAttribute("src") is { Length: > 0 } src)
+            {
+                if (session.CurrentUri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {src}"); continue; }
+                try { source = Decode(await fetcher.FetchAsync(new Uri(session.CurrentUri, src), cancellationToken)); }
+                catch (Exception ex) { diagnostics.Add($"script {index}: fetch failed ({src}): {ex.Message}"); continue; }
+            }
+            else source = TextOf(script);
+            if (string.IsNullOrWhiteSpace(source)) continue;
+            try { engine.Evaluate(source); }
+            catch (JavaScriptException ex) { diagnostics.Add($"script {index}: {ex.Message}"); }
+        }
+        return diagnostics;
     }
 
     /// <summary>Runs the pipeline if the document or width changed since the last
@@ -43,7 +134,9 @@ public sealed class BrowserPageView : IDisposable
         var document = Document;
         if (document is null) return null;
         if (layout is not null && laidOutVersion == document.Version && Math.Abs(laidOutWidth - viewportWidth) < 0.5) return layout;
-        styles = Cascade.Compute(document, CssStylesheet.CreateUserAgent());
+        var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
+        sheets.AddRange(authorSheets);
+        styles = Cascade.Compute(document, sheets);
         var boxes = BoxGeneration.Generate(document, styles);
         layout = DocumentLayout.Layout(boxes, styles, viewportWidth, measurer);
         laidOutVersion = document.Version;
@@ -65,6 +158,44 @@ public sealed class BrowserPageView : IDisposable
     {
         var current = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         return FragmentPainter.RenderPng(current, styles!, viewportWidth);
+    }
+
+    /// <summary>If the point hits a fragment whose node is inside an anchor with
+    /// an href, returns the absolute target URI; otherwise null.</summary>
+    public string? HitTestLink(double x, double y)
+    {
+        var document = Document;
+        if (layout is null || document is null) return null;
+        var fragment = layout.HitTest(x, y);
+        if (fragment is null) return null;
+        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == fragment.SourceNodeId)
+                   ?? (document.DocumentNode.Id == fragment.SourceNodeId ? document.DocumentNode : null);
+        for (var current = node; current is not null; current = current.Parent)
+        {
+            if (current.Kind == BrowserNodeKind.Element
+                && string.Equals(current.Name, "a", StringComparison.OrdinalIgnoreCase)
+                && current.GetAttribute("href") is { Length: > 0 } href)
+                return session.CurrentUri is null ? href : new Uri(session.CurrentUri, href).ToString();
+        }
+        return null;
+    }
+
+    private static string TextOf(BrowserDocument.Node element)
+    {
+        var builder = new StringBuilder();
+        foreach (var child in element.Children)
+            if (child.Kind == BrowserNodeKind.Text) builder.Append(child.Text);
+        return builder.ToString();
+    }
+
+    private static string Decode(FetchedPage page)
+    {
+        if (page.CharacterSet is { Length: > 0 } charset)
+        {
+            try { return Encoding.GetEncoding(charset).GetString(page.Bytes); }
+            catch (ArgumentException) { /* fall through to UTF-8 */ }
+        }
+        return Encoding.UTF8.GetString(page.Bytes);
     }
 
     public void Dispose() => measurer.Dispose();

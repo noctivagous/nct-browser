@@ -10,7 +10,9 @@
                    Text="https://example.com" Completed="OnGo" />
             <Button Grid.Column="1" Text="Go" Clicked="OnGo" />
         </Grid>
-        <skia:SKCanvasView x:Name="Surface" Grid.Row="1" PaintSurface="OnPaintSurface" />
+        <ScrollView x:Name="Scroller" Grid.Row="1" HorizontalScrollBarVisibility="Never">
+            <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" />
+        </ScrollView>
         <Label x:Name="StatusLabel" Grid.Row="2" Padding="8,4" FontSize="12" Text="Ready" />
     </Grid>
 </ContentPage>

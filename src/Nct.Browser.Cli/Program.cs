@@ -191,5 +191,25 @@ if (args[0] == "jsdom" && args.Length == 3)
     return 0;
 }
 
-Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script>]");
+if (args[0] == "runfile" && args.Length == 3)
+{
+    // A page from disk through the whole shell pipeline: parse, author styles,
+    // scripts, layout, paint.
+    var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    try
+    {
+        var importDiagnostics = await view.LoadBytesAsync(File.ReadAllBytes(args[1]));
+        var scriptDiagnostics = await view.RunScriptsAsync();
+        var png = view.RenderPng(1024);
+        File.WriteAllBytes(args[2], png);
+        Console.WriteLine($"runfile: {png.Length} bytes, {view.Layout!.Fragments.Count} fragments, height {(int)Math.Ceiling(view.Layout.ContentHeight)} -> {args[2]}");
+        foreach (var d in importDiagnostics.Take(5)) Console.WriteLine($"import: {d}");
+        foreach (var d in view.StyleDiagnostics.Take(5)) Console.WriteLine($"style: {d}");
+        foreach (var d in scriptDiagnostics.Take(5)) Console.WriteLine($"script: {d}");
+    }
+    catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
+    return 0;
+}
+
+Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script> | runfile <file.html> <file.png>]");
 return 1;

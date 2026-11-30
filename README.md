@@ -34,6 +34,6 @@ Early scaffolding. The managed document, selectors, cascade, and transactional
 import are implemented and checked in the engine. The Lexbor binding is real:
 `fetch`, `fetchdump`, `fetchrender` and `parsefile` in the CLI run live pages
 and files through the whole pipeline to a painted PNG. The JavaScriptCore
-binding is real for evaluation (no DOM bindings yet). Nothing
+binding is real, with DOM bindings (document/element wrappers) and page scripts executed on navigation. Nothing
 silently falls back to a different parser or script engine. See
 `docs/ARCHITECTURE.md`.
