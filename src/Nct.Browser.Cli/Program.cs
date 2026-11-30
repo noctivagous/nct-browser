@@ -211,5 +211,46 @@ if (args[0] == "runfile" && args.Length == 3)
     return 0;
 }
 
-Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script> | runfile <file.html> <file.png>]");
+if (args[0] == "runpage" && args.Length == 3)
+{
+    // A live page through the whole shell pipeline: fetch, styles, images,
+    // scripts, layout, paint.
+    if (!Uri.TryCreate(args[1], UriKind.Absolute, out var runUri)) { Console.WriteLine("runpage needs an absolute URL"); return 1; }
+    var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    try
+    {
+        var importDiagnostics = await view.NavigateAsync(runUri);
+        var scriptDiagnostics = await view.RunScriptsAsync();
+        var png = view.RenderPng(1024);
+        File.WriteAllBytes(args[2], png);
+        Console.WriteLine($"runpage: {png.Length} bytes, {view.Layout!.Fragments.Count} fragments, height {(int)Math.Ceiling(view.Layout.ContentHeight)} -> {args[2]}");
+        foreach (var d in importDiagnostics.Take(5)) Console.WriteLine($"import: {d}");
+        foreach (var d in view.StyleDiagnostics.Take(5)) Console.WriteLine($"style: {d}");
+        foreach (var d in view.ImageDiagnostics.Take(5)) Console.WriteLine($"image: {d}");
+        foreach (var d in scriptDiagnostics.Take(5)) Console.WriteLine($"script: {d}");
+    }
+    catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
+    return 0;
+}
+
+if (args[0] == "clickfile" && args.Length == 4)
+{
+    // Load a page, run its scripts, dispatch a click at layout coordinates,
+    // then print every text node so listener effects are visible.
+    var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    try
+    {
+        await view.LoadBytesAsync(File.ReadAllBytes(args[1]));
+        await view.RunScriptsAsync();
+        view.Relayout(1024);
+        var prevented = view.DispatchClick(double.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture), double.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture));
+        Console.WriteLine($"click dispatched; default prevented: {prevented}");
+        foreach (var node in view.Document!.Descendants(view.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Text))
+            Console.WriteLine($"text: \"{node.Text}\"");
+    }
+    catch (NotSupportedException ex) { Console.WriteLine(ex.Message); return 2; }
+    return 0;
+}
+
+Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script> | runfile <file.html> <file.png> | runpage <url> <file.png> | clickfile <file.html> <x> <y>]");
 return 1;

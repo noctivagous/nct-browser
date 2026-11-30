@@ -12,7 +12,7 @@ namespace Nct.Browser.Rendering;
 /// </summary>
 public static class FragmentPainter
 {
-    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string fontFamily = "Arial")
+    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string fontFamily = "Arial", Func<string, SKImage?>? images = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(styles);
@@ -21,7 +21,7 @@ public static class FragmentPainter
         using var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
         canvas.Clear(SKColors.White);
-        Paint(canvas, layout, styles, fontFamily);
+        Paint(canvas, layout, styles, fontFamily, images);
         using var image = SKImage.FromBitmap(bitmap);
         using var data = image.Encode(SKEncodedImageFormat.Png, 100);
         return data.ToArray();
@@ -29,7 +29,9 @@ public static class FragmentPainter
 
     /// <summary>Paints the fragments onto any canvas (a live view surface, or a
     /// bitmap for export). The caller owns clearing and scaling.</summary>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string fontFamily = "Arial")
+    /// <param name="images">Optional decoded-image lookup by source node id; a
+    /// box fragment with an image draws it into its content box (object-fit: fill).</param>
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string fontFamily = "Arial", Func<string, SKImage?>? images = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(layout);
@@ -52,6 +54,11 @@ public static class FragmentPainter
                     canvas.DrawRect(skRect, fill);
                 }
                 double borderWidth = BorderWidth(style);
+                if (fragment.SourceNodeId is { } imageNodeId && images?.Invoke(imageNodeId) is { } image)
+                {
+                    var content = fragment.ContentBox;
+                    canvas.DrawImage(image, new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
+                }
                 if (borderWidth > 0 && ParseColor(style?.Get("border-color")) is { } bc && bc.Alpha > 0)
                 {
                     using var borderPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = (float)borderWidth, Color = bc };

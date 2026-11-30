@@ -17,16 +17,20 @@ namespace Nct.Browser.Rendering;
 /// whole-document, matching the engine's contract: any document version
 /// change makes the cached layout stale.
 /// </summary>
-public sealed class BrowserPageView : IDisposable
+public sealed class BrowserPageView : IDisposable, IImageInfoProvider
 {
     private readonly BrowserSession session;
     private readonly PageFetcher fetcher = new();
     private readonly HarfBuzzTextMeasurer measurer = new();
     private List<CssStylesheet> authorSheets = [];
+    private readonly Dictionary<string, SKImage> images = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (double Width, double Height)> imageSizes = new(StringComparer.Ordinal);
+    private JavaScriptCoreEngine? jsEngine;
     private IReadOnlyDictionary<string, ComputedStyle>? styles;
     private LayoutResult? layout;
     private long laidOutVersion = -1;
     private double laidOutWidth;
+    private double laidOutHeight;
 
     public BrowserPageView(BrowserSession session) => this.session = session;
 
@@ -39,10 +43,10 @@ public sealed class BrowserPageView : IDisposable
 
     public async Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
     {
+        ResetPageState();
         var result = await session.NavigateAsync(uri, cancellationToken);
         await CollectAuthorStylesAsync(session.CurrentUri, cancellationToken);
-        styles = null;
-        layout = null;
+        await CollectImagesAsync(session.CurrentUri, cancellationToken);
         return result.Diagnostics;
     }
 
@@ -50,12 +54,51 @@ public sealed class BrowserPageView : IDisposable
     /// linked sheets and external scripts need a base URI and are diagnosed.</summary>
     public async Task<IReadOnlyList<string>> LoadBytesAsync(byte[] bytes, string? encodingOverride = null)
     {
+        ResetPageState();
         var result = session.LoadBytes(bytes, encodingOverride);
         await CollectAuthorStylesAsync(null, default);
-        styles = null;
-        layout = null;
+        await CollectImagesAsync(null, default);
         return result.Diagnostics;
     }
+
+    private void ResetPageState()
+    {
+        jsEngine?.Dispose();
+        jsEngine = null;
+        foreach (var image in images.Values) image.Dispose();
+        images.Clear();
+        imageSizes.Clear();
+        styles = null;
+        layout = null;
+    }
+
+    /// <summary>Diagnostics from the last image collection (failed fetches/decodes).</summary>
+    public List<string> ImageDiagnostics { get; } = [];
+
+    private async Task CollectImagesAsync(Uri? baseUri, CancellationToken cancellationToken)
+    {
+        ImageDiagnostics.Clear();
+        var document = Document;
+        if (document is null) return;
+        foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
+        {
+            if (!string.Equals(element.Name, "img", StringComparison.OrdinalIgnoreCase)) continue;
+            if (element.GetAttribute("src") is not { Length: > 0 } src) continue;
+            if (baseUri is null) { ImageDiagnostics.Add($"image not fetched (no base URI): {src}"); continue; }
+            try
+            {
+                var fetched = await fetcher.FetchAsync(new Uri(baseUri, src), cancellationToken);
+                var image = SKImage.FromEncodedData(fetched.Bytes);
+                if (image is null) { ImageDiagnostics.Add($"image did not decode: {src}"); continue; }
+                images[element.Id] = image;
+                imageSizes[element.Id] = (image.Width, image.Height);
+            }
+            catch (Exception ex) { ImageDiagnostics.Add($"image fetch failed ({src}): {ex.Message}"); }
+        }
+    }
+
+    public (double Width, double Height)? GetIntrinsicSize(string sourceNodeId) =>
+        imageSizes.TryGetValue(sourceNodeId, out var size) ? size : null;
 
     private async Task CollectAuthorStylesAsync(Uri? baseUri, CancellationToken cancellationToken)
     {
@@ -106,7 +149,8 @@ public sealed class BrowserPageView : IDisposable
             .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "script", StringComparison.OrdinalIgnoreCase))
             .ToArray();
         if (scripts.Length == 0) return diagnostics;
-        using var engine = new JavaScriptCoreEngine();
+        jsEngine ??= new JavaScriptCoreEngine();
+        var engine = jsEngine;
         engine.BindDocument(document);
         int index = 0;
         foreach (var script in scripts)
@@ -127,21 +171,35 @@ public sealed class BrowserPageView : IDisposable
         return diagnostics;
     }
 
-    /// <summary>Runs the pipeline if the document or width changed since the last
-    /// layout. Returns the current layout, or null when no page is loaded.</summary>
-    public LayoutResult? Relayout(double viewportWidth)
+    /// <summary>Runs the pipeline if the document, width or height changed since
+    /// the last layout. Returns the current layout, or null when no page is loaded.</summary>
+    public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
     {
         var document = Document;
         if (document is null) return null;
-        if (layout is not null && laidOutVersion == document.Version && Math.Abs(laidOutWidth - viewportWidth) < 0.5) return layout;
+        if (layout is not null && laidOutVersion == document.Version && Math.Abs(laidOutWidth - viewportWidth) < 0.5 && Math.Abs(laidOutHeight - viewportHeight) < 0.5) return layout;
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(authorSheets);
-        styles = Cascade.Compute(document, sheets);
-        var boxes = BoxGeneration.Generate(document, styles);
+        styles = Cascade.Compute(document, sheets, new CssMediaContext(viewportWidth, viewportHeight));
+        var boxes = BoxGeneration.Generate(document, styles, this);
         layout = DocumentLayout.Layout(boxes, styles, viewportWidth, measurer);
         laidOutVersion = document.Version;
         laidOutWidth = viewportWidth;
+        laidOutHeight = viewportHeight;
         return layout;
+    }
+
+    /// <summary>Dispatches a click at a layout point: hit-tests, fires the
+    /// listeners (bubbling) through the persistent script engine, and returns
+    /// true when a listener prevented the default action.</summary>
+    public bool DispatchClick(double x, double y)
+    {
+        var document = Document;
+        if (layout is null || document is null || jsEngine is null) return false;
+        var fragment = layout.HitTest(x, y);
+        if (fragment?.SourceNodeId is not { } nodeId) return false;
+        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
+        return node is not null && jsEngine.DispatchClick(node);
     }
 
     /// <summary>Paints at the given viewport width, relayouting first if needed.</summary>
@@ -150,14 +208,14 @@ public sealed class BrowserPageView : IDisposable
         ArgumentNullException.ThrowIfNull(canvas);
         canvas.Clear(SKColors.White);
         if (Relayout(viewportWidth) is { } current && styles is not null)
-            FragmentPainter.Paint(canvas, current, styles);
+            FragmentPainter.Paint(canvas, current, styles, images: nodeId => images.TryGetValue(nodeId, out var image) ? image : null);
     }
 
     /// <summary>Renders the current page to a PNG at the given width (export/tests).</summary>
     public byte[] RenderPng(double viewportWidth)
     {
         var current = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
-        return FragmentPainter.RenderPng(current, styles!, viewportWidth);
+        return FragmentPainter.RenderPng(current, styles!, viewportWidth, images: nodeId => images.TryGetValue(nodeId, out var image) ? image : null);
     }
 
     /// <summary>If the point hits a fragment whose node is inside an anchor with
@@ -198,5 +256,11 @@ public sealed class BrowserPageView : IDisposable
         return Encoding.UTF8.GetString(page.Bytes);
     }
 
-    public void Dispose() => measurer.Dispose();
+    public void Dispose()
+    {
+        jsEngine?.Dispose();
+        foreach (var image in images.Values) image.Dispose();
+        images.Clear();
+        measurer.Dispose();
+    }
 }

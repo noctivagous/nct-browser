@@ -25,6 +25,11 @@ internal sealed class DomBindings : IDisposable
     private readonly IntPtr context;
     private readonly BrowserDocument document;
     private readonly Dictionary<string, IntPtr> wrappers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, BrowserDocument.Node> seenNodes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IntPtr> classLists = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, List<IntPtr>>> listeners = new(StringComparer.Ordinal);
+    private IntPtr classListClass;
+    private IntPtr eventClass;
     private readonly List<IntPtr> allocations = [];
 
     // Native callback delegates, rooted for the process lifetime: JSC calls
@@ -43,6 +48,22 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callGetElementById = CallGetElementById;
     private static readonly CallAsFunctionCallback callCreateElement = CallCreateElement;
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
+    private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
+    private static readonly CallAsFunctionCallback callQuerySelectorAll = CallQuerySelectorAll;
+    private static readonly GetPropertyCallback getParentElement = GetParentElement;
+    private static readonly GetPropertyCallback getChildren = GetChildren;
+    private static readonly GetPropertyCallback getClassList = GetClassList;
+    private static readonly CallAsFunctionCallback callAddEventListener = CallAddEventListener;
+    private static readonly CallAsFunctionCallback callRemoveEventListener = CallRemoveEventListener;
+    private static readonly CallAsFunctionCallback callClassListAdd = CallClassListAdd;
+    private static readonly CallAsFunctionCallback callClassListRemove = CallClassListRemove;
+    private static readonly CallAsFunctionCallback callClassListContains = CallClassListContains;
+    private static readonly CallAsFunctionCallback callClassListToggle = CallClassListToggle;
+    private static readonly GetPropertyCallback getEventType = GetEventType;
+    private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
+    private static readonly GetPropertyCallback getEventCurrentTarget = GetEventCurrentTarget;
+    private static readonly CallAsFunctionCallback callPreventDefault = CallPreventDefault;
+    private static readonly CallAsFunctionCallback callStopPropagation = CallStopPropagation;
     private IntPtr elementClass;
     private IntPtr documentClass;
     private bool disposed;
@@ -53,6 +74,8 @@ internal sealed class DomBindings : IDisposable
         this.document = document;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
+        classListClass = CreateClass("NctClassList", [], ClassListFunctions());
+        eventClass = CreateClass("NctEvent", EventValues(), EventFunctions());
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
         var global = JSContextGetGlobalObject(context);
         var name = JSStringCreateWithUTF8CString("document");
@@ -70,6 +93,7 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr MakeWrapper(IntPtr jsClass, BrowserDocument.Node node)
     {
+        seenNodes[node.Id] = node;
         if (wrappers.TryGetValue(node.Id, out var cached)) return cached;
         var handle = GCHandle.Alloc(new Target(this, node));
         var obj = JSObjectMake(context, jsClass, GCHandle.ToIntPtr(handle));
@@ -163,7 +187,10 @@ internal sealed class DomBindings : IDisposable
     [
         ("tagName", getTagName, null, 2),
         ("id", getId, setId, 0),
-        ("textContent", getTextContent, setTextContent, 0)
+        ("textContent", getTextContent, setTextContent, 0),
+        ("parentElement", getParentElement, null, 2),
+        ("children", getChildren, null, 2),
+        ("classList", getClassList, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
@@ -171,7 +198,11 @@ internal sealed class DomBindings : IDisposable
         ("getAttribute", callGetAttribute, 0),
         ("setAttribute", callSetAttribute, 0),
         ("appendChild", callAppendChild, 0),
-        ("remove", callRemove, 0)
+        ("remove", callRemove, 0),
+        ("querySelector", callQuerySelector, 0),
+        ("querySelectorAll", callQuerySelectorAll, 0),
+        ("addEventListener", callAddEventListener, 0),
+        ("removeEventListener", callRemoveEventListener, 0)
     ];
 
     private static IntPtr GetTagName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -280,7 +311,11 @@ internal sealed class DomBindings : IDisposable
     private (string, CallAsFunctionCallback, uint)[] DocumentFunctions() =>
     [
         ("getElementById", callGetElementById, 0),
-        ("createElement", callCreateElement, 0)
+        ("createElement", callCreateElement, 0),
+        ("querySelector", callQuerySelector, 0),
+        ("querySelectorAll", callQuerySelectorAll, 0),
+        ("addEventListener", callAddEventListener, 0),
+        ("removeEventListener", callRemoveEventListener, 0)
     ];
 
     private static IntPtr GetDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -319,6 +354,295 @@ internal sealed class DomBindings : IDisposable
         BrowserDocument.Node? created = null;
         Guard(ctx, ref exception, () => created = target.Bindings.document.CreateElement(ToManagedString(ctx, ReadArg(arguments, 0))));
         return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(created);
+    }
+
+
+    // ---- selectors, relatives, classList --------------------------------------
+
+    private IntPtr WrapNode(BrowserDocument.Node node) =>
+        ReferenceEquals(node, document.DocumentNode) && wrappers.TryGetValue(node.Id, out var doc) ? doc : WrapElement(node);
+
+    private static BrowserDocument.Node? ScopeOf(IntPtr thisObject) => TargetOf(thisObject)?.Node;
+
+    private static IntPtr CallQuerySelector(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? found = null;
+        Guard(ctx, ref exception, () =>
+        {
+            var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
+            found = selector.QueryAll(target.Bindings.document, target.Node).FirstOrDefault();
+        });
+        return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(found);
+    }
+
+    private static IntPtr CallQuerySelectorAll(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        IReadOnlyList<BrowserDocument.Node> found = [];
+        Guard(ctx, ref exception, () =>
+        {
+            var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
+            found = selector.QueryAll(target.Bindings.document, target.Node);
+        });
+        return target.Bindings.MakeArray(found.Select(n => target.Bindings.WrapNode(n)).ToArray());
+    }
+
+    private IntPtr MakeArray(IntPtr[] items)
+    {
+        if (items.Length == 0) return JSObjectMakeArray(context, 0, IntPtr.Zero, out _);
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * items.Length);
+        try
+        {
+            Marshal.Copy(items, 0, buffer, items.Length);
+            return JSObjectMakeArray(context, (nuint)items.Length, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static IntPtr GetParentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target?.Node.Parent is { Kind: BrowserNodeKind.Element } parent) return target.Bindings.WrapNode(parent);
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetChildren(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var elements = target.Node.Children.Where(c => c.Kind == BrowserNodeKind.Element).Select(c => target.Bindings.WrapNode(c)).ToArray();
+        return target.Bindings.MakeArray(elements);
+    }
+
+    private sealed class ClassListTarget(Target element) { public Target Element = element; }
+
+    private static ClassListTarget? ClassListTargetOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (ClassListTarget)GCHandle.FromIntPtr(priv).Target!;
+    }
+
+    private static IntPtr GetClassList(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var bindings = target.Bindings;
+        if (bindings.classLists.TryGetValue(target.Node.Id, out var cached)) return cached;
+        var handle = GCHandle.Alloc(new ClassListTarget(target));
+        var list = JSObjectMake(ctx, bindings.classListClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(ctx, list);
+        bindings.classLists[target.Node.Id] = list;
+        return list;
+    }
+
+    private (string, CallAsFunctionCallback, uint)[] ClassListFunctions() =>
+    [
+        ("add", callClassListAdd, 0),
+        ("remove", callClassListRemove, 0),
+        ("contains", callClassListContains, 0),
+        ("toggle", callClassListToggle, 0)
+    ];
+
+    private static List<string> ClassesOf(BrowserDocument.Node node) =>
+        (node.GetAttribute("class") ?? "").Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).ToList();
+
+    private static void SetClasses(DomBindings bindings, BrowserDocument.Node node, List<string> classes)
+    {
+        if (classes.Count == 0) bindings.document.RemoveAttribute(node, "class");
+        else bindings.document.SetAttribute(node, "class", string.Join(" ", classes));
+    }
+
+    private static IntPtr CallClassListAdd(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = ClassListTargetOf(thisObject);
+        if (target is not null && count >= 1) Guard(ctx, ref exception, () =>
+        {
+            var classes = ClassesOf(target.Element.Node);
+            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (!classes.Contains(name)) { classes.Add(name); SetClasses(target.Element.Bindings, target.Element.Node, classes); }
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallClassListRemove(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = ClassListTargetOf(thisObject);
+        if (target is not null && count >= 1) Guard(ctx, ref exception, () =>
+        {
+            var classes = ClassesOf(target.Element.Node);
+            if (classes.Remove(ToManagedString(ctx, ReadArg(arguments, 0)))) SetClasses(target.Element.Bindings, target.Element.Node, classes);
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallClassListContains(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = ClassListTargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, ClassesOf(target.Element.Node).Contains(ToManagedString(ctx, ReadArg(arguments, 0))));
+    }
+
+    private static IntPtr CallClassListToggle(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = ClassListTargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeBoolean(ctx, false);
+        bool present = false;
+        Guard(ctx, ref exception, () =>
+        {
+            var classes = ClassesOf(target.Element.Node);
+            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (classes.Remove(name)) present = false;
+            else { classes.Add(name); present = true; }
+            SetClasses(target.Element.Bindings, target.Element.Node, classes);
+        });
+        return JSValueMakeBoolean(ctx, present);
+    }
+
+    // ---- events -----------------------------------------------------------------
+
+    private sealed class EventState
+    {
+        public DomBindings? Bindings;
+        public string Type = "";
+        public BrowserDocument.Node? TargetNode;
+        public BrowserDocument.Node? CurrentNode;
+        public bool Prevented;
+        public bool Stopped;
+    }
+
+    private static EventState? EventStateOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (EventState)GCHandle.FromIntPtr(priv).Target!;
+    }
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] EventValues() =>
+    [
+        ("type", getEventType, null, 2),
+        ("target", getEventTarget, null, 2),
+        ("currentTarget", getEventCurrentTarget, null, 2)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] EventFunctions() =>
+    [
+        ("preventDefault", callPreventDefault, 0),
+        ("stopPropagation", callStopPropagation, 0)
+    ];
+
+    private static IntPtr GetEventType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, EventStateOf(obj)?.Type ?? "");
+    }
+
+    private static IntPtr GetEventTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        if (state?.TargetNode is null) return JSValueMakeNull(ctx);
+        // The bindings instance is reachable through any wrapper's target; event
+        // objects are only created by DispatchEvent, which stores it on the state.
+        return state.Bindings!.WrapNode(state.TargetNode);
+    }
+
+    private static IntPtr GetEventCurrentTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        if (state?.CurrentNode is null) return JSValueMakeNull(ctx);
+        return state.Bindings!.WrapNode(state.CurrentNode);
+    }
+
+    private static IntPtr CallPreventDefault(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (EventStateOf(thisObject) is { } state) state.Prevented = true;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallStopPropagation(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (EventStateOf(thisObject) is { } state) state.Stopped = true;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAddEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && count >= 2)
+            target.Bindings.AddListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRemoveEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && count >= 2)
+            target.Bindings.RemoveListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void AddListener(string nodeId, string type, IntPtr function)
+    {
+        if (!listeners.TryGetValue(nodeId, out var byType)) listeners[nodeId] = byType = new(StringComparer.Ordinal);
+        if (!byType.TryGetValue(type, out var list)) byType[type] = list = [];
+        if (list.Contains(function)) return;
+        JSValueProtect(context, function);
+        list.Add(function);
+    }
+
+    private void RemoveListener(string nodeId, string type, IntPtr function)
+    {
+        if (listeners.TryGetValue(nodeId, out var byType) && byType.TryGetValue(type, out var list) && list.Remove(function))
+            JSValueUnprotect(context, function);
+    }
+
+    /// <summary>Dispatches a bubbling event from the target up through its
+    /// ancestors (document last). Returns true when a listener called
+    /// preventDefault. Listener exceptions are collected into DispatchErrors.</summary>
+    public List<string> DispatchErrors { get; } = [];
+
+    internal bool DispatchEvent(BrowserDocument.Node target, string type)
+    {
+        var state = new EventState { Type = type, TargetNode = target, Bindings = this };
+        var handle = GCHandle.Alloc(state);
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, eventObject);
+            for (var current = target; current is not null; current = current.Parent)
+            {
+                state.CurrentNode = current;
+                if (listeners.TryGetValue(current.Id, out var byType) && byType.TryGetValue(type, out var list))
+                {
+                    foreach (var function in list.ToArray())
+                    {
+                        JSObjectCallAsFunction(context, function, WrapNode(current), 1, args, out var ex);
+                        if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                        if (state.Stopped) break;
+                    }
+                }
+                if (state.Stopped) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
+        return state.Prevented;
     }
 
     // ---- helpers ----------------------------------------------------------------
@@ -363,8 +687,14 @@ internal sealed class DomBindings : IDisposable
         disposed = true;
         foreach (var obj in wrappers.Values) JSValueUnprotect(context, obj);
         wrappers.Clear();
+        foreach (var obj in classLists.Values) JSValueUnprotect(context, obj);
+        classLists.Clear();
+        foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var fn in list) JSValueUnprotect(context, fn);
+        listeners.Clear();
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
+        if (classListClass != IntPtr.Zero) JSClassRelease(classListClass);
+        if (eventClass != IntPtr.Zero) JSClassRelease(eventClass);
         // GCHandles are freed by OnFinalize as wrappers are collected after
         // the unprotect above; freeing them here too would double-free.
         foreach (var ptr in allocations) Marshal.FreeHGlobal(ptr);
@@ -409,6 +739,9 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueToStringCopy(IntPtr ctx, IntPtr value, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeString(IntPtr ctx, IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeBoolean(IntPtr ctx, bool value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArray(IntPtr ctx, nuint argumentCount, IntPtr arguments, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsFunction(IntPtr ctx, IntPtr obj, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNull(IntPtr ctx);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeUndefined(IntPtr ctx);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueProtect(IntPtr ctx, IntPtr value);

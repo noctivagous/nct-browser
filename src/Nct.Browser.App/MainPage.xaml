@@ -5,10 +5,12 @@
              x:Class="Nct.Browser.App.MainPage"
              Title="NCT Browser">
     <Grid RowDefinitions="Auto,*,Auto">
-        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Padding="8" ColumnSpacing="8">
-            <Entry x:Name="UrlEntry" Grid.Column="0" Placeholder="https://example.com"
+        <Grid Grid.Row="0" ColumnDefinitions="Auto,Auto,*,Auto" Padding="8" ColumnSpacing="8">
+            <Button x:Name="BackButton" Grid.Column="0" Text="&#x2190;" Clicked="OnBack" IsEnabled="False" />
+            <Button x:Name="ForwardButton" Grid.Column="1" Text="&#x2192;" Clicked="OnForward" IsEnabled="False" />
+            <Entry x:Name="UrlEntry" Grid.Column="2" Placeholder="https://example.com"
                    Text="https://example.com" Completed="OnGo" />
-            <Button Grid.Column="1" Text="Go" Clicked="OnGo" />
+            <Button Grid.Column="3" Text="Go" Clicked="OnGo" />
         </Grid>
         <ScrollView x:Name="Scroller" Grid.Row="1" HorizontalScrollBarVisibility="Never">
             <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" />

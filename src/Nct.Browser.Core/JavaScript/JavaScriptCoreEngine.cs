@@ -46,6 +46,24 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    /// <summary>Dispatches a bubbling click event from the given node through the
+    /// DOM bindings. Returns true when a listener called preventDefault.</summary>
+    public bool DispatchClick(BrowserDocument.Node target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.DispatchEvent(target, "click") ?? false;
+        }
+    }
+
+    /// <summary>Errors thrown by event listeners during dispatch (diagnostics).</summary>
+    public IReadOnlyList<string> DispatchErrors
+    {
+        get { lock (gate) { return dom?.DispatchErrors.ToArray() ?? []; } }
+    }
+
     public JavaScriptCoreEngine()
     {
         if (!IsAvailable)
