@@ -33,6 +33,20 @@ Navigation is generation-checked: a fetch that resolves after a newer
 navigation has started is discarded rather than published
 (`BrowserSession` in `Nct.Browser.Core`).
 
+## Debug system
+
+The browser carries its own debug system, built along the way rather than
+bolted on: a categorised debug log in Core (`BrowserDebugLog`, ring buffer
++ file), a debug window in the shell (State / DOM / Fragments / Styles /
+Diagnostics / Log / Render tabs over the live page, plus in-page eval), and
+an HTTP debug server in the app process (127.0.0.1:8797) exposing the same
+collectors plus navigate/eval/click drivers — so an operator or an agent
+can query and drive the actual open app, not a re-run of its pipeline. It
+found its first bug immediately: the shell's paint surface had no initial
+height inside its ScrollView, so the paint handler never fired and loaded
+pages showed blank; the log's paint entries (and their absence) are what
+separate "pipeline broken" from "surface never painted".
+
 ## Decisions
 
 - JavaScript: JavaScriptCore from the WinCairo port, behind `IJsEngine` from

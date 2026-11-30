@@ -1,0 +1,160 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Nct.Browser.Core.Debug;
+
+namespace Nct.Browser.App;
+
+/// <summary>
+/// The agent-facing debug server inside the browser: an HTTP listener on
+/// 127.0.0.1:8797 that answers questions about the ACTUAL OPEN APP — its live
+/// document, layout, paint surface and log — and can drive it (navigate,
+/// click, evaluate script, render its own screenshot). Everything reads the
+/// shell's live BrowserPageView through DebugBridge, marshalled onto the UI
+/// thread. Endpoints:
+///   GET  /health            liveness + pid
+///   GET  /state             state summary as JSON
+///   GET  /dom               the live DOM tree, indented text
+///   GET  /fragments         the live fragment list
+///   GET  /styles            computed styles per element
+///   GET  /diagnostics       every diagnostic list
+///   GET  /log               the debug log tail
+///   GET  /screenshot.png    the page as the pipeline renders it (?w=width)
+///   POST /navigate?url=     navigate the shell
+///   POST /eval              body = script; runs in the page, returns result
+///   POST /click?x=&y=       dispatch a click at layout coordinates
+///   POST /log/clear         clear the debug log
+/// </summary>
+public static class DebugServer
+{
+    public const string Prefix = "http://127.0.0.1:8797/";
+    private static bool started;
+
+    public static void Start()
+    {
+        if (started) return;
+        started = true;
+        _ = Task.Run(RunAsync);
+    }
+
+    private static async Task RunAsync()
+    {
+        HttpListener listener;
+        try
+        {
+            listener = new HttpListener();
+            listener.Prefixes.Add(Prefix);
+            listener.Start();
+        }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.LogException("debug-server", ex);
+            return;
+        }
+        BrowserDebugLog.Log("debug-server", $"listening on {Prefix}");
+        while (true)
+        {
+            HttpListenerContext context;
+            try { context = await listener.GetContextAsync(); }
+            catch { return; }
+            _ = Task.Run(() => HandleAsync(context));
+        }
+    }
+
+    private static async Task HandleAsync(HttpListenerContext context)
+    {
+        var request = context.Request;
+        var path = request.Url?.AbsolutePath ?? "/";
+        var method = request.HttpMethod;
+        try
+        {
+            switch (path)
+            {
+                case "/health":
+                    await WriteJsonAsync(context, new { ok = true, app = "Nct.Browser", pid = Environment.ProcessId });
+                    break;
+                case "/state":
+                    var state = await OnUiAsync(() => DebugInfo.StateText(DebugBridge.Current.View));
+                    await WriteTextAsync(context, state);
+                    break;
+                case "/dom":
+                    await WriteTextAsync(context, await OnUiAsync(() => DebugInfo.DomDump(DebugBridge.Current.View)));
+                    break;
+                case "/fragments":
+                    await WriteTextAsync(context, await OnUiAsync(() => DebugInfo.FragmentDump(DebugBridge.Current.View)));
+                    break;
+                case "/styles":
+                    await WriteTextAsync(context, await OnUiAsync(() => DebugInfo.StylesDump(DebugBridge.Current.View)));
+                    break;
+                case "/diagnostics":
+                    await WriteTextAsync(context, await OnUiAsync(() => DebugInfo.DiagnosticsText(DebugBridge.Current.View)));
+                    break;
+                case "/log":
+                    await WriteTextAsync(context, DebugInfo.LogText());
+                    break;
+                case "/screenshot.png":
+                    var width = double.TryParse(request.QueryString["w"], out var w) && w > 0 ? w : 0;
+                    var png = await OnUiAsync(() =>
+                    {
+                        var view = DebugBridge.Current.View ?? throw new InvalidOperationException("no page view");
+                        return view.RenderPng(width > 0 ? width : Math.Max(320, view.LastViewportWidth));
+                    });
+                    await WriteBytesAsync(context, png, "image/png");
+                    break;
+                case "/navigate":
+                    var url = request.QueryString["url"] ?? throw new ArgumentException("url query parameter required");
+                    if (DebugBridge.Current.Navigate is not { } navigate) throw new InvalidOperationException("shell not registered");
+                    await MainThread.InvokeOnMainThreadAsync(() => navigate(new Uri(url)));
+                    await WriteJsonAsync(context, new { ok = true, url });
+                    break;
+                case "/eval":
+                    string script;
+                    using (var reader = new StreamReader(request.InputStream, Encoding.UTF8)) script = await reader.ReadToEndAsync();
+                    var result = await OnUiAsync(() => DebugBridge.Current.View?.Evaluate(script));
+                    await WriteJsonAsync(context, new { ok = true, result = result?.ToString(), type = result?.GetType().Name });
+                    break;
+                case "/click":
+                    var x = double.Parse(request.QueryString["x"] ?? "0");
+                    var y = double.Parse(request.QueryString["y"] ?? "0");
+                    var prevented = await OnUiAsync(() => DebugBridge.Current.View?.DispatchClick(x, y) ?? false);
+                    await WriteJsonAsync(context, new { ok = true, defaultPrevented = prevented });
+                    break;
+                case "/log/clear":
+                    BrowserDebugLog.Clear();
+                    await WriteJsonAsync(context, new { ok = true });
+                    break;
+                default:
+                    context.Response.StatusCode = 404;
+                    await WriteTextAsync(context, "unknown endpoint");
+                    break;
+            }
+            BrowserDebugLog.Log("debug-server", $"{method} {path} ok");
+        }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.LogException("debug-server", ex);
+            try
+            {
+                context.Response.StatusCode = 500;
+                await WriteJsonAsync(context, new { ok = false, error = $"{ex.GetType().Name}: {ex.Message}" });
+            }
+            catch { }
+        }
+    }
+
+    private static Task<T> OnUiAsync<T>(Func<T> action) => MainThread.InvokeOnMainThreadAsync(action);
+
+    private static async Task WriteTextAsync(HttpListenerContext context, string text) =>
+        await WriteBytesAsync(context, Encoding.UTF8.GetBytes(text), "text/plain; charset=utf-8");
+
+    private static async Task WriteJsonAsync(HttpListenerContext context, object value) =>
+        await WriteBytesAsync(context, JsonSerializer.SerializeToUtf8Bytes(value), "application/json");
+
+    private static async Task WriteBytesAsync(HttpListenerContext context, byte[] bytes, string contentType)
+    {
+        context.Response.ContentType = contentType;
+        context.Response.ContentLength64 = bytes.Length;
+        await context.Response.OutputStream.WriteAsync(bytes);
+        context.Response.Close();
+    }
+}

@@ -1,3 +1,5 @@
+using Nct.Browser.Core.Debug;
+
 namespace Nct.Browser.App;
 
 public partial class App : Application
@@ -5,6 +7,8 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
+        BrowserDebugLog.Log("app", $"NCT Browser starting; log at {BrowserDebugLog.FilePath}");
+        DebugServer.Start();
     }
 
     protected override Window CreateWindow(IActivationState? activationState) =>

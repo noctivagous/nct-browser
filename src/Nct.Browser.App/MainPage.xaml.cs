@@ -1,4 +1,5 @@
 using Nct.Browser.Core;
+using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.Lexbor;
 using Nct.Browser.Rendering;
 using SkiaSharp.Views.Maui;
@@ -22,6 +23,8 @@ public partial class MainPage : ContentPage
     private readonly List<Uri> history = [];
     private int historyIndex = -1;
     private double appliedContentHeight = -1;
+    private bool autoLoaded;
+    private double lastPaintWidth, lastPaintHeight;
 
     public MainPage()
     {
@@ -30,6 +33,43 @@ public partial class MainPage : ContentPage
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
         Surface.GestureRecognizers.Add(tap);
+        DebugBridge.Current.View = view;
+        DebugBridge.Current.Navigate = uri => NavigateToAsync(uri, push: true);
+        DebugBridge.Current.SurfaceSize = () => (lastPaintWidth, lastPaintHeight);
+        BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
+    }
+
+    protected override void OnAppearing()
+    {
+        base.OnAppearing();
+        if (autoLoaded) return;
+        autoLoaded = true;
+        var text = UrlEntry.Text?.Trim();
+        if (!string.IsNullOrEmpty(text) && Uri.TryCreate(text, UriKind.Absolute, out var uri))
+        {
+            BrowserDebugLog.Log("shell", $"auto-loading start page {uri}");
+            _ = NavigateToAsync(uri, push: true);
+        }
+    }
+
+    private void SetStatus(string text)
+    {
+        StatusLabel.Text = text;
+        DebugBridge.Current.StatusText = text;
+    }
+
+    private void OnDebug(object? sender, EventArgs e)
+    {
+        if (DebugBridge.Current.DebugWindow is { } existing)
+        {
+            Application.Current?.ActivateWindow(existing);
+            return;
+        }
+        var window = new Window(new DebugPage()) { Title = "NCT Browser — Debug", Width = 900, Height = 700 };
+        window.Destroying += (_, _) => DebugBridge.Current.DebugWindow = null;
+        DebugBridge.Current.DebugWindow = window;
+        Application.Current?.OpenWindow(window);
+        BrowserDebugLog.Log("shell", "debug window opened");
     }
 
     private static double Density
@@ -66,13 +106,13 @@ public partial class MainPage : ContentPage
 
     private async Task NavigateToAsync(Uri uri, bool push)
     {
-        StatusLabel.Text = $"Loading {uri}…";
+        SetStatus($"Loading {uri}…");
         try
         {
             var diagnostics = await view.NavigateAsync(uri);
             var scriptDiagnostics = await view.RunScriptsAsync();
             var notes = diagnostics.Count + view.StyleDiagnostics.Count + view.ImageDiagnostics.Count + scriptDiagnostics.Count;
-            StatusLabel.Text = notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}";
+            SetStatus(notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}");
             if (view.CurrentUri is { } finalUri)
             {
                 UrlEntry.Text = finalUri.ToString();
@@ -86,27 +126,41 @@ public partial class MainPage : ContentPage
         }
         catch (Exception ex)
         {
-            StatusLabel.Text = $"Failed: {ex.Message}";
+            SetStatus($"Failed: {ex.Message}");
+            BrowserDebugLog.LogException("shell", ex);
         }
         BackButton.IsEnabled = historyIndex > 0;
         ForwardButton.IsEnabled = historyIndex < history.Count - 1;
         appliedContentHeight = -1;
         await Scroller.ScrollToAsync(0, 0, false);
+        BrowserDebugLog.Log("shell", $"navigation settled; invalidating surface (heightRequest={Surface.HeightRequest})");
         Surface.InvalidateSurface();
     }
 
     private void OnPaintSurface(object? sender, SKPaintSurfaceEventArgs e)
     {
-        view.Paint(e.Surface.Canvas, e.Info.Width);
-        if (view.Layout is { } layout)
+        try
         {
-            StatusLabel.Text = $"{view.CurrentUri} — {layout.Fragments.Count} fragments, content height {(int)Math.Ceiling(layout.ContentHeight)}px";
-            var heightDips = Math.Ceiling(layout.ContentHeight / Density);
-            if (Math.Abs(heightDips - appliedContentHeight) > 1)
+            lastPaintWidth = e.Info.Width;
+            lastPaintHeight = e.Info.Height;
+            view.Paint(e.Surface.Canvas, e.Info.Width);
+            if (view.Layout is { } layout)
             {
-                appliedContentHeight = heightDips;
-                Surface.HeightRequest = heightDips;
+                SetStatus($"{view.CurrentUri} — {layout.Fragments.Count} fragments, content height {(int)Math.Ceiling(layout.ContentHeight)}px");
+                BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} dips {Surface.Width:F0}x{Surface.Height:F0} fragments={layout.Fragments.Count} contentHeight={layout.ContentHeight:F1}");
+                var heightDips = Math.Ceiling(layout.ContentHeight / Density);
+                if (Math.Abs(heightDips - appliedContentHeight) > 1)
+                {
+                    appliedContentHeight = heightDips;
+                    Surface.HeightRequest = heightDips;
+                }
             }
+            else BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} — no layout yet");
+        }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.LogException("paint", ex);
+            SetStatus($"Paint failed: {ex.Message}");
         }
     }
 

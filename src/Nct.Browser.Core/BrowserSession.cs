@@ -1,3 +1,4 @@
+using Nct.Browser.Core.Debug;
 using Nct.Layout.Browser;
 
 namespace Nct.Browser.Core;
@@ -16,10 +17,13 @@ public sealed class BrowserSession(IHtmlByteParser parser, PageFetcher? fetcher 
     public async Task<HtmlImportResult> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
     {
         var generation = ++Generation;
+        BrowserDebugLog.Log("nav", $"fetch {uri}");
         var page = await fetcher.FetchAsync(uri, cancellationToken);
         if (generation != Generation) throw new OperationCanceledException("Navigation was superseded by a newer one.");
         var result = Documents.Load(parser, page.Bytes, page.CharacterSet);
         CurrentUri = page.FinalUri;
+        BrowserDebugLog.Log("nav", $"loaded {page.FinalUri} status={page.StatusCode} bytes={page.Bytes.Length} charset={page.CharacterSet ?? "-"} diagnostics={result.Diagnostics.Count}");
+        foreach (var diagnostic in result.Diagnostics) BrowserDebugLog.Log("import", diagnostic);
         return result;
     }
 

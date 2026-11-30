@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="Nct.Browser.App.DebugPage"
+             Title="NCT Browser — Debug">
+    <Grid RowDefinitions="Auto,*,Auto" Padding="8" RowSpacing="8">
+        <HorizontalStackLayout Grid.Row="0" Spacing="6">
+            <Button x:Name="TabState" Text="State" Clicked="OnTab" />
+            <Button x:Name="TabDom" Text="DOM" Clicked="OnTab" />
+            <Button x:Name="TabFragments" Text="Fragments" Clicked="OnTab" />
+            <Button x:Name="TabStyles" Text="Styles" Clicked="OnTab" />
+            <Button x:Name="TabDiagnostics" Text="Diagnostics" Clicked="OnTab" />
+            <Button x:Name="TabLog" Text="Log" Clicked="OnTab" />
+            <Button x:Name="TabRender" Text="Render" Clicked="OnTab" />
+            <Button Text="Refresh" Clicked="OnRefresh" />
+        </HorizontalStackLayout>
+        <ScrollView x:Name="TextScroll" Grid.Row="1">
+            <Label x:Name="Content" FontFamily="Consolas" FontSize="12" />
+        </ScrollView>
+        <ScrollView x:Name="RenderScroll" Grid.Row="1" IsVisible="False">
+            <VerticalStackLayout Spacing="6">
+                <Label x:Name="RenderCaption" FontSize="12" />
+                <Image x:Name="RenderImage" HorizontalOptions="Start" />
+            </VerticalStackLayout>
+        </ScrollView>
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <Entry x:Name="EvalEntry" Grid.Column="0" Placeholder="JavaScript to run in the page (e.g. document.getElementById('x').textContent)" />
+            <Button Grid.Column="1" Text="Run in page" Clicked="OnEval" />
+        </Grid>
+    </Grid>
+</ContentPage>

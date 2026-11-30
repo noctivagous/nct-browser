@@ -1,5 +1,6 @@
 using System.Text;
 using Nct.Browser.Core;
+using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.JavaScript;
 using Nct.Layout.Browser;
 using SkiaSharp;
@@ -33,6 +34,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
     private double laidOutHeight;
 
     public BrowserPageView(BrowserSession session) => this.session = session;
+
+    /// <summary>The viewport of the most recent layout (0 until the first).</summary>
+    public double LastViewportWidth { get; private set; }
+    public double LastViewportHeight { get; private set; }
+
+    /// <summary>Author stylesheets collected for the current page (debug surface).</summary>
+    public int AuthorSheetCount => authorSheets.Count;
+
+    /// <summary>Images decoded for the current page (debug surface).</summary>
+    public int ImageCount => images.Count;
 
     public Uri? CurrentUri => session.CurrentUri;
     public BrowserDocument? Document => session.Documents.Current;
@@ -95,6 +106,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
             }
             catch (Exception ex) { ImageDiagnostics.Add($"image fetch failed ({src}): {ex.Message}"); }
         }
+        BrowserDebugLog.Log("image", $"collected {images.Count} image(s), {ImageDiagnostics.Count} diagnostic(s)");
+        foreach (var diagnostic in ImageDiagnostics) BrowserDebugLog.Log("image", diagnostic);
     }
 
     public (double Width, double Height)? GetIntrinsicSize(string sourceNodeId) =>
@@ -126,6 +139,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
             }
         }
         foreach (var sheet in authorSheets) StyleDiagnostics.AddRange(sheet.Diagnostics);
+        BrowserDebugLog.Log("style", $"collected {authorSheets.Count} author sheet(s), {authorSheets.Sum(sh => sh.Rules.Count)} rule(s), {StyleDiagnostics.Count} diagnostic(s)");
+        foreach (var diagnostic in StyleDiagnostics) BrowserDebugLog.Log("style", diagnostic);
     }
 
     /// <summary>
@@ -149,9 +164,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
             .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "script", StringComparison.OrdinalIgnoreCase))
             .ToArray();
         if (scripts.Length == 0) return diagnostics;
-        jsEngine ??= new JavaScriptCoreEngine();
-        var engine = jsEngine;
-        engine.BindDocument(document);
+        var engine = EnsureEngine(document);
+        BrowserDebugLog.Log("script", $"running {scripts.Length} script(s)");
         int index = 0;
         foreach (var script in scripts)
         {
@@ -166,9 +180,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
             else source = TextOf(script);
             if (string.IsNullOrWhiteSpace(source)) continue;
             try { engine.Evaluate(source); }
-            catch (JavaScriptException ex) { diagnostics.Add($"script {index}: {ex.Message}"); }
+            catch (JavaScriptException ex) { diagnostics.Add($"script {index}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {index} threw: {ex.Message}"); }
         }
         return diagnostics;
+    }
+
+    private JavaScriptCoreEngine EnsureEngine(BrowserDocument document)
+    {
+        if (jsEngine is null)
+        {
+            jsEngine = new JavaScriptCoreEngine();
+            BrowserDebugLog.Log("script", "JavaScriptCore engine created");
+        }
+        jsEngine.BindDocument(document);
+        return jsEngine;
+    }
+
+    /// <summary>Evaluates a script in the page's engine (debug tooling). Returns
+    /// the result's managed form, like IJsEngine.Evaluate.</summary>
+    public object? Evaluate(string script)
+    {
+        var document = Document ?? throw new InvalidOperationException("No page is loaded.");
+        if (!JavaScriptCoreEngine.IsAvailable) throw new NotSupportedException("JavaScriptCore is not present in this build.");
+        return EnsureEngine(document).Evaluate(script);
     }
 
     /// <summary>Runs the pipeline if the document, width or height changed since
@@ -186,6 +220,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
         laidOutVersion = document.Version;
         laidOutWidth = viewportWidth;
         laidOutHeight = viewportHeight;
+        LastViewportWidth = viewportWidth;
+        LastViewportHeight = viewportHeight;
+        BrowserDebugLog.Log("layout", $"viewport {viewportWidth}x{viewportHeight} docVersion={document.Version} fragments={layout.Fragments.Count} contentHeight={layout.ContentHeight:F1}");
+        foreach (var diagnostic in boxes.Diagnostics) BrowserDebugLog.Log("layout", $"box: {diagnostic}");
+        foreach (var diagnostic in layout.Diagnostics) BrowserDebugLog.Log("layout", diagnostic);
         return layout;
     }
 
