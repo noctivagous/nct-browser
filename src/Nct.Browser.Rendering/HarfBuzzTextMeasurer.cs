@@ -40,13 +40,13 @@ public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
     public TextMeasure Measure(string text, double fontSize, FontFace face)
     {
         var primary = FontResolver.Resolve(face);
-        var (ascent, _, height) = LineMetrics(primary, fontSize);
+        var (ascent, descent, height) = LineMetrics(primary, fontSize);
         double baseline = ascent;
-        if (string.IsNullOrEmpty(text)) return new(new Size(0, height), baseline);
+        if (string.IsNullOrEmpty(text)) return new(new Size(0, height), baseline, ascent + descent);
         double width = 0;
         foreach (var segment in FontFallback.SegmentText(text, face))
             width += FontFallback.ShapeWidth(segment.Text, segment.Typeface, fontSize);
-        return new(new Size(width, height), baseline);
+        return new(new Size(width, height), baseline, ascent + descent);
     }
 
     /// <summary>Shapers and typefaces live in process-lifetime caches; there

@@ -69,6 +69,18 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    /// <summary>Fires a lifecycle event at the window (DOMContentLoaded's
+    /// window step, load) through the DOM bindings.</summary>
+    public bool DispatchWindowEvent(string type)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.DispatchWindowEvent(type) ?? false;
+        }
+    }
+
     /// <summary>Dispatches a bubbling click event from the given node through the
     /// DOM bindings. Returns true when a listener called preventDefault.</summary>
     public bool DispatchClick(BrowserDocument.Node target)

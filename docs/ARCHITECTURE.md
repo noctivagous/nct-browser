@@ -850,8 +850,9 @@ positions. The line box follows the CSS model the fixtures pin
 down: a text item's height is its used line-height with the
 baseline at ascent plus half the leading (leading = used height −
 natural height, clamped into the box); every line also contains
-the block's strut, applied in the run's post-pass to lines that
-carry text; and the fragment rects reported for text and inline
+the block's strut, applied in the run's post-pass to every line
+(a line whose items are all hidden controls is not a line box at
+all); and the fragment rects reported for text and inline
 elements are the natural font box sitting on the line baseline —
 the item heights exist only to size the line box. line-height
 itself now computes in the cascade the way CSS specifies: a length
@@ -863,3 +864,36 @@ space (it is not ASCII whitespace in the tokenizer). Fixtures:
 text-parity.html, wrap-boundary.html, u3000-wrap.html and
 lh-inherit.html in tools/compare/testpages, plus the WPT line
 suite in tools/compare/testpages/wpt (8/8 wrap-identical).
+
+Inline fragment geometry (2026-12-01): the boxes reported for
+inline-level content follow the per-line model browsers use. An
+inline element's reported box is, for each line it takes part in,
+the horizontal extent of its parts on that line and vertically
+its own font's ascent+descent box on that line's baseline,
+extended by its own vertical padding and border — a taller child
+(a bigger font, an image, an inline-block) overflows the box
+instead of stretching it, and the element's line-height does not
+extend it. An inline-block aligns on the baseline of its last
+in-flow line box, whose baseline includes the strut even when the
+line's content is entirely edge-aligned (vertical-align: top /
+bottom items ride the line's edges when the baseline sinks, they
+do not sink with it); a baseline below a fixed-height box grows
+the line item, not the reported box. A <br> reports the
+zero-width font box of its own font on the baseline of the line
+it terminates, and an empty line it ends still takes the block
+strut's height (line-height: 0 on the br does not zero it).
+Form controls align on a host-supplied baseline — the control
+contract (ControlMetrics.Baseline, offset from the content-box
+top) carries the label/value text baseline for buttons, text
+inputs, selects, textareas and file inputs; controls without one
+fall back to the bottom edge, and hidden controls keep a
+zero-sized box for form submission but make no line. Shaping
+runs break at font and line-height changes, while the line
+records' fragments are words: character-contiguous pieces from
+different elements (a bold word and the punctuation after it)
+are grouped into one record fragment. Fixtures:
+inline-geometry.html (20 cases), br-lines.html, td-first-line.html
+and strut-ib.html in tools/compare/testpages; the Google homepage
+comparison stands at 30 within tolerance / 21 mismatched, the
+remainder being control sizing, table column/spacing distribution
+and the header cluster.

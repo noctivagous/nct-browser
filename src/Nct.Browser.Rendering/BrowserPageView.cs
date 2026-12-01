@@ -315,7 +315,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var state = GetOrCreateControlState(context, document, node, kind);
         state.FontSize = fontSize;
         state.Face = face;
-        double textHeight = measurer.Measure("Ag", fontSize, face).Size.Height;
+        var agMeasure = measurer.Measure("Ag", fontSize, face);
+        double textHeight = agMeasure.Size.Height;
+        // The baseline a control aligns on (offset from its content-box
+        // top): single-line text controls centre their text line in the
+        // content box, as browsers render them; a textarea's first line
+        // sits at the top. Controls without text return null and fall
+        // back to the bottom edge.
+        double CenteredBaseline(double contentHeight) => (contentHeight - agMeasure.FragmentHeight) / 2 + agMeasure.Baseline;
         double CharWidth()
         {
             double w = measurer.Measure("0", fontSize, face).Size.Width;
@@ -338,29 +345,35 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 double buttonWidth = measurer.Measure("Choose File", fontSize, face).Size.Width + 16;
                 string shown = state.FileName.Length > 0 ? state.FileName : "No file chosen";
-                return new ControlMetrics(buttonWidth + measurer.Measure(shown, fontSize, face).Size.Width + 12, textHeight + 11);
+                double h = textHeight + 11;
+                return new ControlMetrics(buttonWidth + measurer.Measure(shown, fontSize, face).Size.Width + 12, h, CenteredBaseline(h));
             }
             case ControlKind.ImageButton:
                 return context.ImageSizes.TryGetValue(sourceNodeId, out var imgSize)
                     ? new ControlMetrics(imgSize.Width, imgSize.Height)
                     : new ControlMetrics(24, 24);
             case ControlKind.TextInput:
-                return new ControlMetrics(AttrInt("size", 20) * CharWidth() + 10, textHeight + 9);
+            {
+                double h = textHeight + 9;
+                return new ControlMetrics(AttrInt("size", 20) * CharWidth() + 10, h, CenteredBaseline(h));
+            }
             case ControlKind.TextArea:
-                return new ControlMetrics(AttrInt("cols", 20) * CharWidth() + 10, AttrInt("rows", 2) * textHeight + 9);
+                return new ControlMetrics(AttrInt("cols", 20) * CharWidth() + 10, AttrInt("rows", 2) * textHeight + 9, agMeasure.Baseline);
             case ControlKind.Select:
             {
                 double widest = 0;
                 foreach (var option in SelectOptions(document, node))
                     widest = Math.Max(widest, measurer.Measure(option.Label, fontSize, face).Size.Width);
-                return new ControlMetrics(Math.Max(24, widest + 36), textHeight + 11);
+                double h = textHeight + 11;
+                return new ControlMetrics(Math.Max(24, widest + 36), h, CenteredBaseline(h));
             }
             default:
                 // Buttons: the content box is the label; the horizontal
                 // allowance is the UA button padding (1px 6px in Chrome's
                 // UA sheet), the border comes from CSS as usual.
                 double labelWidth = state.Label.Length > 0 ? measurer.Measure(state.Label, fontSize, face).Size.Width : 0;
-                return new ControlMetrics(Math.Max(24, labelWidth + 12), textHeight + 11);
+                double bh = textHeight + 11;
+                return new ControlMetrics(Math.Max(24, labelWidth + 12), bh, CenteredBaseline(bh));
         }
     }
 
@@ -1023,6 +1036,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         await CollectAuthorStylesAsync(context, context.Uri, cancellationToken);
         await CollectImagesAsync(context, context.Uri, cancellationToken);
         CollectSvgRoots(context);
+        // Lifecycle events, in the order pages expect them: the document's
+        // DOMContentLoaded (which also reaches window listeners as its
+        // final bubble step in this subset), then the window's load.
+        // Handlers mutate the document through the bindings, so the
+        // version moves and the next paint relayouts as usual.
+        try
+        {
+            engine.DispatchEvent(document.DocumentNode, "DOMContentLoaded");
+            engine.DispatchWindowEvent("DOMContentLoaded");
+            engine.DispatchWindowEvent("load");
+        }
+        catch (ObjectDisposedException) { diagnostics.Add("the page's script context was disposed during lifecycle events (page replaced)"); return diagnostics; }
         ScriptDiagnostics = diagnostics;
         return diagnostics;
     }

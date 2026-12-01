@@ -1,0 +1,54 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>inline geometry audit</title>
+<style>
+  body { font-family: Arial; font-size: 16px; margin: 0; }
+  div { width: 300px; }
+</style>
+<script>
+window.addEventListener('load', () => {
+  const B = (cls, build) => { const d = document.createElement('div'); d.className = cls; build(d); document.body.appendChild(d); };
+  const T = t => document.createTextNode(t);
+  const E = (tag, kids) => { const e = document.createElement(tag); for (const k of kids) e.appendChild(typeof k === 'string' ? T(k) : k); return e; };
+  // 1: text, br, text (box-level br between text nodes)
+  B('c1', d => { d.appendChild(T('Alpha')); d.appendChild(E('br', [])); d.appendChild(T('Beta')); });
+  // 2: leading br (empty first line)
+  B('c2', d => { d.appendChild(E('br', [])); d.appendChild(T('Second')); });
+  // 3: two consecutive brs
+  B('c3', d => { d.appendChild(T('One')); d.appendChild(E('br', [])); d.appendChild(E('br', [])); d.appendChild(T('Three')); });
+  // 4: br inside a span (inline segment path)
+  B('c4', d => { d.appendChild(E('span', ['In', E('br', []), 'Out'])); });
+  // 5: br under a small line-height on the container
+  B('c5', d => { d.style.lineHeight = '10px'; d.appendChild(T('Low')); d.appendChild(E('br', [])); d.appendChild(T('Line')); });
+  // 6: trailing br (empty last line)
+  B('c6', d => { d.appendChild(T('Trail')); d.appendChild(E('br', [])); });
+  // 7: inline-block beside text, taller than the text
+  B('c7', d => { const ib = E('span', ['IB']); ib.style.display = 'inline-block'; ib.style.width = '40px'; ib.style.height = '30px'; d.appendChild(T('a')); d.appendChild(ib); d.appendChild(T('b')); });
+  // 8: inline-block with margins
+  B('c8', d => { const ib = E('span', ['M']); ib.style.display = 'inline-block'; ib.style.width = '20px'; ib.style.height = '20px'; ib.style.margin = '5px 7px'; d.appendChild(T('a')); d.appendChild(ib); d.appendChild(T('b')); });
+  // 9: inline-block with vertical-align: top
+  B('c9', d => { const ib = E('span', ['T']); ib.style.display = 'inline-block'; ib.style.width = '20px'; ib.style.height = '30px'; ib.style.verticalAlign = 'top'; d.appendChild(T('a')); d.appendChild(ib); d.appendChild(T('b')); });
+  // 10: span wrapping across two lines (union box)
+  B('c10', d => { d.style.width = '120px'; d.appendChild(E('span', ['word word word word word word word word'])); });
+  // 11: span with horizontal margins and padding
+  B('c11', d => { const s = E('span', ['pad']); s.style.margin = '0 9px'; s.style.padding = '0 4px'; d.appendChild(T('x')); d.appendChild(s); d.appendChild(T('y')); });
+  // 12: inline svg with explicit size (header-icon shape)
+  B('c12', d => { const a = E('a', []); const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('width', '24'); svg.setAttribute('height', '24'); svg.setAttribute('viewBox', '0 0 24 24'); const p = document.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', 'M0 0h24v24H0z'); svg.appendChild(p); a.appendChild(svg); d.appendChild(T('x')); d.appendChild(a); d.appendChild(T('y')); });
+  // 13: nested spans, inner with larger font
+  B('c13', d => { const inner = E('span', ['big']); inner.style.fontSize = '24px'; d.appendChild(E('span', ['a', inner, 'b'])); });
+  // 14: inline-block that is itself an svg container (apps-button shape)
+  B('c14', d => { const ib = E('div', []); ib.style.display = 'inline-block'; ib.style.width = '44px'; ib.style.height = '15px'; const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('width', '24'); svg.setAttribute('height', '24'); svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'path')); ib.appendChild(svg); d.appendChild(ib); });
+  // 15: inline-block taller than its content (height 40, svg 24)
+  B('c15', d => { const ib = E('div', []); ib.style.display = 'inline-block'; ib.style.width = '44px'; ib.style.height = '40px'; const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('width', '24'); svg.setAttribute('height', '24'); svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'path')); ib.appendChild(svg); d.appendChild(T('x')); d.appendChild(ib); });
+  // 16: inline-block with overflowing larger text (height 15, inner font 24)
+  B('c16', d => { const ib = E('div', ['big']); ib.style.display = 'inline-block'; ib.style.width = '60px'; ib.style.height = '15px'; ib.style.fontSize = '24px'; d.appendChild(T('x')); d.appendChild(ib); });
+  // 17: a link wrapping a tall inline-block
+  B('c17', d => { const a = E('a', []); const ib = E('span', ['IB']); ib.style.display = 'inline-block'; ib.style.width = '40px'; ib.style.height = '30px'; a.appendChild(ib); d.appendChild(T('x')); d.appendChild(a); d.appendChild(T('y')); });
+  // 18: a link wrapping text and an svg
+  B('c18', d => { const a = E('a', []); const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('width', '24'); svg.setAttribute('height', '24'); svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'path')); a.appendChild(T('pre')); a.appendChild(svg); d.appendChild(a); });
+  // 19: span with vertical padding
+  B('c19', d => { const s = E('span', ['vp']); s.style.padding = '6px 0'; d.appendChild(T('x')); d.appendChild(s); d.appendChild(T('y')); });
+  // 20: span with a large line-height of its own
+  B('c20', d => { const s = E('span', ['lh']); s.style.lineHeight = '30px'; d.appendChild(T('x')); d.appendChild(s); d.appendChild(T('y')); });
+});
+</script></head>
+<body></body></html>

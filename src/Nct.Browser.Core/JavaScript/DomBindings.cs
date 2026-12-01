@@ -61,6 +61,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getBody = GetBody;
     private static readonly CallAsFunctionCallback callGetElementById = CallGetElementById;
     private static readonly CallAsFunctionCallback callCreateElement = CallCreateElement;
+    private static readonly CallAsFunctionCallback callCreateElementNS = CallCreateElementNS;
     private static readonly CallAsFunctionCallback callCreateTextNode = CallCreateTextNode;
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
     private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
@@ -198,6 +199,8 @@ internal sealed class DomBindings : IDisposable
         // queueMicrotask are the scheduling surface (see JsTaskScheduler).
         SetGlobal("window", global);
         hostFunctionClass = CreateHostFunctionClass();
+        SetGlobal("addEventListener", MakeHostFunction("windowAddEventListener"));
+        SetGlobal("removeEventListener", MakeHostFunction("windowRemoveEventListener"));
         SetGlobal("setTimeout", MakeHostFunction("setTimeout"));
         SetGlobal("clearTimeout", MakeHostFunction("clearTimeout"));
         SetGlobal("setInterval", MakeHostFunction("setInterval"));
@@ -266,6 +269,8 @@ internal sealed class DomBindings : IDisposable
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
         return host.Name switch
         {
+            "windowAddEventListener" => bindings.WindowAddListener(ctx, args),
+            "windowRemoveEventListener" => bindings.WindowRemoveListener(ctx, args),
             "setTimeout" => bindings.StartTimer(ctx, args, interval: false),
             "setInterval" => bindings.StartTimer(ctx, args, interval: true),
             "clearTimeout" or "clearInterval" => bindings.StopTimer(ctx, args),
@@ -1681,6 +1686,7 @@ internal sealed class DomBindings : IDisposable
     [
         ("getElementById", callGetElementById, 0),
         ("createElement", callCreateElement, 0),
+        ("createElementNS", callCreateElementNS, 0),
         ("createTextNode", callCreateTextNode, 0),
         ("querySelector", callQuerySelector, 0),
         ("querySelectorAll", callQuerySelectorAll, 0),
@@ -1723,6 +1729,22 @@ internal sealed class DomBindings : IDisposable
         if (target is null || count < 1) return JSValueMakeNull(ctx);
         BrowserDocument.Node? created = null;
         Guard(ctx, ref exception, () => created = target.Bindings.document.CreateElement(ToManagedString(ctx, ReadArg(arguments, 0))));
+        return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(created);
+    }
+
+    private static IntPtr CallCreateElementNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeNull(ctx);
+        var ns = ToManagedString(ctx, ReadArg(arguments, 0));
+        var name = ToManagedString(ctx, ReadArg(arguments, 1));
+        // A qualified name may carry a prefix (svg:rect); the local name
+        // is what box generation keys on.
+        int colon = name.IndexOf(':');
+        if (colon >= 0) name = name[(colon + 1)..];
+        BrowserDocument.Node? created = null;
+        Guard(ctx, ref exception, () => created = target.Bindings.document.CreateElement(name, ns.Length == 0 ? null : ns));
         return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(created);
     }
 
@@ -1975,6 +1997,51 @@ internal sealed class DomBindings : IDisposable
         if (target is not null && count >= 2)
             target.Bindings.RemoveListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1));
         return JSValueMakeUndefined(ctx);
+    }
+
+    // Window listeners live in their own bucket: the window is the
+    // global object, not a node, so TargetOf(this) is null for it and
+    // node-keyed registration cannot see it. Node events do not bubble
+    // to the window in this subset; the page pipeline fires the window
+    // lifecycle events (DOMContentLoaded's window step, load) through
+    // DispatchWindowEvent.
+    private const string WindowListenerKey = "#window";
+
+    private IntPtr WindowAddListener(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length >= 2) AddListener(WindowListenerKey, ToManagedString(ctx, args[0]), args[1]);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr WindowRemoveListener(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length >= 2) RemoveListener(WindowListenerKey, ToManagedString(ctx, args[0]), args[1]);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Fires an event at the window itself (lifecycle events).
+    /// The event's target reads as the document, as it does for load in
+    /// browsers. Returns true when a listener called preventDefault.</summary>
+    internal bool DispatchWindowEvent(string type)
+    {
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue(type, out var list) || list.Count == 0) return false;
+        var state = new EventState { Type = type, TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this };
+        var handle = GCHandle.Alloc(state);
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, eventObject);
+            var global = JSContextGetGlobalObject(context);
+            foreach (var function in list.ToArray())
+            {
+                JSObjectCallAsFunction(context, function, global, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (state.Stopped) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
+        return state.Prevented;
     }
 
     private void AddListener(string nodeId, string type, IntPtr function)
