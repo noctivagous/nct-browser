@@ -749,7 +749,50 @@ not fixed - neither blocked the scenario): CSS var() is not
 resolved (computed colors can be literal var() strings), and
 selectors with pseudo-classes or pseudo-elements (:hover,
 :first-child, :not(...), :before) are dropped wholesale by the
-selector parser, which removes many real-world rules.
+selector parser, which removes many real-world rules. Both are
+closed by the rendering-gaps pass below.
+
+## Rendering gaps closed: var() and pseudo selectors (2026-12-01)
+
+Custom properties and var(): declarations named --* cascade like
+any property (their names are case-sensitive, unlike other
+properties) and inherit by default. After the cascade picks each
+element's winners, custom properties are resolved against the
+element's own environment - inherited values overlaid with its own
+declarations, reference cycles detected - and var() references in
+ordinary property values are substituted, with nested fallbacks. A
+value that cannot be substituted (an undefined reference without a
+fallback, or a cycle) is invalid at computed-value time: the
+property is unset, leaving the inherited or initial value.
+Substitution happens on longhand values; a shorthand (font,
+background) whose value contains var() is not expanded - recorded
+here rather than hidden.
+
+Selectors: the parser now accepts pseudo-classes and
+pseudo-elements instead of dropping the whole selector. Structural
+pseudo-classes (:first-child, :nth-child(an+b) and the of-type and
+last variants, :only-child, :empty, :root) match against the
+document tree; :not()/:is()/:where() take selector-list arguments
+with specification specificity (:not/:is take their most specific
+argument, :where is zero); state pseudo-classes the document can
+answer (:link, :any-link, :checked, :disabled, :enabled, :required,
+:optional, :read-only, :read-write, :placeholder-shown, :lang(),
+:dir()) match from attributes. Dynamic pseudo-classes (:hover,
+:active, :focus, :visited, :valid, ...) parse but never match -
+there is no interaction state to answer them - and pseudo-elements
+(::before, ::after, ...) parse but never match an element, because
+no pseudo boxes are generated yet: ::before/::after content is
+still not rendered, the remaining gap in this area. Genuinely
+unmodelled syntax (:has(), the nth "of S" clause, attribute
+operators other than =) is still rejected per selector with a
+diagnostic, so a mixed selector list keeps its supported members.
+
+Live evidence on the Google homepage after the change: fragments
+carry resolved colors - #1f1f1f where the baseline carried the
+literal string var(--og-link-color, var(--gm3-sys-color-on-surface,
+#1f1f1f)), the nested fallback resolved - and the page's
+stylesheets produce zero skipped-selector diagnostics, down from
+the baseline's many.
 
 ## Rendering status
 
