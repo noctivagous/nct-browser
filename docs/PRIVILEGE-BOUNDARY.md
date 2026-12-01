@@ -1,24 +1,38 @@
 # Privilege boundary: inventory and design
 
-Status: inventory of what exists today (2026-11-30) plus the boundary
-design. The design is not yet implemented. Until it is, **this browser is a
+Status: partially implemented boundary (2026-12-01). **This browser is a
 development browser for trusted content and local testing; it must not be
 described as safe for arbitrary untrusted pages** — the same position the
 architecture discussion (`plans/architecture_discussion.md` §2) takes.
 
-The PageContext is the designed attachment point: it already owns one
-navigation's document, origin (its final URI), resources, JS context and
-layout snapshot, so origin and permitted capabilities attach there when
-they are built. A context is a bookkeeping boundary, not a security
+The PageContext is the attachment point: it owns one navigation's document,
+final URI, resources, JS context and layout snapshot. `PageCapabilities`
+holds immutable host grants and denies absent grants; each new context
+defaults to no grants. Page stylesheet, image and external-script requests and
+form submissions check the network grant; explicit shell navigation remains
+available. The app grants page network access only when `NCT_ALLOW_PAGE_NETWORK=1`.
+Stylesheet, image, external-script and form URLs must be HTTP(S), and HTTPS pages
+reject HTTP URLs at every redirect hop. The checked transport disables automatic
+redirects and limits the chain to 20; custom transports must implement the
+checked contract or fail closed. This coarse grant does not restrict
+destinations or origins, and form integration still requires native rig testing.
+A final URI is not itself a complete web origin (opaque and inherited
+origins require explicit rules). Policy must check the context's lifetime,
+derive the correct origin, and apply permissions and request-specific web
+rules at every operation; a host grant by itself is insufficient. Capabilities
+must never be exposed as ambient shell authority to script. A context is a bookkeeping boundary, not a security
 sandbox: today everything below runs in the shell's process.
 
 ## Inventory — privileged operations that exist now
 
 ### 1. The debug server (highest privilege, weakest control)
 
-`src/Nct.Browser.App/DebugServer.cs` starts an HttpListener on
-`http://127.0.0.1:8797/` unconditionally at app start. There is **no
-authentication and no Host-header check**. Endpoints:
+`src/Nct.Browser.App/DebugServer.cs` starts only if `NCT_DEBUG_TOKEN` is set
+to a secret of at least 32 UTF-8 bytes. Use a fresh random secret for each
+launch and provide it in the `X-Nct-Debug-Token` request header. The server
+binds `http://127.0.0.1:8797/`, requires the exact Host header and rejects
+requests carrying an Origin header. Existing comparison clients must be
+updated to supply this header. The token is not a sandbox. Endpoints:
 
 | Endpoint | Privilege |
 | --- | --- |
@@ -31,11 +45,9 @@ authentication and no Host-header check**. Endpoints:
 | `POST /log/clear` | Erases the log. |
 | `GET /chrome/state|dom|fragments|styles` | Proxies control of the Chrome for Testing reference instance (itself an unauthenticated CDP channel on port 9223). |
 
-Loopback is not an authorization boundary. Any local process can call
-these endpoints, and because requests are accepted on the listener prefix
-without a Host check, a page open in the user's *other* browser can reach
-them cross-origin with simple requests (a form POST with a text body is
-enough for `/eval`). This is a drive-by surface, not just a local one.
+Loopback alone is not an authorization boundary. A process that obtains the
+token can control the server. The listener's complete integration and its
+clients still require testing on the Windows rig.
 
 ### 2. The debug window
 
@@ -46,10 +58,9 @@ power without any gate at all.
 
 ### 3. What web content can already do
 
-- **Fetch anything the process can reach.** Page subresources (linked
-  stylesheets, images, script src) and navigations go through PageFetcher
-  with no origin policy, no mixed-content rule, and no intranet/SSRF
-  restriction. A page can probe `http://192.168.1.1/` as easily as a CDN.
+- **With the page network grant, fetch anything the process can reach.** Page
+  subresources and form submissions have no origin policy, mixed-content rule,
+  redirect policy, or intranet/SSRF restriction. Shell navigations are separate.
 - **Run native code paths in-process.** JavaScriptCore executes page
   scripts inside the shell process; lexbor parses page HTML in-process;
   SkiaSharp/HarfBuzz decode page images, fonts and text in-process. A bug

@@ -29,7 +29,9 @@ public partial class MainPage : ContentPage
     public MainPage()
     {
         InitializeComponent();
-        view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "1"
+            ? new PageCapabilities([PageCapability.Network]) : PageCapabilities.None;
+        view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: pageCapabilities);
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
         Surface.GestureRecognizers.Add(tap);

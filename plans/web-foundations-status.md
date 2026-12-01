@@ -1,0 +1,21 @@
+# Browser foundations: first slice
+
+The existing browser-local namespaces are the starting point for reusable services. This is not an implementation of Nct.Platform or a claim of Web API conformance. Keep web policy and behavior in the browser layer and preserve the guideline-based layout kernel.
+
+| Area | Existing implementation and boundary | Remaining work |
+| --- | --- | --- |
+| Scheduling | `JavaScript/JsTaskScheduler` is owned and serialized by `JavaScriptCoreEngine`; `IJsEngine` is the engine-facing contract. It uses an injectable monotonic `TimeProvider`; promoted timers remain cancellable until execution. | Cover checkpoint and thread behavior on the target runtime, task sources, rendering opportunities and navigation teardown. This is not the HTML event loop. |
+| Bindings | `JavaScript/DomBindings` and `JavaScriptCoreEngine` implement the existing native bridge; `IControlBridge` and `IElementLayoutBridge` connect page state and geometry. | Audit identity, conversion, exceptions, callbacks and lifetime; follow the Web IDL pilot rather than adding a parallel bridge. |
+| Resource transport | `Resources/IResourceFetcher` describes the existing buffered transport; `PageFetcher` implements it. `BrowserSession` and `BrowserPageView` share the session transport by default, including for subresources. | Add streaming only when needed and implement browser Fetch policy separately, including origin, credentials and redirects. |
+| Text | Lexbor handles HTML import; `BrowserPageView.Decode` handles fetched stylesheet/script text; ICU bidi and rendering's HarfBuzz measurer provide other pieces. | Audit encoding selection and ownership before extracting shared contracts; bidi, decoding and shaping have different responsibilities. |
+| Page lifetime | `PageContext` owns navigation cancellation, resources, script state and layout state; `BrowserPageView` publishes contexts. `PageCapabilities` defines immutable, deny-by-default host grants, checked for page subresources and form submissions. | Define web origin, redirect and permissions policy, audit all operations, verify teardown and stale callbacks, and define typed snapshot/invalidation contracts. It is not a security sandbox. |
+
+## Evidence and next steps
+
+On 2026-12-01, browser revision `522c49fe3c86e3a2a96a98d444689b82f8876bda` had a clean working tree before this slice. The user initialized layout submodule pin `5c2c03371d51ef5e007d427800fcffe232f6d3cb` and reported `dotnet run --project src/Nct.Browser.Checks` passing on macOS with .NET SDK 10.0.404, including the scheduler, transport and page-context checks. JavaScriptCore, ICU and Lexbor-dependent checks were skipped because the native libraries were unavailable. `dotnet run --project external/nct-layout-engine/csharp/ParityChecks/ParityChecks.csproj` passed the engine parity and shell-kit checks. The browser build reported an NU1510 package warning and four existing nullable warnings in DomBindings. The Windows comparison rig was not exercised. No preflight or first-flight gate is marked complete.
+
+Next run the native-dependent checks and comparison on the supported rig. Address deterministic clock and lifecycle tests, page capabilities and transport contracts in independently tested slices. Avoid treating host transport as Fetch or a generic event dispatcher as DOM event propagation. Building the engine modified tracked generated `obj` files and created build outputs in the submodule; inspect these separately from source changes.
+
+On 2026-12-01, `dotnet build src/Nct.Browser.Checks --no-restore --disable-build-servers -m:1` and `dotnet run --project src/Nct.Browser.Checks --no-build --no-restore` passed the deterministic clock, cancellation, page lifetime, debug authorization and denied stylesheet checks, along with the available suite. Native-dependent tests remained skipped. Debug listener integration and form enforcement still need rig coverage; the coarse network grant does not implement web security policy.
+
+The checked transport now covers form GET and POST redirects as well as subresources. Transport tests passed for blocking insecure POST redirects before sending a second request, converting POST to GET on 302, and preserving POST bodies on 307. Form UI integration remains unverified here because JavaScriptCore is unavailable.

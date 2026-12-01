@@ -16,7 +16,7 @@ internal sealed class JsTaskScheduler
     private sealed class TimerEntry
     {
         public required int Id;
-        public required DateTime DueUtc;
+        public required TimeSpan Due;
         public required TimeSpan? Interval;
         public required Action Callback;
         public bool Cancelled;
@@ -24,7 +24,18 @@ internal sealed class JsTaskScheduler
 
     private readonly Queue<Action> tasks = new();
     private readonly List<TimerEntry> timers = [];
+    private readonly Dictionary<int, TimerEntry> liveTimers = [];
+    private readonly TimeProvider clock;
+    private readonly long clockOrigin;
     private int nextTimerId;
+
+    public JsTaskScheduler(TimeProvider? clock = null)
+    {
+        this.clock = clock ?? TimeProvider.System;
+        clockOrigin = this.clock.GetTimestamp();
+    }
+
+    private TimeSpan Now => clock.GetElapsedTime(clockOrigin, clock.GetTimestamp());
 
     /// <summary>Errors thrown by tasks and timer callbacks, in order.</summary>
     public List<string> Errors { get; } = [];
@@ -38,22 +49,22 @@ internal sealed class JsTaskScheduler
         var entry = new TimerEntry
         {
             Id = ++nextTimerId,
-            DueUtc = DateTime.UtcNow + (delay < TimeSpan.Zero ? TimeSpan.Zero : delay),
+            Due = Now + (delay < TimeSpan.Zero ? TimeSpan.Zero : delay),
             Interval = interval,
             Callback = callback,
         };
         timers.Add(entry);
+        liveTimers.Add(entry.Id, entry);
         return entry.Id;
     }
 
     public void Cancel(int id)
     {
-        foreach (var entry in timers)
-            if (entry.Id == id) entry.Cancelled = true;
+        if (liveTimers.Remove(id, out var entry)) entry.Cancelled = true;
         timers.RemoveAll(t => t.Cancelled);
     }
 
-    public bool IsLive(int id) => timers.Any(t => t.Id == id && !t.Cancelled);
+    public bool IsLive(int id) => liveTimers.ContainsKey(id);
 
     /// <summary>Drops every queued task and timer. Nothing pending ever
     /// runs after this — the teardown guarantee of the contract.</summary>
@@ -61,6 +72,7 @@ internal sealed class JsTaskScheduler
     {
         tasks.Clear();
         timers.Clear();
+        liveTimers.Clear();
     }
 
     /// <summary>Promotes due timers, then runs up to maxTasks tasks,
@@ -68,18 +80,20 @@ internal sealed class JsTaskScheduler
     /// how many tasks ran.</summary>
     public int RunDue(int maxTasks, Action afterTask)
     {
-        var now = DateTime.UtcNow;
-        foreach (var entry in timers.Where(t => !t.Cancelled && t.DueUtc <= now).OrderBy(t => t.DueUtc).ToArray())
+        var now = Now;
+        foreach (var entry in timers.Where(t => !t.Cancelled && t.Due <= now).OrderBy(t => t.Due).ToArray())
         {
             if (entry.Interval is { } interval)
             {
-                entry.DueUtc += interval;
-                if (entry.DueUtc <= now) entry.DueUtc = now + interval;
+                entry.Due += interval;
+                if (entry.Due <= now) entry.Due = now + interval;
             }
             else timers.Remove(entry);
             var callback = entry.Callback;
             tasks.Enqueue(() =>
             {
+                if (entry.Cancelled) return;
+                if (entry.Interval is null) liveTimers.Remove(entry.Id);
                 try { callback(); }
                 catch (Exception ex) { Errors.Add(ex.Message); }
             });

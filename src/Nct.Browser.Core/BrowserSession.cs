@@ -1,4 +1,5 @@
 using Nct.Browser.Core.Debug;
+using Nct.Browser.Core.Resources;
 using Nct.Layout.Browser;
 
 namespace Nct.Browser.Core;
@@ -7,9 +8,12 @@ namespace Nct.Browser.Core;
 /// One tab's navigation state: a document slot plus a generation counter.
 /// A fetch that completes after a newer navigation started is discarded, never published.
 /// </summary>
-public sealed class BrowserSession(IHtmlByteParser parser, PageFetcher? fetcher = null)
+public sealed class BrowserSession(IHtmlByteParser parser, IResourceFetcher? fetcher = null)
 {
-    private readonly PageFetcher fetcher = fetcher ?? new PageFetcher();
+    private readonly IResourceFetcher fetcher = fetcher ?? new PageFetcher();
+
+    /// <summary>The session's host transport, also used for page resources by default.</summary>
+    public IResourceFetcher ResourceFetcher => fetcher;
 
     /// <summary>The byte parser navigations import through (exposed so a
     /// page-context pipeline can import into its own document slot).</summary>

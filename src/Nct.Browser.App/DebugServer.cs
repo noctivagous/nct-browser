@@ -37,11 +37,16 @@ public static class DebugServer
     public static void Start()
     {
         if (started) return;
+        var secret = Environment.GetEnvironmentVariable("NCT_DEBUG_TOKEN");
+        if (string.IsNullOrWhiteSpace(secret)) return;
+        DebugAccessPolicy policy;
+        try { policy = new DebugAccessPolicy(secret); }
+        catch (ArgumentException) { BrowserDebugLog.Log("debug-server", "not started: debug token is too short"); return; }
         started = true;
-        _ = Task.Run(RunAsync);
+        _ = Task.Run(() => RunAsync(policy));
     }
 
-    private static async Task RunAsync()
+    private static async Task RunAsync(DebugAccessPolicy policy)
     {
         HttpListener listener;
         try
@@ -61,13 +66,19 @@ public static class DebugServer
             HttpListenerContext context;
             try { context = await listener.GetContextAsync(); }
             catch { return; }
-            _ = Task.Run(() => HandleAsync(context));
+            _ = Task.Run(() => HandleAsync(context, policy));
         }
     }
 
-    private static async Task HandleAsync(HttpListenerContext context)
+    private static async Task HandleAsync(HttpListenerContext context, DebugAccessPolicy policy)
     {
         var request = context.Request;
+        if (!policy.Allows(request.Headers["Host"], request.Headers["Origin"], request.Headers["X-Nct-Debug-Token"]))
+        {
+            context.Response.StatusCode = 403;
+            context.Response.Close();
+            return;
+        }
         var path = request.Url?.AbsolutePath ?? "/";
         var method = request.HttpMethod;
         try

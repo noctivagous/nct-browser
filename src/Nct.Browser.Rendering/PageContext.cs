@@ -24,10 +24,11 @@ namespace Nct.Browser.Rendering;
 /// </summary>
 public sealed class PageContext : IDisposable
 {
-    public PageContext(int generation, Uri? requestedUri)
+    public PageContext(int generation, Uri? requestedUri, PageCapabilities? capabilities = null)
     {
         Generation = generation;
         RequestedUri = requestedUri;
+        Capabilities = capabilities ?? PageCapabilities.None;
     }
 
     /// <summary>Monotonic navigation generation within the owning view. A
@@ -36,6 +37,10 @@ public sealed class PageContext : IDisposable
 
     /// <summary>The URI the navigation was started for.</summary>
     public Uri? RequestedUri { get; }
+
+    /// <summary>Host grants attached to this navigation. Current operations do
+    /// not yet enforce them; see the privilege-boundary documentation.</summary>
+    public PageCapabilities Capabilities { get; }
 
     /// <summary>The final URI after redirects (set when the fetch lands).</summary>
     public Uri? Uri { get; internal set; }

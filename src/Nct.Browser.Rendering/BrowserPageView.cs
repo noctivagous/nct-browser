@@ -29,7 +29,8 @@ namespace Nct.Browser.Rendering;
 public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlInfoProvider
 {
     private readonly BrowserSession session;
-    private readonly PageFetcher fetcher;
+    private readonly Nct.Browser.Core.Resources.IResourceFetcher fetcher;
+    private readonly PageCapabilities pageCapabilities;
     private readonly HarfBuzzTextMeasurer measurer = new();
     private readonly IcuBidiResolver? bidiResolver = IcuBidiResolver.IsAvailable ? new IcuBidiResolver() : null;
     private readonly object gate = new();
@@ -39,10 +40,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private static readonly List<string> EmptyDiagnostics = [];
 
-    public BrowserPageView(BrowserSession session, PageFetcher? fetcher = null)
+    public BrowserPageView(BrowserSession session, Nct.Browser.Core.Resources.IResourceFetcher? fetcher = null, PageCapabilities? pageCapabilities = null)
     {
         this.session = session;
-        this.fetcher = fetcher ?? new PageFetcher();
+        this.fetcher = fetcher ?? session.ResourceFetcher;
+        this.pageCapabilities = pageCapabilities ?? PageCapabilities.None;
     }
 
     /// <summary>The viewport of the most recent layout (0 until the first).</summary>
@@ -173,7 +175,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         PageContext context;
         lock (gate)
         {
-            context = new PageContext(++latestGeneration, uri);
+            context = new PageContext(++latestGeneration, uri, pageCapabilities);
             previous = building;
             building = context;
         }
@@ -243,7 +245,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (baseUri is null) { context.ImageDiagnostics.Add($"image not fetched (no base URI): {src}"); continue; }
             try
             {
-                var fetched = await fetcher.FetchAsync(new Uri(baseUri, src), cancellationToken);
+                var target = new Uri(baseUri, src);
+                var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
                 var image = SKImage.FromEncodedData(fetched.Bytes);
                 if (image is null) { context.ImageDiagnostics.Add($"image did not decode: {src}"); continue; }
                 context.Images[element.Id] = image;
@@ -824,7 +827,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (baseUri is null) { context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
                 try
                 {
-                    var fetched = await fetcher.FetchAsync(new Uri(baseUri, href), cancellationToken);
+                    var target = new Uri(baseUri, href);
+                    var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
                     context.AuthorSheets.Add(CssStylesheetParser.Parse(Decode(fetched)));
                 }
                 catch (Exception ex) { context.StyleDiagnostics.Add($"stylesheet fetch failed ({href}): {ex.Message}"); }
@@ -876,7 +880,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (script.GetAttribute("src") is { Length: > 0 } src)
             {
                 if (context.Uri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {src}"); continue; }
-                try { source = Decode(await fetcher.FetchAsync(new Uri(context.Uri, src), cancellationToken)); }
+                try { var target = new Uri(context.Uri, src); source = Decode(await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken)); }
                 catch (Exception ex) { diagnostics.Add($"script {index}: fetch failed ({src}): {ex.Message}"); continue; }
                 if (!ReferenceEquals(current, context))
                 {
@@ -1155,6 +1159,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         bool noValidate = form.GetAttribute("novalidate") is not null || submitter?.GetAttribute("formnovalidate") is not null;
         if (!noValidate && !ValidateForSubmit(context, form)) return;
         if (context.JsEngine is { } engine && engine.DispatchEvent(form, "submit")) return; // prevented
+        if (!context.Capabilities.Allows(PageCapability.Network) || context.Token.IsCancellationRequested)
+        {
+            LastSubmissionTask = Task.FromException<IReadOnlyList<string>>(new UnauthorizedAccessException("Page network capability is unavailable."));
+            return;
+        }
 
         var pairs = new List<(string Name, string Value)>();
         foreach (var (node, state) in FormControls(context, form))
@@ -1200,16 +1209,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (post)
         {
             var body = Encoding.UTF8.GetBytes(encoded);
-            LastSubmissionTask = NavigateCoreAsync(action, token => fetcher.FetchAsync(action, "POST", body, "application/x-www-form-urlencoded", token));
+            LastSubmissionTask = NavigateCoreAsync(action, token => fetcher.FetchCheckedAsync(action, "POST", body, "application/x-www-form-urlencoded", uri => PageNetworkPolicy.Check(context, uri), token));
         }
         else
         {
             var url = new UriBuilder(action) { Query = encoded }.Uri;
-            LastSubmissionTask = NavigateCoreAsync(url, token => fetcher.FetchAsync(url, token));
+            LastSubmissionTask = NavigateCoreAsync(url, token => fetcher.FetchCheckedAsync(url, uri => PageNetworkPolicy.Check(context, uri), token));
         }
         _ = LastSubmissionTask.ContinueWith(task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
         BrowserDebugLog.Log("form", $"submitted {(post ? "POST" : "GET")} {action} ({pairs.Count} field(s))");
     }
+
 
     /// <summary>Resets a form: the cancelable reset event, then every
     /// control's state returns to its document defaults.</summary>

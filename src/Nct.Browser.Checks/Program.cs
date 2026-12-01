@@ -3,6 +3,8 @@ using Nct.Browser.Core;
 using Nct.Browser.Core.Bidi;
 using Nct.Browser.Core.JavaScript;
 using Nct.Browser.Core.Lexbor;
+using Nct.Browser.Core.Resources;
+using Nct.Browser.Core.Debug;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
 
@@ -30,8 +32,98 @@ static string PageText(BrowserPageView view) =>
         ? string.Concat(document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Text).Select(n => n.Text))
         : "";
 
+// Cancellation remains effective after timer promotion, including between
+// tasks in the same pump. These checks need no JavaScriptCore installation.
+var scheduler = new JsTaskScheduler();
+var timerFired = false;
+var timerId = scheduler.Schedule(() => timerFired = true, TimeSpan.Zero);
+scheduler.Post(() => scheduler.Cancel(timerId));
+scheduler.RunDue(10, () => { });
+Check(!timerFired && !scheduler.IsLive(timerId), "promoted timeout can be cancelled by an earlier task");
+var intervalId = scheduler.Schedule(() => timerFired = true, TimeSpan.Zero, TimeSpan.FromSeconds(1));
+scheduler.Post(() => scheduler.Cancel(intervalId));
+scheduler.RunDue(10, () => { });
+Check(!timerFired && !scheduler.IsLive(intervalId), "promoted interval can be cancelled by an earlier task");
+var fired = 0;
+scheduler.Schedule(() => fired++, TimeSpan.Zero);
+scheduler.RunDue(10, () => { });
+Check(fired == 1, "uncancelled timeout fires once");
+
+var clock = new ManualClock();
+var timed = new JsTaskScheduler(clock);
+var order = new List<string>();
+timed.Schedule(() => order.Add("late"), TimeSpan.FromSeconds(2));
+timed.Schedule(() => order.Add("early"), TimeSpan.FromSeconds(1));
+clock.Advance(TimeSpan.FromMilliseconds(999));
+Check(timed.RunDue(10, () => { }) == 0, "timer waits until monotonic deadline");
+clock.Advance(TimeSpan.FromMilliseconds(1001));
+timed.RunDue(10, () => { });
+Check(order.SequenceEqual(new[] { "early", "late" }), "timers run in deadline order with an injected clock");
+timed.Schedule(() => order.Add("cancelled"), TimeSpan.FromSeconds(1));
+timed.Post(() => order.Add("queued"));
+timed.Clear();
+clock.Advance(TimeSpan.FromSeconds(2));
+Check(timed.RunDue(10, () => { }) == 0 && order.Count == 2 && timed.PendingCount == 0, "scheduler teardown clears tasks and timers");
+var lifecycle = new PageContext(42, new Uri("https://example.test/"));
+var lifetimeToken = lifecycle.Token;
+Check(!lifecycle.Capabilities.Allows(PageCapability.Network) && !lifecycle.Capabilities.Allows(PageCapability.Shell), "page capability grants default to denied");
+lifecycle.Cancel();
+Check(lifetimeToken.IsCancellationRequested && !lifecycle.IsDisposed, "page cancellation signals work before disposal");
+lifecycle.Dispose();
+lifecycle.Dispose();
+lifecycle.Cancel();
+Check(lifecycle.IsDisposed && lifetimeToken.IsCancellationRequested, "page disposal and repeated teardown are safe");
+var grants = new List<PageCapability> { PageCapability.Network };
+var capabilities = new PageCapabilities(grants);
+grants.Clear();
+Check(capabilities.Allows(PageCapability.Network) && !capabilities.Allows(PageCapability.Debug), "capability grants are copied and unlisted capabilities denied");
+var debugPolicy = new DebugAccessPolicy(new string('a', 32));
+Check(debugPolicy.Allows("127.0.0.1:8797", null, new string('a', 32)), "debug access accepts an authorized local client");
+Check(!debugPolicy.Allows("127.0.0.1:8797", null, null) && !debugPolicy.Allows("127.0.0.1:8797", null, new string('b', 32)) && !debugPolicy.Allows("example.test:8797", null, new string('a', 32)) && !debugPolicy.Allows("127.0.0.1:8797", "https://example.test", new string('a', 32)), "debug access rejects missing or wrong token, host and origin");
+
+var transportHandler = new ResourceHandler();
+IResourceFetcher transport = new PageFetcher(new HttpClient(transportHandler));
+var transportUri = new Uri("https://example.test/start");
+var response = await transport.FetchAsync(transportUri);
+Check(response.StatusCode == 201 && response.FinalUri.Host == "final.test" && response.ContentType == "text/plain" && response.CharacterSet == "utf-8" && response.Bytes.SequenceEqual(new byte[] { 1, 2, 3 }), "resource transport preserves response metadata and bytes");
+await transport.FetchAsync(transportUri, "POST", new byte[] { 4, 5 }, "application/octet-stream");
+Check(transportHandler.Method == "POST" && transportHandler.ContentType == "application/octet-stream" && transportHandler.Body.SequenceEqual(new byte[] { 4, 5 }), "resource transport forwards method and body");
+using (var cancelled = new CancellationTokenSource())
+{
+    cancelled.Cancel();
+    Check(await ThrowsAsync<OperationCanceledException>(transport.FetchAsync(transportUri, cancelled.Token)), "resource transport observes cancellation");
+}
+var redirectHandler = new RedirectHandler();
+var redirectClient = new HttpClient(redirectHandler);
+var checkedFetcher = new PageFetcher(redirectClient, redirectClient);
+Check(await ThrowsAsync<UnauthorizedAccessException>(checkedFetcher.FetchCheckedAsync(new Uri("https://example.test/"), uri => { if (uri.Scheme != "https") throw new UnauthorizedAccessException(); })) && redirectHandler.Requests == 1, "redirect policy blocks insecure target before request");
+foreach (var status in new[] { 302, 307 })
+{
+    var postRedirect = new PostRedirectHandler(status);
+    var postClient = new HttpClient(postRedirect);
+    var postFetcher = new PageFetcher(postClient, postClient);
+    await postFetcher.FetchCheckedAsync(new Uri("https://example.test/start"), "POST", Encoding.UTF8.GetBytes("x=1"), "application/x-www-form-urlencoded", _ => { });
+    Check(postRedirect.Seen.Count == 2 && postRedirect.Seen[0] == ("POST", "x=1") && postRedirect.Seen[1] == (status == 302 ? ("GET", "") : ("POST", "x=1")), $"checked POST redirect {status} preserves required method and body behavior");
+}
+var blockedPost = new RedirectHandler();
+var blockedPostClient = new HttpClient(blockedPost);
+var blockedPostFetcher = new PageFetcher(blockedPostClient, blockedPostClient);
+Check(await ThrowsAsync<UnauthorizedAccessException>(blockedPostFetcher.FetchCheckedAsync(new Uri("https://example.test/"), "POST", Encoding.UTF8.GetBytes("x=1"), "application/x-www-form-urlencoded", uri => { if (uri.Scheme != "https") throw new UnauthorizedAccessException(); })) && blockedPost.Requests == 1, "checked POST blocks insecure redirect before sending body");
+
 var fetcher = new FakeFetcher();
-var view = new BrowserPageView(new BrowserSession(new FakeParser(), fetcher), fetcher);
+// Supplying the transport to the session alone also supplies document and
+// subresource requests made by its view.
+var networkGrant = new PageCapabilities([PageCapability.Network]);
+var deniedView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+await deniedView.NavigateAsync(new Uri("https://c.test/"));
+Check(deniedView.StyleDiagnostics.Any(d => d.Contains("capability is unavailable")), "ungranted page cannot fetch a stylesheet");
+deniedView.Dispose();
+var view = new BrowserPageView(new BrowserSession(new FakeParser(), fetcher), pageCapabilities: networkGrant);
+using (var mixedView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()), pageCapabilities: networkGrant))
+{
+    await mixedView.NavigateAsync(new Uri("https://mixed.test/"));
+    Check(mixedView.StyleDiagnostics.Any(d => d.Contains("Insecure page network request blocked")), "HTTPS page blocks an HTTP stylesheet request");
+}
 
 // ---- 1. Document stage: slow A, fast B. B publishes; A unwinds cancelled.
 var navA = view.NavigateAsync(new Uri("https://a.test/"));
@@ -285,7 +377,7 @@ if (JavaScriptCoreEngine.IsAvailable)
 {
     // GET submission: the successful-control data set, in order.
     var gFetch = new RecordingFetcher();
-    using var gView = new BrowserPageView(new BrowserSession(new FakeParser(), gFetch), gFetch);
+    using var gView = new BrowserPageView(new BrowserSession(new FakeParser(), gFetch), gFetch, networkGrant);
     await gView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "form:https://example.test/search\nninput:q:hello world\nncheck:flag:1\nnsubmit:go:Search\nendform\ntext:idle"));
     gView.Relayout(400, 300);
@@ -300,7 +392,7 @@ if (JavaScriptCoreEngine.IsAvailable)
 
     // Validation gates submission.
     var vFetch = new RecordingFetcher();
-    using var vView = new BrowserPageView(new BrowserSession(new FakeParser(), vFetch), vFetch);
+    using var vView = new BrowserPageView(new BrowserSession(new FakeParser(), vFetch), vFetch, networkGrant);
     await vView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "form:https://example.test/join\nnreq:email\nnsubmit:go:Join\nscript:document.querySelector('input').addEventListener('invalid', () => { document.querySelector('p').textContent = 'invalid fired'; });\nendform\ntext:waiting"));
     await vView.RunScriptsAsync();
@@ -322,7 +414,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(vView.Evaluate("document.querySelector('input').validity.valid") as bool? == true, "validation: clearing the custom message restores validity");
 
     // Type mismatch for a typed input.
-    using var eView = new BrowserPageView(new BrowserSession(new FakeParser(), new RecordingFetcher()));
+    using var eView = new BrowserPageView(new BrowserSession(new FakeParser(), new RecordingFetcher()), pageCapabilities: networkGrant);
     await eView.LoadBytesAsync(Encoding.UTF8.GetBytes("form:https://example.test/x\nnemail:addr:not-an-email\nnsubmit:go:Go\nendform\ntext:x"));
     eView.Relayout(400, 300);
     Check(eView.Evaluate("document.querySelector('input').validity.typeMismatch") as bool? == true, "validation: a malformed email is a type mismatch");
@@ -331,7 +423,7 @@ if (JavaScriptCoreEngine.IsAvailable)
 
     // POST submission, with a cancelable submit event.
     var pFetch = new RecordingFetcher();
-    using var pView = new BrowserPageView(new BrowserSession(new FakeParser(), pFetch), pFetch);
+    using var pView = new BrowserPageView(new BrowserSession(new FakeParser(), pFetch), pFetch, networkGrant);
     await pView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "formpost:https://example.test/save\nninput:a:1\nninput:b:two words\nnsubmit:s:Save\nscript:var armed = true; document.querySelector('form').addEventListener('submit', (e) => { if (armed) e.preventDefault(); });\nendform\ntext:x"));
     await pView.RunScriptsAsync();
@@ -349,7 +441,7 @@ if (JavaScriptCoreEngine.IsAvailable)
 
     // Implicit submission: Enter in the form's only text control.
     var iFetch = new RecordingFetcher();
-    using var iView = new BrowserPageView(new BrowserSession(new FakeParser(), iFetch), iFetch);
+    using var iView = new BrowserPageView(new BrowserSession(new FakeParser(), iFetch), iFetch, networkGrant);
     await iView.LoadBytesAsync(Encoding.UTF8.GetBytes("form:https://example.test/one\nninput:only:solo\nendform\ntext:x"));
     iView.Relayout(400, 300);
     var iInput = iView.GetControls().Single(c => c.Kind == "TextInput");
@@ -360,7 +452,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(iFetch.Requests.Count == 1 && iFetch.Requests[0].Url == "https://example.test:443/one?only=solo", "submit: the implicit submission carried the field");
 
     // Reset restores the document defaults.
-    using var rView = new BrowserPageView(new BrowserSession(new FakeParser(), new RecordingFetcher()));
+    using var rView = new BrowserPageView(new BrowserSession(new FakeParser(), new RecordingFetcher()), pageCapabilities: networkGrant);
     await rView.LoadBytesAsync(Encoding.UTF8.GetBytes("form:https://example.test/r\nninput:name:default\nnreset:Reset\nendform\ntext:x"));
     rView.Relayout(400, 300);
     var rInput = rView.GetControls().Single(c => c.Kind == "TextInput");
@@ -410,7 +502,7 @@ if (JavaScriptCoreEngine.IsAvailable)
 
     // Hidden, range and file controls submit their values.
     var hFetch = new RecordingFetcher();
-    using var hView = new BrowserPageView(new BrowserSession(new FakeParser(), hFetch), hFetch);
+    using var hView = new BrowserPageView(new BrowserSession(new FakeParser(), hFetch), hFetch, networkGrant);
     await hView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "form:https://example.test/up\nhidden:token:s3cret\nrange:vol:0:10:4\nfile:upload\nnsubmit:go:Send\nendform\ntext:x"));
     hView.Relayout(500, 300);
@@ -493,8 +585,68 @@ Console.WriteLine("Browser page-context checks passed");
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
 /// signal their arrival, then wait for Release (or cancellation).</summary>
+sealed class ManualClock : TimeProvider
+{
+    private long ticks;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => ticks;
+    public void Advance(TimeSpan amount) => ticks += amount.Ticks;
+}
+
+sealed class ResourceHandler : HttpMessageHandler
+{
+    public string? Method;
+    public string? ContentType;
+    public byte[] Body = [];
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        Method = request.Method.Method;
+        ContentType = request.Content?.Headers.ContentType?.MediaType;
+        Body = request.Content is null ? [] : await request.Content.ReadAsByteArrayAsync(token);
+        var response = new HttpResponseMessage(System.Net.HttpStatusCode.Created)
+        {
+            RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://final.test/"),
+            Content = new ByteArrayContent([1, 2, 3])
+        };
+        response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/plain") { CharSet = "utf-8" };
+        return response;
+    }
+}
+
+sealed class RedirectHandler : HttpMessageHandler
+{
+    public int Requests;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        Requests++;
+        var response = new HttpResponseMessage(System.Net.HttpStatusCode.Redirect);
+        response.Headers.Location = new Uri("http://insecure.test/");
+        return Task.FromResult(response);
+    }
+}
+
+sealed class PostRedirectHandler(int status) : HttpMessageHandler
+{
+    public List<(string Method, string Body)> Seen { get; } = [];
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        Seen.Add((request.Method.Method, request.Content is null ? "" : await request.Content.ReadAsStringAsync(token)));
+        if (Seen.Count != 1) return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("ok") };
+        var response = new HttpResponseMessage((System.Net.HttpStatusCode)status);
+        response.Headers.Location = new Uri("/next", UriKind.Relative);
+        return response;
+    }
+}
+
 sealed class FakeFetcher : PageFetcher
 {
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
     private readonly Dictionary<string, TaskCompletionSource> gates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TaskCompletionSource> arrivals = new(StringComparer.Ordinal);
 
@@ -524,6 +676,7 @@ sealed class FakeFetcher : PageFetcher
         {
             case "https://a.test/": return await Gated(url, "text:page A", cancellationToken);
             case "https://b.test/": return Page(url, "text:page B");
+            case "https://mixed.test/": return Page(url, "link:http://insecure.test/style.css\ntext:mixed");
             case "https://c.test/": return Page(url, "link:c.css\ntext:page C");
             case "https://c.test/c.css": return await Gated(url, "p { color: rgb(1, 2, 3) }", cancellationToken);
             case "https://d.test/": return Page(url, "text:page D");
@@ -548,6 +701,17 @@ sealed class FakeFetcher : PageFetcher
 sealed class RecordingFetcher : PageFetcher
 {
     public List<(string Url, string Method, string? Body)> Requests { get; } = [];
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, method, body, contentType, cancellationToken);
+    }
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
     {
