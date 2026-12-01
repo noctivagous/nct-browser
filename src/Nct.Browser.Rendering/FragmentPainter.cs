@@ -80,9 +80,11 @@ public static class FragmentPainter
                 double fontSize = fragment.FontSize > 0 ? fragment.FontSize : FontSizeOf(style);
                 // The fragment carries the face it was measured with; the
                 // painter resolves it through the same FontResolver and
-                // draws the shaped glyphs per fallback segment, so what was
-                // measured is exactly what lands on the canvas — including
-                // Arabic joining forms and CJK fallback faces.
+                // paints the measurer's shaped glyph runs per fallback
+                // segment (see PaintShapedRun), so what was measured is
+                // what lands on the canvas. Arabic glyphs take their
+                // shaped (joined) forms, but words remain in logical
+                // order until bidi reordering lands.
                 var face = new FontFace(fragment.FontFamily ?? fontFamily, fragment.FontWeight, fragment.FontItalic);
                 var typeface = FontResolver.Resolve(face);
                 using var font = new SKFont(typeface, (float)fontSize);
@@ -90,21 +92,50 @@ public static class FragmentPainter
                 var metrics = font.Metrics;
                 double lineHeight = metrics.Descent - metrics.Ascent;
                 double baselineY = rect.Y + (lineHeight > 0 ? rect.Height * (-metrics.Ascent / lineHeight) : -metrics.Ascent);
-                // Draw per fallback segment with the segment's own typeface
-                // (CJK text paints in its fallback face, not as .notdef
-                // boxes), advancing by the HarfBuzz-shaped width the
-                // measurer used. Known v1 limit: the canvas text path does
-                // not shape joining scripts, so Arabic paints in isolated
-                // forms even though its measured advances are shaped.
+                // Paint per fallback segment from the SAME shaped result
+                // the measurer used: glyph IDs, glyph origins (advances
+                // and offsets, kerning included) and the segment's own
+                // typeface. Before this, the painter re-shaped through
+                // the canvas text path, whose advances differ from the
+                // shaper's on kern pairs and ligatures (see the compare
+                // README's Fonts entry for the measured deltas).
                 double advance = 0;
                 foreach (var segment in FontFallback.SegmentText(fragment.Text, face))
                 {
-                    using var segmentFont = new SKFont(segment.Typeface, (float)fontSize);
-                    canvas.DrawText(segment.Text, (float)(rect.X + advance), (float)baselineY, SKTextAlign.Left, segmentFont, textPaint);
-                    advance += FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize).Width;
+                    var shaped = FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize);
+                    PaintShapedRun(canvas, shaped, segment.Text, segment.Typeface, fontSize, rect.X + advance, baselineY, textPaint);
+                    advance += shaped.Width;
                 }
             }
         }
+    }
+
+    /// <summary>Paints one shaped segment as a positioned glyph run: the
+    /// shaper's glyph IDs at the shaper's glyph origins, in the segment's
+    /// typeface — the same glyphs, advances and offsets used for
+    /// measurement. A segment whose glyph IDs exceed the blob's 16-bit
+    /// glyph space falls back to the canvas text path for that segment
+    /// only.</summary>
+    private static void PaintShapedRun(SKCanvas canvas, SkiaSharp.HarfBuzz.SKShaper.Result shaped, string text, SKTypeface typeface, double fontSize, double x, double baselineY, SKPaint paint)
+    {
+        var glyphs = shaped.Codepoints;
+        var points = shaped.Points;
+        if (glyphs.Length == 0 || glyphs.Length != points.Length || glyphs.Any(g => g > ushort.MaxValue))
+        {
+            using var fallbackFont = new SKFont(typeface, (float)fontSize);
+            canvas.DrawText(text, (float)x, (float)baselineY, SKTextAlign.Left, fallbackFont, paint);
+            return;
+        }
+        using var font = new SKFont(typeface, (float)fontSize);
+        using var builder = new SKTextBlobBuilder();
+        var run = builder.AllocatePositionedRun(font, glyphs.Length, null);
+        for (int i = 0; i < glyphs.Length; i++)
+        {
+            run.Glyphs[i] = (ushort)glyphs[i];
+            run.Positions[i] = points[i];
+        }
+        using var blob = builder.Build();
+        if (blob is not null) canvas.DrawText(blob, (float)x, (float)baselineY, paint);
     }
 
     private static SKColor? ParseColor(string? raw)

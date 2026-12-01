@@ -274,6 +274,16 @@ if (args[0] == "fontprobe")
         var painted = font.MeasureText(text);
         Console.WriteLine($"  probe: shaped (measurer) {shaped:F2}  skfont (painter path) {painted:F2}  delta {painted - shaped:+0.00;-0.00}");
     }
+    // Glyph-level detail for two probes: if the shaper's Codepoints are
+    // glyph IDs, "ffi" collapses to a single ligature glyph whose id is
+    // not a Unicode codepoint, and Points carry each glyph's origin.
+    foreach (var text in new[] { "ffi", "AV" })
+    {
+        var result = FontFallback.Shape(text, typeface, (float)size);
+        Console.WriteLine($"  glyphs \"{text}\": width={result.Width:F2} codepoints=[{string.Join(",", result.Codepoints)}] clusters=[{string.Join(",", result.Clusters)}] points=[{string.Join(" ", result.Points.Select(p => $"({p.X:F2},{p.Y:F2})"))}]");
+    }
+    var blobMethods = typeof(SkiaSharp.SKTextBlobBuilder).GetMethods().Where(m => m.Name.Contains("Allocate")).Select(m => m.Name).Distinct();
+    Console.WriteLine($"  SKTextBlobBuilder allocate methods: {string.Join(", ", blobMethods)}");
     return 0;
 }
 

@@ -151,17 +151,24 @@ unimplemented properties — feature gaps, not measurement differences.
     and whether the two sides loaded the identical font file — as
     opposed to the same reported family — has not been compared
     directly.
-  - Separately, NCT's measurer and painter shape through different
-    paths (HarfBuzz via the measurer; Skia's text path in the
-    painter) and their advances are not identical: plain runs agree
+  - Separately, NCT's measurer and painter originally shaped through
+    different paths (HarfBuzz via the measurer; Skia's text path in
+    the painter) whose advances are not identical: plain runs agree
     (−0.09px over 186px at 16px Arial), ligature strings differ by
     ~0.3px, kern pairs by +1.2 to +1.8px (the text path's measurement
     is wider — it does not reflect the kerns the shaper applies), and
-    Arabic by +25.5px (the painter path does not join letterforms —
-    the known shaped-painting gap). Whether painted glyph positions
-    match the shaped measurement end-to-end is unverified, and a
-    rasterization change should get its own advance measurements
-    rather than assuming layout is unaffected.
+    Arabic by +25.5px. The painter now consumes the same shaped runs
+    as the measurer — glyph IDs, glyph origins and the selected font
+    runs, painted as positioned text blobs — so painted placement is
+    the shaped measurement by construction. Verified end to end on
+    `testpages/glyph-paint.html` at 64px (ink widths, old painter →
+    new): "AV" 85 → 80 and "To" 70 → 63 (the shaped kern amounts,
+    ×4), the unkerned control string unchanged at 371, "ffi"/"office"
+    in Times New Roman 56 → 55 and 145 → 144. Arabic now paints its
+    shaped (joined) letterforms; word order is still logical, pending
+    bidi reordering and script-aware fallback. A rasterization change
+    should still get its own advance measurements rather than
+    assuming layout is unaffected.
 - Chrome elements with zero-size boxes or `display:none` are excluded
   from the comparison (head content, scripts).
 - The comparison uses the FIRST fragment per element on the NCT side
