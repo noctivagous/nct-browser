@@ -1622,12 +1622,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
                 return;
             }
+            // Fail closed before any request: a page without an
+            // establishable origin gets no script fetch at all.
+            if (PageOrigin.Of(context.Uri) is null)
+            {
+                view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("Script fetch is unavailable: the page has no establishable origin."));
+                return;
+            }
             _ = RunAsync();
             async Task RunAsync()
             {
                 try
                 {
-                    var fetched = await view.fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), context.Token);
+                    // Both checks run per hop inside the checked
+                    // transport, BEFORE the hop's request is sent —
+                    // so a cross-origin redirect target is rejected
+                    // without the request (or its cookies) ever
+                    // reaching it. The origin rule applies to script
+                    // fetch only; subresources and navigation use
+                    // PageNetworkPolicy alone.
+                    var fetched = await view.fetcher.FetchCheckedAsync(target, uri =>
+                    {
+                        PageNetworkPolicy.Check(context, uri);
+                        PageOrigin.CheckSameOrigin(context.Uri, uri);
+                    }, context.Token);
                     view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes), null);
                 }
                 catch (Exception ex)
@@ -1640,7 +1658,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private void QueueFetchCompletion(PageContext context, Action<PageFetchResult?, PageFetchFailure?> completion, PageFetchResult? result, PageFetchFailure? failure)
     {
-        try { context.JsEngine?.QueueTask(() => completion(result, failure)); }
+        // A disposed (replaced or torn-down) page never receives a
+        // late result: the check is explicit here rather than relying
+        // on the engine refusing the task after disposal.
+        if (context.IsDisposed) return;
+        try { context.JsEngine?.QueueTask(() => { if (!context.IsDisposed) completion(result, failure); }); }
         catch (ObjectDisposedException) { /* the page is gone; its promise never settles */ }
     }
 

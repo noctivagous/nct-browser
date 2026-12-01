@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Bidi;
@@ -849,11 +851,14 @@ if (JavaScriptCoreEngine.IsAvailable)
     using var fView = new BrowserPageView(new BrowserSession(new FakeParser(), fStub), fStub, networkGrant);
     await fView.NavigateAsync(new Uri("https://f.test/"));
     await fView.RunScriptsAsync();
-    fView.Evaluate("window.__fr = 'pending'; fetch('https://example.test/data').then(r => { window.__fs = r.status; window.__fo = r.ok; window.__fc = r.headers.get('content-type'); return r.text(); }).then(t => { window.__fr = t; }).catch(e => { window.__fr = 'error:' + e.name; });");
+    fView.Evaluate("window.__fr = 'pending'; fetch('https://f.test/data').then(r => { window.__fs = r.status; window.__fo = r.ok; window.__fc = r.headers.get('content-type'); return r.text(); }).then(t => { window.__fr = t; }).catch(e => { window.__fr = 'error:' + e.name; });");
     for (int i = 0; i < 20 && Equals(fView.Evaluate("window.__fr"), "pending"); i++) { fView.PumpScriptTasks(); await Task.Delay(10); }
     Check(Equals(fView.Evaluate("window.__fr"), "hello fetch"), "f: fetch resolves and text() decodes the body");
     Check(Equals(fView.Evaluate("window.__fs"), 200.0) && Equals(fView.Evaluate("window.__fo"), true), "f: status and ok exposed");
     Check(Equals(fView.Evaluate("window.__fc"), "text/plain; charset=utf-8"), "f: content-type header readable");
+    fView.Evaluate("window.__fx = 'pending'; fetch('https://example.test/data').then(() => { window.__fx = 'resolved'; }).catch(e => { window.__fx = 'error:' + e.name; });");
+    for (int i = 0; i < 20 && Equals(fView.Evaluate("window.__fx"), "pending"); i++) { fView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(Equals(fView.Evaluate("window.__fx"), "error:TypeError"), "f: a cross-origin fetch rejects under the same-origin subset (section 31 covers the transport)");
     using var fDenied = new BrowserPageView(new BrowserSession(new FakeParser(), fStub), fStub);
     await fDenied.NavigateAsync(new Uri("https://f.test/"));
     await fDenied.RunScriptsAsync();
@@ -1179,7 +1184,188 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
     Console.WriteLine("Browser snapshot-coherence checks passed");
 }
 
+// ---- 31. Script fetch: the same-origin subset. PageOrigin is pure;
+// the integration arm runs the real transport, the real cookie jar
+// and the real JavaScript binding against two loopback servers whose
+// only difference is the port — which makes them different origins.
+{
+    Check(PageOrigin.Of(new Uri("http://EXAMPLE.com./path")) == PageOrigin.Of(new Uri("http://example.com:80/")), "origin: case, trailing dot and the explicit default port normalize away");
+    Check(PageOrigin.Of(new Uri("https://a.test/")) == PageOrigin.Of(new Uri("https://a.test:443/x")), "origin: https default port is 443");
+    Check(!PageOrigin.SameOrigin(new Uri("http://a.test/"), new Uri("http://a.test:8080/")), "origin: a distinct port is a distinct origin");
+    Check(!PageOrigin.SameOrigin(new Uri("http://a.test/"), new Uri("https://a.test/")), "origin: a scheme difference is a distinct origin");
+    Check(!PageOrigin.SameOrigin(new Uri("http://a.test/"), new Uri("http://sub.a.test/")), "origin: a subdomain is a distinct origin");
+    Check(PageOrigin.SameOrigin(new Uri("http://[::1]:8080/"), new Uri("http://[::1]:8080/x")), "origin: IPv6 literals compare by address and port");
+    Check(PageOrigin.Of(new Uri("data:text/html,hi")) is null && PageOrigin.Of(new Uri("about:blank")) is null && PageOrigin.Of(new Uri("file:///tmp/x")) is null && PageOrigin.Of(null) is null,
+        "origin: opaque and unavailable origins establish nothing (policies fail closed)");
+    Check(Throws<UnauthorizedAccessException>(() => PageOrigin.CheckSameOrigin(new Uri("about:blank"), new Uri("http://a.test/"))), "origin: an opaque page origin fails closed");
+    Check(Throws<UnauthorizedAccessException>(() => PageOrigin.CheckSameOrigin(new Uri("http://a.test/"), new Uri("http://b.test/"))), "origin: a cross-origin target is denied");
+
+    if (JavaScriptCoreEngine.IsAvailable)
+    {
+        using var serverB = new MiniHttpServer(path => path switch
+        {
+            "/data" => (200, "Content-Type: text/plain", "b-data"),
+            _ => (200, "Content-Type: text/html", "<title>b</title><script>window.__which='b';</script><p>page b</p>"),
+        });
+        using var serverA = new MiniHttpServer(path => path switch
+        {
+            "/data" => (200, "Content-Type: text/plain", "a-data"),
+            "/set" => (200, "Content-Type: text/plain\r\nSet-Cookie: sid=abc; Path=/", "set"),
+            "/redir-same" => (302, $"Location: /data", ""),
+            "/redir-cross" => (302, $"Location: http://127.0.0.1:{serverB.Port}/data", ""),
+            "/gate" => MiniHttpServer.Gated,
+            _ => (200, "Content-Type: text/html", "<title>a</title><p>page a</p>"),
+        });
+        var pageHtml = $$"""
+            <html><head><title>origin tests</title></head><body><script>
+            window.__r = {};
+            async function t(name, url, read) {
+              try { var resp = await fetch(url); window.__r[name] = 'ok:' + resp.status + (read ? ':' + (await resp.text()) : ''); }
+              catch (e) { window.__r[name] = 'err'; }
+            }
+            window.__run = (async () => {
+              await t('same', '/data', true);
+              await t('crossPort', 'http://127.0.0.1:{{serverB.Port}}/data', false);
+              await t('redirCross', '/redir-cross', false);
+              await t('setCookie', '/set', false);
+              await t('redirSame', '/redir-same', true);
+              await t('scheme', 'https://127.0.0.1:{{serverA.Port}}/data', false);
+            })();
+            </script></body></html>
+            """;
+        serverA.SetRoot(pageHtml);
+        var realFetcher = new PageFetcher();
+        using var oView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), realFetcher), realFetcher, networkGrant);
+        await oView.NavigateAsync(new Uri($"http://127.0.0.1:{serverA.Port}/"));
+        async Task<string?> Result(string key)
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                oView.PumpScriptTasks();
+                if (oView.Evaluate($"window.__r && window.__r.{key}") is string s) return s;
+                await Task.Delay(25);
+            }
+            return null;
+        }
+        Check(await Result("same") == "ok:200:a-data", "fetch subset: a same-origin fetch resolves with the body");
+        Check(await Result("crossPort") == "err", "fetch subset: a cross-origin fetch (distinct port) rejects");
+        Check(serverB.Requests.Count == 0, "fetch subset: the cross-origin request was never sent");
+        Check(await Result("redirCross") == "err", "fetch subset: a cross-origin redirect rejects");
+        Check(serverB.Requests.Count == 0, "fetch subset: the redirect target was rejected BEFORE its request was sent (no request, no cookies)");
+        Check(await Result("setCookie") == "ok:200", "fetch subset: the cookie-setting fetch succeeds");
+        Check(await Result("redirSame") == "ok:200:a-data", "fetch subset: a same-origin redirect resolves");
+        Check(serverA.Requests.Any(r => r.Path == "/data" && r.Cookie is not null && r.Cookie.Contains("sid=abc")),
+            "fetch subset: the session cookie rides the same-origin redirect's second request");
+        Check(await Result("scheme") == "err", "fetch subset: an https URL on an http origin rejects (scheme is part of the origin)");
+
+        // Cancellation at the transport: a gated request with an
+        // already-cancelled token unwinds as cancelled.
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var pageA = new Uri($"http://127.0.0.1:{serverA.Port}/");
+        Check(await ThrowsAsync<OperationCanceledException>(realFetcher.FetchCheckedAsync(new Uri($"http://127.0.0.1:{serverA.Port}/data"),
+            uri => PageOrigin.CheckSameOrigin(pageA, uri), cancelled.Token)),
+            "fetch subset: a cancelled token unwinds the checked fetch");
+
+        // Navigation replacement: a fetch in flight on page A must
+        // never deliver after the view navigates to page B.
+        serverA.SetRoot("<html><head><title>a2</title></head><body><script>window.__late='pending'; fetch('/gate').then(() => window.__late='resolved', () => window.__late='rejected');</script><p>a2</p></body></html>");
+        await oView.NavigateAsync(new Uri($"http://127.0.0.1:{serverA.Port}/"));
+        for (int i = 0; i < 100 && !serverA.Requests.Any(r => r.Path == "/gate"); i++) await Task.Delay(25);
+        Check(serverA.Requests.Any(r => r.Path == "/gate"), "fetch subset: the gated fetch is in flight");
+        await oView.NavigateAsync(new Uri($"http://127.0.0.1:{serverB.Port}/"));
+        serverA.ReleaseGate();
+        for (int i = 0; i < 20; i++) { oView.PumpScriptTasks(); await Task.Delay(25); }
+        Check((string?)oView.Evaluate("window.__which") == "b" && (string?)oView.Evaluate("typeof window.__late") == "undefined",
+            "fetch subset: the replaced page's late fetch result is never delivered; the new page stands");
+        Console.WriteLine("Browser fetch-origin checks passed");
+    }
+    else Console.WriteLine("Browser fetch-origin integration skipped (JavaScriptCore unavailable)");
+}
+
 Console.WriteLine("Browser page-context checks passed");
+
+static bool Throws<T>(Action action) where T : Exception
+{
+    try { action(); return false; }
+    catch (T) { return true; }
+    catch { return false; }
+}
+
+/// <summary>A one-request-per-connection loopback HTTP responder on
+/// an ephemeral port, scripted by path. Records every request's path
+/// and Cookie header. The Gated response waits for ReleaseGate.</summary>
+sealed class MiniHttpServer : IDisposable
+{
+    public static readonly (int Status, string Headers, string Body) Gated = (-1, "", "");
+    private readonly TcpListener listener;
+    private readonly Func<string, (int Status, string Headers, string Body)> responder;
+    private readonly CancellationTokenSource stop = new();
+    private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly List<(string Path, string? Cookie)> requests = new();
+    private string? rootHtml;
+
+    public MiniHttpServer(Func<string, (int Status, string Headers, string Body)> responder)
+    {
+        this.responder = responder;
+        listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = AcceptLoop();
+    }
+
+    public int Port { get; }
+    public List<(string Path, string? Cookie)> Requests { get { lock (requests) return new(requests); } }
+    public void SetRoot(string html) => rootHtml = html;
+    public void ReleaseGate() => gate.TrySetResult();
+
+    private async Task AcceptLoop()
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            TcpClient client;
+            try { client = await listener.AcceptTcpClientAsync(stop.Token); }
+            catch { return; }
+            _ = Serve(client);
+        }
+    }
+
+    private async Task Serve(TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                var stream = client.GetStream();
+                var headerBytes = new List<byte>();
+                var one = new byte[1];
+                while (headerBytes.Count < 16384)
+                {
+                    if (await stream.ReadAsync(one, stop.Token) == 0) return;
+                    headerBytes.Add(one[0]);
+                    int n = headerBytes.Count;
+                    if (n >= 4 && headerBytes[n - 4] == '\r' && headerBytes[n - 3] == '\n' && headerBytes[n - 2] == '\r' && headerBytes[n - 1] == '\n') break;
+                }
+                var text = Encoding.ASCII.GetString(headerBytes.ToArray());
+                var lines = text.Split("\r\n");
+                var path = lines[0].Split(' ')[1].Split('?')[0];
+                string? cookie = null;
+                foreach (var line in lines)
+                    if (line.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)) cookie = line[7..].Trim();
+                lock (requests) requests.Add((path, cookie));
+                var (status, headers, body) = path == "/" && rootHtml is not null ? (200, "Content-Type: text/html", rootHtml) : responder(path);
+                if (status == Gated.Status) { await gate.Task.WaitAsync(stop.Token); (status, headers, body) = (200, "Content-Type: text/plain", "late"); }
+                var bodyBytes = Encoding.UTF8.GetBytes(body);
+                var head = $"HTTP/1.1 {status} X\r\n{headers}\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
+                await stream.WriteAsync(bodyBytes);
+            }
+            catch { /* the client went away (cancellation looks like this) */ }
+        }
+    }
+
+    public void Dispose() { stop.Cancel(); listener.Stop(); stop.Dispose(); }
+}
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
 /// signal their arrival, then wait for Release (or cancellation).</summary>

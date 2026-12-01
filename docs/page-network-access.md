@@ -145,3 +145,70 @@ tests (checks exit 0). The stable publish was refreshed the same day
 and verified with the shortcut's own configuration — the stable exe
 launched with no grant variable set loads the external script
 (`verify-stable-default.ps1`).
+
+## Script fetch: the same-origin subset (applied 2026-12-01)
+
+Script-facing `fetch()` is now restricted to the page's own origin.
+`PageOrigin` establishes an explicit origin — scheme, normalized
+host, effective port — from the page's final URL, and the fetch
+bridge composes it with the existing capability and mixed-content
+checks inside the checked transport, so the origin test runs on the
+initial request and on every redirect target BEFORE that hop's
+request is sent. A page whose origin cannot be established (no URL,
+or a non-HTTP(S) one) fails closed: its fetches reject without any
+request. Denials reject the promise through the page's task queue;
+a disposed or superseded page never receives a late result (the
+completion path checks disposal explicitly, in addition to the
+engine refusing tasks after teardown).
+
+Compatibility tradeoff, stated plainly: **legitimate cross-origin
+fetch() calls now fail** — including to origins that would happily
+serve them under CORS — until CORS is implemented
+(docs/cors-design.md). This is a deliberate conservative subset,
+not Fetch conformance: the binding is GET-only with no request
+headers, mode, or credentials surface, and the subset matches what
+the binding can actually enforce.
+
+The rule is specific to script-readable fetch responses.
+Cross-origin scripts, stylesheets and images (opaque responses a
+page cannot read), form submissions, and top-level navigation are
+NOT same-origin-restricted; they remain governed by the capability
+grant and the per-hop scheme/mixed-content checks alone.
+
+### Cookie behaviour on fetch (audited 2026-12-01)
+
+One in-memory CookieContainer backs both transports for the whole
+session. Because the origin check runs before a hop is sent, a
+cross-origin redirect target is rejected before the request exists
+— the container never attaches that origin's cookies to it and it
+receives nothing (Browser.Checks section 31 proves this against a
+recording server: the target sees zero requests). Within a
+same-origin redirect chain, cookies behave as the container's
+RFC 6265 domain/path/secure matching dictates: Set-Cookie from each
+hop is stored, and matching cookies ride the next hop (also proven
+in section 31).
+
+What remains incomplete about cookies, unchanged by this slice:
+
+- No SameSite enforcement: the container does not implement
+  SameSite=Lax/Strict sending rules, so cookies attached to
+  subresource and form requests do not follow modern browser
+  cross-site defaults.
+- One jar for the whole session: no per-site partitioning, no
+  expiry or eviction policy beyond the container's defaults, and
+  nothing persists across launches (deliberate — a controlled
+  session starts cookieless).
+- document.cookie hides HttpOnly cookies; the wire path honours
+  them. Secure cookies are only sent to HTTPS by the container's
+  own matching.
+
+## Remaining gaps (unchanged by this slice)
+
+The fetch subset protects response READING across origins. It does
+not stop a page from SENDING requests elsewhere: cross-origin
+subresources, form posts and navigations still reach whatever they
+address, including local and private network services
+(docs/private-network-access-plan.md). There is still no process
+isolation — page script runs in-process — so this browser is not
+safe for arbitrary untrusted content, and nothing in this document
+should be read as claiming otherwise.
