@@ -164,9 +164,12 @@ unimplemented properties — feature gaps, not measurement differences.
     `testpages/glyph-paint.html` at 64px (ink widths, old painter →
     new): "AV" 85 → 80 and "To" 70 → 63 (the shaped kern amounts,
     ×4), the unkerned control string unchanged at 371, "ffi"/"office"
-    in Times New Roman 56 → 55 and 145 → 144. Arabic now paints its
-    shaped (joined) letterforms; word order is still logical, pending
-    bidi reordering and script-aware fallback. A rasterization change
+    in Times New Roman 56 → 55 and 145 → 144. Arabic paints its
+    shaped (joined) letterforms, and bidirectional layout is now
+    implemented (ICU-resolved levels, per-line visual ordering), so
+    Arabic word order matches Chrome as well; the remaining Arabic
+    differences are advance metrics under fallback, and script-aware
+    fallback clustering is still open. A rasterization change
     should still get its own advance measurements rather than
     assuming layout is unaffected.
 - Chrome elements with zero-size boxes or `display:none` are excluded

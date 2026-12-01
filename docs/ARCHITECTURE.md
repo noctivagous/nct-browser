@@ -137,6 +137,44 @@ the line builder charged a candidate word's trailing space against the
 fit test, breaking lines one space early whenever a word just fit;
 trailing space now hangs (LineItem.TrailingHang) as CSS requires.
 
+## Bidirectional text
+
+The document stays in logical order end to end. When a host bidi
+resolver is present, each inline run's text is resolved once per run:
+paragraph direction comes from the CSS `direction` property, then the
+`dir` attribute (BoxGeneration resolves it through the DOM ancestors
+into every box, so layout never looks back at the DOM), then the
+resolver's first-strong-character rule. The engine seam is
+`IBidiResolver` (levels only); the host implementation is ICU's ubidi
+from the Windows inbox icuuc.dll — the maintained UAX #9 reference, no
+binary to ship. Line breaking happens in logical order, as UAX #9
+requires; afterwards each line's items are re-placed in visual order
+by the engine's L2 permutation, which the host checks cross-verify
+against ICU's own `ubidi_reorderVisual`. The ordering items are words
+AND their trailing spaces as separate items with their own levels —
+a space whose level differs from its word's (the level-1 space
+between a level-2 number and a level-2 Latin word in an RTL
+paragraph) breaks the run, and treating word+space as one item orders
+such pairs backwards. A word's fragment keeps its advance box (word +
+trailing space wherever the space landed); `GlyphOffsetX` records
+where its glyphs start inside the box, and the painter honours it.
+Line records list fragments in visual order, each carrying its
+logical source offset and level, so the visual-to-logical mapping
+survives for debugging, selection and hit testing.
+
+Shaping across boundaries: a word split across adjacent text nodes
+(script-built text, an inline element starting mid-word) is merged
+into ONE segment during collection — shaping pieces separately would
+break Arabic joining at the seam. `testpages/bidi.html` is the
+comparison fixture (pure Arabic wrapped, Arabic/Latin/digits mixed in
+both paragraph directions, split words, Hebrew); all five blocks'
+line texts match Chrome, as does example.com's Arabic paragraph.
+Not implemented: `unicode-bidi` (bidi-override, plaintext), explicit
+embedding controls, and line records for flex/grid/table text (the
+existing v1 scope). One platform note: the inbox ICU's
+`ubidi_getVisualRun` does not write its direction output (verified by
+probe), so tests use `ubidi_reorderVisual` as the reference instead.
+
 ## Decisions
 
 - JavaScript: JavaScriptCore from the WinCairo port, behind `IJsEngine` from

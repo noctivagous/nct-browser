@@ -24,6 +24,7 @@ public static class DebugInfo
         b.AppendLine($"status: {DebugBridge.Current.StatusText}");
         b.AppendLine($"lexbor available: {LexborHtmlParser.IsAvailable}");
         b.AppendLine($"javascriptcore available: {JavaScriptCoreEngine.IsAvailable}");
+        b.AppendLine($"bidi (ICU ubidi): {Nct.Browser.Core.Bidi.IcuBidiResolver.IsAvailable}");
         b.AppendLine($"debug log file: {BrowserDebugLog.FilePath}");
         b.AppendLine($"debug server: http://127.0.0.1:8797/");
         if (DebugBridge.Current.SurfaceSize is { } surface) b.AppendLine($"paint surface (device px): {surface()}");
@@ -168,6 +169,7 @@ public static class DebugInfo
                         spaceAfter = R(Math.Max(0, f.Rect.Width - wordOnly)),
                         fontSize = R(f.FontSize), fontFamily = f.FontFamily, fontWeight = f.FontWeight, fontItalic = f.FontItalic,
                         resolvedFace = FontFallback.FaceNameFor(f.Text, face),
+                        sourceOffset = f.SourceOffset, bidiLevel = f.BidiLevel, glyphOffsetX = R(f.GlyphOffsetX),
                     });
                 }
                 lines.Add(new

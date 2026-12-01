@@ -1,5 +1,6 @@
 using System.Text;
 using Nct.Browser.Core;
+using Nct.Browser.Core.Bidi;
 using Nct.Browser.Core.JavaScript;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
@@ -128,6 +129,45 @@ if (JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser scheduling checks passed");
 }
 else Console.WriteLine("skip: JavaScriptCore unavailable - scheduling checks not run");
+
+// ---- 8. Bidi: ICU levels, and the engine's visual order cross-checked
+// against ICU's own visual runs (not against the engine's own logic).
+if (IcuBidiResolver.IsAvailable)
+{
+    var bResolver = new IcuBidiResolver();
+    var bLtr = bResolver.Resolve("hello world", BidiParagraphDirection.Auto);
+    Check(!bLtr.IsRightToLeft && bLtr.Levels.All(l => l == 0), "ICU: Latin paragraph resolves LTR, all levels 0");
+    var bRtl = bResolver.Resolve("مرحبا بالعالم", BidiParagraphDirection.Auto);
+    Check(bRtl.IsRightToLeft && bRtl.Levels.All(l => l == 1), "ICU: Arabic paragraph auto-resolves RTL, all levels 1");
+    var bMixed = bResolver.Resolve("مرحبا hello 123", BidiParagraphDirection.RightToLeft);
+    Check(bMixed.Levels[0] == 1 && bMixed.Levels[6] == 2 && bMixed.Levels[12] == 2, "ICU: in an RTL paragraph, Latin and digits embed at level 2");
+
+    // View level: the same mixed paragraph through the whole pipebLine.
+    // ICU's visual runs give the reference word order; the engine's line
+    // fragments (listed in visual order, carrying logical offsets) must
+    // agree with it.
+    const string bMixedText = "مرحبا بالعالم hello";
+    using var bView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await bView.LoadBytesAsync(Encoding.UTF8.GetBytes("text:" + bMixedText));
+    bView.Relayout(400, 300);
+    var bLine = bView.Layout!.Lines.Single(l => l.Fragments.Count == 3);
+    Check(string.Join(",", bLine.Fragments.Select(f => f.Text)) == "hello,بالعالم,مرحبا", "view: mixed paragraph displays in visual order");
+    Check(string.Join(",", bLine.Fragments.Select(f => f.SourceOffset)) == "14,6,0", "view: visual fragments carry their logical source offsets");
+    var bCharOrder = IcuBidiResolver.ReorderVisual(bResolver.Resolve(bMixedText, BidiParagraphDirection.Auto).Levels);
+    var bWordOrder = new[] { 0, 6, 14 }.OrderBy(offset => Array.IndexOf(bCharOrder, offset)).ToArray();
+    Check(bLine.Fragments.Select(f => f.SourceOffset).SequenceEqual(bWordOrder), "view: engine order matches ICU's own visual runs");
+
+    // The number case: in "…بالعالم 123 test…", ICU gives the space after
+    // 123 level 1, so 123 and test are separate level-2 runs and the
+    // visual order places test left of 123 — as Chrome renders it.
+    using var bView2 = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await bView2.LoadBytesAsync(Encoding.UTF8.GetBytes("text:مرحبا hello بالعالم 123 test نهاية الجملة"));
+    bView2.Relayout(800, 300);
+    var bLine2 = bView2.Layout!.Lines.Single(l => l.Fragments.Count == 7);
+    Check(string.Join(",", bLine2.Fragments.Select(f => f.Text)) == "الجملة,نهاية,test,123,بالعالم,hello,مرحبا", "view: a number between Arabic and Latin orders as ICU and Chrome place it");
+    Console.WriteLine("Browser bidi checks passed");
+}
+else Console.WriteLine("skip: ICU unavailable - bidi checks not run");
 
 Console.WriteLine("Browser page-context checks passed");
 

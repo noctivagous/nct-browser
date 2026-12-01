@@ -97,20 +97,41 @@ LINES_JS = r"""
     const textNodes = ownTextNodes(el);
     if (!textNodes.some(n => n.textContent.trim())) continue;
     const words = [];
+    const isCjk = (ch) => /[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/.test(ch);
+    let prevEndedMidWord = false;
     for (const node of textNodes) {
       const text = node.textContent;
       // Words, with each CJK character as its own token — the same
       // segmentation NCT's line breaking uses (UAX #14 breaks between
       // CJK characters), so the two sides' word lists are comparable.
       const re = /[^\s\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]+|[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/g; let m;
+      let firstInNode = true;
       while ((m = re.exec(text))) {
         const range = document.createRange();
         range.setStart(node, m.index);
         range.setEnd(node, m.index + m[0].length);
         const r = range.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) continue;
-        words.push({ text: m[0], x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height });
+        // A word split across text-node boundaries (an inline element
+        // starting mid-word, script-inserted nodes) is ONE word in the
+        // rendered text — Chrome shapes it joined, and NCT segments it
+        // as one — so merge a continuation token into the previous word
+        // instead of reporting the pieces. CJK tokens never merge: each
+        // character is its own segment on both sides.
+        const prev = words[words.length - 1];
+        if (firstInNode && prevEndedMidWord && prev && m.index === 0 &&
+            !isCjk(prev.text[prev.text.length - 1]) && !isCjk(m[0][0])) {
+          const nx = Math.min(prev.x, r.x + scrollX);
+          const nr = Math.max(prev.x + prev.w, r.x + scrollX + r.width);
+          prev.text += m[0];
+          prev.x = nx; prev.w = nr - nx;
+          prev.h = Math.max(prev.h, r.height);
+        } else {
+          words.push({ text: m[0], x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height });
+        }
+        firstInNode = false;
       }
+      prevEndedMidWord = text.length > 0 && !/\s/.test(text[text.length - 1]);
     }
     if (!words.length) continue;
     const rawLines = [];

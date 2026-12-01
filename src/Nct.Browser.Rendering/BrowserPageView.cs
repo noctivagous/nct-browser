@@ -1,6 +1,7 @@
 using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
+using Nct.Browser.Core.Bidi;
 using Nct.Browser.Core.JavaScript;
 using Nct.Layout.Browser;
 using SkiaSharp;
@@ -29,6 +30,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
     private readonly BrowserSession session;
     private readonly PageFetcher fetcher;
     private readonly HarfBuzzTextMeasurer measurer = new();
+    private readonly IcuBidiResolver? bidiResolver = IcuBidiResolver.IsAvailable ? new IcuBidiResolver() : null;
     private readonly object gate = new();
     private PageContext? current;
     private PageContext? building;
@@ -388,7 +390,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
         sheets.AddRange(context.AuthorSheets);
         context.Styles = Cascade.Compute(document, sheets, new CssMediaContext(viewportWidth, viewportHeight));
         var boxes = BoxGeneration.Generate(document, context.Styles, this);
-        context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer);
+        context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
         context.LaidOutVersion = document.Version;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;

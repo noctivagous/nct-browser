@@ -99,7 +99,10 @@ public static class FragmentPainter
                 // the canvas text path, whose advances differ from the
                 // shaper's on kern pairs and ligatures (see the compare
                 // README's Fonts entry for the measured deltas).
-                double advance = 0;
+                // GlyphOffsetX: for an RTL word the trailing space sits at
+                // the fragment's left edge (it follows the word logically,
+                // precedes it visually), so the glyphs start that far in.
+                double advance = fragment.GlyphOffsetX;
                 foreach (var segment in FontFallback.SegmentText(fragment.Text, face))
                 {
                     var shaped = FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize);
