@@ -144,6 +144,21 @@ public static class DebugServer
                     var prevented = await OnUiAsync(() => DebugBridge.Current.View?.DispatchClick(x, y) ?? false);
                     await WriteJsonAsync(context, new { ok = true, defaultPrevented = prevented });
                     break;
+                case "/controls":
+                    var controlsJson = await OnUiAsync(() => DebugInfo.ControlsJson(DebugBridge.Current.View));
+                    await WriteBytesAsync(context, Encoding.UTF8.GetBytes(controlsJson), "application/json");
+                    break;
+                case "/key":
+                    var key = request.QueryString["key"] ?? throw new ArgumentException("key query parameter required");
+                    var keyHandled = await OnUiAsync(() => DebugBridge.Current.View?.SendKey(key) ?? false);
+                    await WriteJsonAsync(context, new { ok = true, handled = keyHandled });
+                    break;
+                case "/text":
+                    string text;
+                    using (var reader = new StreamReader(request.InputStream, Encoding.UTF8)) text = await reader.ReadToEndAsync();
+                    var textHandled = await OnUiAsync(() => DebugBridge.Current.View?.InsertText(text) ?? false);
+                    await WriteJsonAsync(context, new { ok = true, handled = textHandled });
+                    break;
                 case "/log/clear":
                     BrowserDebugLog.Clear();
                     await WriteJsonAsync(context, new { ok = true });

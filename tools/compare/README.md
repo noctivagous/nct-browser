@@ -120,8 +120,14 @@ selected Web Platform Tests (css/css-text) served the same way, with
 `Ahem.ttf` installed per-user on the rig so both engines resolve the
 test font identically. Known results (2026-11-30): the fixture wraps
 identically except one Courier New line that is an exact boundary
-case; `wpt/trailing-ideographic-space-001.html` wraps identically;
-the `ch`-unit tests (`hanging-whitespace-004`, `white-space-normal-011`,
+case; `wpt/trailing-ideographic-space-001.html` — its positioned
+`width: max-content` boxes now shrink-wrap (they previously took the
+full containing-block width) and its `<br>` breaks are honoured, so
+the box structure matches Chrome; the remaining width delta on that
+page is one glyph advance (あ measures ≈13.1px through the fallback
+face NCT picks, Yu Gothic UI, vs 16.0 in Chrome's Yu Gothic) — the
+script-aware fallback slice's subject, not a sizing error. The
+`ch`-unit tests (`hanging-whitespace-004`, `white-space-normal-011`,
 `break-spaces-001`, `line-break-anywhere-001`) diverge at content
 width because NCT does not resolve the `ch` unit yet, and
 `break-spaces` / `word-break: break-all` / `line-break: anywhere` are

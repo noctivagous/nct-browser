@@ -191,3 +191,86 @@ probe), so tests use `ubidi_reorderVisual` as the reference instead.
 - Doctype and template contents are currently dropped at import with
   diagnostics (engine `HtmlImport`); compat mode and inert fragments are not
   yet represented.
+
+## Intrinsic sizing for positioned boxes
+
+`width` now distinguishes the intrinsic keywords from lengths and
+from `auto`, in `DocumentLayout`'s width resolution: `min-content`,
+`max-content` and `fit-content` resolve from the measured content
+contributions (the same `MaxContentOuter`/`MinContentOuter` the
+table, flex and grid paths use), and a positioned (`absolute` /
+`fixed`) box with `width: auto` shrink-wraps by the fit-content
+formula — `max(min-content, min(max-content, available))` — instead
+of filling its containing block. The result feeds the normal
+definite-width path, so `min-width`/`max-width` clamps and
+`box-sizing` still apply; `left`+`right` with `width: auto` still
+stretches (that case is resolved before, as a forced width).
+ParityChecks pin the behaviour at several containing-block widths
+(200/400 for max-content stability, 40 for the fit clamp, 10 for the
+min-content floor) and through block children. The
+trailing-ideographic-space WPT fixture verifies it end to end: its
+boxes are shrink-wrapped to Chrome's structure (the remaining delta
+there is one glyph's fallback advance, not sizing).
+
+`<br>` is implemented as part of the same work, because the fixture
+needs it: box generation marks it (`BoxData.ForcedBreak`), the line
+builders end the current line after it (a `BreakAfter` flag on line
+items, in both the float and non-float paths), a split word never
+merges across it, and max-content contributions take the widest
+br-separated segment instead of the sum. A trailing `<br>` does not
+yet create the final empty line box.
+
+## Form controls: the control host contract
+
+Controls are built on one host contract, not per-widget paths:
+
+- **Engine seam.** `IControlInfoProvider` (with `IImageInfoProvider`
+  in the engine's Browser layer): box generation classifies an
+  element by tag + `type` attribute into a `ControlKind` and asks
+  the host for its intrinsic size at the element's resolved font.
+  The control becomes a replaced box (`BoxData.Control` records the
+  kind); its content makes no child boxes — a button's label is
+  painted by the host from the DOM, as an `<svg>` subtree is.
+  Without a provider, control elements keep ordinary boxes.
+- **Host state.** `ControlState` per control, owned by the page's
+  `PageContext` and keyed by source node id: current value, caret,
+  placeholder, label, and the font the metrics were taken at.
+  `BrowserPageView` implements the metrics (text input: `size`
+  attribute × the "0" advance + padding; button: measured label +
+  padding), focus (one focused control per page), editing
+  (`SendKey`/`InsertText`, firing the `input` event), and the
+  accessibility-facing snapshot (`GetControls()` → kind, role,
+  accessible name, value, focus, laid-out box — also served by the
+  debug server's `/controls`).
+- **Painting.** The UA sheet gives inputs and buttons their chrome
+  (background + border longhands); `FragmentPainter` paints the
+  content from the control state — value or grayed placeholder
+  clipped to the content box, caret when focused, centred label,
+  accent focus ring.
+- **Interaction.** Shell taps and script share the one state:
+  `DispatchClick` focuses the hit control (activation is the click
+  event itself); the shell routes physical keys (WinUI `KeyDown` /
+  `CharacterReceived` on the canvas) into `SendKey`/`InsertText`;
+  the debug server drives the same paths (`/key`, `/text`). Script
+  reaches controls through `IControlBridge`: `element.value`
+  get/set, `element.focus()`, `element.click()`,
+  `document.activeElement`.
+- **First families:** text inputs (`input` with a text-like or
+  missing `type`) and buttons (`<button>`, `input` of type
+  button/submit/reset). **Not implemented, deliberately:** form
+  submission (a submit button's activation stops at the click
+  event), constraint validation, `textarea`/`select`/checkbox/radio
+  and the other input types (they keep ordinary boxes until their
+  family joins the contract), selection ranges beyond a caret, and
+  IME composition.
+
+## Rendering status
+
+Qualified, as of 2026-11-30: the block, inline, flex, grid, table,
+image, SVG, bidi and control paths above are working for the cases
+their checks and fixtures cover, and the comparison harness measures
+them against Chrome for Testing continuously. They are not claimed
+fully conformant: coverage is established test by test (ParityChecks,
+Browser.Checks, the WPT fixtures under tools/compare), and known
+gaps are recorded where they were diagnosed rather than smoothed
+over.

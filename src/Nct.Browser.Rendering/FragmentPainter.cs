@@ -12,7 +12,7 @@ namespace Nct.Browser.Rendering;
 /// </summary>
 public static class FragmentPainter
 {
-    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, double minHeight = 0, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null)
+    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, double minHeight = 0, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(styles);
@@ -21,7 +21,7 @@ public static class FragmentPainter
         using var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
         canvas.Clear(background ?? SKColors.White);
-        Paint(canvas, layout, styles, fontFamily, images, null, svgRoots, document);
+        Paint(canvas, layout, styles, fontFamily, images, null, svgRoots, document, controls);
         using var image = SKImage.FromBitmap(bitmap);
         using var data = image.Encode(SKEncodedImageFormat.Png, 100);
         return data.ToArray();
@@ -34,7 +34,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -74,6 +74,12 @@ public static class FragmentPainter
                     using var borderPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = (float)borderWidth, Color = bc };
                     canvas.DrawRect(skRect, borderPaint);
                 }
+                // Form controls: the background and border above are the
+                // control's chrome (from the UA sheet); the host's
+                // control state paints the content — value or label,
+                // placeholder, caret, focus ring.
+                if (fragment.SourceNodeId is { } controlNodeId && controls?.Invoke(controlNodeId) is { } controlInfo)
+                    PaintControl(canvas, fragment, controlInfo);
             }
             else
             {
@@ -83,8 +89,9 @@ public static class FragmentPainter
                 // paints the measurer's shaped glyph runs per fallback
                 // segment (see PaintShapedRun), so what was measured is
                 // what lands on the canvas. Arabic glyphs take their
-                // shaped (joined) forms, but words remain in logical
-                // order until bidi reordering lands.
+                // shaped (joined) forms; each line's words were placed
+                // in visual order by layout (bidi), and each fragment
+                // knows where its glyphs start within its box.
                 var face = new FontFace(fragment.FontFamily ?? fontFamily, fragment.FontWeight, fragment.FontItalic);
                 var typeface = FontResolver.Resolve(face);
                 using var font = new SKFont(typeface, (float)fontSize);
@@ -110,6 +117,72 @@ public static class FragmentPainter
                     advance += shaped.Width;
                 }
             }
+        }
+    }
+
+    /// <summary>Paints shaped text at a point, segment by segment through
+    /// the same fallback + shaping path the measurer uses.</summary>
+    private static void PaintShapedText(SKCanvas canvas, string text, FontFace face, double fontSize, double x, double baselineY, SKPaint paint)
+    {
+        double advance = 0;
+        foreach (var segment in FontFallback.SegmentText(text, face))
+        {
+            var shaped = FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize);
+            PaintShapedRun(canvas, shaped, segment.Text, segment.Typeface, fontSize, x + advance, baselineY, paint);
+            advance += shaped.Width;
+        }
+    }
+
+    private static double MeasureShapedWidth(string text, FontFace face, double fontSize)
+    {
+        double width = 0;
+        foreach (var segment in FontFallback.SegmentText(text, face))
+            width += FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize).Width;
+        return width;
+    }
+
+    /// <summary>Paints a form control's content into its laid-out box:
+    /// a text input's value (or its placeholder, grayed) clipped to the
+    /// content box, with the caret when focused; a button's label,
+    /// centred. A focused control gets an accent ring inside its border.</summary>
+    private static void PaintControl(SKCanvas canvas, Fragment fragment, ControlPaintInfo info)
+    {
+        var content = fragment.ContentBox;
+        var typeface = FontResolver.Resolve(info.Face);
+        using var font = new SKFont(typeface, (float)info.FontSize);
+        var metrics = font.Metrics;
+        double lineHeight = metrics.Descent - metrics.Ascent;
+        double baseline = content.Y + (content.Height - lineHeight) / 2 - metrics.Ascent;
+        if (info.Kind == ControlKind.TextInput)
+        {
+            string shown = info.Text.Length > 0 ? info.Text : info.Placeholder ?? "";
+            if (shown.Length > 0)
+            {
+                using var paint = new SKPaint { Color = info.Text.Length > 0 ? SKColors.Black : new SKColor(0x75, 0x75, 0x75), IsAntialias = true };
+                canvas.Save();
+                canvas.ClipRect(new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
+                PaintShapedText(canvas, shown, info.Face, info.FontSize, content.X + 2, baseline, paint);
+                canvas.Restore();
+            }
+            if (info.Focused)
+            {
+                int caret = Math.Clamp(info.Caret, 0, info.Text.Length);
+                double caretX = content.X + 2 + MeasureShapedWidth(info.Text[..caret], info.Face, info.FontSize);
+                using var caretPaint = new SKPaint { Color = SKColors.Black, StrokeWidth = 1 };
+                canvas.DrawLine((float)caretX, (float)(baseline + metrics.Ascent), (float)caretX, (float)(baseline + metrics.Descent), caretPaint);
+            }
+        }
+        else if (info.Label.Length > 0)
+        {
+            double labelWidth = MeasureShapedWidth(info.Label, info.Face, info.FontSize);
+            using var paint = new SKPaint { Color = SKColors.Black, IsAntialias = true };
+            PaintShapedText(canvas, info.Label, info.Face, info.FontSize, content.X + Math.Max(0, (content.Width - labelWidth) / 2), baseline, paint);
+        }
+        if (info.Focused)
+        {
+            using var ring = new SKPaint { Color = new SKColor(0x1a, 0x73, 0xe8), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true };
+            var b = fragment.BorderBox;
+            canvas.DrawRect(new SKRect((float)b.X + 0.5f, (float)b.Y + 0.5f, (float)(b.X + b.Width) - 0.5f, (float)(b.Y + b.Height) - 0.5f), ring);
         }
     }
 

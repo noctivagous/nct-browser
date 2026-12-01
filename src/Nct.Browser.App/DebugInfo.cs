@@ -127,6 +127,32 @@ public static class DebugInfo
     /// of the word alone, the trailing-space advance the layout accounted
     /// for it, and the typeface the face resolution actually selected.
     /// </summary>
+    /// <summary>The page's form controls as the control host contract
+    /// exposes them: kind, role and accessible name, current value,
+    /// focus, and the laid-out box. The same records an accessibility
+    /// tree would consume.</summary>
+    public static string ControlsJson(BrowserPageView? view)
+    {
+        if (view is null) return "{\"controls\":[]}";
+        var paths = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (view.Document is { } document) BuildPaths(document.DocumentNode, "", paths);
+        return JsonSerializer.Serialize(new
+        {
+            focused = view.FocusedControlId,
+            controls = view.GetControls().Select(c => new
+            {
+                nodeId = c.NodeId,
+                path = paths.TryGetValue(c.NodeId, out var p) ? p : null,
+                kind = c.Kind,
+                role = c.Role,
+                name = c.Name,
+                value = c.Value,
+                focused = c.Focused,
+                box = c.Box is { } b ? new { x = b.X, y = b.Y, width = b.Width, height = b.Height } : null,
+            }).ToArray(),
+        });
+    }
+
     public static string LinesJson(BrowserPageView? view)
     {
         if (view?.Layout is not { } layout || view.Document is not { } document)

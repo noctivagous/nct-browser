@@ -39,6 +39,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr eventClass;
     private readonly List<IntPtr> allocations = [];
     private readonly JsTaskScheduler scheduler;
+    private readonly IControlBridge? controls;
     private IntPtr hostFunctionClass;
     private IntPtr queueMicrotaskFunction;
     private readonly List<IntPtr> hostFunctionObjects = [];
@@ -78,6 +79,11 @@ internal sealed class DomBindings : IDisposable
     private static readonly SetPropertyCallback setLang = SetLang;
     private static readonly GetPropertyCallback getNavigatorLanguage = GetNavigatorLanguage;
     private static readonly GetPropertyCallback getNavigatorLanguages = GetNavigatorLanguages;
+    private static readonly GetPropertyCallback getValue = GetValue;
+    private static readonly SetPropertyCallback setValue = SetValue;
+    private static readonly CallAsFunctionCallback callFocus = CallFocus;
+    private static readonly CallAsFunctionCallback callClickElement = CallClickElement;
+    private static readonly GetPropertyCallback getActiveElement = GetActiveElement;
     private static readonly GetPropertyCallback getEventType = GetEventType;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventCurrentTarget = GetEventCurrentTarget;
@@ -88,11 +94,12 @@ internal sealed class DomBindings : IDisposable
     private IntPtr navigatorClass;
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null)
     {
         this.context = context;
         this.document = document;
         this.scheduler = scheduler;
+        this.controls = controls;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
         classListClass = CreateClass("NctClassList", [], ClassListFunctions());
@@ -372,7 +379,8 @@ internal sealed class DomBindings : IDisposable
         ("parentElement", getParentElement, null, 2),
         ("children", getChildren, null, 2),
         ("classList", getClassList, null, 2),
-        ("lang", getLang, setLang, 0)
+        ("lang", getLang, setLang, 0),
+        ("value", getValue, setValue, 0)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
@@ -386,7 +394,9 @@ internal sealed class DomBindings : IDisposable
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
-        ("prepend", callPrepend, 0)
+        ("prepend", callPrepend, 0),
+        ("focus", callFocus, 0),
+        ("click", callClickElement, 0)
     ];
 
     private static IntPtr GetTagName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -409,6 +419,65 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null) return false;
         return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "id", ToManagedString(ctx, value)));
+    }
+
+    // ---- form controls: value / focus / activation through the bridge ----
+
+    private static bool IsFormControl(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } name &&
+        (name.Equals("input", StringComparison.OrdinalIgnoreCase) || name.Equals("button", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("textarea", StringComparison.OrdinalIgnoreCase) || name.Equals("select", StringComparison.OrdinalIgnoreCase));
+
+    private static IntPtr GetValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
+        // The host's control state is the live value; without a bridge
+        // (bare bindings), the value attribute is all there is.
+        var value = target.Bindings.controls?.GetControlValue(target.Node.Id) ?? target.Node.GetAttribute("value") ?? "";
+        return MakeString(ctx, value);
+    }
+
+    private static bool SetValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormControl(target.Node)) return false;
+        var text = ToManagedString(ctx, value);
+        if (target.Bindings.controls is { } bridge) bridge.SetControlValue(target.Node.Id, text);
+        else target.Bindings.document.SetAttribute(target.Node, "value", text);
+        return true;
+    }
+
+    private static IntPtr CallFocus(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && IsFormControl(target.Node)) target.Bindings.controls?.FocusControl(target.Node.Id);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallClickElement(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null) target.Bindings.DispatchEvent(target.Node, "click");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetActiveElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var bindings = target.Bindings;
+        if (bindings.controls?.FocusedControlId is { } focusedId
+            && bindings.document.Descendants(bindings.document.DocumentNode).FirstOrDefault(n => n.Id == focusedId) is { } focused)
+            return bindings.WrapElement(focused);
+        var body = bindings.document.Descendants(bindings.document.DocumentNode)
+            .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase));
+        return body is null ? JSValueMakeNull(ctx) : bindings.WrapElement(body);
     }
 
     private static IntPtr GetTextContent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -592,7 +661,8 @@ internal sealed class DomBindings : IDisposable
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DocumentValues() =>
     [
         ("documentElement", getDocumentElement, null, 2),
-        ("body", getBody, null, 2)
+        ("body", getBody, null, 2),
+        ("activeElement", getActiveElement, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] DocumentFunctions() =>

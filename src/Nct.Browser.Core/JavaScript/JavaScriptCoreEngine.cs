@@ -42,7 +42,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     /// silently dropping the page's event listeners and pending timers.
     /// Binding a different document replaces the bindings and everything
     /// they registered.</summary>
-    public void BindDocument(BrowserDocument document)
+    public void BindDocument(BrowserDocument document, IControlBridge? controls = null)
     {
         ArgumentNullException.ThrowIfNull(document);
         lock (gate)
@@ -51,7 +51,21 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             if (dom is not null && ReferenceEquals(boundDocument, document)) return;
             dom?.Dispose();
             boundDocument = document;
-            dom = new DomBindings(context, document, scheduler);
+            dom = new DomBindings(context, document, scheduler, controls);
+        }
+    }
+
+    /// <summary>Dispatches a bubbling event of the given type from the node
+    /// (the control host fires "input" this way when a value is edited).
+    /// Returns true when a listener called preventDefault.</summary>
+    public bool DispatchEvent(BrowserDocument.Node target, string type)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(type);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.DispatchEvent(target, type) ?? false;
         }
     }
 

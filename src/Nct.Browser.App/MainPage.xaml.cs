@@ -36,7 +36,57 @@ public partial class MainPage : ContentPage
         DebugBridge.Current.View = view;
         DebugBridge.Current.Navigate = uri => NavigateToAsync(uri, push: true);
         DebugBridge.Current.SurfaceSize = () => (lastPaintWidth, lastPaintHeight);
+        AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
+    }
+
+    // Physical keyboard for form controls: the canvas's native element
+    // takes keyboard focus when a control is focused (see the tap
+    // handler); editing keys arrive as KeyDown, characters as
+    // CharacterReceived, and both route into the view's control host —
+    // the same SendKey/InsertText the debug endpoints drive.
+    private void AttachKeyboardCapture()
+    {
+        Surface.HandlerChanged += (_, _) =>
+        {
+            if (Surface.Handler?.PlatformView is Microsoft.UI.Xaml.UIElement element)
+            {
+                element.IsTabStop = true;
+                element.KeyDown += OnNativeKeyDown;
+                element.CharacterReceived += OnNativeCharacterReceived;
+            }
+        };
+    }
+
+    private void OnNativeKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        var key = e.Key switch
+        {
+            Windows.System.VirtualKey.Back => "Backspace",
+            Windows.System.VirtualKey.Delete => "Delete",
+            Windows.System.VirtualKey.Left => "ArrowLeft",
+            Windows.System.VirtualKey.Right => "ArrowRight",
+            Windows.System.VirtualKey.Home => "Home",
+            Windows.System.VirtualKey.End => "End",
+            Windows.System.VirtualKey.Enter => "Enter",
+            // Space reaches a text input as a character (below); here it
+            // only activates a focused button.
+            Windows.System.VirtualKey.Space when !view.FocusedIsTextInput => " ",
+            _ => null,
+        };
+        if (key is not null && view.SendKey(key)) { e.Handled = true; Surface.InvalidateSurface(); }
+    }
+
+    private void OnNativeCharacterReceived(object sender, Microsoft.UI.Xaml.Input.CharacterReceivedRoutedEventArgs e)
+    {
+        var ch = e.Character;
+        if (ch >= ' ' && ch != '' && view.InsertText(ch.ToString())) Surface.InvalidateSurface();
+    }
+
+    private void FocusCanvasForKeys()
+    {
+        if (Surface.Handler?.PlatformView is Microsoft.UI.Xaml.UIElement element)
+            element.Focus(Microsoft.UI.Xaml.FocusState.Programmatic);
     }
 
     protected override void OnAppearing()
@@ -191,6 +241,14 @@ public partial class MainPage : ContentPage
         {
             Surface.InvalidateSurface();
             return; // a listener prevented the default action
+        }
+        if (view.FocusedControlId is not null)
+        {
+            // The tap landed on a control: it has the page's focus, so
+            // give the canvas the keyboard.
+            FocusCanvasForKeys();
+            Surface.InvalidateSurface();
+            return;
         }
         if (view.HitTestLink(x, y) is { } link && Uri.TryCreate(link, UriKind.Absolute, out var uri))
         {

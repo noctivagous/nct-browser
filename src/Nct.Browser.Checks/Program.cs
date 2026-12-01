@@ -169,6 +169,41 @@ if (IcuBidiResolver.IsAvailable)
 }
 else Console.WriteLine("skip: ICU unavailable - bidi checks not run");
 
+// ---- 9. Form controls: the host contract end to end. A text input and
+// a button: initial state from the document, focus by click and by
+// script, editing through the host key path, values visible to script
+// through element.value, activation as the button's click event.
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var cView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await cView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "input:hello\nbutton:Save\nscript:document.querySelector('button').addEventListener('click', () => { document.querySelector('p').textContent = 'saved ' + document.querySelector('input').value; });\ntext:waiting"));
+    await cView.RunScriptsAsync();
+    cView.Relayout(400, 300);
+    var cControls = cView.GetControls();
+    Check(cControls.Count == 2, "controls: the page reports its two controls (n=" + cControls.Count + ")");
+    var cInput = cControls.Single(c => c.Kind == "TextInput");
+    var cButton = cControls.Single(c => c.Kind == "Button");
+    Check(cInput.Value == "hello" && cButton.Name == "Save", "controls: initial value and button label come from the document");
+    Check(cInput.Box is { Width: > 50 } && cButton.Box is { Width: > 24 }, "controls: both controls have measured boxes");
+    var cInBox = cInput.Box!.Value;
+    cView.DispatchClick(cInBox.X + cInBox.Width / 2, cInBox.Y + cInBox.Height / 2);
+    Check(cView.FocusedControlId == cInput.NodeId, "controls: clicking the input focuses it");
+    Check(cView.Evaluate("document.activeElement === document.querySelector('input')") as bool? == true, "controls: document.activeElement follows the host focus");
+    Check(cView.InsertText("!"), "controls: insert text at the caret");
+    Check(cView.Evaluate("document.querySelector('input').value") as string == "hello!", "controls: script reads the edited value through element.value");
+    Check(cView.SendKey("Backspace"), "controls: backspace edits");
+    Check(cView.GetControls().Single(c => c.Kind == "TextInput").Value == "hello", "controls: the edit landed in the control state");
+    cView.Evaluate("document.querySelector('input').value = 'abc'; document.querySelector('button').focus();");
+    Check(cView.GetControls().Single(c => c.Kind == "TextInput").Value == "abc", "controls: script writes element.value into the state");
+    Check(cView.FocusedControlId == cButton.NodeId, "controls: element.focus() moves the host focus");
+    var cBtnBox = cButton.Box!.Value;
+    cView.DispatchClick(cBtnBox.X + cBtnBox.Width / 2, cBtnBox.Y + cBtnBox.Height / 2);
+    Check(cView.Evaluate("document.querySelector('p').textContent") as string == "saved abc", "controls: button activation dispatches the click with the live value");
+    Console.WriteLine("Browser control checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - control checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
@@ -238,6 +273,10 @@ sealed class FakeParser : IHtmlByteParser
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "script", Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
             else if (line.StartsWith("img:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "img", Attributes: [new("src", line[4..])]));
+            else if (line.StartsWith("input:", StringComparison.Ordinal))
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("value", line[6..])]));
+            else if (line.StartsWith("button:", StringComparison.Ordinal))
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "button", Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
         }
         var html = new ImportedHtmlNode(ImportedHtmlKind.Element, "html", Children:
         [

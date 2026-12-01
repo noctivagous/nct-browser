@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<title>Control host fixture</title>
+<style>
+  body { font-family: Arial; font-size: 16px; }
+  label { display: block; margin: 12px 0 4px; }
+</style>
+<label for="name">Name</label>
+<input id="name" type="text" value="Ada">
+<label for="note">Note</label>
+<input id="note" type="text" placeholder="type here">
+<p><button id="save" type="button">Save name</button></p>
+<p id="out">not saved yet</p>
+<script>
+  document.getElementById('save').addEventListener('click', function () {
+    document.getElementById('out').textContent = 'saved: ' + document.getElementById('name').value;
+  });
+  document.getElementById('name').addEventListener('input', function () {
+    document.getElementById('out').textContent = 'editing: ' + document.getElementById('name').value;
+  });
+</script>

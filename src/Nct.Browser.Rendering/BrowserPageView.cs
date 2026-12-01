@@ -25,7 +25,7 @@ namespace Nct.Browser.Rendering;
 /// testing and script dispatch all read the published context only, so
 /// they can never touch another page's document or stale geometry.
 /// </summary>
-public sealed class BrowserPageView : IDisposable, IImageInfoProvider
+public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlInfoProvider
 {
     private readonly BrowserSession session;
     private readonly PageFetcher fetcher;
@@ -247,6 +247,159 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
     public (double Width, double Height)? GetIntrinsicSize(string sourceNodeId) =>
         current is { } context && context.ImageSizes.TryGetValue(sourceNodeId, out var size) ? size : null;
 
+    // ---- The control host contract, host side ----
+
+    /// <summary>Intrinsic size for a control, from the engine's control
+    /// contract. Also CREATES the control's state on first sight (value
+    /// from the attribute, label from the element) — states live in the
+    /// page context, so a relayout reuses them and navigation drops them.</summary>
+    public ControlMetrics? GetControlMetrics(string sourceNodeId, ControlKind kind, double fontSize, FontFace face)
+    {
+        var context = current;
+        if (context?.Document is not { } document) return null;
+        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == sourceNodeId);
+        if (node is null) return null;
+        if (!context.Controls.TryGetValue(sourceNodeId, out var state))
+        {
+            state = new ControlState
+            {
+                NodeId = sourceNodeId,
+                Kind = kind,
+                Value = node.GetAttribute("value") ?? "",
+                Placeholder = node.GetAttribute("placeholder"),
+                Label = LabelOf(node),
+            };
+            state.Caret = state.Value.Length;
+            context.Controls[sourceNodeId] = state;
+        }
+        state.FontSize = fontSize;
+        state.Face = face;
+        double textHeight = measurer.Measure("Ag", fontSize, face).Size.Height;
+        if (kind == ControlKind.TextInput)
+        {
+            int size = 20;
+            if (node.GetAttribute("size") is { } sizeAttr && int.TryParse(sizeAttr, out var parsed)) size = Math.Clamp(parsed, 1, 512);
+            double charWidth = measurer.Measure("0", fontSize, face).Size.Width;
+            if (charWidth <= 0) charWidth = fontSize * 0.6;
+            return new ControlMetrics(size * charWidth + 10, textHeight + 9);
+        }
+        double labelWidth = state.Label.Length > 0 ? measurer.Measure(state.Label, fontSize, face).Size.Width : 0;
+        return new ControlMetrics(Math.Max(24, labelWidth + 20), textHeight + 11);
+    }
+
+    private static string LabelOf(BrowserDocument.Node node)
+    {
+        if (string.Equals(node.Name, "input", StringComparison.OrdinalIgnoreCase))
+        {
+            if (node.GetAttribute("value") is { } value) return value;
+            return (node.GetAttribute("type") ?? "").ToLowerInvariant() switch { "submit" => "Submit", "reset" => "Reset", _ => "" };
+        }
+        var parts = new List<string>();
+        void Walk(BrowserDocument.Node n)
+        {
+            if (n.Kind == BrowserNodeKind.Text && n.Text is { } t) parts.Add(t);
+            foreach (var child in n.Children) Walk(child);
+        }
+        Walk(node);
+        return string.Join(" ", string.Join("", parts).Split([' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    private static ControlPaintInfo? ControlPaintOf(PageContext context, string nodeId) =>
+        context.Controls.TryGetValue(nodeId, out var state)
+            ? new ControlPaintInfo(state.Kind, state.Value, state.Placeholder, state.Label, context.FocusedControlId == nodeId, state.Caret, state.FontSize, state.Face)
+            : null;
+
+    /// <summary>The current page's focused control, if any.</summary>
+    public string? FocusedControlId => current?.FocusedControlId;
+
+    /// <summary>Whether the focused control is a text input (the shell
+    /// routes character input differently for text inputs and buttons).</summary>
+    public bool FocusedIsTextInput =>
+        current?.FocusedControlId is { } id && current.Controls.TryGetValue(id, out var state) && state.Kind == ControlKind.TextInput;
+
+    public bool FocusControl(string nodeId)
+    {
+        var context = current;
+        if (context is null || !context.Controls.ContainsKey(nodeId)) return false;
+        context.FocusedControlId = nodeId;
+        return true;
+    }
+
+    /// <summary>The page's controls as outside consumers see them (debug
+    /// tools; the same records an accessibility tree would expose).</summary>
+    public IReadOnlyList<ControlInfo> GetControls()
+    {
+        var context = current;
+        if (context?.Document is not { } document) return [];
+        var result = new List<ControlInfo>();
+        foreach (var state in context.Controls.Values)
+        {
+            var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == state.NodeId);
+            var box = context.Layout?.Fragments.FirstOrDefault(f => f.SourceNodeId == state.NodeId)?.BorderBox;
+            string name = node?.GetAttribute("aria-label")
+                ?? (state.Kind == ControlKind.Button ? state.Label : node?.GetAttribute("name") ?? node?.GetAttribute("placeholder") ?? "");
+            result.Add(new ControlInfo(state.NodeId, state.Kind.ToString(), state.Kind == ControlKind.TextInput ? "textbox" : "button", name, state.Value, context.FocusedControlId == state.NodeId, box));
+        }
+        return result;
+    }
+
+    /// <summary>Inserts text at the focused text input's caret and fires
+    /// the input event, as typing and paste do.</summary>
+    public bool InsertText(string text)
+    {
+        var context = current;
+        if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state) || state.Kind != ControlKind.TextInput) return false;
+        state.Value = state.Value[..state.Caret] + text + state.Value[state.Caret..];
+        state.Caret += text.Length;
+        DispatchControlEvent(context, id, "input");
+        return true;
+    }
+
+    /// <summary>One key against the focused control. Text inputs take
+    /// editing keys (Backspace, Delete, arrows, Home, End) and single
+    /// characters; a focused button takes Enter or Space as activation
+    /// (its click event). Returns true when the key was consumed.</summary>
+    public bool SendKey(string key)
+    {
+        var context = current;
+        if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state)) return false;
+        if (state.Kind == ControlKind.Button)
+        {
+            if (key is "Enter" or " " && context.Document is { } doc && context.JsEngine is { } engine
+                && doc.Descendants(doc.DocumentNode).FirstOrDefault(n => n.Id == id) is { } node)
+                return engine.DispatchClick(node);
+            return false;
+        }
+        switch (key)
+        {
+            case "Backspace":
+                if (state.Caret == 0) return false;
+                state.Value = state.Value[..(state.Caret - 1)] + state.Value[state.Caret..];
+                state.Caret--;
+                break;
+            case "Delete":
+                if (state.Caret >= state.Value.Length) return false;
+                state.Value = state.Value[..state.Caret] + state.Value[(state.Caret + 1)..];
+                break;
+            case "ArrowLeft": state.Caret = Math.Max(0, state.Caret - 1); return true;
+            case "ArrowRight": state.Caret = Math.Min(state.Value.Length, state.Caret + 1); return true;
+            case "Home": state.Caret = 0; return true;
+            case "End": state.Caret = state.Value.Length; return true;
+            default:
+                if (key.Length == 1) return InsertText(key);
+                return false;
+        }
+        DispatchControlEvent(context, id, "input");
+        return true;
+    }
+
+    private static void DispatchControlEvent(PageContext context, string nodeId, string type)
+    {
+        if (context.JsEngine is not { } engine || context.Document is not { } document) return;
+        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
+        if (node is not null) engine.DispatchEvent(node, type);
+    }
+
     private async Task CollectAuthorStylesAsync(PageContext context, Uri? baseUri, CancellationToken cancellationToken)
     {
         context.AuthorSheets.Clear();
@@ -363,8 +516,33 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document);
+        context.JsEngine.BindDocument(document, new ControlBridge(context));
         return context.JsEngine;
+    }
+
+    /// <summary>The script bindings' path back to this context's control
+    /// states: element.value, element.focus() and document.activeElement
+    /// all read and write the same states the painter and the shell use.</summary>
+    private sealed class ControlBridge(PageContext context) : IControlBridge
+    {
+        public string? GetControlValue(string nodeId) =>
+            context.Controls.TryGetValue(nodeId, out var state) ? state.Value : null;
+
+        public void SetControlValue(string nodeId, string value)
+        {
+            if (context.Controls.TryGetValue(nodeId, out var state))
+            {
+                state.Value = value;
+                state.Caret = Math.Min(state.Caret, value.Length);
+            }
+        }
+
+        public string? FocusedControlId => context.FocusedControlId;
+
+        public void FocusControl(string nodeId)
+        {
+            if (context.Controls.ContainsKey(nodeId)) context.FocusedControlId = nodeId;
+        }
     }
 
     /// <summary>Evaluates a script in the current page's engine (debug
@@ -389,7 +567,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
         context.Styles = Cascade.Compute(document, sheets, new CssMediaContext(viewportWidth, viewportHeight));
-        var boxes = BoxGeneration.Generate(document, context.Styles, this);
+        var boxes = BoxGeneration.Generate(document, context.Styles, this, this);
         context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
         context.LaidOutVersion = document.Version;
         context.LaidOutWidth = viewportWidth;
@@ -410,11 +588,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
     public bool DispatchClick(double x, double y)
     {
         var context = current;
-        if (context?.Layout is not { } layout || context.Document is not { } document || context.JsEngine is not { } engine) return false;
+        if (context?.Layout is not { } layout || context.Document is not { } document) return false;
         var fragment = layout.HitTest(x, y);
         if (fragment?.SourceNodeId is not { } nodeId) return false;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
-        return node is not null && engine.DispatchClick(node);
+        if (node is null) return false;
+        // Control host: clicking a control focuses it (a text input's
+        // caret goes to the end of its value); clicking anywhere else
+        // moves focus off the controls. A button's activation IS the
+        // click event dispatched below — form submission on activation
+        // is not implemented in this slice.
+        if (context.Controls.TryGetValue(nodeId, out var state))
+        {
+            context.FocusedControlId = nodeId;
+            if (state.Kind == ControlKind.TextInput) state.Caret = state.Value.Length;
+        }
+        else context.FocusedControlId = null;
+        return context.JsEngine is { } engine && engine.DispatchClick(node);
     }
 
     /// <summary>The page's canvas background: the html element's computed
@@ -444,7 +634,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
     {
         ArgumentNullException.ThrowIfNull(canvas);
         if (Relayout(viewportWidth) is { } laidOut && current is { } context && context.Styles is not null)
-            FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => context.Images.TryGetValue(nodeId, out var image) ? image : null, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document);
+            FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => context.Images.TryGetValue(nodeId, out var image) ? image : null, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId));
         else canvas.Clear(SKColors.White);
     }
 
@@ -456,7 +646,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider
         var currentLayout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
         return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: nodeId => context.Images.TryGetValue(nodeId, out var image) ? image : null,
-            background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document);
+            background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId));
     }
 
     /// <summary>If the point hits a fragment whose node is inside an anchor with

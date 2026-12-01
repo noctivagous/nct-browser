@@ -58,6 +58,17 @@ public sealed class PageContext : IDisposable
     internal Dictionary<string, SKImage> Images { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, (double Width, double Height)> ImageSizes { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, BrowserDocument.Node> SvgRoots { get; } = new(StringComparer.Ordinal);
+
+    // ---- Form controls (this navigation's own) ----
+
+    /// <summary>Control states by source node id, created when box
+    /// generation takes a control's metrics and kept for the page's
+    /// life: values and carets survive relayouts, and die with the page.</summary>
+    internal Dictionary<string, ControlState> Controls { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>The focused control's source node id, if any. Focus is
+    /// per-page state: navigation replaces it with the new page's (none).</summary>
+    internal string? FocusedControlId { get; set; }
     internal List<string> StyleDiagnostics { get; } = [];
     internal List<string> ImageDiagnostics { get; } = [];
 
