@@ -782,18 +782,38 @@ pseudo-classes (:first-child, :nth-child(an+b) and the of-type and
 last variants, :only-child, :empty, :root) match against the
 document tree; :not()/:is()/:where() take selector-list arguments
 with specification specificity (:not/:is take their most specific
-argument, :where is zero); state pseudo-classes the document can
-answer (:link, :any-link, :checked, :disabled, :enabled, :required,
-:optional, :read-only, :read-write, :placeholder-shown, :lang(),
-:dir()) match from attributes. Dynamic pseudo-classes (:hover,
-:active, :focus, :visited, :valid, ...) parse but never match -
-there is no interaction state to answer them - and pseudo-elements
-(::before, ::after, ...) parse but never match an element, because
-no pseudo boxes are generated yet: ::before/::after content is
-still not rendered, the remaining gap in this area. Genuinely
-unmodelled syntax (:has(), the nth "of S" clause, attribute
-operators other than =) is still rejected per selector with a
-diagnostic, so a mixed selector list keeps its supported members.
+argument, :where is zero); :has() takes relative selectors — an
+optional leading combinator anchors the argument at the candidate
+element (descendant by default, child, next-sibling, sibling);
+state pseudo-classes the document can answer (:link, :any-link,
+:checked, :disabled, :enabled, :required, :optional, :read-only,
+:read-write, :placeholder-shown, :lang(), :dir()) match from
+attributes, and the validity family (:valid, :invalid, :in-range,
+:out-of-range) is computed from the document's constraint state
+(required, type, pattern, min/max, lengths — from attributes, as
+:placeholder-shown reads them; live edited values live in the
+host's control states). Dynamic pseudo-classes that need
+interaction state (:hover, :active, :focus, :visited,
+:user-valid, ...) parse but never match — no interaction state
+reaches the cascade — and pseudo-elements other than ::before /
+::after parse but never match. Genuinely unmodelled syntax (the
+nth "of S" clause, attribute operators other than =) is still
+rejected per selector with a diagnostic, so a mixed selector list
+keeps its supported members.
+
+Generated content (2026-12-01): ::before and ::after boxes are
+generated. The cascade computes pseudo styles alongside element
+styles (Cascade.ComputeWithPseudos; a pseudo inherits from its
+origin element), and box generation inserts a pseudo box as the
+origin's first (::before) or last (::after) child when its
+content is neither none nor normal and its display is not none.
+Content resolution covers quoted strings (with CSS escapes) and
+attr() (with a string fallback); counters, quote keywords and
+url() images contribute nothing yet and raise a diagnostic. The
+pseudo box and its text carry the style key origin-id +
+"::before"/"::after" as their source id, so fragments attribute
+to the pseudo; the shaping-run merge does not cross a
+generated-content boundary (or a color change).
 
 Live evidence on the Google homepage after the change: fragments
 carry resolved colors - #1f1f1f where the baseline carried the

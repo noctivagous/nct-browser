@@ -1658,8 +1658,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.Layout is not null && context.LaidOutVersion == document.Version && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5) return context.Layout;
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
-        context.Styles = Cascade.Compute(document, sheets, new CssMediaContext(viewportWidth, viewportHeight));
-        var boxes = BoxGeneration.Generate(document, context.Styles, this, this);
+        var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight));
+        // Layout and painting resolve styles by source id; pseudo boxes
+        // carry their pseudo key (origin id + "::before"/"::after") as
+        // their source id, so one merged dictionary serves both.
+        var styles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
+        foreach (var (key, value) in pseudoStyles) styles[key] = value;
+        context.Styles = styles;
+        var boxes = BoxGeneration.Generate(document, elementStyles, this, this, pseudoStyles);
         context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
         context.LaidOutVersion = document.Version;
         context.LaidOutWidth = viewportWidth;
