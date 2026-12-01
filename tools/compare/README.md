@@ -128,14 +128,36 @@ exactly once script-aware font fallback landed (below). One line
 record still groups the ideographic space with the preceding kana
 where Chrome's records split it, at equal line widths — a
 tokenization difference in the records, not a wrap difference. The
-`ch`-unit tests (`hanging-whitespace-004`, `white-space-normal-011`,
-`break-spaces-001`, `line-break-anywhere-001`) diverge at content
-width because NCT does not resolve the `ch` unit yet, and
-`break-spaces` / `word-break: break-all` / `line-break: anywhere` are
-unimplemented properties — feature gaps, not measurement differences.
+The `ch` unit and the line-breaking properties landed after that
+(2026-11-30): `hanging-whitespace-004`, `white-space-normal-011`,
+`break-spaces-001`, `word-break-break-all-001` and
+`line-break-anywhere-001` now all wrap identically to Chrome. Three
+harness lessons came with them, all in the Chrome collector, not
+the engine: a word-level Range rect is the union of every line a
+wrapped word touches, so the collector now pools per-character
+rects per line and tokenizes each line in document order (spelling
+stays logical in RTL text; the lines map sorts words by x for
+visual order); a line holding only a `&nbsp;` still counts as a
+line (an empty placeholder word keeps later lines from shifting);
+and a zero-size character rect (U+FEFF) is carried onto the next
+character's line instead of dropped, with U+FEFF excluded from the
+separator test (JS `\s` matches it; it is ZWNBSP, not whitespace).
+On `line-break-anywhere-001` the wrap decisions match on all 19
+lines; the per-line widths and baselines still differ because the
+UA monospace defaults differ (below). One record note on
+`hanging-whitespace-004`: NCT's line record width includes hanging
+(pre-wrap) spaces at full advance; the wrap decisions match.
 
 ## Known systematic differences
 
+- **UA monospace defaults.** Chrome resolves `monospace` to
+  Consolas and applies its 13px default fixed-pitch size; NCT maps
+  monospace to Courier New at the inherited size (16px). Diagnosed
+  on `line-break-anywhere-001` (content width 7.1 vs 9.6 for the
+  same `1ch` box): the wrap decisions match because both boxes are
+  exactly 1ch of their own font, but per-line widths and baselines
+  differ throughout. Not yet adopted — changing the UA default is
+  its own decision, not a harness fix.
 - **CJK fallback (resolved 2026-11-30).** Per-character platform
   fallback (SKFontManager.MatchCharacter) answered with UI fonts —
   Yu Gothic UI, whose U+3002 advances 10.62px and U+3042 13.06px at

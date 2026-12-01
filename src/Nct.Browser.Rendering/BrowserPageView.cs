@@ -457,6 +457,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             .ToArray();
         if (scripts.Length == 0) { ScriptDiagnostics = diagnostics; return diagnostics; }
         var engine = EnsureEngine(context, document);
+        // Scripts may read layout (offsetWidth and friends): make sure
+        // a snapshot exists at the shell's width before the first one
+        // runs. Script mutations bump the document version, so the
+        // next paint relayouts from the mutated document as usual.
+        if (context.Layout is null && ReferenceEquals(current, context))
+            Relayout(LastViewportWidth > 0 ? LastViewportWidth : 1024);
         BrowserDebugLog.Log("script", $"running {scripts.Length} script(s) in page context gen={context.Generation}");
         int index = 0;
         foreach (var script in scripts)
@@ -516,7 +522,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(context), new LayoutBridge(context));
         return context.JsEngine;
     }
 
@@ -542,6 +548,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public void FocusControl(string nodeId)
         {
             if (context.Controls.ContainsKey(nodeId)) context.FocusedControlId = nodeId;
+        }
+    }
+
+    /// <summary>The layout bridge script reads offset sizes through:
+    /// the union of the element's fragments in this context's current
+    /// layout snapshot.</summary>
+    private sealed class LayoutBridge(PageContext context) : IElementLayoutBridge
+    {
+        public (double Width, double Height)? GetOffsetSize(string nodeId)
+        {
+            if (context.Layout is not { } layout) return null;
+            double left = double.PositiveInfinity, top = double.PositiveInfinity;
+            double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
+            foreach (var fragment in layout.Fragments)
+            {
+                if (fragment.SourceNodeId != nodeId) continue;
+                var box = fragment.BorderBox;
+                left = Math.Min(left, box.X); top = Math.Min(top, box.Y);
+                right = Math.Max(right, box.X + box.Width); bottom = Math.Max(bottom, box.Y + box.Height);
+            }
+            return double.IsFinite(left) ? (right - left, bottom - top) : null;
         }
     }
 

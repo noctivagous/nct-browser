@@ -40,6 +40,7 @@ internal sealed class DomBindings : IDisposable
     private readonly List<IntPtr> allocations = [];
     private readonly JsTaskScheduler scheduler;
     private readonly IControlBridge? controls;
+    private readonly IElementLayoutBridge? layout;
     private IntPtr hostFunctionClass;
     private IntPtr queueMicrotaskFunction;
     private readonly List<IntPtr> hostFunctionObjects = [];
@@ -84,23 +85,33 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callFocus = CallFocus;
     private static readonly CallAsFunctionCallback callClickElement = CallClickElement;
     private static readonly GetPropertyCallback getActiveElement = GetActiveElement;
+    private static readonly GetPropertyCallback getOffsetWidth = GetOffsetWidth;
+    private static readonly GetPropertyCallback getOffsetHeight = GetOffsetHeight;
+    private static readonly GetPropertyCallback getStyle = GetStyle;
+    private static readonly HasPropertyCallback styleHasProperty = StyleHasProperty;
+    private static readonly GetPropertyCallback styleGetProperty = StyleGetProperty;
+    private static readonly SetPropertyCallback styleSetProperty = StyleSetProperty;
     private static readonly GetPropertyCallback getEventType = GetEventType;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventCurrentTarget = GetEventCurrentTarget;
     private static readonly CallAsFunctionCallback callPreventDefault = CallPreventDefault;
     private static readonly CallAsFunctionCallback callStopPropagation = CallStopPropagation;
     private IntPtr elementClass;
+    private IntPtr styleClass;
+    private readonly Dictionary<string, IntPtr> styleWrappers = new(StringComparer.Ordinal);
     private IntPtr documentClass;
     private IntPtr navigatorClass;
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null)
     {
         this.context = context;
         this.document = document;
         this.scheduler = scheduler;
         this.controls = controls;
+        this.layout = layout;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
+        styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
         classListClass = CreateClass("NctClassList", [], ClassListFunctions());
         eventClass = CreateClass("NctEvent", EventValues(), EventFunctions());
@@ -380,7 +391,10 @@ internal sealed class DomBindings : IDisposable
         ("children", getChildren, null, 2),
         ("classList", getClassList, null, 2),
         ("lang", getLang, setLang, 0),
-        ("value", getValue, setValue, 0)
+        ("value", getValue, setValue, 0),
+        ("offsetWidth", getOffsetWidth, null, 2),
+        ("offsetHeight", getOffsetHeight, null, 2),
+        ("style", getStyle, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
@@ -448,6 +462,133 @@ internal sealed class DomBindings : IDisposable
         if (target.Bindings.controls is { } bridge) bridge.SetControlValue(target.Node.Id, text);
         else target.Bindings.document.SetAttribute(target.Node, "value", text);
         return true;
+    }
+
+    private static IntPtr GetOffsetWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var size = target?.Bindings.layout?.GetOffsetSize(target.Node.Id);
+        return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Width) : 0);
+    }
+
+    private static IntPtr GetOffsetHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var size = target?.Bindings.layout?.GetOffsetSize(target.Node.Id);
+        return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Height) : 0);
+    }
+
+
+    // ---- the style object (a minimal CSSStyleDeclaration) ---------------
+    // Properties are dynamic: any camelCase name maps to the kebab-case
+    // declaration in the element's style attribute, so a script write is
+    // an attribute write — the cascade sees it as the inline style and
+    // the next layout applies it. cssText reads/writes the whole block.
+
+    private IntPtr CreateStyleClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctStyle"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(styleHasProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(styleGetProperty),
+            setProperty = Marshal.GetFunctionPointerForDelegate(styleSetProperty)
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr MakeStyleWrapper(BrowserDocument.Node node)
+    {
+        if (styleWrappers.TryGetValue(node.Id, out var cached)) return cached;
+        var handle = GCHandle.Alloc(new Target(this, node));
+        var obj = JSObjectMake(context, styleClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        styleWrappers[node.Id] = obj;
+        return obj;
+    }
+
+    private static IntPtr GetStyle(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return target is null ? JSValueMakeUndefined(ctx) : target.Bindings.MakeStyleWrapper(target.Node);
+    }
+
+    private static bool StyleHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName) => TargetOf(obj) is not null;
+
+    private static IntPtr StyleGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var name = FromName(propertyName);
+        if (name == "cssText") return MakeString(ctx, target.Node.GetAttribute("style") ?? "");
+        var kebab = CamelToKebab(name);
+        foreach (var (declName, declValue) in ParseDeclarations(target.Node.GetAttribute("style")))
+            if (declName == kebab) return MakeString(ctx, declValue);
+        return MakeString(ctx, "");
+    }
+
+    private static bool StyleSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var name = FromName(propertyName);
+        var text = ToManagedString(ctx, value);
+        if (name == "cssText")
+        {
+            target.Bindings.document.SetAttribute(target.Node, "style", text);
+            return true;
+        }
+        var declarations = ParseDeclarations(target.Node.GetAttribute("style"));
+        var kebab = CamelToKebab(name);
+        declarations.RemoveAll(d => d.Name == kebab);
+        if (text.Length > 0) declarations.Add((kebab, text));
+        target.Bindings.document.SetAttribute(target.Node, "style",
+            string.Join("; ", declarations.Select(d => $"{d.Name}: {d.Value}")));
+        return true;
+    }
+
+    private static List<(string Name, string Value)> ParseDeclarations(string? style)
+    {
+        var result = new List<(string, string)>();
+        if (style is null) return result;
+        foreach (var part in style.Split(';'))
+        {
+            var colon = part.IndexOf(':');
+            if (colon < 0) continue;
+            var name = part[..colon].Trim().ToLowerInvariant();
+            if (name.Length > 0) result.Add((name, part[(colon + 1)..].Trim()));
+        }
+        return result;
+    }
+
+    private static string CamelToKebab(string name)
+    {
+        var builder = new System.Text.StringBuilder();
+        foreach (var c in name)
+        {
+            if (char.IsUpper(c)) { builder.Append('-'); builder.Append(char.ToLowerInvariant(c)); }
+            else builder.Append(c);
+        }
+        return builder.ToString();
+    }
+
+    private static string FromName(IntPtr jsString)
+    {
+        var buffer = new byte[512];
+        var length = JSStringGetUTF8CString(jsString, buffer, (nuint)buffer.Length);
+        if (length > (nuint)buffer.Length)
+        {
+            buffer = new byte[length];
+            length = JSStringGetUTF8CString(jsString, buffer, (nuint)buffer.Length);
+        }
+        return length == 0 ? "" : Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
     }
 
     private static IntPtr CallFocus(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -1083,6 +1224,8 @@ internal sealed class DomBindings : IDisposable
         public IntPtr callAsFunction; public IntPtr callAsConstructor; public IntPtr hasInstance; public IntPtr convertToType;
     }
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate bool HasPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr GetPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]

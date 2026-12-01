@@ -300,6 +300,88 @@ that fixture's line records (the ideographic space grouped with
 the preceding kana in NCT's records, split in Chrome's) at equal
 line widths — a tokenization question, not a font one.
 
+## The ch unit and line-breaking properties
+
+`ch` resolves against the advance of "0" in the element's own font:
+`CssLengthContext` carries a `ChSize`, and layout builds its length
+contexts through a helper that measures "0" once per (font size,
+face) and caches it. A context with no measurer (box generation's
+font-size resolution) leaves `ch` unset rather than mis-sized, so
+`font-size` in ch inherits in v1, and line-height in ch is likewise
+unresolved.
+
+`white-space`, `word-break` and `line-break` are inherited
+properties threaded through layout like line-height and text-align.
+The text scanner is mode-aware:
+
+- **normal** — whitespace collapses; words segment at UAX #14
+  opportunities (the v1 subset: spaces, CJK characters, astral
+  pairs); a word's trailing space may hang past the line edge.
+- **pre** — source lines are unbreakable segments measured whole;
+  newlines (CRLF counts once) emit forced breaks like `<br>`.
+  Blank lines get no height of their own in v1.
+- **pre-wrap / break-spaces** — every space and tab is its own
+  item. pre-wrap spaces hang; break-spaces spaces wrap like
+  characters and survive at a line start. A run of hanging spaces
+  hangs as a whole, however long it is: the line builder's fit test
+  discounts the hang at the candidate's trailing edge — the
+  candidate's own hang plus the accumulated trailing hang run when
+  the candidate is itself pure hang. Hang that ends up interior (a
+  word follows) counts in full. Words do not merge across text-node
+  boundaries in the preserved modes in v1.
+- **word-break: break-all / line-break: anywhere** — every
+  character is a break opportunity, but characters are not shaping
+  units: each character's advance is the shaped prefix delta
+  (advance of the string up to that character minus the advance up
+  to the previous one), so a per-character line sums to the same
+  advance as the word shaped whole. Measuring characters in
+  isolation inflates the line by the word's total kerning and
+  wraps it early — the break-all WPT fixture caught exactly that.
+
+Line intervals come from the float context unclipped: a child
+whose content box extends past its parent's edge (negative
+margins) gets its full width, since no float exists out there.
+Float placement keeps the clipped interval, and the band search
+used for text judges fit against the run's own bounds while
+returning the unclipped interval for placement. `white-space:
+nowrap` is treated as normal in v1 (wrapping is not suppressed),
+and tab stops are not modelled (a tab measures as a character).
+
+Acceptance: the css-text WPT fixtures `hanging-whitespace-004`,
+`white-space-normal-011`, `break-spaces-001`,
+`word-break-break-all-001` and `line-break-anywhere-001` wrap
+identically to Chrome for Testing, alongside ParityChecks for each
+mode (including a kerning measurer proving prefix-delta advances).
+
+## offsetWidth / offsetHeight and the style object
+
+Scripts can read layout and write inline style, the two things a
+page's own script most often needs from the host:
+
+- `offsetWidth` / `offsetHeight` read through an
+  `IElementLayoutBridge` the page view supplies: the union of the
+  element's fragments' border boxes in the current layout
+  snapshot, rounded as Chrome rounds. No bridge or no layout yet
+  reads 0, as a `display: none` element does. Script evaluation
+  ensures a layout exists first — a script may read geometry, and
+  its own mutations bump the document version so the next paint
+  relayouts as usual.
+- `element.style` is a minimal CSSStyleDeclaration over the
+  element's `style` attribute: any camelCase property maps to the
+  kebab-case declaration (get returns its value or "", set
+  replaces or appends, "" removes), and `cssText` reads/writes
+  the whole attribute. Writes go through the document façade, so
+  the cascade sees them as inline style and the version bump
+  triggers relayout. It is a dedicated wrapper class (its own
+  wrapper cache — the per-node wrapper cache is shared across
+  classes) with dynamic property callbacks. v1 deviation: any
+  property name is accepted, so a typo reads "" rather than
+  undefined.
+
+The break-all WPT fixture exercises both end to end: its script
+sets a width from a measured `offsetWidth`, and the resulting
+layout matches Chrome's.
+
 ## Rendering status
 
 Qualified, as of 2026-11-30: the block, inline, flex, grid, table,

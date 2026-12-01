@@ -85,7 +85,8 @@ LINES_JS = r"""
     const walk = (n) => {
       for (const c of n.childNodes) {
         if (c.nodeType === 3) out.push(c);
-        else if (c.nodeType === 1 && getComputedStyle(c).display === "inline") walk(c);
+        else if (c.nodeType === 1 && c.tagName !== "BR" && getComputedStyle(c).display === "inline") walk(c);
+        else if (c.nodeType === 1) out.push({ breakMarker: true });
       }
     };
     walk(el);
@@ -95,50 +96,94 @@ LINES_JS = r"""
     const cs = getComputedStyle(el);
     if (cs.display === "none" || cs.display === "inline" || cs.visibility === "hidden") continue;
     const textNodes = ownTextNodes(el);
-    if (!textNodes.some(n => n.textContent.trim())) continue;
-    const words = [];
-    const isCjk = (ch) => /[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/.test(ch);
-    let prevEndedMidWord = false;
+    if (!textNodes.some(n => n.textContent && n.textContent.trim())) continue;
+    // Collect per-CHARACTER rects, pool them per line, and tokenize
+    // each line's characters into words. A word-level Range rect is the
+    // union of every line the word touches, so a word wrapped mid-word
+    // (word-break: break-all) used to report as one unsplit word on its
+    // first line; characters never lie that way. Pooling also makes a
+    // word split across text nodes (an inline element starting
+    // mid-word) one word naturally, and a <br> lands its neighbours in
+    // different line pools, so nothing merges across one.
+    const isCjk = (ch) => /^[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]$/.test(ch);
+    const chars = [];
+    let pendingZero = [];
+    const pushChar = (c) => {
+      for (const z of pendingZero) chars.push({ ch: z, x: c.x, y: c.y, w: 0, h: 0 });
+      pendingZero = [];
+      chars.push(c);
+    };
     for (const node of textNodes) {
+      if (node.breakMarker) continue;
       const text = node.textContent;
-      // Words, with each CJK character as its own token — the same
-      // segmentation NCT's line breaking uses (UAX #14 breaks between
-      // CJK characters), so the two sides' word lists are comparable.
-      const re = /[^\s\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]+|[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/g; let m;
-      let firstInNode = true;
-      while ((m = re.exec(text))) {
+      for (let i = 0; i < text.length; i++) {
+        const len = text.codePointAt(i) > 0xFFFF ? 2 : 1;
+        const ch = text.substr(i, len);
         const range = document.createRange();
-        range.setStart(node, m.index);
-        range.setEnd(node, m.index + m[0].length);
+        range.setStart(node, i);
+        range.setEnd(node, i + len);
         const r = range.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) continue;
-        // A word split across text-node boundaries (an inline element
-        // starting mid-word, script-inserted nodes) is ONE word in the
-        // rendered text — Chrome shapes it joined, and NCT segments it
-        // as one — so merge a continuation token into the previous word
-        // instead of reporting the pieces. CJK tokens never merge: each
-        // character is its own segment on both sides.
-        const prev = words[words.length - 1];
-        if (firstInNode && prevEndedMidWord && prev && m.index === 0 &&
-            !isCjk(prev.text[prev.text.length - 1]) && !isCjk(m[0][0])) {
-          const nx = Math.min(prev.x, r.x + scrollX);
-          const nr = Math.max(prev.x + prev.w, r.x + scrollX + r.width);
-          prev.text += m[0];
-          prev.x = nx; prev.w = nr - nx;
-          prev.h = Math.max(prev.h, r.height);
-        } else {
-          words.push({ text: m[0], x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height });
-        }
-        firstInNode = false;
+        // A zero-size rect is a character Chrome renders invisibly in
+        // place (U+FEFF and friends): it still belongs to the line's
+        // text, so carry it onto the next real character's line
+        // instead of dropping it (trailing ones land after the loop).
+        if (r.width === 0 && r.height === 0) { pendingZero.push(ch); i += len - 1; continue; }
+        pushChar({ ch, x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height });
+        i += len - 1;
       }
-      prevEndedMidWord = text.length > 0 && !/\s/.test(text[text.length - 1]);
     }
-    if (!words.length) continue;
+    if (pendingZero.length && chars.length) {
+      const last = chars[chars.length - 1];
+      for (const z of pendingZero) chars.push({ ch: z, x: last.x + last.w, y: last.y, w: 0, h: 0 });
+    }
+    if (!chars.length) continue;
     const rawLines = [];
-    for (const w of words) {
-      let line = rawLines.find(l => Math.abs(l.top - w.y) < 1.5);
-      if (!line) { line = { top: w.y, words: [] }; rawLines.push(line); }
-      line.words.push(w);
+    for (const c of chars) {
+      let line = rawLines.find(l => Math.abs(l.top - c.y) < 1.5);
+      if (!line) { line = { top: c.y, words: [] }; rawLines.push(line); }
+      line.chars = line.chars || [];
+      line.chars.push(c);
+      line.charsPool = line.chars;
+    }
+    for (const line of rawLines) {
+      // Tokenize in document order (the pool's order): word spelling is
+      // logical even in RTL text. The lines map below sorts each line's
+      // words by x, which is the visual order NCT's records use.
+      let word = null;
+      const flush = () => { if (word) { line.words.push(word); word = null; } };
+      for (const c of line.chars) {
+        // JS \s also matches U+FEFF, but that is ZWNBSP — a character,
+        // not a separator (Chrome attaches it to the word it follows).
+        if (/^\s$/.test(c.ch) && c.ch !== '\uFEFF') { flush(); continue; }
+        if (isCjk(c.ch)) {
+          flush();
+          line.words.push({ text: c.ch, x: c.x, y: c.y, w: c.w, h: c.h });
+          continue;
+        }
+        if (word) {
+          const right = Math.max(word.x + word.w, c.x + c.w);
+          word.x = Math.min(word.x, c.x);
+          word.w = right - word.x;
+          word.h = Math.max(word.h, c.h);
+          word.text += c.ch;
+        } else {
+          word = { text: c.ch, x: c.x, y: c.y, w: c.w, h: c.h };
+        }
+      }
+      flush();
+      delete line.chars;
+    }
+    // A line holding only characters that tokenize to no word (a lone
+    // nbsp under line-break: anywhere) is still a line: keep it with an
+    // empty placeholder word spanning its characters, or every later
+    // line shifts by one against the other engine.
+    for (const line of rawLines) {
+      if (!line.words.length && line.charsPool && line.charsPool.length) {
+        const xs = line.charsPool;
+        const left = Math.min(...xs.map(c => c.x)), right = Math.max(...xs.map(c => c.x + c.w));
+        line.words.push({ text: "", x: left, y: xs[0].y, w: right - left, h: Math.max(...xs.map(c => c.h)) });
+      }
+      delete line.charsPool;
     }
     rawLines.sort((a, b) => a.top - b.top);
     const cv = document.createElement("canvas").getContext("2d");
@@ -223,11 +268,37 @@ def fmt(v, digits=1):
     return "?" if v is None else f"{v:.{digits}f}"
 
 
+CJK_CHARS = set(chr(c) for c in range(0x2E80, 0xA000)) | set(chr(c) for c in range(0xF900, 0xFB00)) | set(chr(c) for c in range(0xAC00, 0xD7B0))
+
+
 def words_of(line, side):
     """Uniform word list: [{text, width(word alone), spaceAfter}]."""
     if side == "nct":
-        return [{"text": f["text"], "word": f["wordWidth"], "space": f["spaceAfter"],
-                 "accounted": f["width"]} for f in line["fragments"]]
+        out = []
+        for f in line["fragments"]:
+            if not f["text"].strip():
+                continue  # a preserved space: a separator, as on the Chrome side
+            prev = out[-1] if out else None
+            contiguous = (
+                prev is not None
+                and f.get("sourceOffset") is not None
+                and prev.get("_endOffset") == f["sourceOffset"]
+                and abs(f["x"] - (prev["_x"] + prev["_width"])) < 1.0
+                and not any(ch in CJK_CHARS for ch in prev["text"] + f["text"]))
+            if contiguous:
+                prev["text"] += f["text"]
+                prev["word"] += f["wordWidth"]
+                prev["accounted"] += f["width"]
+                prev["space"] = f["spaceAfter"]
+                prev["_width"] += f["width"]
+                prev["_endOffset"] = f["sourceOffset"] + len(f["text"])
+            else:
+                out.append({"text": f["text"], "word": f["wordWidth"], "space": f["spaceAfter"],
+                            "accounted": f["width"], "_x": f["x"], "_width": f["width"],
+                            "_endOffset": (f["sourceOffset"] + len(f["text"])) if f.get("sourceOffset") is not None else None})
+        for w in out:
+            w.pop("_x", None); w.pop("_width", None); w.pop("_endOffset", None)
+        return out
     return [{"text": w["text"], "word": w["width"], "space": w["spaceAfter"],
              "accounted": None} for w in line["words"]]
 
@@ -268,23 +339,26 @@ def analyze_block(nct, chrome):
         nl = nlines[i] if i < len(nlines) else None
         cl = clines[i] if i < len(clines) else None
         if nl and cl:
-            same = nl["text"] == cl["text"]
+            ntext = " ".join(w["text"] for w in words_of(nl, "nct"))
+            ctext = " ".join(w["text"] for w in words_of(cl, "chrome"))
+            same = ntext == ctext
             identical = identical and same
             nrem = nl["availableWidth"] - nl["width"]
             crem = (chrome["contentLeft"] + chrome["contentWidth"]) - (cl["x"] + cl["width"])
             out.append(f"  line {i}: {'same' if same else 'DIFF'}")
-            out.append(f"    NCT    \"{nl['text']}\"  width {fmt(nl['width'])}  remaining {fmt(nrem)}  baseline {fmt(nl['baseline'])}")
-            out.append(f"    Chrome \"{cl['text']}\"  width {fmt(cl['width'])}  remaining {fmt(crem)}  baseline(est) {fmt(cl['baselineEst'])}")
+            out.append(f"    NCT    \"{ntext}\"  width {fmt(nl['width'])}  remaining {fmt(nrem)}  baseline {fmt(nl['baseline'])}")
+            out.append(f"    Chrome \"{ctext}\"  width {fmt(cl['width'])}  remaining {fmt(crem)}  baseline(est) {fmt(cl['baselineEst'])}")
         else:
             identical = False
             side = "NCT" if nl else "Chrome"
             line = nl or cl
-            out.append(f"  line {i}: only in {side}: \"{line['text']}\"")
+            disp = " ".join(w["text"] for w in words_of(line, "nct" if nl else "chrome")) if nl else line["text"]
+            out.append(f"  line {i}: only in {side}: \"{disp}\"")
 
     # ---- first differing line: the four-point diagnosis
     for i in range(min(len(nlines), len(clines))):
         nl, cl = nlines[i], clines[i]
-        if nl["text"] == cl["text"]:
+        if " ".join(w["text"] for w in words_of(nl, "nct")) == " ".join(w["text"] for w in words_of(cl, "chrome")):
             continue
         nw, cw = words_of(nl, "nct"), words_of(cl, "chrome")
         # The break word: first word that is on this line in one browser

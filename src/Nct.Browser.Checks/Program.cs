@@ -2,6 +2,7 @@ using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Bidi;
 using Nct.Browser.Core.JavaScript;
+using Nct.Browser.Core.Lexbor;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
 
@@ -203,6 +204,26 @@ if (JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser control checks passed");
 }
 else Console.WriteLine("skip: JavaScriptCore unavailable - control checks not run");
+
+// ---- 10. offsetWidth / offsetHeight through the layout bridge --------
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var oView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await oView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div id=\"box\" style=\"width: 200px; height: 40px\"></div><p id=\"out\">pending</p>" +
+        "<script>document.getElementById('out').textContent = 'w=' + document.getElementById('box').offsetWidth + ' h=' + document.getElementById('box').offsetHeight;</script>"));
+    await oView.RunScriptsAsync();
+    Check(oView.Evaluate("document.getElementById('out').textContent") as string == "w=200 h=40",
+        "offset sizes: a script reads the laid-out border box through the layout bridge (layout ensured before scripts run)");
+    oView.Evaluate("document.getElementById('box').style.width = '120px';");
+    Check(oView.Evaluate("document.getElementById('box').style.width") as string == "120px",
+        "style object: a camelCase property write lands in the inline style and reads back");
+    oView.Relayout(1024);
+    Check((double)(oView.Evaluate("document.getElementById('box').offsetWidth") ?? 0.0) == 120.0,
+        "style object: the written width applies at the next layout");
+    Console.WriteLine("Browser offset-size checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - offset-size checks not run");
 
 Console.WriteLine("Browser page-context checks passed");
 
