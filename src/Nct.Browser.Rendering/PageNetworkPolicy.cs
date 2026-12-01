@@ -1,6 +1,13 @@
 namespace Nct.Browser.Rendering;
 
-/// <summary>Initial request restrictions; redirect and address policy remain separate work.</summary>
+/// <summary>The per-request gate for page-initiated network access,
+/// enforced by the checked transport (PageFetcher.FetchCheckedAsync)
+/// before every request, including each redirect hop: the view must
+/// hold the Network capability, the target must be http or https,
+/// and an HTTPS page may not request an HTTP target. The grant is a
+/// capability switch, not a security boundary — there is no origin
+/// policy and no local/private-network restriction (see
+/// docs/page-network-access.md).</summary>
 internal static class PageNetworkPolicy
 {
     public static void Check(PageContext context, Uri target)

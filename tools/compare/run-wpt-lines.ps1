@@ -5,7 +5,6 @@
 # manifest page plus example.com.
 $py = "C:\Users\jprat\AppData\Local\Programs\Python\Python310\python.exe"
 $env:NCT_DEBUG_TOKEN = 'nct-dev-token-for-rig-probes-0123456789'
-$env:NCT_ALLOW_PAGE_NETWORK = '1'
 $cmp = $PSScriptRoot
 Get-Process Nct.Browser.App -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*chrome-for-testing*" } | Stop-Process -Force -ErrorAction SilentlyContinue

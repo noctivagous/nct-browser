@@ -36,8 +36,14 @@ public partial class MainPage : ContentPage
     {
         InitializeComponent();
         Current = this;
-        var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "1"
-            ? new PageCapabilities([PageCapability.Network]) : PageCapabilities.None;
+        // Page network access is the product default: pages load
+        // their subresources without a special launch setting. The
+        // environment variable is the explicit opt-out —
+        // NCT_ALLOW_PAGE_NETWORK=0 runs with the capability denied
+        // (the denied-path configuration the checks exercise). See
+        // docs/page-network-access.md.
+        var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "0"
+            ? PageCapabilities.None : new PageCapabilities([PageCapability.Network]);
         view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: pageCapabilities);
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;

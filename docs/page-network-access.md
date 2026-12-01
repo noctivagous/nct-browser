@@ -1,20 +1,25 @@
-# Page network access: current state, gaps, and the proposed default
+# Page network access: current state, gaps, and the default
 
-Status: **proposal, awaiting the owner's decision.** The default has not
-been changed. The regression described below exists and currently
-fails on its "normal configuration" arm, which is the behaviour this
-document proposes to change.
+Status: **applied 2026-12-01, on the owner's decision.** Page network
+access is now the product default; `NCT_ALLOW_PAGE_NETWORK=0` is the
+explicit opt-out. The regression described below passes on both arms,
+and the stable publish has been refreshed and verified in the
+shortcut's configuration (no grant variable set). The protections and
+gaps sections below remain current: the grant is a capability switch,
+not a security boundary.
 
 ## Finding: the difference is launcher configuration, not code paths
 
 Every page-originated network request (subresource scripts, styles and
 images, form submissions, and script `fetch()`) goes through one
 checked transport gated on the view's `PageCapabilities`. The App
-shell makes exactly one grant decision, in `MainPage.xaml.cs`:
+shell makes exactly one grant decision, in `MainPage.xaml.cs` —
+since 2026-12-01 it grants by default, with the environment variable
+as the explicit opt-out:
 
 ```csharp
-var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "1"
-    ? new PageCapabilities([PageCapability.Network]) : PageCapabilities.None;
+var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "0"
+    ? PageCapabilities.None : new PageCapabilities([PageCapability.Network]);
 ```
 
 Top-level navigation is deliberately not gated (it is host-initiated)
@@ -22,22 +27,21 @@ and uses the unchecked transport, so a page always *loads*; without
 the grant it loads bare — no external scripts, styles or images, no
 form submission, no `fetch()`.
 
-Launcher audit (2026-12-01, rig `C:\dev` plus the workspace copies):
-
-| Launcher | Sets `NCT_ALLOW_PAGE_NETWORK=1` | Notes |
-| --- | --- | --- |
-| `launch-flight.ps1` | yes | flight harness |
-| `launch-stable-debug.ps1` | yes | stable verification harness |
-| `run-wpt-lines.ps1` | yes | WPT harness (repo copy in `tools/compare/` too) |
-| `launch-app.ps1` | yes | added 2026-12-01 while diagnosing the example.com report |
-| **Desktop shortcut → `C:\dev\nct-browser-stable\Nct.Browser.App.exe`** | **no** | **the normal user launch: pages load bare** |
-| `Nct.Browser.Cli` | n/a | constructs its views with `PageCapabilities.None` in code; a developer tool |
-
-So the same browser behaves as two different products depending on
-which launcher started it, and the configuration a user gets from the
-shortcut is the broken one: today's example.com is a 577-byte shell
-whose content is injected by an external script, so in the normal
-configuration it renders as a single paragraph.
+How this was found — the pre-change launcher audit (2026-12-01, rig
+`C:\dev` plus the workspace copies): the grant used to require
+`NCT_ALLOW_PAGE_NETWORK` to be exactly `1`, and only the harness
+launchers set it (`launch-flight.ps1`, `launch-stable-debug.ps1`,
+`run-wpt-lines.ps1`, and `launch-app.ps1`, the last added while
+diagnosing the example.com report). The desktop shortcut →
+`C:\dev\nct-browser-stable\Nct.Browser.App.exe` set nothing, so the
+normal user launch was the broken configuration: the same browser
+behaved as two different products depending on which launcher
+started it, and today's example.com — a 577-byte shell whose content
+is injected by an external script — rendered as a single paragraph.
+The redundant `= '1'` lines were removed from all four launchers
+with the change, so no launcher can silently diverge from the
+product default again. `Nct.Browser.Cli` still constructs its views
+with `PageCapabilities.None` in code; it is a developer tool.
 
 ## What the capability machinery does today
 
@@ -101,13 +105,13 @@ providing them:
   permissions, prompts, or settings — the capability is one
   all-or-nothing grant per view.
 
-One documentation drift to fix with the change: the
-`PageNetworkPolicy` summary says redirect policy "remains separate
+One documentation drift fixed with the change: the
+`PageNetworkPolicy` summary said redirect policy "remains separate
 work", but the checked transport has enforced the check per redirect
-hop since the foundation commit. The comment should be corrected to
-describe the implemented behaviour.
+hop since the foundation commit. The comment now describes the
+implemented behaviour.
 
-## Proposed change
+## The change as applied
 
 1. `MainPage.xaml.cs`: grant `PageCapability.Network` by default.
    The environment variable becomes an explicit opt-out kill switch:
@@ -135,7 +139,9 @@ directly with a controlled environment, twice:
 
 Measured 2026-12-01, before the change: **normal arm FAIL**
 (`injected=False, denied-diagnostic=True` — the bug, reproduced in
-the normal configuration), **denied arm PASS**. After the change both
-arms must pass, alongside the existing Browser.Checks denied-path
-tests. The stable publish must be refreshed before the shortcut
-picks the change up.
+the normal configuration), **denied arm PASS**. After the change:
+**both arms PASS**, alongside the existing Browser.Checks denied-path
+tests (checks exit 0). The stable publish was refreshed the same day
+and verified with the shortcut's own configuration — the stable exe
+launched with no grant variable set loads the external script
+(`verify-stable-default.ps1`).
