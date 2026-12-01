@@ -1283,6 +1283,33 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
     else Console.WriteLine("Browser fetch-origin integration skipped (JavaScriptCore unavailable)");
 }
 
+// ---- 32. Relayout revision capture: a layout that runs WHILE an
+// image is accepted must not record the new revision as laid out —
+// its boxes never saw the image, and pinning the revision would
+// freeze the pre-arrival geometry as current (the gated-probe flake
+// of 2026-12-01: fast_pre stayed 0x0 whenever acceptance landed
+// mid-layout). Stress the interleaving; the settled layout must
+// always carry the intrinsic size.
+{
+    for (int iter = 0; iter < 25; iter++)
+    {
+        var raceFetch = new GatedImageFetcher();
+        using var rView = new BrowserPageView(new BrowserSession(new FakeParser(), raceFetch), raceFetch, networkGrant);
+        await rView.NavigateAsync(new Uri("https://img.test/"));
+        using var stop = new CancellationTokenSource();
+        var spin = Task.Run(() => { while (!stop.IsCancellationRequested) rView.Relayout(400, 300); });
+        raceFetch.Release();
+        for (int i = 0; i < 200 && rView.ImageCount == 0; i++) await Task.Delay(5);
+        stop.Cancel();
+        await spin;
+        var settled = rView.Relayout(400, 300)!;
+        var rImg = rView.Document!.Descendants(rView.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.Name == "img");
+        var frag = settled.Fragments.First(f => f.SourceNodeId == rImg.Id);
+        Check(Math.Abs(frag.BorderBox.Width - 40) < 0.6, $"relayout race (iter {iter}): the settled layout carries the intrinsic size, never a revision-pinned stale one");
+    }
+    Console.WriteLine("Browser relayout-race checks passed");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

@@ -10,12 +10,17 @@ final URI, resources, JS context and layout snapshot. `PageCapabilities`
 holds immutable host grants and denies absent grants; each new context
 defaults to no grants. Page stylesheet, image and external-script requests and
 form submissions check the network grant; explicit shell navigation remains
-available. The app grants page network access only when `NCT_ALLOW_PAGE_NETWORK=1`.
+available. The app grants page network access by default (a product
+decision recorded in docs/page-network-access.md);
+`NCT_ALLOW_PAGE_NETWORK=0` is the explicit opt-out.
 Stylesheet, image, external-script and form URLs must be HTTP(S), and HTTPS pages
 reject HTTP URLs at every redirect hop. The checked transport disables automatic
 redirects and limits the chain to 20; custom transports must implement the
-checked contract or fail closed. This coarse grant does not restrict
-destinations or origins, and form integration still requires native rig testing.
+checked contract or fail closed. The grant itself does not restrict
+destinations. Script-facing fetch() is additionally restricted to the
+page's origin (the same-origin subset of 2026-12-01); other resource
+types have no origin restriction, and no request type yet has a
+private-network restriction (docs/private-network-access-plan.md).
 A final URI is not itself a complete web origin (opaque and inherited
 origins require explicit rules). Policy must check the context's lifetime,
 derive the correct origin, and apply permissions and request-specific web
@@ -58,9 +63,12 @@ power without any gate at all.
 
 ### 3. What web content can already do
 
-- **With the page network grant, fetch anything the process can reach.** Page
-  subresources and form submissions have no origin policy, mixed-content rule,
-  redirect policy, or intranet/SSRF restriction. Shell navigations are separate.
+- **With the page network grant, request anything the process can reach.** Page
+  subresources and form submissions have no origin policy and no
+  intranet/SSRF restriction; they do pass the per-hop scheme,
+  mixed-content and redirect-limit checks in the checked transport.
+  Script fetch() is same-origin only (docs/page-network-access.md).
+  Shell navigations are separate.
 - **Run native code paths in-process.** JavaScriptCore executes page
   scripts inside the shell process; lexbor parses page HTML in-process;
   SkiaSharp/HarfBuzz decode page images, fonts and text in-process. A bug
@@ -79,9 +87,11 @@ power without any gate at all.
   page script blocks the engine's lock and, with it, the shell's script
   pumping and click dispatch). Availability attacks against the shell are
   currently unmitigated.
-- **Persist nothing.** There is no cookie jar, no web storage, no cache.
-  Nothing for a page to steal yet — and when these are added they become
-  privileged storage that belongs behind the context's origin.
+- **Persist almost nothing.** A per-session in-memory CookieJar backs
+  both transports and document.cookie (HttpOnly hidden from script);
+  nothing is written to disk, and there is no web storage and no
+  cache. The jar has no SameSite enforcement and no per-site
+  partitioning yet (docs/page-network-access.md).
 
 ### 4. Shell and CLI
 

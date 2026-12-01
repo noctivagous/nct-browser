@@ -1841,6 +1841,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
         if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
+        // Capture the revisions this layout actually builds from,
+        // BEFORE the work: an image accepted (or a style landing)
+        // while this layout runs must not be recorded as laid out —
+        // the boxes below never saw it, and recording the newer
+        // revision would pin this stale geometry as current.
+        var laidVersion = document.Version;
+        var laidStyleRevision = context.StyleRevision;
+        var laidImageRevision = context.ImageRevision;
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
@@ -1853,9 +1861,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.Styles = styles;
         var boxes = BoxGeneration.Generate(document, elementStyles, this, this, pseudoStyles);
         context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
-        context.LaidOutVersion = document.Version;
-        context.LaidOutStyleRevision = context.StyleRevision;
-        context.LaidOutImageRevision = context.ImageRevision;
+        context.LaidOutVersion = laidVersion;
+        context.LaidOutStyleRevision = laidStyleRevision;
+        context.LaidOutImageRevision = laidImageRevision;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;
         LastViewportWidth = viewportWidth;
