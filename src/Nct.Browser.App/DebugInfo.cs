@@ -78,7 +78,7 @@ public static class DebugInfo
         b.AppendLine($"{layout.Fragments.Count} fragments, content height {layout.ContentHeight:F1}");
         foreach (var f in layout.Fragments)
             b.AppendLine($"box={f.BoxId} node={f.SourceNodeId ?? "-"} border=({f.BorderBox.X:F0},{f.BorderBox.Y:F0},{f.BorderBox.Width:F0}x{f.BorderBox.Height:F0}) content=({f.ContentBox.X:F0},{f.ContentBox.Y:F0},{f.ContentBox.Width:F0}x{f.ContentBox.Height:F0})" +
-                (f.Text is null ? "" : $" text=\"{(f.Text.Length > 40 ? f.Text[..40] + "…" : f.Text)}\" font={f.FontSize:F0} color={f.Color ?? "-"}"));
+                (f.Text is null ? "" : $" text=\"{(f.Text.Length > 40 ? f.Text[..40] + "…" : f.Text)}\" font={f.FontSize:F0} face={f.FontFamily ?? "-"} color={f.Color ?? "-"}"));
         return b.ToString();
     }
 

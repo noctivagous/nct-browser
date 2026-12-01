@@ -129,10 +129,39 @@ unimplemented properties — feature gaps, not measurement differences.
 
 ## Known systematic differences
 
-- **Fonts.** Chrome's default font and our measurer's default typeface
-  differ, so text-driven widths/heights can differ by a few px until the
-  default fonts are aligned deliberately. Block positions that depend
-  only on CSS lengths should match exactly.
+- **Fonts.** Same reported family and closely matching advances;
+  visual rendering differs, cause under investigation. On
+  `testpages/flex-text.html` both browsers select Arial (Chrome's
+  platform-font report attributes 100% of the glyphs to Arial; NCT's
+  fragments resolve to Arial) and the paragraph measures 429.8px (NCT)
+  vs 429.6px (Chrome), so a different font family is unlikely to be
+  the cause of the visible difference. What is established so far
+  (2026-11-30, via the `fontprobe` CLI verb and pixel analysis of
+  both screenshots — device scale 1 and weight 400 on both sides):
+  - NCT's painter sets only `SKPaint.IsAntialias`; its SKFont takes
+    the defaults, measured at runtime as edging=Antialias,
+    hinting=Normal, subpixel=False, linearMetrics=False. In NCT's
+    screenshot every ink pixel is neutral gray (0 of 4,696 ink pixels
+    show channel divergence): grayscale antialiasing, no subpixel
+    rendering.
+  - In Chrome's captured screenshot 85% of ink pixels (4,399 of
+    5,158) show strong channel divergence (max 181): subpixel
+    antialiasing is present in Chrome's rendered output. Chrome's
+    exact hinting mode and pipeline are not exposed by our tooling,
+    and whether the two sides loaded the identical font file — as
+    opposed to the same reported family — has not been compared
+    directly.
+  - Separately, NCT's measurer and painter shape through different
+    paths (HarfBuzz via the measurer; Skia's text path in the
+    painter) and their advances are not identical: plain runs agree
+    (−0.09px over 186px at 16px Arial), ligature strings differ by
+    ~0.3px, kern pairs by +1.2 to +1.8px (the text path's measurement
+    is wider — it does not reflect the kerns the shaper applies), and
+    Arabic by +25.5px (the painter path does not join letterforms —
+    the known shaped-painting gap). Whether painted glyph positions
+    match the shaped measurement end-to-end is unverified, and a
+    rasterization change should get its own advance measurements
+    rather than assuming layout is unaffected.
 - Chrome elements with zero-size boxes or `display:none` are excluded
   from the comparison (head content, scripts).
 - The comparison uses the FIRST fragment per element on the NCT side

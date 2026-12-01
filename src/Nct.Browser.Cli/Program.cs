@@ -252,5 +252,30 @@ if (args[0] == "clickfile" && args.Length == 4)
     return 0;
 }
 
-Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script> | runfile <file.html> <file.png> | runpage <url> <file.png> | clickfile <file.html> <x> <y>]");
+if (args[0] == "fontprobe")
+{
+    // Text-rendering probe: compare the measurer's HarfBuzz-shaped advances
+    // with the painter's text path (SKFont.MeasureText, the measurement
+    // behind DrawText), and print the SKFont settings the painter's default
+    // construction yields — the two shaping paths are separate, so their
+    // agreement is measured here rather than assumed.
+    var family = args.Length > 1 ? args[1] : "Arial";
+    var size = args.Length > 2 ? double.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture) : 16;
+    var face = new FontFace(family);
+    var typeface = FontResolver.Resolve(face);
+    using var font = new SkiaSharp.SKFont(typeface, (float)size);
+    Console.WriteLine($"family '{family}' resolves to: {typeface.FamilyName} (weight {typeface.FontStyle.Weight}, slant {typeface.FontStyle.Slant})");
+    Console.WriteLine($"painter SKFont defaults: edging={font.Edging} hinting={font.Hinting} subpixel={font.Subpixel} linearMetrics={font.LinearMetrics} baselineSnap={font.BaselineSnap} forceAutoHinting={font.ForceAutoHinting}");
+    var measurer = new HarfBuzzTextMeasurer();
+    string[] probes = ["First flex item with enough", "ffi", "office", "AV", "To", "مرحبا بالعالم", "中文测试", "Wj"];
+    foreach (var text in probes)
+    {
+        var shaped = measurer.Measure(text, size, face).Size.Width;
+        var painted = font.MeasureText(text);
+        Console.WriteLine($"  probe: shaped (measurer) {shaped:F2}  skfont (painter path) {painted:F2}  delta {painted - shaped:+0.00;-0.00}");
+    }
+    return 0;
+}
+
+Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script> | runfile <file.html> <file.png> | runpage <url> <file.png> | clickfile <file.html> <x> <y> | fontprobe [family] [size]]");
 return 1;
