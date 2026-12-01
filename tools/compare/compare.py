@@ -231,7 +231,17 @@ def main():
               "re-run tools/compare/launch-side-by-side.ps1 to equalize them.")
         return 2
 
-    matched, mismatched, chrome_only, nct_only = [], [], [], []
+    def is_svg_internal(path):
+        # An element inside an <svg> subtree (the svg root itself is
+        # not internal). Per docs/GEOMETRY-CONTRACT.md class 2, these
+        # have no layout box by design: expected absent, not a failure.
+        segments = [s for s in path.split("/") if s]
+        for i, seg in enumerate(segments):
+            if seg.startswith("svg["):
+                return i < len(segments) - 1
+        return False
+
+    matched, mismatched, chrome_only, nct_only, expected_absent = [], [], [], [], []
     for path in sorted(set(chrome) | set(nct)):
         c, n = chrome.get(path), nct.get(path)
         if c is not None and (c["w"] == 0 and c["h"] == 0 or c["display"] == "none"):
@@ -242,7 +252,8 @@ def main():
                    "nct": [n["x"], n["y"], n["w"], n["h"]], "delta": list(delta)}
             (matched if max(abs(d) for d in delta) <= args.tolerance else mismatched).append(row)
         elif c is not None:
-            chrome_only.append({"path": path, "chrome": [c["x"], c["y"], c["w"], c["h"]]})
+            row = {"path": path, "chrome": [c["x"], c["y"], c["w"], c["h"]]}
+            (expected_absent if is_svg_internal(path) else chrome_only).append(row)
         else:
             nct_only.append({"path": path, "nct": [n["x"], n["y"], n["w"], n["h"]]})
 
@@ -254,6 +265,9 @@ def main():
     print(f"in chrome, no NCT box: {len(chrome_only)}")
     for row in chrome_only:
         print(f"  {row['path']}  chrome {row['chrome']}")
+    print(f"expected absent (SVG internals, geometry contract class 2): {len(expected_absent)}")
+    for row in expected_absent:
+        print(f"  {row['path']}  chrome {row['chrome']}")
     print(f"NCT box, not in chrome: {len(nct_only)}")
     for row in nct_only:
         print(f"  {row['path']}  nct {row['nct']}")
@@ -262,6 +276,7 @@ def main():
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump({"url": args.url, "width": args.width, "matched": matched,
                        "mismatched": mismatched, "chrome_only": chrome_only,
+                       "expected_absent": expected_absent,
                        "nct_only": nct_only}, f, indent=1)
         print(f"\nwrote {args.json_out}")
     return 0 if not mismatched and not chrome_only else 1

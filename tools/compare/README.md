@@ -54,6 +54,12 @@ refuses to compare (exit 2). Only then does it diff the boxes.
 - **in chrome, no NCT box** — an element Chrome renders that we do not:
   a missing feature (script not run, element not laid out), not a
   mis-measurement.
+- **expected absent** — elements inside an `<svg>` subtree. Per
+  `docs/GEOMETRY-CONTRACT.md` (class 2) SVG internals have no layout
+  box by design; they are reported in their own bucket and do not
+  fail the run. Table rows and row groups are NOT in this class:
+  they are class 1 (real CSS boxes the engine must emit), so they
+  keep failing as chrome-only until the emission slice lands.
 - **NCT box, not in chrome** — we produced a box Chrome does not have.
 
 ## Conformance suite
@@ -85,10 +91,16 @@ under this item:
 
 - **Tables**: `table-layout: fixed` is not honoured — columns size
   as auto layout and explicit `<col>` widths are ignored (cases t2,
-  t3). Vertical `border-spacing` is under-applied (t6: the case is
-  12px short over two rows). Auto layout, colspan, percentage
-  columns, cell padding/borders, rowspan pass (t1, t4, t5, t7–t10).
-  `tbody`/`tr` boxes are Chrome-only throughout (no NCT box emitted).
+  t3). A percentage width on a cell in auto layout does not resolve
+  against the table width the way Chrome resolves it (t5: the 25%
+  cell measures 209.7px against Chrome's 100px of the 400px table).
+  `border-spacing` is applied between cells and rows but not at the
+  table's edges (t6: first cell at x=0 where Chrome puts it at the
+  10px spacing; the table ends up 20px narrow and 12px short).
+  Auto layout, colspan, cell padding/borders and rowspan pass
+  (t1, t4, t7–t10). `tbody`/`tr` (and `colgroup`/`col`) boxes are
+  Chrome-only throughout — geometry contract class 1, see
+  `docs/GEOMETRY-CONTRACT.md`.
 - **Margins**: a top border on the parent does not stop parent/child
   top-margin collapse (m3: the child's margin collapses through and
   the parent is 17px short); the empty-block collapse-through chain

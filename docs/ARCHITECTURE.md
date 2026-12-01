@@ -855,8 +855,12 @@ font face, margin collapsing through borderless block ancestors,
 single-line flex lines taking a definite container height, and
 button content sized to the label plus UA padding. What remains on
 that page is one icon-cluster width, the search input's control
-metrics (a couple of px), and boxes the engine does not emit by
-design (table row groups/rows, SVG internals).
+metrics (a couple of px), and boxes the engine does not emit (table
+row groups/rows, SVG internals) — whose required behaviour on every
+observing surface is now defined in docs/GEOMETRY-CONTRACT.md: rows
+and row groups are real CSS boxes the engine must emit (a named
+follow-on slice), SVG internals are paint-layer geometry and are
+expected-absent in comparisons.
 
 Line metrics (2026-12-01): line-height: normal is computed the way
 Blink's FontMetrics computes it — ascent, descent and line gap from
