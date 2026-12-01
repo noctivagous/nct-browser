@@ -1,5 +1,7 @@
 # Browser implementation: first flight
 
+**Prerequisite:** Complete [browser architecture preflight](browser-preflight.md) and its exit gate before starting this flight.
+
 ## Objective and operating rules
 
 Build and verify the smallest standards-informed browser slice that can, in one controlled signed-out scenario, display the Google homepage, focus its search field, accept a synthetic query, submit with Enter and the search button, and navigate to a results page. Google may serve different content by location, date, consent, user agent, and session. Treat each run as evidence for that scenario, not a guarantee about all Google users or full browser conformance.
