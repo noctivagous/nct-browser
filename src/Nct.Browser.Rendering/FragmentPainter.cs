@@ -123,25 +123,61 @@ public static class FragmentPainter
         if (popup is not null) PaintPopup(canvas, popup);
     }
 
+    /// <summary>Lists show at most this many rows; longer lists
+    /// scroll (the paint info's Offset is the first visible row).</summary>
+    public const int MaxVisibleRows = 10;
+
+    /// <summary>The calendar popup's fixed metrics, shared by
+    /// painting and hit testing: (pad, cell width, row height,
+    /// header height, weekday-row height).</summary>
+    public static (double Pad, double Cell, double Row, double Header, double Weekday) CalendarMetrics() => (6, 26, 24, 22, 15);
+
+    /// <summary>The month popup's fixed metrics: (pad, cell width,
+    /// row height, header height) for a 4x3 month grid.</summary>
+    public static (double Pad, double Cell, double Row, double Header) MonthMetrics() => (6, 40, 26, 22);
+
     /// <summary>The popup geometry the painter and the host's hit
-    /// testing share: a select's list hangs below its anchor (width =
-    /// the wider of the anchor and 120, one row per option); a color
-    /// palette is a 4x4 grid of 24px cells with 3px gaps. (A real
-    /// browser flips the list above the anchor near the viewport's
-    /// bottom edge; the painter has no viewport height, so below is
-    /// the one position in this slice.)</summary>
+    /// testing share. A list hangs below its anchor (width = the
+    /// wider of the anchor and 120, one row per option, capped at
+    /// MaxVisibleRows); a color palette is a 4x4 grid of 24px cells
+    /// with 3px gaps; calendar and month grids use their fixed
+    /// metrics. When the viewport height is known and the popup
+    /// would run past its bottom edge while fitting above the
+    /// anchor, it flips above instead.</summary>
     public static (Rect Rect, double Unit) PopupGeometry(PopupPaintInfo popup)
     {
         var anchor = popup.Anchor;
-        if (popup.Kind == ControlKind.Color)
+        double height, width, unit;
+        if (popup.Form is "calendar" or "week")
+        {
+            var m = CalendarMetrics();
+            width = m.Pad * 2 + m.Cell * 7;
+            height = m.Pad * 2 + m.Header + m.Weekday + m.Row * 6;
+            unit = m.Cell;
+        }
+        else if (popup.Form == "month")
+        {
+            var m = MonthMetrics();
+            width = m.Pad * 2 + m.Cell * 4;
+            height = m.Pad * 2 + m.Header + m.Row * 3;
+            unit = m.Cell;
+        }
+        else if (popup.Kind == ControlKind.Color)
         {
             double cell = 24, gap = 3, pad = 6;
-            double size = pad * 2 + cell * 4 + gap * 3;
-            return (new Rect(anchor.X, anchor.Y + anchor.Height + 1, size, size), cell + gap);
+            width = height = pad * 2 + cell * 4 + gap * 3;
+            unit = cell + gap;
         }
-        double rowHeight = Math.Max(18, popup.FontSize * 1.6);
-        double width = Math.Max(anchor.Width, 120);
-        return (new Rect(anchor.X, anchor.Y + anchor.Height + 1, width, rowHeight * popup.Options.Count), rowHeight);
+        else
+        {
+            unit = Math.Max(18, popup.FontSize * 1.6);
+            width = Math.Max(anchor.Width, 120);
+            height = unit * Math.Min(popup.Options.Count, MaxVisibleRows);
+        }
+        double y = anchor.Y + anchor.Height + 1;
+        if (popup.ViewportHeight > 0 && y + height > popup.ViewportHeight && anchor.Y - 1 - height >= 0)
+            y = anchor.Y - 1 - height;
+        return (new Rect(anchor.X, y, width, height), unit);
     }
 
     private static void PaintPopup(SKCanvas canvas, PopupPaintInfo popup)
@@ -179,10 +215,14 @@ public static class FragmentPainter
             return;
         }
 
+        if (popup.Form is "calendar" or "week") { PaintCalendar(canvas, popup, rect); return; }
+        if (popup.Form == "month") { PaintMonthGrid(canvas, popup, rect); return; }
+
         using var rowText = new SKPaint { IsAntialias = true };
-        for (int i = 0; i < popup.Options.Count; i++)
+        int lastRow = Math.Min(popup.Options.Count, popup.Offset + MaxVisibleRows);
+        for (int i = popup.Offset; i < lastRow; i++)
         {
-            double rowY = rect.Y + i * unit;
+            double rowY = rect.Y + (i - popup.Offset) * unit;
             if (i == popup.Highlight)
             {
                 using var hiFill = new SKPaint { Color = new SKColor(0x1a, 0x73, 0xe8), Style = SKPaintStyle.Fill };
@@ -196,6 +236,86 @@ public static class FragmentPainter
             canvas.ClipRect(new SKRect((float)rect.X, (float)rowY, (float)(rect.X + rect.Width), (float)(rowY + unit)));
             PaintShapedText(canvas, popup.Options[i], popup.Face, popup.FontSize, rect.X + 6, baseline, rowText);
             canvas.Restore();
+        }
+    }
+
+    /// <summary>The first grid cell of a calendar popup: the Sunday
+    /// on or before the first of the cursor's month.</summary>
+    public static DateOnly CalendarFirstCell(DateOnly cursor)
+    {
+        var first = new DateOnly(cursor.Year, cursor.Month, 1);
+        return first.AddDays(-(int)first.DayOfWeek);
+    }
+
+    private static void PaintCentered(SKCanvas canvas, string text, FontFace face, double fontSize, double centerX, double rowTop, double rowHeight, SKPaint paint)
+    {
+        var typeface = FontResolver.Resolve(face);
+        using var font = new SKFont(typeface, (float)fontSize);
+        double baseline = rowTop + (rowHeight / 2) - (font.Metrics.Ascent + font.Metrics.Descent) / 2;
+        double width = MeasureShapedWidth(text, face, fontSize);
+        PaintShapedText(canvas, text, face, fontSize, centerX - width / 2, baseline, paint);
+    }
+
+    private static void PaintCalendar(SKCanvas canvas, PopupPaintInfo popup, Rect rect)
+    {
+        var m = CalendarMetrics();
+        if (!DateOnly.TryParseExact(popup.Cursor ?? "", "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var cursor))
+            cursor = DateOnly.FromDateTime(DateTime.Today);
+        using var text = new SKPaint { IsAntialias = true, Color = SKColors.Black };
+        using var gray = new SKPaint { IsAntialias = true, Color = new SKColor(0xb0, 0xb0, 0xb0) };
+        double headerY = rect.Y + m.Pad;
+        PaintCentered(canvas, "\u2039", popup.Face, popup.FontSize, rect.X + 14, headerY, m.Header, text);
+        PaintCentered(canvas, cursor.ToString("MMMM yyyy", System.Globalization.CultureInfo.InvariantCulture), popup.Face, popup.FontSize, rect.X + rect.Width / 2, headerY, m.Header, text);
+        PaintCentered(canvas, "\u203A", popup.Face, popup.FontSize, rect.X + rect.Width - 14, headerY, m.Header, text);
+        double weekY = headerY + m.Header;
+        string[] days = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+        for (int i = 0; i < 7; i++)
+            PaintCentered(canvas, days[i], popup.Face, popup.FontSize - 2, rect.X + m.Pad + m.Cell * (i + 0.5), weekY, m.Weekday, gray);
+        double gridY = weekY + m.Weekday;
+        var firstCell = CalendarFirstCell(cursor);
+        bool weekMode = popup.Form == "week";
+        var weekStart = cursor.AddDays(-(int)cursor.DayOfWeek);
+        for (int i = 0; i < 42; i++)
+        {
+            var date = firstCell.AddDays(i);
+            double cx = rect.X + m.Pad + m.Cell * (i % 7);
+            double cy = gridY + m.Row * (i / 7);
+            bool highlighted = weekMode ? date >= weekStart && date <= weekStart.AddDays(6) : date == cursor;
+            if (highlighted)
+            {
+                using var hiFill = new SKPaint { Color = new SKColor(0x1a, 0x73, 0xe8), Style = SKPaintStyle.Fill };
+                canvas.DrawRect(new SKRect((float)cx, (float)cy, (float)(cx + m.Cell), (float)(cy + m.Row)), hiFill);
+            }
+            var paint = highlighted ? new SKPaint { IsAntialias = true, Color = SKColors.White } : date.Month == cursor.Month ? text : gray;
+            PaintCentered(canvas, date.Day.ToString(System.Globalization.CultureInfo.InvariantCulture), popup.Face, popup.FontSize, cx + m.Cell / 2, cy, m.Row, paint);
+            if (!ReferenceEquals(paint, text) && !ReferenceEquals(paint, gray)) paint.Dispose();
+        }
+    }
+
+    private static void PaintMonthGrid(SKCanvas canvas, PopupPaintInfo popup, Rect rect)
+    {
+        var m = MonthMetrics();
+        int year = DateTime.Today.Year, month = 1;
+        if (popup.Cursor is { Length: 7 } cursor && int.TryParse(cursor.AsSpan(0, 4), out var y) && int.TryParse(cursor.AsSpan(5, 2), out var mo)) { year = y; month = mo; }
+        using var text = new SKPaint { IsAntialias = true, Color = SKColors.Black };
+        double headerY = rect.Y + m.Pad;
+        PaintCentered(canvas, "\u2039", popup.Face, popup.FontSize, rect.X + 14, headerY, m.Header, text);
+        PaintCentered(canvas, year.ToString(System.Globalization.CultureInfo.InvariantCulture), popup.Face, popup.FontSize, rect.X + rect.Width / 2, headerY, m.Header, text);
+        PaintCentered(canvas, "\u203A", popup.Face, popup.FontSize, rect.X + rect.Width - 14, headerY, m.Header, text);
+        string[] names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        double gridY = headerY + m.Header;
+        for (int i = 0; i < 12; i++)
+        {
+            double cx = rect.X + m.Pad + m.Cell * (i % 4);
+            double cy = gridY + m.Row * (i / 4);
+            if (i + 1 == month)
+            {
+                using var hiFill = new SKPaint { Color = new SKColor(0x1a, 0x73, 0xe8), Style = SKPaintStyle.Fill };
+                canvas.DrawRect(new SKRect((float)cx, (float)cy, (float)(cx + m.Cell), (float)(cy + m.Row)), hiFill);
+                using var white = new SKPaint { IsAntialias = true, Color = SKColors.White };
+                PaintCentered(canvas, names[i], popup.Face, popup.FontSize, cx + m.Cell / 2, cy, m.Row, white);
+            }
+            else PaintCentered(canvas, names[i], popup.Face, popup.FontSize, cx + m.Cell / 2, cy, m.Row, text);
         }
     }
 

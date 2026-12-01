@@ -13,9 +13,19 @@
             <Button Grid.Column="3" Text="Go" Clicked="OnGo" />
             <Button Grid.Column="4" Text="Debug" Clicked="OnDebug" />
         </Grid>
-        <ScrollView x:Name="Scroller" Grid.Row="1" HorizontalScrollBarVisibility="Never">
-            <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" HeightRequest="600" VerticalOptions="Start" />
-        </ScrollView>
+        <Grid Grid.Row="1">
+            <ScrollView x:Name="Scroller" HorizontalScrollBarVisibility="Never">
+                <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" HeightRequest="600" VerticalOptions="Start" />
+            </ScrollView>
+            <!-- The platform IME hosts: real native edit controls the
+                 shell lays over the focused page control, so the OS
+                 input method (candidate window included) works on the
+                 canvas. Nearly invisible; the page paints the text. -->
+            <Entry x:Name="ImeEntry" AutomationId="ImeHostEntry" IsVisible="False" Opacity="0.02"
+                   HorizontalOptions="Start" VerticalOptions="Start" />
+            <Editor x:Name="ImeEditor" AutomationId="ImeHostEditor" IsVisible="False" Opacity="0.02"
+                    HorizontalOptions="Start" VerticalOptions="Start" AutoSize="Disabled" />
+        </Grid>
         <Label x:Name="StatusLabel" Grid.Row="2" Padding="8,4" FontSize="12" Text="Ready" />
     </Grid>
 </ContentPage>

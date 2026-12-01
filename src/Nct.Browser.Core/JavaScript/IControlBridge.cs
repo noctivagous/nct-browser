@@ -46,6 +46,10 @@ public interface IControlBridge
     /// and submission, with no submitter.</summary>
     void RequestSubmit(string nodeId);
 
+    /// <summary>form.submit(): submits without validation and
+    /// without the submit event.</summary>
+    void SubmitForm(string nodeId);
+
     /// <summary>A text control's selection as (anchor, caret): the
     /// selection runs between them, the caret is its moving end.
     /// Null for controls without text selection.</summary>

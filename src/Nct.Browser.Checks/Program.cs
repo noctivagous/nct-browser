@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Bidi;
@@ -581,6 +582,195 @@ if (JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: JavaScriptCore unavailable - IME checks not run");
 
+// ---- 16. Submission refinements: bypass, form=, enctypes, direction, flip --
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    // selectionDirection
+    using var dView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await dView.LoadBytesAsync(Encoding.UTF8.GetBytes("input:hello"));
+    dView.Relayout(400, 300);
+    var dInput = dView.GetControls().Single(c => c.Kind == "TextInput");
+    var dBox = dInput.Box!.Value;
+    dView.DispatchClick(dBox.X + dBox.Width / 2, dBox.Y + dBox.Height / 2);
+    Check(dView.Evaluate("document.querySelector('input').selectionDirection") as string == "none", "direction: a collapsed caret reads none");
+    dView.Evaluate("document.querySelector('input').setSelectionRange(1, 4);");
+    Check(dView.Evaluate("document.querySelector('input').selectionDirection") as string == "forward", "direction: anchor before caret reads forward");
+    dView.Evaluate("document.querySelector('input').setSelectionRange(1, 4, 'backward');");
+    Check(dView.Evaluate("document.querySelector('input').selectionDirection") as string == "backward", "direction: setSelectionRange's backward leaves the caret at the start");
+    Check((double)dView.Evaluate("document.querySelector('input').selectionStart")! == 1 && (double)dView.Evaluate("document.querySelector('input').selectionEnd")! == 4, "direction: the range itself is unchanged by direction");
+
+    // form.submit() bypasses validation and the submit event
+    var bFetch = new RecordingFetcher();
+    using var bView = new BrowserPageView(new BrowserSession(new FakeParser(), bFetch), bFetch, networkGrant);
+    await bView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "form:https://example.test/bypass\nnreq:email\nnsubmit:go:Go\nscript:document.querySelector('form').addEventListener('submit', () => { document.querySelector('p').textContent = 'event fired'; });\nendform\ntext:idle"));
+    await bView.RunScriptsAsync();
+    bView.Relayout(400, 300);
+    bView.Evaluate("document.querySelector('form').submit();");
+    Check(bView.LastSubmissionTask is not null, "submit(): form.submit() submits despite the invalid field");
+    await bView.LastSubmissionTask!;
+    Check(bFetch.Requests.Count == 1 && bFetch.Requests[0].Url.Contains("email="), "submit(): the data set went out (" + (bFetch.Requests.Count > 0 ? bFetch.Requests[0].Url : "none") + ")");
+    Check(bView.Evaluate("document.querySelector('p').textContent") as string == "idle", "submit(): the submit event did not fire");
+
+    // the form attribute associates an out-of-tree control
+    var xFetch = new RecordingFetcher();
+    using var xView = new BrowserPageView(new BrowserSession(new FakeParser(), xFetch), xFetch, networkGrant);
+    await xView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "formid:https://example.test/ext:f1\nnsubmit:go:Go\nendform\nxinput:f1:ext:outer"));
+    xView.Relayout(400, 300);
+    var xSubmit = xView.GetControls().Single(c => c.Kind == "Button");
+    var xBox = xSubmit.Box!.Value;
+    xView.DispatchClick(xBox.X + xBox.Width / 2, xBox.Y + xBox.Height / 2);
+    Check(xView.LastSubmissionTask is not null, "form=: clicking the in-form submit submits");
+    await xView.LastSubmissionTask!;
+    Check(xFetch.Requests.Count == 1 && xFetch.Requests[0].Url == "https://example.test:443/ext?go=Go&ext=outer",
+        "form=: the out-of-tree control joined the data set in document order (" + (xFetch.Requests.Count > 0 ? xFetch.Requests[0].Url : "none") + ")");
+
+    // multipart and text/plain encodings
+    var mFetch = new RecordingFetcher();
+    using var mView2 = new BrowserPageView(new BrowserSession(new FakeParser(), mFetch), mFetch, networkGrant);
+    await mView2.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "formmulti:https://example.test/up\nninput:a:1\nfile:doc\nnsubmit:go:Send\nendform"));
+    mView2.Relayout(400, 300);
+    var mFile = mView2.GetControls().Single(c => c.Kind == "File");
+    mView2.SetControlFile(mFile.NodeId, "notes.txt");
+    var mSubmit = mView2.GetControls().Single(c => c.Kind == "Button");
+    var mBox2 = mSubmit.Box!.Value;
+    mView2.DispatchClick(mBox2.X + mBox2.Width / 2, mBox2.Y + mBox2.Height / 2);
+    await mView2.LastSubmissionTask!;
+    var mReq = mFetch.Requests.Single();
+    Check(mReq.ContentType is not null && mReq.ContentType.StartsWith("multipart/form-data; boundary=", StringComparison.Ordinal), "multipart: the content type carries a boundary");
+    Check(mReq.Body is not null && mReq.Body.Contains("name=\"a\"\r\n\r\n1\r\n"), "multipart: the text part is well-formed");
+    Check(mReq.Body is not null && mReq.Body.Contains("name=\"doc\"; filename=\"notes.txt\""), "multipart: the file part carries the chosen name");
+    Check(mReq.Body is not null && mReq.Body.TrimEnd().EndsWith("--", StringComparison.Ordinal), "multipart: the body closes with the final boundary");
+
+    var tFetch = new RecordingFetcher();
+    using var tView2 = new BrowserPageView(new BrowserSession(new FakeParser(), tFetch), tFetch, networkGrant);
+    await tView2.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "formplain:https://example.test/plain\nninput:a:1\nninput:b:two words\nnsubmit:go:Send\nendform"));
+    tView2.Relayout(400, 300);
+    var tSubmit = tView2.GetControls().Single(c => c.Kind == "Button");
+    var tBox2 = tSubmit.Box!.Value;
+    tView2.DispatchClick(tBox2.X + tBox2.Width / 2, tBox2.Y + tBox2.Height / 2);
+    await tView2.LastSubmissionTask!;
+    var tReq = tFetch.Requests.Single();
+    Check(tReq.ContentType == "text/plain" && tReq.Body == "a=1\r\nb=two words\r\n", "text/plain: name=value lines, unencoded (" + (tReq.Body ?? "null").Replace("\r", "R").Replace("\n", "N") + ")");
+
+    // popup flip geometry
+    var anchor = new Nct.Layout.Rect(0, 700, 100, 30);
+    var flipped = FragmentPainter.PopupGeometry(new PopupPaintInfo("n", ControlKind.Select, anchor, ["a", "b", "c", "d", "e"], 0, 0, 16, new FontFace("Arial"), 0, "list", 768));
+    Check(Math.Abs(flipped.Rect.Y - 571) < 0.01, "flip: a list that would overflow flips above its anchor (y=" + flipped.Rect.Y + ")");
+    var below = FragmentPainter.PopupGeometry(new PopupPaintInfo("n", ControlKind.Select, anchor, ["a", "b", "c", "d", "e"], 0, 0, 16, new FontFace("Arial"), 0, "list", 0));
+    Check(Math.Abs(below.Rect.Y - 731) < 0.01, "flip: without a viewport height the list hangs below (y=" + below.Rect.Y + ")");
+    Console.WriteLine("Browser submission-refinement checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - submission-refinement checks not run");
+
+// ---- 17. Date/time popups ---------------------------------------------
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var pView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await pView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "date:when:2026-12-15\nmonth:ym:2026-06\ntime:at:09:00\ndtl:stamp:2026-12-15T08:30"));
+    pView.Relayout(500, 400);
+    var pIds = pView.GetControls().Select(c => c.NodeId).ToArray(); // document order: date, month, time, datetime-local
+    ControlInfo PC(int i) => pView.GetControls().First(c => c.NodeId == pIds[i]);
+    var pDate = PC(0);
+    var pBox = pDate.Box!.Value;
+    pView.DispatchClick(pBox.X + pBox.Width / 2, pBox.Y + pBox.Height / 2);
+    Check(pView.GetPopup() is { Kind: "calendar", Cursor: "2026-12-15" }, "calendar: clicking a date input opens the calendar on its value");
+    Check(pView.SendKey("ArrowRight"), "calendar: ArrowRight moves the day");
+    Check(pView.GetPopup()?.Cursor == "2026-12-16", "calendar: the cursor is the 16th");
+    pView.SendKey("Enter");
+    Check(PC(0).Value == "2026-12-16", "calendar: Enter applies the cursor day");
+    Check(pView.GetPopup() is null, "calendar: choosing closes the popup");
+
+    var pMonth = PC(1);
+    var pmBox = pMonth.Box!.Value;
+    pView.DispatchClick(pmBox.X + pmBox.Width / 2, pmBox.Y + pmBox.Height / 2);
+    Check(pView.GetPopup() is { Kind: "month", Cursor: "2026-06" }, "month: clicking a month input opens the grid");
+    pView.SendKey("ArrowDown");
+    Check(pView.GetPopup()?.Cursor == "2026-10", "month: ArrowDown moves four months");
+    pView.SendKey("Enter");
+    Check(PC(1).Value == "2026-10", "month: Enter applies");
+
+    var pTime = PC(2);
+    var ptBox = pTime.Box!.Value;
+    pView.DispatchClick(ptBox.X + ptBox.Width / 2, ptBox.Y + ptBox.Height / 2);
+    Check(pView.GetPopup() is { Kind: "time", Highlight: 18 }, "time: the list opens on the current half hour");
+    pView.SendKey("ArrowDown");
+    pView.SendKey("Enter");
+    Check(PC(2).Value == "09:30", "time: choosing the next half hour applies");
+
+    var pDtl = PC(3);
+    var pdBox = pDtl.Box!.Value;
+    pView.DispatchClick(pdBox.X + pdBox.Width / 2, pdBox.Y + pdBox.Height / 2);
+    Check(pView.GetPopup() is { Kind: "calendar" }, "datetime-local: the calendar opens");
+    pView.SendKey("ArrowRight");
+    pView.SendKey("Enter");
+    Check(PC(3).Value == "2026-12-16T08:30", "datetime-local: the date changes, the time is preserved");
+
+    // a calendar CELL CLICK chooses that day (geometry shared with painting)
+    var pDate2 = PC(0);
+    var pBox2 = pDate2.Box!.Value;
+    pView.DispatchClick(pBox2.X + pBox2.Width / 2, pBox2.Y + pBox2.Height / 2);
+    var pPopup = pView.GetPopup()!;
+    var pCursor = DateOnly.ParseExact(pPopup.Cursor!, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+    var pPaint = new PopupPaintInfo(pPopup.NodeId, ControlKind.TextInput, pBox2, [], 0, 0, 16, new FontFace("Arial"), 0, "calendar", 400, pPopup.Cursor);
+    var (pRect, _) = FragmentPainter.PopupGeometry(pPaint);
+    var m = FragmentPainter.CalendarMetrics();
+    var pTarget = pCursor.AddDays(3);
+    int pIndex = (pTarget.DayNumber - FragmentPainter.CalendarFirstCell(pCursor).DayNumber);
+    double pClickX = pRect.X + m.Pad + m.Cell * (pIndex % 7) + m.Cell / 2;
+    double pClickY = pRect.Y + m.Pad + m.Header + m.Weekday + m.Row * (pIndex / 7) + m.Row / 2;
+    pView.DispatchClick(pClickX, pClickY);
+    Check(PC(0).Value == "2026-12-19", "calendar: clicking a cell chooses that day (got " + PC(0).Value + ")");
+    Console.WriteLine("Browser date/time popup checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - date/time popup checks not run");
+
+// ---- 18. Week picker + file contents ----------------------------------
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var wView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await wView.LoadBytesAsync(Encoding.UTF8.GetBytes("week:wk:2026-W51\nweek:ny:2027-W01"));
+    wView.Relayout(500, 400);
+    var wIds = wView.GetControls().Select(c => c.NodeId).ToArray();
+    ControlInfo WC(int i) => wView.GetControls().First(c => c.NodeId == wIds[i]);
+    var wBox = WC(0).Box!.Value;
+    wView.DispatchClick(wBox.X + wBox.Width / 2, wBox.Y + wBox.Height / 2);
+    Check(wView.GetPopup() is { Kind: "week", Cursor: "2026-12-16" }, "week: the calendar opens on the Wednesday of the value's week (cursor " + (wView.GetPopup()?.Cursor ?? "none") + ")");
+    wView.SendKey("Enter");
+    Check(WC(0).Value == "2026-W51", "week: choosing the cursor week round-trips the value");
+    var wBox2 = WC(0).Box!.Value;
+    wView.DispatchClick(wBox2.X + wBox2.Width / 2, wBox2.Y + wBox2.Height / 2);
+    wView.SendKey("ArrowDown"); // +7 days -> the next ISO week
+    wView.SendKey("Enter");
+    Check(WC(0).Value == "2026-W52", "week: a week later applies W52 (got " + WC(0).Value + ")");
+    var nBox = WC(1).Box!.Value;
+    wView.DispatchClick(nBox.X + nBox.Width / 2, nBox.Y + nBox.Height / 2);
+    Check(wView.GetPopup() is { Kind: "week", Cursor: "2026-12-30" }, "week: 2027-W01's Wednesday is in December 2026 (cursor " + (wView.GetPopup()?.Cursor ?? "none") + ")");
+    wView.SendKey("Enter");
+    Check(WC(1).Value == "2027-W01", "week: the ISO week-year survives the round trip");
+
+    // file contents ride a multipart submission
+    var fFetch = new RecordingFetcher();
+    using var fView = new BrowserPageView(new BrowserSession(new FakeParser(), fFetch), fFetch, networkGrant);
+    await fView.LoadBytesAsync(Encoding.UTF8.GetBytes("formmulti:https://example.test/up2\nfile:doc\nnsubmit:go:Send\nendform"));
+    fView.Relayout(400, 300);
+    var fFile = fView.GetControls().Single(c => c.Kind == "File");
+    fView.SetControlFile(fFile.NodeId, "notes.txt", Encoding.UTF8.GetBytes("hello file contents"), "text/plain");
+    var fSubmit = fView.GetControls().Single(c => c.Kind == "Button");
+    var fBox = fSubmit.Box!.Value;
+    fView.DispatchClick(fBox.X + fBox.Width / 2, fBox.Y + fBox.Height / 2);
+    await fView.LastSubmissionTask!;
+    var fReq = fFetch.Requests.Single();
+    Check(fReq.Body is not null && fReq.Body.Contains("filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nhello file contents\r\n"),
+        "file contents: the multipart part carries the media type and the bytes");
+    Console.WriteLine("Browser week/file-content checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - week/file checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
@@ -700,7 +890,7 @@ sealed class FakeFetcher : PageFetcher
 /// so submission checks can assert the exact URL, method and body.</summary>
 sealed class RecordingFetcher : PageFetcher
 {
-    public List<(string Url, string Method, string? Body)> Requests { get; } = [];
+    public List<(string Url, string Method, string? Body, string? ContentType)> Requests { get; } = [];
 
     public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
     {
@@ -715,13 +905,13 @@ sealed class RecordingFetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
     {
-        Requests.Add((uri.OriginalString, "GET", null));
+        Requests.Add((uri.OriginalString, "GET", null, null));
         return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
     }
 
     public override Task<FetchedPage> FetchAsync(Uri uri, string method, byte[]? body, string? contentType, CancellationToken cancellationToken = default)
     {
-        Requests.Add((uri.OriginalString, method, body is null ? null : Encoding.UTF8.GetString(body)));
+        Requests.Add((uri.OriginalString, method, body is null ? null : Encoding.UTF8.GetString(body), contentType));
         return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
     }
 }
@@ -746,6 +936,56 @@ sealed class FakeParser : IHtmlByteParser
             {
                 formChildren = new List<ImportedHtmlNode>();
                 formAttrs = [new("action", line[9..]), new("method", "post")];
+                continue;
+            }
+            if (line.StartsWith("formid:", StringComparison.Ordinal))
+            {
+                var rest = line[7..];
+                int cut = rest.LastIndexOf(':');
+                formChildren = new List<ImportedHtmlNode>();
+                formAttrs = [new("action", rest[..cut]), new("id", rest[(cut + 1)..])];
+                continue;
+            }
+            if (line.StartsWith("formmulti:", StringComparison.Ordinal))
+            {
+                formChildren = new List<ImportedHtmlNode>();
+                formAttrs = [new("action", line[10..]), new("method", "post"), new("enctype", "multipart/form-data")];
+                continue;
+            }
+            if (line.StartsWith("formplain:", StringComparison.Ordinal))
+            {
+                formChildren = new List<ImportedHtmlNode>();
+                formAttrs = [new("action", line[10..]), new("method", "post"), new("enctype", "text/plain")];
+                continue;
+            }
+            if (line.StartsWith("xinput:", StringComparison.Ordinal))
+            {
+                var parts = line[7..].Split(':', 3);
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("form", parts[0]), new("name", parts.Length > 1 ? parts[1] : ""), new("value", parts.Length > 2 ? parts[2] : "")]));
+                continue;
+            }
+            if (line.StartsWith("week:", StringComparison.Ordinal))
+            {
+                var parts = line[5..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "week"), new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("month:", StringComparison.Ordinal))
+            {
+                var parts = line[6..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "month"), new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("time:", StringComparison.Ordinal))
+            {
+                var parts = line[5..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "time"), new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("dtl:", StringComparison.Ordinal))
+            {
+                var parts = line[4..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "datetime-local"), new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
                 continue;
             }
             if (line == "endform")

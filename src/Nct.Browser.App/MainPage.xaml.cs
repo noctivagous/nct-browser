@@ -25,10 +25,17 @@ public partial class MainPage : ContentPage
     private double appliedContentHeight = -1;
     private bool autoLoaded;
     private double lastPaintWidth, lastPaintHeight;
+    private string? imeHostNodeId;
+    private bool imeSyncing;
+
+    /// <summary>The live shell page, for the debug server's IME-host
+    /// endpoint.</summary>
+    public static MainPage? Current { get; private set; }
 
     public MainPage()
     {
         InitializeComponent();
+        Current = this;
         var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "1"
             ? new PageCapabilities([PageCapability.Network]) : PageCapabilities.None;
         view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: pageCapabilities);
@@ -38,6 +45,12 @@ public partial class MainPage : ContentPage
         DebugBridge.Current.View = view;
         DebugBridge.Current.Navigate = uri => NavigateToAsync(uri, push: true);
         DebugBridge.Current.SurfaceSize = () => (lastPaintWidth, lastPaintHeight);
+        ImeEntry.TextChanged += OnImeHostTextChanged;
+        ImeEditor.TextChanged += OnImeHostTextChanged;
+        ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
+        ImeEntry.Unfocused += (_, _) => HideImeHost();
+        ImeEditor.Unfocused += (_, _) => HideImeHost();
+        Scroller.Scrolled += (_, _) => HideImeHost();
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
     }
@@ -168,6 +181,7 @@ public partial class MainPage : ContentPage
 
     private async Task NavigateToAsync(Uri uri, bool push)
     {
+        HideImeHost();
         SetStatus($"Loading {uri}…");
         try
         {
@@ -246,19 +260,139 @@ public partial class MainPage : ContentPage
             Surface.InvalidateSurface();
             return; // a listener prevented the default action
         }
+        if (view.FocusedControlId is { } focusedId
+            && view.GetControls().FirstOrDefault(c => c.NodeId == focusedId) is { Kind: "File" })
+        {
+            // A file control's activation is the platform picker; the
+            // host holds the chosen name only, never the contents.
+            _ = PickFileAsync(focusedId);
+            Surface.InvalidateSurface();
+            return;
+        }
+        if (view.FocusedIsTextInput)
+        {
+            // A text control has the page's focus: the native edit
+            // host takes the keyboard (and the IME) over it.
+            ShowImeHostForFocused();
+            Surface.InvalidateSurface();
+            return;
+        }
         if (view.FocusedControlId is not null)
         {
             // The tap landed on a control: it has the page's focus, so
             // give the canvas the keyboard.
+            HideImeHost();
             FocusCanvasForKeys();
             Surface.InvalidateSurface();
             return;
         }
+        HideImeHost();
         if (view.HitTestLink(x, y) is { } link && Uri.TryCreate(link, UriKind.Absolute, out var uri))
         {
             UrlEntry.Text = link;
             _ = NavigateToAsync(uri, push: true);
         }
         else Surface.InvalidateSurface();
+    }
+
+    // ---- The platform IME host -----------------------------------
+    // A real native edit control laid over the focused page control:
+    // the OS input method composes into IT (its candidate window
+    // anchors at the host's caret, which sits on the page control),
+    // and its text mirrors back into the page through
+    // SyncTextFromHost. Composition arrives as text changes; the
+    // page-side composition event sequence is the view's own state
+    // machine (driven by the debug endpoint), not this path.
+
+    /// <summary>Shows the native edit host over the focused text
+    /// control, seeded with its value and caret. Called from the
+    /// tap handler and the debug server.</summary>
+    public void ShowImeHostForFocused()
+    {
+        if (view.FocusedControlId is not { } id) { HideImeHost(); return; }
+        var control = view.GetControls().FirstOrDefault(c => c.NodeId == id);
+        if (control is not { Kind: "TextInput" or "TextArea" } || control.Box is not { } box || control.Disabled) { HideImeHost(); return; }
+        imeHostNodeId = id;
+        double x = box.X / Density - Scroller.ScrollX;
+        double y = box.Y / Density - Scroller.ScrollY;
+        double w = Math.Max(40, box.Width / Density), h = Math.Max(24, box.Height / Density);
+        int caret = control.Caret >= 0 ? control.Caret : control.Value.Length;
+        imeSyncing = true;
+        if (control.Kind == "TextArea")
+        {
+            ImeEntry.IsVisible = false;
+            ImeEditor.Text = control.Value;
+            ImeEditor.WidthRequest = w; ImeEditor.HeightRequest = h;
+            ImeEditor.TranslationX = x; ImeEditor.TranslationY = y;
+            ImeEditor.CursorPosition = Math.Min(caret, control.Value.Length);
+            ImeEditor.IsVisible = true;
+            ImeEditor.Focus();
+        }
+        else
+        {
+            ImeEditor.IsVisible = false;
+            ImeEntry.Text = control.Value;
+            ImeEntry.WidthRequest = w; ImeEntry.HeightRequest = h;
+            ImeEntry.TranslationX = x; ImeEntry.TranslationY = y;
+            ImeEntry.CursorPosition = Math.Min(caret, control.Value.Length);
+            ImeEntry.IsVisible = true;
+            ImeEntry.Focus();
+        }
+        imeSyncing = false;
+    }
+
+    public void HideImeHost()
+    {
+        imeHostNodeId = null;
+        ImeEntry.IsVisible = false;
+        ImeEditor.IsVisible = false;
+    }
+
+    private void OnImeHostTextChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (imeSyncing || imeHostNodeId is not { } id) return;
+        string text; int caret;
+        if (sender == ImeEditor) { text = ImeEditor.Text ?? ""; caret = ImeEditor.CursorPosition; }
+        else { text = ImeEntry.Text ?? ""; caret = ImeEntry.CursorPosition; }
+        if (view.SyncTextFromHost(id, text, caret)) Surface.InvalidateSurface();
+    }
+
+    private static string? MediaTypeFor(string fileName) => System.IO.Path.GetExtension(fileName).ToLowerInvariant() switch
+    {
+        ".txt" or ".md" => "text/plain",
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".pdf" => "application/pdf",
+        ".html" or ".htm" => "text/html",
+        ".json" => "application/json",
+        _ => null,
+    };
+
+    private async Task PickFileAsync(string nodeId)
+    {
+        try
+        {
+            var picked = await Microsoft.Maui.Storage.FilePicker.Default.PickAsync();
+            if (picked is null) return;
+            byte[]? bytes = null;
+            try
+            {
+                using var stream = await picked.OpenReadAsync();
+                if (stream.CanSeek && stream.Length <= 10 * 1024 * 1024)
+                {
+                    using var memory = new System.IO.MemoryStream();
+                    await stream.CopyToAsync(memory);
+                    bytes = memory.ToArray();
+                }
+            }
+            catch (Exception ex) { BrowserDebugLog.LogException("filepicker-read", ex); }
+            if (view.SetControlFile(nodeId, picked.FileName, bytes, MediaTypeFor(picked.FileName)))
+                Surface.InvalidateSurface();
+        }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.LogException("filepicker", ex);
+        }
     }
 }

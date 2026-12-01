@@ -14,12 +14,12 @@ namespace Nct.Browser.Rendering;
 /// snapshot is built from. The contract now covers the full control
 /// set (text, button, checkbox, radio, textarea, select, range,
 /// color, file, image button, hidden), constraint validation, form
-/// submission and reset, text selection, control popups (a select's
-/// drop-down, a color palette), and the page side of IME
-/// composition. Still outside it: multipart encoding, the form
-/// attribute's out-of-tree association, form.submit()'s
-/// validation bypass, a native file-picker dialog, the platform
-/// IME hookup, and date/time picker UI.
+/// submission in all three encodings with reset and the form
+/// attribute's association, text selection with direction, control
+/// popups (a select's drop-down, a color palette, calendar, month,
+/// time and week pickers), file contents behind a file control,
+/// and IME composition — the page-side state machine here, the
+/// platform edit host in the shell.
 /// </summary>
 public sealed class ControlState
 {
@@ -49,9 +49,17 @@ public sealed class ControlState
     /// the caret is its moving end. Equal when there is no selection.</summary>
     public int SelectionAnchor { get; set; }
 
-    /// <summary>The chosen file's name, file controls (the host never
-    /// holds the file's contents; submission sends the name).</summary>
+    /// <summary>The chosen file's name, file controls.</summary>
     public string FileName { get; set; } = "";
+
+    /// <summary>The chosen file's contents when the shell supplied
+    /// them (bounded by the shell; a name-only choice leaves this
+    /// null and a multipart part's body empty).</summary>
+    public byte[]? FileBytes { get; set; }
+
+    /// <summary>The chosen file's media type, guessed by the shell
+    /// from its extension.</summary>
+    public string FileContentType { get; set; } = "application/octet-stream";
 
     /// <summary>A custom validity message set from script; non-empty
     /// makes the control invalid with this as its message.</summary>
@@ -86,13 +94,19 @@ public sealed record ControlPaintInfo(ControlKind Kind, string Text, string? Pla
 /// and options are derived from the layout and document when the
 /// popup is painted or hit; only the target control and the
 /// highlighted entry live here.</summary>
-public sealed record PopupState(string NodeId, ControlKind Kind, int Highlight);
+public sealed record PopupState(string NodeId, ControlKind Kind, int Highlight, int Offset = 0, string Form = "", string? Cursor = null);
 
-/// <summary>What the painter needs for an open popup.</summary>
-public sealed record PopupPaintInfo(string NodeId, ControlKind Kind, Rect Anchor, IReadOnlyList<string> Options, int Highlight, int SelectedIndex, double FontSize, FontFace Face);
+/// <summary>What the painter needs for an open popup. Form names the
+/// popup's shape: "list" (a select's options, a time list),
+/// "palette" (colors), "calendar" (a date grid whose highlighted
+/// day is Cursor, an ISO date), "month" (a year grid whose Cursor
+/// is yyyy-MM). Offset is the first visible row of a capped list;
+/// ViewportHeight lets the geometry flip the popup above its
+/// anchor near the viewport's bottom edge.</summary>
+public sealed record PopupPaintInfo(string NodeId, ControlKind Kind, Rect Anchor, IReadOnlyList<string> Options, int Highlight, int SelectedIndex, double FontSize, FontFace Face, int Offset = 0, string Form = "list", double ViewportHeight = 0, string? Cursor = null);
 
 /// <summary>What debug consumers see of an open popup.</summary>
-public sealed record PopupInfo(string NodeId, string Kind, int Highlight, IReadOnlyList<string> Options);
+public sealed record PopupInfo(string NodeId, string Kind, int Highlight, IReadOnlyList<string> Options, string? Cursor = null);
 
 /// <summary>The color palette a color control's popup offers: the
 /// sixteen basic CSS colors, in specification order.</summary>
@@ -110,4 +124,4 @@ public static class ColorPalette
 /// <summary>One control as outside consumers see it — the debug tools
 /// today, an accessibility tree next: kind, ARIA role, accessible name,
 /// current value, focus, and its laid-out border box when layout has run.</summary>
-public sealed record ControlInfo(string NodeId, string Kind, string Role, string Name, string Value, bool Focused, Rect? Box, bool? Checked = null, int? SelectedIndex = null, bool Disabled = false);
+public sealed record ControlInfo(string NodeId, string Kind, string Role, string Name, string Value, bool Focused, Rect? Box, bool? Checked = null, int? SelectedIndex = null, bool Disabled = false, int Caret = -1);

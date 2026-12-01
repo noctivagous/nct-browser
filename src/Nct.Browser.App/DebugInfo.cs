@@ -139,7 +139,7 @@ public static class DebugInfo
         return JsonSerializer.Serialize(new
         {
             focused = view.FocusedControlId,
-            popup = view.GetPopup() is { } popup ? new { nodeId = popup.NodeId, kind = popup.Kind, highlight = popup.Highlight, options = popup.Options } : null,
+            popup = view.GetPopup() is { } popup ? new { nodeId = popup.NodeId, kind = popup.Kind, highlight = popup.Highlight, options = popup.Options, cursor = popup.Cursor } : null,
             controls = view.GetControls().Select(c => new
             {
                 nodeId = c.NodeId,

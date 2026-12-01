@@ -85,10 +85,12 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getChecked = GetChecked;
     private static readonly SetPropertyCallback setChecked = SetChecked;
     private static readonly GetPropertyCallback getSelectionStart = GetSelectionStart;
+    private static readonly GetPropertyCallback getSelectionDirection = GetSelectionDirection;
     private static readonly SetPropertyCallback setSelectionStart = SetSelectionStart;
     private static readonly GetPropertyCallback getSelectionEnd = GetSelectionEnd;
     private static readonly SetPropertyCallback setSelectionEnd = SetSelectionEnd;
     private static readonly CallAsFunctionCallback callSetSelectionRange = CallSetSelectionRange;
+    private static readonly CallAsFunctionCallback callSubmitFormElement = CallSubmitFormElement;
     private static readonly CallAsFunctionCallback callSelect = CallSelect;
     private static readonly GetPropertyCallback getValidity = GetValidity;
     private static readonly GetPropertyCallback getValidationMessage = GetValidationMessage;
@@ -409,6 +411,7 @@ internal sealed class DomBindings : IDisposable
         ("lang", getLang, setLang, 0),
         ("value", getValue, setValue, 0),
         ("checked", getChecked, setChecked, 0),
+        ("selectionDirection", getSelectionDirection, null, 2),
         ("selectionStart", getSelectionStart, setSelectionStart, 0),
         ("selectionEnd", getSelectionEnd, setSelectionEnd, 0),
         ("validity", getValidity, null, 2),
@@ -438,6 +441,7 @@ internal sealed class DomBindings : IDisposable
         ("setCustomValidity", callSetCustomValidity, 0),
         ("requestSubmit", callRequestSubmit, 0),
         ("setSelectionRange", callSetSelectionRange, 0),
+        ("submit", callSubmitFormElement, 0),
         ("select", callSelect, 0)
     ];
 
@@ -505,6 +509,16 @@ internal sealed class DomBindings : IDisposable
 
     // ---- text selection facets ----
 
+    private static IntPtr GetSelectionDirection(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormControl(target.Node)) return MakeString(ctx, "none");
+        if (target.Bindings.controls?.GetSelection(target.Node.Id) is not { } selection) return MakeString(ctx, "none");
+        string direction = selection.Anchor == selection.Caret ? "none" : selection.Caret > selection.Anchor ? "forward" : "backward";
+        return MakeString(ctx, direction);
+    }
+
     private static IntPtr GetSelectionStart(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -557,12 +571,24 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target?.Bindings.controls is { } bridge && count >= 2)
         {
-            var args = new IntPtr[2];
-            Marshal.Copy(arguments, args, 0, 2);
+            var args = new IntPtr[3];
+            Marshal.Copy(arguments, args, 0, (int)Math.Min(count, 3u));
             int start = (int)JSValueToNumber(ctx, args[0], out _);
             int end = (int)JSValueToNumber(ctx, args[1], out _);
-            bridge.SetSelection(target.Node.Id, start, end);
+            // The optional direction: "backward" anchors at the end
+            // and leaves the caret at the start.
+            if (count >= 3 && ToManagedString(ctx, args[2]) == "backward") bridge.SetSelection(target.Node.Id, end, start);
+            else bridge.SetSelection(target.Node.Id, start, end);
         }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallSubmitFormElement(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && string.Equals(target.Node.Name, "form", StringComparison.OrdinalIgnoreCase))
+            target.Bindings.controls?.SubmitForm(target.Node.Id);
         return JSValueMakeUndefined(ctx);
     }
 

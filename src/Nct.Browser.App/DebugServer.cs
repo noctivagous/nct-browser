@@ -170,6 +170,17 @@ public static class DebugServer
                     var textHandled = await OnUiAsync(() => DebugBridge.Current.View?.InsertText(text) ?? false);
                     await WriteJsonAsync(context, new { ok = true, handled = textHandled });
                     break;
+                case "/imehost":
+                    // Shows the shell's native edit host over the
+                    // focused text control (the platform IME surface).
+                    var hostShown = await OnUiAsync(() =>
+                    {
+                        if (MainPage.Current is not { } page) return false;
+                        page.ShowImeHostForFocused();
+                        return DebugBridge.Current.View?.FocusedControlId is not null;
+                    });
+                    await WriteJsonAsync(context, new { ok = true, shown = hostShown });
+                    break;
                 case "/ime":
                     string imeText;
                     using (var reader = new StreamReader(request.InputStream, Encoding.UTF8)) imeText = await reader.ReadToEndAsync();

@@ -360,13 +360,62 @@ Controls are built on one host contract, not per-widget paths:
   boundary — `JSValueToBoolean` returns it (the engine's Convert
   read every JS `false` as garbage-true until it was imported
   with `UnmanagedType.I1`) and `JSValueMakeBoolean` takes it.
-- **Not implemented, deliberately:** `multipart/form-data`
-  submission encoding, the `form` attribute's out-of-tree
-  control association, `form.submit()` (which would bypass
-  validation and the submit event), a native file-picker dialog
-  (the shell seam is `SetControlFile`), the platform IME hookup,
-  date/time picker UI, selection direction, and a select popup
-  that flips above its anchor.
+- **Submission refinements.** The `form` attribute associates
+  out-of-tree controls with a form (the owner lookup checks it
+  before the ancestor walk, so validation, reset and the data
+  set all see them). `form.submit()` submits with no validation
+  and no submit event, as specified; `requestSubmit()` keeps
+  both. POST bodies follow the form's `enctype`:
+  `multipart/form-data` (a boundary-delimited body; a file part
+  carries the chosen name with an empty body — the host holds
+  names, not bytes), `text/plain` (unencoded `name=value`
+  lines), and the urlencoded default. GET always uses the
+  urlencoded query.
+- **Selection direction.** `selectionDirection` reads `forward`
+  or `backward` from the anchor/caret order (`none` when
+  collapsed), and `setSelectionRange(start, end, direction)`
+  honours its third argument by anchoring at the far end.
+- **Popups, completed.** Lists are capped at ten visible rows
+  with a scroll offset the highlight keeps in view, and every
+  popup flips above its anchor when it would run past the
+  viewport's bottom edge and fits above. Date and
+  datetime-local inputs open a calendar (month paging in the
+  header and by PageUp/PageDown, arrow-key day movement, cell
+  clicks through the same geometry the painter uses), month
+  inputs a year grid, and time inputs the half-hour list; a
+  datetime-local choice preserves the time part. The shell
+  opens the platform file picker when a file control is tapped
+  and hands the chosen name to `SetControlFile` (which now
+  fires `input`/`change`); the picker flow itself is wired but
+  not proofed end to end — there is no way to drive the OS
+  dialog from the checks.
+- **Week picker.** Week inputs open the calendar grid with
+  the cursor's whole week highlighted; choosing any day applies
+  its ISO week (`yyyy-Www`, computed with `ISOWeek` — the
+  week-year can differ from the calendar year, and the cursor
+  starts on the value's Wednesday so it round-trips).
+- **File contents.** A file control's state can now hold the
+  chosen file's bytes and media type (the shell's picker reads
+  up to 10 MB and guesses the type from the extension), and a
+  multipart file part sends them; a name-only choice still
+  sends an empty part.
+- **The platform IME host.** The shell keeps two native edit
+  controls (an Entry and an Editor) laid over the focused page
+  control at its exact rect, seeded with its value and caret.
+  The OS input method composes into the native control — its
+  candidate window anchors at the host's caret, on the page
+  control — and text changes mirror back through
+  `SyncTextFromHost` as `input` events. Proofed end to end with
+  real keystrokes through UIA (the host holds keyboard focus;
+  typed text lands in the page control); an actual composition
+  session needs an IME language in use, which the checks do not
+  drive. Composition through this path arrives as text changes,
+  so the fine-grained composition events remain the page-side
+  state machine's (the debug endpoint drives those).
+- **Not implemented, deliberately:** nothing in the control
+  programme's original scope remains open. (Page text
+  selection, cookie/cache storage and the rest of the backlog
+  are separate programmes.)
 
 ## Script-aware font fallback
 

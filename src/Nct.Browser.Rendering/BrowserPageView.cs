@@ -357,6 +357,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         state.Checked = node.GetAttribute("checked") is not null;
         state.Disabled = node.GetAttribute("disabled") is not null;
         state.FileName = "";
+        state.FileBytes = null;
         if (kind == ControlKind.Range)
         {
             double min = AttrDouble(node, "min", 0), max = AttrDouble(node, "max", 100);
@@ -463,11 +464,32 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>Sets a file control's chosen file by name — the path
     /// a native file picker (shell) or the debug endpoint reports. The
     /// host holds the name only, never the contents.</summary>
-    public bool SetControlFile(string nodeId, string fileName)
+    public bool SetControlFile(string nodeId, string fileName, byte[]? contents = null, string? contentType = null)
     {
         var context = current;
         if (context is null || !context.Controls.TryGetValue(nodeId, out var state) || state.Kind != ControlKind.File || state.Disabled) return false;
         state.FileName = fileName;
+        state.FileBytes = contents;
+        if (contentType is not null) state.FileContentType = contentType;
+        DispatchControlEvent(context, nodeId, "input");
+        DispatchControlEvent(context, nodeId, "change");
+        return true;
+    }
+
+    /// <summary>Text mirrored from the shell's native edit host (the
+    /// platform IME surface): the value, caret and anchor take the
+    /// host's text and caret, and an input event fires. The host
+    /// owns text entry while it is focused; this is its commit path
+    /// back into the page.</summary>
+    public bool SyncTextFromHost(string nodeId, string text, int caret)
+    {
+        var context = current;
+        if (context is null || !context.Controls.TryGetValue(nodeId, out var state)
+            || state.Kind is not (ControlKind.TextInput or ControlKind.TextArea) || state.Disabled) return false;
+        if (state.ComposingText is not null) EndComposition(commit: true);
+        state.Value = text;
+        state.Caret = state.SelectionAnchor = Math.Clamp(caret, 0, text.Length);
+        DispatchControlEvent(context, nodeId, "input");
         return true;
     }
 
@@ -504,7 +526,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             result.Add(new ControlInfo(state.NodeId, state.Kind.ToString(), role, name, value, context.FocusedControlId == state.NodeId, box,
                 state.Kind is ControlKind.Checkbox or ControlKind.Radio ? state.Checked : null,
                 state.Kind == ControlKind.Select ? state.SelectedIndex : null,
-                state.Disabled));
+                state.Disabled,
+                state.Kind is ControlKind.TextInput or ControlKind.TextArea ? state.Caret : -1));
         }
         return result;
     }
@@ -597,6 +620,44 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // Escape dismisses.
         if (context.Popup is { } popup && popup.NodeId == id)
         {
+            if (key == "Escape") { context.Popup = null; return true; }
+            if (popup.Form is "calendar" or "week" && DateOnly.TryParseExact(popup.Cursor ?? "", "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+            {
+                var moved = key switch
+                {
+                    "ArrowLeft" => day.AddDays(-1),
+                    "ArrowRight" => day.AddDays(1),
+                    "ArrowUp" => day.AddDays(-7),
+                    "ArrowDown" => day.AddDays(7),
+                    "PageUp" => day.AddMonths(-1),
+                    "PageDown" => day.AddMonths(1),
+                    _ => (DateOnly?)null,
+                };
+                if (moved is { } newDay) { context.Popup = popup with { Cursor = newDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) }; return true; }
+                if (key is "Enter" or " ")
+                {
+                    context.Popup = null;
+                    if (popup.Form == "week") PopupApplyWeek(context, popup, day); else PopupApplyDate(context, popup, day);
+                    return true;
+                }
+                return false;
+            }
+            if (popup.Form == "month" && popup.Cursor is { Length: 7 } mc
+                && int.TryParse(mc.AsSpan(0, 4), out var mYear) && int.TryParse(mc.AsSpan(5, 2), out var mMonth))
+            {
+                var first = new DateOnly(mYear, mMonth, 1);
+                var moved = key switch
+                {
+                    "ArrowLeft" => first.AddMonths(-1),
+                    "ArrowRight" => first.AddMonths(1),
+                    "ArrowUp" => first.AddMonths(-4),
+                    "ArrowDown" => first.AddMonths(4),
+                    _ => (DateOnly?)null,
+                };
+                if (moved is { } newMonth) { context.Popup = popup with { Cursor = newMonth.ToString("yyyy-MM", CultureInfo.InvariantCulture) }; return true; }
+                if (key is "Enter" or " ") { context.Popup = null; PopupApplyMonth(context, popup, popup.Cursor); return true; }
+                return false;
+            }
             var options = PopupOptions(context, popup);
             int count = options.Count;
             int highlight = popup.Highlight;
@@ -605,15 +666,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 case "ArrowDown": highlight = Math.Min(count - 1, highlight + (popup.Kind == ControlKind.Color ? 4 : 1)); break;
                 case "ArrowUp": highlight = Math.Max(0, highlight - (popup.Kind == ControlKind.Color ? 4 : 1)); break;
                 case "ArrowRight" when popup.Kind == ControlKind.Color: highlight = Math.Min(count - 1, highlight + 1); break;
-                case "ArrowLeft" when popup.Kind == ControlKind.Color: highlight = Math.Max(0, highlight - 1); break;
+                case "ArrowLeft" when popup.Kind == ControlKind.Color: highlight = Math.Min(count - 1, highlight - 1); break;
                 case "Enter" or " ":
                     context.Popup = null;
                     if (highlight >= 0 && highlight < count) PopupApply(context, popup, highlight);
                     return true;
-                case "Escape": context.Popup = null; return true;
                 default: return false;
             }
-            context.Popup = popup with { Highlight = highlight };
+            int offset = popup.Offset;
+            if (highlight < offset) offset = highlight;
+            if (highlight >= offset + FragmentPainter.MaxVisibleRows) offset = highlight - FragmentPainter.MaxVisibleRows + 1;
+            context.Popup = popup with { Highlight = highlight, Offset = offset };
             return true;
         }
         if (state.Kind == ControlKind.Button)
@@ -700,7 +763,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             case "Enter":
                 // Implicit submission (a textarea's Enter is handled
                 // before this switch and inserts a newline instead).
-                return state.Kind == ControlKind.TextInput && NodeOf(context, id) is { } enterNode && FormOf(enterNode) is { } enterForm
+                return state.Kind == ControlKind.TextInput && NodeOf(context, id) is { } enterNode && FormOf(context, enterNode) is { } enterForm
                     && ImplicitSubmit(context, enterForm);
             case "Backspace":
             {
@@ -947,10 +1010,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private static bool IsFormNode(BrowserDocument.Node node) =>
         node.Kind == BrowserNodeKind.Element && string.Equals(node.Name, "form", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>A control's form owner: its nearest form ancestor.
-    /// (The form attribute's out-of-tree association is not modelled.)</summary>
-    private static BrowserDocument.Node? FormOf(BrowserDocument.Node node)
+    /// <summary>A control's form owner: the form element its form
+    /// attribute names (by id), else its nearest form ancestor.</summary>
+    private static BrowserDocument.Node? FormOf(PageContext context, BrowserDocument.Node node)
     {
+        if (context.Document is { } document && node.GetAttribute("form") is { Length: > 0 } formId
+            && document.GetElementById(formId) is { } associated && IsFormNode(associated))
+            return associated;
         var parent = node.Parent;
         while (parent is not null)
         {
@@ -969,7 +1035,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var result = new List<(BrowserDocument.Node, ControlState)>();
         if (context.Document is not { } document) return result;
         foreach (var node in document.Descendants(document.DocumentNode))
-            if (context.Controls.TryGetValue(node.Id, out var state) && FormOf(node) is { } owner && owner.Id == form.Id)
+            if (context.Controls.TryGetValue(node.Id, out var state) && FormOf(context, node) is { } owner && owner.Id == form.Id)
                 result.Add((node, state));
         return result;
     }
@@ -1154,18 +1220,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// data set, then navigation — GET mutates the action URL's query,
     /// POST sends the encoded body. The navigation runs on the normal
     /// pipeline and lands in LastSubmissionTask.</summary>
-    private void SubmitForm(PageContext context, BrowserDocument.Node form, BrowserDocument.Node? submitter, (int X, int Y)? imageClick)
+    private void SubmitForm(PageContext context, BrowserDocument.Node form, BrowserDocument.Node? submitter, (int X, int Y)? imageClick, bool interactive = true)
     {
-        bool noValidate = form.GetAttribute("novalidate") is not null || submitter?.GetAttribute("formnovalidate") is not null;
-        if (!noValidate && !ValidateForSubmit(context, form)) return;
-        if (context.JsEngine is { } engine && engine.DispatchEvent(form, "submit")) return; // prevented
+        if (interactive)
+        {
+            bool noValidate = form.GetAttribute("novalidate") is not null || submitter?.GetAttribute("formnovalidate") is not null;
+            if (!noValidate && !ValidateForSubmit(context, form)) return;
+            if (context.JsEngine is { } engine && engine.DispatchEvent(form, "submit")) return; // prevented
+        }
         if (!context.Capabilities.Allows(PageCapability.Network) || context.Token.IsCancellationRequested)
         {
             LastSubmissionTask = Task.FromException<IReadOnlyList<string>>(new UnauthorizedAccessException("Page network capability is unavailable."));
             return;
         }
 
-        var pairs = new List<(string Name, string Value)>();
+        var pairs = new List<(string Name, string Value, string? FileName, ControlState? FileState)>();
         foreach (var (node, state) in FormControls(context, form))
         {
             if (state.Disabled) continue;
@@ -1174,30 +1243,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             switch (state.Kind)
             {
                 case ControlKind.TextInput or ControlKind.TextArea or ControlKind.Range or ControlKind.Color or ControlKind.Hidden:
-                    if (name.Length > 0) pairs.Add((name, state.Value));
+                    if (name.Length > 0) pairs.Add((name, state.Value, null, null));
                     break;
                 case ControlKind.Checkbox or ControlKind.Radio:
-                    if (name.Length > 0 && state.Checked) pairs.Add((name, node.GetAttribute("value") ?? "on"));
+                    if (name.Length > 0 && state.Checked) pairs.Add((name, node.GetAttribute("value") ?? "on", null, null));
                     break;
                 case ControlKind.Select:
-                    if (name.Length > 0) pairs.Add((name, SelectValueOf(context, node, state)));
+                    if (name.Length > 0) pairs.Add((name, SelectValueOf(context, node, state), null, null));
                     break;
                 case ControlKind.File:
-                    if (name.Length > 0) pairs.Add((name, state.FileName));
+                    if (name.Length > 0) pairs.Add((name, state.FileName, state.FileName, state));
                     break;
                 case ControlKind.Button:
-                    if (isSubmitter && name.Length > 0) pairs.Add((name, node.GetAttribute("value") ?? ""));
+                    if (isSubmitter && name.Length > 0) pairs.Add((name, node.GetAttribute("value") ?? "", null, null));
                     break;
                 case ControlKind.ImageButton:
                     if (isSubmitter && imageClick is { } xy)
                     {
-                        if (name.Length > 0) { pairs.Add((name + ".x", xy.X.ToString(CultureInfo.InvariantCulture))); pairs.Add((name + ".y", xy.Y.ToString(CultureInfo.InvariantCulture))); }
-                        else { pairs.Add(("x", xy.X.ToString(CultureInfo.InvariantCulture))); pairs.Add(("y", xy.Y.ToString(CultureInfo.InvariantCulture))); }
+                        if (name.Length > 0) { pairs.Add((name + ".x", xy.X.ToString(CultureInfo.InvariantCulture), null, null)); pairs.Add((name + ".y", xy.Y.ToString(CultureInfo.InvariantCulture), null, null)); }
+                        else { pairs.Add(("x", xy.X.ToString(CultureInfo.InvariantCulture), null, null)); pairs.Add(("y", xy.Y.ToString(CultureInfo.InvariantCulture), null, null)); }
                     }
                     break;
             }
         }
-        string encoded = string.Join("&", pairs.Select(p => FormEncode(p.Name) + "=" + FormEncode(p.Value.Replace("\r\n", "\n").Replace("\n", "\r\n"))));
+        string Normalize(string value) => value.Replace("\r\n", "\n").Replace("\n", "\r\n");
+        string encoded = string.Join("&", pairs.Select(p => FormEncode(p.Name) + "=" + FormEncode(Normalize(p.Value))));
 
         string actionRaw = form.GetAttribute("action") ?? "";
         Uri? action = null;
@@ -1208,8 +1278,42 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         bool post = string.Equals(form.GetAttribute("method") ?? "get", "post", StringComparison.OrdinalIgnoreCase);
         if (post)
         {
-            var body = Encoding.UTF8.GetBytes(encoded);
-            LastSubmissionTask = NavigateCoreAsync(action, token => fetcher.FetchCheckedAsync(action, "POST", body, "application/x-www-form-urlencoded", uri => PageNetworkPolicy.Check(context, uri), token));
+            // The enctype chooses the POST body (GET always uses the
+            // urlencoded query). A file entry's part carries its
+            // chosen name and, when the shell supplied them, its
+            // contents.
+            string enctype = (form.GetAttribute("enctype") ?? "").ToLowerInvariant();
+            byte[] body; string contentType;
+            if (enctype == "multipart/form-data")
+            {
+                string boundary = "----NctBrowserBoundary" + Guid.NewGuid().ToString("N")[..12];
+                using var stream = new System.IO.MemoryStream();
+                void WriteText(string text) { var b = Encoding.UTF8.GetBytes(text); stream.Write(b, 0, b.Length); }
+                foreach (var (name, value, fileName, fileState) in pairs)
+                {
+                    WriteText("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + '"');
+                    if (fileName is not null)
+                        WriteText("; filename=\"" + fileName + "\"\r\nContent-Type: " + (fileState?.FileContentType ?? "application/octet-stream"));
+                    WriteText("\r\n\r\n");
+                    if (fileName is null) WriteText(Normalize(value));
+                    else if (fileState?.FileBytes is { } bytes) stream.Write(bytes, 0, bytes.Length);
+                    WriteText("\r\n");
+                }
+                WriteText("--" + boundary + "--\r\n");
+                body = stream.ToArray();
+                contentType = "multipart/form-data; boundary=" + boundary;
+            }
+            else if (enctype == "text/plain")
+            {
+                body = Encoding.UTF8.GetBytes(string.Join("\r\n", pairs.Select(p => p.Name + "=" + Normalize(p.Value))) + "\r\n");
+                contentType = "text/plain";
+            }
+            else
+            {
+                body = Encoding.UTF8.GetBytes(encoded);
+                contentType = "application/x-www-form-urlencoded";
+            }
+            LastSubmissionTask = NavigateCoreAsync(action, token => fetcher.FetchCheckedAsync(action, "POST", body, contentType, uri => PageNetworkPolicy.Check(context, uri), token));
         }
         else
         {
@@ -1337,6 +1441,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (NodeOf(context, nodeId) is { } form && IsFormNode(form)) owner.SubmitForm(context, form, null, null);
         }
 
+        public void SubmitForm(string nodeId)
+        {
+            // form.submit(): no validation, no submit event.
+            if (NodeOf(context, nodeId) is { } form && IsFormNode(form)) owner.SubmitForm(context, form, null, null, interactive: false);
+        }
+
         public (int Anchor, int Caret)? GetSelection(string nodeId)
         {
             if (!context.Controls.TryGetValue(nodeId, out var state) || state.Kind is not (ControlKind.TextInput or ControlKind.TextArea)) return null;
@@ -1422,24 +1532,81 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// so a click can never land on another page's geometry or script.</summary>
     // ---- Control popups (select drop-down, color palette) ----
 
+    /// <summary>The half-hour entries a time popup offers.</summary>
+    private static readonly IReadOnlyList<string> TimeOptions =
+        [.. Enumerable.Range(0, 48).Select(i => $"{i / 2:D2}:{i % 2 * 30:D2}")];
+
+    /// <summary>Which popup a control opens: a select a list, a
+    /// color control the palette, a date/datetime-local input the
+    /// calendar, a month input the month grid, a time input the
+    /// time list; anything else none.</summary>
+    private string PopupFormOf(PageContext context, ControlState state)
+    {
+        if (state.Kind == ControlKind.Select) return "list";
+        if (state.Kind == ControlKind.Color) return "palette";
+        if (state.Kind == ControlKind.TextInput && NodeOf(context, state.NodeId) is { } node)
+        {
+            return (node.GetAttribute("type") ?? "text").ToLowerInvariant() switch
+            {
+                "date" or "datetime-local" => "calendar",
+                "week" => "week",
+                "month" => "month",
+                "time" => "time",
+                _ => "",
+            };
+        }
+        return "";
+    }
+
     private void OpenPopup(PageContext context, ControlState state)
     {
+        string form = PopupFormOf(context, state);
         int highlight = 0;
-        if (state.Kind == ControlKind.Select) highlight = Math.Max(0, state.SelectedIndex);
-        if (state.Kind == ControlKind.Color)
-        {
-            highlight = 0;
+        string? cursor = null;
+        if (form == "list") highlight = Math.Max(0, state.SelectedIndex);
+        if (form == "palette")
             for (int i = 0; i < ColorPalette.Basic16.Count; i++)
                 if (ColorPalette.Basic16[i] == state.Value) { highlight = i; break; }
+        if (form == "time")
+        {
+            highlight = 0;
+            if (TimeOnly.TryParseExact(state.Value, ["HH:mm", "HH:mm:ss"], CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
+                highlight = Math.Clamp((int)Math.Round((time.Hour * 60 + time.Minute) / 30.0), 0, 47);
         }
-        context.Popup = new PopupState(state.NodeId, state.Kind, highlight);
+        if (form == "calendar")
+        {
+            string datePart = state.Value.Split('T')[0];
+            cursor = DateOnly.TryParseExact(datePart, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
+                ? day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                : DateOnly.FromDateTime(DateTime.Today).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
+        if (form == "week")
+        {
+            cursor = DateOnly.FromDateTime(DateTime.Today).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var weekMatch = System.Text.RegularExpressions.Regex.Match(state.Value, @"^(\d{4})-W(\d{2})$");
+            if (weekMatch.Success && int.TryParse(weekMatch.Groups[1].Value, out var isoYear) && int.TryParse(weekMatch.Groups[2].Value, out var isoWeek)
+                && isoWeek >= 1 && isoWeek <= 53)
+            {
+                try { cursor = DateOnly.FromDateTime(ISOWeek.ToDateTime(isoYear, isoWeek, DayOfWeek.Wednesday)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
+                catch (ArgumentOutOfRangeException) { /* keep today */ }
+            }
+        }
+        if (form == "month")
+        {
+            cursor = System.Text.RegularExpressions.Regex.IsMatch(state.Value, @"^\d{4}-(0[1-9]|1[0-2])$")
+                ? state.Value
+                : DateOnly.FromDateTime(DateTime.Today).ToString("yyyy-MM", CultureInfo.InvariantCulture);
+        }
+        int offset = Math.Max(0, highlight - FragmentPainter.MaxVisibleRows + 1);
+        context.Popup = new PopupState(state.NodeId, state.Kind, highlight, offset, form, cursor);
         context.FocusedControlId = state.NodeId;
     }
 
     private IReadOnlyList<string> PopupOptions(PageContext context, PopupState popup)
     {
-        if (popup.Kind == ControlKind.Color) return ColorPalette.Basic16;
-        if (popup.Kind == ControlKind.Select && NodeOf(context, popup.NodeId) is { } node && context.Document is { } document)
+        if (popup.Form == "palette") return ColorPalette.Basic16;
+        if (popup.Form == "time") return TimeOptions;
+        if (popup.Form == "list" && NodeOf(context, popup.NodeId) is { } node && context.Document is { } document)
             return SelectOptions(document, node).Select(o => o.Label).ToArray();
         return [];
     }
@@ -1450,7 +1617,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (!context.Controls.TryGetValue(popup.NodeId, out var state)) return null;
         var fragment = layout.Fragments.FirstOrDefault(f => f.SourceNodeId == popup.NodeId && f.Text is null);
         if (fragment is null) return null;
-        return new PopupPaintInfo(popup.NodeId, popup.Kind, fragment.BorderBox, PopupOptions(context, popup), popup.Highlight, state.SelectedIndex, state.FontSize, state.Face);
+        string form = popup.Form.Length > 0 ? popup.Form : popup.Kind == ControlKind.Color ? "palette" : "list";
+        return new PopupPaintInfo(popup.NodeId, popup.Kind, fragment.BorderBox, PopupOptions(context, popup), popup.Highlight, state.SelectedIndex, state.FontSize, state.Face, popup.Offset, form, LastViewportHeight, popup.Cursor);
     }
 
     /// <summary>The open popup as debug consumers see it.</summary>
@@ -1458,7 +1626,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Popup is not { } popup) return null;
-        return new PopupInfo(popup.NodeId, popup.Kind.ToString(), popup.Highlight, PopupOptions(context, popup));
+        return new PopupInfo(popup.NodeId, popup.Form.Length > 0 ? popup.Form : popup.Kind.ToString(), popup.Highlight, PopupOptions(context, popup), popup.Cursor);
     }
 
     /// <summary>Applies a popup choice: the selection (or color)
@@ -1479,6 +1647,49 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             DispatchControlEvent(context, popup.NodeId, "input");
             DispatchControlEvent(context, popup.NodeId, "change");
         }
+        else if (popup.Form == "time" && TimeOptions[index] != state.Value)
+        {
+            state.Value = TimeOptions[index];
+            DispatchControlEvent(context, popup.NodeId, "input");
+            DispatchControlEvent(context, popup.NodeId, "change");
+        }
+    }
+
+    /// <summary>Applies a calendar choice: the date (for a
+    /// datetime-local control, its time part is preserved).</summary>
+    private void PopupApplyDate(PageContext context, PopupState popup, DateOnly date)
+    {
+        if (!context.Controls.TryGetValue(popup.NodeId, out var state)) return;
+        string dateText = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        string next = dateText;
+        if (NodeOf(context, popup.NodeId) is { } node && string.Equals(node.GetAttribute("type"), "datetime-local", StringComparison.OrdinalIgnoreCase))
+            next = dateText + "T" + (state.Value.Split('T') is [_ , { Length: > 0 } timePart] ? timePart : "00:00");
+        if (next == state.Value) return;
+        state.Value = next;
+        DispatchControlEvent(context, popup.NodeId, "input");
+        DispatchControlEvent(context, popup.NodeId, "change");
+    }
+
+    /// <summary>Applies a week choice: the ISO week (yyyy-Www)
+    /// containing the given day.</summary>
+    private void PopupApplyWeek(PageContext context, PopupState popup, DateOnly date)
+    {
+        if (!context.Controls.TryGetValue(popup.NodeId, out var state)) return;
+        var dateTime = date.ToDateTime(TimeOnly.MinValue);
+        string next = $"{ISOWeek.GetYear(dateTime)}-W{ISOWeek.GetWeekOfYear(dateTime):D2}";
+        if (next == state.Value) return;
+        state.Value = next;
+        DispatchControlEvent(context, popup.NodeId, "input");
+        DispatchControlEvent(context, popup.NodeId, "change");
+    }
+
+    /// <summary>Applies a month-grid choice (yyyy-MM).</summary>
+    private void PopupApplyMonth(PageContext context, PopupState popup, string yearMonth)
+    {
+        if (!context.Controls.TryGetValue(popup.NodeId, out var state) || yearMonth == state.Value) return;
+        state.Value = yearMonth;
+        DispatchControlEvent(context, popup.NodeId, "input");
+        DispatchControlEvent(context, popup.NodeId, "change");
     }
 
     /// <summary>A click while a popup is open: inside the popup it
@@ -1487,10 +1698,49 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private bool PopupClick(PageContext context, PopupState popup, double x, double y)
     {
         var paint = PopupPaintOf(context);
-        context.Popup = null;
-        if (paint is null) return false;
+        if (paint is null) { context.Popup = null; return false; }
         var (rect, unit) = FragmentPainter.PopupGeometry(paint);
-        if (x < rect.X || x >= rect.X + rect.Width || y < rect.Y || y >= rect.Y + rect.Height) return false;
+        if (x < rect.X || x >= rect.X + rect.Width || y < rect.Y || y >= rect.Y + rect.Height) { context.Popup = null; return false; }
+
+        if (paint.Form is "calendar" or "week" && DateOnly.TryParseExact(popup.Cursor ?? "", "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var cursor))
+        {
+            var m = FragmentPainter.CalendarMetrics();
+            double headerTop = rect.Y + m.Pad;
+            if (y < headerTop + m.Header)
+            {
+                // The header's edge zones page months; the popup stays open.
+                if (x < rect.X + 30) context.Popup = popup with { Cursor = cursor.AddMonths(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) };
+                else if (x > rect.X + rect.Width - 30) context.Popup = popup with { Cursor = cursor.AddMonths(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) };
+                return false;
+            }
+            double gridTop = headerTop + m.Header + m.Weekday;
+            if (y < gridTop) return false; // the weekday row
+            int col = (int)((x - rect.X - m.Pad) / m.Cell), row = (int)((y - gridTop) / m.Row);
+            if (col is < 0 or > 6 || row is < 0 or > 5) return false;
+            context.Popup = null;
+            var chosen = FragmentPainter.CalendarFirstCell(cursor).AddDays(row * 7 + col);
+            if (paint.Form == "week") PopupApplyWeek(context, popup, chosen); else PopupApplyDate(context, popup, chosen);
+            return false;
+        }
+        if (paint.Form == "month" && popup.Cursor is { Length: 7 } monthCursor
+            && int.TryParse(monthCursor.AsSpan(0, 4), out var year) && int.TryParse(monthCursor.AsSpan(5, 2), out var month))
+        {
+            var m = FragmentPainter.MonthMetrics();
+            double headerTop = rect.Y + m.Pad;
+            if (y < headerTop + m.Header)
+            {
+                if (x < rect.X + 30) context.Popup = popup with { Cursor = $"{year - 1:D4}-{month:D2}" };
+                else if (x > rect.X + rect.Width - 30) context.Popup = popup with { Cursor = $"{year + 1:D4}-{month:D2}" };
+                return false;
+            }
+            int col = (int)((x - rect.X - m.Pad) / m.Cell), row = (int)((y - headerTop - m.Header) / m.Row);
+            if (col is < 0 or > 3 || row is < 0 or > 2) return false;
+            context.Popup = null;
+            PopupApplyMonth(context, popup, $"{year:D4}-{row * 4 + col + 1:D2}");
+            return false;
+        }
+
+        context.Popup = null;
         int index;
         if (popup.Kind == ControlKind.Color)
         {
@@ -1500,7 +1750,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (x > rect.X + pad + col * unit + cell || y > rect.Y + pad + row * unit + cell) return false; // the gap between cells
             index = row * 4 + col;
         }
-        else index = (int)((y - rect.Y) / unit);
+        else index = popup.Offset + (int)((y - rect.Y) / unit);
         if (index >= 0 && index < paint.Options.Count) PopupApply(context, popup, index);
         return false;
     }
@@ -1534,6 +1784,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 case ControlKind.TextInput:
                 case ControlKind.TextArea:
                     state.Caret = state.SelectionAnchor = state.Value.Length;
+                    if (state.Kind == ControlKind.TextInput && PopupFormOf(context, state).Length > 0) OpenPopup(context, state);
                     break;
                 case ControlKind.Checkbox:
                     state.Checked = !state.Checked;
@@ -1570,7 +1821,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // Form behaviour follows activation: a reset button restores
         // the form's defaults; a submit button (or image button) runs
         // submission with itself as the submitter.
-        if (!prevented && context.Controls.TryGetValue(nodeId, out var clickedState) && FormOf(node) is { } form)
+        if (!prevented && context.Controls.TryGetValue(nodeId, out var clickedState) && FormOf(context, node) is { } form)
         {
             if (IsResetButton(node, clickedState)) ResetForm(context, form);
             else if (IsSubmitButton(node, clickedState))
