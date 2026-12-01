@@ -24,6 +24,15 @@ static void Check(bool condition, string name)
     Console.WriteLine($"ok: {name}");
 }
 
+var traceCheck = new PipelineTrace(7);
+var traceRoot = traceCheck.Start("navigation");
+var traceChild = traceCheck.Start("request", traceRoot);
+Check(traceCheck.Snapshot().Entries.Single(e => e.Id == traceChild).State == TraceState.Running, "pipeline trace exposes running child");
+traceCheck.End(traceChild, TraceState.Failed, "test error");
+traceCheck.CancelRunning();
+var traceResult = traceCheck.Snapshot();
+Check(traceResult.Entries.Single(e => e.Id == traceRoot).State == TraceState.Cancelled && traceResult.Entries.Single(e => e.Id == traceChild).Detail == "test error" && traceResult.ToText().Contains("  request [Failed]"), "pipeline trace retains hierarchy, errors and cancellation");
+
 static async Task<bool> ThrowsAsync<TException>(Task task) where TException : Exception
 {
     try { await task; return false; }

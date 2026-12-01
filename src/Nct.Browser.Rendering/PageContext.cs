@@ -29,11 +29,16 @@ public sealed class PageContext : IDisposable
         Generation = generation;
         RequestedUri = requestedUri;
         Capabilities = capabilities ?? PageCapabilities.None;
+        Trace = new PipelineTrace(generation);
+        TraceRoot = Trace.Start("Navigation");
     }
 
     /// <summary>Monotonic navigation generation within the owning view. A
     /// context may publish only while its generation is the latest started.</summary>
     public int Generation { get; }
+    public PipelineTrace Trace { get; }
+    internal int TraceRoot { get; }
+    internal Dictionary<string, int> TraceStages { get; } = new();
 
     /// <summary>Wall clock for this navigation, started at context
     /// creation. Stage timings in the debug log are elapsed readings
@@ -167,6 +172,7 @@ public sealed class PageContext : IDisposable
     public void Cancel()
     {
         if (IsDisposed) return;
+        Trace.CancelRunning();
         try { Cancellation.Cancel(); }
         catch (ObjectDisposedException) { /* raced with Dispose */ }
     }
@@ -174,6 +180,7 @@ public sealed class PageContext : IDisposable
     public void Dispose()
     {
         if (IsDisposed) return;
+        Trace.CancelRunning();
         IsDisposed = true;
         Cancellation.Cancel();
         JsEngine?.Dispose();

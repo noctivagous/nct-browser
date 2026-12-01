@@ -126,6 +126,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// change after publication (an image arrived and was accepted).
     /// Raised on the collecting thread; handlers marshal.</summary>
     public event Action? ContentChanged;
+    private PipelineTrace? latestTrace;
+    public TraceSnapshot? GetPipelineTrace() => latestTrace?.Snapshot();
 
     // ---- Navigation ----
 
@@ -135,7 +137,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>One navigation stage boundary in the debug log, timed
     /// from the context's clock (see PageContext.Clock).</summary>
     private static void Stage(PageContext context, string stage)
-        => BrowserDebugLog.Log("nav", $"stage {stage} gen={context.Generation} elapsed={context.Clock.ElapsedMilliseconds}ms");
+    {
+        BrowserDebugLog.Log("nav", $"stage {stage} gen={context.Generation} elapsed={context.Clock.ElapsedMilliseconds}ms");
+        lock (context.TraceStages)
+        {
+            if (stage.EndsWith("-start", StringComparison.Ordinal))
+            {
+                var key = stage[..^6];
+                context.TraceStages[key] = context.Trace.Start(key, context.TraceRoot);
+            }
+            else if (context.TraceStages.Remove(stage, out var id)) context.Trace.End(id);
+            else { var marker = context.Trace.Start(stage, context.TraceRoot); context.Trace.End(marker); }
+        }
+    }
 
     /// <summary>The navigation pipeline with the fetch supplied by the
     /// caller: a plain GET for NavigateAsync, a method+body fetch for
@@ -147,16 +161,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, context.Token);
+            Stage(context, "fetch-start");
             BrowserDebugLog.Log("nav", $"fetch {uri} (gen {context.Generation})");
             var page = await fetch(linked.Token);
             ThrowIfSuperseded(context);
             Stage(context, "fetch");
+            Stage(context, "parse-start");
             var result = new BrowserDocumentSlot().Load(session.Parser, page.Bytes, page.CharacterSet);
             context.Document = result.Document;
             context.Uri = page.FinalUri;
             Stage(context, "parse");
             BrowserDebugLog.Log("nav", $"loaded {page.FinalUri} status={page.StatusCode} bytes={page.Bytes.Length} charset={page.CharacterSet ?? "-"} diagnostics={result.Diagnostics.Count}");
             foreach (var diagnostic in result.Diagnostics) BrowserDebugLog.Log("import", diagnostic);
+            Stage(context, "styles-start");
             await CollectAuthorStylesAsync(context, page.FinalUri, linked.Token);
             ThrowIfSuperseded(context);
             Stage(context, "styles");
@@ -168,19 +185,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // they land; a failure before this point leaves the
             // previous page displayed, as before.
             Publish(context);
+            Stage(context, "images-start");
             StartImageCollection(context, page.FinalUri);
             LastNavigationError = null;
             // The published page's scripts run here, in the pipeline,
             // so EVERY navigation (shell, form submission, location)
             // executes them exactly once in the page's own context.
             // Script failures are diagnostics, never navigation failures.
+            Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
             catch (Exception ex) { BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
             Stage(context, "scripts");
+            context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
         }
         catch (Exception ex)
         {
+            lock (context.TraceStages) foreach (var pending in context.TraceStages.Values) context.Trace.End(pending, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message);
+            context.Trace.End(context.TraceRoot, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message);
+            BrowserDebugLog.Log("nav", $"navigation gen={context.Generation} failed after {context.Clock.ElapsedMilliseconds}ms: {ex.Message}");
             AbandonContext(context);
             if (ex is OperationCanceledException)
             {
@@ -200,27 +223,34 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var context = BeginContext(null);
         try
         {
+            Stage(context, "parse-start");
             var result = new BrowserDocumentSlot().Load(session.Parser, bytes, encodingOverride);
             context.Document = result.Document;
             Stage(context, "parse");
+            Stage(context, "styles-start");
             await CollectAuthorStylesAsync(context, null, context.Token);
             ThrowIfSuperseded(context);
             Stage(context, "styles");
             CollectSvgRoots(context);
             Publish(context);
+            Stage(context, "images-start");
             StartImageCollection(context, null);
             LastNavigationError = null;
             // The published page's scripts run here, in the pipeline,
             // so EVERY navigation (shell, form submission, location)
             // executes them exactly once in the page's own context.
             // Script failures are diagnostics, never navigation failures.
+            Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
             catch (Exception ex) { BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
             Stage(context, "scripts");
+            context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
         }
         catch (Exception ex)
         {
+            lock (context.TraceStages) foreach (var pending in context.TraceStages.Values) context.Trace.End(pending, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message);
+            context.Trace.End(context.TraceRoot, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message);
             AbandonContext(context);
             if (ex is not OperationCanceledException && IsLatest(context)) LastNavigationError = ex.Message;
             throw;
@@ -248,6 +278,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         lock (gate)
         {
             context = new PageContext(++latestGeneration, uri, pageCapabilities);
+            latestTrace = context.Trace;
             previous = building;
             building = context;
         }
@@ -355,9 +386,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         async Task<FetchedPage> FetchSharedAsync(Uri target)
         {
-            await fetchGate.WaitAsync(cancellationToken);
-            try { return await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken); }
-            finally { fetchGate.Release(); }
+            var trace = context.Trace.Start($"Image request: {target}", context.TraceRoot);
+            try
+            {
+                await fetchGate.WaitAsync(cancellationToken);
+                try { var result = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
+                finally { fetchGate.Release(); }
+            }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
         }
 
         async Task AcceptAsync(string nodeId, string src, Task<FetchedPage> fetchTask)
@@ -366,8 +402,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var fetched = await fetchTask;
                 if (context.Token.IsCancellationRequested) return;
-                var image = SKImage.FromEncodedData(fetched.Bytes);
-                if (image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
+                var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
+                SKImage? image;
+                try { image = SKImage.FromEncodedData(fetched.Bytes); }
+                catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
+                if (image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
+                context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}");
                 bool accepted;
                 lock (context.ResourceGate)
                 {
@@ -1067,14 +1107,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         async Task<(CssStylesheet?, string?)> FetchSheetAsync(Uri target, string href)
         {
-            await fetchGate.WaitAsync(cancellationToken);
+            var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             try
             {
-                var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
-                return (CssStylesheetParser.Parse(Decode(fetched)), null);
+                await fetchGate.WaitAsync(cancellationToken);
+                try
+                {
+                    var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+                    var sheet = CssStylesheetParser.Parse(Decode(fetched));
+                    context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
+                    return (sheet, null);
+                }
+                finally { fetchGate.Release(); }
             }
-            catch (Exception ex) { return (null, $"stylesheet fetch failed ({href}): {ex.Message}"); }
-            finally { fetchGate.Release(); }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}"); }
         }
 
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
@@ -1126,6 +1172,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (!JavaScriptCoreEngine.IsAvailable)
         {
             diagnostics.Add("JavaScriptCore is not present in this build; scripts skipped.");
+            var unavailable = context.Trace.Start("JavaScriptCore", context.TraceRoot);
+            context.Trace.End(unavailable, TraceState.Skipped, diagnostics[^1]);
             return diagnostics;
         }
         var scripts = document.Descendants(document.DocumentNode)
@@ -1144,23 +1192,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var script in scripts)
         {
             index++;
+            var scriptTrace = context.Trace.Start($"Script {index}", context.TraceRoot);
             string source;
             if (script.GetAttribute("src") is { Length: > 0 } src)
             {
-                if (context.Uri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {src}"); continue; }
-                try { var target = new Uri(context.Uri, src); source = Decode(await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken)); }
-                catch (Exception ex) { diagnostics.Add($"script {index}: fetch failed ({src}): {ex.Message}"); continue; }
+                if (context.Uri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {src}"); context.Trace.End(scriptTrace, TraceState.Failed, diagnostics[^1]); continue; }
+                var fetchTrace = context.Trace.Start($"Fetch: {src}", scriptTrace);
+                try { var target = new Uri(context.Uri, src); source = Decode(await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken)); context.Trace.End(fetchTrace); }
+                catch (Exception ex) { diagnostics.Add($"script {index}: fetch failed ({src}): {ex.Message}"); context.Trace.End(fetchTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); continue; }
                 if (!ReferenceEquals(current, context))
                 {
                     diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded");
+                    context.Trace.End(scriptTrace, TraceState.Cancelled, diagnostics[^1]);
                     return diagnostics;
                 }
             }
             else source = TextOf(script);
-            if (string.IsNullOrWhiteSpace(source)) continue;
-            try { engine.Evaluate(source); }
-            catch (JavaScriptException ex) { diagnostics.Add($"script {index}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {index} threw: {ex.Message}"); }
-            catch (ObjectDisposedException) { diagnostics.Add($"script {index}: the page's script context was disposed (page replaced)"); return diagnostics; }
+            if (string.IsNullOrWhiteSpace(source)) { context.Trace.End(scriptTrace, TraceState.Skipped, "Empty script"); continue; }
+            var executeTrace = context.Trace.Start("Execute", scriptTrace);
+            try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); }
+            catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {index}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {index} threw: {ex.Message}"); }
+            catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {index}: the page's script context was disposed (page replaced)"); return diagnostics; }
         }
         if (!ReferenceEquals(current, context))
         {
@@ -1851,7 +1903,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var laidImageRevision = context.ImageRevision;
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
+        var layoutTrace = context.Trace.Start("Layout", context.TraceRoot);
+        try
+        {
+        var cascadeTrace = context.Trace.Start("Resolve styles", layoutTrace);
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
+        context.Trace.End(cascadeTrace);
         context.LaidOutInteraction = interaction;
         // Layout and painting resolve styles by source id; pseudo boxes
         // carry their pseudo key (origin id + "::before"/"::after") as
@@ -1859,8 +1916,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var styles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
         foreach (var (key, value) in pseudoStyles) styles[key] = value;
         context.Styles = styles;
+        var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);
         var boxes = BoxGeneration.Generate(document, elementStyles, this, this, pseudoStyles);
+        context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
+        var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
         context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
+        context.Trace.End(geometryTrace, detail: $"{context.Layout.Fragments.Count} fragments; {context.Layout.Diagnostics.Count} diagnostics");
+        context.Trace.End(layoutTrace);
         context.LaidOutVersion = laidVersion;
         context.LaidOutStyleRevision = laidStyleRevision;
         context.LaidOutImageRevision = laidImageRevision;
@@ -1872,6 +1934,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var diagnostic in boxes.Diagnostics) BrowserDebugLog.Log("layout", $"box: {diagnostic}");
         foreach (var diagnostic in context.Layout.Diagnostics) BrowserDebugLog.Log("layout", diagnostic);
         return context.Layout;
+        }
+        catch (Exception ex)
+        {
+            context.Trace.FailRunningChildren(layoutTrace, ex.Message);
+            context.Trace.End(layoutTrace, TraceState.Failed, ex.Message);
+            throw;
+        }
     }
 
     /// <summary>Dispatches a click at a layout point: hit-tests the published
@@ -2262,7 +2331,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         ArgumentNullException.ThrowIfNull(canvas);
         if (Relayout(viewportWidth) is { } laidOut && current is { } context && context.Styles is not null)
         {
-            FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; }, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+            var paintTrace = context.Trace.Start("Paint", context.TraceRoot);
+            try
+            {
+                FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; }, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+                context.Trace.End(paintTrace);
+            }
+            catch (Exception ex) { context.Trace.End(paintTrace, TraceState.Failed, ex.Message); throw; }
             if (firstPaintLoggedGeneration != context.Generation)
             {
                 firstPaintLoggedGeneration = context.Generation;

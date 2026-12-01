@@ -27,6 +27,9 @@ public partial class MainPage : ContentPage
     private double lastPaintWidth, lastPaintHeight;
     private string? imeHostNodeId;
     private bool imeSyncing;
+    private string activityContents = "";
+    private readonly HashSet<string> expandedActivityGroups = new(StringComparer.Ordinal);
+    private TraceSnapshot? activitySnapshot;
 
     /// <summary>The live shell page, for the debug server's IME-host
     /// endpoint.</summary>
@@ -139,6 +142,11 @@ public partial class MainPage : ContentPage
             return true;
         });
         if (autoLoaded) return;
+        Dispatcher.StartTimer(TimeSpan.FromMilliseconds(500), () =>
+        {
+            if (ActivityDrawer.IsVisible) RefreshActivity();
+            return true;
+        });
         autoLoaded = true;
         var text = UrlEntry.Text?.Trim();
         if (!string.IsNullOrEmpty(text) && Uri.TryCreate(text, UriKind.Absolute, out var uri))
@@ -152,6 +160,67 @@ public partial class MainPage : ContentPage
     {
         StatusLabel.Text = text;
         DebugBridge.Current.StatusText = text;
+    }
+
+    private void RefreshActivity()
+    {
+        activitySnapshot = view.GetPipelineTrace();
+        activityContents = activitySnapshot?.ToText() ?? "No navigation trace yet.";
+        RenderActivityTree();
+    }
+
+    private void RenderActivityTree()
+    {
+        ActivityTree.Children.Clear();
+        if (activitySnapshot is null)
+        {
+            ActivityTree.Children.Add(new Label { Text = "No activity recorded yet.", TextColor = Colors.White });
+            return;
+        }
+        var snapshot = activitySnapshot;
+        var children = snapshot.Entries.GroupBy(entry => entry.ParentId ?? 0).ToDictionary(group => group.Key, group => group.ToArray());
+        void AddNodes(int parent, int depth)
+        {
+            if (!children.TryGetValue(parent, out var nodes)) return;
+            foreach (var node in nodes)
+            {
+                var key = $"{snapshot.Generation}:{node.Id}";
+                var hasChildren = children.ContainsKey(node.Id);
+                var expanded = expandedActivityGroups.Contains(key);
+                var label = $"{(hasChildren ? (expanded ? "▾" : "▸") : "·")} {node.Name}  [{node.State}]  {node.DurationMs} ms" + (node.Detail is null ? "" : $" — {node.Detail}");
+                if (hasChildren)
+                {
+                    var button = new Button { Text = label, Margin = new Thickness(depth * 12, 0, 0, 0) };
+                    button.Clicked += (_, _) => { if (!expandedActivityGroups.Add(key)) expandedActivityGroups.Remove(key); RenderActivityTree(); };
+                    ActivityTree.Children.Add(button);
+                }
+                else ActivityTree.Children.Add(new Label { Text = label, TextColor = Color.FromArgb("#E7EDF5"), FontSize = 12, Margin = new Thickness(depth * 12, 2, 0, 4) });
+                if (hasChildren && expanded) AddNodes(node.Id, depth + 1);
+            }
+        }
+        AddNodes(0, 0);
+        if (snapshot.Dropped > 0) ActivityTree.Children.Add(new Label { Text = $"{snapshot.Dropped} operations omitted (trace limit).", TextColor = Colors.White });
+    }
+
+    private void OnActivity(object? sender, EventArgs e)
+    {
+        ActivityDrawer.IsVisible = !ActivityDrawer.IsVisible;
+        if (ActivityDrawer.IsVisible) RefreshActivity();
+    }
+
+    private async void OnCopyActivity(object? sender, EventArgs e)
+    {
+        try
+        {
+            RefreshActivity();
+            await Clipboard.Default.SetTextAsync(activityContents);
+            ActivityStatus.Text = "Copied · latest navigation";
+        }
+        catch (Exception ex)
+        {
+            ActivityStatus.Text = "Copy failed";
+            BrowserDebugLog.LogException("activity", ex);
+        }
     }
 
     private void OnDebug(object? sender, EventArgs e)
