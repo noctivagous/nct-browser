@@ -13,3 +13,5 @@ These sources define or test browser-observable behavior. They are references fo
 | [Web Platform Tests](https://web-platform-tests.org/) | Tests of observable behavior across implementations. |
 
 The [architecture discussion](architecture_discussion.md) relates these standards and browser-engine references to NCT's own boundaries. The [Web IDL plan](web-idl-bindings.md) covers binding generation and coverage tracking.
+
+The [Google Search compatibility matrix](google-search-standards-matrix.md) maps each proposed investigation step and capability to these standards, existing NCT status, and the evidence needed for implementation and testing.
