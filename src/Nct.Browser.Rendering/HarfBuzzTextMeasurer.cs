@@ -49,6 +49,22 @@ public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
         return new(new Size(width, height), baseline, ascent + descent);
     }
 
+    /// <summary>Per-character advances over the same fallback segmentation
+    /// Measure uses, so cluster slices and whole-word widths agree.</summary>
+    public IReadOnlyList<double>? ClusterAdvances(string text, double fontSize, FontFace face)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        var result = new double[text.Length];
+        int offset = 0;
+        foreach (var segment in FontFallback.SegmentText(text, face))
+        {
+            var advances = FontFallback.ShapeClusters(segment.Text, segment.Typeface, fontSize);
+            Array.Copy(advances, 0, result, offset, advances.Length);
+            offset += segment.Text.Length;
+        }
+        return result;
+    }
+
     /// <summary>Shapers and typefaces live in process-lifetime caches; there
     /// is nothing per-instance to release.</summary>
     public void Dispose() { }

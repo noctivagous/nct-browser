@@ -50,6 +50,21 @@
     <div class="it" style="width: 80px; font-size: 24px;">Big</div>
     <div class="it" style="width: 80px; font-size: 12px;">small</div>
   </div>
+  <!-- f11: baseline alignment uses the first line of a wrapped item -->
+  <div class="case" style="align-items: baseline;">
+    <div style="width: 60px;">wrap wrap wrap wrap</div>
+    <div style="width: 80px; font-size: 24px;">Big</div>
+  </div>
+  <!-- f12: a control item aligns on its label baseline -->
+  <div class="case" style="align-items: baseline;">
+    <button style="width: 80px;">Press</button>
+    <div style="width: 80px; font-size: 24px;">Big</div>
+  </div>
+  <!-- f13: an item with no baseline uses its bottom margin edge -->
+  <div class="case" style="align-items: baseline;">
+    <div style="width: 50px; height: 30px; border: 2px solid black; padding: 3px;"></div>
+    <div style="width: 80px;">text</div>
+  </div>
   <!-- f9: column direction stacks items and stretches by default -->
   <div class="case" style="flex-direction: column;">
     <div class="it">A</div>

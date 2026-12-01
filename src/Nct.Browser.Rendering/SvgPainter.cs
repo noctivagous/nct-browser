@@ -271,8 +271,12 @@ public static class SvgPainter
         canvas.Translate((float)-minX, (float)-minY);
     }
 
-    /// <summary>Parses an SVG transform list into one matrix. Transforms
-    /// compose in list order (each post-multiplies the accumulated matrix).</summary>
+    /// <summary>Parses an SVG transform list into one matrix. List items
+    /// nest: the first item is the outermost transform (it applies last
+    /// to points), per the SVG specification — so each new item wraps
+    /// the accumulated matrix rather than appending to it. (Measured:
+    /// SKMatrix.PostConcat applies the accumulated matrix first, so
+    /// appending composes the list backwards.)</summary>
     public static SKMatrix ParseTransform(string source)
     {
         var result = SKMatrix.Identity;
@@ -301,7 +305,7 @@ public static class SvgPainter
                 "skewY" => SKMatrix.CreateSkew(0, (float)Math.Tan(args[0] * Math.PI / 180)),
                 _ => SKMatrix.Identity,
             };
-            result = result.PostConcat(next);
+            result = next.PostConcat(result);
         }
         return result;
     }

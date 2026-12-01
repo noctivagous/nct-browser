@@ -1052,6 +1052,70 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - innerHTML checks not run");
 
+// ---- 27. SVG geometry service (GEOMETRY-CONTRACT class 2): script
+// getBBox() is answered by the paint layer's geometry service, not
+// by layout fragments (SVG children have none, permanently).
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var sView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await sView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div id=\"plain\">x</div>" +
+        "<svg width=\"200\" height=\"200\" viewBox=\"0 0 100 100\">" +
+        "<rect id=\"r\" x=\"10\" y=\"20\" width=\"30\" height=\"40\"/>" +
+        "<circle id=\"c\" cx=\"50\" cy=\"50\" r=\"10\"/>" +
+        "<path id=\"p\" d=\"M0 0 Q 15 30 30 0\"/>" +
+        "<g id=\"g\" transform=\"translate(100 0)\"><rect x=\"10\" y=\"20\" width=\"30\" height=\"40\"/></g>" +
+        "<g id=\"outer\"><g transform=\"translate(100 0)\"><rect x=\"10\" y=\"20\" width=\"30\" height=\"40\"/></g></g>" +
+        "<use id=\"u\" href=\"#r\" x=\"5\" y=\"5\"/>" +
+        "<g id=\"wrap\"><svg width=\"100\" height=\"100\" viewBox=\"10 10 10 10\"><rect x=\"10\" y=\"10\" width=\"5\" height=\"5\"/></svg></g>" +
+        "</svg>"));
+    sView.Relayout(1024);
+    double BBox(string id, string prop) => sView.Evaluate($"document.getElementById('{id}').getBBox().{prop}") as double? ?? double.NaN;
+    bool Near(double a, double b) => Math.Abs(a - b) < 0.01;
+    Check(Near(BBox("r", "x"), 10) && Near(BBox("r", "y"), 20) && Near(BBox("r", "width"), 30) && Near(BBox("r", "height"), 40), "svg geometry: a rect reports its geometry bounds");
+    Check(Near(BBox("c", "x"), 40) && Near(BBox("c", "width"), 20), "svg geometry: a circle reports its bounding square");
+    Check(Near(BBox("p", "width"), 30) && Near(BBox("p", "height"), 15), "svg geometry: a path reports tight curve bounds, not control-point bounds (h=" + BBox("p", "height") + ")");
+    Check(Near(BBox("g", "x"), 10) && Near(BBox("g", "width"), 30), "svg geometry: a group's own transform is excluded from its local bounds");
+    Check(Near(BBox("outer", "x"), 110), "svg geometry: a descendant's transform applies inside an ancestor's bounds");
+    Check(Near(BBox("u", "x"), 15) && Near(BBox("u", "y"), 25), "svg geometry: a use reports the referenced bounds at its x/y");
+    Check(Near(BBox("wrap", "x"), 0) && Near(BBox("wrap", "width"), 50), "svg geometry: a nested svg's contents map through its viewBox (x=" + BBox("wrap", "x") + ", w=" + BBox("wrap", "width") + ")");
+    Check((sView.Evaluate("document.getElementById('plain').getBBox().width") as double? ?? -1) == 0, "svg geometry: a non-SVG element reads the defined zero rect");
+    Console.WriteLine("Browser SVG geometry checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - SVG geometry checks not run");
+
+// ---- 28. Dynamic selector state: the view feeds pointer and focus
+// state into the cascade, so :hover/:focus rules restyle the page
+// (asserted through the fragments' font sizes: the page default
+// normally, 40px under the dynamic rule).
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var dView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await dView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>a:hover { font-size: 40px } input:focus { font-size: 40px }</style>" +
+        "<p><a id=\"lnk\" href=\"https://example.test/\">linktext</a></p>" +
+        "<p><input id=\"fld\" type=\"text\"></p>"));
+    var dDoc = dView.Document!;
+    var dLink = dDoc.GetElementById("lnk")!;
+    var dInput = dDoc.GetElementById("fld")!;
+    double HeightOf(LayoutResult? layout, string nodeId) => layout!.Fragments.Where(f => f.SourceNodeId == nodeId).Select(f => f.BorderBox.Height).DefaultIfEmpty(0).Max();
+    var dLayout = dView.Relayout(800);
+    Check(HeightOf(dLayout, dLink.Id) < 24 && HeightOf(dLayout, dInput.Id) < 40, "dynamic state: no :hover/:focus styles before any interaction (link h=" + HeightOf(dLayout, dLink.Id) + ", input h=" + HeightOf(dLayout, dInput.Id) + ")");
+    var dLinkFrag = dLayout!.Fragments.First(f => f.SourceNodeId == dLink.Id);
+    Check(dView.PointerMoved(dLinkFrag.BorderBox.X + 2, dLinkFrag.BorderBox.Y + 2), "dynamic state: moving the pointer over the link reports a hover change");
+    dLayout = dView.Relayout(800);
+    Check(HeightOf(dLayout, dLink.Id) > 35, "dynamic state: the :hover rule applies while the pointer is over the link (h=" + HeightOf(dLayout, dLink.Id) + ")");
+    Check(dView.PointerExited(), "dynamic state: the pointer leaving reports a change");
+    dLayout = dView.Relayout(800);
+    Check(HeightOf(dLayout, dLink.Id) < 24, "dynamic state: the :hover rule clears when the pointer leaves");
+    var dInputFrag = dLayout!.Fragments.First(f => f.SourceNodeId == dInput.Id);
+    dView.DispatchClick(dInputFrag.BorderBox.X + 2, dInputFrag.BorderBox.Y + 2);
+    dLayout = dView.Relayout(800);
+    Check(HeightOf(dLayout, dInput.Id) > 45, "dynamic state: clicking the input focuses it and the :focus rule applies (h=" + HeightOf(dLayout, dInput.Id) + ")");
+    Console.WriteLine("Browser dynamic-state checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-state checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs

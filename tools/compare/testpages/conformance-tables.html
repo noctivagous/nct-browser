@@ -50,6 +50,30 @@
     <tr><td rowspan="2">Tall</td><td>Alpha</td></tr>
     <tr><td>Beta</td></tr>
   </table></div>
+  <!-- t11: row groups: thead, a two-row tbody, tfoot -->
+  <div class="wrap"><table class="t11">
+    <thead><tr><td>Head</td><td>H2</td></tr></thead>
+    <tbody>
+      <tr><td>Alpha</td><td>Beta</td></tr>
+      <tr><td>One</td><td>Two</td></tr>
+    </tbody>
+    <tfoot><tr><td>Foot</td><td>F2</td></tr></tfoot>
+  </table></div>
+  <!-- t12: columns and column group under border-spacing -->
+  <div class="wrap"><table class="t12" style="border-spacing: 8px 4px;">
+    <colgroup><col><col></colgroup>
+    <tr><td>Alpha</td><td>Beta</td></tr>
+    <tr><td>One</td><td>Two</td></tr>
+  </table></div>
+  <!-- t13: an empty row and a row whose cells are all display:none -->
+  <div class="wrap"><table class="t13">
+    <tbody>
+      <tr><td>Alpha</td><td>Beta</td></tr>
+      <tr></tr>
+      <tr><td style="display: none;">Gone</td><td style="display: none;">Gone</td></tr>
+      <tr><td>One</td><td>Two</td></tr>
+    </tbody>
+  </table></div>
   <!-- t10: cell borders in the separated model add to the table size -->
   <div class="wrap"><table class="t10">
     <tr><td style="border: 3px solid black;">Alpha</td><td style="border: 3px solid black;">Beta</td></tr>

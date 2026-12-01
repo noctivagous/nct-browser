@@ -307,6 +307,48 @@ UA monospace defaults differ (below). One record note on
     fallback clustering is still open. A rasterization change
     should still get its own advance measurements rather than
     assuming layout is unaffected.
+## Residuals from the follow-on programme (2026-12-01)
+
+The suite stands at 16 of 20 pages passing; the four failing pages
+fail on these named items only:
+
+- **Auto-layout percentage distribution (conformance-tables t5).**
+  A cell at `width: 25%` of a 400px table measures 209.74px in NCT
+  against 100px in Chrome: auto layout's percentage handling feeds
+  the fixpoint differently from Blink's distribution. Investigated
+  separately by design; the fixed-layout path is unaffected.
+- **Button control metrics (conformance-flex f12, strut-ib,
+  probe-button.html).** The host's `GetControlMetrics` gives a
+  button `textHeight + 11` (≈29px content height against Chrome's
+  21px total) and treats the metrics width (label + 12px allowance)
+  as a content width under content-box sizing, where Chrome sizes
+  controls border-box. The button's baseline alignment itself is
+  correct; the intrinsic size calibration is the residual. The
+  host metrics are shared fudges across control kinds — recalibrating
+  is its own slice, against the form-controls fixtures.
+- **metrics-fixture.html.** Ten mismatches in the Times New Roman
+  8pt text at ~1px per line (font-metrics rounding at small sizes);
+  the Arial cases on the same page match.
+- **hidden-inputs.html h4/h5 (recheck owed).** The UA cell padding
+  and border-spacing added with fixed table layout changed bare-table
+  geometry suite-wide (bare-table.html now matches exactly); the
+  hidden-inputs cases that assumed the old spacing should be
+  re-measured before they are next read as failures.
+- **Margin collapse through a self-collapsing first child.**
+  `EffectiveTopMargin(parent)` does not recurse through a
+  self-collapsing FIRST child of the parent; chains starting at the
+  second child collapse correctly (slice 2).
+- **Sliced-word owned hang (slice 6 corner).** When a word is split
+  across elements by cluster slicing and its trailing space is owned
+  by the same element that owns the word's logical end, that
+  element's box does not extend over the space. No fixture exercises
+  the corner; the whole-word owned case is covered.
+- **Dynamic selector state limits (slice 8).** Script-side
+  `querySelector(':hover')` receives no interaction snapshot (the
+  host passes state to the cascade, not to script matching);
+  `:visited`, `:user-valid` and `:user-invalid` never match;
+  `:focus-visible` shares `:focus`'s answer.
+
 - Chrome elements with zero-size boxes or `display:none` are excluded
   from the comparison (head content, scripts).
 - The comparison uses the FIRST fragment per element on the NCT side

@@ -13,4 +13,14 @@ namespace Nct.Browser.Core.JavaScript;
 public interface IElementLayoutBridge
 {
     (double Width, double Height)? GetOffsetSize(string nodeId);
+
+    /// <summary>SVG-internal geometry (GEOMETRY-CONTRACT class 2): the
+    /// element's getBBox() bounds in its local SVG coordinate space,
+    /// answered by the host's paint-layer geometry service — SVG
+    /// children have no layout fragments, so the offset path above can
+    /// only ever answer 0 for them. Null when the element has no SVG
+    /// geometry (not an SVG element, or a kind the paint layer does
+    /// not evaluate); script reads that as the contract's defined
+    /// zero rect.</summary>
+    (double X, double Y, double Width, double Height)? GetSvgBBox(string nodeId) => null;
 }

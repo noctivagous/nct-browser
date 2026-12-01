@@ -80,6 +80,18 @@ public sealed class PageContext : IDisposable
     /// <summary>The focused control's source node id, if any. Focus is
     /// per-page state: navigation replaces it with the new page's (none).</summary>
     internal string? FocusedControlId { get; set; }
+
+    /// <summary>The element under the pointer and the element being
+    /// pressed, if any: the hover/active halves of the interaction
+    /// state dynamic pseudo-classes match against. Set by the view's
+    /// pointer entry points; a change invalidates the layout snapshot
+    /// through LaidOutInteraction.</summary>
+    internal string? HoveredNodeId { get; set; }
+    internal string? ActiveNodeId { get; set; }
+
+    /// <summary>The interaction snapshot the current layout was built
+    /// with; Relayout recomputes styles when it differs.</summary>
+    internal Nct.Layout.Browser.InteractionState? LaidOutInteraction { get; set; }
     internal List<string> StyleDiagnostics { get; } = [];
     internal List<string> ImageDiagnostics { get; } = [];
 

@@ -42,6 +42,15 @@ public partial class MainPage : ContentPage
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
         Surface.GestureRecognizers.Add(tap);
+        // Pointer state feeds the dynamic pseudo-classes (:hover,
+        // :active): the view hit-tests the position and re-runs the
+        // cascade when the hovered or pressed element changes.
+        var pointer = new PointerGestureRecognizer();
+        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X, p.Y)) Surface.InvalidateSurface(); };
+        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X, p.Y)) Surface.InvalidateSurface(); };
+        pointer.PointerReleased += (_, _) => { if (view.PointerReleased()) Surface.InvalidateSurface(); };
+        pointer.PointerExited += (_, _) => { if (view.PointerExited()) Surface.InvalidateSurface(); };
+        Surface.GestureRecognizers.Add(pointer);
         DebugBridge.Current.View = view;
         DebugBridge.Current.Navigate = uri => NavigateToAsync(uri, push: true);
         DebugBridge.Current.SurfaceSize = () => (lastPaintWidth, lastPaintHeight);

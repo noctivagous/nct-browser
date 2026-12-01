@@ -101,11 +101,18 @@ Required behaviour:
   geometry service in the paint layer (the code that already parses
   the subtree to paint it): bounds = the element's geometry bounds
   mapped through the viewBox/viewport transform, i.e. what
-  `getBBox()` + the SVG viewport mapping give in a browser. Until
-  that service exists, the defined answer is 0 from the layout
-  bridge, and the absence is this contract's documented state — not
-  a silent zero. Script that needs SVG-internal geometry before the
-  service lands gets a defined 0, never a wrong non-zero.
+  `getBBox()` + the SVG viewport mapping give in a browser.
+  **Implemented** (2026-12-01): `SvgGeometry` in the rendering layer
+  mirrors the painter's DOM walk; script `getBBox()` is answered
+  through the element layout bridge with the element's local-space
+  bounds (geometry attributes and descendants; descendants'
+  transforms applied, the element's own transform excluded; fill
+  geometry only, tight curve bounds for paths). Elements the paint
+  layer does not evaluate (text, unknown leaves, hidden subtrees)
+  and non-SVG elements read the defined zero rect — never a wrong
+  non-zero. Building this service also exposed and fixed a reversed
+  composition order in `SvgPainter.ParseTransform` for
+  multi-function transform lists, which paint and geometry share.
 - **Hit testing**: a point inside an `<svg>` hits the `<svg>`
   element's fragment (or an emitted ancestor's), and event/link
   resolution proceeds by DOM ancestry, as today. Which SVG child

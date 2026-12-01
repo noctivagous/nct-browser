@@ -21,3 +21,5 @@ compare bidi.html
 compare hidden-inputs.html
 compare inner-html.html
 compare strut-ib.html
+compare spaces-boundary.html
+compare bare-table.html

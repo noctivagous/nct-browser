@@ -304,6 +304,39 @@ public static class FontFallback
         }
     }
 
+    /// <summary>
+    /// Per-character advances of a segment shaped as a whole, one entry
+    /// per UTF-16 code unit in logical order: each glyph's advance is
+    /// credited to its cluster's first character (a ligature's covered
+    /// characters get 0). Falls back to crediting the whole width to the
+    /// first character when no HarfBuzz face is available, which keeps
+    /// range sums exact at the segment's edges.
+    /// </summary>
+    public static double[] ShapeClusters(string text, SKTypeface typeface, double fontSize)
+    {
+        var result = new double[text.Length];
+        if (text.Length == 0) return result;
+        var found = HbFontFor(typeface);
+        if (found is null) { result[0] = Shape(text, typeface, (float)fontSize).Width; return result; }
+        var (font, upem) = found.Value;
+        lock (gate)
+        {
+            using var buffer = new HarfBuzzSharp.Buffer();
+            buffer.AddUtf16(text);
+            buffer.GuessSegmentProperties();
+            font.Shape(buffer);
+            var infos = buffer.GlyphInfos;
+            var positions = buffer.GlyphPositions;
+            for (int i = 0; i < infos.Length; i++)
+            {
+                int cluster = (int)infos[i].Cluster;
+                if (cluster >= 0 && cluster < result.Length)
+                    result[cluster] += positions[i].XAdvance * fontSize / upem;
+            }
+        }
+        return result;
+    }
+
     /// <summary>Shapes a segment with its typeface's cached HarfBuzz shaper.</summary>
     public static SKShaper.Result Shape(string text, SKTypeface typeface, float fontSize)
     {

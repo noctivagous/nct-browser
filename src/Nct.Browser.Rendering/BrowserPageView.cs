@@ -1635,6 +1635,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             return double.IsFinite(left) ? (right - left, bottom - top) : null;
         }
+
+        /// <summary>SVG-internal geometry comes from the paint layer's
+        /// geometry service (GEOMETRY-CONTRACT class 2), never from
+        /// fragments: an element answers only when it is, or lives
+        /// inside, an &lt;svg&gt;.</summary>
+        public (double X, double Y, double Width, double Height)? GetSvgBBox(string nodeId)
+        {
+            if (context.Document is not { } document || context.Styles is not { } styles) return null;
+            var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
+            if (node is null) return null;
+            for (var n = node; n is not null; n = n.Parent)
+                if ((n.Name?.ToLowerInvariant() ?? "") == "svg")
+                    return SvgGeometry.LocalBBox(node, document, styles);
+            return null;
+        }
     }
 
     /// <summary>Evaluates a script in the current page's engine (debug
@@ -1655,10 +1670,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Document is not { } document) return null;
-        if (context.Layout is not null && context.LaidOutVersion == document.Version && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5) return context.Layout;
+        // Dynamic pseudo-classes answer from the live interaction
+        // snapshot; a change to it (hover moved, press started or
+        // ended, focus moved, fragment changed) re-runs the cascade
+        // even though the document itself is untouched.
+        var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
+            context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
+        if (context.Layout is not null && context.LaidOutVersion == document.Version && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
-        var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight));
+        var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
+        context.LaidOutInteraction = interaction;
         // Layout and painting resolve styles by source id; pseudo boxes
         // carry their pseudo key (origin id + "::before"/"::after") as
         // their source id, so one merged dictionary serves both.
@@ -1907,6 +1929,55 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (index >= 0 && index < paint.Options.Count) PopupApply(context, popup, index);
         return false;
     }
+
+    // ---- Pointer state for dynamic pseudo-classes ----
+
+    /// <summary>The node a page point hits, by the same fragment
+    /// hit-test clicks use (structure boxes and SVG internals resolve
+    /// to the elements that own fragments at the point).</summary>
+    private string? HitNodeId(double x, double y)
+    {
+        var context = current;
+        if (context?.Layout is not { } layout) return null;
+        return layout.HitTest(x, y)?.SourceNodeId;
+    }
+
+    private bool SetHovered(string? nodeId)
+    {
+        var context = current;
+        if (context is null || context.HoveredNodeId == nodeId) return false;
+        context.HoveredNodeId = nodeId;
+        return true;
+    }
+
+    /// <summary>Pointer moved over the page: updates :hover state.
+    /// Returns true when the hovered element changed — the shell
+    /// repaints, and Relayout re-runs the cascade for the new state.</summary>
+    public bool PointerMoved(double x, double y) => SetHovered(HitNodeId(x, y));
+
+    /// <summary>Pointer pressed: the pressed element gains :active
+    /// (and :hover, being under the pointer).</summary>
+    public bool PointerPressed(double x, double y)
+    {
+        var context = current;
+        if (context is null) return false;
+        var nodeId = HitNodeId(x, y);
+        var changed = SetHovered(nodeId);
+        if (context.ActiveNodeId != nodeId) { context.ActiveNodeId = nodeId; changed = true; }
+        return changed;
+    }
+
+    /// <summary>Pointer released: :active clears.</summary>
+    public bool PointerReleased()
+    {
+        var context = current;
+        if (context is null || context.ActiveNodeId is null) return false;
+        context.ActiveNodeId = null;
+        return true;
+    }
+
+    /// <summary>Pointer left the page surface: :hover and :active clear.</summary>
+    public bool PointerExited() => PointerReleased() | SetHovered(null);
 
     public bool DispatchClick(double x, double y)
     {

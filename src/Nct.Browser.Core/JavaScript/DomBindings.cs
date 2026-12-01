@@ -57,6 +57,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getInnerHTML = GetInnerHTML;
     private static readonly SetPropertyCallback setInnerHTML = SetInnerHTML;
     private static readonly CallAsFunctionCallback callGetAttribute = CallGetAttribute;
+    private static readonly CallAsFunctionCallback callGetBBox = CallGetBBox;
     private static readonly CallAsFunctionCallback callSetAttribute = CallSetAttribute;
     private static readonly CallAsFunctionCallback callAppendChild = CallAppendChild;
     private static readonly CallAsFunctionCallback callRemove = CallRemove;
@@ -1036,6 +1037,7 @@ internal sealed class DomBindings : IDisposable
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
     [
         ("getAttribute", callGetAttribute, 0),
+        ("getBBox", callGetBBox, 0),
         ("setAttribute", callSetAttribute, 0),
         ("appendChild", callAppendChild, 0),
         ("remove", callRemove, 0),
@@ -1591,6 +1593,28 @@ internal sealed class DomBindings : IDisposable
             if (html.Length > 0)
                 InsertFragment(document, node, 0, node, html, "innerHTML");
         });
+    }
+
+    /// <summary>SVGGraphicsElement.getBBox(): the paint-layer geometry
+    /// service's answer for the element (GEOMETRY-CONTRACT class 2).
+    /// Elements without SVG geometry read the defined zero rect.</summary>
+    private static IntPtr CallGetBBox(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        var bbox = target?.Bindings.layout?.GetSvgBBox(target.Node.Id);
+        var rect = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        void Set(string name, double value)
+        {
+            var jsName = JSStringCreateWithUTF8CString(name);
+            JSObjectSetProperty(ctx, rect, jsName, JSValueMakeNumber(ctx, value), 0, out _);
+            JSStringRelease(jsName);
+        }
+        Set("x", bbox?.X ?? 0);
+        Set("y", bbox?.Y ?? 0);
+        Set("width", bbox?.Width ?? 0);
+        Set("height", bbox?.Height ?? 0);
+        return rect;
     }
 
     private static IntPtr CallGetAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)

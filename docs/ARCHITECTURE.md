@@ -793,9 +793,15 @@ attributes, and the validity family (:valid, :invalid, :in-range,
 (required, type, pattern, min/max, lengths — from attributes, as
 :placeholder-shown reads them; live edited values live in the
 host's control states). Dynamic pseudo-classes that need
-interaction state (:hover, :active, :focus, :visited,
-:user-valid, ...) parse but never match — no interaction state
-reaches the cascade — and pseudo-elements other than ::before /
+interaction state (:hover, :active, :focus, :focus-visible,
+:focus-within, :target) match against an InteractionState the
+host supplies at cascade time (the view's pointer, press and
+focus state plus the URL fragment; :hover/:active/:focus-within
+cover the named element and its ancestors, and :focus-visible
+shares :focus's answer — this model keeps no modality history).
+:visited and :user-valid / :user-invalid parse but never match —
+there is no history store and no per-control edited-and-blurred
+tracking yet — and pseudo-elements other than ::before /
 ::after parse but never match. Genuinely unmodelled syntax (the
 nth "of S" clause, attribute operators other than =) is still
 rejected per selector with a diagnostic, so a mixed selector list
@@ -832,35 +838,52 @@ fully conformant: coverage is established test by test (ParityChecks,
 Browser.Checks, the WPT fixtures under tools/compare), and known
 gaps are recorded where they were diagnosed rather than smoothed
 over. A reduced-fixture conformance suite (tools/compare/suite.txt,
-five fixtures isolating table sizing, margin collapse, inline/block,
+fixtures isolating table sizing, margin collapse, inline/block,
 the flex line and font-sensitive intrinsic sizing, run by
 run-suite.ps1) landed 2026-12-01; its first run named four gaps the
 broader fixtures had not isolated: table-layout: fixed is not
 honoured (columns size as auto, <col> widths ignored), a parent's
 top border does not stop parent/child margin collapse, flex
-align-items: baseline does not align baselines, and intrinsic
-(max-content) measurement mis-measures smaller runs beside a larger
-one. The WPT linediff sweep is manifest-driven
-(tools/compare/testpages/wpt/pages.txt) so new pages join by file
-plus one line.
+align-items: baseline does not align baselines, and spaces at
+inline-element boundaries are displaced in intrinsic measurement
+and reported boxes. A follow-on programme closed all four (fixed
+table layout with <col> widths and edge border-spacing; the
+border-side cascade expansion and self-collapsing margin chains;
+first-baseline flex alignment; boundary spaces carried as the
+owning element's content in both layout and the intrinsic twin),
+emitted the table structure boxes of GEOMETRY-CONTRACT class 1,
+fixed RTL line anchoring (text-align's initial value is start)
+and cluster-exact slicing of words split across elements, gave
+SVG internals their paint-layer geometry service (class 2), and
+wired dynamic selector state into the cascade. The suite now runs
+20 pages: 16 pass outright, and the four failures are the named
+residuals recorded in tools/compare/README.md (auto-layout
+percentage distribution in tables, the button control-metrics
+calibration, and two control-metrics fixtures). The WPT linediff
+sweep is manifest-driven (tools/compare/testpages/wpt/pages.txt)
+so new pages join by file plus one line.
 
 The same-document box comparison against Chrome on the classic
 Google homepage (2026-12-01) closed the structural divergences it
-found: presentational hints (width/align/nowrap/valign/bgcolor) at
-the bottom of the cascade, percentage table columns resolved by the
+found: presentational hints (width/align/nowrap/valign/bgcolor)
+between the UA sheet and author rules, percentage table columns resolved by the
 auto-layout fixpoint, a cell's width/height treated as table inputs
 rather than box sizes, inline elements with block children laid out
 as block containers, intrinsic sizing measured in the element's own
 font face, margin collapsing through borderless block ancestors,
 single-line flex lines taking a definite container height, and
 button content sized to the label plus UA padding. What remains on
-that page is one icon-cluster width, the search input's control
-metrics (a couple of px), and boxes the engine does not emit (table
-row groups/rows, SVG internals) — whose required behaviour on every
-observing surface is now defined in docs/GEOMETRY-CONTRACT.md: rows
-and row groups are real CSS boxes the engine must emit (a named
-follow-on slice), SVG internals are paint-layer geometry and are
-expected-absent in comparisons.
+that page is one icon-cluster width and the search input's control
+metrics (a couple of px). The boxes that comparison once missed
+are now accounted for per docs/GEOMETRY-CONTRACT.md: table rows,
+row groups, columns and column groups are emitted as real CSS
+boxes (in track space, hit-test transparent, painting below the
+cells), and SVG internals remain paint-layer geometry —
+expected-absent in comparisons, with script getBBox() answered
+by the paint layer's geometry service. Legacy table hints
+(cellspacing / cellpadding) also land in the cascade now, between
+the UA sheet and author rules, which the homepage's
+cellspacing="0" form table depends on.
 
 Line metrics (2026-12-01): line-height: normal is computed the way
 Blink's FontMetrics computes it — ascent, descent and line gap from
