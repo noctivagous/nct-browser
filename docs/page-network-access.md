@@ -212,3 +212,19 @@ address, including local and private network services
 isolation — page script runs in-process — so this browser is not
 safe for arbitrary untrusted content, and nothing in this document
 should be read as claiming otherwise.
+
+## Update (2026-12-01): the private-network gate
+
+The gap above is now closed for the checked transport. A public
+page's subresource loads, form submissions and script fetches to
+loopback, RFC 1918, link-local (including 169.254.169.254) or
+this-network targets are denied before sending, per redirect hop,
+with the vetted address set pinned into the connection so DNS
+rebinding has no window (Checks section 33). Private/loopback
+pages keep access to their own networks. The development override
+is NCT_ALLOW_PRIVATE_NETWORK=1, logged at shell startup when
+active. Still open, unchanged: top-level navigation is exempt
+(user-typed by design; script-initiated navigation shares that
+transport — the recorded follow-up), there is no process
+isolation, and CORS remains the separate follow-on in
+docs/cors-design.md.

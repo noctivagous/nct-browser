@@ -1,8 +1,21 @@
-# Local and private network access: restriction plan (not implemented)
+# Local and private network access: restriction plan
 
-Status: **plan only.** Today nothing restricts page-initiated
-requests to loopback, RFC 1918, link-local or other non-public
-addresses, on any resource type. The same-origin fetch subset
+Status: **implemented for the checked transport** (2026-12-01,
+Checks section 33) — classifier, rule and ConnectCallback pinning
+as designed below, with these deviations from the plan text:
+enforcement landed directly rather than report-only-first (the
+controlled fixture suite is the false-positive audit: every
+fixture page is loopback→loopback, which the rule allows); the
+gate covers the checked transport only, so top-level navigation —
+including SCRIPT-initiated navigation, which shares the
+navigation transport — is exempt, a wider exemption than the
+plan's user-typed-only carve-out and the first follow-up; and when
+an HTTP(S) proxy is configured, ConnectCallback receives the
+proxy endpoint, so pinning is skipped for that connection and the
+pre-send resolution check stands alone (the origin is then
+reached through the proxy, which does its own resolution — a
+recorded residual, not a silent one). The plan text below is the
+design as written before implementation. The same-origin fetch subset
 protects cross-origin response READING for fetch only; it does not
 stop a page from SENDING requests to local services through
 cross-origin scripts, stylesheets, images, form submissions or

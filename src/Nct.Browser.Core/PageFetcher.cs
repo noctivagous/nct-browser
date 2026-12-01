@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using Nct.Browser.Core.Network;
 using Nct.Browser.Core.Resources;
 
 namespace Nct.Browser.Core;
@@ -17,7 +21,7 @@ public class PageFetcher : IResourceFetcher
     /// clients' own handlers decide the wire behaviour.</summary>
     public CookieJar Cookies { get; } = new();
 
-    public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateClient(false, Cookies); }
+    public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateCheckedClient(Cookies); }
     public PageFetcher(HttpClient client) => this.client = client;
     /// <summary>The checked client must use a handler with automatic redirects disabled.</summary>
     public PageFetcher(HttpClient client, HttpClient checkedClient) { this.client = client; this.checkedClient = checkedClient; }
@@ -26,6 +30,89 @@ public class PageFetcher : IResourceFetcher
         var client = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, AllowAutoRedirect = allowRedirect, CookieContainer = cookies.Container, UseCookies = true });
         client.DefaultRequestHeaders.UserAgent.ParseAdd("NctBrowser/0.1");
         return client;
+    }
+
+    // ---- Private-network gate plumbing (docs/private-network-access-plan.md)
+    //
+    // The checked transport connects through ConnectCallback below.
+    // When an address gate is in scope for the calling async flow,
+    // the fetch loop asks it to resolve and vet each hop's host
+    // BEFORE the request is sent and pins the vetted address set on
+    // the request; the callback then connects to exactly those
+    // addresses. The checked set IS the connected set — the handler
+    // never re-resolves, so there is no DNS-rebinding window between
+    // the policy check and the connection. Without a gate in scope
+    // the callback resolves and connects normally.
+    private static readonly AsyncLocal<Func<Uri, CancellationToken, Task<IPAddress[]>>?> CurrentAddressGate = new();
+    private static readonly HttpRequestOptionsKey<IReadOnlyList<IPAddress>> PinnedAddressesKey = new("Nct.PinnedAddresses");
+
+    /// <summary>Scopes an address gate to checked fetches started
+    /// from the current async flow. The gate resolves a hop URI's
+    /// host, applies the caller's address policy (throwing to deny,
+    /// before anything is sent), and returns the vetted addresses
+    /// the transport must connect to. Dispose to restore the
+    /// previous gate.</summary>
+    public static IDisposable BeginAddressGate(Func<Uri, CancellationToken, Task<IPAddress[]>> gate)
+    {
+        var previous = CurrentAddressGate.Value;
+        CurrentAddressGate.Value = gate;
+        return new GateScope(previous);
+    }
+
+    private sealed class GateScope(Func<Uri, CancellationToken, Task<IPAddress[]>>? previous) : IDisposable
+    {
+        public void Dispose() => CurrentAddressGate.Value = previous;
+    }
+
+    private static HttpClient CreateCheckedClient(CookieJar cookies)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AutomaticDecompression = System.Net.DecompressionMethods.All,
+            AllowAutoRedirect = false,
+            CookieContainer = cookies.Container,
+            UseCookies = true,
+            ConnectCallback = ConnectCheckedAsync,
+        };
+        var client = new HttpClient(handler);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("NctBrowser/0.1");
+        return client;
+    }
+
+    private static async ValueTask<Stream> ConnectCheckedAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
+    {
+        var request = context.InitialRequestMessage;
+        IReadOnlyList<IPAddress> addresses;
+        if (request is not null
+            && request.Options.TryGetValue(PinnedAddressesKey, out var pinned)
+            && pinned is { Count: > 0 }
+            && request.RequestUri is { } requestUri
+            && string.Equals(context.DnsEndPoint.Host, requestUri.Host, StringComparison.OrdinalIgnoreCase))
+        {
+            // Pinned by the gate for this exact host: connect only
+            // to the vetted set. (When a proxy is configured the
+            // endpoint names the proxy, not the origin — the guard
+            // above then falls through to ordinary resolution and
+            // the gate's pre-send check stands unpinned; see the
+            // plan's residual notes.)
+            addresses = pinned;
+        }
+        else
+        {
+            addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, cancellationToken);
+        }
+        Exception? last = null;
+        foreach (var address in addresses)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), cancellationToken);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (Exception ex) { last = ex; socket.Dispose(); }
+        }
+        throw last ?? new SocketException((int)SocketError.HostNotFound);
     }
     public virtual Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
         => FetchCheckedAsync(uri, "GET", null, null, check, cancellationToken);
@@ -39,7 +126,15 @@ public class PageFetcher : IResourceFetcher
         for (var redirects = 0; ; redirects++)
         {
             check(current);
+            // The address gate runs after the synchronous checks and
+            // before the request exists on the wire: it resolves and
+            // vets this hop, and its address set is pinned for the
+            // connection (see ConnectCheckedAsync).
+            IReadOnlyList<IPAddress>? pinned = null;
+            if (CurrentAddressGate.Value is { } gate)
+                pinned = await gate(current, cancellationToken);
             using var request = new HttpRequestMessage(new HttpMethod(method), current);
+            if (pinned is not null) request.Options.Set(PinnedAddressesKey, pinned);
             if (body is not null)
             {
                 request.Content = new ByteArrayContent(body);

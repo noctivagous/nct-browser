@@ -19,8 +19,12 @@ redirects and limits the chain to 20; custom transports must implement the
 checked contract or fail closed. The grant itself does not restrict
 destinations. Script-facing fetch() is additionally restricted to the
 page's origin (the same-origin subset of 2026-12-01); other resource
-types have no origin restriction, and no request type yet has a
-private-network restriction (docs/private-network-access-plan.md).
+types have no origin restriction. Checked-transport request types
+(subresources, forms, script fetch) DO now have a private-network
+restriction — a public page may not address local/private targets
+(docs/private-network-access-plan.md, implemented); top-level
+navigation is exempt, which leaves script-initiated navigation as
+a recorded gap in that plan.
 A final URI is not itself a complete web origin (opaque and inherited
 origins require explicit rules). Policy must check the context's lifetime,
 derive the correct origin, and apply permissions and request-specific web

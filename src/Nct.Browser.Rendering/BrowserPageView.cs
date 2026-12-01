@@ -151,6 +151,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
     }
 
+    /// <summary>A checked fetch for a page context: the per-hop
+    /// policy check (capability, scheme, mixed content) composed
+    /// with the private-network address gate, whose vetted address
+    /// set the transport pins for the connection. Every
+    /// page-initiated checked request — images, stylesheets,
+    /// scripts, form submissions, script fetch — goes through here
+    /// so no resource type bypasses the address policy.</summary>
+    private async Task<FetchedPage> FetchCheckedForContextAsync(PageContext context, Uri target, CancellationToken cancellationToken)
+    {
+        using var gateScope = Nct.Browser.Core.PageFetcher.BeginAddressGate(PrivateNetworkGate.ForPage(context.Uri));
+        return await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+    }
+
+    private async Task<FetchedPage> FetchCheckedForContextAsync(PageContext context, Uri target, string method, byte[]? body, string? contentType, CancellationToken cancellationToken)
+    {
+        using var gateScope = Nct.Browser.Core.PageFetcher.BeginAddressGate(PrivateNetworkGate.ForPage(context.Uri));
+        return await fetcher.FetchCheckedAsync(target, method, body, contentType, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+    }
+
     /// <summary>The navigation pipeline with the fetch supplied by the
     /// caller: a plain GET for NavigateAsync, a method+body fetch for
     /// form submission. Everything else — generation gating, parsing,
@@ -390,7 +409,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             try
             {
                 await fetchGate.WaitAsync(cancellationToken);
-                try { var result = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
+                try { var result = await FetchCheckedForContextAsync(context, target, cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
                 finally { fetchGate.Release(); }
             }
             catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
@@ -1113,7 +1132,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 await fetchGate.WaitAsync(cancellationToken);
                 try
                 {
-                    var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+                    var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
                     var sheet = CssStylesheetParser.Parse(Decode(fetched));
                     context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
                     return (sheet, null);
@@ -1198,7 +1217,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 if (context.Uri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {src}"); context.Trace.End(scriptTrace, TraceState.Failed, diagnostics[^1]); continue; }
                 var fetchTrace = context.Trace.Start($"Fetch: {src}", scriptTrace);
-                try { var target = new Uri(context.Uri, src); source = Decode(await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken)); context.Trace.End(fetchTrace); }
+                try { var target = new Uri(context.Uri, src); source = Decode(await FetchCheckedForContextAsync(context, target, cancellationToken)); context.Trace.End(fetchTrace); }
                 catch (Exception ex) { diagnostics.Add($"script {index}: fetch failed ({src}): {ex.Message}"); context.Trace.End(fetchTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); continue; }
                 if (!ReferenceEquals(current, context))
                 {
@@ -1596,12 +1615,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 body = Encoding.UTF8.GetBytes(encoded);
                 contentType = "application/x-www-form-urlencoded";
             }
-            LastSubmissionTask = NavigateCoreAsync(action, token => fetcher.FetchCheckedAsync(action, "POST", body, contentType, uri => PageNetworkPolicy.Check(context, uri), token));
+            LastSubmissionTask = NavigateCoreAsync(action, token => FetchCheckedForContextAsync(context, action, "POST", body, contentType, token));
         }
         else
         {
             var url = new UriBuilder(action) { Query = encoded }.Uri;
-            LastSubmissionTask = NavigateCoreAsync(url, token => fetcher.FetchCheckedAsync(url, uri => PageNetworkPolicy.Check(context, uri), token));
+            LastSubmissionTask = NavigateCoreAsync(url, token => FetchCheckedForContextAsync(context, url, token));
         }
         _ = LastSubmissionTask.ContinueWith(task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
         BrowserDebugLog.Log("form", $"submitted {(post ? "POST" : "GET")} {action} ({pairs.Count} field(s))");

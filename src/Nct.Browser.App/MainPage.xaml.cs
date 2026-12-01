@@ -47,6 +47,11 @@ public partial class MainPage : ContentPage
         // docs/page-network-access.md.
         var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "0"
             ? PageCapabilities.None : new PageCapabilities([PageCapability.Network]);
+        // The private-network gate's development override must
+        // never be silent: when it is active, every rig transcript
+        // and debug log shows it (docs/private-network-access-plan.md).
+        if (PrivateNetworkGate.OverrideActive)
+            BrowserDebugLog.Log("network", "NCT_ALLOW_PRIVATE_NETWORK=1: the private-network gate's denial is DISABLED for this session (development override)");
         view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: pageCapabilities);
         // Progressive presentation: the surface repaints when a page
         // publishes and again as its images arrive, rather than only

@@ -8,6 +8,7 @@ using Nct.Browser.Core.JavaScript;
 using Nct.Browser.Core.Lexbor;
 using Nct.Browser.Core.Resources;
 using Nct.Browser.Core.Debug;
+using Nct.Browser.Core.Network;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
 
@@ -1317,6 +1318,87 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
         Check(Math.Abs(frag.BorderBox.Width - 40) < 0.6, $"relayout race (iter {iter}): the settled layout carries the intrinsic size, never a revision-pinned stale one");
     }
     Console.WriteLine("Browser relayout-race checks passed");
+}
+
+// ---- 33. Private-network gate (docs/private-network-access-plan.md).
+// The classifier and the rule are pure (resolver injected); the
+// integration arm runs the real checked transport with the gate in
+// scope, proving a denied hop is never sent and a permitted
+// loopback hop connects through the pinned address set.
+{
+    Check(AddressClassifier.Classify(IPAddress.Parse("127.0.0.1")) == NetworkAddressClass.Loopback
+        && AddressClassifier.Classify(IPAddress.Parse("127.53.0.1")) == NetworkAddressClass.Loopback,
+        "private gate: 127/8 is loopback");
+    Check(AddressClassifier.Classify(IPAddress.Parse("10.0.0.5")) == NetworkAddressClass.Private
+        && AddressClassifier.Classify(IPAddress.Parse("172.16.0.1")) == NetworkAddressClass.Private
+        && AddressClassifier.Classify(IPAddress.Parse("172.31.255.255")) == NetworkAddressClass.Private
+        && AddressClassifier.Classify(IPAddress.Parse("192.168.1.1")) == NetworkAddressClass.Private,
+        "private gate: RFC 1918 ranges are private");
+    Check(AddressClassifier.Classify(IPAddress.Parse("172.15.0.1")) == NetworkAddressClass.Public
+        && AddressClassifier.Classify(IPAddress.Parse("172.32.0.1")) == NetworkAddressClass.Public,
+        "private gate: 172.16/12 boundaries are exact");
+    Check(AddressClassifier.Classify(IPAddress.Parse("169.254.169.254")) == NetworkAddressClass.LinkLocal,
+        "private gate: link-local includes the cloud metadata address");
+    Check(AddressClassifier.Classify(IPAddress.Parse("0.0.0.0")) == NetworkAddressClass.ThisNetwork
+        && AddressClassifier.Classify(IPAddress.Parse("8.8.8.8")) == NetworkAddressClass.Public
+        && AddressClassifier.Classify(IPAddress.Parse("93.184.216.34")) == NetworkAddressClass.Public,
+        "private gate: this-network and public classify");
+    Check(AddressClassifier.Classify(IPAddress.Parse("::1")) == NetworkAddressClass.Loopback
+        && AddressClassifier.Classify(IPAddress.Parse("fe80::1")) == NetworkAddressClass.LinkLocal
+        && AddressClassifier.Classify(IPAddress.Parse("fd00::1")) == NetworkAddressClass.Private
+        && AddressClassifier.Classify(IPAddress.Parse("::ffff:127.0.0.1")) == NetworkAddressClass.Loopback,
+        "private gate: IPv6 classes, and IPv4-mapped IPv6 classifies as the mapped address");
+    Check(AddressClassifier.ClassifySet([IPAddress.Parse("8.8.8.8"), IPAddress.Parse("192.168.0.1")]) == NetworkAddressClass.Private,
+        "private gate: a mixed answer set classifies by its most private address (fail closed)");
+
+    // The rule, with an injected resolver: names map to fixed sets.
+    var table = new Dictionary<string, IPAddress[]>
+    {
+        ["pub.test"] = [IPAddress.Parse("93.184.216.34")],
+        ["lan.test"] = [IPAddress.Parse("192.168.1.20")],
+        ["meta.test"] = [IPAddress.Parse("169.254.169.254")],
+    };
+    Task<IPAddress[]> FakeResolve(string host, CancellationToken ct) =>
+        Task.FromResult(IPAddress.TryParse(host, out var literal) ? [literal]
+            : table.TryGetValue(host, out var set) ? set : [IPAddress.Parse("93.184.216.34")]);
+    var publicGate = PrivateNetworkGate.ForPage(new Uri("http://pub.test/"), FakeResolve, allowPrivateOverride: false);
+    Check(await ThrowsAsync<UnauthorizedAccessException>(publicGate(new Uri("http://lan.test/"), default)),
+        "private gate: a public page may not request a private target");
+    Check(await ThrowsAsync<UnauthorizedAccessException>(publicGate(new Uri("http://meta.test/"), default)),
+        "private gate: a public page may not request a link-local target");
+    Check((await publicGate(new Uri("http://pub.test/"), default)).Length == 1,
+        "private gate: a public page may request a public target (and the vetted set is returned for pinning)");
+    var loopbackGate = PrivateNetworkGate.ForPage(new Uri("http://127.0.0.1:9000/"), FakeResolve, allowPrivateOverride: false);
+    Check((await loopbackGate(new Uri("http://lan.test/"), default)).Length == 1,
+        "private gate: a loopback page may request a private target (home-lab use)");
+    var overrideGate = PrivateNetworkGate.ForPage(new Uri("http://pub.test/"), FakeResolve, allowPrivateOverride: true);
+    Check((await overrideGate(new Uri("http://lan.test/"), default)).Length == 1,
+        "private gate: the explicit override disables the denial (pinning still applies)");
+
+    // Integration: the real transport, gate in scope.
+    using var pServer = new MiniHttpServer(path => path switch
+    {
+        "/data" => (200, "Content-Type: text/plain", "p-data"),
+        _ => (200, "Content-Type: text/html", "<title>p</title>"),
+    });
+    var gateTransport = new PageFetcher();
+    var deniedGate = PrivateNetworkGate.ForPage(new Uri("http://pub.test/"), FakeResolve, allowPrivateOverride: false);
+    using (PageFetcher.BeginAddressGate(deniedGate))
+    {
+        Check(await ThrowsAsync<UnauthorizedAccessException>(gateTransport.FetchCheckedAsync(new Uri($"http://127.0.0.1:{pServer.Port}/data"), _ => { })),
+            "private gate: a public page's loopback request is denied by the composed gate");
+    }
+    Check(pServer.Requests.Count == 0, "private gate: the denied request was never sent");
+    var localGate = PrivateNetworkGate.ForPage(new Uri($"http://127.0.0.1:{pServer.Port}/"), allowPrivateOverride: false);
+    using (PageFetcher.BeginAddressGate(localGate))
+    {
+        var okPage = await gateTransport.FetchCheckedAsync(new Uri($"http://127.0.0.1:{pServer.Port}/data"), _ => { });
+        Check(okPage.StatusCode == 200 && Encoding.UTF8.GetString(okPage.Bytes) == "p-data",
+            "private gate: a loopback page's loopback request connects through the pinned set");
+        var byName = await gateTransport.FetchCheckedAsync(new Uri($"http://localhost:{pServer.Port}/data"), _ => { });
+        Check(byName.StatusCode == 200, "private gate: a name target (localhost) resolves once, is vetted, and connects pinned");
+    }
+    Console.WriteLine("Browser private-network gate checks passed");
 }
 
 Console.WriteLine("Browser page-context checks passed");
