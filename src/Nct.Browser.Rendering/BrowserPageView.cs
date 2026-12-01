@@ -138,6 +138,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             CollectSvgRoots(context);
             Publish(context);
             LastNavigationError = null;
+            // The published page's scripts run here, in the pipeline,
+            // so EVERY navigation (shell, form submission, location)
+            // executes them exactly once in the page's own context.
+            // Script failures are diagnostics, never navigation failures.
+            try { await RunScriptsAsync(context.Token); }
+            catch (Exception ex) { BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
             return result.Diagnostics;
         }
         catch (Exception ex)
@@ -170,6 +176,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             CollectSvgRoots(context);
             Publish(context);
             LastNavigationError = null;
+            // The published page's scripts run here, in the pipeline,
+            // so EVERY navigation (shell, form submission, location)
+            // executes them exactly once in the page's own context.
+            // Script failures are diagnostics, never navigation failures.
+            try { await RunScriptsAsync(context.Token); }
+            catch (Exception ex) { BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
             return result.Diagnostics;
         }
         catch (Exception ex)
@@ -300,12 +312,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context?.Document is not { } document) return null;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == sourceNodeId);
         if (node is null) return null;
-        if (!context.Controls.TryGetValue(sourceNodeId, out var state))
-        {
-            state = new ControlState { NodeId = sourceNodeId, Kind = kind };
-            InitializeState(context, state, document, node);
-            context.Controls[sourceNodeId] = state;
-        }
+        var state = GetOrCreateControlState(context, document, node, kind);
         state.FontSize = fontSize;
         state.Face = face;
         double textHeight = measurer.Measure("Ag", fontSize, face).Size.Height;
@@ -375,6 +382,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// initial values at creation, and the defaults a form reset
     /// restores. Custom validity and the chosen file survive a reset
     /// only where a browser keeps them — the file does not.</summary>
+    /// <summary>The one state-creation path: an existing state is
+    /// reused; a missing one is created and initialized from the
+    /// element's attributes and content.</summary>
+    private static ControlState GetOrCreateControlState(PageContext context, BrowserDocument document, BrowserDocument.Node node, ControlKind kind)
+    {
+        if (context.Controls.TryGetValue(node.Id, out var state)) return state;
+        state = new ControlState { NodeId = node.Id, Kind = kind };
+        InitializeState(context, state, document, node);
+        context.Controls[node.Id] = state;
+        return state;
+    }
+
     private static void InitializeState(PageContext context, ControlState state, BrowserDocument document, BrowserDocument.Node node)
     {
         var kind = state.Kind;
@@ -947,6 +966,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var diagnostics = new List<string>();
         var context = current;
         if (context?.Document is not { } document) return diagnostics;
+        if (context.ScriptsRun) return ScriptDiagnostics;
+        context.ScriptsRun = true;
         if (!JavaScriptCoreEngine.IsAvailable)
         {
             diagnostics.Add("JavaScriptCore is not present in this build; scripts skipped.");
@@ -1022,7 +1043,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies);
         return context.JsEngine;
     }
 
@@ -1064,8 +1085,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var result = new List<(BrowserDocument.Node, ControlState)>();
         if (context.Document is not { } document) return result;
         foreach (var node in document.Descendants(document.DocumentNode))
-            if (context.Controls.TryGetValue(node.Id, out var state) && FormOf(context, node) is { } owner && owner.Id == form.Id)
+        {
+            // Submission and validation must see every control, even
+            // one no layout has classified yet (a script can submit a
+            // form before the first paint): create missing states from
+            // the shared classification rather than skipping them.
+            if (!context.Controls.TryGetValue(node.Id, out var state))
+            {
+                if (BoxGeneration.ClassifyControlNode(node) is not { } kind) continue;
+                state = GetOrCreateControlState(context, document, node, kind);
+            }
+            if (FormOf(context, node) is { } owner && owner.Id == form.Id)
                 result.Add((node, state));
+        }
         return result;
     }
 
@@ -1389,6 +1421,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// capability grant and per-redirect policy apply exactly as for
     /// subresources), and completion marshalled onto the context's
     /// engine task queue. A torn-down context never completes.</summary>
+    /// <summary>Script-initiated navigation (window.location): resolves
+    /// relative URLs against the context's final URL and starts the
+    /// view's one navigation pipeline. Requests from a context that is
+    /// no longer current or building are ignored, so a torn-down page
+    /// cannot navigate its replacement.</summary>
+    private sealed class PageNavigationBridge(BrowserPageView view, PageContext context) : INavigationBridge
+    {
+        public string? CurrentUrl => context.Uri?.ToString();
+
+        public void Navigate(string url)
+        {
+            if (!ReferenceEquals(view.current, context) && !ReferenceEquals(view.building, context)) return;
+            if (context.Uri is null || !Uri.TryCreate(context.Uri, url, out var target)) return;
+            var navigation = view.NavigateAsync(target);
+            _ = navigation.ContinueWith(t =>
+            {
+                if (t.Exception is { } ex) BrowserDebugLog.Log("location", $"navigation to {target} failed: {ex.GetBaseException().Message}");
+            }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+    }
+
     private sealed class PageNetworkBridge(BrowserPageView view, PageContext context) : IPageNetworkBridge
     {
         public void Fetch(string url, Action<PageFetchResult?, PageFetchFailure?> completion)

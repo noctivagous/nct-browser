@@ -118,6 +118,10 @@ __declspec(dllexport) int nct_parse_html(const unsigned char *data, size_t lengt
     if (data == NULL || on_event == NULL || on_attr == NULL) return 1;
     lxb_html_document_t *document = lxb_html_document_create();
     if (document == NULL) return 1;
+    /* NCT always runs scripts: with scripting enabled the tokenizer
+     * treats <noscript> contents as inert text, per the HTML parsing
+     * rules, instead of live elements. */
+    lxb_dom_document_scripting_set(lxb_dom_interface_document(document), true);
     lxb_status_t status = lxb_html_document_parse(document, data, length);
     if (status != LXB_STATUS_OK) {
         lxb_html_document_destroy(document);
@@ -142,6 +146,7 @@ __declspec(dllexport) int nct_parse_fragment(const unsigned char *data, size_t l
     if (data == NULL || context_tag == NULL || on_event == NULL || on_attr == NULL) return 1;
     lxb_html_document_t *document = lxb_html_document_create();
     if (document == NULL) return 1;
+    lxb_dom_document_scripting_set(lxb_dom_interface_document(document), true);
     lxb_dom_element_t *context = lxb_dom_document_create_element(
         lxb_dom_interface_document(document),
         (const lxb_char_t *) context_tag, strlen(context_tag), NULL);

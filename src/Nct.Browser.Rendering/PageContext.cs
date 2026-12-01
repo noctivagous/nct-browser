@@ -87,6 +87,10 @@ public sealed class PageContext : IDisposable
     /// stylesheet or image collection for this context completes, so
     /// a layout snapshot can name the resource state it was built
     /// from (part of PageSnapshot's input identity).</summary>
+    /// <summary>True once this context's scripts have run (the pipeline
+    /// runs them at publication; RunScriptsAsync is a no-op afterwards).</summary>
+    public bool ScriptsRun { get; set; }
+
     internal int StyleRevision { get; set; }
     internal int ImageRevision { get; set; }
 

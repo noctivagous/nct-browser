@@ -78,6 +78,35 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callPrepend = CallPrepend;
     private static readonly GetPropertyCallback getLang = GetLang;
     private static readonly SetPropertyCallback setLang = SetLang;
+    private static readonly GetPropertyCallback getNavigatorCookieEnabled = GetNavigatorCookieEnabled;
+    private static readonly GetPropertyCallback getDocumentCookie = GetDocumentCookie;
+    private static readonly SetPropertyCallback setDocumentCookie = SetDocumentCookie;
+
+    private static IntPtr GetNavigatorCookieEnabled(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, BindingsOfObject(obj)?.cookies is not null);
+    }
+
+    private static IntPtr GetDocumentCookie(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = TargetOf(obj)?.Bindings;
+        if (bindings?.cookies is { } jar && bindings.navigation?.CurrentUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return MakeString(ctx, jar.GetDocumentCookie(uri));
+        return MakeString(ctx, "");
+    }
+
+    private static bool SetDocumentCookie(IntPtr ctx, IntPtr obj, IntPtr name, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = TargetOf(obj)?.Bindings;
+        if (bindings?.cookies is { } jar && bindings.navigation?.CurrentUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && ToManagedString(ctx, value) is { } cookie)
+            jar.SetDocumentCookie(uri, cookie);
+        return true;
+    }
+
     private static readonly GetPropertyCallback getNavigatorLanguage = GetNavigatorLanguage;
     private static readonly GetPropertyCallback getNavigatorLanguages = GetNavigatorLanguages;
     private static readonly GetPropertyCallback getValue = GetValue;
@@ -122,11 +151,17 @@ internal sealed class DomBindings : IDisposable
     private IntPtr abortControllerClass;
     private IntPtr abortSignalClass;
     private readonly IPageNetworkBridge? network;
+    private readonly INavigationBridge? navigation;
+    private readonly CookieJar? cookies;
+    private IntPtr locationClass;
+    private IntPtr performanceClass;
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    private readonly double timeOriginMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private readonly List<AbortSignalState> abortSignals = [];
     private readonly List<FetchCall> fetchCalls = [];
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null)
     {
         this.context = context;
         this.document = document;
@@ -134,6 +169,8 @@ internal sealed class DomBindings : IDisposable
         this.controls = controls;
         this.layout = layout;
         this.network = network;
+        this.navigation = navigation;
+        this.cookies = cookies;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
@@ -148,9 +185,10 @@ internal sealed class DomBindings : IDisposable
         navigatorClass = CreateClass("NctNavigator",
         [
             ("language", getNavigatorLanguage, null, 2),
-            ("languages", getNavigatorLanguages, null, 2)
+            ("languages", getNavigatorLanguages, null, 2),
+            ("cookieEnabled", getNavigatorCookieEnabled, null, 2)
         ], []);
-        var navigatorObject = JSObjectMake(context, navigatorClass, IntPtr.Zero);
+        var navigatorObject = JSObjectMake(context, navigatorClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
         var navName = JSStringCreateWithUTF8CString("navigator");
         JSObjectSetProperty(context, global, navName, navigatorObject, 0, out _);
         JSStringRelease(navName);
@@ -166,6 +204,7 @@ internal sealed class DomBindings : IDisposable
         queueMicrotaskFunction = CreateQueueMicrotaskFunction();
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
+        InstallPerformanceAndLocation();
     }
 
     private void SetGlobal(string name, IntPtr value)
@@ -231,6 +270,7 @@ internal sealed class DomBindings : IDisposable
             "clearTimeout" or "clearInterval" => bindings.StopTimer(ctx, args),
             "AbortSignal.abort" => bindings.AbortSignalStatic(ctx, args),
             "AbortSignal.timeout" => bindings.AbortSignalTimeout(ctx, args),
+            "performanceNow" => JSValueMakeNumber(ctx, bindings.clock.Elapsed.TotalMilliseconds),
             "fetch" => bindings.StartFetch(ctx, args),
             "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
             "responseText" => bindings.ResponseText(ctx, host),
@@ -354,6 +394,138 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callSignalAddEventListener = CallSignalAddEventListener;
     private static readonly CallAsFunctionCallback callSignalRemoveEventListener = CallSignalRemoveEventListener;
     private static readonly CallAsFunctionCallback callThrowIfAborted = CallThrowIfAborted;
+
+    // ---- performance and location ------------------------------------------
+    //
+    // performance is a plain object: now() reads the bindings' monotonic
+    // clock (a Stopwatch started at construction) and timeOrigin is the
+    // construction instant. location exists only with a navigation
+    // bridge: its parts are computed from the bridge's current URL, and
+    // setting href / assign / replace / reload asks the bridge to
+    // navigate (the script keeps running; the document is replaced
+    // when the navigation publishes).
+
+    private static readonly GetPropertyCallback getLocationHref = GetLocationHref;
+    private static readonly SetPropertyCallback setLocationHref = SetLocationHref;
+    private static readonly GetPropertyCallback getLocationProtocol = GetLocationProtocol;
+    private static readonly GetPropertyCallback getLocationHost = GetLocationHost;
+    private static readonly GetPropertyCallback getLocationHostname = GetLocationHostname;
+    private static readonly GetPropertyCallback getLocationPort = GetLocationPort;
+    private static readonly GetPropertyCallback getLocationPathname = GetLocationPathname;
+    private static readonly GetPropertyCallback getLocationSearch = GetLocationSearch;
+    private static readonly GetPropertyCallback getLocationHash = GetLocationHash;
+    private static readonly GetPropertyCallback getLocationOrigin = GetLocationOrigin;
+    private static readonly CallAsFunctionCallback callLocationAssign = CallLocationAssign;
+    private static readonly CallAsFunctionCallback callLocationReplace = CallLocationReplace;
+    private static readonly CallAsFunctionCallback callLocationReload = CallLocationReload;
+    private static readonly CallAsFunctionCallback callLocationToString = CallLocationToString;
+
+    private void InstallPerformanceAndLocation()
+    {
+        performanceClass = CreateClass("NctPerformance", [], []);
+        var performance = JSObjectMake(context, performanceClass, IntPtr.Zero);
+        SetProp(performance, "now", MakeHostFunction("performanceNow"));
+        SetProp(performance, "timeOrigin", JSValueMakeNumber(context, timeOriginMs));
+        SetGlobal("performance", performance);
+
+        if (navigation is null) return;
+        locationClass = CreateClass("NctLocation",
+        [
+            ("href", getLocationHref, setLocationHref, 0),
+            ("protocol", getLocationProtocol, null, 2),
+            ("host", getLocationHost, null, 2),
+            ("hostname", getLocationHostname, null, 2),
+            ("port", getLocationPort, null, 2),
+            ("pathname", getLocationPathname, null, 2),
+            ("search", getLocationSearch, null, 2),
+            ("hash", getLocationHash, null, 2),
+            ("origin", getLocationOrigin, null, 2)
+        ],
+        [
+            ("assign", callLocationAssign, 0),
+            ("replace", callLocationReplace, 0),
+            ("reload", callLocationReload, 0),
+            ("toString", callLocationToString, 0)
+        ]);
+        var location = JSObjectMake(context, locationClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        SetGlobal("location", location);
+    }
+
+    private static DomBindings? BindingsOfObject(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : ((BindingsHolder)GCHandle.FromIntPtr(priv).Target!).Bindings;
+    }
+
+    private static Uri? LocationUri(IntPtr obj) =>
+        BindingsOfObject(obj)?.navigation?.CurrentUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri : null;
+
+    private static IntPtr GetLocationHref(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, BindingsOfObject(obj)?.navigation?.CurrentUrl ?? "about:blank");
+    }
+
+    private static bool SetLocationHref(IntPtr ctx, IntPtr obj, IntPtr name, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(obj)?.navigation is { } nav && ToManagedString(ctx, value) is { } url) nav.Navigate(url);
+        return true;
+    }
+
+    private static IntPtr LocationPart(IntPtr ctx, IntPtr obj, out IntPtr exception, Func<Uri, string> part)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, LocationUri(obj) is { } uri ? part(uri) : "");
+    }
+
+    private static IntPtr GetLocationProtocol(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception) =>
+        LocationPart(ctx, obj, out exception, uri => uri.Scheme + ":");
+
+    private static IntPtr GetLocationHost(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception) =>
+        LocationPart(ctx, obj, out exception, uri => uri.Authority);
+
+    private static IntPtr GetLocationHostname(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception) =>
+        LocationPart(ctx, obj, out exception, uri => uri.Host);
+
+    private static IntPtr GetLocationPort(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception) =>
+        LocationPart(ctx, obj, out exception, uri => uri.IsDefaultPort ? "" : uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+    private static IntPtr GetLocationPathname(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception) =>
+        LocationPart(ctx, obj, out exception, uri => uri.AbsolutePath);
+
+    private static IntPtr GetLocationSearch(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception) =>
+        LocationPart(ctx, obj, out exception, uri => uri.Query);
+
+    private static IntPtr GetLocationHash(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception) =>
+        LocationPart(ctx, obj, out exception, uri => uri.Fragment);
+
+    private static IntPtr GetLocationOrigin(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception) =>
+        LocationPart(ctx, obj, out exception, uri => uri.Scheme is "http" or "https" ? $"{uri.Scheme}://{uri.Authority}" : "null");
+
+    private static IntPtr CallLocationAssign(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var argv = ReadArgs(arguments, (int)count);
+        if (BindingsOfObject(thisObject)?.navigation is { } nav && argv.Length > 0 && ToManagedString(ctx, argv[0]) is { } url) nav.Navigate(url);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallLocationReplace(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception) =>
+        CallLocationAssign(ctx, function, thisObject, count, arguments, out exception);
+
+    private static IntPtr CallLocationReload(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject)?.navigation is { } nav && nav.CurrentUrl is { } url) nav.Navigate(url);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallLocationToString(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, BindingsOfObject(thisObject)?.navigation?.CurrentUrl ?? "about:blank");
+    }
 
     private void InstallAbortAndFetch()
     {
@@ -1500,7 +1672,8 @@ internal sealed class DomBindings : IDisposable
     [
         ("documentElement", getDocumentElement, null, 2),
         ("body", getBody, null, 2),
-        ("activeElement", getActiveElement, null, 2)
+        ("activeElement", getActiveElement, null, 2),
+        ("cookie", getDocumentCookie, setDocumentCookie, 0)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] DocumentFunctions() =>
@@ -1913,6 +2086,8 @@ internal sealed class DomBindings : IDisposable
         if (eventClass != IntPtr.Zero) JSClassRelease(eventClass);
         if (abortControllerClass != IntPtr.Zero) JSClassRelease(abortControllerClass);
         if (abortSignalClass != IntPtr.Zero) JSClassRelease(abortSignalClass);
+        if (locationClass != IntPtr.Zero) JSClassRelease(locationClass);
+        if (performanceClass != IntPtr.Zero) JSClassRelease(performanceClass);
         // GCHandles are freed by OnFinalize as wrappers are collected after
         // the unprotect above; freeing them here too would double-free.
         foreach (var ptr in allocations) Marshal.FreeHGlobal(ptr);

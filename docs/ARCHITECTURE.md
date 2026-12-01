@@ -693,6 +693,64 @@ transport's defaults; cancellation is the context token, which
 every checked fetch observes. Those limits are a known gap for
 untrusted content, recorded here rather than silently absent.
 
+## First flight (2026-12-01)
+
+The Google-search scenario in plans/browser-first-flight.md ran end
+to end on the rig, and the blockers it exposed were fixed as generic
+features, each with a regression check (Browser.Checks section 25):
+
+- **<noscript> under scripting.** The lexbor shim now sets the
+  parser's scripting flag, so noscript contents parse as inert text
+  (the HTML rule for a scripting browser), and the UA sheet hides
+  the element. Before this, a noscript <style> could hide a whole
+  page and its fallback text rendered as content.
+- **window.location and performance.** location (href get/set,
+  assign, replace, reload, the URL parts) navigates through an
+  INavigationBridge the view implements per context - relative URLs
+  resolve against the page's final URL and a superseded context
+  cannot navigate its replacement. performance.now() reads a
+  monotonic clock; timeOrigin is the bindings' creation instant.
+- **Scripts run in the navigation pipeline.** Publication now runs
+  the page's scripts itself, exactly once per context (a ScriptsRun
+  flag makes the public RunScriptsAsync a no-op afterwards). Before
+  this, script execution was the caller's job: shell and CLI
+  navigations ran scripts, but form submissions and location
+  navigations silently skipped them - the live search page's
+  scripts never ran until this was fixed.
+- **Cookies (first slice).** A per-fetcher CookieJar over .NET's
+  CookieContainer is wired into both HTTP handlers, so Set-Cookie
+  responses persist for the session and matching cookies are sent;
+  document.cookie reads/writes the same jar (HttpOnly hidden from
+  script) and navigator.cookieEnabled reports it. The jar is
+  in-memory only: persistence across launches is not implemented.
+  This unblocked Google's enable-JS handshake, whose script sets a
+  cookie and navigates to the sei-stamped search URL itself.
+- **Submission without layout.** FormControls now creates missing
+  control states from the engine's shared classification
+  (BoxGeneration.ClassifyControlNode) instead of only seeing
+  controls a layout already classified - a script submitting a form
+  before the first paint no longer sends an empty data set.
+- **The debug /click mirrors a shell tap**: an unprevented click on
+  a link follows it through the shell's navigation delegate.
+
+Live outcome, stated plainly: the homepage displays (the classic
+form page Google serves this user agent; Chrome's UA is served a
+different, script-built page - a server-response difference, not a
+rendering one), the search field focuses and edits, and both Enter
+and the search button submit standards-correct GET URLs. The
+results chain then completes the enable-JS handshake and Google
+answers with its "unusual traffic" sorry page, which renders
+correctly; in this controlled session Google does not serve result
+content to the automated client. That is a server gate, recorded
+as the scenario's live result rather than a browser pass.
+
+Top rendering gaps the flight observed on the homepage (recorded,
+not fixed - neither blocked the scenario): CSS var() is not
+resolved (computed colors can be literal var() strings), and
+selectors with pseudo-classes or pseudo-elements (:hover,
+:first-child, :not(...), :before) are dropped wholesale by the
+selector parser, which removes many real-world rules.
+
 ## Rendering status
 
 Qualified, as of 2026-11-30: the block, inline, flex, grid, table,

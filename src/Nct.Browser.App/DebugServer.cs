@@ -153,7 +153,18 @@ public static class DebugServer
                     var x = double.Parse(request.QueryString["x"] ?? "0");
                     var y = double.Parse(request.QueryString["y"] ?? "0");
                     var prevented = await OnUiAsync(() => DebugBridge.Current.View?.DispatchClick(x, y) ?? false);
-                    await WriteJsonAsync(context, new { ok = true, defaultPrevented = prevented });
+                    // Mirror the shell's tap: an unprevented click on a
+                    // link navigates (through the shell's delegate, so
+                    // history and status stay consistent).
+                    string? followedLink = null;
+                    if (!prevented && DebugBridge.Current.View is { } clickView && DebugBridge.Current.Navigate is { } clickNavigate)
+                    {
+                        followedLink = await OnUiAsync(() => clickView.HitTestLink(x, y));
+                        if (followedLink is not null && Uri.TryCreate(followedLink, UriKind.Absolute, out var linkUri))
+                            await OnUiAsync(() => { _ = clickNavigate(linkUri); return true; });
+                        else followedLink = null;
+                    }
+                    await WriteJsonAsync(context, new { ok = true, defaultPrevented = prevented, followedLink });
                     break;
                 case "/controls":
                     var controlsJson = await OnUiAsync(() => DebugInfo.ControlsJson(DebugBridge.Current.View));

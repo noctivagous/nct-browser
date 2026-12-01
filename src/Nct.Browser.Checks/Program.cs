@@ -954,6 +954,69 @@ if (JavaScriptCoreEngine.IsAvailable)
 }
 Console.WriteLine("Browser preflight checks passed");
 
+
+// 25. First flight: performance.now, window.location (bridge-driven
+// navigation, relative resolution), and <noscript> under scripting
+// (lexbor parses its contents as inert text; the UA sheet hides the
+// element; a style inside it must not reach the cascade).
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var navView = new BrowserPageView(new BrowserSession(new FakeParser(), new NavStubFetcher()), pageCapabilities: networkGrant);
+    await navView.NavigateAsync(new Uri("https://nav.test/start?x=1"));
+    Check(navView.Evaluate("typeof performance.now()") as string == "number", "flight: performance.now exists");
+    var now1 = (double)navView.Evaluate("performance.now()");
+    var now2 = (double)navView.Evaluate("performance.now()");
+    Check(now1 >= 0 && now2 >= now1, "flight: performance.now is monotonic");
+    Check(navView.Evaluate("location.href") as string == "https://nav.test/start?x=1", "flight: location.href reads the final URL");
+    Check(navView.Evaluate("location.pathname + location.search") as string == "/start?x=1", "flight: location parts");
+    Check(navView.Evaluate("location.protocol + '//' + location.host") as string == "https://nav.test", "flight: location protocol and host");
+    navView.Evaluate("location.assign('https://nav.test/two')");
+    for (int i = 0; i < 40 && navView.CurrentUri?.ToString() != "https://nav.test/two"; i++) await Task.Delay(10);
+    Check(navView.CurrentUri?.ToString() == "https://nav.test/two", "flight: location.assign navigates");
+    navView.Evaluate("location.href = '/three'");
+    for (int i = 0; i < 40 && navView.CurrentUri?.ToString() != "https://nav.test/three"; i++) await Task.Delay(10);
+    Check(navView.CurrentUri?.ToString() == "https://nav.test/three", "flight: relative location.href resolves against the page URL");
+    Console.WriteLine("flight location/performance checks passed");
+    // Non-ASCII form data is UTF-8 percent-encoded (flight section 3).
+    var encFetcher = new RecordingFetcher();
+    using var encView = new BrowserPageView(new BrowserSession(new FakeParser(), encFetcher), encFetcher, networkGrant);
+    await encView.LoadBytesAsync(Encoding.UTF8.GetBytes("form:https://example.test/s\nninput:q:café ☕\nnsubmit:go:Go\nendform"));
+    encView.Evaluate("document.querySelector('form').requestSubmit()");
+    if (encView.LastSubmissionTask is { } encSubmission) await encSubmission;
+    Check(encFetcher.Requests.Any(r => r.Url.Contains("q=caf%C3%A9+%E2%98%95")), "flight: non-ASCII query is UTF-8 percent-encoded");
+
+    // Cookies (G12): the fetcher's jar backs document.cookie; scripts
+    // set and read their own cookies, HttpOnly stays invisible to
+    // script but present on the wire header.
+    navView.Evaluate("document.cookie = 'nct=1; path=/'");
+    Check(navView.Evaluate("document.cookie") as string == "nct=1", "flight: document.cookie round trip");
+    Check(navView.Evaluate("navigator.cookieEnabled") as bool? == true, "flight: navigator.cookieEnabled");
+    var navFetcher = new NavStubFetcher();
+    Check(navFetcher.Cookies is not null, "flight: the fetcher owns a cookie jar");
+    navFetcher.Cookies.SetCookies(new Uri("https://nav.test/"), "secret=abc; HttpOnly");
+    Check(navFetcher.Cookies.GetCookieHeader(new Uri("https://nav.test/")).Contains("secret=abc"), "flight: HttpOnly cookie is in the wire header");
+    Check(!navFetcher.Cookies.GetDocumentCookie(new Uri("https://nav.test/")).Contains("secret"), "flight: HttpOnly cookie is hidden from document.cookie");
+
+    // A form submission's landing page runs its scripts through the
+    // pipeline alone - no explicit RunScriptsAsync call.
+    using var formScriptView = new BrowserPageView(new BrowserSession(new FakeParser(), new FormScriptFetcher()), pageCapabilities: networkGrant);
+    await formScriptView.NavigateAsync(new Uri("https://fs.test/form"));
+    formScriptView.Evaluate("document.querySelector('form').requestSubmit()");
+    if (formScriptView.LastSubmissionTask is { } submission) await submission;
+    Check(formScriptView.Document is not null && FlightCheckHelpers.TextOfDoc(formScriptView.Document).Contains("script ran"), "flight: the landing page's script ran via the pipeline");
+
+}
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var nsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new NavStubFetcher()), pageCapabilities: networkGrant);
+    await nsView.LoadBytesAsync(Encoding.UTF8.GetBytes("<html><body><noscript><style>p{display:none}</style><p>inside noscript</p></noscript><p id=\"real\">real content</p></body></html>"));
+    var nsLayout = nsView.Relayout(400, 300);
+    Check(nsLayout is not null && nsLayout.Fragments.Any(f => f.Text == "real"), "flight: content after noscript renders (its style stayed inert)");
+    Check(nsLayout is not null && !nsLayout.Fragments.Any(f => f.Text == "inside"), "flight: noscript content does not render");
+    Check(nsView.Evaluate("document.querySelector('noscript').textContent.includes('display:none')") as bool? == true, "flight: noscript text is preserved as text");
+    Console.WriteLine("flight noscript checks passed");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
@@ -1371,5 +1434,37 @@ sealed class GatedImageFetcher : PageFetcher
         // has no SkiaSharp reference of its own to generate one.
         var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
         return new FetchedPage(uri, 200, "image/png", null, png);
+    }
+}
+
+/// <summary>Answers every navigation with a one-line FakeParser page.</summary>
+internal sealed class NavStubFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+}
+
+/// <summary>All text under a document, space-joined (check helper).</summary>
+internal static class FlightCheckHelpers
+{
+    public static string TextOfDoc(Nct.Layout.Browser.BrowserDocument document) =>
+        string.Join(" ", document.Descendants(document.DocumentNode)
+            .Where(n => n.Kind == Nct.Layout.Browser.BrowserNodeKind.Text)
+            .Select(n => n.Text));
+}
+
+/// <summary>The form page over the plain path; the submission (checked
+/// path) lands on a page whose script rewrites its paragraph.</summary>
+internal sealed class FormScriptFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes("form:https://fs.test/land\nninput:q:v\nnsubmit:go:Go\nendform")));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes("text:before\nscript:document.querySelector('p').textContent = 'script ran'")));
     }
 }

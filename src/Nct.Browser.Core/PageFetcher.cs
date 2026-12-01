@@ -7,17 +7,23 @@ public sealed record FetchedPage(Uri FinalUri, int StatusCode, string? ContentTy
 /// <summary>Fetches pages as raw bytes. Decoding is the parser's job; the fetcher never interprets the body.</summary>
 public class PageFetcher : IResourceFetcher
 {
-    private static readonly HttpClient Shared = CreateClient();
-    private static readonly HttpClient NoRedirect = CreateClient(false);
     private readonly HttpClient client;
     private readonly HttpClient? checkedClient;
-    public PageFetcher() { client = Shared; checkedClient = NoRedirect; }
+
+    /// <summary>The session's cookie store. The default constructor wires
+    /// it into both HTTP handlers, so stored cookies are sent and
+    /// Set-Cookie responses are kept for the fetcher's lifetime. With
+    /// injected clients the jar still backs document.cookie, but the
+    /// clients' own handlers decide the wire behaviour.</summary>
+    public CookieJar Cookies { get; } = new();
+
+    public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateClient(false, Cookies); }
     public PageFetcher(HttpClient client) => this.client = client;
     /// <summary>The checked client must use a handler with automatic redirects disabled.</summary>
     public PageFetcher(HttpClient client, HttpClient checkedClient) { this.client = client; this.checkedClient = checkedClient; }
-    private static HttpClient CreateClient(bool allowRedirect = true)
+    private static HttpClient CreateClient(bool allowRedirect, CookieJar cookies)
     {
-        var client = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, AllowAutoRedirect = allowRedirect });
+        var client = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, AllowAutoRedirect = allowRedirect, CookieContainer = cookies.Container, UseCookies = true });
         client.DefaultRequestHeaders.UserAgent.ParseAdd("NctBrowser/0.1");
         return client;
     }
