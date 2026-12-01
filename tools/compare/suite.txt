@@ -1,0 +1,22 @@
+# Conformance suite manifest: one page per line, "<mode> <page>".
+# mode "compare"  = box comparison against the DSF-1 reference Chrome (9224)
+# mode "linediff" = line-record comparison (side-by-side Chrome, 9223)
+# Adding a page to the suite is adding a line here. Blank lines and
+# lines starting with # are ignored. run-suite.ps1 runs the manifest.
+compare conformance-tables.html
+compare conformance-margins.html
+compare conformance-inline-block.html
+compare conformance-flex.html
+compare conformance-intrinsic.html
+compare inline-geometry.html
+compare br-lines.html
+compare lh-inherit.html
+compare var-shorthand.html
+compare pseudo-content.html
+compare metrics-fixture.html
+compare text-parity.html
+compare wrap-boundary.html
+compare u3000-wrap.html
+compare bidi.html
+compare hidden-inputs.html
+compare strut-ib.html

@@ -831,7 +831,18 @@ them against Chrome for Testing continuously. They are not claimed
 fully conformant: coverage is established test by test (ParityChecks,
 Browser.Checks, the WPT fixtures under tools/compare), and known
 gaps are recorded where they were diagnosed rather than smoothed
-over.
+over. A reduced-fixture conformance suite (tools/compare/suite.txt,
+five fixtures isolating table sizing, margin collapse, inline/block,
+the flex line and font-sensitive intrinsic sizing, run by
+run-suite.ps1) landed 2026-12-01; its first run named four gaps the
+broader fixtures had not isolated: table-layout: fixed is not
+honoured (columns size as auto, <col> widths ignored), a parent's
+top border does not stop parent/child margin collapse, flex
+align-items: baseline does not align baselines, and intrinsic
+(max-content) measurement mis-measures smaller runs beside a larger
+one. The WPT linediff sweep is manifest-driven
+(tools/compare/testpages/wpt/pages.txt) so new pages join by file
+plus one line.
 
 The same-document box comparison against Chrome on the classic
 Google homepage (2026-12-01) closed the structural divergences it

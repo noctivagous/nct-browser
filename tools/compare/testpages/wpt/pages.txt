@@ -1,0 +1,12 @@
+# WPT linediff manifest: one page per line (paths under testpages/).
+# Adding a WPT page to the sweep is: drop the verbatim test file in
+# this folder and add its line here. run-wpt-lines.ps1 reads this list.
+text-parity.html
+wpt/trailing-ideographic-space-001.html
+wpt/hanging-whitespace-004.html
+wpt/white-space-normal-011.html
+wpt/break-spaces-001.html
+wpt/break-spaces-002.html
+wpt/pre-wrap-001.html
+wpt/word-break-break-all-001.html
+wpt/line-break-anywhere-001.html

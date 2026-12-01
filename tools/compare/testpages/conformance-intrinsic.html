@@ -1,0 +1,30 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>conformance: font-sensitive intrinsic sizing</title>
+<style>
+  body { font-family: Arial; font-size: 16px; margin: 0; }
+  .case { width: 400px; }
+</style></head>
+<body>
+  <!-- i1: max-content in Arial: the full unwrapped line -->
+  <div class="case"><div style="width: max-content;">intrinsic sizing follows the font</div></div>
+  <!-- i2: the same text in Courier New measures wider: max-content is
+       font-sensitive -->
+  <div class="case"><div style="width: max-content; font-family: 'Courier New';">intrinsic sizing follows the font</div></div>
+  <!-- i3: min-content is the longest word, in the element's own font -->
+  <div class="case"><div style="width: min-content;">a considerablylonger word appears</div></div>
+  <!-- i4: min-content in Courier New: the same longest word, wider -->
+  <div class="case"><div style="width: min-content; font-family: 'Courier New';">a considerablylonger word appears</div></div>
+  <!-- i5: fit-content clamps max-content to the given length -->
+  <div class="case"><div style="width: fit-content(150px);">intrinsic sizing follows the font and wraps</div></div>
+  <!-- i6: a float shrink-wraps to its content (fit-content formula) -->
+  <div class="case"><div style="float: left;">floated shrink wrap</div><div style="clear: both;"></div></div>
+  <!-- i7: mixed font sizes: the larger run sets the intrinsic width -->
+  <div class="case"><div style="width: max-content;">small <span style="font-size: 28px;">BIG</span> small</div></div>
+  <!-- i8: an inline-block's intrinsic width feeds the parent's max-content -->
+  <div class="case"><div style="width: max-content;">x<span style="display: inline-block;">inner block</span>y</div></div>
+  <!-- i9: collapsed spaces contribute nothing between words at max-content -->
+  <div class="case"><div style="width: max-content;">one    two     three</div></div>
+  <!-- i10: a percentage-width child does not widen max-content beyond
+       the content it holds -->
+  <div class="case"><div style="width: max-content;"><div style="width: 50%;">half of what?</div></div></div>
+</body></html>

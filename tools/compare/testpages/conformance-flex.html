@@ -1,0 +1,64 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>conformance: flex line</title>
+<style>
+  body { font-family: Arial; font-size: 16px; margin: 0; }
+  .case { display: flex; width: 300px; }
+  .it { height: 20px; }
+</style></head>
+<body>
+  <!-- f1: a row of fixed-size items -->
+  <div class="case">
+    <div class="it" style="width: 50px;">A</div>
+    <div class="it" style="width: 80px;">B</div>
+    <div class="it" style="width: 30px;">C</div>
+  </div>
+  <!-- f2: flex-grow distributes the free space by factor -->
+  <div class="case">
+    <div class="it" style="width: 50px; flex-grow: 1;">A</div>
+    <div class="it" style="width: 50px; flex-grow: 2;">B</div>
+  </div>
+  <!-- f3: flex-shrink shrinks overflowing items by scaled factor -->
+  <div class="case">
+    <div class="it" style="width: 200px; flex-shrink: 1;">A</div>
+    <div class="it" style="width: 200px; flex-shrink: 1;">B</div>
+  </div>
+  <!-- f4: justify-content: space-between -->
+  <div class="case" style="justify-content: space-between;">
+    <div class="it" style="width: 50px;">A</div>
+    <div class="it" style="width: 50px;">B</div>
+    <div class="it" style="width: 50px;">C</div>
+  </div>
+  <!-- f5: align-items: center on a taller line -->
+  <div class="case" style="align-items: center; height: 60px;">
+    <div class="it" style="width: 50px;">A</div>
+    <div class="it" style="width: 50px; height: 40px;">B</div>
+  </div>
+  <!-- f6: flex-wrap puts overflowing items on a second line -->
+  <div class="case" style="flex-wrap: wrap;">
+    <div class="it" style="width: 140px;">A</div>
+    <div class="it" style="width: 140px;">B</div>
+    <div class="it" style="width: 140px;">C</div>
+  </div>
+  <!-- f7: gap separates items and lines -->
+  <div class="case" style="gap: 10px 20px; flex-wrap: wrap;">
+    <div class="it" style="width: 140px;">A</div>
+    <div class="it" style="width: 140px;">B</div>
+    <div class="it" style="width: 140px;">C</div>
+  </div>
+  <!-- f8: baseline alignment across different font sizes -->
+  <div class="case" style="align-items: baseline;">
+    <div class="it" style="width: 80px; font-size: 24px;">Big</div>
+    <div class="it" style="width: 80px; font-size: 12px;">small</div>
+  </div>
+  <!-- f9: column direction stacks items and stretches by default -->
+  <div class="case" style="flex-direction: column;">
+    <div class="it">A</div>
+    <div class="it">B</div>
+  </div>
+  <!-- f10: flex: 1 splits the container equally -->
+  <div class="case">
+    <div class="it" style="flex: 1;">A</div>
+    <div class="it" style="flex: 1;">B</div>
+    <div class="it" style="flex: 1;">C</div>
+  </div>
+</body></html>

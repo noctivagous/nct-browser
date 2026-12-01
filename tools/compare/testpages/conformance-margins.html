@@ -1,0 +1,75 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>conformance: margin collapse</title>
+<style>
+  body { font-family: Arial; font-size: 16px; margin: 0; }
+  .case { width: 300px; }
+  .box { height: 20px; background: #ddd; }
+</style></head>
+<body>
+  <!-- m1: sibling margins collapse: gap is max(30, 20) = 30 -->
+  <div class="case">
+    <div class="box" style="margin-bottom: 30px;">A</div>
+    <div class="box" style="margin-top: 20px;">B</div>
+  </div>
+  <!-- m2: parent/child top margins collapse (no border or padding) -->
+  <div class="case">
+    <div class="box">Before</div>
+    <div style="margin-top: 25px;">
+      <div class="box" style="margin-top: 15px;">Child</div>
+    </div>
+  </div>
+  <!-- m3: a top border on the parent stops the collapse -->
+  <div class="case">
+    <div class="box">Before</div>
+    <div style="margin-top: 25px; border-top: 2px solid black;">
+      <div class="box" style="margin-top: 15px;">Child</div>
+    </div>
+  </div>
+  <!-- m4: top padding on the parent stops the collapse -->
+  <div class="case">
+    <div class="box">Before</div>
+    <div style="margin-top: 25px; padding-top: 5px;">
+      <div class="box" style="margin-top: 15px;">Child</div>
+    </div>
+  </div>
+  <!-- m5: an empty block's own top and bottom margins collapse together,
+       and with the neighbours': chain 20 / (10, 30) / 25 collapses to 30 -->
+  <div class="case">
+    <div class="box" style="margin-bottom: 20px;">A</div>
+    <div style="margin-top: 10px; margin-bottom: 30px;"></div>
+    <div class="box" style="margin-top: 25px;">B</div>
+  </div>
+  <!-- m6: mixed positive and negative sibling margins: 20 + (-10) = 10 -->
+  <div class="case">
+    <div class="box" style="margin-bottom: 20px;">A</div>
+    <div class="box" style="margin-top: -10px;">B</div>
+  </div>
+  <!-- m7: two negative sibling margins: the more negative wins (-30) -->
+  <div class="case">
+    <div class="box" style="margin-bottom: -10px;">A</div>
+    <div class="box" style="margin-top: -30px;">B</div>
+  </div>
+  <!-- m8: a block formatting context (overflow: hidden) keeps the
+       child's margin inside the parent -->
+  <div class="case">
+    <div class="box">Before</div>
+    <div style="margin-top: 25px; overflow: hidden;">
+      <div class="box" style="margin-top: 15px;">Child</div>
+    </div>
+  </div>
+  <!-- m9: parent/child bottom margins collapse when height is auto -->
+  <div class="case">
+    <div style="margin-bottom: 25px;">
+      <div class="box" style="margin-bottom: 15px;">Child</div>
+    </div>
+    <div class="box" style="margin-top: 10px;">After</div>
+  </div>
+  <!-- m10: a fixed-height parent does not collapse its bottom margin
+       with the last child's -->
+  <div class="case">
+    <div style="margin-bottom: 25px; height: 40px;">
+      <div class="box" style="margin-bottom: 15px;">Child</div>
+    </div>
+    <div class="box" style="margin-top: 10px;">After</div>
+  </div>
+</body></html>

@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>conformance: inline and block</title>
+<style>
+  body { font-family: Arial; font-size: 16px; margin: 0; }
+  .case { width: 300px; }
+</style></head>
+<body>
+  <!-- b1: a block box fills the containing block's width -->
+  <div class="case"><div style="height: 20px;">Fill</div></div>
+  <!-- b2: width and height do not apply to a non-replaced inline box -->
+  <div class="case">x<span style="width: 120px; height: 40px;">inline</span>y</div>
+  <!-- b3: an inline-block shrink-wraps its text -->
+  <div class="case">x<span style="display: inline-block;">shrink wrap</span>y</div>
+  <!-- b4: an inline-block's shrink-to-fit is capped by the available width -->
+  <div class="case" style="width: 130px;"><span style="display: inline-block;">word word word word word</span></div>
+  <!-- b5: a block child splits the parent's inline content into
+       anonymous block boxes -->
+  <div class="case">before<div style="height: 20px;">middle</div>after</div>
+  <!-- b6: a block inside an inline splits the inline around it -->
+  <div class="case"><span>one<div style="height: 20px;">block</div>two</span></div>
+  <!-- b7: an inline-block aligns on its baseline beside text -->
+  <div class="case">text<span style="display: inline-block; width: 50px; height: 30px;">IB</span>text</div>
+  <!-- b8: an inline-block with overflow: hidden has no baseline; its
+       bottom margin edge aligns with the line's baseline -->
+  <div class="case">text<span style="display: inline-block; width: 50px; height: 30px; overflow: hidden;">IB</span>text</div>
+  <!-- b9: min-content and max-content widths on block boxes -->
+  <div class="case">
+    <div style="width: max-content;">the longest line wins here</div>
+    <div style="width: min-content;">the longest line wins here</div>
+  </div>
+  <!-- b10: display: none removes the box and its space -->
+  <div class="case">a<span style="display: none;">gone</span>b<div style="display: none; height: 50px;">gone</div>c</div>
+</body></html>

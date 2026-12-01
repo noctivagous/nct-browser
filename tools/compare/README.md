@@ -56,6 +56,76 @@ refuses to compare (exit 2). Only then does it diff the boxes.
   mis-measurement.
 - **NCT box, not in chrome** — we produced a box Chrome does not have.
 
+## Conformance suite
+
+`suite.txt` is the manifest for the reduced-fixture suite: one line
+per page, `<mode> <page>`, where mode is `compare` (box comparison
+against the DSF-1 reference) or `linediff`. The five
+`conformance-*.html` fixtures each isolate one rule area with numbered
+cases — table sizing, margin collapse, inline/block, the flex line,
+and font-sensitive intrinsic sizing — so a failure names the rule,
+not just the page. `run-suite.ps1` runs the whole manifest against
+the live app and prints a per-page pass/fail summary:
+
+```powershell
+powershell -File tools\compare\run-suite.ps1 -Tag conf1
+```
+
+(prerequisites: app launched with the debug token, DSF-1 reference
+Chrome on 9224, testpages server on 8793). Adding coverage is adding
+a fixture (or a case to a fixture) plus one manifest line.
+
+First full run (2026-12-01, DSF-1 reference): 8 of 17 manifest rows
+exit 0. The rows that do not are the already-classified ones
+(metrics-fixture's Times New Roman 8pt line, hidden-inputs' table
+border-spacing cases, strut-ib's control metrics, inline-geometry's
+Chrome-only `svg/path` — the non-emitted-box question) plus four
+findings the new fixtures isolated, recorded here rather than fixed
+under this item:
+
+- **Tables**: `table-layout: fixed` is not honoured — columns size
+  as auto layout and explicit `<col>` widths are ignored (cases t2,
+  t3). Vertical `border-spacing` is under-applied (t6: the case is
+  12px short over two rows). Auto layout, colspan, percentage
+  columns, cell padding/borders, rowspan pass (t1, t4, t5, t7–t10).
+  `tbody`/`tr` boxes are Chrome-only throughout (no NCT box emitted).
+- **Margins**: a top border on the parent does not stop parent/child
+  top-margin collapse (m3: the child's margin collapses through and
+  the parent is 17px short); the empty-block collapse-through chain
+  under-collapses (m5: the stack ends 3px low and 20px tall).
+  Sibling collapse, the padding stop, negative-margin combinations,
+  the BFC stop and both bottom-margin cases pass (m1, m2, m4, m6–m10).
+- **Flex**: `align-items: baseline` does not align baselines — items
+  sit at the line top (f8: the small item is 11px high and the line
+  11px short). Grow, shrink, space-between, center, wrap, gap,
+  column and `flex: 1` pass (f1–f7, f9, f10).
+- **Intrinsic sizing**: max-content with mixed font sizes
+  mis-measures the smaller runs (i7: "small " measures 37.3px against
+  Chrome's 41.8 in the intrinsic pass while the same runs measure
+  correctly in normal flow). Single-font max/min-content, the
+  Courier New font-sensitivity pair, fit-content clamping, float
+  shrink-wrap and collapsed-space handling pass (i1–i6, i8–i10).
+- **Inline/block** (conformance-inline-block.html): all ten cases
+  pass, including anonymous-block splitting, block-in-inline
+  splitting and the overflow:hidden inline-block baseline rule.
+- **bidi.html** under box comparison (it was previously only
+  linediffed): three span boxes in the RTL block sit at their
+  line-start positions rather than Chrome's union positions — the
+  inline-box reporting rule for RTL content is an open question
+  alongside the non-emitted boxes.
+
+The WPT linediff sweep is manifest-driven the same way:
+`testpages/wpt/pages.txt` lists the pages, and `run-wpt-lines.ps1`
+reads it. Adding a WPT page is dropping the verbatim test file into
+`testpages/wpt/` and adding its line. Two pages joined the sweep on
+2026-12-01 by exactly that route: `break-spaces-002.html` and
+`pre-wrap-001.html` (css/css-text/white-space, fetched from the WPT
+mirror on chromium.googlesource.com). First sweep with them:
+`pre-wrap-001` wraps identically (exit 0); `break-spaces-002` is
+classified by linediff itself as a boundary case — the deciding
+margin is under 0.5px, so the wrap flips on sub-pixel rounding —
+and joins text-parity's Courier New line in that class.
+
 ## DOM and relations diffs
 
 ```powershell
