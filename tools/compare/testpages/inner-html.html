@@ -1,0 +1,19 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>innerHTML-set content lays out</title>
+<style>
+  body { font-family: Arial; font-size: 16px; margin: 0; }
+  .case { width: 300px; }
+</style></head>
+<body>
+  <!-- h1: children set by innerHTML lay out like parsed children -->
+  <div class="case" id="h1"></div>
+  <!-- h2: nested structure with attributes set by innerHTML -->
+  <div class="case" id="h2"></div>
+  <!-- h3: innerHTML replaced before load completes -->
+  <div class="case" id="h3">original</div>
+<script>
+  document.getElementById('h1').innerHTML = 'Alpha <span style="font-size: 24px;">big</span> tail';
+  document.getElementById('h2').innerHTML = '<div style="height: 30px;">block one</div><div>block <b>two</b></div>';
+  document.getElementById('h3').innerHTML = 'replaced';
+</script>
+</body></html>

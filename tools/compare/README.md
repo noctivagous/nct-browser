@@ -113,8 +113,13 @@ under this item:
   column and `flex: 1` pass (f1–f7, f9, f10).
 - **Intrinsic sizing**: max-content with mixed font sizes
   mis-measures the smaller runs (i7: "small " measures 37.3px against
-  Chrome's 41.8 in the intrinsic pass while the same runs measure
-  correctly in normal flow). Single-font max/min-content, the
+  Chrome's 41.8). The inner-html fixture (added with the innerHTML
+  fix, below) shows the same displacement in normal flow, which
+  reclassifies it: when a text segment ends with a space and a
+  differently-styled inline element follows, the following element
+  sits one space width (4.45px at 16px Arial) too far left — the
+  segment-final space is dropped from placement, and intrinsic
+  widths inherit the same loss. Single-font max/min-content, the
   Courier New font-sensitivity pair, fit-content clamping, float
   shrink-wrap and collapsed-space handling pass (i1–i6, i8–i10).
 - **Inline/block** (conformance-inline-block.html): all ten cases
@@ -125,6 +130,13 @@ under this item:
   line-start positions rather than Chrome's union positions — the
   inline-box reporting rule for RTL content is an open question
   alongside the non-emitted boxes.
+
+A sixth fixture, `inner-html.html`, joined the manifest with the
+innerHTML fix (2026-12-01): content set through `innerHTML` — which
+was not wired at all before that fix, so the elements stayed empty —
+now lays out (7 within tolerance, no missing boxes); its two
+remaining mismatches are the segment-final-space displacement
+described under intrinsic sizing above.
 
 The WPT linediff sweep is manifest-driven the same way:
 `testpages/wpt/pages.txt` lists the pages, and `run-wpt-lines.ps1`

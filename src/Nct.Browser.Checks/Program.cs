@@ -1017,6 +1017,41 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Console.WriteLine("flight noscript checks passed");
 }
 
+// ---- 26. innerHTML: the setter parses through the same Lexbor
+// fragment path as insertAdjacentHTML, so the new children are
+// ordinary document nodes that lay out; the getter serializes the
+// live subtree. (Before this, innerHTML was not wired at all: setting
+// it was an expando no-op and the element stayed empty - height 0,
+// no child fragments.)
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var hView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await hView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div id=\"host\"></div>" +
+        "<script>document.getElementById('host').innerHTML = '<span id=\"kid\" style=\"font-size: 20px;\">Hello</span> world';</script>"));
+    await hView.RunScriptsAsync();
+    Check(hView.Evaluate("document.getElementById('host').children.length") as double? == 1,
+        "innerHTML: the parsed element child lands in the document");
+    Check(hView.Evaluate("document.getElementById('kid').textContent") as string == "Hello",
+        "innerHTML: the fragment's elements are addressable and carry their content");
+    Check(hView.Evaluate("document.getElementById('host').textContent") as string == "Hello world",
+        "innerHTML: element and text children both arrive");
+    hView.Relayout(1024);
+    Check((hView.Evaluate("document.getElementById('host').offsetHeight") as double? ?? 0) >= 20,
+        "innerHTML: the set children lay out (the host has the 20px line's height, not 0)");
+    Check((hView.Evaluate("document.getElementById('host').innerHTML") as string ?? "").Contains("id=\"kid\""),
+        "innerHTML: the getter serializes the live subtree, attributes included");
+    hView.Evaluate("document.getElementById('host').innerHTML = '<b>New</b>';");
+    Check(hView.Evaluate("document.getElementById('host').textContent") as string == "New",
+        "innerHTML: setting again replaces the previous children");
+    hView.Evaluate("document.getElementById('host').innerHTML = '';");
+    hView.Relayout(1024);
+    Check(hView.Evaluate("document.getElementById('host').offsetHeight") as double? == 0,
+        "innerHTML: setting the empty string clears the children and the height");
+    Console.WriteLine("Browser innerHTML checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - innerHTML checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs

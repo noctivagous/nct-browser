@@ -19,4 +19,5 @@ compare wrap-boundary.html
 compare u3000-wrap.html
 compare bidi.html
 compare hidden-inputs.html
+compare inner-html.html
 compare strut-ib.html

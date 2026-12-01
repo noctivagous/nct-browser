@@ -17,7 +17,8 @@ namespace Nct.Browser.Core.JavaScript;
 /// documentElement; element tagName, id, textContent, getAttribute,
 /// setAttribute, appendChild, remove. Later additions: querySelector(All),
 /// parentElement, children, classList, events, lang, insertAdjacentHTML
-/// (Lexbor fragment parse), prepend, a navigator global, a window
+/// (Lexbor fragment parse), innerHTML (same fragment path; the getter
+/// serializes the live subtree), prepend, a navigator global, a window
 /// self-reference, the timer functions (setTimeout/setInterval and their
 /// clears, registered on the engine's task scheduler) and queueMicrotask
 /// (language/languages). Wrapper identity is stable per context:
@@ -53,6 +54,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly SetPropertyCallback setId = SetId;
     private static readonly GetPropertyCallback getTextContent = GetTextContent;
     private static readonly SetPropertyCallback setTextContent = SetTextContent;
+    private static readonly GetPropertyCallback getInnerHTML = GetInnerHTML;
+    private static readonly SetPropertyCallback setInnerHTML = SetInnerHTML;
     private static readonly CallAsFunctionCallback callGetAttribute = CallGetAttribute;
     private static readonly CallAsFunctionCallback callSetAttribute = CallSetAttribute;
     private static readonly CallAsFunctionCallback callAppendChild = CallAppendChild;
@@ -1012,6 +1015,7 @@ internal sealed class DomBindings : IDisposable
         ("tagName", getTagName, null, 2),
         ("id", getId, setId, 0),
         ("textContent", getTextContent, setTextContent, 0),
+        ("innerHTML", getInnerHTML, setInnerHTML, 0),
         ("parentElement", getParentElement, null, 2),
         ("children", getChildren, null, 2),
         ("classList", getClassList, null, 2),
@@ -1529,6 +1533,66 @@ internal sealed class DomBindings : IDisposable
         });
     }
 
+    private static IntPtr GetInnerHTML(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return MakeString(ctx, "");
+        var builder = new StringBuilder();
+        foreach (var child in target.Node.Children) SerializeNode(builder, child);
+        return MakeString(ctx, builder.ToString());
+    }
+
+    private static readonly HashSet<string> VoidElements = new(StringComparer.OrdinalIgnoreCase)
+        { "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr" };
+
+    private static void SerializeNode(StringBuilder builder, BrowserDocument.Node node)
+    {
+        switch (node.Kind)
+        {
+            case BrowserNodeKind.Text:
+                builder.Append(node.Text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\u00A0", "&nbsp;"));
+                break;
+            case BrowserNodeKind.Comment:
+                builder.Append("<!--").Append(node.Text).Replace("-->", "--&gt;").Append("-->");
+                break;
+            case BrowserNodeKind.Element:
+                var name = node.Name ?? "";
+                builder.Append('<').Append(name);
+                foreach (var (attrName, attrValue) in node.Attributes)
+                    builder.Append(' ').Append(attrName).Append("=\"")
+                           .Append(attrValue.Replace("&", "&amp;").Replace("\"", "&quot;").Replace("\u00A0", "&nbsp;")).Append('"');
+                builder.Append('>');
+                if (!VoidElements.Contains(name))
+                {
+                    foreach (var child in node.Children) SerializeNode(builder, child);
+                    builder.Append("</").Append(name).Append('>');
+                }
+                break;
+        }
+    }
+
+    /// <summary>innerHTML setter: replaces the element's children with the
+    /// parsed fragment (context = the element itself), through the same
+    /// Lexbor fragment parse + HtmlImport path as insertAdjacentHTML, so
+    /// the new children are ordinary document nodes: they generate boxes,
+    /// lay out and paint like parser-built or DOM-API-built content.</summary>
+    private static bool SetInnerHTML(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            var node = target.Node;
+            foreach (var child in node.Children) document.Remove(node, child);
+            var html = ToManagedString(ctx, value);
+            if (html.Length > 0)
+                InsertFragment(document, node, 0, node, html, "innerHTML");
+        });
+    }
+
     private static IntPtr CallGetAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -1633,20 +1697,28 @@ internal sealed class DomBindings : IDisposable
                 default:
                     throw new ArgumentException($"insertAdjacentHTML: unsupported position '{position}'.");
             }
-            var parsed = new LexborHtmlParser().ParseFragment(html, contextNode.Name ?? "body");
-            var diagnostics = new List<string>(parsed.Diagnostics);
-            int at = index;
-            foreach (var root in parsed.Nodes)
-            {
-                var created = HtmlImport.ImportSubtree(document, root, diagnostics);
-                if (created is null) continue;
-                if (at >= parent.Children.Count) document.Insert(parent, created);
-                else document.Insert(parent, created, at);
-                at++;
-            }
-            foreach (var diagnostic in diagnostics) BrowserDebugLog.Log("dom", $"insertAdjacentHTML: {diagnostic}");
+            InsertFragment(document, parent, index, contextNode, html, "insertAdjacentHTML");
         });
         return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Parses an HTML fragment in the context node's context,
+    /// imports it into the document and inserts the roots at the index.
+    /// Shared by insertAdjacentHTML and the innerHTML setter.</summary>
+    private static void InsertFragment(BrowserDocument document, BrowserDocument.Node parent, int index, BrowserDocument.Node contextNode, string html, string logTag)
+    {
+        var parsed = new LexborHtmlParser().ParseFragment(html, contextNode.Name ?? "body");
+        var diagnostics = new List<string>(parsed.Diagnostics);
+        int at = index;
+        foreach (var root in parsed.Nodes)
+        {
+            var created = HtmlImport.ImportSubtree(document, root, diagnostics);
+            if (created is null) continue;
+            if (at >= parent.Children.Count) document.Insert(parent, created);
+            else document.Insert(parent, created, at);
+            at++;
+        }
+        foreach (var diagnostic in diagnostics) BrowserDebugLog.Log("dom", $"{logTag}: {diagnostic}");
     }
 
     /// <summary>ParentNode.prepend: inserts nodes (or strings, as text nodes)
