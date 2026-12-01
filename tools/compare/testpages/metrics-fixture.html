@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>line metrics fixture</title>
+<style>
+  body { margin: 0; }
+  div { margin: 0; padding: 0; width: 400px; }
+</style></head>
+<body>
+<script>
+  var fonts = ["Arial", "Courier New", "Times New Roman"];
+  var sizes = ["10px", "12px", "13.333px", "16px", "20px", "24px", "10pt", "8pt"];
+  for (var f = 0; f < fonts.length; f++) {
+    for (var s = 0; s < sizes.length; s++) {
+      var st = "font-family:" + fonts[f] + ";font-size:" + sizes[s];
+      var d1 = document.createElement("div");
+      d1.setAttribute("style", st);
+      d1.textContent = "Ag";
+      document.body.appendChild(d1);
+      var d2 = document.createElement("div");
+      d2.setAttribute("style", st);
+      d2.appendChild(document.createElement("br"));
+      document.body.appendChild(d2);
+      var d3 = document.createElement("div");
+      d3.setAttribute("style", st);
+      for (var line = 0; line < 6; line++) {
+        if (line > 0) d3.appendChild(document.createElement("br"));
+        d3.appendChild(document.createTextNode("Ag"));
+      }
+      document.body.appendChild(d3);
+      var d4 = document.createElement("div");
+      d4.setAttribute("style", st);
+      var a = document.createElement("a");
+      a.setAttribute("style", "display:inline-block");
+      a.textContent = "Ag";
+      d4.appendChild(a);
+      document.body.appendChild(d4);
+    }
+  }
+</script>
+</body></html>

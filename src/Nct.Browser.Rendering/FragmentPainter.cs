@@ -336,7 +336,7 @@ public static class FragmentPainter
     {
         double width = 0;
         foreach (var segment in FontFallback.SegmentText(text, face))
-            width += FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize).Width;
+            width += FontFallback.ShapeWidth(segment.Text, segment.Typeface, fontSize);
         return width;
     }
 
@@ -365,9 +365,10 @@ public static class FragmentPainter
         var content = fragment.ContentBox;
         var typeface = FontResolver.Resolve(info.Face);
         using var font = new SKFont(typeface, (float)info.FontSize);
-        var metrics = font.Metrics;
-        double lineHeight = metrics.Descent - metrics.Ascent;
-        double baseline = content.Y + (content.Height - lineHeight) / 2 - metrics.Ascent;
+        // Center on the same quantized line metrics layout used, so
+        // painted control text sits where the box geometry says it does.
+        var (ascent, descent, lineHeight) = HarfBuzzTextMeasurer.LineMetrics(typeface, info.FontSize);
+        double baseline = content.Y + (content.Height - lineHeight) / 2 + ascent;
         if (info.Kind == ControlKind.TextInput)
         {
             string shown = info.Text.Length > 0 ? info.Text : info.Placeholder ?? "";
@@ -384,7 +385,7 @@ public static class FragmentPainter
                 double ux1 = content.X + 2 + MeasureShapedWidth(info.Text[..cs], info.Face, info.FontSize);
                 double ux2 = ux1 + MeasureShapedWidth(info.ComposingText, info.Face, info.FontSize);
                 using var ulPaint = new SKPaint { Color = SKColors.Black, StrokeWidth = 1 };
-                canvas.DrawLine((float)ux1, (float)(baseline + metrics.Descent + 1), (float)ux2, (float)(baseline + metrics.Descent + 1), ulPaint);
+                canvas.DrawLine((float)ux1, (float)(baseline + descent + 1), (float)ux2, (float)(baseline + descent + 1), ulPaint);
                 return;
             }
             if (info.Focused && info.SelectionAnchor >= 0 && info.SelectionAnchor != info.Caret)
@@ -409,7 +410,7 @@ public static class FragmentPainter
                 int caret = Math.Clamp(info.Caret, 0, info.Text.Length);
                 double caretX = content.X + 2 + MeasureShapedWidth(info.Text[..caret], info.Face, info.FontSize);
                 using var caretPaint = new SKPaint { Color = SKColors.Black, StrokeWidth = 1 };
-                canvas.DrawLine((float)caretX, (float)(baseline + metrics.Ascent), (float)caretX, (float)(baseline + metrics.Descent), caretPaint);
+                canvas.DrawLine((float)caretX, (float)(baseline - ascent), (float)caretX, (float)(baseline + descent), caretPaint);
             }
         }
         else if (info.Kind == ControlKind.TextArea)
@@ -448,7 +449,7 @@ public static class FragmentPainter
             }
             for (int i = 0; i < lines.Length; i++)
                 if (lines[i].Length > 0)
-                    PaintShapedText(canvas, lines[i], info.Face, info.FontSize, content.X + 2, content.Y + 2 - metrics.Ascent + i * lineHeight, paint);
+                    PaintShapedText(canvas, lines[i], info.Face, info.FontSize, content.X + 2, content.Y + 2 + ascent + i * lineHeight, paint);
             if (compStart >= 0 && compLength > 0)
             {
                 // Underline the composing segment on its line.

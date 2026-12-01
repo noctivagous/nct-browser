@@ -210,6 +210,100 @@ public static class FontFallback
         return segments.Count > 0 ? segments[0].Typeface.FamilyName : FontResolver.Resolve(face).FamilyName;
     }
 
+    // ------------------------------------------------------------------
+    // Design-exact advances via raw HarfBuzz.
+    //
+    // SKShaper's advances come through Skia's scaler glue, which loses
+    // exactly one design unit per glyph on fonts with a reduced hmtx
+    // table (numberOfHMetrics < glyph count — Courier New has 3 metrics
+    // for 3767 glyphs): every Courier advance reads 1228 units where
+    // the font says 1229, so a 25-character line is accounted 0.25px
+    // narrow at 20px and a wrap decision at exactly the container width
+    // flips. Measured 2026-12-01 (fontprobe / hbprobe / the font's own
+    // hmtx): raw HarfBuzz and SKFont.MeasureText both return the design
+    // advances; only the SKShaper path deviates. Browsers account
+    // design advances (Chrome's canvas measureText matches the hmtx
+    // sums to full float precision), so measurement goes through raw
+    // HarfBuzz at design scale. Painting still uses SKShaper's glyph
+    // positions — its per-glyph origin error is the same ≤1 unit,
+    // invisible at paint, and its RTL origin handling is proven.
+    private static readonly Dictionary<SKTypeface, (HarfBuzzSharp.Font Font, int UnitsPerEm)?> hbFontByTypeface = new();
+    private static readonly Dictionary<SKTypeface, SkiaSharp.SKData> hbDataByTypeface = new();
+
+    private static (HarfBuzzSharp.Font Font, int UnitsPerEm)? HbFontFor(SKTypeface typeface)
+    {
+        lock (gate)
+        {
+            if (hbFontByTypeface.TryGetValue(typeface, out var cached)) return cached;
+            (HarfBuzzSharp.Font Font, int UnitsPerEm)? found = null;
+            try
+            {
+                using var stream = typeface.OpenStream();
+                var data = SkiaSharp.SKData.Create(stream);
+                var blob = new HarfBuzzSharp.Blob(data.Data, (int)data.Size, HarfBuzzSharp.MemoryMode.ReadOnly, null);
+                // A typeface may live inside a TrueType collection; pick
+                // the face whose glyph for a probe character is the
+                // typeface's own glyph (glyph ids differ across a
+                // collection's faces even when advances coincide).
+                int[] probes = ['A', 'H', 0x3042, 0x6F22];
+                for (int index = 0; index < 16; index++)
+                {
+                    HarfBuzzSharp.Face face;
+                    try { face = new HarfBuzzSharp.Face(blob, index); }
+                    catch { break; }
+                    var candidate = new HarfBuzzSharp.Font(face);
+                    candidate.SetScale(face.UnitsPerEm, face.UnitsPerEm);
+                    bool match = false;
+                    foreach (var cp in probes)
+                    {
+                        ushort own = typeface.GetGlyph(cp);
+                        if (own == 0) continue;
+                        using var probeBuffer = new HarfBuzzSharp.Buffer();
+                        probeBuffer.AddUtf16(char.ConvertFromUtf32(cp));
+                        probeBuffer.GuessSegmentProperties();
+                        candidate.Shape(probeBuffer);
+                        if (probeBuffer.Length > 0 && probeBuffer.GlyphInfos[0].Codepoint == own) { match = true; break; }
+                    }
+                    if (match)
+                    {
+                        found = (candidate, face.UnitsPerEm);
+                        hbDataByTypeface[typeface] = data; // keeps the blob's memory alive
+                        break;
+                    }
+                    candidate.Dispose();
+                    if (index == 0 && face.GlyphCount == 0) break;
+                }
+                if (found is null) data.Dispose();
+            }
+            catch { found = null; }
+            hbFontByTypeface[typeface] = found;
+            return found;
+        }
+    }
+
+    /// <summary>
+    /// The shaped advance of a segment in CSS pixels, from raw HarfBuzz
+    /// at design scale (kerning and ligatures applied, the way browsers
+    /// account). Falls back to the SKShaper width when no HarfBuzz face
+    /// could be built for the typeface.
+    /// </summary>
+    public static double ShapeWidth(string text, SKTypeface typeface, double fontSize)
+    {
+        var found = HbFontFor(typeface);
+        if (found is null) return Shape(text, typeface, (float)fontSize).Width;
+        var (font, upem) = found.Value;
+        lock (gate)
+        {
+            using var buffer = new HarfBuzzSharp.Buffer();
+            buffer.AddUtf16(text);
+            buffer.GuessSegmentProperties();
+            font.Shape(buffer);
+            long units = 0;
+            foreach (var pos in buffer.GlyphPositions) units += pos.XAdvance;
+            return units * fontSize / upem;
+        }
+    }
+
     /// <summary>Shapes a segment with its typeface's cached HarfBuzz shaper.</summary>
     public static SKShaper.Result Shape(string text, SKTypeface typeface, float fontSize)
     {

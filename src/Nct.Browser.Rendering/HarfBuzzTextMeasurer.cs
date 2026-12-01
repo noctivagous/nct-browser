@@ -16,17 +16,36 @@ public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
 {
     public TextMeasure Measure(string text, double fontSize) => Measure(text, fontSize, FontFace.Default);
 
+    /// <summary>
+    /// The line metrics every text consumer shares, following the
+    /// browser rule (Blink's FontMetrics): ascent, descent and line gap
+    /// come from the font's design metrics (hhea) and each is rounded to
+    /// an integer at the layout scale, so line-height: normal =
+    /// round(ascent) + round(descent) + round(gap) and the baseline sits
+    /// at round(ascent). The raw design sum drifts a fraction of a pixel
+    /// per line against browsers and the drift accumulates down the
+    /// page; the design metrics themselves are what Skia returns
+    /// (verified identical with and without linear metrics).
+    /// </summary>
+    public static (double Ascent, double Descent, double Height) LineMetrics(SKTypeface typeface, double fontSize)
+    {
+        using var font = new SKFont(typeface, (float)fontSize);
+        var metrics = font.Metrics;
+        double ascent = Math.Round(-metrics.Ascent, MidpointRounding.AwayFromZero);
+        double descent = Math.Round(metrics.Descent, MidpointRounding.AwayFromZero);
+        double gap = Math.Round(metrics.Leading, MidpointRounding.AwayFromZero);
+        return (ascent, descent, ascent + descent + gap);
+    }
+
     public TextMeasure Measure(string text, double fontSize, FontFace face)
     {
         var primary = FontResolver.Resolve(face);
-        using var font = new SKFont(primary, (float)fontSize);
-        var metrics = font.Metrics;
-        double height = metrics.Descent - metrics.Ascent;
-        double baseline = -metrics.Ascent;
+        var (ascent, _, height) = LineMetrics(primary, fontSize);
+        double baseline = ascent;
         if (string.IsNullOrEmpty(text)) return new(new Size(0, height), baseline);
         double width = 0;
         foreach (var segment in FontFallback.SegmentText(text, face))
-            width += FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize).Width;
+            width += FontFallback.ShapeWidth(segment.Text, segment.Typeface, fontSize);
         return new(new Size(width, height), baseline);
     }
 

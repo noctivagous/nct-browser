@@ -268,6 +268,16 @@ if (args[0] == "fontprobe")
     Console.WriteLine($"family '{family}' resolves to: {typeface.FamilyName} (weight {typeface.FontStyle.Weight}, slant {typeface.FontStyle.Slant})");
     Console.WriteLine($"painter SKFont defaults: edging={font.Edging} hinting={font.Hinting} subpixel={font.Subpixel} linearMetrics={font.LinearMetrics} baselineSnap={font.BaselineSnap} forceAutoHinting={font.ForceAutoHinting}");
     var measurer = new HarfBuzzTextMeasurer();
+    // The metrics the line box is built from: the default SKFont's
+    // (hinting-snapped) metrics vs the same typeface with linear
+    // metrics, plus what the measurer itself reports.
+    var dm = font.Metrics;
+    using var linearFont = new SkiaSharp.SKFont(typeface, (float)size) { LinearMetrics = true };
+    var lm = linearFont.Metrics;
+    var nat = measurer.Measure(" ", size, face);
+    Console.WriteLine($"metrics default: ascent={dm.Ascent:F3} descent={dm.Descent:F3} leading={dm.Leading:F3} height={dm.Descent - dm.Ascent:F3}");
+    Console.WriteLine($"metrics linear:  ascent={lm.Ascent:F3} descent={lm.Descent:F3} leading={lm.Leading:F3} height={lm.Descent - lm.Ascent:F3}");
+    Console.WriteLine($"measurer: height={nat.Size.Height:F3} baseline={nat.Baseline:F3}");
     string[] probes = ["First flex item with enough", "ffi", "office", "AV", "To", "مرحبا بالعالم", "中文测试", "Wj"];
     foreach (var text in probes)
     {
@@ -285,6 +295,37 @@ if (args[0] == "fontprobe")
     }
     var blobMethods = typeof(SkiaSharp.SKTextBlobBuilder).GetMethods().Where(m => m.Name.Contains("Allocate")).Select(m => m.Name).Distinct();
     Console.WriteLine($"  SKTextBlobBuilder allocate methods: {string.Join(", ", blobMethods)}");
+    return 0;
+}
+
+if (args[0] == "hbprobe")
+{
+    // Raw HarfBuzzSharp shaping, bypassing Skia's shaper glue: face from
+    // the typeface's own stream, font scaled to design units, advances
+    // read back in font units. Isolates whether an advance discrepancy
+    // lives in HarfBuzz itself or in the SKShaper layer above it.
+    var family = args[1];
+    var size = double.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture);
+    var text = string.Join(" ", args[3..]);
+    var typeface = FontResolver.Resolve(new FontFace(family));
+    using var stream = typeface.OpenStream();
+    using var data = SkiaSharp.SKData.Create(stream);
+    using var blob = new HarfBuzzSharp.Blob(data.Data, (int)data.Size, HarfBuzzSharp.MemoryMode.ReadOnly, null);
+    using var hbFace = new HarfBuzzSharp.Face(blob, 0);
+    using var hbFont = new HarfBuzzSharp.Font(hbFace);
+    hbFont.SetScale(hbFace.UnitsPerEm, hbFace.UnitsPerEm);
+    using var buffer = new HarfBuzzSharp.Buffer();
+    buffer.AddUtf16(text);
+    buffer.GuessSegmentProperties();
+    hbFont.Shape(buffer);
+    var positions = buffer.GlyphPositions;
+    int total = 0;
+    for (int i = 0; i < buffer.Length; i++)
+    {
+        total += positions[i].XAdvance;
+        Console.WriteLine($"  glyph {buffer.GlyphInfos[i].Codepoint}: xAdvance={positions[i].XAdvance} units xOffset={positions[i].XOffset}");
+    }
+    Console.WriteLine($"hbprobe '{text}' in {typeface.FamilyName}: upem={hbFace.UnitsPerEm} total={total} units = {total * size / hbFace.UnitsPerEm:F4}px at {size}px");
     return 0;
 }
 

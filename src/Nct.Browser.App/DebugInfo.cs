@@ -78,8 +78,8 @@ public static class DebugInfo
         var b = new StringBuilder();
         b.AppendLine($"{layout.Fragments.Count} fragments, content height {layout.ContentHeight:F1}");
         foreach (var f in layout.Fragments)
-            b.AppendLine($"box={f.BoxId} node={f.SourceNodeId ?? "-"} border=({f.BorderBox.X:F0},{f.BorderBox.Y:F0},{f.BorderBox.Width:F0}x{f.BorderBox.Height:F0}) content=({f.ContentBox.X:F0},{f.ContentBox.Y:F0},{f.ContentBox.Width:F0}x{f.ContentBox.Height:F0})" +
-                (f.Text is null ? "" : $" text=\"{(f.Text.Length > 40 ? f.Text[..40] + "…" : f.Text)}\" font={f.FontSize:F0} face={f.FontFamily ?? "-"} color={f.Color ?? "-"}"));
+            b.AppendLine($"box={f.BoxId} node={f.SourceNodeId ?? "-"} border=({f.BorderBox.X:F2},{f.BorderBox.Y:F2},{f.BorderBox.Width:F2}x{f.BorderBox.Height:F2}) content=({f.ContentBox.X:F2},{f.ContentBox.Y:F2},{f.ContentBox.Width:F2}x{f.ContentBox.Height:F2})" +
+                (f.Text is null ? "" : $" text=\"{(f.Text.Length > 40 ? f.Text[..40] + "…" : f.Text)}\" font={f.FontSize:F2} face={f.FontFamily ?? "-"} color={f.Color ?? "-"}"));
         return b.ToString();
     }
 
@@ -189,13 +189,21 @@ public static class DebugInfo
                 foreach (var f in line.Fragments)
                 {
                     var face = new FontFace(f.FontFamily, f.FontWeight, f.FontItalic);
-                    var wordOnly = view.MeasureText(f.Text, f.FontSize, face).Size.Width;
+                    // The engine records the fragment's hanging advance
+                    // (a trailing space, or an ideographic space at the
+                    // segment's end): that part of the rect is the space
+                    // after the word, not the word. Only when the record
+                    // carries no hang does the split need re-measuring.
+                    var spaceAfter = f.TrailingHang > 0
+                        ? f.TrailingHang
+                        : Math.Max(0, f.Rect.Width - view.MeasureText(f.Text, f.FontSize, face).Size.Width);
+                    var wordOnly = f.Rect.Width - spaceAfter;
                     fragments.Add(new
                     {
                         text = f.Text,
                         x = R(f.Rect.X), y = R(f.Rect.Y), width = R(f.Rect.Width), height = R(f.Rect.Height),
                         wordWidth = R(wordOnly),
-                        spaceAfter = R(Math.Max(0, f.Rect.Width - wordOnly)),
+                        spaceAfter = R(spaceAfter),
                         fontSize = R(f.FontSize), fontFamily = f.FontFamily, fontWeight = f.FontWeight, fontItalic = f.FontItalic,
                         resolvedFace = FontFallback.FaceNameFor(f.Text, face),
                         sourceOffset = f.SourceOffset, bidiLevel = f.BidiLevel, glyphOffsetX = R(f.GlyphOffsetX),

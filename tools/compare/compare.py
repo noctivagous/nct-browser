@@ -25,7 +25,7 @@ import os
 import urllib.request
 import urllib.error
 
-CDP_HTTP = "http://127.0.0.1:9223"
+CDP_HTTP = "http://127.0.0.1:" + os.environ.get("NCT_CHROME_PORT", "9223")
 NCT_HTTP = "http://127.0.0.1:8797"
 
 

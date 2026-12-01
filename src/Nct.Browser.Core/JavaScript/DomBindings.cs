@@ -13,7 +13,7 @@ namespace Nct.Browser.Core.JavaScript;
 /// through the façade, so script changes land in the same mutation journal as
 /// any other edit and the next whole-document style/layout pass sees them.
 ///
-/// v1 surface: document.getElementById / createElement / body /
+/// v1 surface: document.getElementById / createElement / createTextNode / body /
 /// documentElement; element tagName, id, textContent, getAttribute,
 /// setAttribute, appendChild, remove. Later additions: querySelector(All),
 /// parentElement, children, classList, events, lang, insertAdjacentHTML
@@ -61,6 +61,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getBody = GetBody;
     private static readonly CallAsFunctionCallback callGetElementById = CallGetElementById;
     private static readonly CallAsFunctionCallback callCreateElement = CallCreateElement;
+    private static readonly CallAsFunctionCallback callCreateTextNode = CallCreateTextNode;
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
     private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
     private static readonly CallAsFunctionCallback callQuerySelectorAll = CallQuerySelectorAll;
@@ -1680,6 +1681,7 @@ internal sealed class DomBindings : IDisposable
     [
         ("getElementById", callGetElementById, 0),
         ("createElement", callCreateElement, 0),
+        ("createTextNode", callCreateTextNode, 0),
         ("querySelector", callQuerySelector, 0),
         ("querySelectorAll", callQuerySelectorAll, 0),
         ("addEventListener", callAddEventListener, 0),
@@ -1722,6 +1724,16 @@ internal sealed class DomBindings : IDisposable
         BrowserDocument.Node? created = null;
         Guard(ctx, ref exception, () => created = target.Bindings.document.CreateElement(ToManagedString(ctx, ReadArg(arguments, 0))));
         return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(created);
+    }
+
+    private static IntPtr CallCreateTextNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? created = null;
+        Guard(ctx, ref exception, () => created = target.Bindings.document.CreateText(count < 1 ? "" : ToManagedString(ctx, ReadArg(arguments, 0))));
+        return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(created);
     }
 
 

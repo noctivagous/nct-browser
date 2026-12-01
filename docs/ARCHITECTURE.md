@@ -815,7 +815,51 @@ as block containers, intrinsic sizing measured in the element's own
 font face, margin collapsing through borderless block ancestors,
 single-line flex lines taking a definite container height, and
 button content sized to the label plus UA padding. What remains on
-that page is font-metric differences (line heights within ~0.6px per
-line, accumulating to a few px of vertical drift), one icon-cluster
-width, and boxes the engine does not emit by design (table row
-groups/rows, SVG internals).
+that page is one icon-cluster width, the search input's control
+metrics (a couple of px), and boxes the engine does not emit by
+design (table row groups/rows, SVG internals).
+
+Line metrics (2026-12-01): line-height: normal is computed the way
+Blink's FontMetrics computes it — ascent, descent and line gap from
+the font's hhea design metrics, each rounded to an integer at the
+layout scale (HarfBuzzTextMeasurer.LineMetrics; the control painter
+centers on the same numbers). The earlier per-line drift against
+Chrome traced to three separate causes, in the order found: the
+measurer used the raw design sum (ascent + descent, no gap, no
+rounding); the reference Chrome window runs at devicePixelRatio
+1.11, so its line heights are quantized at that scale (a headless
+reference instance at scale factor 1, port 9224, is the measurement
+reference — compare.py takes NCT_CHROME_PORT); and the debug
+fragment dump printed coordinates at whole pixels (F0), which made
+every NCT box look integer-rounded — the dump is F2 now. A fixture
+of 96 blocks (3 fonts × 8 sizes × text/br/multi-line/inline-block)
+compares within 1.5px on all but the Times New Roman 8pt group,
+where Blink's own metrics report ascent 9 for a design value of
+9.506 (one pixel per line, that font and size only).
+tools/compare/testpages/metrics-fixture.html is the fixture.
+
+Text advances and the line box (2026-12-01): wrap decisions are
+made on design advances. Skia's SKShaper glue under-reports by one
+design unit per glyph on fonts whose hmtx table is reduced to a
+few distinct advances (Courier New: 1229 units in the font, 1228
+through SKShaper), which flipped wrap decisions within ~0.25px of
+a container edge; FontFallback.ShapeWidth therefore shapes with
+raw HarfBuzz at design scale (kerning and ligatures applied) and
+scales in double precision, while painting keeps SKShaper's glyph
+positions. The line box follows the CSS model the fixtures pin
+down: a text item's height is its used line-height with the
+baseline at ascent plus half the leading (leading = used height −
+natural height, clamped into the box); every line also contains
+the block's strut, applied in the run's post-pass to lines that
+carry text; and the fragment rects reported for text and inline
+elements are the natural font box sitting on the line baseline —
+the item heights exist only to size the line box. line-height
+itself now computes in the cascade the way CSS specifies: a length
+or percentage resolves against the element's own font size and
+inherits as that length, a bare number inherits as the number
+(Cascade.Compute); font-size keywords (small, smaller, …) resolve
+in CssFontSize. U+3000 at a line end hangs like other trailing
+space (it is not ASCII whitespace in the tokenizer). Fixtures:
+text-parity.html, wrap-boundary.html, u3000-wrap.html and
+lh-inherit.html in tools/compare/testpages, plus the WPT line
+suite in tools/compare/testpages/wpt (8/8 wrap-identical).

@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>line-height inheritance: em and % compute to a length where specified</title>
+<style>
+  body { margin: 0; font-family: Arial; }
+  div { font-size: 16px; width: 400px; }
+  span { font-size: 11px; }
+  .a { line-height: .8em; }
+  .b { line-height: .8; }
+  .c { line-height: 80%; }
+  .d { line-height: 12.8px; }
+  .e span { line-height: 2; }
+</style>
+</head>
+<body>
+<div class="a"><span>Alpha text in a small span</span></div>
+<div class="b"><span>Beta text in a small span</span></div>
+<div class="c"><span>Gamma text in a small span</span></div>
+<div class="d"><span>Delta text in a small span</span></div>
+<div class="n"><span>Epsilon text in a small span</span></div>
+<div class="e"><span>Zeta text in a small span</span></div>
+</body>
+</html>

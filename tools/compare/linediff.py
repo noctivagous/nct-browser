@@ -278,6 +278,12 @@ def words_of(line, side):
         for f in line["fragments"]:
             if not f["text"].strip():
                 continue  # a preserved space: a separator, as on the Chrome side
+            if f["text"].endswith("　") and f["spaceAfter"] > 0:
+                # A segment ending in an ideographic space whose advance
+                # the engine records as hang: the Chrome tokenizer sees
+                # U+3000 as a separator (\s), so the word is the part
+                # before it — the space itself lives in spaceAfter.
+                f = {**f, "text": f["text"][:-1]}
             prev = out[-1] if out else None
             contiguous = (
                 prev is not None
