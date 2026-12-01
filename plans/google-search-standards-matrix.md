@@ -1,0 +1,38 @@
+# Google Search: standards-linked compatibility investigation
+
+## Scope and evidence
+
+Initial milestone: on a controlled signed-out session, render the homepage, focus and edit its search field, submit a query, and navigate to a results page. Suggestions, account sign-in, consent workflows, localization and other dynamic features are separate milestones. Google can serve different content across locations, dates, accounts, cookies, and user agents; no specific Google dependency below is assumed until captured. Do not spoof browser identity or weaken security rules to manufacture a pass.
+
+Status in this table is an initial assessment from the architecture and comparison documents, not the result of a Google run. Confirm code and pinned versions on the rig; identify a row as supported only with a linked test and result.
+
+| ID | Capability and reference | Existing baseline / likely work | Evidence and acceptance |
+| --- | --- | --- | --- |
+| G01 | [URL](https://url.spec.whatwg.org/) and [HTML navigation/history](https://html.spec.whatwg.org/multipage/browsing-the-web.html) | Page contexts and generation checks exist; verify URL resolution, redirects, final URL and history. | Compare final URL and navigation history; local redirect and relative URL fixtures. |
+| G02 | [Fetch](https://fetch.spec.whatwg.org/) and [HTTP](https://www.rfc-editor.org/rfc/rfc9110) | Host fetch exists; verify status, encodings, headers, decompression and resource loading. Script-facing Fetch is separate. | Redacted network waterfall plus controlled response/redirect fixtures. |
+| G03 | [HTML parsing](https://html.spec.whatwg.org/multipage/parsing.html) and [encoding](https://encoding.spec.whatwg.org/) | Lexbor/import path exists; doctype and template-content limitations documented. | Compare response bytes, encoding, parsed DOM and parser diagnostics with local malformed/encoding fixtures. |
+| G04 | [DOM](https://dom.spec.whatwg.org/) and [Web IDL](https://webidl.spec.whatwg.org/) | Managed DOM and JS bindings exist in part. | Record first missing API/exception; reproduce it in a minimal local fixture and a selected WPT where feasible. |
+| G05 | [CSS syntax](https://www.w3.org/TR/css-syntax-3/), [cascade](https://www.w3.org/TR/css-cascade-5/), [selectors](https://www.w3.org/TR/selectors-4/) | CSS paths exist; current documentation contains potentially stale statements about stylesheet parsing. Verify actual behavior. | Capture stylesheet parse diagnostics and unsupported selectors/declarations; test precedence with local and WPT fixtures. |
+| G06 | [CSS layout](https://www.w3.org/Style/CSS/specs.en.html) | Block, inline, flex, grid, table and positioned subsets exist. | DOM/box/line comparison at matching viewport; minimized fixture for each divergence. |
+| G07 | [CSS fonts](https://www.w3.org/TR/css-fonts-4/), [CSS text](https://www.w3.org/TR/css-text-3/), [Unicode bidi](https://www.unicode.org/reports/tr9/) | HarfBuzz glyph positioning and a bidi subset exist. Script-aware fallback, ch and some breaking rules remain open. | Compare font face, advances, break points and visual order; use fixed-font fixtures and relevant WPT. |
+| G08 | [HTML images](https://html.spec.whatwg.org/multipage/embedded-content.html) and [SVG](https://www.w3.org/TR/SVG2/) | Image and inline SVG paths exist in part. | Capture resource/format and compare screenshot, intrinsic size and missing image diagnostics. |
+| G09 | [HTML scripting](https://html.spec.whatwg.org/multipage/scripting.html) and [event loops](https://html.spec.whatwg.org/multipage/webappapis.html#event-loops) | JavaScriptCore and a documented scheduling subset exist; parser/script ordering is not established here. | Capture first JS exception, task order and failed script; test classic, async, defer and module semantics as encountered. |
+| G10 | [HTML form controls](https://html.spec.whatwg.org/multipage/form-elements.html), [form submission](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission) | Initial input/button host exists; form submission is documented as unimplemented. | Local GET form: type, Enter and button submission, successful controls and URL encoding, then navigation to controlled endpoint. |
+| G11 | [DOM events](https://dom.spec.whatwg.org/#events), [UI Events](https://www.w3.org/TR/uievents/) | Basic click/focus/editing paths exist. | Test keyboard, focus, default actions and cancellation using local fixture and selected WPT; account for IME and accessibility. |
+| G12 | [Cookies](https://httpwg.org/specs/rfc6265.html), [HTML web storage](https://html.spec.whatwg.org/multipage/webstorage.html) | Implementation status requires audit; consent and sign-in are outside initial milestone. | Compare controlled signed-out cookie state; test isolation and persistence without recording secrets. |
+| G13 | [Origins](https://html.spec.whatwg.org/multipage/browsers.html#origin), [Fetch/CORS](https://fetch.spec.whatwg.org/#http-cors-protocol), [CSP](https://www.w3.org/TR/CSP3/) | Privilege boundary is documented as unfinished; dev/eval endpoints are powerful. | Controlled cross-origin/permission fixtures; do not claim arbitrary-web safety without enforcement and isolation testing. |
+| G14 | [Accessibility object model / WAI-ARIA](https://www.w3.org/TR/wai-aria-1.2/) and [HTML accessibility mappings](https://www.w3.org/TR/html-aam-1.0/) | Control snapshots exist; platform integration needs verification. | Inspect names, roles, focus and keyboard flow with platform accessibility tools. |
+
+## Rig procedure
+
+1. Record date, browser and engine commits/submodule pin, OS, locale, viewport, device scale, font availability, user-agent settings and fresh signed-out profile/cookie state. Do not include tokens, full cookie values, account data or query contents in shared artifacts.
+2. Launch the existing Chrome for Testing and NCT comparison rig. Confirm equal viewport and the same final page state; capture navigation/resource errors, console and missing-API diagnostics, DOM, styles, fragments, lines, screenshots and network timing. Existing `tools/compare/compare.py`, `domdiff.py`, `relations.py`, and `linediff.py` are useful where their documented coverage applies. Capture only what the tools actually expose; record missing instrumentation explicitly.
+3. Test in order: initial display, input focus, typing, Enter submission, button submission, and results navigation. Stop at each first causal blocker; do not attribute an outcome to an unsupported feature without evidence.
+4. For each blocker create a minimal independent local fixture, link the relevant standards section and test version/date, add automated regression and relevant WPT when practical, then implement the reusable behavior. Retest the fixture first, then rerun the Google scenario.
+5. Update this matrix with evidence, implementation commit, test command and observed status. Mark blocked, partial, verified, or not investigated; avoid site-specific hacks or claiming full conformance.
+
+## Constraints
+
+Live page differences can reflect server-side experiments, region, consent, account state, and changed resources. Capture comparable state and distinguish response differences from browser defects. Use synthetic queries and sanitize artifacts. The current architecture describes a development browser with an unfinished privilege boundary; a visual or functional pass is not a security assessment. Avoid unattended arbitrary-site browsing until the relevant isolation and debug controls are in place.
+
+See [web standards references](web-standards-references.md), [rendering tests](rendering-test-references.md), and [architecture discussion](architecture_discussion.md).
