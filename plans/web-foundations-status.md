@@ -1,6 +1,10 @@
 # Browser foundations: first slice
 
-The existing browser-local namespaces are the starting point for reusable services. This is not an implementation of Nct.Platform or a claim of Web API conformance. Keep web policy and behavior in the browser layer and preserve the guideline-based layout kernel.
+## Goal
+
+The web platform contains many APIs, and implementing each one independently would repeat substantial infrastructure. Our goal is a **web-platform foundation**: shared, browser-local building blocks that multiple Web APIs can use, including execution contexts and lifetime, scheduling, events and cancellation, JavaScript bindings, origin and permission policy, resource transport, bytes and encoding, and diagnostics. Build these incrementally around real browser requirements and tests.
+
+Each Web API must still implement its own specified behavior. Shared mechanisms do not replace web-specific rules for origins, Fetch, DOM event propagation, permissions, scheduling, or observable JavaScript behavior. Existing browser-local namespaces are the starting point; reuse them rather than creating parallel systems. This is not the full Nct.Platform or a claim of Web API conformance. Keep web policy and behavior explicit in the browser layer and preserve the guideline-based layout kernel.
 
 | Area | Existing implementation and boundary | Remaining work |
 | --- | --- | --- |
