@@ -535,6 +535,93 @@ The break-all WPT fixture exercises both end to end: its script
 sets a width from a measured `offsetWidth`, and the resulting
 layout matches Chrome's.
 
+## Web-platform foundation (2026-12-01)
+
+The work sequence in plans/web-foundations-status.md built the
+first shared foundation slice. What it established, with the
+evidence in Browser.Checks sections 19-22 (run on the Windows rig,
+where the native-dependent checks are not skipped):
+
+**Scheduling inventory.** Supported: FIFO tasks and timer promotion
+in due-time order on the engine's JsTaskScheduler (injectable
+monotonic clock; the production clock is TimeProvider.System);
+microtask checkpoints after every task (structural in
+JavaScriptCore: promise jobs drain when the JS stack empties, and
+the checks verify the ordering against promise continuations);
+exception isolation (a throwing task or timer callback is recorded
+in the scheduler's error list and never stops the pump); timer
+cancellation before due, after promotion (cancelled by an earlier
+task in the same pump, for timeouts and intervals), and at
+teardown (disposal drops everything pending; a disposed engine
+pumps nothing and refuses evaluation). The shell pumps on a 100 ms
+dispatcher timer and repaints when tasks ran - that pump is the
+only rendering opportunity in this slice. Deferred and not
+claimed: the HTML event loop's task sources (network, user
+interaction as distinct sources), the timer nesting clamp,
+setTimeout string code and extra arguments, workers.
+
+**Capability enforcement map.** PageCapabilities is deny-by-default
+and immutable. Enforced today: page subresources (stylesheets,
+images, external scripts), form submissions (GET and POST), and
+fetch() all go through the checked transport with
+PageNetworkPolicy (grant, HTTP/HTTPS only, no HTTPS-to-HTTP
+downgrade) applied to the initial URL and every redirect. The
+debug server enforces its own token policy. Top-level navigation
+is host-initiated and deliberately not capability-gated; it uses
+the unchecked transport with automatic redirects. This is a
+capability boundary, not an origin policy: there is no CORS, no
+cookie store, and no process isolation yet.
+
+**AbortController / AbortSignal (the Web IDL pilot).** Implemented
+through the existing JSC bridge, handwritten against the WHATWG
+DOM IDL for the two interfaces. The binding subset exercised:
+constructors (callAsConstructor classes), readonly attributes
+(signal, aborted, reason), a method with an optional argument
+(abort(reason?)), statics (AbortSignal.abort, AbortSignal.timeout
+- the latter scheduled on the page's task scheduler), an
+event-handler attribute (onabort) and add/removeEventListener for
+the single abort event, with listener identity, once, ordering and
+idempotent abort all checked. DOMException is not modelled: the
+default reasons are Error objects renamed AbortError /
+TimeoutError. Wrapper identity is stable (controller.signal ===
+controller.signal). Page teardown drops pending timeout signals
+with the scheduler; a replaced page's signal never fires. The
+WPT dom/abort testharness cases are not runnable here (no
+testharness support); the local checks cover the same assertions
+individually. Code generation from IDL is not built; the pilot's
+finding is that the handwritten bridge idioms (classes with
+private-data states, host functions for statics) carry the subset
+without a second bridge.
+
+**fetch(): the minimal Fetch-facing slice.** GET only; the
+argument is a URL string or an object with a url property. The
+response exposes status, ok, url (final, after redirects),
+headers.get (content-type only) and text(). Requests resolve
+against the page URL and run on the checked transport through
+IPageNetworkBridge, which the page view implements per context;
+completion is marshalled onto the context's engine task queue, and
+a torn-down page's promise never settles. Network and policy
+failures reject with a TypeError. Not in the slice: methods,
+bodies, request headers, json(), AbortSignal integration,
+credentials/cookies, CORS enforcement, streaming.
+
+**Decoding boundary.** TextDecoding (Core) is the one byte-to-text
+boundary for fetched web text (stylesheets, scripts, fetch
+bodies): the transport's declared charset is honoured through the
+code-pages provider - registered by the decoding type itself, not
+as a side effect of the lexbor parser having run - an unknown
+charset falls back to UTF-8, and a leading BOM never survives.
+HTML import keeps its own path (the lexbor adapter transcodes to
+UTF-8 bytes for the native parser).
+
+**Teardown evidence.** Beyond the page-context checks (overlapping
+navigations at the document, stylesheet and image stages), the
+collectors now re-check the context token after each awaited fetch
+before mutating the context, and dedicated checks cover: a
+replaced page's pending timer and globals are gone with its
+context, and a stylesheet that arrives after its navigation was
+superseded never reaches the published page.
+
 ## Rendering status
 
 Qualified, as of 2026-11-30: the block, inline, flex, grid, table,

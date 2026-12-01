@@ -567,7 +567,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     var mInput = mView.GetControls().Single(c => c.Kind == "TextInput");
     var mBox = mInput.Box!.Value;
     mView.DispatchClick(mBox.X + mBox.Width / 2, mBox.Y + mBox.Height / 2);
-    mView.Evaluate("document.querySelector('input').setSelectionRange(1, 3);");
+    mView.Evaluate("document.querySelector('input').setSelectionRange(1, 4);");
     Check(mView.BeginComposition(), "ime: a composition begins on the focused input");
     Check(mView.UpdateComposition("XY"), "ime: the composition updates");
     Check(mView.GetControls().Single(c => c.Kind == "TextInput").Value == "hello", "ime: the value is untouched while composing");
@@ -599,8 +599,10 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(dView.Evaluate("document.querySelector('input').selectionDirection") as string == "backward", "direction: setSelectionRange's backward leaves the caret at the start");
     Check((double)dView.Evaluate("document.querySelector('input').selectionStart")! == 1 && (double)dView.Evaluate("document.querySelector('input').selectionEnd")! == 4, "direction: the range itself is unchanged by direction");
 
-    // form.submit() bypasses validation and the submit event
-    var bFetch = new RecordingFetcher();
+    // form.submit() bypasses validation and the submit event. The
+    // fetch is gated so the event assertion reads the submitting
+    // page itself, before the landing page replaces it.
+    var bFetch = new GatedSubmitFetcher();
     using var bView = new BrowserPageView(new BrowserSession(new FakeParser(), bFetch), bFetch, networkGrant);
     await bView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "form:https://example.test/bypass\nnreq:email\nnsubmit:go:Go\nscript:document.querySelector('form').addEventListener('submit', () => { document.querySelector('p').textContent = 'event fired'; });\nendform\ntext:idle"));
@@ -608,9 +610,10 @@ if (JavaScriptCoreEngine.IsAvailable)
     bView.Relayout(400, 300);
     bView.Evaluate("document.querySelector('form').submit();");
     Check(bView.LastSubmissionTask is not null, "submit(): form.submit() submits despite the invalid field");
-    await bView.LastSubmissionTask!;
-    Check(bFetch.Requests.Count == 1 && bFetch.Requests[0].Url.Contains("email="), "submit(): the data set went out (" + (bFetch.Requests.Count > 0 ? bFetch.Requests[0].Url : "none") + ")");
     Check(bView.Evaluate("document.querySelector('p').textContent") as string == "idle", "submit(): the submit event did not fire");
+    bFetch.Release();
+    await bView.LastSubmissionTask!;
+    Check(bFetch.Requests.Count == 1 && bFetch.Requests[0].Contains("email="), "submit(): the data set went out (" + (bFetch.Requests.Count > 0 ? bFetch.Requests[0] : "none") + ")");
 
     // the form attribute associates an out-of-tree control
     var xFetch = new RecordingFetcher();
@@ -654,7 +657,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     tView2.DispatchClick(tBox2.X + tBox2.Width / 2, tBox2.Y + tBox2.Height / 2);
     await tView2.LastSubmissionTask!;
     var tReq = tFetch.Requests.Single();
-    Check(tReq.ContentType == "text/plain" && tReq.Body == "a=1\r\nb=two words\r\n", "text/plain: name=value lines, unencoded (" + (tReq.Body ?? "null").Replace("\r", "R").Replace("\n", "N") + ")");
+    Check(tReq.ContentType == "text/plain" && tReq.Body == "a=1\r\nb=two words\r\ngo=Send\r\n", "text/plain: name=value lines, unencoded (" + (tReq.Body ?? "null").Replace("\r", "R").Replace("\n", "N") + ")");
 
     // popup flip geometry
     var anchor = new Nct.Layout.Rect(0, 700, 100, 30);
@@ -678,7 +681,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     var pDate = PC(0);
     var pBox = pDate.Box!.Value;
     pView.DispatchClick(pBox.X + pBox.Width / 2, pBox.Y + pBox.Height / 2);
-    Check(pView.GetPopup() is { Kind: "calendar", Cursor: "2026-12-15" }, "calendar: clicking a date input opens the calendar on its value");
+    Check(pView.GetPopup() is { Form: "calendar", Cursor: "2026-12-15" }, "calendar: clicking a date input opens the calendar on its value");
     Check(pView.SendKey("ArrowRight"), "calendar: ArrowRight moves the day");
     Check(pView.GetPopup()?.Cursor == "2026-12-16", "calendar: the cursor is the 16th");
     pView.SendKey("Enter");
@@ -688,7 +691,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     var pMonth = PC(1);
     var pmBox = pMonth.Box!.Value;
     pView.DispatchClick(pmBox.X + pmBox.Width / 2, pmBox.Y + pmBox.Height / 2);
-    Check(pView.GetPopup() is { Kind: "month", Cursor: "2026-06" }, "month: clicking a month input opens the grid");
+    Check(pView.GetPopup() is { Form: "month", Cursor: "2026-06" }, "month: clicking a month input opens the grid");
     pView.SendKey("ArrowDown");
     Check(pView.GetPopup()?.Cursor == "2026-10", "month: ArrowDown moves four months");
     pView.SendKey("Enter");
@@ -697,7 +700,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     var pTime = PC(2);
     var ptBox = pTime.Box!.Value;
     pView.DispatchClick(ptBox.X + ptBox.Width / 2, ptBox.Y + ptBox.Height / 2);
-    Check(pView.GetPopup() is { Kind: "time", Highlight: 18 }, "time: the list opens on the current half hour");
+    Check(pView.GetPopup() is { Form: "time", Highlight: 18 }, "time: the list opens on the current half hour");
     pView.SendKey("ArrowDown");
     pView.SendKey("Enter");
     Check(PC(2).Value == "09:30", "time: choosing the next half hour applies");
@@ -705,7 +708,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     var pDtl = PC(3);
     var pdBox = pDtl.Box!.Value;
     pView.DispatchClick(pdBox.X + pdBox.Width / 2, pdBox.Y + pdBox.Height / 2);
-    Check(pView.GetPopup() is { Kind: "calendar" }, "datetime-local: the calendar opens");
+    Check(pView.GetPopup() is { Form: "calendar" }, "datetime-local: the calendar opens");
     pView.SendKey("ArrowRight");
     pView.SendKey("Enter");
     Check(PC(3).Value == "2026-12-16T08:30", "datetime-local: the date changes, the time is preserved");
@@ -739,7 +742,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     ControlInfo WC(int i) => wView.GetControls().First(c => c.NodeId == wIds[i]);
     var wBox = WC(0).Box!.Value;
     wView.DispatchClick(wBox.X + wBox.Width / 2, wBox.Y + wBox.Height / 2);
-    Check(wView.GetPopup() is { Kind: "week", Cursor: "2026-12-16" }, "week: the calendar opens on the Wednesday of the value's week (cursor " + (wView.GetPopup()?.Cursor ?? "none") + ")");
+    Check(wView.GetPopup() is { Form: "week", Cursor: "2026-12-16" }, "week: the calendar opens on the Wednesday of the value's week (cursor " + (wView.GetPopup()?.Cursor ?? "none") + ")");
     wView.SendKey("Enter");
     Check(WC(0).Value == "2026-W51", "week: choosing the cursor week round-trips the value");
     var wBox2 = WC(0).Box!.Value;
@@ -749,7 +752,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(WC(0).Value == "2026-W52", "week: a week later applies W52 (got " + WC(0).Value + ")");
     var nBox = WC(1).Box!.Value;
     wView.DispatchClick(nBox.X + nBox.Width / 2, nBox.Y + nBox.Height / 2);
-    Check(wView.GetPopup() is { Kind: "week", Cursor: "2026-12-30" }, "week: 2027-W01's Wednesday is in December 2026 (cursor " + (wView.GetPopup()?.Cursor ?? "none") + ")");
+    Check(wView.GetPopup() is { Form: "week", Cursor: "2027-01-06" }, "week: 2027-W01's Wednesday is 2027-01-06, the week of Jan 4 (cursor " + (wView.GetPopup()?.Cursor ?? "none") + ")");
     wView.SendKey("Enter");
     Check(WC(1).Value == "2027-W01", "week: the ISO week-year survives the round trip");
 
@@ -770,6 +773,110 @@ if (JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser week/file-content checks passed");
 }
 else Console.WriteLine("skip: JavaScriptCore unavailable - week/file checks not run");
+
+
+// ---- 19. Scheduling gaps: exception isolation and nested scheduling.
+// A throwing task is recorded and never stops the pump; a timer
+// callback may itself schedule timers and post tasks.
+{
+    var sched2 = new JsTaskScheduler();
+    var seq = new List<string>();
+    sched2.Post(() => throw new InvalidOperationException("boom"));
+    sched2.Post(() => seq.Add("after-error"));
+    sched2.Schedule(() => { seq.Add("outer"); sched2.Schedule(() => seq.Add("nested"), TimeSpan.Zero); sched2.Post(() => seq.Add("posted")); }, TimeSpan.Zero);
+    Check(sched2.RunDue(10, () => { }) == 4 && seq.SequenceEqual(new[] { "after-error", "outer", "posted" }) && sched2.Errors.Count == 1,
+        "w: throwing task isolated, pump continues, nested post runs in the same pump");
+    Check(sched2.RunDue(10, () => { }) == 1 && seq.Count == 4 && seq[3] == "nested",
+        "w: timer scheduled from a timer callback promotes on the next pump");
+}
+
+// ---- 20. Decoding boundary (no JavaScriptCore needed): the declared
+// charset is honoured through the code-pages provider, a BOM never
+// survives, and an unknown charset falls back to UTF-8.
+Check(TextDecoding.DecodeBytes(new byte[] { 0x93, 0x94 }, "windows-1252") == "\u201C\u201D", "d: windows-1252 decodes through the provider");
+Check(TextDecoding.DecodeBytes(new byte[] { 0xEF, 0xBB, 0xBF, 0x41 }, "utf-8") == "A", "d: UTF-8 BOM stripped");
+Check(TextDecoding.DecodeBytes(new byte[] { 0x41 }, "x-bogus-charset") == "A", "d: unknown charset falls back to UTF-8");
+Check(TextDecoding.DecodeBytes(new byte[] { 0xFF, 0xFE, 0x41, 0x00 }, "utf-16") == "A", "d: UTF-16 charset decodes without a BOM");
+
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    // ---- 19b. Scheduling at the JS level: an exception in one timer
+    // does not stop the next; timers nest.
+    using var wView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+    await wView.NavigateAsync(new Uri("https://f.test/"));
+    await wView.RunScriptsAsync();
+    wView.Evaluate("window.__log = []; setTimeout(() => { throw new Error('task boom'); }, 0); setTimeout(() => window.__log.push('second'), 0); setTimeout(() => { window.__log.push('outer'); setTimeout(() => window.__log.push('nested'), 0); }, 0);");
+    wView.PumpScriptTasks();
+    wView.PumpScriptTasks();
+    Check(Equals(wView.Evaluate("window.__log.join(',')"), "second,outer,nested"), "w: JS task exception isolated; nested timer runs");
+
+    // ---- 20b. Teardown: a replaced page's pending timer never fires.
+    using var tView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+    await tView.NavigateAsync(new Uri("https://f.test/"));
+    await tView.RunScriptsAsync();
+    tView.Evaluate("window.__fired = false; setTimeout(() => { window.__fired = true; }, 10);");
+    await tView.NavigateAsync(new Uri("https://f.test/"));
+    await tView.RunScriptsAsync();
+    tView.PumpScriptTasks();
+    Check(Equals(tView.Evaluate("typeof window.__fired"), "undefined"), "t: replaced page's timer and globals are gone with its context");
+
+    // ---- 21. AbortController / AbortSignal (the Web IDL pilot).
+    using var aView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+    await aView.NavigateAsync(new Uri("https://f.test/"));
+    await aView.RunScriptsAsync();
+    Check(Equals(aView.Evaluate("var c = new AbortController(); c.signal === c.signal"), true), "a: controller.signal identity is stable");
+    Check(Equals(aView.Evaluate("c.signal.aborted"), false), "a: signal starts un-aborted");
+    Check(Equals(aView.Evaluate("c.signal.reason === undefined"), true), "a: reason is undefined before abort");
+    aView.Evaluate("window.__order = []; c.signal.addEventListener('abort', () => window.__order.push('one')); c.signal.addEventListener('abort', () => window.__order.push('two'), { once: true }); var removed = () => window.__order.push('removed'); c.signal.addEventListener('abort', removed); c.signal.removeEventListener('abort', removed); c.signal.onabort = () => window.__order.push('prop');");
+    aView.Evaluate("c.abort(); c.abort();");
+    Check(Equals(aView.Evaluate("window.__order.join(',')"), "one,two,prop"), "a: listeners fire once, in order, removal honoured, onabort last");
+    Check(Equals(aView.Evaluate("c.signal.aborted && c.signal.reason.name"), "AbortError"), "a: default reason is an AbortError");
+    aView.Evaluate("var c2 = new AbortController(); var mine = { code: 7 }; c2.abort(mine); window.__caught = null; try { c2.signal.throwIfAborted(); } catch (e) { window.__caught = e; }");
+    Check(Equals(aView.Evaluate("window.__caught === mine && c2.signal.reason === mine"), true), "a: custom reason passes through throwIfAborted by identity");
+    Check(Equals(aView.Evaluate("AbortSignal.abort().aborted"), true), "a: AbortSignal.abort() is born aborted");
+    aView.Evaluate("window.__ts = AbortSignal.timeout(0);");
+    Check(Equals(aView.Evaluate("window.__ts.aborted"), false), "a: timeout signal is not aborted synchronously");
+    aView.PumpScriptTasks();
+    Check(Equals(aView.Evaluate("window.__ts.aborted && window.__ts.reason.name"), "TimeoutError"), "a: timeout aborts on the task queue with a TimeoutError");
+    Console.WriteLine("Browser scheduling/teardown/abort checks passed");
+
+    // ---- 22. fetch(): the minimal Fetch-facing slice over the
+    // checked transport, plus the capability denial.
+    var fStub = new FetchStubFetcher();
+    using var fView = new BrowserPageView(new BrowserSession(new FakeParser(), fStub), fStub, networkGrant);
+    await fView.NavigateAsync(new Uri("https://f.test/"));
+    await fView.RunScriptsAsync();
+    fView.Evaluate("window.__fr = 'pending'; fetch('https://example.test/data').then(r => { window.__fs = r.status; window.__fo = r.ok; window.__fc = r.headers.get('content-type'); return r.text(); }).then(t => { window.__fr = t; }).catch(e => { window.__fr = 'error:' + e.name; });");
+    for (int i = 0; i < 20 && Equals(fView.Evaluate("window.__fr"), "pending"); i++) { fView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(Equals(fView.Evaluate("window.__fr"), "hello fetch"), "f: fetch resolves and text() decodes the body");
+    Check(Equals(fView.Evaluate("window.__fs"), 200.0) && Equals(fView.Evaluate("window.__fo"), true), "f: status and ok exposed");
+    Check(Equals(fView.Evaluate("window.__fc"), "text/plain; charset=utf-8"), "f: content-type header readable");
+    using var fDenied = new BrowserPageView(new BrowserSession(new FakeParser(), fStub), fStub);
+    await fDenied.NavigateAsync(new Uri("https://f.test/"));
+    await fDenied.RunScriptsAsync();
+    fDenied.Evaluate("window.__fr = 'pending'; fetch('https://example.test/data').then(() => { window.__fr = 'resolved'; }).catch(e => { window.__fr = 'error:' + e.name; });");
+    for (int i = 0; i < 20 && Equals(fDenied.Evaluate("window.__fr"), "pending"); i++) { fDenied.PumpScriptTasks(); await Task.Delay(10); }
+    Check(Equals(fDenied.Evaluate("window.__fr"), "error:TypeError"), "f: without the network grant fetch rejects");
+    Console.WriteLine("Browser fetch checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - scheduling/abort/fetch checks not run");
+
+// ---- 20c. A late stylesheet from a superseded navigation never
+// reaches the published page (lexbor + a gated checked fetcher).
+if (LexborHtmlParser.IsAvailable)
+{
+    var gated = new GatedStyleFetcher();
+    using var gView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gated), gated, networkGrant);
+    var lateNavA = gView.NavigateAsync(new Uri("https://late.test/a"));
+    await gated.StyleRequested.Task;
+    await gView.NavigateAsync(new Uri("https://late.test/b"));
+    gated.ReleaseStyle();
+    try { await lateNavA; } catch (OperationCanceledException) { }
+    Check(gView.CurrentUri?.OriginalString == "https://late.test/b" && PageText(gView).Contains("page-b"),
+        "t: superseded navigation with a late stylesheet unwinds; the newer page stands");
+    Console.WriteLine("Browser late-stylesheet checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - late-stylesheet check not run");
 
 Console.WriteLine("Browser page-context checks passed");
 
@@ -1101,5 +1208,70 @@ sealed class FakeParser : IHtmlByteParser
             new(ImportedHtmlKind.Element, "body", Children: bodyChildren.ToArray()),
         ]);
         return new([html], []);
+    }
+}
+
+/// <summary>Serves one canned resource through the CHECKED path (the
+/// policy delegate runs first), and a dummy document through the plain
+/// path (FakeParser ignores the bytes).</summary>
+sealed class FetchStubFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("hello fetch")));
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:stub")));
+}
+
+/// <summary>Documents over the plain path; the stylesheet over the
+/// checked path is held at a gate until the check releases it.</summary>
+sealed class GatedStyleFetcher : PageFetcher
+{
+    private readonly TaskCompletionSource styleGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource StyleRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void ReleaseStyle() => styleGate.TrySetResult();
+
+    public override async Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        string html = uri.AbsolutePath == "/a"
+            ? "<html><head><link rel=stylesheet href=\"https://late.test/slow.css\"></head><body><p>page-a</p></body></html>"
+            : "<html><body><p>page-b</p></body></html>";
+        return new(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html));
+    }
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        StyleRequested.TrySetResult();
+        await styleGate.Task;
+        return new(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("p { color: #010203; }"));
+    }
+}
+
+/// <summary>A checked fetcher held at a gate: records request URLs
+/// and answers a one-line landing page once released.</summary>
+sealed class GatedSubmitFetcher : PageFetcher
+{
+    private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public List<string> Requests { get; } = [];
+    public void Release() => gate.TrySetResult();
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        Requests.Add(uri.OriginalString);
+        await gate.Task;
+        return new(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed"));
+    }
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        Requests.Add(uri.OriginalString);
+        await gate.Task;
+        return new(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed"));
     }
 }

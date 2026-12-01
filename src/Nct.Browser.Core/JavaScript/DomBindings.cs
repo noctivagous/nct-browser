@@ -119,15 +119,21 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> styleWrappers = new(StringComparer.Ordinal);
     private IntPtr documentClass;
     private IntPtr navigatorClass;
+    private IntPtr abortControllerClass;
+    private IntPtr abortSignalClass;
+    private readonly IPageNetworkBridge? network;
+    private readonly List<AbortSignalState> abortSignals = [];
+    private readonly List<FetchCall> fetchCalls = [];
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null)
     {
         this.context = context;
         this.document = document;
         this.scheduler = scheduler;
         this.controls = controls;
         this.layout = layout;
+        this.network = network;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
@@ -159,6 +165,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("clearInterval", MakeHostFunction("clearInterval"));
         queueMicrotaskFunction = CreateQueueMicrotaskFunction();
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
+        InstallAbortAndFetch();
     }
 
     private void SetGlobal(string name, IntPtr value)
@@ -182,6 +189,7 @@ internal sealed class DomBindings : IDisposable
     private sealed class HostFunction(DomBindings bindings, string name)
     {
         public DomBindings Bindings = bindings;
+        public object? State;
         public string Name = name;
     }
 
@@ -197,9 +205,9 @@ internal sealed class DomBindings : IDisposable
         return JSClassCreate(ref definition);
     }
 
-    private IntPtr MakeHostFunction(string name)
+    private IntPtr MakeHostFunction(string name, object? state = null)
     {
-        var handle = GCHandle.Alloc(new HostFunction(this, name));
+        var handle = GCHandle.Alloc(new HostFunction(this, name) { State = state });
         var obj = JSObjectMake(context, hostFunctionClass, GCHandle.ToIntPtr(handle));
         JSValueProtect(context, obj);
         hostFunctionObjects.Add(obj);
@@ -221,6 +229,12 @@ internal sealed class DomBindings : IDisposable
             "setTimeout" => bindings.StartTimer(ctx, args, interval: false),
             "setInterval" => bindings.StartTimer(ctx, args, interval: true),
             "clearTimeout" or "clearInterval" => bindings.StopTimer(ctx, args),
+            "AbortSignal.abort" => bindings.AbortSignalStatic(ctx, args),
+            "AbortSignal.timeout" => bindings.AbortSignalTimeout(ctx, args),
+            "fetch" => bindings.StartFetch(ctx, args),
+            "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
+            "responseText" => bindings.ResponseText(ctx, host),
+            "headersGet" => bindings.HeadersGet(ctx, host, args),
             _ => JSValueMakeUndefined(ctx),
         };
     }
@@ -277,6 +291,421 @@ internal sealed class DomBindings : IDisposable
             return fn;
         }
         finally { JSStringRelease(source); }
+    }
+
+
+    // ---- AbortController / AbortSignal and fetch() -------------------------
+    //
+    // The Web IDL pilot family (see plans/web-idl-bindings.md). The IDL
+    // subset exercised: constructors, a readonly attribute (signal,
+    // aborted, reason), methods with an optional argument (abort),
+    // statics (AbortSignal.abort / .timeout), an event-handler attribute
+    // (onabort) and addEventListener/removeEventListener for one event
+    // type. DOMException is not modelled: the default reasons are Error
+    // objects renamed AbortError / TimeoutError. fetch() is the minimal
+    // Fetch-facing slice: GET only, no options object beyond a URL (or
+    // an object with a url property), no request headers or body, no
+    // AbortSignal integration, no CORS enforcement — the checked
+    // transport's capability and redirect policy are what gate it.
+
+    private sealed class AbortSignalState(DomBindings bindings)
+    {
+        public DomBindings Bindings = bindings;
+        public bool Aborted;
+        public IntPtr Reason = IntPtr.Zero;
+        public IntPtr Wrapper = IntPtr.Zero;
+        public IntPtr OnAbort = IntPtr.Zero;
+        public List<(IntPtr Callback, bool Once)> Listeners = [];
+    }
+
+    private sealed class AbortControllerState(DomBindings bindings, AbortSignalState signal)
+    {
+        public DomBindings Bindings = bindings;
+        public AbortSignalState Signal = signal;
+    }
+
+    /// <summary>The global constructor objects are instances of their
+    /// own class whose private data is this holder, so the constructor
+    /// callback can recover the bindings instance.</summary>
+    private sealed class BindingsHolder(DomBindings bindings) { public DomBindings Bindings = bindings; }
+
+    private sealed class FetchCall(DomBindings bindings)
+    {
+        public DomBindings Bindings = bindings;
+        public IntPtr Resolve = IntPtr.Zero;
+        public IntPtr Reject = IntPtr.Zero;
+        public bool Settled;
+    }
+
+    private sealed class ResponseState(DomBindings bindings, PageFetchResult result)
+    {
+        public DomBindings Bindings = bindings;
+        public PageFetchResult Result = result;
+    }
+
+    private static readonly CallAsConstructorCallback constructAbortController = ConstructAbortController;
+    private static readonly CallAsConstructorCallback constructAbortSignal = ConstructAbortSignal;
+    private static readonly GetPropertyCallback getSignal = GetSignal;
+    private static readonly CallAsFunctionCallback callControllerAbort = CallControllerAbort;
+    private static readonly GetPropertyCallback getAborted = GetAborted;
+    private static readonly GetPropertyCallback getReason = GetReason;
+    private static readonly GetPropertyCallback getOnAbort = GetOnAbort;
+    private static readonly SetPropertyCallback setOnAbort = SetOnAbort;
+    private static readonly CallAsFunctionCallback callSignalAddEventListener = CallSignalAddEventListener;
+    private static readonly CallAsFunctionCallback callSignalRemoveEventListener = CallSignalRemoveEventListener;
+    private static readonly CallAsFunctionCallback callThrowIfAborted = CallThrowIfAborted;
+
+    private void InstallAbortAndFetch()
+    {
+        abortSignalClass = CreateConstructibleClass("AbortSignal",
+            [("aborted", getAborted, null, 2), ("reason", getReason, null, 2), ("onabort", getOnAbort, setOnAbort, 0)],
+            [("addEventListener", callSignalAddEventListener, 0), ("removeEventListener", callSignalRemoveEventListener, 0), ("throwIfAborted", callThrowIfAborted, 0)],
+            constructAbortSignal);
+        abortControllerClass = CreateConstructibleClass("AbortController",
+            [("signal", getSignal, null, 2)],
+            [("abort", callControllerAbort, 0)],
+            constructAbortController);
+        var signalCtor = JSObjectMake(context, abortSignalClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        SetProp(signalCtor, "abort", MakeHostFunction("AbortSignal.abort"));
+        SetProp(signalCtor, "timeout", MakeHostFunction("AbortSignal.timeout"));
+        SetGlobal("AbortSignal", signalCtor);
+        var controllerCtor = JSObjectMake(context, abortControllerClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        SetGlobal("AbortController", controllerCtor);
+        if (network is not null) SetGlobal("fetch", MakeHostFunction("fetch"));
+    }
+
+    private IntPtr CreateConstructibleClass(string name, (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] values, (string, CallAsFunctionCallback, uint)[] functions, CallAsConstructorCallback constructor)
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8(name),
+            staticValues = BuildStaticValues(values),
+            staticFunctions = BuildStaticFunctions(functions),
+            callAsConstructor = Marshal.GetFunctionPointerForDelegate(constructor),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private void SetProp(IntPtr obj, string name, IntPtr value)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        JSObjectSetProperty(context, obj, jsName, value, 0, out _);
+        JSStringRelease(jsName);
+    }
+
+    private IntPtr GetGlobalProp(string name)
+    {
+        var global = JSContextGetGlobalObject(context);
+        var jsName = JSStringCreateWithUTF8CString(name);
+        var value = JSObjectGetProperty(context, global, jsName, out _);
+        JSStringRelease(jsName);
+        return value;
+    }
+
+    private static DomBindings? BindingsOfConstructor(IntPtr constructor)
+    {
+        var priv = JSObjectGetPrivate(constructor);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as BindingsHolder)?.Bindings;
+    }
+
+    private static IntPtr ConstructAbortController(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        var state = new AbortControllerState(bindings, bindings.NewAbortSignal());
+        return JSObjectMake(ctx, bindings.abortControllerClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+    }
+
+    private static IntPtr ConstructAbortSignal(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        return bindings.NewAbortSignal().Wrapper;
+    }
+
+    private AbortSignalState NewAbortSignal()
+    {
+        var state = new AbortSignalState(this);
+        var obj = JSObjectMake(context, abortSignalClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(context, obj);
+        state.Wrapper = obj;
+        abortSignals.Add(state);
+        return state;
+    }
+
+    private static AbortSignalState? SignalOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as AbortSignalState;
+    }
+
+    private static AbortControllerState? ControllerOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as AbortControllerState;
+    }
+
+    private static IntPtr GetSignal(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return ControllerOf(obj)?.Signal.Wrapper ?? JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallControllerAbort(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ControllerOf(thisObject) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        var reason = count > 0 ? Marshal.ReadIntPtr(arguments) : IntPtr.Zero;
+        state.Bindings.AbortSignal(state.Signal, reason, "AbortError");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetAborted(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, SignalOf(obj)?.Aborted ?? false);
+    }
+
+    private static IntPtr GetReason(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SignalOf(obj);
+        return state is { Aborted: true } ? state.Reason : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetOnAbort(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SignalOf(obj);
+        return state is null || state.OnAbort == IntPtr.Zero ? JSValueMakeNull(ctx) : state.OnAbort;
+    }
+
+    private static bool SetOnAbort(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SignalOf(obj);
+        if (state is null) return false;
+        if (state.OnAbort != IntPtr.Zero) JSValueUnprotect(ctx, state.OnAbort);
+        state.OnAbort = JSObjectIsFunction(ctx, value) ? value : IntPtr.Zero;
+        if (state.OnAbort != IntPtr.Zero) JSValueProtect(ctx, state.OnAbort);
+        return true;
+    }
+
+    private static IntPtr CallSignalAddEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SignalOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        if (ToManagedString(ctx, args[0]) != "abort" || !JSObjectIsFunction(ctx, args[1])) return JSValueMakeUndefined(ctx);
+        bool once = false;
+        if (count > 2 && JSValueIsObject(ctx, args[2]))
+        {
+            var onceName = JSStringCreateWithUTF8CString("once");
+            once = JSValueToBoolean(ctx, JSObjectGetProperty(ctx, args[2], onceName, out _));
+            JSStringRelease(onceName);
+        }
+        if (state.Listeners.Any(l => l.Callback == args[1])) return JSValueMakeUndefined(ctx);
+        JSValueProtect(ctx, args[1]);
+        state.Listeners.Add((args[1], once));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallSignalRemoveEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SignalOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        if (ToManagedString(ctx, args[0]) != "abort") return JSValueMakeUndefined(ctx);
+        int index = state.Listeners.FindIndex(l => l.Callback == args[1]);
+        if (index >= 0) { JSValueUnprotect(ctx, state.Listeners[index].Callback); state.Listeners.RemoveAt(index); }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallThrowIfAborted(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SignalOf(thisObject);
+        if (state is { Aborted: true }) exception = state.Reason;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr AbortSignalStatic(IntPtr ctx, IntPtr[] args)
+    {
+        var state = NewAbortSignal();
+        AbortSignal(state, args.Length > 0 ? args[0] : IntPtr.Zero, "AbortError");
+        return state.Wrapper;
+    }
+
+    private IntPtr AbortSignalTimeout(IntPtr ctx, IntPtr[] args)
+    {
+        var state = NewAbortSignal();
+        var ms = args.Length > 0 ? JSValueToNumber(ctx, args[0], out _) : 0;
+        if (double.IsNaN(ms) || ms < 0) ms = 0;
+        scheduler.Schedule(() => { if (!disposed) AbortSignal(state, IntPtr.Zero, "TimeoutError"); }, TimeSpan.FromMilliseconds(ms));
+        return state.Wrapper;
+    }
+
+    /// <summary>Fires a signal: idempotent; the reason is the supplied
+    /// value or a fresh named Error. Listeners run in registration
+    /// order with the signal as this and a {type, target} event.</summary>
+    private void AbortSignal(AbortSignalState state, IntPtr reason, string defaultName)
+    {
+        if (state.Aborted || disposed) return;
+        state.Aborted = true;
+        state.Reason = reason != IntPtr.Zero ? reason : MakeNamedError(defaultName, defaultName == "TimeoutError" ? "The operation timed out" : "The operation was aborted");
+        JSValueProtect(context, state.Reason);
+        var listeners = state.Listeners.ToArray();
+        state.Listeners.RemoveAll(l => l.Once);
+        var ev = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(ev, "type", MakeString(context, "abort"));
+        SetProp(ev, "target", state.Wrapper);
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, ev);
+            foreach (var (callback, _) in listeners) CallAbortListener(callback, state.Wrapper, buffer);
+            if (state.OnAbort != IntPtr.Zero) CallAbortListener(state.OnAbort, state.Wrapper, buffer);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private void CallAbortListener(IntPtr callback, IntPtr thisObject, IntPtr argsBuffer)
+    {
+        JSObjectCallAsFunction(context, callback, thisObject, 1, argsBuffer, out var ex);
+        if (ex != IntPtr.Zero) scheduler.Errors.Add($"abort listener: {ToManagedString(context, ex)}");
+    }
+
+    private IntPtr MakeNamedError(string name, string message)
+    {
+        var source = JSStringCreateWithUTF8CString("new Error('" + message.Replace("'", "") + "')");
+        try
+        {
+            var error = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
+            if (ex != IntPtr.Zero || error == IntPtr.Zero) return MakeString(context, name + ": " + message);
+            SetProp(error, "name", MakeString(context, name));
+            return error;
+        }
+        finally { JSStringRelease(source); }
+    }
+
+    private static IntPtr[] ReadArgs(IntPtr arguments, int count)
+    {
+        var args = new IntPtr[count];
+        for (int i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, i * IntPtr.Size);
+        return args;
+    }
+
+    // ---- fetch() -----------------------------------------------------------
+
+    private IntPtr StartFetch(IntPtr ctx, IntPtr[] args)
+    {
+        if (network is null || args.Length == 0) return JSValueMakeUndefined(ctx);
+        string url;
+        if (JSValueIsObject(ctx, args[0]))
+        {
+            var urlName = JSStringCreateWithUTF8CString("url");
+            var urlValue = JSObjectGetProperty(ctx, args[0], urlName, out _);
+            JSStringRelease(urlName);
+            url = ToManagedString(ctx, urlValue);
+        }
+        else url = ToManagedString(ctx, args[0]);
+        var call = new FetchCall(this);
+        fetchCalls.Add(call);
+        var executor = MakeHostFunction("fetchExecutor", call);
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        IntPtr promise;
+        try
+        {
+            Marshal.WriteIntPtr(buffer, executor);
+            promise = JSObjectCallAsConstructor(ctx, GetGlobalProp("Promise"), 1, buffer, out var ex);
+            if (ex != IntPtr.Zero || promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+        network.Fetch(url, (result, failure) => CompleteFetch(call, result, failure));
+        return promise;
+    }
+
+    private IntPtr FetchExecutor(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is FetchCall call && args.Length >= 2)
+        {
+            call.Resolve = args[0];
+            call.Reject = args[1];
+            JSValueProtect(ctx, call.Resolve);
+            JSValueProtect(ctx, call.Reject);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void CompleteFetch(FetchCall call, PageFetchResult? result, PageFetchFailure? failure)
+    {
+        if (call.Settled || disposed) return;
+        call.Settled = true;
+        fetchCalls.Remove(call);
+        if (result is null)
+            CallWithOneArg(call.Reject, MakeNamedError("TypeError", "fetch failed: " + (failure?.Message ?? "network error")));
+        else
+            CallWithOneArg(call.Resolve, BuildResponse(result));
+        if (call.Resolve != IntPtr.Zero) JSValueUnprotect(context, call.Resolve);
+        if (call.Reject != IntPtr.Zero) JSValueUnprotect(context, call.Reject);
+    }
+
+    private void CallWithOneArg(IntPtr function, IntPtr arg)
+    {
+        if (function == IntPtr.Zero) return;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, arg);
+            JSObjectCallAsFunction(context, function, JSContextGetGlobalObject(context), 1, buffer, out var ex);
+            if (ex != IntPtr.Zero) scheduler.Errors.Add($"fetch settlement: {ToManagedString(context, ex)}");
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private IntPtr BuildResponse(PageFetchResult result)
+    {
+        var state = new ResponseState(this, result);
+        var response = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(response, "status", JSValueMakeNumber(context, result.Status));
+        SetProp(response, "ok", JSValueMakeBoolean(context, result.Status is >= 200 and <= 299));
+        SetProp(response, "url", MakeString(context, result.FinalUrl));
+        var headers = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(headers, "get", MakeHostFunction("headersGet", state));
+        SetProp(response, "headers", headers);
+        SetProp(response, "text", MakeHostFunction("responseText", state));
+        return response;
+    }
+
+    private IntPtr ResponseText(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is not ResponseState state) return JSValueMakeUndefined(ctx);
+        var text = TextDecoding.DecodeBytes(state.Result.Bytes, state.Result.CharacterSet);
+        var promiseCtor = GetGlobalProp("Promise");
+        var resolveName = JSStringCreateWithUTF8CString("resolve");
+        var resolve = JSObjectGetProperty(ctx, promiseCtor, resolveName, out _);
+        JSStringRelease(resolveName);
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, MakeString(ctx, text));
+            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private IntPtr HeadersGet(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not ResponseState state || args.Length == 0) return JSValueMakeNull(ctx);
+        var name = ToManagedString(ctx, args[0]).ToLowerInvariant();
+        if (name == "content-type" && state.Result.ContentType is { } contentType)
+            return MakeString(ctx, state.Result.CharacterSet is { Length: > 0 } cs && !contentType.Contains("charset", StringComparison.OrdinalIgnoreCase)
+                ? contentType + "; charset=" + cs : contentType);
+        return JSValueMakeNull(ctx);
     }
 
     // ---- navigator ------------------------------------------------------------
@@ -1461,6 +1890,20 @@ internal sealed class DomBindings : IDisposable
         timerCallbacks.Clear();
         foreach (var obj in hostFunctionObjects) JSValueUnprotect(context, obj);
         hostFunctionObjects.Clear();
+        foreach (var state in abortSignals)
+        {
+            JSValueUnprotect(context, state.Wrapper);
+            if (state.Reason != IntPtr.Zero) JSValueUnprotect(context, state.Reason);
+            if (state.OnAbort != IntPtr.Zero) JSValueUnprotect(context, state.OnAbort);
+            foreach (var (callback, _) in state.Listeners) JSValueUnprotect(context, callback);
+        }
+        abortSignals.Clear();
+        foreach (var call in fetchCalls)
+        {
+            if (call.Resolve != IntPtr.Zero) JSValueUnprotect(context, call.Resolve);
+            if (call.Reject != IntPtr.Zero) JSValueUnprotect(context, call.Reject);
+        }
+        fetchCalls.Clear();
         if (queueMicrotaskFunction != IntPtr.Zero) { JSValueUnprotect(context, queueMicrotaskFunction); queueMicrotaskFunction = IntPtr.Zero; }
         if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
@@ -1468,6 +1911,8 @@ internal sealed class DomBindings : IDisposable
         if (navigatorClass != IntPtr.Zero) JSClassRelease(navigatorClass);
         if (classListClass != IntPtr.Zero) JSClassRelease(classListClass);
         if (eventClass != IntPtr.Zero) JSClassRelease(eventClass);
+        if (abortControllerClass != IntPtr.Zero) JSClassRelease(abortControllerClass);
+        if (abortSignalClass != IntPtr.Zero) JSClassRelease(abortSignalClass);
         // GCHandles are freed by OnFinalize as wrappers are collected after
         // the unprotect above; freeing them here too would double-free.
         foreach (var ptr in allocations) Marshal.FreeHGlobal(ptr);
@@ -1500,6 +1945,7 @@ internal sealed class DomBindings : IDisposable
     private delegate bool SetPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr CallAsFunctionCallback(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception);
+    private delegate IntPtr CallAsConstructorCallback(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void FinalizeCallback(IntPtr obj);
 
@@ -1520,6 +1966,9 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueToBoolean(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArray(IntPtr ctx, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsFunction(IntPtr ctx, IntPtr obj, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsConstructor(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsObject(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern bool JSObjectIsFunction(IntPtr ctx, IntPtr obj);

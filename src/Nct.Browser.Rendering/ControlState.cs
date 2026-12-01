@@ -106,7 +106,7 @@ public sealed record PopupState(string NodeId, ControlKind Kind, int Highlight, 
 public sealed record PopupPaintInfo(string NodeId, ControlKind Kind, Rect Anchor, IReadOnlyList<string> Options, int Highlight, int SelectedIndex, double FontSize, FontFace Face, int Offset = 0, string Form = "list", double ViewportHeight = 0, string? Cursor = null);
 
 /// <summary>What debug consumers see of an open popup.</summary>
-public sealed record PopupInfo(string NodeId, string Kind, int Highlight, IReadOnlyList<string> Options, string? Cursor = null);
+public sealed record PopupInfo(string NodeId, string Kind, int Highlight, IReadOnlyList<string> Options, string? Cursor = null, string Form = "");
 
 /// <summary>The color palette a color control's popup offers: the
 /// sixteen basic CSS colors, in specification order.</summary>

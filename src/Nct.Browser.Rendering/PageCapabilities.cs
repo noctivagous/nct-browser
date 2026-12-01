@@ -7,7 +7,9 @@ public enum PageCapability { Network, Storage, FileSystem, Clipboard, Debug, She
 /// <summary>
 /// Immutable host grants for a page. An absent grant is denied. A grant alone
 /// never replaces origin, permission, secure-context or resource policy.
-/// Existing resource and debug paths do not yet enforce this contract.
+/// Enforcement today: the view checks Network for page subresources, form
+/// submissions and fetch(); the debug server enforces its own token policy.
+/// Top-level navigation is host-initiated and is not capability-gated.
 /// </summary>
 public sealed class PageCapabilities
 {

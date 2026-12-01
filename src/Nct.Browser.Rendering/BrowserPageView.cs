@@ -247,6 +247,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var target = new Uri(baseUri, src);
                 var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+                if (context.Token.IsCancellationRequested) return;
                 var image = SKImage.FromEncodedData(fetched.Bytes);
                 if (image is null) { context.ImageDiagnostics.Add($"image did not decode: {src}"); continue; }
                 context.Images[element.Id] = image;
@@ -892,6 +893,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var target = new Uri(baseUri, href);
                     var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+                    if (context.Token.IsCancellationRequested) return;
                     context.AuthorSheets.Add(CssStylesheetParser.Parse(Decode(fetched)));
                 }
                 catch (Exception ex) { context.StyleDiagnostics.Add($"stylesheet fetch failed ({href}): {ex.Message}"); }
@@ -993,7 +995,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context));
         return context.JsEngine;
     }
 
@@ -1355,6 +1357,43 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return false;
     }
 
+    /// <summary>The page's fetch() surface for one context: URL
+    /// resolution against the page URL, the checked transport (the
+    /// capability grant and per-redirect policy apply exactly as for
+    /// subresources), and completion marshalled onto the context's
+    /// engine task queue. A torn-down context never completes.</summary>
+    private sealed class PageNetworkBridge(BrowserPageView view, PageContext context) : IPageNetworkBridge
+    {
+        public void Fetch(string url, Action<PageFetchResult?, PageFetchFailure?> completion)
+        {
+            if (context.Token.IsCancellationRequested) return;
+            if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, url, out var target))
+            {
+                view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
+                return;
+            }
+            _ = RunAsync();
+            async Task RunAsync()
+            {
+                try
+                {
+                    var fetched = await view.fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), context.Token);
+                    view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes), null);
+                }
+                catch (Exception ex)
+                {
+                    view.QueueFetchCompletion(context, completion, null, new PageFetchFailure(ex.Message));
+                }
+            }
+        }
+    }
+
+    private void QueueFetchCompletion(PageContext context, Action<PageFetchResult?, PageFetchFailure?> completion, PageFetchResult? result, PageFetchFailure? failure)
+    {
+        try { context.JsEngine?.QueueTask(() => completion(result, failure)); }
+        catch (ObjectDisposedException) { /* the page is gone; its promise never settles */ }
+    }
+
     private sealed class ControlBridge(BrowserPageView owner, PageContext context) : IControlBridge
     {
         public string? GetControlValue(string nodeId)
@@ -1626,7 +1665,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Popup is not { } popup) return null;
-        return new PopupInfo(popup.NodeId, popup.Form.Length > 0 ? popup.Form : popup.Kind.ToString(), popup.Highlight, PopupOptions(context, popup), popup.Cursor);
+        return new PopupInfo(popup.NodeId, popup.Kind.ToString(), popup.Highlight, PopupOptions(context, popup), popup.Cursor, popup.Form);
     }
 
     /// <summary>Applies a popup choice: the selection (or color)
@@ -1904,15 +1943,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return builder.ToString();
     }
 
-    private static string Decode(FetchedPage page)
-    {
-        if (page.CharacterSet is { Length: > 0 } charset)
-        {
-            try { return Encoding.GetEncoding(charset).GetString(page.Bytes); }
-            catch (ArgumentException) { /* fall through to UTF-8 */ }
-        }
-        return Encoding.UTF8.GetString(page.Bytes);
-    }
+    private static string Decode(FetchedPage page) => TextDecoding.DecodeBytes(page.Bytes, page.CharacterSet);
 
     public void Dispose()
     {

@@ -21,6 +21,7 @@ import re
 import sys
 import time
 import urllib.parse
+import os
 import urllib.request
 import urllib.error
 
@@ -28,14 +29,24 @@ CDP_HTTP = "http://127.0.0.1:9223"
 NCT_HTTP = "http://127.0.0.1:8797"
 
 
+def _nct_request(url, method="GET"):
+    # The debug server is opt-in and token-guarded: the shell is
+    # launched with NCT_DEBUG_TOKEN set, and the tooling reads the
+    # same variable from its own environment. Never hard-code it.
+    request = urllib.request.Request(url, method=method)
+    token = os.environ.get("NCT_DEBUG_TOKEN")
+    if token and url.startswith(NCT_HTTP):
+        request.add_header("X-Nct-Debug-Token", token)
+    return request
+
+
 def http_json(url, timeout=15):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    with urllib.request.urlopen(_nct_request(url), timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
 def http_text(url, method="GET", timeout=30):
-    request = urllib.request.Request(url, method=method)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib.request.urlopen(_nct_request(url, method), timeout=timeout) as response:
         return response.read().decode("utf-8")
 
 
