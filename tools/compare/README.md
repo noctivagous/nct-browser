@@ -123,10 +123,11 @@ identically except one Courier New line that is an exact boundary
 case; `wpt/trailing-ideographic-space-001.html` — its positioned
 `width: max-content` boxes now shrink-wrap (they previously took the
 full containing-block width) and its `<br>` breaks are honoured, so
-the box structure matches Chrome; the remaining width delta on that
-page is one glyph advance (あ measures ≈13.1px through the fallback
-face NCT picks, Yu Gothic UI, vs 16.0 in Chrome's Yu Gothic) — the
-script-aware fallback slice's subject, not a sizing error. The
+the box structure matches Chrome; its widths then matched Chrome
+exactly once script-aware font fallback landed (below). One line
+record still groups the ideographic space with the preceding kana
+where Chrome's records split it, at equal line widths — a
+tokenization difference in the records, not a wrap difference. The
 `ch`-unit tests (`hanging-whitespace-004`, `white-space-normal-011`,
 `break-spaces-001`, `line-break-anywhere-001`) diverge at content
 width because NCT does not resolve the `ch` unit yet, and
@@ -135,6 +136,18 @@ unimplemented properties — feature gaps, not measurement differences.
 
 ## Known systematic differences
 
+- **CJK fallback (resolved 2026-11-30).** Per-character platform
+  fallback (SKFontManager.MatchCharacter) answered with UI fonts —
+  Yu Gothic UI, whose U+3002 advances 10.62px and U+3042 13.06px at
+  16px against 16.00 in the document fonts — and alternated faces
+  inside a word; example.com's Chinese paragraph wrapped one
+  character late and the WPT fixture's kana measured narrow.
+  Fallback is now script-aware (ICU script runs, one document font
+  per run, neutrals clustered with their run): the paragraph wraps
+  identically with Microsoft YaHei resolved on both sides, and the
+  fixture's widths match Chrome's exactly. Details in
+  `docs/ARCHITECTURE.md`, "Script-aware font fallback"; the
+  `fallbackprobe` CLI verb reproduces the measurements.
 - **Fonts.** Same reported family and closely matching advances;
   visual rendering differs, cause under investigation. On
   `testpages/flex-text.html` both browsers select Arial (Chrome's

@@ -1,6 +1,7 @@
 using Nct.Browser.Core;
 using Nct.Browser.Core.JavaScript;
 using Nct.Browser.Core.Lexbor;
+using Nct.Browser.Core.Text;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
 
@@ -287,5 +288,35 @@ if (args[0] == "fontprobe")
     return 0;
 }
 
-Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script> | runfile <file.html> <file.png> | runpage <url> <file.png> | clickfile <file.html> <x> <y> | fontprobe [family] [size]]");
+if (args[0] == "fallbackprobe")
+{
+    // Script-aware fallback probe: for each probe character, its ICU
+    // script (code + name, which also verifies the UnicodeScript
+    // constants), the platform fallback MatchCharacter picks, whether
+    // the candidate faces have the glyph, and the shaped advance in
+    // each candidate face at 16px. Then whole strings through
+    // FontFallback.SegmentText under a Segoe UI primary, showing the
+    // segments and faces the current fallback produces.
+    Console.WriteLine($"icu uscript available: {UnicodeScript.IsAvailable}");
+    (int Cp, string Label)[] chars = [(0x3042, "あ hiragana"), (0x30A2, "ア katakana"), (0x3002, "。 ideographic full stop"), (0x3000, "　 ideographic space"), (0x6F22, "漢 han"), (0x4E2D, "中 han"), (0x41, "A latin"), (0x645, "م arabic"), (0x434, "Д cyrillic")];
+    string[] candidates = ["Segoe UI", "Microsoft YaHei", "Yu Gothic", "Yu Gothic UI", "Meiryo", "Arial"];
+    var faces = candidates.Select(name => (Name: name, Face: SkiaSharp.SKFontManager.Default.MatchFamily(name))).ToArray();
+    foreach (var (cp, label) in chars)
+    {
+        var script = UnicodeScript.GetScript(cp);
+        var match = SkiaSharp.SKFontManager.Default.MatchCharacter(cp);
+        var cells = faces.Select(f => f.Face is null ? $"{f.Name}: (not installed)" : $"{f.Name}: glyph={(f.Face.GetGlyph(cp) != 0 ? "yes" : "no")} adv={(f.Face.GetGlyph(cp) != 0 ? FontFallback.Shape(char.ConvertFromUtf32(cp), f.Face, 16).Width : 0):F2}");
+        Console.WriteLine($"U+{cp:X4} {label}: script={script} ({UnicodeScript.GetName(script)}) matchCharacter={match?.FamilyName ?? "(none)"}");
+        foreach (var cell in cells) Console.WriteLine($"    {cell}");
+    }
+    var primary = new FontFace("Segoe UI");
+    foreach (var text in new[] { "中文测试。", "あああ", "日本語テスト", "hello world", "مرحبا 123" })
+    {
+        var segments = FontFallback.SegmentText(text, primary);
+        Console.WriteLine($"segments \"{text}\" under Segoe UI: {string.Join(" | ", segments.Select(s => $"\"{s.Text}\" -> {s.Typeface.FamilyName}"))}");
+    }
+    return 0;
+}
+
+Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script> | runfile <file.html> <file.png> | runpage <url> <file.png> | clickfile <file.html> <x> <y> | fontprobe [family] [size] | fallbackprobe]");
 return 1;

@@ -264,6 +264,42 @@ Controls are built on one host contract, not per-widget paths:
   family joins the contract), selection ranges beyond a caret, and
   IME composition.
 
+## Script-aware font fallback
+
+Font fallback (host side, `FontFallback`) itemizes text the way
+browsers do: into runs by Unicode script (ICU's uscript, the same
+inbox implementation as the bidi levels), one font per run. The
+run's font is the primary face when it covers the run's strong
+characters, else the script's preferred document font, else the
+platform fallback for the run's first strong character. Neutral
+characters (script Common/Inherited — punctuation, digits, spaces,
+combining marks) cluster with the surrounding run, and CJK
+punctuation/fullwidth forms (U+3000–U+303F, U+FF00–U+FFEF)
+itemize as Han, since the line breaker hands text over in pieces
+as small as one character and a lone neutral would otherwise lose
+its context entirely.
+
+This replaced per-character platform fallback
+(SKFontManager.MatchCharacter), which on Windows answers with UI
+fonts — measured 2026-11-30 with the CLI's `fallbackprobe` verb:
+U+3002 at 10.62px and U+3042 at 13.06px (16px) through Yu Gothic
+UI, against 16.00 in the document fonts, and faces alternating
+character by character inside a word. The preference table is
+deliberately short — Han → Microsoft YaHei (Yu Gothic when a Han
+run touches a kana run), Hiragana/Katakana → Yu Gothic, Hangul →
+Malgun Gothic — covering the scripts where the platform answer
+was measured wrong or the document font is unambiguous; every
+other script keeps the platform fallback, and a character the
+run font and the primary both lack still falls back per
+character. Verified end to end: example.com's Chinese paragraph
+now wraps identically to Chrome (its resolved font is Microsoft
+YaHei on both sides), and the trailing-ideographic-space
+fixture's boxes match Chrome's widths exactly with Yu Gothic
+resolved on both sides. One segmentation difference remains on
+that fixture's line records (the ideographic space grouped with
+the preceding kana in NCT's records, split in Chrome's) at equal
+line widths — a tokenization question, not a font one.
+
 ## Rendering status
 
 Qualified, as of 2026-11-30: the block, inline, flex, grid, table,
