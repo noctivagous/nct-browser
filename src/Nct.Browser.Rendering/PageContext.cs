@@ -35,6 +35,19 @@ public sealed class PageContext : IDisposable
     /// context may publish only while its generation is the latest started.</summary>
     public int Generation { get; }
 
+    /// <summary>Wall clock for this navigation, started at context
+    /// creation. Stage timings in the debug log are elapsed readings
+    /// from it (progressive-presentation baseline instrumentation):
+    /// the fetch stage's delta is mostly I/O wait, parse and layout
+    /// are CPU, and publication/first-paint readings name when the
+    /// page became visible.</summary>
+    internal System.Diagnostics.Stopwatch Clock { get; } = System.Diagnostics.Stopwatch.StartNew();
+
+    /// <summary>Guards the image dictionaries: resource collection
+    /// completes on background tasks while layout and paint read
+    /// intrinsic sizes and bitmaps on the caller's thread.</summary>
+    internal object ResourceGate { get; } = new();
+
     /// <summary>The URI the navigation was started for.</summary>
     public Uri? RequestedUri { get; }
 
@@ -95,6 +108,17 @@ public sealed class PageContext : IDisposable
     internal List<string> StyleDiagnostics { get; } = [];
     internal List<string> ImageDiagnostics { get; } = [];
 
+    /// <summary>Serializes image collection passes for this context:
+    /// the initial pass starts at publication on a background task,
+    /// and the post-script pass queues behind it, fetching only what
+    /// is not already collected.</summary>
+    internal SemaphoreSlim ImageGate { get; } = new(1, 1);
+
+    /// <summary>The latest image collection pass started for this
+    /// context (diagnostics/tests may observe it; the pipeline never
+    /// awaits it — publication does not wait for images).</summary>
+    internal Task? ImagesTask { get; set; }
+
     /// <summary>Resource collection revisions: bumped each time the
     /// stylesheet or image collection for this context completes, so
     /// a layout snapshot can name the resource state it was built
@@ -105,6 +129,13 @@ public sealed class PageContext : IDisposable
 
     internal int StyleRevision { get; set; }
     internal int ImageRevision { get; set; }
+
+    /// <summary>The resource revisions the current layout snapshot
+    /// was built from. Relayout recomputes when either has moved —
+    /// an image arrival or a post-script stylesheet pass must change
+    /// the geometry even though the document version is untouched.</summary>
+    internal int LaidOutStyleRevision { get; set; } = -1;
+    internal int LaidOutImageRevision { get; set; } = -1;
 
     // ---- Script state ----
 
@@ -147,8 +178,11 @@ public sealed class PageContext : IDisposable
         Cancellation.Cancel();
         JsEngine?.Dispose();
         JsEngine = null;
-        foreach (var image in Images.Values) image.Dispose();
-        Images.Clear();
+        lock (ResourceGate)
+        {
+            foreach (var image in Images.Values) image.Dispose();
+            Images.Clear();
+        }
         Cancellation.Dispose();
     }
 }

@@ -39,23 +39,75 @@ One object owns a particular navigation end to end: `PageContext`
 (`Nct.Browser.Rendering`). It holds the navigation's document, final URL,
 generation, cancellation token, collected stylesheets/images/svg roots,
 JavaScript context, and layout snapshot (identified by generation +
-document version + viewport). `BrowserPageView` builds each navigation
-inside a fresh context — fetch, import, then stylesheet, image and svg
-collection, with a generation re-check after every asynchronous stage —
-and publishes it only when complete. Publishing is the replacement
-point: the previous context is disposed there (token cancelled, JS
-engine and images released) and a newer navigation cancels a still-
-building one so its fetches abort promptly.
+document version + style/image revisions + interaction + viewport).
+`BrowserPageView` builds each navigation inside a fresh context —
+fetch, import, stylesheet and svg collection, with a generation
+re-check after every asynchronous stage — and publishes it when the
+document and its styles are ready (the initial presentation point;
+see plans/progressive-presentation-and-ownership.md). Images are not
+part of the publication gate: collection continues as background
+passes against the published context and updates it as resources
+land. Publishing is the replacement point: the previous context is
+disposed there (token cancelled, JS engine and images released) and
+a newer navigation cancels a still-building one so its fetches abort
+promptly.
 
-Replacement and failure policy: the last displayed page stays live until
-the new one is ready to publish. A failed or superseded navigation never
-clears or half-overwrites the displayed page; failures surface through
-the navigation exception and `BrowserPageView.LastNavigationError`.
+Replacement and failure policy: the last displayed page stays live
+until the new one is ready to publish. A failed or superseded
+navigation never clears or half-overwrites the displayed page;
+failures before publication surface through the navigation exception
+and `BrowserPageView.LastNavigationError`. After publication, image
+failures and script errors are diagnostics, not navigation failures.
 Painting, layout, hit testing and click dispatch read the published
 context only, so they cannot touch another page's document or stale
 geometry. `src/Nct.Browser.Checks` proves the overlap behavior
 deterministically with gated fake fetches (document, stylesheet and
 image stages, plus the failure policy).
+
+## Page ownership and threading
+
+The ownership contract for concurrent work (progressive presentation
+plan, section 4):
+
+- **One owner per page.** A `PageContext` is owned by its
+  `BrowserPageView`. Only the view creates, publishes and disposes
+  contexts, under its gate; only the latest generation may publish.
+- **The document has one mutating flow.** The pipeline stages and
+  the page's script engine mutate the document on the navigation's
+  async flow (and, after publication, on the shell's script-pump
+  path through the same view entry points). Background workers never
+  touch the document: image targets (node id + src) are snapshotted
+  on the caller's thread before a collection pass starts.
+- **Resource workers return results; the context accepts them.**
+  Image fetch and decode run on thread-pool tasks (fetch bounded at
+  4 concurrent, shared per URI within a pass). A decoded image is
+  stored only under the context's `ResourceGate` and only while the
+  context is alive and un-cancelled; a stale result is disposed, never
+  applied to another context. Acceptance bumps `ImageRevision` and
+  raises `ContentChanged`; `Publish` raises `PagePublished`. Both
+  events fire on the raising thread — the shell marshals them to the
+  UI thread before invalidating its surface.
+- **Snapshots are coherent and immutable.** Layout produces a
+  `LayoutResult` keyed by (generation, document version, style and
+  image revisions, interaction state, viewport). Paint, hit testing
+  and accessibility geometry read a published snapshot, never a
+  half-built one; a later arrival produces a NEW snapshot rather
+  than mutating the one a painter may be reading. (A paint may show
+  a just-arrived bitmap one frame before its geometry revision is
+  laid out; the invalidation that triggers that layout is raised
+  with the acceptance.)
+- **Cancellation is the context token.** Superseding or disposing a
+  context cancels it; every stage observes the token, and acceptance
+  re-checks liveness under the gate, so no ordering of late results
+  can resurrect a replaced page's resources.
+- **What deliberately stays on the caller's thread.** Parsing runs
+  on the navigation's async flow (off the UI thread already). Style
+  cascade and layout run inside `Relayout` on the caller's (paint)
+  thread: their inputs still read live context state (control
+  metrics, intrinsic sizes), so they are not safely movable until
+  those inputs are snapshotted — evaluated and not moved (plan
+  section 4). Image decode was the one CPU stage inside the old
+  publication path; it now runs on the collection workers.
 
 ## Script scheduling
 

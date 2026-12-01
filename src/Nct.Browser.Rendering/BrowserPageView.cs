@@ -55,7 +55,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public int AuthorSheetCount => current?.AuthorSheets.Count ?? 0;
 
     /// <summary>Images decoded for the current page (debug surface).</summary>
-    public int ImageCount => current?.Images.Count ?? 0;
+    public int ImageCount
+    {
+        get
+        {
+            var context = current;
+            if (context is null) return 0;
+            lock (context.ResourceGate) return context.Images.Count;
+        }
+    }
 
     /// <summary>Inline &lt;svg&gt; roots collected for the current page (debug surface).</summary>
     public int SvgCount => current?.SvgRoots.Count ?? 0;
@@ -108,10 +116,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>Diagnostics from the current page's image collection.</summary>
     public List<string> ImageDiagnostics => current?.ImageDiagnostics ?? EmptyDiagnostics;
 
+    /// <summary>Raised when a new page context is published — the
+    /// page became paintable (document and styles ready; images may
+    /// still be arriving). Raised on the publishing thread; handlers
+    /// marshal to their own thread.</summary>
+    public event Action? PagePublished;
+
+    /// <summary>Raised when the current page's collected resources
+    /// change after publication (an image arrived and was accepted).
+    /// Raised on the collecting thread; handlers marshal.</summary>
+    public event Action? ContentChanged;
+
     // ---- Navigation ----
 
     public Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
         => NavigateCoreAsync(uri, token => fetcher.FetchAsync(uri, token), cancellationToken);
+
+    /// <summary>One navigation stage boundary in the debug log, timed
+    /// from the context's clock (see PageContext.Clock).</summary>
+    private static void Stage(PageContext context, string stage)
+        => BrowserDebugLog.Log("nav", $"stage {stage} gen={context.Generation} elapsed={context.Clock.ElapsedMilliseconds}ms");
 
     /// <summary>The navigation pipeline with the fetch supplied by the
     /// caller: a plain GET for NavigateAsync, a method+body fetch for
@@ -126,17 +150,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             BrowserDebugLog.Log("nav", $"fetch {uri} (gen {context.Generation})");
             var page = await fetch(linked.Token);
             ThrowIfSuperseded(context);
+            Stage(context, "fetch");
             var result = new BrowserDocumentSlot().Load(session.Parser, page.Bytes, page.CharacterSet);
             context.Document = result.Document;
             context.Uri = page.FinalUri;
+            Stage(context, "parse");
             BrowserDebugLog.Log("nav", $"loaded {page.FinalUri} status={page.StatusCode} bytes={page.Bytes.Length} charset={page.CharacterSet ?? "-"} diagnostics={result.Diagnostics.Count}");
             foreach (var diagnostic in result.Diagnostics) BrowserDebugLog.Log("import", diagnostic);
             await CollectAuthorStylesAsync(context, page.FinalUri, linked.Token);
             ThrowIfSuperseded(context);
-            await CollectImagesAsync(context, page.FinalUri, linked.Token);
-            ThrowIfSuperseded(context);
+            Stage(context, "styles");
             CollectSvgRoots(context);
+            // Initial presentation point (progressive presentation):
+            // the document and its styles are ready, so the page
+            // publishes and becomes paintable now. Images continue
+            // in the background and update the published page as
+            // they land; a failure before this point leaves the
+            // previous page displayed, as before.
             Publish(context);
+            StartImageCollection(context, page.FinalUri);
             LastNavigationError = null;
             // The published page's scripts run here, in the pipeline,
             // so EVERY navigation (shell, form submission, location)
@@ -144,6 +176,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // Script failures are diagnostics, never navigation failures.
             try { await RunScriptsAsync(context.Token); }
             catch (Exception ex) { BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            Stage(context, "scripts");
             return result.Diagnostics;
         }
         catch (Exception ex)
@@ -169,12 +202,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var result = new BrowserDocumentSlot().Load(session.Parser, bytes, encodingOverride);
             context.Document = result.Document;
+            Stage(context, "parse");
             await CollectAuthorStylesAsync(context, null, context.Token);
             ThrowIfSuperseded(context);
-            await CollectImagesAsync(context, null, context.Token);
-            ThrowIfSuperseded(context);
+            Stage(context, "styles");
             CollectSvgRoots(context);
             Publish(context);
+            StartImageCollection(context, null);
             LastNavigationError = null;
             // The published page's scripts run here, in the pipeline,
             // so EVERY navigation (shell, form submission, location)
@@ -182,6 +216,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // Script failures are diagnostics, never navigation failures.
             try { await RunScriptsAsync(context.Token); }
             catch (Exception ex) { BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            Stage(context, "scripts");
             return result.Diagnostics;
         }
         catch (Exception ex)
@@ -246,7 +281,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (ReferenceEquals(building, context)) building = null;
         }
         BrowserDebugLog.Log("nav", $"published page context gen={context.Generation} uri={context.Uri}");
+        Stage(context, "published");
         old?.Dispose();
+        PagePublished?.Invoke();
     }
 
     // ---- Resource collection (into the navigation's own context) ----
@@ -265,40 +302,122 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.SvgRoots.Count > 0) BrowserDebugLog.Log("paint", $"collected {context.SvgRoots.Count} inline svg root(s)");
     }
 
-    private async Task CollectImagesAsync(PageContext context, Uri? baseUri, CancellationToken cancellationToken)
+    /// <summary>The image elements of the context's document, captured
+    /// on the caller's thread as (node id, src) pairs. Collection runs
+    /// on background tasks while scripts may mutate the document, so
+    /// the enumeration never happens on a worker thread.</summary>
+    private static List<(string NodeId, string Src)> SnapshotImageTargets(PageContext context)
     {
-        context.ImageDiagnostics.Clear();
+        var targets = new List<(string, string)>();
         var document = context.Document;
-        if (document is null) return;
+        if (document is null) return targets;
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
         {
-            if (context.Token.IsCancellationRequested) return;
             bool isImage = string.Equals(element.Name, "img", StringComparison.OrdinalIgnoreCase)
                 || (string.Equals(element.Name, "input", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(element.GetAttribute("type"), "image", StringComparison.OrdinalIgnoreCase));
             if (!isImage) continue;
-            if (context.Images.ContainsKey(element.Id)) continue;
-            if (element.GetAttribute("src") is not { Length: > 0 } src) continue;
-            if (baseUri is null) { context.ImageDiagnostics.Add($"image not fetched (no base URI): {src}"); continue; }
+            if (element.GetAttribute("src") is { Length: > 0 } src) targets.Add((element.Id, src));
+        }
+        return targets;
+    }
+
+    /// <summary>Starts (or queues) an image collection pass for the
+    /// context on a background task. Passes are serialized per context
+    /// and fetch only what is not already collected, so the post-script
+    /// pass picks up script-inserted images. A result is accepted only
+    /// while its context is alive; the shell is notified only while
+    /// the context is current — a late result from a replaced page
+    /// lands in its own (disposed) context or nowhere, never in the
+    /// page now displayed.</summary>
+    private void StartImageCollection(PageContext context, Uri? baseUri)
+    {
+        var targets = SnapshotImageTargets(context);
+        context.ImagesTask = Task.Run(async () =>
+        {
+            await context.ImageGate.WaitAsync();
+            try { await CollectImagesAsync(context, targets, baseUri, context.Token); }
+            catch (Exception ex) { BrowserDebugLog.Log("image", $"image collection failed: {ex.Message}"); }
+            finally { context.ImageGate.Release(); }
+        });
+    }
+
+    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src)> targets, Uri? baseUri, CancellationToken cancellationToken)
+    {
+        // Fetches run concurrently with bounded parallelism (4) and
+        // are shared per absolute URI within the pass — two elements
+        // naming the same resource fetch it once and decode their own
+        // copies. Acceptance stays serialized per image under the
+        // resource gate, so completion order never matters.
+        var fetchGate = new SemaphoreSlim(4);
+        var byUri = new Dictionary<string, Task<FetchedPage>>(StringComparer.Ordinal);
+        var pending = new List<Task>();
+
+        async Task<FetchedPage> FetchSharedAsync(Uri target)
+        {
+            await fetchGate.WaitAsync(cancellationToken);
+            try { return await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken); }
+            finally { fetchGate.Release(); }
+        }
+
+        async Task AcceptAsync(string nodeId, string src, Task<FetchedPage> fetchTask)
+        {
             try
             {
-                var target = new Uri(baseUri, src);
-                var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+                var fetched = await fetchTask;
                 if (context.Token.IsCancellationRequested) return;
                 var image = SKImage.FromEncodedData(fetched.Bytes);
-                if (image is null) { context.ImageDiagnostics.Add($"image did not decode: {src}"); continue; }
-                context.Images[element.Id] = image;
-                context.ImageSizes[element.Id] = (image.Width, image.Height);
+                if (image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
+                bool accepted;
+                lock (context.ResourceGate)
+                {
+                    accepted = !context.IsDisposed && !context.Images.ContainsKey(nodeId);
+                    if (accepted)
+                    {
+                        context.Images[nodeId] = image;
+                        context.ImageSizes[nodeId] = (image.Width, image.Height);
+                        context.ImageRevision++;
+                    }
+                }
+                if (!accepted) { image.Dispose(); return; }
+                if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
             }
-            catch (Exception ex) { context.ImageDiagnostics.Add($"image fetch failed ({src}): {ex.Message}"); }
+            catch (OperationCanceledException) { /* superseded or cancelled: stay silent */ }
+            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); }
         }
+
+        foreach (var (nodeId, src) in targets)
+        {
+            if (context.Token.IsCancellationRequested) break;
+            lock (context.ResourceGate) { if (context.Images.ContainsKey(nodeId)) continue; }
+            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
+            var target = new Uri(baseUri, src);
+            if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchTask))
+            {
+                fetchTask = FetchSharedAsync(target);
+                byUri[target.AbsoluteUri] = fetchTask;
+            }
+            pending.Add(AcceptAsync(nodeId, src, fetchTask));
+        }
+        await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.ImageDiagnostics) BrowserDebugLog.Log("image", diagnostic);
         context.ImageRevision++;
+        Stage(context, "images");
     }
 
-    public (double Width, double Height)? GetIntrinsicSize(string sourceNodeId) =>
-        current is { } context && context.ImageSizes.TryGetValue(sourceNodeId, out var size) ? size : null;
+    private static void AddImageDiagnostic(PageContext context, string diagnostic)
+    {
+        lock (context.ResourceGate) context.ImageDiagnostics.Add(diagnostic);
+    }
+
+    public (double Width, double Height)? GetIntrinsicSize(string sourceNodeId)
+    {
+        var context = current;
+        if (context is null) return null;
+        lock (context.ResourceGate)
+            return context.ImageSizes.TryGetValue(sourceNodeId, out var size) ? size : null;
+    }
 
     // ---- The control host contract, host side ----
 
@@ -349,9 +468,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 return new ControlMetrics(buttonWidth + measurer.Measure(shown, fontSize, face).Size.Width + 12, h, CenteredBaseline(h));
             }
             case ControlKind.ImageButton:
-                return context.ImageSizes.TryGetValue(sourceNodeId, out var imgSize)
-                    ? new ControlMetrics(imgSize.Width, imgSize.Height)
-                    : new ControlMetrics(24, 24);
+                lock (context.ResourceGate)
+                    return context.ImageSizes.TryGetValue(sourceNodeId, out var imgSize)
+                        ? new ControlMetrics(imgSize.Width, imgSize.Height)
+                        : new ControlMetrics(24, 24);
             case ControlKind.TextInput:
             {
                 double h = textHeight + 9;
@@ -938,27 +1058,46 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.StyleDiagnostics.Clear();
         var document = context.Document;
         if (document is null) return;
+        // Linked sheets are fetched concurrently (bounded at 4), but
+        // applied strictly in document order: cascade order must never
+        // depend on fetch completion order. Each slot carries its own
+        // result or error; the apply loop awaits slots in order.
+        var fetchGate = new SemaphoreSlim(4);
+        var slots = new List<Task<(CssStylesheet? Sheet, string? Error)>>();
+
+        async Task<(CssStylesheet?, string?)> FetchSheetAsync(Uri target, string href)
+        {
+            await fetchGate.WaitAsync(cancellationToken);
+            try
+            {
+                var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+                return (CssStylesheetParser.Parse(Decode(fetched)), null);
+            }
+            catch (Exception ex) { return (null, $"stylesheet fetch failed ({href}): {ex.Message}"); }
+            finally { fetchGate.Release(); }
+        }
+
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
         {
-            if (context.Token.IsCancellationRequested) return;
             if (string.Equals(element.Name, "style", StringComparison.OrdinalIgnoreCase))
             {
-                context.AuthorSheets.Add(CssStylesheetParser.Parse(TextOf(element)));
+                var sheet = CssStylesheetParser.Parse(TextOf(element));
+                slots.Add(Task.FromResult<(CssStylesheet?, string?)>((sheet, null)));
             }
             else if (string.Equals(element.Name, "link", StringComparison.OrdinalIgnoreCase)
                      && (element.GetAttribute("rel")?.Contains("stylesheet", StringComparison.OrdinalIgnoreCase) ?? false)
                      && element.GetAttribute("href") is { Length: > 0 } href)
             {
                 if (baseUri is null) { context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
-                try
-                {
-                    var target = new Uri(baseUri, href);
-                    var fetched = await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
-                    if (context.Token.IsCancellationRequested) return;
-                    context.AuthorSheets.Add(CssStylesheetParser.Parse(Decode(fetched)));
-                }
-                catch (Exception ex) { context.StyleDiagnostics.Add($"stylesheet fetch failed ({href}): {ex.Message}"); }
+                slots.Add(FetchSheetAsync(new Uri(baseUri, href), href));
             }
+        }
+        foreach (var slot in slots)
+        {
+            if (context.Token.IsCancellationRequested) return;
+            var (sheet, error) = await slot;
+            if (error is not null) { context.StyleDiagnostics.Add(error); continue; }
+            if (sheet is not null) context.AuthorSheets.Add(sheet);
         }
         foreach (var sheet in context.AuthorSheets) context.StyleDiagnostics.AddRange(sheet.Diagnostics);
         BrowserDebugLog.Log("style", $"collected {context.AuthorSheets.Count} author sheet(s), {context.AuthorSheets.Sum(sh => sh.Rules.Count)} rule(s), {context.StyleDiagnostics.Count} diagnostic(s)");
@@ -1032,9 +1171,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // script inserts its logo/paragraph styling exactly this way), so
         // both collections run again over the mutated document, into the
         // same context; the document version has moved, so the next
-        // relayout recomputes the cascade.
+        // relayout recomputes the cascade. Styles are awaited (they gate
+        // the cascade); images are queued as another background pass —
+        // in this subset the lifecycle events below do not wait for
+        // images to arrive.
         await CollectAuthorStylesAsync(context, context.Uri, cancellationToken);
-        await CollectImagesAsync(context, context.Uri, cancellationToken);
+        StartImageCollection(context, context.Uri);
         CollectSvgRoots(context);
         // Lifecycle events, in the order pages expect them: the document's
         // DOMContentLoaded (which also reaches window listeners as its
@@ -1676,7 +1818,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // even though the document itself is untouched.
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
-        if (context.Layout is not null && context.LaidOutVersion == document.Version && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
+        if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
@@ -1690,6 +1832,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var boxes = BoxGeneration.Generate(document, elementStyles, this, this, pseudoStyles);
         context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
         context.LaidOutVersion = document.Version;
+        context.LaidOutStyleRevision = context.StyleRevision;
+        context.LaidOutImageRevision = context.ImageRevision;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;
         LastViewportWidth = viewportWidth;
@@ -2080,12 +2224,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
     }
 
+    private int firstPaintLoggedGeneration;
+
     /// <summary>Paints at the given viewport width, relayouting first if needed.</summary>
     public void Paint(SKCanvas canvas, double viewportWidth)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         if (Relayout(viewportWidth) is { } laidOut && current is { } context && context.Styles is not null)
-            FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => context.Images.TryGetValue(nodeId, out var image) ? image : null, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+        {
+            FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; }, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+            if (firstPaintLoggedGeneration != context.Generation)
+            {
+                firstPaintLoggedGeneration = context.Generation;
+                Stage(context, "firstpaint");
+            }
+        }
         else canvas.Clear(SKColors.White);
     }
 
@@ -2096,7 +2249,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var currentLayout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
-        return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: nodeId => context.Images.TryGetValue(nodeId, out var image) ? image : null,
+        return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; },
             background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
     }
 

@@ -146,15 +146,18 @@ fetcher.Release("https://c.test/c.css");
 Check(await ThrowsAsync<OperationCanceledException>(navC), "superseded stylesheet stage unwinds as cancelled");
 Check(PageText(view) == "page D" && view.AuthorSheetCount == 0, "C's stylesheet never reached the published page");
 
-// ---- 3. Image stage: E's document lands, its image fetch is gated;
-// F publishes meanwhile; E must not publish or add its image afterwards.
+// ---- 3. Image stage: E's document lands and E publishes with its
+// image still gated (progressive publication); F publishes meanwhile
+// and replaces it. When E's gate releases, E's late image must not
+// alter the page now displayed.
 var navE = view.NavigateAsync(new Uri("https://e.test/"));
 await fetcher.Arrived("https://e.test/e.png");
 await view.NavigateAsync(new Uri("https://f.test/"));
 Check(PageText(view) == "page F", "navigation F published while E collected images");
+await navE; // E published and completed normally before F replaced it
 fetcher.Release("https://e.test/e.png");
-Check(await ThrowsAsync<OperationCanceledException>(navE), "superseded image stage unwinds as cancelled");
-Check(PageText(view) == "page F" && view.ImageCount == 0, "E's image never reached the published page");
+await Task.Delay(200);
+Check(PageText(view) == "page F" && view.ImageCount == 0, "E's late image never reached the published page");
 
 // ---- 4. Failure policy: a failed navigation keeps the last displayed page.
 var generationBefore = view.CurrentGeneration;
@@ -885,6 +888,9 @@ else Console.WriteLine("skip: lexbor unavailable - late-stylesheet check not run
 {
     using var pView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
     await pView.NavigateAsync(new Uri("https://f.test/"));
+    // Image collection completes on a background pass now; wait for
+    // its revision bump before reading the snapshot's input identity.
+    for (int i = 0; i < 100 && (pView.GetSnapshot()?.ImageRevision ?? 0) < 1; i++) await Task.Delay(20);
     pView.Relayout(400, 300);
     var snap = pView.GetSnapshot();
     Check(snap is not null && snap.Uri!.Contains("f.test") && snap.ViewportWidth == 400 && snap.FragmentCount == pView.Layout!.Fragments.Count && Math.Abs(snap.ContentHeight - pView.Layout.ContentHeight) < 0.01 && snap.DocumentVersion == pView.Document!.Version && snap.StyleRevision >= 1 && snap.ImageRevision >= 1, "snapshot: the typed snapshot describes the published layout and its inputs");
@@ -904,20 +910,28 @@ else Console.WriteLine("skip: lexbor unavailable - late-stylesheet check not run
     Check(rView.GetSnapshot()!.ViewportWidth == 120 && narrow.Lines.Count > wide.Lines.Count, "invalidation: resize re-wraps (lines " + wide.Lines.Count + " -> " + narrow.Lines.Count + ")");
 }
 
-// A gated image: the navigation cannot publish before the image
-// arrives, and the published geometry uses its intrinsic size.
+// A gated image: publication no longer waits for it (progressive
+// presentation). The page publishes with the image outstanding;
+// when the gate releases and the background pass lands it, its
+// intrinsic size drives the published geometry.
 {
     var imgFetch = new GatedImageFetcher();
     using var iView = new BrowserPageView(new BrowserSession(new FakeParser(), imgFetch), imgFetch, networkGrant);
     var nav = iView.NavigateAsync(new Uri("https://img.test/"));
-    await Task.Delay(60);
-    Check(!nav.IsCompleted && iView.CurrentUri is null, "invalidation: a gated image holds publication");
-    imgFetch.Release();
     await nav;
-    iView.Relayout(400, 300);
+    Check(iView.CurrentUri is not null && iView.ImageCount == 0, "progressive: the page publishes while its image is still gated");
     var imgNode = iView.Document!.Descendants(iView.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.Name == "img");
+    // Lay out BEFORE arrival (the live app's first paint does this):
+    // the snapshot must not pin the page to the no-image geometry.
+    iView.Relayout(400, 300);
+    var earlyFragment = iView.Layout!.Fragments.First(f => f.SourceNodeId == imgNode.Id);
+    Check(Math.Abs(earlyFragment.BorderBox.Width - 40) > 1, "progressive: pre-arrival geometry has no intrinsic size yet (" + earlyFragment.BorderBox.Width + "x" + earlyFragment.BorderBox.Height + ")");
+    imgFetch.Release();
+    for (int i = 0; i < 100 && iView.ImageCount == 0; i++) await Task.Delay(50);
+    Check(iView.ImageCount == 1, "progressive: the gated image lands in the published page after release");
+    iView.Relayout(400, 300);
     var imgFragment = iView.Layout!.Fragments.First(f => f.SourceNodeId == imgNode.Id);
-    Check(Math.Abs(imgFragment.BorderBox.Width - 40) < 0.6 && Math.Abs(imgFragment.BorderBox.Height - 20) < 0.6, "invalidation: the late image's intrinsic size drives geometry (" + imgFragment.BorderBox.Width + "x" + imgFragment.BorderBox.Height + ")");
+    Check(Math.Abs(imgFragment.BorderBox.Width - 40) < 0.6 && Math.Abs(imgFragment.BorderBox.Height - 20) < 0.6, "progressive: the late image's intrinsic size drives geometry (" + imgFragment.BorderBox.Width + "x" + imgFragment.BorderBox.Height + ")");
 }
 
 // Coordinates: hit testing reads the same snapshot the painter
@@ -1115,6 +1129,55 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Console.WriteLine("Browser dynamic-state checks passed");
 }
 else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-state checks not run");
+
+// ---- 29. Concurrent resource work: fetches overlap with bounded
+// parallelism, but stylesheet application keeps document order and
+// duplicate image URLs fetch once per pass. The fetchers are built
+// so sequential collection would deadlock: the first resource's
+// response waits until the second has been requested.
+{
+    var orderFetch = new OrderFetcher();
+    using var oView = new BrowserPageView(new BrowserSession(new FakeParser(), orderFetch), orderFetch, networkGrant);
+    var navTask = oView.NavigateAsync(new Uri("https://order.test/"));
+    var finished = await Task.WhenAny(navTask, Task.Delay(10000));
+    Check(finished == navTask, "concurrency: stylesheet fetches overlap (sequential collection would deadlock)");
+    await navTask;
+    oView.Relayout(400, 300);
+    var styled = oView.Layout!.Fragments.First(f => f.Text == "styled");
+    Check(styled.Color == "#020202", "concurrency: the later stylesheet in document order wins, though it responded first (color=" + styled.Color + ")");
+
+    var concFetch = new ConcurrencyFetcher();
+    using var cView = new BrowserPageView(new BrowserSession(new FakeParser(), concFetch), concFetch, networkGrant);
+    await cView.NavigateAsync(new Uri("https://conc.test/"));
+    for (int i = 0; i < 100 && cView.ImageCount < 7; i++) await Task.Delay(50);
+    Check(cView.ImageCount == 7, "concurrency: all seven image elements collected (count=" + cView.ImageCount + ")");
+    Check(concFetch.Requests("https://conc.test/one.png") == 1, "concurrency: a duplicated image URL is fetched once per pass (requests=" + concFetch.Requests("https://conc.test/one.png") + ")");
+    Check(concFetch.Peak >= 2 && concFetch.Peak <= 4, "concurrency: fetch parallelism is real and bounded at 4 (peak=" + concFetch.Peak + ")");
+    Console.WriteLine("Browser concurrency checks passed");
+}
+
+// ---- 30. Snapshot coherence: work landing while a snapshot exists
+// produces a NEW snapshot; the one already published to readers is
+// not mutated underneath them.
+{
+    var cohFetch = new GatedImageFetcher();
+    using var sView = new BrowserPageView(new BrowserSession(new FakeParser(), cohFetch), cohFetch, networkGrant);
+    await sView.NavigateAsync(new Uri("https://img.test/"));
+    var layoutA = sView.Relayout(400, 300)!;
+    var snapA = sView.GetSnapshot()!;
+    var imgNode = sView.Document!.Descendants(sView.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.Name == "img");
+    var fragA = layoutA.Fragments.First(f => f.SourceNodeId == imgNode.Id);
+    cohFetch.Release();
+    for (int i = 0; i < 100 && sView.ImageCount == 0; i++) await Task.Delay(50);
+    var layoutB = sView.Relayout(400, 300)!;
+    var snapB = sView.GetSnapshot()!;
+    Check(!ReferenceEquals(layoutA, layoutB), "coherence: the image arrival produced a new layout snapshot");
+    Check(Math.Abs(fragA.BorderBox.Width - 40) > 1 && Math.Abs(layoutA.Fragments.First(f => f.SourceNodeId == imgNode.Id).BorderBox.Width - fragA.BorderBox.Width) < 0.01,
+        "coherence: the earlier snapshot still describes the pre-arrival geometry");
+    Check(snapB.ImageRevision > snapA.ImageRevision && Math.Abs(layoutB.Fragments.First(f => f.SourceNodeId == imgNode.Id).BorderBox.Width - 40) < 0.6,
+        "coherence: the new snapshot names the newer image revision and carries the intrinsic size");
+    Console.WriteLine("Browser snapshot-coherence checks passed");
+}
 
 Console.WriteLine("Browser page-context checks passed");
 
@@ -1511,6 +1574,66 @@ sealed class GatedSubmitFetcher : PageFetcher
         Requests.Add(uri.OriginalString);
         await gate.Task;
         return new(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed"));
+    }
+}
+
+/// <summary>Two stylesheets: the first in document order responds
+/// only after the second has been requested, so sequential fetching
+/// would deadlock; both set the same property, so the winner proves
+/// application follows document order, not completion order.</summary>
+sealed class OrderFetcher : PageFetcher
+{
+    private readonly TaskCompletionSource secondRequested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+        => Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("link:a.css\nlink:b.css\ntext:styled")));
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        var url = uri.ToString();
+        if (url.EndsWith("b.css")) { secondRequested.TrySetResult(); return Sheet(url, "p { color: #020202 }"); }
+        await secondRequested.Task.WaitAsync(cancellationToken);
+        return Sheet(url, "p { color: #010101 }");
+    }
+
+    private static FetchedPage Sheet(string url, string css) => new(new Uri(url), 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(css));
+}
+
+/// <summary>Seven image elements over six unique URLs (one URL
+/// duplicated). The first URL's response waits until the second has
+/// been requested; every fetch tracks peak concurrency.</summary>
+sealed class ConcurrencyFetcher : PageFetcher
+{
+    private readonly TaskCompletionSource secondRequested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Dictionary<string, int> requests = new(StringComparer.Ordinal);
+    private readonly object sync = new();
+    private int inFlight;
+    public int Peak;
+
+    public int Requests(string url) { lock (sync) return requests.TryGetValue(url, out var n) ? n : 0; }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+        => Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("img:one.png\nimg:two.png\nimg:one.png\nimg:three.png\nimg:four.png\nimg:five.png\nimg:six.png\ntext:after")));
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        var url = uri.ToString();
+        lock (sync) requests[url] = requests.TryGetValue(url, out var n) ? n + 1 : 1;
+        var now = Interlocked.Increment(ref inFlight);
+        lock (sync) Peak = Math.Max(Peak, now);
+        try
+        {
+            if (url.EndsWith("two.png")) secondRequested.TrySetResult();
+            if (url.EndsWith("one.png")) await secondRequested.Task.WaitAsync(cancellationToken);
+            await Task.Delay(60, cancellationToken);
+            var png = Convert.FromBase64String(url.EndsWith("two.png")
+                ? "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAEUlEQVR4nGNgOMGAD41KY0MAUVdOIQXjDqAAAAAASUVORK5CYII="
+                : "iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
+            return new FetchedPage(uri, 200, "image/png", null, png);
+        }
+        finally { Interlocked.Decrement(ref inFlight); }
     }
 }
 

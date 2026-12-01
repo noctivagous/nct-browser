@@ -45,6 +45,12 @@ public partial class MainPage : ContentPage
         var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "0"
             ? PageCapabilities.None : new PageCapabilities([PageCapability.Network]);
         view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: pageCapabilities);
+        // Progressive presentation: the surface repaints when a page
+        // publishes and again as its images arrive, rather than only
+        // when the whole navigation task settles. The events fire on
+        // pipeline/collector threads; marshal to the UI thread.
+        view.PagePublished += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
+        view.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
         Surface.GestureRecognizers.Add(tap);
