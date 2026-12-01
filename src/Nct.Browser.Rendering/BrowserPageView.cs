@@ -356,8 +356,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 return new ControlMetrics(Math.Max(24, widest + 36), textHeight + 11);
             }
             default:
+                // Buttons: the content box is the label; the horizontal
+                // allowance is the UA button padding (1px 6px in Chrome's
+                // UA sheet), the border comes from CSS as usual.
                 double labelWidth = state.Label.Length > 0 ? measurer.Measure(state.Label, fontSize, face).Size.Width : 0;
-                return new ControlMetrics(Math.Max(24, labelWidth + 20), textHeight + 11);
+                return new ControlMetrics(Math.Max(24, labelWidth + 12), textHeight + 11);
         }
     }
 

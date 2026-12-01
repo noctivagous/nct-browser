@@ -796,7 +796,7 @@ the baseline's many.
 
 ## Rendering status
 
-Qualified, as of 2026-11-30: the block, inline, flex, grid, table,
+Qualified, as of 2026-12-01: the block, inline, flex, grid, table,
 image, SVG, bidi and control paths above are working for the cases
 their checks and fixtures cover, and the comparison harness measures
 them against Chrome for Testing continuously. They are not claimed
@@ -804,3 +804,18 @@ fully conformant: coverage is established test by test (ParityChecks,
 Browser.Checks, the WPT fixtures under tools/compare), and known
 gaps are recorded where they were diagnosed rather than smoothed
 over.
+
+The same-document box comparison against Chrome on the classic
+Google homepage (2026-12-01) closed the structural divergences it
+found: presentational hints (width/align/nowrap/valign/bgcolor) at
+the bottom of the cascade, percentage table columns resolved by the
+auto-layout fixpoint, a cell's width/height treated as table inputs
+rather than box sizes, inline elements with block children laid out
+as block containers, intrinsic sizing measured in the element's own
+font face, margin collapsing through borderless block ancestors,
+single-line flex lines taking a definite container height, and
+button content sized to the label plus UA padding. What remains on
+that page is font-metric differences (line heights within ~0.6px per
+line, accumulating to a few px of vertical drift), one icon-cluster
+width, and boxes the engine does not emit by design (table row
+groups/rows, SVG internals).
