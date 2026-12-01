@@ -88,3 +88,34 @@ Work through the tasks in order. Inspect current browser, layout-engine, and GUI
 - [ ] Inventory existing image and SVG renderers and connect a standalone SVG/image viewer to their adapters without changing inline SVG behavior. Add PDF registration and documentation only when a real compatible viewer/library is selected and available; do not claim PDF editing exists.
 - [ ] Run unit and integration suites, browser navigation and subresource regressions, and relevant platform tests. On the Windows rig, verify actual UI, persistence, rendering and editing paths. Record pass/fail/skips and any unavailable dependencies.
 - [ ] Update each implemented MIME directory and user-facing documentation with destinations, library, tested platform and limits. Leave the work reviewable; commit or push only when authorized by the user or existing instructions.
+
+## Product goal: a browser and document host
+
+NCT Browser should make everyday files useful without requiring the user to find an extension merely to view common formats such as Markdown (`.md` and `.markdown`). It should also open code files in a code-aware editor rather than presenting every file as undifferentiated plain text. People should be able to edit supported files on disk and save them like regular editors, and install media/editor packs for additional formats and specialized workflows.
+
+A **media extension** can provide any combination of the following distinct capabilities. A renderer does not automatically provide an editor, and each capability must have its own availability and permissions:
+
+| Extension capability | Destination | Example |
+| --- | --- | --- |
+| Rendering | Embedded in a page or another document | SVG in a web page or a Markdown preview in a project view. |
+| Viewing | A separate viewport for inspecting a resource | Open an image, PDF, Markdown document, DOCX or spreadsheet in a tab. |
+| Editing | A separate viewport that can modify a resource and save it when authorized | Edit Markdown, source code, JSON, YAML, DOCX or XLSX. |
+
+A single extension may implement one or all three. Built-in common-format support and user-installed editor packs use the same destination interfaces and registry. Users can select and configure defaults for each capability and use Open With to choose another destination.
+
+Code files are a first-class category: determine a likely language using filename, extension, media type and explicit user selection; provide syntax-aware editing when available, with plain text as a safe fallback. Detection is a hint, not a guarantee.
+
+The disk document session owns the selected file's identity, source and save state. Provide Save and Save As, preserve encoding and line endings according to a documented policy, report failures and detect external modifications where possible; request an explicit conflict decision before overwriting a changed file. Page scripts do not gain filesystem authority merely because a local document is open. Permissions, extension trust and any sandboxing for user-supplied code must be designed and implemented, not assumed.
+
+For rich formats such as DOCX and XLSX, stage built-in viewing separately from editing. Do not claim lossless editing or overwrite an original silently unless supported content preservation and round-trip tests justify that claim; communicate unsupported features and allow a safe Save As path. PDF, image and video renderers/editors follow the same explicit capability model.
+
+## Additional product-goal tasks
+
+These tasks supplement the ordered implementation list above; perform the inventory and contracts before adding format-specific dependencies.
+
+- [ ] Define separate embedded-rendering, standalone-viewing and standalone-editing extension capabilities, interfaces and host permissions. Specify whether a destination can read, edit, save, export or access external resources; test that capabilities are not inferred from each other.
+- [ ] Include `.md` and `.markdown` in the built-in Markdown route, and provide a code-aware editor for common filename/extension cases with explicit language override and plain-text fallback. Test both routes without requiring extension-store installation.
+- [ ] Implement disk document sessions with Save, Save As, dirty state, encoding/line-ending preservation policy, failure handling and external-change conflict detection; verify changes survive reopen and no external changes are overwritten without an explicit decision.
+- [ ] Inventory and choose suitable libraries and tested platforms for built-in DOCX/XLSX viewing. Document unsupported rendering and choose safe behavior for unavailable handlers; test representative documents before claiming built-in support.
+- [ ] Design editable DOCX/XLSX round-trip preservation and diagnostics before enabling overwrite of originals. Add test documents with styles, tables, formulas and other features according to the supported subset, and offer safe Save As behavior for incomplete coverage.
+- [ ] Specify an installable media/editor-pack extension type with versioned descriptors, per-capability permissions, lifecycle, configuration, compatibility and removal/fallback behavior. Add a built-in adapter proof first; do not load arbitrary third-party code until installation, trust and isolation controls are implemented and tested.
