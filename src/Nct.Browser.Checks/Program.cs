@@ -878,6 +878,82 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - late-stylesheet check not run");
 
+// ---- 24. Preflight: snapshot contract, invalidation, coordinates,
+// event-loop details -----------------------------------------------
+// The typed snapshot names the published layout's inputs; painting
+// and hit testing read the same LayoutResult it describes.
+{
+    using var pView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+    await pView.NavigateAsync(new Uri("https://f.test/"));
+    pView.Relayout(400, 300);
+    var snap = pView.GetSnapshot();
+    Check(snap is not null && snap.Uri!.Contains("f.test") && snap.ViewportWidth == 400 && snap.FragmentCount == pView.Layout!.Fragments.Count && Math.Abs(snap.ContentHeight - pView.Layout.ContentHeight) < 0.01 && snap.DocumentVersion == pView.Document!.Version && snap.StyleRevision >= 1 && snap.ImageRevision >= 1, "snapshot: the typed snapshot describes the published layout and its inputs");
+    var nodeIds = new HashSet<string>(pView.Document.Descendants(pView.Document.DocumentNode).Select(n => n.Id));
+    Check(pView.Layout.Fragments.All(f => f.SourceNodeId is null || nodeIds.Contains(f.SourceNodeId)), "snapshot: every fragment with a source maps to a node of the current document");
+    Check(pView.Layout.Fragments.Where(f => f.Text is not null).All(f => f.SourceNodeId is not null && nodeIds.Contains(f.SourceNodeId)), "snapshot: every text fragment carries its text node's id");
+    var before = pView.GetSnapshot()!;
+    try { await pView.NavigateAsync(new Uri("https://missing.test/")); } catch (HttpRequestException) { }
+    var afterFail = pView.GetSnapshot()!;
+    Check(afterFail.Generation == before.Generation && afterFail.Uri == before.Uri, "snapshot: a failed navigation preserves the published snapshot");
+
+    // Resize is a layout input: a narrower viewport re-wraps.
+    using var rView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+    await rView.LoadBytesAsync(Encoding.UTF8.GetBytes("text:one two three four five six seven eight nine ten eleven twelve"));
+    var wide = rView.Relayout(400, 300)!;
+    var narrow = rView.Relayout(120, 300)!;
+    Check(rView.GetSnapshot()!.ViewportWidth == 120 && narrow.Lines.Count > wide.Lines.Count, "invalidation: resize re-wraps (lines " + wide.Lines.Count + " -> " + narrow.Lines.Count + ")");
+}
+
+// A gated image: the navigation cannot publish before the image
+// arrives, and the published geometry uses its intrinsic size.
+{
+    var imgFetch = new GatedImageFetcher();
+    using var iView = new BrowserPageView(new BrowserSession(new FakeParser(), imgFetch), imgFetch, networkGrant);
+    var nav = iView.NavigateAsync(new Uri("https://img.test/"));
+    await Task.Delay(60);
+    Check(!nav.IsCompleted && iView.CurrentUri is null, "invalidation: a gated image holds publication");
+    imgFetch.Release();
+    await nav;
+    iView.Relayout(400, 300);
+    var imgNode = iView.Document!.Descendants(iView.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.Name == "img");
+    var imgFragment = iView.Layout!.Fragments.First(f => f.SourceNodeId == imgNode.Id);
+    Check(Math.Abs(imgFragment.BorderBox.Width - 40) < 0.6 && Math.Abs(imgFragment.BorderBox.Height - 20) < 0.6, "invalidation: the late image's intrinsic size drives geometry (" + imgFragment.BorderBox.Width + "x" + imgFragment.BorderBox.Height + ")");
+}
+
+// Coordinates: hit testing reads the same snapshot the painter
+// uses, and a display:none target leaves the hit surface.
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var hView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+    await hView.LoadBytesAsync(Encoding.UTF8.GetBytes("text:first para\ntext:second para"));
+    hView.Relayout(400, 300);
+    var p1 = hView.Document!.Descendants(hView.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.Name == "p");
+    var textId = p1.Children[0].Id;
+    var frag = hView.Layout!.Fragments.First(f => f.SourceNodeId == textId);
+    var cx = frag.BorderBox.X + frag.BorderBox.Width / 2;
+    var cy = frag.BorderBox.Y + frag.BorderBox.Height / 2;
+    Check(hView.Layout.HitTest(cx, cy)?.SourceNodeId == textId, "coordinates: hit test at a fragment's centre returns its node");
+    hView.Evaluate("document.querySelector('p').style.display = 'none'");
+    hView.Relayout(400, 300);
+    Check(!hView.Layout!.Fragments.Any(f => f.SourceNodeId == textId) && hView.Layout.HitTest(cx, cy)?.SourceNodeId != textId, "coordinates: a display:none target is not hittable");
+}
+
+// Event loop: nested microtasks drain fully at the checkpoint
+// before any timer runs; an unhandled rejection neither throws
+// nor breaks the engine.
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var mView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+    await mView.NavigateAsync(new Uri("https://f.test/"));
+    mView.Evaluate("window.__o = []; Promise.resolve().then(() => { window.__o.push('m1'); queueMicrotask(() => window.__o.push('m2')); Promise.resolve().then(() => window.__o.push('m3')); }); setTimeout(() => window.__o.push('t'), 0);");
+    Check(mView.Evaluate("window.__o.join(',')") as string == "m1,m2,m3", "event loop: nested microtasks drain at the checkpoint, before timers");
+    mView.PumpScriptTasks();
+    Check(mView.Evaluate("window.__o.join(',')") as string == "m1,m2,m3,t", "event loop: the timer runs after the checkpoint");
+    Check(mView.Evaluate("Promise.reject(new Error('boom')); 1") is double one && one == 1, "event loop: an unhandled rejection does not throw out of evaluation");
+    Check(mView.Evaluate("1 + 1") is double two && two == 2, "event loop: the engine still works after an unhandled rejection");
+}
+Console.WriteLine("Browser preflight checks passed");
+
 Console.WriteLine("Browser page-context checks passed");
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
@@ -1273,5 +1349,27 @@ sealed class GatedSubmitFetcher : PageFetcher
         Requests.Add(uri.OriginalString);
         await gate.Task;
         return new(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed"));
+    }
+}
+
+/// <summary>A fetcher whose image responses wait at a gate: the
+/// document answers immediately, the checked image fetch completes
+/// only when released, with a real 40x20 PNG.</summary>
+sealed class GatedImageFetcher : PageFetcher
+{
+    private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void Release() => gate.TrySetResult();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+        => Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("img:pic.png\ntext:after image")));
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        await gate.Task;
+        // A real 40x20 PNG (solid red), inlined: the Checks project
+        // has no SkiaSharp reference of its own to generate one.
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
+        return new FetchedPage(uri, 200, "image/png", null, png);
     }
 }

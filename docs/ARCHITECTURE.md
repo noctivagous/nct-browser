@@ -622,6 +622,77 @@ replaced page's pending timer and globals are gone with its
 context, and a stylesheet that arrives after its navigation was
 superseded never reaches the published page.
 
+## Preflight contracts (2026-12-01)
+
+The browser-preflight pass (plans/browser-preflight.md) turned the
+informal arrangements into named contracts. The evidence is
+Browser.Checks section 24 plus the engine's ParityChecks, run on
+the Windows rig.
+
+**Ownership.** A PageContext owns its document, collected
+resources (stylesheets, images, SVG roots), control states, popup,
+script engine and layout snapshot, and is disposed as a unit when
+replaced. The host (BrowserPageView) owns the current/building
+context pair and the fetcher; the shell owns the view. Threads:
+navigation pipelines run on task-pool threads and publish under a
+lock; script evaluation, layout and painting happen on the
+caller's thread (the shell's UI thread); collectors re-check the
+context token after every awaited stage before mutating the
+context, and a superseded context's late results are dropped.
+
+**Snapshot.** PageSnapshot (Rendering) is the typed identity of a
+published layout: generation, final URI, document version (the
+document's mutation counter), stylesheet and image collection
+revisions, viewport, content height, fragment and line counts,
+and the combined diagnostics. Painting (FragmentPainter), hit
+testing (LayoutResult.HitTest) and the debug surfaces all read the
+one LayoutResult the snapshot describes; the checks prove the
+counts match and that every fragment with a source maps to a node
+of the current document. One mapping defect was found and fixed in
+the engine: text boxes were generated with a null source id, so
+every word fragment was untraceable; text boxes now carry their
+text node's id (and Collect's inline-element tracking excludes
+text boxes explicitly).
+
+**Coordinates.** One space inside the view: CSS pixels, origin at
+the document's top-left, y down, no scroll offset — the shell's
+ScrollView owns scrolling and delivers taps already converted
+(SKCanvasView coordinates x display density). Hit testing and
+painting use the same snapshot, so a point hits exactly what is
+painted; a display:none target produces no fragments and is not
+hittable (checked). CSS transforms are NOT implemented: the
+cascade does not apply them and layout has no transform stage —
+declared here as an explicit limitation, not an oversight.
+Page-level text selection is not implemented (control text
+selection is); the accessibility-facing surface is the control
+snapshot (GetControls: role, label, value, geometry from the same
+layout), and platform accessibility integration beyond the shell's
+native IME hosts does not exist yet.
+
+**Invalidation inventory.** Whole-document recalculation on any
+input change; the layout cache keys on (document version,
+viewport) and resource revisions are recorded on the snapshot.
+DOM/text/attribute mutation -> document version bump -> full
+cascade + box generation + layout. Stylesheet arrival -> collected
+before publication (a late stylesheet for a superseded navigation
+is dropped; checked). Image arrival -> collected before
+publication; the published geometry uses the decoded intrinsic
+size (checked with a gated fetch). Viewport resize -> relayout at
+the new size (checked: line count changes). Script-driven style
+changes -> attribute writes, same version path. Font availability
+is host-fixed for a page's life: @font-face is skipped with a
+diagnostic and there is no late-font arrival to invalidate on —
+the measurer seam is injectable (the engine's checks use a fake),
+and dynamic font loading is recorded as a host limitation.
+Paint-only changes do not exist yet as a category: every change
+above is layout-affecting in this design.
+
+**Resource limits.** Audited: there are no size caps on fetched
+bodies, no per-page resource counts, and no timeouts beyond the
+transport's defaults; cancellation is the context token, which
+every checked fetch observes. Those limits are a known gap for
+untrusted content, recorded here rather than silently absent.
+
 ## Rendering status
 
 Qualified, as of 2026-11-30: the block, inline, flex, grid, table,

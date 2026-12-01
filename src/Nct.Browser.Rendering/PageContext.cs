@@ -38,8 +38,10 @@ public sealed class PageContext : IDisposable
     /// <summary>The URI the navigation was started for.</summary>
     public Uri? RequestedUri { get; }
 
-    /// <summary>Host grants attached to this navigation. Current operations do
-    /// not yet enforce them; see the privilege-boundary documentation.</summary>
+    /// <summary>Host grants attached to this navigation, enforced for
+    /// page subresources, form submissions and script fetch (see
+    /// PageNetworkPolicy); top-level navigation is host-initiated
+    /// and not gated. See the privilege-boundary documentation.</summary>
     public PageCapabilities Capabilities { get; }
 
     /// <summary>The final URI after redirects (set when the fetch lands).</summary>
@@ -80,6 +82,13 @@ public sealed class PageContext : IDisposable
     internal string? FocusedControlId { get; set; }
     internal List<string> StyleDiagnostics { get; } = [];
     internal List<string> ImageDiagnostics { get; } = [];
+
+    /// <summary>Resource collection revisions: bumped each time the
+    /// stylesheet or image collection for this context completes, so
+    /// a layout snapshot can name the resource state it was built
+    /// from (part of PageSnapshot's input identity).</summary>
+    internal int StyleRevision { get; set; }
+    internal int ImageRevision { get; set; }
 
     // ---- Script state ----
 

@@ -73,6 +73,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// the latest one; a failed navigation leaves the displayed page live.</summary>
     public string? LastNavigationError { get; private set; }
 
+    /// <summary>The typed snapshot of the currently published
+    /// layout, or null before the first layout. See PageSnapshot
+    /// for the contract and coordinate spaces.</summary>
+    public PageSnapshot? GetSnapshot()
+    {
+        var context = current;
+        if (context?.Layout is not { } layout) return null;
+        var diagnostics = new List<string>();
+        diagnostics.AddRange(context.StyleDiagnostics);
+        diagnostics.AddRange(context.ImageDiagnostics);
+        diagnostics.AddRange(layout.Diagnostics);
+        return new PageSnapshot(
+            context.Generation,
+            context.Uri?.OriginalString,
+            context.LaidOutVersion,
+            context.StyleRevision,
+            context.ImageRevision,
+            context.LaidOutWidth,
+            context.LaidOutHeight,
+            layout.ContentHeight,
+            layout.Fragments.Count,
+            layout.Lines.Count,
+            diagnostics);
+    }
+
     public Uri? CurrentUri => current?.Uri;
     public BrowserDocument? Document => current?.Document;
     public LayoutResult? Layout => current?.Layout;
@@ -257,6 +282,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.ImageDiagnostics) BrowserDebugLog.Log("image", diagnostic);
+        context.ImageRevision++;
     }
 
     public (double Width, double Height)? GetIntrinsicSize(string sourceNodeId) =>
@@ -902,6 +928,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var sheet in context.AuthorSheets) context.StyleDiagnostics.AddRange(sheet.Diagnostics);
         BrowserDebugLog.Log("style", $"collected {context.AuthorSheets.Count} author sheet(s), {context.AuthorSheets.Sum(sh => sh.Rules.Count)} rule(s), {context.StyleDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.StyleDiagnostics) BrowserDebugLog.Log("style", diagnostic);
+        context.StyleRevision++;
     }
 
     // ---- Scripts ----
