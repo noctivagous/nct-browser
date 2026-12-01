@@ -1,32 +1,63 @@
+using Nct.Browser.Core.Network;
+
 namespace Nct.Browser.Rendering;
 
 /// <summary>An explicit page origin — (scheme, host, effective port) —
-/// and the conservative same-origin test the script-fetch subset
-/// enforces. Origins can only be established for absolute HTTP(S)
-/// URLs with a host; anything else (data:, about:, file:, a byte-
-/// loaded page with no URL) has NO origin, and policies built on
-/// this type fail closed for it. Host comparison uses the URI's
-/// ASCII (punycode) form, case-insensitively, with a single trailing
-/// dot ignored, so "EXAMPLE.com.", "example.com" and the punycode
-/// form of a Unicode name name the same host. The effective port is
-/// the explicit port or the scheme's default, so http://h/ and
+/// and the same-origin test the script-fetch policy (same-origin
+/// classification + CORS) is built on. Origins can only be
+/// established for absolute HTTP(S) URLs with a host; anything else
+/// (data:, about:, file:, a byte-loaded page with no URL) has NO
+/// origin, and policies built on this type fail closed for it.
+///
+/// Host normalization follows the URL Standard's host parser, not
+/// raw System.Uri (the section-35 audit records where they
+/// differed): the ASCII (punycode) form — DnsSafeHost alone keeps
+/// a Unicode host in Unicode, so IDN goes through IdnMapping —
+/// making a Unicode name and its punycode form one host; percent-encoded
+/// host bytes are decoded; case is folded; ONE trailing dot is
+/// dropped (the spec removes a single trailing empty label); and
+/// an IPv4-form host is canonicalized by the WHATWG IPv4 parser —
+/// "0x7f.1", "2130706433", "0177.0.0.1" and "127.0.0.1" are the
+/// same host, and an IPv4 form that fails the parser establishes
+/// NO origin (a browser fails the whole URL). The effective port
+/// is the explicit port or the scheme's default, so http://h/ and
 /// http://h:80/ are the same origin while http://h:8080/ is not.
-/// This type is deliberately specific to script-readable fetch
-/// responses: cross-origin scripts, stylesheets, images, form
-/// submissions and top-level navigation follow different web rules
-/// and are NOT governed by it.</summary>
+/// Origins govern script-readable fetch responses; cross-origin
+/// scripts, stylesheets, images, form submissions and top-level
+/// navigation follow different web rules.</summary>
 public static class PageOrigin
 {
     /// <summary>The origin of a URL, or null when none can be
-    /// established (relative, non-HTTP(S), or hostless).</summary>
+    /// established (relative, non-HTTP(S), hostless, or an invalid
+    /// IPv4-form host).</summary>
     public static (string Scheme, string Host, int Port)? Of(Uri? uri)
     {
         if (uri is null || !uri.IsAbsoluteUri) return null;
         if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return null;
-        var host = uri.Host;
+        if (uri.HostNameType == UriHostNameType.IPv6)
+            return (uri.Scheme, "[" + uri.DnsSafeHost.Trim('[', ']') + "]", uri.Port);
+        var host = uri.DnsSafeHost;
         if (host.Length == 0) return null;
-        if (!host.StartsWith('[')) host = host.TrimEnd('.');
-        return (uri.Scheme, host.ToLowerInvariant(), uri.Port);
+        if (host.Contains('%')) host = Uri.UnescapeDataString(host);
+        // DnsSafeHost does NOT canonicalize a Unicode host to
+        // punycode (it returns the Unicode form), so IDN equality
+        // needs the explicit mapping the URL Standard's
+        // domain-to-ASCII performs. An unmappable name establishes
+        // no origin.
+        if (host.Any(c => c > 127))
+        {
+            try { host = new System.Globalization.IdnMapping().GetAscii(host); }
+            catch (ArgumentException) { return null; }
+        }
+        host = host.ToLowerInvariant();
+        if (host.EndsWith('.')) host = host[..^1];
+        if (host.Length == 0) return null;
+        if (WebIpv4Parser.LooksLikeIpv4(host))
+        {
+            if (!WebIpv4Parser.TryParse(host, out var ipv4)) return null;
+            host = ipv4.ToString();
+        }
+        return (uri.Scheme, host, uri.Port);
     }
 
     /// <summary>True only when both URLs establish origins and all

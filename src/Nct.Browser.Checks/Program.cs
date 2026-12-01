@@ -1522,6 +1522,55 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
     else Console.WriteLine("Browser CORS integration skipped (JavaScriptCore unavailable)");
 }
 
+// ---- 35. URL / origin audit against the URL Standard. Each case
+// names the WHATWG behaviour and asserts NCT matches it, either in
+// PageOrigin's normalization or in the recorded .NET Uri behaviour
+// the codebase relies on. Cases where .NET diverges and NCT does
+// NOT compensate are recorded in docs/standards-backlog.md, not
+// asserted away.
+{
+    // IPv4 forms: one address, many spellings (URL Standard,
+    // IPv4 parser). System.Uri keeps the spellings distinct; the
+    // origin must not.
+    Check(PageOrigin.SameOrigin(new Uri("http://0x7f.1/"), new Uri("http://127.0.0.1/")), "url audit: 0x7f.1 is 127.0.0.1");
+    Check(PageOrigin.SameOrigin(new Uri("http://2130706433/"), new Uri("http://127.0.0.1/")), "url audit: 2130706433 is 127.0.0.1");
+    Check(PageOrigin.SameOrigin(new Uri("http://0177.0.0.1/"), new Uri("http://127.0.0.1/")), "url audit: 0177.0.0.1 is 127.0.0.1 (octal)");
+    Check(PageOrigin.SameOrigin(new Uri("http://127.1/"), new Uri("http://127.0.0.1/")), "url audit: 127.1 is 127.0.0.1 (last part fills)");
+    Check(PageOrigin.Serialize(new Uri("http://0x7f.1/")) == "http://127.0.0.1", "url audit: IPv4 forms serialize canonically");
+    Check(PageOrigin.Of(new Uri("http://256.0.0.1/")) is null, "url audit: an out-of-range IPv4 part establishes no origin (a browser fails the URL)");
+    Check(PageOrigin.Of(new Uri("http://1.2.3.4.5/")) is null, "url audit: five IPv4 parts establish no origin");
+    Check(PageOrigin.Of(new Uri("http://127.0.0.1./")) is not null && PageOrigin.SameOrigin(new Uri("http://127.0.0.1./"), new Uri("http://127.0.0.1/")),
+        "url audit: a trailing dot on an IPv4 host is one empty label, dropped");
+    Check((await HostAddressResolver.ResolveAsync("0x7f.1"))[0].Equals(IPAddress.Parse("127.0.0.1")),
+        "url audit: the address resolver parses IPv4 forms itself (the gate never asks DNS to guess them)");
+    Check(await ThrowsAsync<UriFormatException>(HostAddressResolver.ResolveAsync("999.1")),
+        "url audit: an invalid IPv4-form host fails closed in resolution instead of falling back to DNS");
+
+    // Host normalization: case, IDN, percent-encoding, userinfo.
+    Check(PageOrigin.SameOrigin(new Uri("http://BÜCHER.de/"), new Uri("http://xn--bcher-kva.de/")),
+        "url audit: a Unicode host and its punycode form are one origin");
+    Check(PageOrigin.Serialize(new Uri("http://bücher.de/")) == "http://xn--bcher-kva.de",
+        "url audit: IDN hosts serialize as punycode");
+    Check(!Uri.TryCreate("http://%65xample.com/", UriKind.Absolute, out _),
+        "url audit: a percent-encoded host is rejected by .NET Uri parsing outright (WHATWG would decode it to example.com — a recorded fail-closed divergence, see the standards backlog)");
+    Check(PageOrigin.SameOrigin(new Uri("http://user:pass@a.test/"), new Uri("http://a.test/")),
+        "url audit: userinfo is not part of an origin");
+    Check(PageOrigin.SameOrigin(new Uri("HTTP://A.TEST/"), new Uri("http://a.test/")),
+        "url audit: scheme and host case fold");
+
+    // Ports: defaults fold, everything else distinguishes.
+    Check(PageOrigin.SameOrigin(new Uri("http://a.test:080/"), new Uri("http://a.test/")),
+        "url audit: a zero-padded default port folds away");
+    Check(!PageOrigin.SameOrigin(new Uri("http://a.test:0/"), new Uri("http://a.test/"))
+        && PageOrigin.Serialize(new Uri("http://a.test:0/")) == "http://a.test:0",
+        "url audit: port 0 is a real (non-default) port");
+    Check(!Uri.TryCreate("http://a.test:99999/", UriKind.Absolute, out _),
+        "url audit: an out-of-range port fails URL parsing in .NET, as in the URL Standard (the bridge reports it unresolvable)");
+    Check(!Uri.TryCreate("http:///path", UriKind.Absolute, out var hostless) || PageOrigin.Of(hostless) is null,
+        "url audit: hostless special-scheme URLs establish no origin (.NET rejects them at parse; anything hostless that parses still gets no origin)");
+    Console.WriteLine("Browser URL/origin audit checks passed");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

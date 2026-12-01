@@ -184,11 +184,16 @@ has checked these results.
 ### Exit (section 8) — next backlog from observed blockers
 1. Private-network access gate (plan exists; classifier +
    ConnectCallback, report-only first) — the largest remaining
-   safety gap.
+   safety gap. **DONE 2026-12-01** (enforcement directly rather
+   than report-only-first; Checks §33; docs/standards-backlog.md
+   entry 1 records residuals).
 2. Host control-metrics calibration (drives the forms/controls
    deltas and two suite residuals).
 3. CORS for script fetch (design exists; needs response headers
    in the transport result and a credentials decision).
+   **DONE 2026-12-01** (Checks §34; credentials decided as
+   credentials-omitted for cross-origin hops). The URL/origin
+   audit that followed it is Checks §35 (backlog entry 3).
 4. Table percentage distribution (conformance-tables t5) and the
    flex button cascade (f12) — engine-level, previously analysed.
 5. Shell back/forward/reload end-to-end re-verification (section
