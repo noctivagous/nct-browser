@@ -66,6 +66,10 @@ public sealed class PageContext : IDisposable
     /// life: values and carets survive relayouts, and die with the page.</summary>
     internal Dictionary<string, ControlState> Controls { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>The open control popup, if any (a select's drop-down
+    /// or a color palette). One at a time, owned by the page.</summary>
+    internal PopupState? Popup { get; set; }
+
     /// <summary>The focused control's source node id, if any. Focus is
     /// per-page state: navigation replaces it with the new page's (none).</summary>
     internal string? FocusedControlId { get; set; }

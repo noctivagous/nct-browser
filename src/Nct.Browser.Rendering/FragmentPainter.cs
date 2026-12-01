@@ -1,3 +1,4 @@
+using System.Globalization;
 using Nct.Layout;
 using Nct.Layout.Browser;
 using SkiaSharp;
@@ -12,7 +13,7 @@ namespace Nct.Browser.Rendering;
 /// </summary>
 public static class FragmentPainter
 {
-    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, double minHeight = 0, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null)
+    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, double minHeight = 0, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(styles);
@@ -21,7 +22,7 @@ public static class FragmentPainter
         using var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
         canvas.Clear(background ?? SKColors.White);
-        Paint(canvas, layout, styles, fontFamily, images, null, svgRoots, document, controls);
+        Paint(canvas, layout, styles, fontFamily, images, null, svgRoots, document, controls, popup);
         using var image = SKImage.FromBitmap(bitmap);
         using var data = image.Encode(SKEncodedImageFormat.Png, 100);
         return data.ToArray();
@@ -34,7 +35,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -79,7 +80,7 @@ public static class FragmentPainter
                 // control state paints the content — value or label,
                 // placeholder, caret, focus ring.
                 if (fragment.SourceNodeId is { } controlNodeId && controls?.Invoke(controlNodeId) is { } controlInfo)
-                    PaintControl(canvas, fragment, controlInfo);
+                    PaintControl(canvas, fragment, controlInfo, images?.Invoke(controlNodeId));
             }
             else
             {
@@ -118,6 +119,84 @@ public static class FragmentPainter
                 }
             }
         }
+        // An open control popup paints last, above the page.
+        if (popup is not null) PaintPopup(canvas, popup);
+    }
+
+    /// <summary>The popup geometry the painter and the host's hit
+    /// testing share: a select's list hangs below its anchor (width =
+    /// the wider of the anchor and 120, one row per option); a color
+    /// palette is a 4x4 grid of 24px cells with 3px gaps. (A real
+    /// browser flips the list above the anchor near the viewport's
+    /// bottom edge; the painter has no viewport height, so below is
+    /// the one position in this slice.)</summary>
+    public static (Rect Rect, double Unit) PopupGeometry(PopupPaintInfo popup)
+    {
+        var anchor = popup.Anchor;
+        if (popup.Kind == ControlKind.Color)
+        {
+            double cell = 24, gap = 3, pad = 6;
+            double size = pad * 2 + cell * 4 + gap * 3;
+            return (new Rect(anchor.X, anchor.Y + anchor.Height + 1, size, size), cell + gap);
+        }
+        double rowHeight = Math.Max(18, popup.FontSize * 1.6);
+        double width = Math.Max(anchor.Width, 120);
+        return (new Rect(anchor.X, anchor.Y + anchor.Height + 1, width, rowHeight * popup.Options.Count), rowHeight);
+    }
+
+    private static void PaintPopup(SKCanvas canvas, PopupPaintInfo popup)
+    {
+        var (rect, unit) = PopupGeometry(popup);
+        var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
+        using var shadow = new SKPaint { Color = new SKColor(0, 0, 0, 40), Style = SKPaintStyle.Fill };
+        canvas.DrawRect(new SKRect(skRect.Left + 2, skRect.Top + 2, skRect.Right + 2, skRect.Bottom + 2), shadow);
+        using var back = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill };
+        canvas.DrawRect(skRect, back);
+        using var edge = new SKPaint { Color = new SKColor(0x76, 0x76, 0x76), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true };
+        canvas.DrawRect(new SKRect(skRect.Left + 0.5f, skRect.Top + 0.5f, skRect.Right - 0.5f, skRect.Bottom - 0.5f), edge);
+
+        if (popup.Kind == ControlKind.Color)
+        {
+            double pad = 6, cell = 24;
+            for (int i = 0; i < popup.Options.Count && i < 16; i++)
+            {
+                double cx = rect.X + pad + (i % 4) * unit;
+                double cy = rect.Y + pad + (i / 4) * unit;
+                var cellRect = new SKRect((float)cx, (float)cy, (float)(cx + cell), (float)(cy + cell));
+                if (SKColor.TryParse(popup.Options[i], out var color))
+                {
+                    using var cellFill = new SKPaint { Color = color, Style = SKPaintStyle.Fill };
+                    canvas.DrawRect(cellRect, cellFill);
+                }
+                using var cellEdge = new SKPaint { Color = new SKColor(0xc8, 0xc8, 0xc8), Style = SKPaintStyle.Stroke, StrokeWidth = 1 };
+                canvas.DrawRect(cellRect, cellEdge);
+                if (i == popup.Highlight)
+                {
+                    using var hi = new SKPaint { Color = new SKColor(0x1a, 0x73, 0xe8), Style = SKPaintStyle.Stroke, StrokeWidth = 2, IsAntialias = true };
+                    canvas.DrawRect(new SKRect(cellRect.Left - 1, cellRect.Top - 1, cellRect.Right + 1, cellRect.Bottom + 1), hi);
+                }
+            }
+            return;
+        }
+
+        using var rowText = new SKPaint { IsAntialias = true };
+        for (int i = 0; i < popup.Options.Count; i++)
+        {
+            double rowY = rect.Y + i * unit;
+            if (i == popup.Highlight)
+            {
+                using var hiFill = new SKPaint { Color = new SKColor(0x1a, 0x73, 0xe8), Style = SKPaintStyle.Fill };
+                canvas.DrawRect(new SKRect((float)rect.X, (float)rowY, (float)(rect.X + rect.Width), (float)(rowY + unit)), hiFill);
+            }
+            rowText.Color = i == popup.Highlight ? SKColors.White : SKColors.Black;
+            var typeface = FontResolver.Resolve(popup.Face);
+            using var font = new SKFont(typeface, (float)popup.FontSize);
+            double baseline = rowY + (unit / 2) - (font.Metrics.Ascent + font.Metrics.Descent) / 2;
+            canvas.Save();
+            canvas.ClipRect(new SKRect((float)rect.X, (float)rowY, (float)(rect.X + rect.Width), (float)(rowY + unit)));
+            PaintShapedText(canvas, popup.Options[i], popup.Face, popup.FontSize, rect.X + 6, baseline, rowText);
+            canvas.Restore();
+        }
     }
 
     /// <summary>Paints shaped text at a point, segment by segment through
@@ -145,7 +224,23 @@ public static class FragmentPainter
     /// a text input's value (or its placeholder, grayed) clipped to the
     /// content box, with the caret when focused; a button's label,
     /// centred. A focused control gets an accent ring inside its border.</summary>
-    private static void PaintControl(SKCanvas canvas, Fragment fragment, ControlPaintInfo info)
+    private static void PaintControl(SKCanvas canvas, Fragment fragment, ControlPaintInfo info, SKImage? image = null)
+    {
+        if (info.Kind == ControlKind.Hidden) return;
+        if (info.Disabled)
+        {
+            // Grayed: the whole content paints through a translucent
+            // layer (the focus ring below stays outside it — a disabled
+            // control is never focused, so none is drawn).
+            canvas.SaveLayer(new SKPaint { Color = new SKColor(0, 0, 0, 150) });
+            PaintControlContent(canvas, fragment, info, image);
+            canvas.Restore();
+            return;
+        }
+        PaintControlContent(canvas, fragment, info, image);
+    }
+
+    private static void PaintControlContent(SKCanvas canvas, Fragment fragment, ControlPaintInfo info, SKImage? image)
     {
         var content = fragment.ContentBox;
         var typeface = FontResolver.Resolve(info.Face);
@@ -156,6 +251,31 @@ public static class FragmentPainter
         if (info.Kind == ControlKind.TextInput)
         {
             string shown = info.Text.Length > 0 ? info.Text : info.Placeholder ?? "";
+            if (info.ComposingText is not null)
+            {
+                int cs = Math.Clamp(info.CompositionStart, 0, info.Text.Length);
+                int ce = Math.Clamp(info.CompositionEnd, cs, info.Text.Length);
+                shown = info.Text[..cs] + info.ComposingText + info.Text[ce..];
+                using var compPaint = new SKPaint { Color = SKColors.Black, IsAntialias = true };
+                canvas.Save();
+                canvas.ClipRect(new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
+                PaintShapedText(canvas, shown, info.Face, info.FontSize, content.X + 2, baseline, compPaint);
+                canvas.Restore();
+                double ux1 = content.X + 2 + MeasureShapedWidth(info.Text[..cs], info.Face, info.FontSize);
+                double ux2 = ux1 + MeasureShapedWidth(info.ComposingText, info.Face, info.FontSize);
+                using var ulPaint = new SKPaint { Color = SKColors.Black, StrokeWidth = 1 };
+                canvas.DrawLine((float)ux1, (float)(baseline + metrics.Descent + 1), (float)ux2, (float)(baseline + metrics.Descent + 1), ulPaint);
+                return;
+            }
+            if (info.Focused && info.SelectionAnchor >= 0 && info.SelectionAnchor != info.Caret)
+            {
+                int lo = Math.Clamp(Math.Min(info.SelectionAnchor, info.Caret), 0, info.Text.Length);
+                int hi = Math.Clamp(Math.Max(info.SelectionAnchor, info.Caret), 0, info.Text.Length);
+                double x1 = content.X + 2 + MeasureShapedWidth(info.Text[..lo], info.Face, info.FontSize);
+                double x2 = x1 + MeasureShapedWidth(info.Text[lo..hi], info.Face, info.FontSize);
+                using var selFill = new SKPaint { Color = new SKColor(0xb5, 0xd5, 0xff), Style = SKPaintStyle.Fill };
+                canvas.DrawRect(new SKRect((float)x1, (float)(content.Y + 2), (float)x2, (float)(content.Y + content.Height - 2)), selFill);
+            }
             if (shown.Length > 0)
             {
                 using var paint = new SKPaint { Color = info.Text.Length > 0 ? SKColors.Black : new SKColor(0x75, 0x75, 0x75), IsAntialias = true };
@@ -171,6 +291,167 @@ public static class FragmentPainter
                 using var caretPaint = new SKPaint { Color = SKColors.Black, StrokeWidth = 1 };
                 canvas.DrawLine((float)caretX, (float)(baseline + metrics.Ascent), (float)caretX, (float)(baseline + metrics.Descent), caretPaint);
             }
+        }
+        else if (info.Kind == ControlKind.TextArea)
+        {
+            string shown = info.Text.Length > 0 ? info.Text : info.Placeholder ?? "";
+            int compStart = -1, compLength = 0;
+            if (info.ComposingText is not null)
+            {
+                int cs = Math.Clamp(info.CompositionStart, 0, info.Text.Length);
+                int ce = Math.Clamp(info.CompositionEnd, cs, info.Text.Length);
+                shown = info.Text[..cs] + info.ComposingText + info.Text[ce..];
+                compStart = cs;
+                compLength = info.ComposingText.Length;
+            }
+            var lines = shown.Split('\n');
+            using var paint = new SKPaint { Color = info.Text.Length > 0 ? SKColors.Black : new SKColor(0x75, 0x75, 0x75), IsAntialias = true };
+            canvas.Save();
+            canvas.ClipRect(new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
+            if (info.Focused && info.SelectionAnchor >= 0 && info.SelectionAnchor != info.Caret && info.Text.Length > 0)
+            {
+                int selLo = Math.Clamp(Math.Min(info.SelectionAnchor, info.Caret), 0, info.Text.Length);
+                int selHi = Math.Clamp(Math.Max(info.SelectionAnchor, info.Caret), 0, info.Text.Length);
+                using var selFill = new SKPaint { Color = new SKColor(0xb5, 0xd5, 0xff), Style = SKPaintStyle.Fill };
+                int offset = 0;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    int lineLo = Math.Max(selLo, offset), lineHi = Math.Min(selHi, offset + lines[i].Length);
+                    if (lineLo < lineHi)
+                    {
+                        double x1 = content.X + 2 + MeasureShapedWidth(info.Text[offset..lineLo], info.Face, info.FontSize);
+                        double x2 = x1 + MeasureShapedWidth(info.Text[lineLo..lineHi], info.Face, info.FontSize);
+                        canvas.DrawRect(new SKRect((float)x1, (float)(content.Y + 2 + i * lineHeight), (float)x2, (float)(content.Y + 2 + (i + 1) * lineHeight)), selFill);
+                    }
+                    offset += lines[i].Length + 1;
+                }
+            }
+            for (int i = 0; i < lines.Length; i++)
+                if (lines[i].Length > 0)
+                    PaintShapedText(canvas, lines[i], info.Face, info.FontSize, content.X + 2, content.Y + 2 - metrics.Ascent + i * lineHeight, paint);
+            if (compStart >= 0 && compLength > 0)
+            {
+                // Underline the composing segment on its line.
+                int offset = 0;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    if (compStart >= offset && compStart <= offset + lines[i].Length)
+                    {
+                        double ux1 = content.X + 2 + MeasureShapedWidth(lines[i][..(compStart - offset)], info.Face, info.FontSize);
+                        double ux2 = ux1 + MeasureShapedWidth(lines[i].Substring(compStart - offset, Math.Min(compLength, lines[i].Length - (compStart - offset))), info.Face, info.FontSize);
+                        using var ulPaint = new SKPaint { Color = SKColors.Black, StrokeWidth = 1 };
+                        canvas.DrawLine((float)ux1, (float)(content.Y + 2 + (i + 1) * lineHeight - 1), (float)ux2, (float)(content.Y + 2 + (i + 1) * lineHeight - 1), ulPaint);
+                        break;
+                    }
+                    offset += lines[i].Length + 1;
+                }
+            }
+            canvas.Restore();
+            if (info.Focused)
+            {
+                int caret = Math.Clamp(info.Caret, 0, info.Text.Length);
+                int lineIndex = info.Text[..caret].Count(c => c == '\n');
+                int lineStart = caret == 0 ? 0 : info.Text.LastIndexOf('\n', caret - 1) + 1;
+                double caretX = content.X + 2 + MeasureShapedWidth(info.Text[lineStart..caret], info.Face, info.FontSize);
+                double top = content.Y + 2 + lineIndex * lineHeight;
+                using var caretPaint = new SKPaint { Color = SKColors.Black, StrokeWidth = 1 };
+                canvas.DrawLine((float)caretX, (float)top, (float)caretX, (float)(top + lineHeight), caretPaint);
+            }
+        }
+        else if (info.Kind == ControlKind.Checkbox || info.Kind == ControlKind.Radio)
+        {
+            using var fill = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill, IsAntialias = true };
+            using var stroke = new SKPaint { Color = new SKColor(0x76, 0x76, 0x76), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true };
+            var box = new SKRect((float)content.X + 0.5f, (float)content.Y + 0.5f, (float)(content.X + content.Width) - 0.5f, (float)(content.Y + content.Height) - 0.5f);
+            if (info.Kind == ControlKind.Checkbox)
+            {
+                canvas.DrawRect(box, fill);
+                canvas.DrawRect(box, stroke);
+                if (info.Checked)
+                {
+                    using var check = new SKPaint { Color = SKColors.Black, Style = SKPaintStyle.Stroke, StrokeWidth = 1.6f, IsAntialias = true };
+                    using var path = new SKPath();
+                    double w = content.Width, h = content.Height;
+                    path.MoveTo((float)(content.X + w * 0.22), (float)(content.Y + h * 0.52));
+                    path.LineTo((float)(content.X + w * 0.43), (float)(content.Y + h * 0.74));
+                    path.LineTo((float)(content.X + w * 0.78), (float)(content.Y + h * 0.26));
+                    canvas.DrawPath(path, check);
+                }
+            }
+            else
+            {
+                float cx = (float)(content.X + content.Width / 2), cy = (float)(content.Y + content.Height / 2);
+                float r = (float)(Math.Min(content.Width, content.Height) / 2 - 0.5);
+                canvas.DrawCircle(cx, cy, r, fill);
+                canvas.DrawCircle(cx, cy, r, stroke);
+                if (info.Checked)
+                {
+                    using var dot = new SKPaint { Color = SKColors.Black, Style = SKPaintStyle.Fill, IsAntialias = true };
+                    canvas.DrawCircle(cx, cy, r * 0.45f, dot);
+                }
+            }
+        }
+        else if (info.Kind == ControlKind.Range)
+        {
+            double value = double.TryParse(info.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : (info.RangeMin + info.RangeMax) / 2;
+            double fraction = info.RangeMax > info.RangeMin ? Math.Clamp((value - info.RangeMin) / (info.RangeMax - info.RangeMin), 0, 1) : 0;
+            double midY = content.Y + content.Height / 2;
+            double thumbX = content.X + 7 + fraction * Math.Max(0, content.Width - 14);
+            using var track = new SKPaint { Color = new SKColor(0xc8, 0xc8, 0xc8), StrokeWidth = 3, IsAntialias = true };
+            canvas.DrawLine((float)(content.X + 7), (float)midY, (float)(content.X + content.Width - 7), (float)midY, track);
+            using var thumbFill = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill, IsAntialias = true };
+            using var thumbStroke = new SKPaint { Color = new SKColor(0x76, 0x76, 0x76), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true };
+            canvas.DrawCircle((float)thumbX, (float)midY, 7, thumbFill);
+            canvas.DrawCircle((float)thumbX, (float)midY, 7, thumbStroke);
+        }
+        else if (info.Kind == ControlKind.Color)
+        {
+            var swatch = new SKRect((float)content.X + 3.5f, (float)content.Y + 3.5f, (float)(content.X + content.Width) - 3.5f, (float)(content.Y + content.Height) - 3.5f);
+            if (SKColor.TryParse(info.Text, out var color))
+            {
+                using var fillPaint = new SKPaint { Color = color, Style = SKPaintStyle.Fill };
+                canvas.DrawRect(swatch, fillPaint);
+            }
+            using var swatchBorder = new SKPaint { Color = new SKColor(0x76, 0x76, 0x76), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true };
+            canvas.DrawRect(swatch, swatchBorder);
+        }
+        else if (info.Kind == ControlKind.File)
+        {
+            double buttonWidth = MeasureShapedWidth("Choose File", info.Face, info.FontSize) + 16;
+            var buttonRect = new SKRect((float)content.X, (float)content.Y, (float)(content.X + buttonWidth), (float)(content.Y + content.Height));
+            using var buttonFill = new SKPaint { Color = new SKColor(0xf0, 0xf0, 0xf0), Style = SKPaintStyle.Fill };
+            using var buttonStroke = new SKPaint { Color = new SKColor(0x76, 0x76, 0x76), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true };
+            canvas.DrawRect(buttonRect, buttonFill);
+            canvas.DrawRect(new SKRect(buttonRect.Left + 0.5f, buttonRect.Top + 0.5f, buttonRect.Right - 0.5f, buttonRect.Bottom - 0.5f), buttonStroke);
+            using var labelPaint = new SKPaint { Color = SKColors.Black, IsAntialias = true };
+            PaintShapedText(canvas, "Choose File", info.Face, info.FontSize, content.X + 8, baseline, labelPaint);
+            string shown = info.FileName.Length > 0 ? info.FileName : "No file chosen";
+            using var namePaint = new SKPaint { Color = info.FileName.Length > 0 ? SKColors.Black : new SKColor(0x75, 0x75, 0x75), IsAntialias = true };
+            canvas.Save();
+            canvas.ClipRect(new SKRect((float)(content.X + buttonWidth + 6), (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
+            PaintShapedText(canvas, shown, info.Face, info.FontSize, content.X + buttonWidth + 6, baseline, namePaint);
+            canvas.Restore();
+        }
+        else if (info.Kind == ControlKind.ImageButton)
+        {
+            if (image is not null)
+                canvas.DrawImage(image, new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
+        }
+        else if (info.Kind == ControlKind.Select)
+        {
+            if (info.Label.Length > 0)
+            {
+                using var paint = new SKPaint { Color = SKColors.Black, IsAntialias = true };
+                PaintShapedText(canvas, info.Label, info.Face, info.FontSize, content.X + 6, baseline, paint);
+            }
+            using var arrow = new SKPaint { Color = new SKColor(0x44, 0x44, 0x44), Style = SKPaintStyle.Fill, IsAntialias = true };
+            using var path = new SKPath();
+            double midY = content.Y + content.Height / 2, right = content.X + content.Width;
+            path.MoveTo((float)(right - 13), (float)(midY - 3));
+            path.LineTo((float)(right - 5), (float)(midY - 3));
+            path.LineTo((float)(right - 9), (float)(midY + 3));
+            path.Close();
+            canvas.DrawPath(path, arrow);
         }
         else if (info.Label.Length > 0)
         {

@@ -159,6 +159,20 @@ public static class DebugServer
                     var textHandled = await OnUiAsync(() => DebugBridge.Current.View?.InsertText(text) ?? false);
                     await WriteJsonAsync(context, new { ok = true, handled = textHandled });
                     break;
+                case "/ime":
+                    string imeText;
+                    using (var reader = new StreamReader(request.InputStream, Encoding.UTF8)) imeText = await reader.ReadToEndAsync();
+                    string op = request.QueryString["op"] ?? "update";
+                    var imeHandled = await OnUiAsync(() => op switch
+                    {
+                        "start" => DebugBridge.Current.View?.BeginComposition() ?? false,
+                        "update" => DebugBridge.Current.View?.UpdateComposition(imeText) ?? false,
+                        "end" => DebugBridge.Current.View?.EndComposition(commit: true) ?? false,
+                        "cancel" => DebugBridge.Current.View?.EndComposition(commit: false) ?? false,
+                        _ => false,
+                    });
+                    await WriteJsonAsync(context, new { ok = true, handled = imeHandled });
+                    break;
                 case "/log/clear":
                     BrowserDebugLog.Clear();
                     await WriteJsonAsync(context, new { ok = true });

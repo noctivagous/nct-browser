@@ -82,6 +82,22 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getNavigatorLanguages = GetNavigatorLanguages;
     private static readonly GetPropertyCallback getValue = GetValue;
     private static readonly SetPropertyCallback setValue = SetValue;
+    private static readonly GetPropertyCallback getChecked = GetChecked;
+    private static readonly SetPropertyCallback setChecked = SetChecked;
+    private static readonly GetPropertyCallback getSelectionStart = GetSelectionStart;
+    private static readonly SetPropertyCallback setSelectionStart = SetSelectionStart;
+    private static readonly GetPropertyCallback getSelectionEnd = GetSelectionEnd;
+    private static readonly SetPropertyCallback setSelectionEnd = SetSelectionEnd;
+    private static readonly CallAsFunctionCallback callSetSelectionRange = CallSetSelectionRange;
+    private static readonly CallAsFunctionCallback callSelect = CallSelect;
+    private static readonly GetPropertyCallback getValidity = GetValidity;
+    private static readonly GetPropertyCallback getValidationMessage = GetValidationMessage;
+    private static readonly CallAsFunctionCallback callCheckValidity = CallCheckValidity;
+    private static readonly CallAsFunctionCallback callReportValidity = CallReportValidity;
+    private static readonly CallAsFunctionCallback callSetCustomValidity = CallSetCustomValidity;
+    private static readonly CallAsFunctionCallback callRequestSubmit = CallRequestSubmit;
+    private static readonly GetPropertyCallback getSelectedIndex = GetSelectedIndex;
+    private static readonly SetPropertyCallback setSelectedIndex = SetSelectedIndex;
     private static readonly CallAsFunctionCallback callFocus = CallFocus;
     private static readonly CallAsFunctionCallback callClickElement = CallClickElement;
     private static readonly GetPropertyCallback getActiveElement = GetActiveElement;
@@ -392,6 +408,12 @@ internal sealed class DomBindings : IDisposable
         ("classList", getClassList, null, 2),
         ("lang", getLang, setLang, 0),
         ("value", getValue, setValue, 0),
+        ("checked", getChecked, setChecked, 0),
+        ("selectionStart", getSelectionStart, setSelectionStart, 0),
+        ("selectionEnd", getSelectionEnd, setSelectionEnd, 0),
+        ("validity", getValidity, null, 2),
+        ("validationMessage", getValidationMessage, null, 2),
+        ("selectedIndex", getSelectedIndex, setSelectedIndex, 0),
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
         ("style", getStyle, null, 2)
@@ -410,7 +432,13 @@ internal sealed class DomBindings : IDisposable
         ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
         ("prepend", callPrepend, 0),
         ("focus", callFocus, 0),
-        ("click", callClickElement, 0)
+        ("click", callClickElement, 0),
+        ("checkValidity", callCheckValidity, 0),
+        ("reportValidity", callReportValidity, 0),
+        ("setCustomValidity", callSetCustomValidity, 0),
+        ("requestSubmit", callRequestSubmit, 0),
+        ("setSelectionRange", callSetSelectionRange, 0),
+        ("select", callSelect, 0)
     ];
 
     private static IntPtr GetTagName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -461,6 +489,220 @@ internal sealed class DomBindings : IDisposable
         var text = ToManagedString(ctx, value);
         if (target.Bindings.controls is { } bridge) bridge.SetControlValue(target.Node.Id, text);
         else target.Bindings.document.SetAttribute(target.Node, "value", text);
+        return true;
+    }
+
+    private static IntPtr GetChecked(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
+        // The host's control state is the live checked state; without a
+        // bridge, the checked attribute is all there is.
+        var value = target.Bindings.controls?.GetControlChecked(target.Node.Id) ?? target.Node.GetAttribute("checked") is not null;
+        return JSValueMakeBoolean(ctx, value);
+    }
+
+    // ---- text selection facets ----
+
+    private static IntPtr GetSelectionStart(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target?.Bindings.controls?.GetSelection(target.Node.Id) is { } selection)
+            return JSValueMakeNumber(ctx, Math.Min(selection.Anchor, selection.Caret));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetSelectionEnd(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target?.Bindings.controls?.GetSelection(target.Node.Id) is { } selection)
+            return JSValueMakeNumber(ctx, Math.Max(selection.Anchor, selection.Caret));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static bool SetSelectionStart(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Node.Id) is { } selection)
+        {
+            int start = (int)JSValueToNumber(ctx, value, out _);
+            int end = Math.Max(selection.Anchor, selection.Caret);
+            bridge.SetSelection(target.Node.Id, start, Math.Max(start, end));
+            return true;
+        }
+        return false;
+    }
+
+    private static bool SetSelectionEnd(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Node.Id) is { } selection)
+        {
+            int end = (int)JSValueToNumber(ctx, value, out _);
+            int start = Math.Min(selection.Anchor, selection.Caret);
+            bridge.SetSelection(target.Node.Id, Math.Min(start, end), end);
+            return true;
+        }
+        return false;
+    }
+
+    private static IntPtr CallSetSelectionRange(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target?.Bindings.controls is { } bridge && count >= 2)
+        {
+            var args = new IntPtr[2];
+            Marshal.Copy(arguments, args, 0, 2);
+            int start = (int)JSValueToNumber(ctx, args[0], out _);
+            int end = (int)JSValueToNumber(ctx, args[1], out _);
+            bridge.SetSelection(target.Node.Id, start, end);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallSelect(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Node.Id) is not null)
+            bridge.SetSelection(target.Node.Id, 0, int.MaxValue);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    // ---- constraint validation facets ----
+
+    private static bool IsValidityTarget(BrowserDocument.Node node) =>
+        IsFormControl(node) || (node.Kind == BrowserNodeKind.Element && node.Name.Equals("form", StringComparison.OrdinalIgnoreCase));
+
+    private static IntPtr GetValidity(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
+        if (target.Bindings.controls?.GetValidity(target.Node.Id) is not { } validity) return JSValueMakeUndefined(ctx);
+        var result = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        void SetFlag(string flagName, bool flagValue)
+        {
+            var jsName = JSStringCreateWithUTF8CString(flagName);
+            JSObjectSetProperty(ctx, result, jsName, JSValueMakeBoolean(ctx, flagValue), 0, out _);
+            JSStringRelease(jsName);
+        }
+        SetFlag("valueMissing", validity.ValueMissing);
+        SetFlag("typeMismatch", validity.TypeMismatch);
+        SetFlag("patternMismatch", validity.PatternMismatch);
+        SetFlag("tooLong", validity.TooLong);
+        SetFlag("tooShort", validity.TooShort);
+        SetFlag("rangeUnderflow", validity.RangeUnderflow);
+        SetFlag("rangeOverflow", validity.RangeOverflow);
+        SetFlag("stepMismatch", validity.StepMismatch);
+        SetFlag("customError", validity.CustomError);
+        SetFlag("valid", validity.Valid);
+        return result;
+    }
+
+    private static IntPtr GetValidationMessage(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormControl(target.Node)) return MakeString(ctx, "");
+        return MakeString(ctx, target.Bindings.controls?.GetValidationMessage(target.Node.Id) ?? "");
+    }
+
+    private static IntPtr CallCheckValidity(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !IsValidityTarget(target.Node)) return JSValueMakeBoolean(ctx, true);
+        return JSValueMakeBoolean(ctx, target.Bindings.controls?.CheckValidity(target.Node.Id) ?? true);
+    }
+
+    private static IntPtr CallReportValidity(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !IsValidityTarget(target.Node)) return JSValueMakeBoolean(ctx, true);
+        return JSValueMakeBoolean(ctx, target.Bindings.controls?.ReportValidity(target.Node.Id) ?? true);
+    }
+
+    private static IntPtr CallSetCustomValidity(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && IsFormControl(target.Node) && target.Bindings.controls is { } bridge && count >= 1)
+        {
+            var args = new IntPtr[1];
+            Marshal.Copy(arguments, args, 0, 1);
+            bridge.SetCustomValidity(target.Node.Id, ToManagedString(ctx, args[0]) ?? "");
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRequestSubmit(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && target.Node.Kind == BrowserNodeKind.Element && target.Node.Name.Equals("form", StringComparison.OrdinalIgnoreCase))
+            target.Bindings.controls?.RequestSubmit(target.Node.Id);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static bool SetChecked(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormControl(target.Node)) return false;
+        var on = JSValueToBoolean(ctx, value);
+        if (target.Bindings.controls is { } bridge) bridge.SetControlChecked(target.Node.Id, on);
+        else if (on) target.Bindings.document.SetAttribute(target.Node, "checked", "");
+        else target.Bindings.document.RemoveAttribute(target.Node, "checked");
+        return true;
+    }
+
+    private static bool IsSelect(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } name && name.Equals("select", StringComparison.OrdinalIgnoreCase);
+
+    private static List<BrowserDocument.Node> OptionElements(DomBindings bindings, BrowserDocument.Node select)
+    {
+        var options = new List<BrowserDocument.Node>();
+        foreach (var node in bindings.document.Descendants(select))
+            if (node.Kind == BrowserNodeKind.Element && node.Name is { } name && name.Equals("option", StringComparison.OrdinalIgnoreCase))
+                options.Add(node);
+        return options;
+    }
+
+    private static IntPtr GetSelectedIndex(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsSelect(target.Node)) return JSValueMakeUndefined(ctx);
+        if (target.Bindings.controls?.GetControlSelectedIndex(target.Node.Id) is { } live) return JSValueMakeNumber(ctx, live);
+        var options = OptionElements(target.Bindings, target.Node);
+        int index = options.FindIndex(o => o.GetAttribute("selected") is not null);
+        return JSValueMakeNumber(ctx, index >= 0 ? index : options.Count > 0 ? 0 : -1);
+    }
+
+    private static bool SetSelectedIndex(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsSelect(target.Node)) return false;
+        var index = (int)JSValueToNumber(ctx, value, out _);
+        if (target.Bindings.controls is { } bridge) bridge.SetControlSelectedIndex(target.Node.Id, index);
+        else
+        {
+            var options = OptionElements(target.Bindings, target.Node);
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (i == index) target.Bindings.document.SetAttribute(options[i], "selected", "");
+                else target.Bindings.document.RemoveAttribute(options[i], "selected");
+            }
+        }
         return true;
     }
 
@@ -1246,7 +1488,10 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueToStringCopy(IntPtr ctx, IntPtr value, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeString(IntPtr ctx, IntPtr str);
-    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeBoolean(IntPtr ctx, bool value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeBoolean(IntPtr ctx, [MarshalAs(UnmanagedType.I1)] bool value);
+    // JSC's C bool is one byte; an unmarshalled .NET bool reads four
+    // bytes of the return register and can see garbage above AL.
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueToBoolean(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArray(IntPtr ctx, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsFunction(IntPtr ctx, IntPtr obj, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);

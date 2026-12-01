@@ -60,14 +60,16 @@ public partial class MainPage : ContentPage
 
     private void OnNativeKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
     {
+        bool shift = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift) & Windows.UI.Core.CoreVirtualKeyStates.Down) == Windows.UI.Core.CoreVirtualKeyStates.Down;
         var key = e.Key switch
         {
             Windows.System.VirtualKey.Back => "Backspace",
             Windows.System.VirtualKey.Delete => "Delete",
-            Windows.System.VirtualKey.Left => "ArrowLeft",
-            Windows.System.VirtualKey.Right => "ArrowRight",
-            Windows.System.VirtualKey.Home => "Home",
-            Windows.System.VirtualKey.End => "End",
+            Windows.System.VirtualKey.Left => shift ? "Shift+ArrowLeft" : "ArrowLeft",
+            Windows.System.VirtualKey.Right => shift ? "Shift+ArrowRight" : "ArrowRight",
+            Windows.System.VirtualKey.Home => shift ? "Shift+Home" : "Home",
+            Windows.System.VirtualKey.End => shift ? "Shift+End" : "End",
+            Windows.System.VirtualKey.Escape => "Escape",
             Windows.System.VirtualKey.Enter => "Enter",
             // Space reaches a text input as a character (below); here it
             // only activates a focused button.

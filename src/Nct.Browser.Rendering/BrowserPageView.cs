@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
@@ -82,14 +83,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     // ---- Navigation ----
 
-    public async Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
+        => NavigateCoreAsync(uri, token => fetcher.FetchAsync(uri, token), cancellationToken);
+
+    /// <summary>The navigation pipeline with the fetch supplied by the
+    /// caller: a plain GET for NavigateAsync, a method+body fetch for
+    /// form submission. Everything else — generation gating, parsing,
+    /// collection, publishing — is the one path.</summary>
+    private async Task<IReadOnlyList<string>> NavigateCoreAsync(Uri uri, Func<CancellationToken, Task<FetchedPage>> fetch, CancellationToken cancellationToken = default)
     {
         var context = BeginContext(uri);
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, context.Token);
             BrowserDebugLog.Log("nav", $"fetch {uri} (gen {context.Generation})");
-            var page = await fetcher.FetchAsync(uri, linked.Token);
+            var page = await fetch(linked.Token);
             ThrowIfSuperseded(context);
             var result = new BrowserDocumentSlot().Load(session.Parser, page.Bytes, page.CharacterSet);
             context.Document = result.Document;
@@ -226,7 +234,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
         {
             if (context.Token.IsCancellationRequested) return;
-            if (!string.Equals(element.Name, "img", StringComparison.OrdinalIgnoreCase)) continue;
+            bool isImage = string.Equals(element.Name, "img", StringComparison.OrdinalIgnoreCase)
+                || (string.Equals(element.Name, "input", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(element.GetAttribute("type"), "image", StringComparison.OrdinalIgnoreCase));
+            if (!isImage) continue;
             if (context.Images.ContainsKey(element.Id)) continue;
             if (element.GetAttribute("src") is not { Length: > 0 } src) continue;
             if (baseUri is null) { context.ImageDiagnostics.Add($"image not fetched (no base URI): {src}"); continue; }
@@ -261,30 +272,56 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (node is null) return null;
         if (!context.Controls.TryGetValue(sourceNodeId, out var state))
         {
-            state = new ControlState
-            {
-                NodeId = sourceNodeId,
-                Kind = kind,
-                Value = node.GetAttribute("value") ?? "",
-                Placeholder = node.GetAttribute("placeholder"),
-                Label = LabelOf(node),
-            };
-            state.Caret = state.Value.Length;
+            state = new ControlState { NodeId = sourceNodeId, Kind = kind };
+            InitializeState(context, state, document, node);
             context.Controls[sourceNodeId] = state;
         }
         state.FontSize = fontSize;
         state.Face = face;
         double textHeight = measurer.Measure("Ag", fontSize, face).Size.Height;
-        if (kind == ControlKind.TextInput)
+        double CharWidth()
         {
-            int size = 20;
-            if (node.GetAttribute("size") is { } sizeAttr && int.TryParse(sizeAttr, out var parsed)) size = Math.Clamp(parsed, 1, 512);
-            double charWidth = measurer.Measure("0", fontSize, face).Size.Width;
-            if (charWidth <= 0) charWidth = fontSize * 0.6;
-            return new ControlMetrics(size * charWidth + 10, textHeight + 9);
+            double w = measurer.Measure("0", fontSize, face).Size.Width;
+            return w > 0 ? w : fontSize * 0.6;
         }
-        double labelWidth = state.Label.Length > 0 ? measurer.Measure(state.Label, fontSize, face).Size.Width : 0;
-        return new ControlMetrics(Math.Max(24, labelWidth + 20), textHeight + 11);
+        int AttrInt(string attribute, int fallback)
+            => node.GetAttribute(attribute) is { } raw && int.TryParse(raw, out var parsed) ? Math.Clamp(parsed, 1, 512) : fallback;
+        switch (kind)
+        {
+            case ControlKind.Checkbox:
+            case ControlKind.Radio:
+                return new ControlMetrics(13, 13);
+            case ControlKind.Hidden:
+                return new ControlMetrics(0, 0);
+            case ControlKind.Range:
+                return new ControlMetrics(120, 20);
+            case ControlKind.Color:
+                return new ControlMetrics(58, textHeight + 7);
+            case ControlKind.File:
+            {
+                double buttonWidth = measurer.Measure("Choose File", fontSize, face).Size.Width + 16;
+                string shown = state.FileName.Length > 0 ? state.FileName : "No file chosen";
+                return new ControlMetrics(buttonWidth + measurer.Measure(shown, fontSize, face).Size.Width + 12, textHeight + 11);
+            }
+            case ControlKind.ImageButton:
+                return context.ImageSizes.TryGetValue(sourceNodeId, out var imgSize)
+                    ? new ControlMetrics(imgSize.Width, imgSize.Height)
+                    : new ControlMetrics(24, 24);
+            case ControlKind.TextInput:
+                return new ControlMetrics(AttrInt("size", 20) * CharWidth() + 10, textHeight + 9);
+            case ControlKind.TextArea:
+                return new ControlMetrics(AttrInt("cols", 20) * CharWidth() + 10, AttrInt("rows", 2) * textHeight + 9);
+            case ControlKind.Select:
+            {
+                double widest = 0;
+                foreach (var option in SelectOptions(document, node))
+                    widest = Math.Max(widest, measurer.Measure(option.Label, fontSize, face).Size.Width);
+                return new ControlMetrics(Math.Max(24, widest + 36), textHeight + 11);
+            }
+            default:
+                double labelWidth = state.Label.Length > 0 ? measurer.Measure(state.Label, fontSize, face).Size.Width : 0;
+                return new ControlMetrics(Math.Max(24, labelWidth + 20), textHeight + 11);
+        }
     }
 
     private static string LabelOf(BrowserDocument.Node node)
@@ -304,24 +341,130 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return string.Join(" ", string.Join("", parts).Split([' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries));
     }
 
-    private static ControlPaintInfo? ControlPaintOf(PageContext context, string nodeId) =>
-        context.Controls.TryGetValue(nodeId, out var state)
-            ? new ControlPaintInfo(state.Kind, state.Value, state.Placeholder, state.Label, context.FocusedControlId == nodeId, state.Caret, state.FontSize, state.Face)
-            : null;
+    /// <summary>(Re)sets a control's state from the document: the
+    /// initial values at creation, and the defaults a form reset
+    /// restores. Custom validity and the chosen file survive a reset
+    /// only where a browser keeps them — the file does not.</summary>
+    private static void InitializeState(PageContext context, ControlState state, BrowserDocument document, BrowserDocument.Node node)
+    {
+        var kind = state.Kind;
+        state.Value = kind == ControlKind.TextArea ? RawTextOf(node) : node.GetAttribute("value") ?? "";
+        state.Placeholder = node.GetAttribute("placeholder");
+        state.Label = LabelOf(node);
+        state.Checked = node.GetAttribute("checked") is not null;
+        state.Disabled = node.GetAttribute("disabled") is not null;
+        state.FileName = "";
+        if (kind == ControlKind.Range)
+        {
+            double min = AttrDouble(node, "min", 0), max = AttrDouble(node, "max", 100);
+            state.Value = node.GetAttribute("value") is { } rv && double.TryParse(rv, NumberStyles.Float, CultureInfo.InvariantCulture, out _)
+                ? rv : FormatNumber((min + max) / 2);
+        }
+        if (kind == ControlKind.Color)
+            state.Value = NormalizeColor(node.GetAttribute("value"));
+        state.Caret = state.Value.Length;
+        state.SelectionAnchor = state.Caret;
+        if (kind == ControlKind.Select)
+        {
+            var options = SelectOptions(document, node);
+            int selected = options.FindIndex(o => o.Selected);
+            state.SelectedIndex = selected >= 0 ? selected : options.Count > 0 ? 0 : -1;
+        }
+    }
+
+    internal static double AttrDouble(BrowserDocument.Node node, string attribute, double fallback)
+        => node.GetAttribute(attribute) is { } raw && double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : fallback;
+
+    internal static string FormatNumber(double value) => value.ToString("0.################", CultureInfo.InvariantCulture);
+
+    /// <summary>A color control's value: a valid #rrggbb, lowercased;
+    /// anything else is the default #000000, as in a browser.</summary>
+    internal static string NormalizeColor(string? raw)
+    {
+        if (raw is { Length: 7 } && raw[0] == '#' && raw.Skip(1).All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F'))
+            return raw.ToLowerInvariant();
+        return "#000000";
+    }
+
+    /// <summary>An element's raw descendant text, uncollapsed — a
+    /// textarea's initial value.</summary>
+    private static string RawTextOf(BrowserDocument.Node node)
+    {
+        var parts = new List<string>();
+        void Walk(BrowserDocument.Node n)
+        {
+            if (n.Kind == BrowserNodeKind.Text && n.Text is { } t) parts.Add(t);
+            foreach (var child in n.Children) Walk(child);
+        }
+        Walk(node);
+        return string.Join("", parts);
+    }
+
+    /// <summary>One select option as the host sees it: its submitted
+    /// value (the value attribute, else its label), its painted label,
+    /// and whether the source marks it selected.</summary>
+    internal sealed record SelectOption(string Value, string Label, bool Selected);
+
+    /// <summary>A select's options, read live from the document: the
+    /// option set is document data and can change under the state, so
+    /// only the selected INDEX lives in the control state.</summary>
+    internal static List<SelectOption> SelectOptions(BrowserDocument document, BrowserDocument.Node select)
+    {
+        var options = new List<SelectOption>();
+        foreach (var node in document.Descendants(select))
+        {
+            if (node.Kind != BrowserNodeKind.Element || !string.Equals(node.Name, "option", StringComparison.OrdinalIgnoreCase)) continue;
+            var label = LabelOf(node);
+            options.Add(new SelectOption(node.GetAttribute("value") ?? label, label, node.GetAttribute("selected") is not null));
+        }
+        return options;
+    }
+
+    private static ControlPaintInfo? ControlPaintOf(PageContext context, string nodeId)
+    {
+        if (!context.Controls.TryGetValue(nodeId, out var state)) return null;
+        string label = state.Label;
+        if (state.Kind == ControlKind.Select && context.Document is { } document
+            && document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } select)
+        {
+            var options = SelectOptions(document, select);
+            label = state.SelectedIndex >= 0 && state.SelectedIndex < options.Count ? options[state.SelectedIndex].Label : "";
+        }
+        double rangeMin = 0, rangeMax = 100;
+        if (state.Kind == ControlKind.Range && context.Document is { } rangeDoc
+            && rangeDoc.Descendants(rangeDoc.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } rangeNode)
+        {
+            rangeMin = AttrDouble(rangeNode, "min", 0);
+            rangeMax = AttrDouble(rangeNode, "max", 100);
+        }
+        return new ControlPaintInfo(state.Kind, state.Value, state.Placeholder, label, context.FocusedControlId == nodeId, state.Caret, state.FontSize, state.Face, state.Checked, state.Disabled, state.SelectionAnchor, state.FileName, rangeMin, rangeMax, state.ComposingText, state.CompositionStart, state.CompositionEnd);
+    }
 
     /// <summary>The current page's focused control, if any.</summary>
     public string? FocusedControlId => current?.FocusedControlId;
 
-    /// <summary>Whether the focused control is a text input (the shell
-    /// routes character input differently for text inputs and buttons).</summary>
+    /// <summary>Whether the focused control is text-editable — a text
+    /// input or a textarea (the shell routes character input
+    /// differently for editable controls and buttons).</summary>
     public bool FocusedIsTextInput =>
-        current?.FocusedControlId is { } id && current.Controls.TryGetValue(id, out var state) && state.Kind == ControlKind.TextInput;
+        current?.FocusedControlId is { } id && current.Controls.TryGetValue(id, out var state) && state.Kind is ControlKind.TextInput or ControlKind.TextArea;
 
     public bool FocusControl(string nodeId)
     {
         var context = current;
-        if (context is null || !context.Controls.ContainsKey(nodeId)) return false;
+        if (context is null || !context.Controls.TryGetValue(nodeId, out var state) || state.Disabled || state.Kind == ControlKind.Hidden) return false;
         context.FocusedControlId = nodeId;
+        return true;
+    }
+
+    /// <summary>Sets a file control's chosen file by name — the path
+    /// a native file picker (shell) or the debug endpoint reports. The
+    /// host holds the name only, never the contents.</summary>
+    public bool SetControlFile(string nodeId, string fileName)
+    {
+        var context = current;
+        if (context is null || !context.Controls.TryGetValue(nodeId, out var state) || state.Kind != ControlKind.File || state.Disabled) return false;
+        state.FileName = fileName;
         return true;
     }
 
@@ -338,19 +481,95 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var box = context.Layout?.Fragments.FirstOrDefault(f => f.SourceNodeId == state.NodeId)?.BorderBox;
             string name = node?.GetAttribute("aria-label")
                 ?? (state.Kind == ControlKind.Button ? state.Label : node?.GetAttribute("name") ?? node?.GetAttribute("placeholder") ?? "");
-            result.Add(new ControlInfo(state.NodeId, state.Kind.ToString(), state.Kind == ControlKind.TextInput ? "textbox" : "button", name, state.Value, context.FocusedControlId == state.NodeId, box));
+            string role = state.Kind switch
+            {
+                ControlKind.TextInput or ControlKind.TextArea => "textbox",
+                ControlKind.Checkbox => "checkbox",
+                ControlKind.Radio => "radio",
+                ControlKind.Select => "combobox",
+                ControlKind.Range => "slider",
+                ControlKind.Hidden => "none",
+                _ => "button",
+            };
+            string value = state.Value;
+            if (state.Kind == ControlKind.Select && node is not null)
+            {
+                var options = SelectOptions(document, node);
+                value = state.SelectedIndex >= 0 && state.SelectedIndex < options.Count ? options[state.SelectedIndex].Value : "";
+            }
+            if (state.Kind == ControlKind.File) value = state.FileName.Length > 0 ? "C:\\fakepath\\" + state.FileName : "";
+            result.Add(new ControlInfo(state.NodeId, state.Kind.ToString(), role, name, value, context.FocusedControlId == state.NodeId, box,
+                state.Kind is ControlKind.Checkbox or ControlKind.Radio ? state.Checked : null,
+                state.Kind == ControlKind.Select ? state.SelectedIndex : null,
+                state.Disabled));
         }
         return result;
     }
 
     /// <summary>Inserts text at the focused text input's caret and fires
     /// the input event, as typing and paste do.</summary>
+    // ---- IME composition (page side) ----
+    // The composition state machine a platform IME drives: begin on
+    // the focused text control (the current selection is the range
+    // the composition will replace), updates replace the composing
+    // string without touching the value, end commits (an input event
+    // fires) or cancels. compositionstart/update/end events fire at
+    // each step; the events carry no data payload in this slice. The
+    // platform hookup (a native edit host for the candidate window)
+    // is shell work and is not claimed here.
+
+    public bool BeginComposition()
+    {
+        var context = current;
+        if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state)
+            || state.Kind is not (ControlKind.TextInput or ControlKind.TextArea) || state.ComposingText is not null) return false;
+        state.CompositionStart = Math.Min(state.SelectionAnchor, state.Caret);
+        state.CompositionEnd = Math.Max(state.SelectionAnchor, state.Caret);
+        state.ComposingText = "";
+        DispatchControlEvent(context, id, "compositionstart");
+        return true;
+    }
+
+    public bool UpdateComposition(string text)
+    {
+        var context = current;
+        if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state) || state.ComposingText is null) return false;
+        state.ComposingText = text;
+        DispatchControlEvent(context, id, "compositionupdate");
+        return true;
+    }
+
+    public bool EndComposition(bool commit = true)
+    {
+        var context = current;
+        if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state) || state.ComposingText is not { } composing) return false;
+        state.ComposingText = null;
+        if (commit)
+        {
+            int start = Math.Clamp(state.CompositionStart, 0, state.Value.Length);
+            int end = Math.Clamp(state.CompositionEnd, start, state.Value.Length);
+            state.Value = state.Value[..start] + composing + state.Value[end..];
+            state.Caret = state.SelectionAnchor = start + composing.Length;
+            DispatchControlEvent(context, id, "input");
+        }
+        DispatchControlEvent(context, id, "compositionend");
+        return true;
+    }
+
+    /// <summary>Whether the focused control has an active IME
+    /// composition (the shell's key routing consults it).</summary>
+    public bool IsComposing => current is { } context && context.FocusedControlId is { } id
+        && context.Controls.TryGetValue(id, out var state) && state.ComposingText is not null;
+
     public bool InsertText(string text)
     {
         var context = current;
-        if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state) || state.Kind != ControlKind.TextInput) return false;
-        state.Value = state.Value[..state.Caret] + text + state.Value[state.Caret..];
-        state.Caret += text.Length;
+        if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state) || state.Kind is not (ControlKind.TextInput or ControlKind.TextArea)) return false;
+        if (state.ComposingText is not null) return false; // the IME owns text entry during a composition
+        // Typing replaces the selection, if there is one.
+        int lo = Math.Min(state.SelectionAnchor, state.Caret), hi = Math.Max(state.SelectionAnchor, state.Caret);
+        state.Value = state.Value[..lo] + text + state.Value[hi..];
+        state.Caret = state.SelectionAnchor = lo + text.Length;
         DispatchControlEvent(context, id, "input");
         return true;
     }
@@ -363,6 +582,37 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state)) return false;
+        if (state.ComposingText is not null)
+        {
+            // During a composition the IME owns the keyboard; Escape
+            // cancels the composition.
+            if (key == "Escape") return EndComposition(commit: false);
+            return false;
+        }
+        // An open popup takes the keys: arrows move the highlight
+        // (a palette moves by rows and columns), Enter/Space choose,
+        // Escape dismisses.
+        if (context.Popup is { } popup && popup.NodeId == id)
+        {
+            var options = PopupOptions(context, popup);
+            int count = options.Count;
+            int highlight = popup.Highlight;
+            switch (key)
+            {
+                case "ArrowDown": highlight = Math.Min(count - 1, highlight + (popup.Kind == ControlKind.Color ? 4 : 1)); break;
+                case "ArrowUp": highlight = Math.Max(0, highlight - (popup.Kind == ControlKind.Color ? 4 : 1)); break;
+                case "ArrowRight" when popup.Kind == ControlKind.Color: highlight = Math.Min(count - 1, highlight + 1); break;
+                case "ArrowLeft" when popup.Kind == ControlKind.Color: highlight = Math.Max(0, highlight - 1); break;
+                case "Enter" or " ":
+                    context.Popup = null;
+                    if (highlight >= 0 && highlight < count) PopupApply(context, popup, highlight);
+                    return true;
+                case "Escape": context.Popup = null; return true;
+                default: return false;
+            }
+            context.Popup = popup with { Highlight = highlight };
+            return true;
+        }
         if (state.Kind == ControlKind.Button)
         {
             if (key is "Enter" or " " && context.Document is { } doc && context.JsEngine is { } engine
@@ -370,27 +620,181 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 return engine.DispatchClick(node);
             return false;
         }
+        if (state.Kind == ControlKind.Checkbox)
+        {
+            if (key != " ") return false;
+            state.Checked = !state.Checked;
+            DispatchControlEvent(context, id, "click");
+            DispatchControlEvent(context, id, "input");
+            DispatchControlEvent(context, id, "change");
+            return true;
+        }
+        if (state.Kind == ControlKind.Radio)
+        {
+            if (key != " " || state.Checked) return false;
+            CheckRadio(context, state);
+            DispatchControlEvent(context, id, "click");
+            DispatchControlEvent(context, id, "input");
+            DispatchControlEvent(context, id, "change");
+            return true;
+        }
+        if (state.Kind == ControlKind.Select)
+        {
+            if (context.Document is not { } selectDoc
+                || selectDoc.Descendants(selectDoc.DocumentNode).FirstOrDefault(n => n.Id == id) is not { } selectNode) return false;
+            var options = SelectOptions(selectDoc, selectNode);
+            if (options.Count == 0) return false;
+            if (key == " ") { OpenPopup(context, state); return true; }
+            int next = key switch
+            {
+                "ArrowDown" => Math.Min(options.Count - 1, state.SelectedIndex + 1),
+                "ArrowUp" => Math.Max(0, state.SelectedIndex - 1),
+                _ => -1,
+            };
+            if (next < 0 || next == state.SelectedIndex) return false;
+            state.SelectedIndex = next;
+            DispatchControlEvent(context, id, "input");
+            DispatchControlEvent(context, id, "change");
+            return true;
+        }
+        if (state.Kind == ControlKind.TextArea && key == "Enter")
+        {
+            state.Value = state.Value[..state.Caret] + "\n" + state.Value[state.Caret..];
+            state.Caret++;
+            DispatchControlEvent(context, id, "input");
+            return true;
+        }
+        if (state.Kind == ControlKind.Color)
+        {
+            if (key is " " or "Enter") { OpenPopup(context, state); return true; }
+            return false;
+        }
+        if (state.Kind == ControlKind.Range)
+        {
+            var rangeNode = NodeOf(context, id);
+            double step = rangeNode is null ? 1 : AttrDouble(rangeNode, "step", 1);
+            if (step <= 0) step = 1;
+            double min = rangeNode is null ? 0 : AttrDouble(rangeNode, "min", 0);
+            double max = rangeNode is null ? 100 : AttrDouble(rangeNode, "max", 100);
+            double current = RangeValueOf(state, (min + max) / 2);
+            double next = key switch
+            {
+                "ArrowRight" or "ArrowUp" => current + step,
+                "ArrowLeft" or "ArrowDown" => current - step,
+                "Home" => min,
+                "End" => max,
+                _ => current,
+            };
+            if (next == current) return false;
+            SetRangeValue(context, state, next);
+            DispatchControlEvent(context, id, "input");
+            DispatchControlEvent(context, id, "change");
+            return true;
+        }
+        if (state.Kind != ControlKind.TextInput && state.Kind != ControlKind.TextArea) return false;
         switch (key)
         {
+            case "Enter":
+                // Implicit submission (a textarea's Enter is handled
+                // before this switch and inserts a newline instead).
+                return state.Kind == ControlKind.TextInput && NodeOf(context, id) is { } enterNode && FormOf(enterNode) is { } enterForm
+                    && ImplicitSubmit(context, enterForm);
             case "Backspace":
+            {
+                int lo = Math.Min(state.SelectionAnchor, state.Caret), hi = Math.Max(state.SelectionAnchor, state.Caret);
+                if (lo != hi) { state.Value = state.Value[..lo] + state.Value[hi..]; state.Caret = state.SelectionAnchor = lo; break; }
                 if (state.Caret == 0) return false;
                 state.Value = state.Value[..(state.Caret - 1)] + state.Value[state.Caret..];
                 state.Caret--;
+                state.SelectionAnchor = state.Caret;
                 break;
+            }
             case "Delete":
+            {
+                int lo = Math.Min(state.SelectionAnchor, state.Caret), hi = Math.Max(state.SelectionAnchor, state.Caret);
+                if (lo != hi) { state.Value = state.Value[..lo] + state.Value[hi..]; state.Caret = state.SelectionAnchor = lo; break; }
                 if (state.Caret >= state.Value.Length) return false;
                 state.Value = state.Value[..state.Caret] + state.Value[(state.Caret + 1)..];
+                state.SelectionAnchor = state.Caret;
                 break;
-            case "ArrowLeft": state.Caret = Math.Max(0, state.Caret - 1); return true;
-            case "ArrowRight": state.Caret = Math.Min(state.Value.Length, state.Caret + 1); return true;
-            case "Home": state.Caret = 0; return true;
-            case "End": state.Caret = state.Value.Length; return true;
+            }
+            // Caret motion: a plain arrow collapses a selection to its
+            // near edge instead of moving; the Shift forms extend the
+            // selection (the caret moves, the anchor stays). Home/End
+            // are line-aware in a textarea, value-wide in an input.
+            case "ArrowLeft":
+                if (state.SelectionAnchor != state.Caret) state.Caret = Math.Min(state.SelectionAnchor, state.Caret);
+                else state.Caret = Math.Max(0, state.Caret - 1);
+                state.SelectionAnchor = state.Caret;
+                return true;
+            case "ArrowRight":
+                if (state.SelectionAnchor != state.Caret) state.Caret = Math.Max(state.SelectionAnchor, state.Caret);
+                else state.Caret = Math.Min(state.Value.Length, state.Caret + 1);
+                state.SelectionAnchor = state.Caret;
+                return true;
+            case "Shift+ArrowLeft": state.Caret = Math.Max(0, state.Caret - 1); return true;
+            case "Shift+ArrowRight": state.Caret = Math.Min(state.Value.Length, state.Caret + 1); return true;
+            case "Home": state.Caret = state.SelectionAnchor = LineStartOf(state); return true;
+            case "End": state.Caret = state.SelectionAnchor = LineEndOf(state); return true;
+            case "Shift+Home": state.Caret = LineStartOf(state); return true;
+            case "Shift+End": state.Caret = LineEndOf(state); return true;
             default:
                 if (key.Length == 1) return InsertText(key);
                 return false;
         }
         DispatchControlEvent(context, id, "input");
         return true;
+    }
+
+    private static int LineStartOf(ControlState state)
+    {
+        if (state.Kind != ControlKind.TextArea) return 0;
+        return state.Value.LastIndexOf('\n', Math.Max(0, state.Caret - 1)) + 1;
+    }
+
+    private static int LineEndOf(ControlState state)
+    {
+        if (state.Kind != ControlKind.TextArea) return state.Value.Length;
+        int next = state.Value.IndexOf('\n', state.Caret);
+        return next < 0 ? state.Value.Length : next;
+    }
+
+    private static BrowserDocument.Node? NodeOf(PageContext context, string nodeId) =>
+        context.Document is { } document ? document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) : null;
+
+    /// <summary>Sets a range control's value the way every path does:
+    /// clamped to [min, max] and snapped to step (from the min), in the
+    /// invariant string form the state carries.</summary>
+    private static void SetRangeValue(PageContext context, ControlState state, double value)
+    {
+        var node = NodeOf(context, state.NodeId);
+        double min = node is null ? 0 : AttrDouble(node, "min", 0);
+        double max = node is null ? 100 : AttrDouble(node, "max", 100);
+        double step = node is null ? 1 : AttrDouble(node, "step", 1);
+        if (step <= 0) step = 1;
+        value = Math.Clamp(value, min, max);
+        value = min + Math.Round((value - min) / step) * step;
+        state.Value = FormatNumber(Math.Clamp(value, min, max));
+    }
+
+    private static double RangeValueOf(ControlState state, double fallback) =>
+        double.TryParse(state.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : fallback;
+
+    /// <summary>Checks a radio and unchecks its group: the other
+    /// radios in the page with the same non-empty name. Peers get no
+    /// events — only the newly checked radio fires input/change.</summary>
+    private static void CheckRadio(PageContext context, ControlState state)
+    {
+        state.Checked = true;
+        if (context.Document is not { } document) return;
+        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == state.NodeId);
+        if (node?.GetAttribute("name") is not { Length: > 0 } name) return;
+        foreach (var peer in context.Controls.Values)
+        {
+            if (peer.Kind != ControlKind.Radio || peer.NodeId == state.NodeId || !peer.Checked) continue;
+            var peerNode = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == peer.NodeId);
+            if (peerNode?.GetAttribute("name") == name) peer.Checked = false;
+        }
     }
 
     private static void DispatchControlEvent(PageContext context, string nodeId, string type)
@@ -515,39 +919,433 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>Errors thrown by the current page's tasks and timer callbacks.</summary>
     public IReadOnlyList<string> ScriptTaskErrors => current?.JsEngine?.TaskErrors ?? [];
 
-    private static JavaScriptCoreEngine EnsureEngine(PageContext context, BrowserDocument document)
+    private JavaScriptCoreEngine EnsureEngine(PageContext context, BrowserDocument document)
     {
         if (context.JsEngine is null)
         {
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(context), new LayoutBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context));
         return context.JsEngine;
     }
 
     /// <summary>The script bindings' path back to this context's control
     /// states: element.value, element.focus() and document.activeElement
     /// all read and write the same states the painter and the shell use.</summary>
-    private sealed class ControlBridge(PageContext context) : IControlBridge
+    // ---- Forms: association, constraint validation, submission ----
+
+    /// <summary>The task of the most recent form-submission navigation,
+    /// for shells and tests that need to observe it. A submission that
+    /// fails validation or is prevented never sets this.</summary>
+    public Task<IReadOnlyList<string>>? LastSubmissionTask { get; private set; }
+
+    private static bool IsFormNode(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && string.Equals(node.Name, "form", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A control's form owner: its nearest form ancestor.
+    /// (The form attribute's out-of-tree association is not modelled.)</summary>
+    private static BrowserDocument.Node? FormOf(BrowserDocument.Node node)
     {
-        public string? GetControlValue(string nodeId) =>
-            context.Controls.TryGetValue(nodeId, out var state) ? state.Value : null;
+        var parent = node.Parent;
+        while (parent is not null)
+        {
+            if (IsFormNode(parent)) return parent;
+            parent = parent.Parent;
+        }
+        return null;
+    }
+
+    /// <summary>The form's controls in document order, as (node, state)
+    /// pairs. Only controls box generation has seen have state; every
+    /// interactive path implies a layout, so this is complete in
+    /// practice.</summary>
+    private static List<(BrowserDocument.Node Node, ControlState State)> FormControls(PageContext context, BrowserDocument.Node form)
+    {
+        var result = new List<(BrowserDocument.Node, ControlState)>();
+        if (context.Document is not { } document) return result;
+        foreach (var node in document.Descendants(document.DocumentNode))
+            if (context.Controls.TryGetValue(node.Id, out var state) && FormOf(node) is { } owner && owner.Id == form.Id)
+                result.Add((node, state));
+        return result;
+    }
+
+    private static bool IsSubmitButton(BrowserDocument.Node node, ControlState state)
+    {
+        if (state.Kind == ControlKind.ImageButton) return true;
+        if (state.Kind != ControlKind.Button) return false;
+        string type = (node.GetAttribute("type") ?? "").ToLowerInvariant();
+        if (string.Equals(node.Name, "button", StringComparison.OrdinalIgnoreCase))
+            return type is "" or "submit";
+        return type == "submit";
+    }
+
+    private static bool IsResetButton(BrowserDocument.Node node, ControlState state) =>
+        state.Kind == ControlKind.Button && string.Equals(node.GetAttribute("type"), "reset", StringComparison.OrdinalIgnoreCase);
+
+    private bool RadioGroupChecked(PageContext context, BrowserDocument.Node node)
+    {
+        string name = node.GetAttribute("name") ?? "";
+        if (context.Document is not { } document) return false;
+        foreach (var candidate in document.Descendants(document.DocumentNode))
+            if (context.Controls.TryGetValue(candidate.Id, out var peer) && peer.Kind == ControlKind.Radio && peer.Checked
+                && string.Equals(candidate.GetAttribute("name") ?? "", name, StringComparison.Ordinal))
+                return true;
+        return false;
+    }
+
+    private static bool TypeValueValid(string type, string value) => type switch
+    {
+        "email" => System.Text.RegularExpressions.Regex.IsMatch(value, @"^[^@\s]+@[^@\s]+\.[^@\s]+$"),
+        "url" => Uri.TryCreate(value, UriKind.Absolute, out _),
+        "number" => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out _),
+        "date" => DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
+        "time" => TimeOnly.TryParseExact(value, ["HH:mm", "HH:mm:ss"], CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
+        "month" => System.Text.RegularExpressions.Regex.IsMatch(value, @"^\d{4}-(0[1-9]|1[0-2])$"),
+        "week" => System.Text.RegularExpressions.Regex.IsMatch(value, @"^\d{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$"),
+        "datetime-local" => value.Split('T') is [{ } d, { } t]
+            && DateOnly.TryParseExact(d, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+            && TimeOnly.TryParseExact(t, ["HH:mm", "HH:mm:ss"], CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
+        _ => true,
+    };
+
+    /// <summary>One control's constraint-validation state, computed
+    /// from its state and the document's validation attributes.
+    /// Disabled controls are barred from validation (always valid).</summary>
+    private ControlValidityState ComputeValidity(PageContext context, BrowserDocument.Node node, ControlState state)
+    {
+        if (state.Disabled) return ControlValidityState.AllValid;
+        string type = (node.GetAttribute("type") ?? "text").ToLowerInvariant();
+        string value = state.Kind switch
+        {
+            ControlKind.Select => SelectValueOf(context, node, state),
+            ControlKind.File => state.FileName,
+            _ => state.Value,
+        };
+        bool valueMissing = false;
+        if (node.GetAttribute("required") is not null)
+        {
+            valueMissing = state.Kind switch
+            {
+                ControlKind.Checkbox => !state.Checked,
+                ControlKind.Radio => !RadioGroupChecked(context, node),
+                ControlKind.Select or ControlKind.File => value.Length == 0,
+                ControlKind.TextInput or ControlKind.TextArea => state.Value.Length == 0,
+                _ => false,
+            };
+        }
+        bool typeMismatch = value.Length > 0 && state.Kind == ControlKind.TextInput && !TypeValueValid(type, value);
+        bool patternMismatch = false;
+        if (value.Length > 0 && node.GetAttribute("pattern") is { } pattern)
+        {
+            try { patternMismatch = !System.Text.RegularExpressions.Regex.IsMatch(value, "^(?:" + pattern + ")$"); }
+            catch (System.Text.RegularExpressions.RegexParseException) { /* an unparseable pattern is no constraint */ }
+        }
+        bool tooLong = false, tooShort = false;
+        if (state.Kind is ControlKind.TextInput or ControlKind.TextArea)
+        {
+            if (node.GetAttribute("maxlength") is { } maxRaw && int.TryParse(maxRaw, out var maxLen)) tooLong = state.Value.Length > maxLen;
+            if (node.GetAttribute("minlength") is { } minRaw && int.TryParse(minRaw, out var minLen)) tooShort = state.Value.Length > 0 && state.Value.Length < minLen;
+        }
+        bool under = false, over = false, stepMismatch = false;
+        if ((state.Kind == ControlKind.Range || type == "number") && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number))
+        {
+            double? min = node.GetAttribute("min") is { } minRaw && double.TryParse(minRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var mn) ? mn : null;
+            double? max = node.GetAttribute("max") is { } maxRaw && double.TryParse(maxRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var mx) ? mx : null;
+            under = min is { } mnv && number < mnv;
+            over = max is { } mxv && number > mxv;
+            string stepRaw = node.GetAttribute("step") ?? "1";
+            if (stepRaw != "any" && double.TryParse(stepRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var step) && step > 0)
+            {
+                double steps = (number - (min ?? 0)) / step;
+                stepMismatch = Math.Abs(steps - Math.Round(steps)) > 1e-9;
+            }
+        }
+        bool custom = state.CustomValidity.Length > 0;
+        string message =
+            custom ? state.CustomValidity :
+            valueMissing ? "Please fill out this field." :
+            typeMismatch ? "Please enter a valid value." :
+            patternMismatch ? "Please match the requested format." :
+            tooLong ? "Please shorten this text." :
+            tooShort ? "Please lengthen this text." :
+            under ? "Value is below the minimum." :
+            over ? "Value is above the maximum." :
+            stepMismatch ? "Please enter a value that matches the step." : "";
+        return new ControlValidityState(valueMissing, typeMismatch, patternMismatch, tooLong, tooShort, under, over, stepMismatch, custom, message);
+    }
+
+    private static string SelectValueOf(PageContext context, BrowserDocument.Node node, ControlState state)
+    {
+        if (context.Document is not { } document) return "";
+        var options = SelectOptions(document, node);
+        return state.SelectedIndex >= 0 && state.SelectedIndex < options.Count ? options[state.SelectedIndex].Value : "";
+    }
+
+    internal bool CheckValidity(PageContext context, string nodeId, bool focusFirst)
+    {
+        if (NodeOf(context, nodeId) is not { } node) return true;
+        if (IsFormNode(node))
+        {
+            bool allValid = true;
+            string? firstInvalid = null;
+            foreach (var (controlNode, state) in FormControls(context, node))
+            {
+                if (!ComputeValidity(context, controlNode, state).Valid)
+                {
+                    allValid = false;
+                    firstInvalid ??= controlNode.Id;
+                    DispatchControlEvent(context, controlNode.Id, "invalid");
+                }
+            }
+            if (!allValid && focusFirst && firstInvalid is not null) context.FocusedControlId = firstInvalid;
+            return allValid;
+        }
+        if (!context.Controls.TryGetValue(nodeId, out var controlState)) return true;
+        bool valid = ComputeValidity(context, node, controlState).Valid;
+        if (!valid)
+        {
+            DispatchControlEvent(context, nodeId, "invalid");
+            if (focusFirst) context.FocusedControlId = nodeId;
+        }
+        return valid;
+    }
+
+    /// <summary>Interactive validation for a submission: invalid
+    /// events on every failing control, focus to the first. Returns
+    /// whether the form may proceed.</summary>
+    private bool ValidateForSubmit(PageContext context, BrowserDocument.Node form)
+    {
+        bool allValid = true;
+        string? firstInvalid = null;
+        foreach (var (node, state) in FormControls(context, form))
+        {
+            if (!ComputeValidity(context, node, state).Valid)
+            {
+                allValid = false;
+                firstInvalid ??= node.Id;
+                DispatchControlEvent(context, node.Id, "invalid");
+            }
+        }
+        if (!allValid && firstInvalid is not null) context.FocusedControlId = firstInvalid;
+        return allValid;
+    }
+
+    private static string FormEncode(string value)
+    {
+        var bytes = Encoding.UTF8.GetBytes(value);
+        var builder = new StringBuilder();
+        foreach (var b in bytes)
+        {
+            char c = (char)b;
+            if (c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '*' or '-' or '.' or '_') builder.Append(c);
+            else if (c == ' ') builder.Append('+');
+            else builder.Append('%').Append(b.ToString("X2", CultureInfo.InvariantCulture));
+        }
+        return builder.ToString();
+    }
+
+    /// <summary>Runs a form submission: interactive validation (unless
+    /// suppressed), the cancelable submit event, the successful-control
+    /// data set, then navigation — GET mutates the action URL's query,
+    /// POST sends the encoded body. The navigation runs on the normal
+    /// pipeline and lands in LastSubmissionTask.</summary>
+    private void SubmitForm(PageContext context, BrowserDocument.Node form, BrowserDocument.Node? submitter, (int X, int Y)? imageClick)
+    {
+        bool noValidate = form.GetAttribute("novalidate") is not null || submitter?.GetAttribute("formnovalidate") is not null;
+        if (!noValidate && !ValidateForSubmit(context, form)) return;
+        if (context.JsEngine is { } engine && engine.DispatchEvent(form, "submit")) return; // prevented
+
+        var pairs = new List<(string Name, string Value)>();
+        foreach (var (node, state) in FormControls(context, form))
+        {
+            if (state.Disabled) continue;
+            string name = node.GetAttribute("name") ?? "";
+            bool isSubmitter = submitter is not null && node.Id == submitter.Id;
+            switch (state.Kind)
+            {
+                case ControlKind.TextInput or ControlKind.TextArea or ControlKind.Range or ControlKind.Color or ControlKind.Hidden:
+                    if (name.Length > 0) pairs.Add((name, state.Value));
+                    break;
+                case ControlKind.Checkbox or ControlKind.Radio:
+                    if (name.Length > 0 && state.Checked) pairs.Add((name, node.GetAttribute("value") ?? "on"));
+                    break;
+                case ControlKind.Select:
+                    if (name.Length > 0) pairs.Add((name, SelectValueOf(context, node, state)));
+                    break;
+                case ControlKind.File:
+                    if (name.Length > 0) pairs.Add((name, state.FileName));
+                    break;
+                case ControlKind.Button:
+                    if (isSubmitter && name.Length > 0) pairs.Add((name, node.GetAttribute("value") ?? ""));
+                    break;
+                case ControlKind.ImageButton:
+                    if (isSubmitter && imageClick is { } xy)
+                    {
+                        if (name.Length > 0) { pairs.Add((name + ".x", xy.X.ToString(CultureInfo.InvariantCulture))); pairs.Add((name + ".y", xy.Y.ToString(CultureInfo.InvariantCulture))); }
+                        else { pairs.Add(("x", xy.X.ToString(CultureInfo.InvariantCulture))); pairs.Add(("y", xy.Y.ToString(CultureInfo.InvariantCulture))); }
+                    }
+                    break;
+            }
+        }
+        string encoded = string.Join("&", pairs.Select(p => FormEncode(p.Name) + "=" + FormEncode(p.Value.Replace("\r\n", "\n").Replace("\n", "\r\n"))));
+
+        string actionRaw = form.GetAttribute("action") ?? "";
+        Uri? action = null;
+        if (context.Uri is not null) action = new Uri(context.Uri, actionRaw.Length > 0 ? actionRaw : context.Uri.OriginalString);
+        else if (Uri.TryCreate(actionRaw, UriKind.Absolute, out var absolute)) action = absolute;
+        if (action is null) { LastNavigationError = "form submission: the action does not resolve against the page URL"; return; }
+
+        bool post = string.Equals(form.GetAttribute("method") ?? "get", "post", StringComparison.OrdinalIgnoreCase);
+        if (post)
+        {
+            var body = Encoding.UTF8.GetBytes(encoded);
+            LastSubmissionTask = NavigateCoreAsync(action, token => fetcher.FetchAsync(action, "POST", body, "application/x-www-form-urlencoded", token));
+        }
+        else
+        {
+            var url = new UriBuilder(action) { Query = encoded }.Uri;
+            LastSubmissionTask = NavigateCoreAsync(url, token => fetcher.FetchAsync(url, token));
+        }
+        _ = LastSubmissionTask.ContinueWith(task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        BrowserDebugLog.Log("form", $"submitted {(post ? "POST" : "GET")} {action} ({pairs.Count} field(s))");
+    }
+
+    /// <summary>Resets a form: the cancelable reset event, then every
+    /// control's state returns to its document defaults.</summary>
+    private void ResetForm(PageContext context, BrowserDocument.Node form)
+    {
+        if (context.JsEngine is { } engine && engine.DispatchEvent(form, "reset")) return;
+        if (context.Document is not { } document) return;
+        foreach (var (node, state) in FormControls(context, form)) InitializeState(context, state, document, node);
+    }
+
+    /// <summary>Enter in a text control: activate the form's default
+    /// button if it has one; otherwise submit directly when the form
+    /// has a single text control. Returns whether submission ran.</summary>
+    private bool ImplicitSubmit(PageContext context, BrowserDocument.Node form)
+    {
+        var controls = FormControls(context, form);
+        var defaultButton = controls.FirstOrDefault(c => !c.State.Disabled && IsSubmitButton(c.Node, c.State));
+        if (defaultButton.Node is not null)
+        {
+            bool prevented = context.JsEngine is { } engine && engine.DispatchClick(defaultButton.Node);
+            if (!prevented) SubmitForm(context, form, defaultButton.Node, null);
+            return true;
+        }
+        if (controls.Count(c => c.State.Kind is ControlKind.TextInput or ControlKind.TextArea && !c.State.Disabled) == 1)
+        {
+            SubmitForm(context, form, null, null);
+            return true;
+        }
+        return false;
+    }
+
+    private sealed class ControlBridge(BrowserPageView owner, PageContext context) : IControlBridge
+    {
+        public string? GetControlValue(string nodeId)
+        {
+            if (!context.Controls.TryGetValue(nodeId, out var state)) return null;
+            if (state.Kind == ControlKind.File) return state.FileName.Length > 0 ? "C:\\fakepath\\" + state.FileName : "";
+            if (state.Kind == ControlKind.Select && context.Document is { } document
+                && document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } select)
+            {
+                var options = SelectOptions(document, select);
+                return state.SelectedIndex >= 0 && state.SelectedIndex < options.Count ? options[state.SelectedIndex].Value : "";
+            }
+            return state.Value;
+        }
 
         public void SetControlValue(string nodeId, string value)
         {
-            if (context.Controls.TryGetValue(nodeId, out var state))
+            if (!context.Controls.TryGetValue(nodeId, out var state)) return;
+            if (state.Kind == ControlKind.Select && context.Document is { } document
+                && document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } select)
             {
-                state.Value = value;
-                state.Caret = Math.Min(state.Caret, value.Length);
+                // A select's value names an option; an unknown value
+                // selects nothing (index -1), as in a browser.
+                state.SelectedIndex = SelectOptions(document, select).FindIndex(o => o.Value == value);
+                return;
             }
+            if (state.Kind == ControlKind.Range)
+            {
+                if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)) SetRangeValue(context, state, parsed);
+                return;
+            }
+            if (state.Kind == ControlKind.Color) { state.Value = NormalizeColor(value); return; }
+            if (state.Kind == ControlKind.File)
+            {
+                // A file control's value cannot be set from script,
+                // except to empty it.
+                if (value.Length == 0) state.FileName = "";
+                return;
+            }
+            state.Value = value;
+            state.Caret = Math.Min(state.Caret, value.Length);
+            state.SelectionAnchor = Math.Min(state.SelectionAnchor, value.Length);
+        }
+
+        public bool? GetControlChecked(string nodeId) =>
+            context.Controls.TryGetValue(nodeId, out var state) && state.Kind is ControlKind.Checkbox or ControlKind.Radio ? state.Checked : null;
+
+        public void SetControlChecked(string nodeId, bool value)
+        {
+            if (!context.Controls.TryGetValue(nodeId, out var state)) return;
+            if (state.Kind == ControlKind.Radio && value) CheckRadio(context, state);
+            else state.Checked = value;
+        }
+
+        public int? GetControlSelectedIndex(string nodeId) =>
+            context.Controls.TryGetValue(nodeId, out var state) && state.Kind == ControlKind.Select ? state.SelectedIndex : null;
+
+        public void SetControlSelectedIndex(string nodeId, int index)
+        {
+            if (context.Controls.TryGetValue(nodeId, out var state) && state.Kind == ControlKind.Select)
+                state.SelectedIndex = index;
+        }
+
+        public ControlValidityState? GetValidity(string nodeId)
+        {
+            if (NodeOf(context, nodeId) is not { } node || !context.Controls.TryGetValue(nodeId, out var state)) return null;
+            return owner.ComputeValidity(context, node, state);
+        }
+
+        public bool CheckValidity(string nodeId) => owner.CheckValidity(context, nodeId, focusFirst: false);
+
+        public bool ReportValidity(string nodeId) => owner.CheckValidity(context, nodeId, focusFirst: true);
+
+        public string? GetValidationMessage(string nodeId)
+            => GetValidity(nodeId) is { } validity ? validity.Message : null;
+
+        public void SetCustomValidity(string nodeId, string message)
+        {
+            if (context.Controls.TryGetValue(nodeId, out var state)) state.CustomValidity = message;
+        }
+
+        public void RequestSubmit(string nodeId)
+        {
+            if (NodeOf(context, nodeId) is { } form && IsFormNode(form)) owner.SubmitForm(context, form, null, null);
+        }
+
+        public (int Anchor, int Caret)? GetSelection(string nodeId)
+        {
+            if (!context.Controls.TryGetValue(nodeId, out var state) || state.Kind is not (ControlKind.TextInput or ControlKind.TextArea)) return null;
+            return (state.SelectionAnchor, state.Caret);
+        }
+
+        public void SetSelection(string nodeId, int anchor, int caret)
+        {
+            if (!context.Controls.TryGetValue(nodeId, out var state) || state.Kind is not (ControlKind.TextInput or ControlKind.TextArea)) return;
+            state.SelectionAnchor = Math.Clamp(anchor, 0, state.Value.Length);
+            state.Caret = Math.Clamp(caret, 0, state.Value.Length);
         }
 
         public string? FocusedControlId => context.FocusedControlId;
 
         public void FocusControl(string nodeId)
         {
-            if (context.Controls.ContainsKey(nodeId)) context.FocusedControlId = nodeId;
+            if (context.Controls.TryGetValue(nodeId, out var state) && !state.Disabled && state.Kind != ControlKind.Hidden)
+                context.FocusedControlId = nodeId;
         }
     }
 
@@ -612,26 +1410,167 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// context's script engine, and returns true when a listener prevented
     /// the default action. Layout and engine always come from one context,
     /// so a click can never land on another page's geometry or script.</summary>
+    // ---- Control popups (select drop-down, color palette) ----
+
+    private void OpenPopup(PageContext context, ControlState state)
+    {
+        int highlight = 0;
+        if (state.Kind == ControlKind.Select) highlight = Math.Max(0, state.SelectedIndex);
+        if (state.Kind == ControlKind.Color)
+        {
+            highlight = 0;
+            for (int i = 0; i < ColorPalette.Basic16.Count; i++)
+                if (ColorPalette.Basic16[i] == state.Value) { highlight = i; break; }
+        }
+        context.Popup = new PopupState(state.NodeId, state.Kind, highlight);
+        context.FocusedControlId = state.NodeId;
+    }
+
+    private IReadOnlyList<string> PopupOptions(PageContext context, PopupState popup)
+    {
+        if (popup.Kind == ControlKind.Color) return ColorPalette.Basic16;
+        if (popup.Kind == ControlKind.Select && NodeOf(context, popup.NodeId) is { } node && context.Document is { } document)
+            return SelectOptions(document, node).Select(o => o.Label).ToArray();
+        return [];
+    }
+
+    private PopupPaintInfo? PopupPaintOf(PageContext context)
+    {
+        if (context.Popup is not { } popup || context.Layout is not { } layout) return null;
+        if (!context.Controls.TryGetValue(popup.NodeId, out var state)) return null;
+        var fragment = layout.Fragments.FirstOrDefault(f => f.SourceNodeId == popup.NodeId && f.Text is null);
+        if (fragment is null) return null;
+        return new PopupPaintInfo(popup.NodeId, popup.Kind, fragment.BorderBox, PopupOptions(context, popup), popup.Highlight, state.SelectedIndex, state.FontSize, state.Face);
+    }
+
+    /// <summary>The open popup as debug consumers see it.</summary>
+    public PopupInfo? GetPopup()
+    {
+        var context = current;
+        if (context?.Popup is not { } popup) return null;
+        return new PopupInfo(popup.NodeId, popup.Kind.ToString(), popup.Highlight, PopupOptions(context, popup));
+    }
+
+    /// <summary>Applies a popup choice: the selection (or color)
+    /// changes and input/change fire, as a control activation does.
+    /// Choosing the current value fires nothing.</summary>
+    private void PopupApply(PageContext context, PopupState popup, int index)
+    {
+        if (!context.Controls.TryGetValue(popup.NodeId, out var state)) return;
+        if (popup.Kind == ControlKind.Select && index != state.SelectedIndex)
+        {
+            state.SelectedIndex = index;
+            DispatchControlEvent(context, popup.NodeId, "input");
+            DispatchControlEvent(context, popup.NodeId, "change");
+        }
+        else if (popup.Kind == ControlKind.Color && ColorPalette.Basic16[index] != state.Value)
+        {
+            state.Value = ColorPalette.Basic16[index];
+            DispatchControlEvent(context, popup.NodeId, "input");
+            DispatchControlEvent(context, popup.NodeId, "change");
+        }
+    }
+
+    /// <summary>A click while a popup is open: inside the popup it
+    /// chooses the entry under the point; anywhere else it dismisses
+    /// the popup. Either way the click is consumed by the popup.</summary>
+    private bool PopupClick(PageContext context, PopupState popup, double x, double y)
+    {
+        var paint = PopupPaintOf(context);
+        context.Popup = null;
+        if (paint is null) return false;
+        var (rect, unit) = FragmentPainter.PopupGeometry(paint);
+        if (x < rect.X || x >= rect.X + rect.Width || y < rect.Y || y >= rect.Y + rect.Height) return false;
+        int index;
+        if (popup.Kind == ControlKind.Color)
+        {
+            double pad = 6, cell = 24;
+            int col = (int)((x - rect.X - pad) / unit), row = (int)((y - rect.Y - pad) / unit);
+            if (col is < 0 or > 3 || row is < 0 or > 3) return false;
+            if (x > rect.X + pad + col * unit + cell || y > rect.Y + pad + row * unit + cell) return false; // the gap between cells
+            index = row * 4 + col;
+        }
+        else index = (int)((y - rect.Y) / unit);
+        if (index >= 0 && index < paint.Options.Count) PopupApply(context, popup, index);
+        return false;
+    }
+
     public bool DispatchClick(double x, double y)
     {
         var context = current;
         if (context?.Layout is not { } layout || context.Document is not { } document) return false;
+        if (context.Popup is { } openPopup) return PopupClick(context, openPopup, x, y);
         var fragment = layout.HitTest(x, y);
         if (fragment?.SourceNodeId is not { } nodeId) return false;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
         if (node is null) return false;
         // Control host: clicking a control focuses it (a text input's
         // caret goes to the end of its value); clicking anywhere else
-        // moves focus off the controls. A button's activation IS the
-        // click event dispatched below — form submission on activation
-        // is not implemented in this slice.
-        if (context.Controls.TryGetValue(nodeId, out var state))
+        // moves focus off the controls. Activation state changes land
+        // before the click event below, and form behaviour (submit,
+        // reset) follows it.
+        bool activated = false;
+        if (context.Controls.TryGetValue(nodeId, out var state) && (state.Disabled || state.Kind == ControlKind.Hidden))
+            return false; // a disabled control takes no focus and no activation
+        if (context.Controls.TryGetValue(nodeId, out state))
         {
             context.FocusedControlId = nodeId;
-            if (state.Kind == ControlKind.TextInput) state.Caret = state.Value.Length;
+            // Activation state changes land BEFORE the click event is
+            // dispatched, so handlers observe the new state, as in a
+            // browser: a checkbox toggles, a radio checks (and unchecks
+            // its group), a select opens its drop-down popup.
+            switch (state.Kind)
+            {
+                case ControlKind.TextInput:
+                case ControlKind.TextArea:
+                    state.Caret = state.SelectionAnchor = state.Value.Length;
+                    break;
+                case ControlKind.Checkbox:
+                    state.Checked = !state.Checked;
+                    activated = true;
+                    break;
+                case ControlKind.Radio:
+                    if (!state.Checked) { CheckRadio(context, state); activated = true; }
+                    break;
+                case ControlKind.Range:
+                {
+                    var node2 = node;
+                    double min = AttrDouble(node2, "min", 0), max = AttrDouble(node2, "max", 100);
+                    double travel = Math.Max(1, fragment.ContentBox.Width - 14);
+                    double fraction = Math.Clamp((x - (fragment.ContentBox.X + 7)) / travel, 0, 1);
+                    SetRangeValue(context, state, min + fraction * (max - min));
+                    activated = true;
+                    break;
+                }
+                case ControlKind.Select:
+                    OpenPopup(context, state);
+                    break;
+                case ControlKind.Color:
+                    OpenPopup(context, state);
+                    break;
+            }
         }
         else context.FocusedControlId = null;
-        return context.JsEngine is { } engine && engine.DispatchClick(node);
+        bool prevented = context.JsEngine is { } engine && engine.DispatchClick(node);
+        if (activated)
+        {
+            DispatchControlEvent(context, nodeId, "input");
+            DispatchControlEvent(context, nodeId, "change");
+        }
+        // Form behaviour follows activation: a reset button restores
+        // the form's defaults; a submit button (or image button) runs
+        // submission with itself as the submitter.
+        if (!prevented && context.Controls.TryGetValue(nodeId, out var clickedState) && FormOf(node) is { } form)
+        {
+            if (IsResetButton(node, clickedState)) ResetForm(context, form);
+            else if (IsSubmitButton(node, clickedState))
+            {
+                (int X, int Y)? imageClick = clickedState.Kind == ControlKind.ImageButton
+                    ? ((int)(x - fragment.BorderBox.X), (int)(y - fragment.BorderBox.Y)) : null;
+                SubmitForm(context, form, node, imageClick);
+            }
+        }
+        return prevented;
     }
 
     /// <summary>The page's canvas background: the html element's computed
@@ -661,7 +1600,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         ArgumentNullException.ThrowIfNull(canvas);
         if (Relayout(viewportWidth) is { } laidOut && current is { } context && context.Styles is not null)
-            FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => context.Images.TryGetValue(nodeId, out var image) ? image : null, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId));
+            FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => context.Images.TryGetValue(nodeId, out var image) ? image : null, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
         else canvas.Clear(SKColors.White);
     }
 
@@ -673,7 +1612,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var currentLayout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
         return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: nodeId => context.Images.TryGetValue(nodeId, out var image) ? image : null,
-            background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId));
+            background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
     }
 
     /// <summary>If the point hits a fragment whose node is inside an anchor with

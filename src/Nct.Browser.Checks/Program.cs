@@ -225,6 +225,270 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - offset-size checks not run");
 
+// ---- 11. More control families on the same host: checkbox, radio
+// (with group semantics), textarea, select. Same contract as section
+// 9: classification and metrics through the provider, state in the
+// page context, painting from the state, script facets through the
+// bridge, activation as events.
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var fView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await fView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "checkbox:0\nradio:grp:1\nradio:grp:0\ntextarea:note\nselect:1:Red,Green,Blue\n" +
+        "script:document.querySelector('select').addEventListener('change', () => { document.querySelector('p').textContent = 'changed ' + document.querySelector('select').value; });\ntext:waiting"));
+    await fView.RunScriptsAsync();
+    fView.Relayout(400, 300);
+    var fControls = fView.GetControls();
+    Check(fControls.Count == 5, "families: the page reports five controls (n=" + fControls.Count + ")");
+    var fCheck = fControls.Single(c => c.Kind == "Checkbox");
+    var fRadios = fControls.Where(c => c.Kind == "Radio").ToArray();
+    var fArea = fControls.Single(c => c.Kind == "TextArea");
+    var fSelect = fControls.Single(c => c.Kind == "Select");
+    Check(fCheck.Role == "checkbox" && fRadios[0].Role == "radio" && fArea.Role == "textbox" && fSelect.Role == "combobox", "families: roles map per kind");
+    Check(fCheck.Checked == false && fRadios[0].Checked == true && fRadios[1].Checked == false, "families: initial checked states come from the document");
+    Check(fArea.Value == "note", "families: a textarea's initial value is its text content");
+    Check(fSelect.SelectedIndex == 1 && fSelect.Value == "Green", "families: a select starts on its selected option");
+    Check(fCheck.Box is { Width: 13 } && fArea.Box is { Width: > 50 } && fSelect.Box is { Width: > 24 }, "families: host metrics size every family's box");
+    void Click(ControlInfo c) { var b = c.Box!.Value; fView.DispatchClick(b.X + b.Width / 2, b.Y + b.Height / 2); }
+    Click(fCheck);
+    Check(fView.GetControls().Single(c => c.Kind == "Checkbox").Checked == true, "families: clicking a checkbox toggles it");
+    Check(fView.Evaluate("document.querySelectorAll('input')[0].checked") as bool? == true, "families: script reads the toggled state through .checked");
+    Click(fRadios[1]);
+    var fRadiosAfter = fView.GetControls().Where(c => c.Kind == "Radio").ToArray();
+    Check(fRadiosAfter[1].Checked == true && fRadiosAfter[0].Checked == false, "families: checking a radio unchecks its group");
+    fView.Evaluate("document.querySelectorAll('input')[0].checked = false;");
+    Check(fView.GetControls().Single(c => c.Kind == "Checkbox").Checked == false, "families: script writes .checked into the state");
+    Click(fArea);
+    Check(fView.InsertText("!"), "families: the textarea takes inserted text");
+    Check(fView.SendKey("Enter"), "families: Enter inserts a newline in a textarea");
+    Check(fView.Evaluate("document.querySelector('textarea').value") as string == "note!\n", "families: the textarea value carries the edit and the newline");
+    Click(fSelect);
+    Check(fView.GetPopup() is { Kind: "Select", Highlight: 1 }, "families: clicking a select opens its drop-down on the current option");
+    Check(fView.SendKey("ArrowDown") && fView.GetPopup()?.Highlight == 2, "families: ArrowDown moves the popup highlight");
+    Check(fView.SendKey("Enter"), "families: Enter chooses the highlighted option");
+    var fSelectAfter = fView.GetControls().Single(c => c.Kind == "Select");
+    Check(fSelectAfter.SelectedIndex == 2 && fSelectAfter.Value == "Blue", "families: choosing in the popup sets the selection");
+    Check(fView.GetPopup() is null, "families: choosing closed the popup");
+    Check(fView.Evaluate("document.querySelector('p').textContent") as string == "changed Blue", "families: the change event fires with the new value");
+    Check(fView.SendKey("ArrowUp"), "families: ArrowUp moves the selection");
+    Check(fView.GetControls().Single(c => c.Kind == "Select").SelectedIndex == 1, "families: the arrow-key selection landed");
+    fView.Evaluate("document.querySelector('select').value = 'Red';");
+    Check(fView.GetControls().Single(c => c.Kind == "Select").SelectedIndex == 0, "families: setting .value selects the matching option");
+    fView.Evaluate("document.querySelector('select').selectedIndex = 2;");
+    Check(fView.Evaluate("document.querySelector('select').value") as string == "Blue", "families: setting .selectedIndex moves the value");
+    Console.WriteLine("Browser control-family checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - control-family checks not run");
+
+// ---- 12. Form submission and constraint validation ------------------
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    // GET submission: the successful-control data set, in order.
+    var gFetch = new RecordingFetcher();
+    using var gView = new BrowserPageView(new BrowserSession(new FakeParser(), gFetch), gFetch);
+    await gView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "form:https://example.test/search\nninput:q:hello world\nncheck:flag:1\nnsubmit:go:Search\nendform\ntext:idle"));
+    gView.Relayout(400, 300);
+    var gSubmit = gView.GetControls().Single(c => c.Kind == "Button");
+    var gBox = gSubmit.Box!.Value;
+    gView.DispatchClick(gBox.X + gBox.Width / 2, gBox.Y + gBox.Height / 2);
+    Check(gView.LastSubmissionTask is not null, "submit: clicking a submit button starts a submission");
+    await gView.LastSubmissionTask!;
+    Check(gFetch.Requests.Count == 1 && gFetch.Requests[0].Url == "https://example.test:443/search?q=hello+world&flag=on&go=Search",
+        "submit: the GET data set is the successful controls in order (" + (gFetch.Requests.Count > 0 ? gFetch.Requests[0].Url : "no request") + ")");
+    Check(gView.CurrentUri?.OriginalString == "https://example.test:443/search?q=hello+world&flag=on&go=Search", "submit: the view navigated to the mutated action URL");
+
+    // Validation gates submission.
+    var vFetch = new RecordingFetcher();
+    using var vView = new BrowserPageView(new BrowserSession(new FakeParser(), vFetch), vFetch);
+    await vView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "form:https://example.test/join\nnreq:email\nnsubmit:go:Join\nscript:document.querySelector('input').addEventListener('invalid', () => { document.querySelector('p').textContent = 'invalid fired'; });\nendform\ntext:waiting"));
+    await vView.RunScriptsAsync();
+    vView.Relayout(400, 300);
+    Check(vView.Evaluate("document.querySelector('form').checkValidity()") as bool? == false, "validation: an empty required field fails the form check");
+    Check(vView.Evaluate("document.querySelector('input').validity.valueMissing") as bool? == true, "validation: validity.valueMissing is set");
+    Check((vView.Evaluate("document.querySelector('input').validationMessage") as string)?.Length > 0, "validation: a message is provided");
+    var vSubmit = vView.GetControls().Single(c => c.Kind == "Button");
+    var vBox = vSubmit.Box!.Value;
+    vView.DispatchClick(vBox.X + vBox.Width / 2, vBox.Y + vBox.Height / 2);
+    Check(vView.LastSubmissionTask is null && vFetch.Requests.Count == 0, "validation: an invalid form does not submit");
+    Check(vView.Evaluate("document.querySelector('p').textContent") as string == "invalid fired", "validation: the invalid event fired");
+    Check(vView.FocusedControlId == vView.GetControls().Single(c => c.Kind == "TextInput").NodeId, "validation: focus moved to the first invalid control");
+    vView.Evaluate("document.querySelector('input').value = 'ada';");
+    Check(vView.Evaluate("document.querySelector('form').checkValidity()") as bool? == true, "validation: filling the field passes");
+    vView.Evaluate("document.querySelector('input').setCustomValidity('no good');");
+    Check(vView.Evaluate("document.querySelector('input').validity.customError") as bool? == true, "validation: setCustomValidity sets customError");
+    vView.Evaluate("document.querySelector('input').setCustomValidity('');");
+    Check(vView.Evaluate("document.querySelector('input').validity.valid") as bool? == true, "validation: clearing the custom message restores validity");
+
+    // Type mismatch for a typed input.
+    using var eView = new BrowserPageView(new BrowserSession(new FakeParser(), new RecordingFetcher()));
+    await eView.LoadBytesAsync(Encoding.UTF8.GetBytes("form:https://example.test/x\nnemail:addr:not-an-email\nnsubmit:go:Go\nendform\ntext:x"));
+    eView.Relayout(400, 300);
+    Check(eView.Evaluate("document.querySelector('input').validity.typeMismatch") as bool? == true, "validation: a malformed email is a type mismatch");
+    eView.Evaluate("document.querySelector('input').value = 'a@b.co';");
+    Check(eView.Evaluate("document.querySelector('input').validity.typeMismatch") as bool? == false, "validation: a well-formed email passes");
+
+    // POST submission, with a cancelable submit event.
+    var pFetch = new RecordingFetcher();
+    using var pView = new BrowserPageView(new BrowserSession(new FakeParser(), pFetch), pFetch);
+    await pView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "formpost:https://example.test/save\nninput:a:1\nninput:b:two words\nnsubmit:s:Save\nscript:var armed = true; document.querySelector('form').addEventListener('submit', (e) => { if (armed) e.preventDefault(); });\nendform\ntext:x"));
+    await pView.RunScriptsAsync();
+    pView.Relayout(400, 300);
+    var pSubmit = pView.GetControls().Single(c => c.Kind == "Button");
+    var pBox = pSubmit.Box!.Value;
+    pView.DispatchClick(pBox.X + pBox.Width / 2, pBox.Y + pBox.Height / 2);
+    Check(pView.LastSubmissionTask is null && pFetch.Requests.Count == 0, "submit: a prevented submit event stops the submission");
+    pView.Evaluate("armed = false;");
+    pView.DispatchClick(pBox.X + pBox.Width / 2, pBox.Y + pBox.Height / 2);
+    Check(pView.LastSubmissionTask is not null, "submit: an unprevented submit runs");
+    await pView.LastSubmissionTask!;
+    Check(pFetch.Requests.Count == 1 && pFetch.Requests[0].Method == "POST" && pFetch.Requests[0].Body == "a=1&b=two+words&s=Save",
+        "submit: the POST body is the encoded data set (" + (pFetch.Requests.Count > 0 ? pFetch.Requests[0].Body : "no request") + ")");
+
+    // Implicit submission: Enter in the form's only text control.
+    var iFetch = new RecordingFetcher();
+    using var iView = new BrowserPageView(new BrowserSession(new FakeParser(), iFetch), iFetch);
+    await iView.LoadBytesAsync(Encoding.UTF8.GetBytes("form:https://example.test/one\nninput:only:solo\nendform\ntext:x"));
+    iView.Relayout(400, 300);
+    var iInput = iView.GetControls().Single(c => c.Kind == "TextInput");
+    var iBox = iInput.Box!.Value;
+    iView.DispatchClick(iBox.X + iBox.Width / 2, iBox.Y + iBox.Height / 2);
+    Check(iView.SendKey("Enter"), "submit: Enter in a lone text control submits implicitly");
+    await iView.LastSubmissionTask!;
+    Check(iFetch.Requests.Count == 1 && iFetch.Requests[0].Url == "https://example.test:443/one?only=solo", "submit: the implicit submission carried the field");
+
+    // Reset restores the document defaults.
+    using var rView = new BrowserPageView(new BrowserSession(new FakeParser(), new RecordingFetcher()));
+    await rView.LoadBytesAsync(Encoding.UTF8.GetBytes("form:https://example.test/r\nninput:name:default\nnreset:Reset\nendform\ntext:x"));
+    rView.Relayout(400, 300);
+    var rInput = rView.GetControls().Single(c => c.Kind == "TextInput");
+    var rBox = rInput.Box!.Value;
+    rView.DispatchClick(rBox.X + rBox.Width / 2, rBox.Y + rBox.Height / 2);
+    rView.InsertText("!");
+    Check(rView.GetControls().Single(c => c.Kind == "TextInput").Value == "default!", "reset: the field was edited");
+    var rReset = rView.GetControls().Single(c => c.Kind == "Button");
+    var rResetBox = rReset.Box!.Value;
+    rView.DispatchClick(rResetBox.X + rResetBox.Width / 2, rResetBox.Y + rResetBox.Height / 2);
+    Check(rView.GetControls().Single(c => c.Kind == "TextInput").Value == "default", "reset: the reset button restored the default value");
+    Console.WriteLine("Browser form checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - form checks not run");
+
+// ---- 13. The remaining input types and the popups --------------------
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var tView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await tView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "range:vol:0:10:3\ncolor:tint:#FF0000\nfile:upload\ndate:when:2026-12-01\ntext:x"));
+    tView.Relayout(500, 300);
+    var tControls = tView.GetControls();
+    var tRange = tControls.Single(c => c.Kind == "Range");
+    var tColor = tControls.Single(c => c.Kind == "Color");
+    var tFile = tControls.Single(c => c.Kind == "File");
+    var tDate = tControls.Single(c => c.Kind == "TextInput");
+    Check(tRange.Role == "slider" && tRange.Value == "3", "types: a range starts at its value attribute");
+    Check(tColor.Value == "#ff0000", "types: a color value is normalized to lowercase #rrggbb");
+    Check(tDate.Value == "2026-12-01", "types: a date input is a text-editable control carrying its value");
+    var tRangeBox = tRange.Box!.Value;
+    tView.DispatchClick(tRangeBox.X + tRangeBox.Width - 1, tRangeBox.Y + tRangeBox.Height / 2);
+    Check(tView.GetControls().Single(c => c.Kind == "Range").Value == "10", "types: clicking a range's right end sets it to max");
+    Check(tView.SendKey("ArrowLeft"), "types: ArrowLeft steps a focused range down");
+    Check(tView.GetControls().Single(c => c.Kind == "Range").Value == "9", "types: the step landed");
+    tView.Evaluate("document.querySelectorAll('input')[0].value = '999';");
+    Check(tView.GetControls().Single(c => c.Kind == "Range").Value == "10", "types: a script-set range value is clamped");
+    var tColorBox = tColor.Box!.Value;
+    tView.DispatchClick(tColorBox.X + tColorBox.Width / 2, tColorBox.Y + tColorBox.Height / 2);
+    Check(tView.GetPopup() is { Kind: "Color", Highlight: 5 }, "types: clicking a color opens its palette on the current color");
+    Check(tView.SendKey("ArrowDown") && tView.GetPopup()?.Highlight == 9, "types: the palette highlight moves by a row");
+    Check(tView.SendKey("Enter"), "types: Enter chooses the palette color");
+    Check(tView.GetControls().Single(c => c.Kind == "Color").Value == "#00ff00", "types: the chosen color landed");
+    Check(tView.SetControlFile(tFile.NodeId, "notes.txt"), "types: a file can be chosen through the host");
+    Check(tView.GetControls().Single(c => c.Kind == "File").Value == "C:\\fakepath\\notes.txt", "types: a file control reports the fakepath form");
+    Check(tView.Evaluate("document.querySelectorAll('input')[2].value") as string == "C:\\fakepath\\notes.txt", "types: script reads the same fakepath value");
+
+    // Hidden, range and file controls submit their values.
+    var hFetch = new RecordingFetcher();
+    using var hView = new BrowserPageView(new BrowserSession(new FakeParser(), hFetch), hFetch);
+    await hView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "form:https://example.test/up\nhidden:token:s3cret\nrange:vol:0:10:4\nfile:upload\nnsubmit:go:Send\nendform\ntext:x"));
+    hView.Relayout(500, 300);
+    var hFile = hView.GetControls().Single(c => c.Kind == "File");
+    hView.SetControlFile(hFile.NodeId, "notes.txt");
+    var hSubmit = hView.GetControls().Single(c => c.Kind == "Button");
+    var hBox = hSubmit.Box!.Value;
+    hView.DispatchClick(hBox.X + hBox.Width / 2, hBox.Y + hBox.Height / 2);
+    await hView.LastSubmissionTask!;
+    Check(hFetch.Requests.Count == 1 && hFetch.Requests[0].Url == "https://example.test:443/up?token=s3cret&vol=4&upload=notes.txt&go=Send",
+        "types: hidden, range and file values submit (" + (hFetch.Requests.Count > 0 ? hFetch.Requests[0].Url : "no request") + ")");
+    Console.WriteLine("Browser input-type checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - input-type checks not run");
+
+// ---- 14. Text selection ----------------------------------------------
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var sView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await sView.LoadBytesAsync(Encoding.UTF8.GetBytes("input:hello\ntextarea:abcd\ntext:x"));
+    sView.Relayout(400, 300);
+    double SelStart(string selector) => (double)(sView.Evaluate($"document.querySelector('{selector}').selectionStart") ?? -1.0);
+    double SelEnd(string selector) => (double)(sView.Evaluate($"document.querySelector('{selector}').selectionEnd") ?? -1.0);
+    var sInput = sView.GetControls().Single(c => c.Kind == "TextInput");
+    var sBox = sInput.Box!.Value;
+    sView.DispatchClick(sBox.X + sBox.Width / 2, sBox.Y + sBox.Height / 2);
+    Check(SelStart("input") == 5 && SelEnd("input") == 5, "selection: focus puts the caret at the end");
+    sView.Evaluate("document.querySelector('input').setSelectionRange(1, 4);");
+    Check(SelStart("input") == 1 && SelEnd("input") == 4, "selection: setSelectionRange lands");
+    Check(sView.InsertText("a"), "selection: typing over a selection works");
+    Check(sView.GetControls().Single(c => c.Kind == "TextInput").Value == "hao", "selection: typing replaced the selected range");
+    Check(SelStart("input") == 2 && SelEnd("input") == 2, "selection: the caret collapsed after the inserted text");
+    sView.Evaluate("document.querySelector('input').select();");
+    Check(SelStart("input") == 0 && SelEnd("input") == 3, "selection: select() selects the whole value");
+    Check(sView.SendKey("Backspace"), "selection: Backspace deletes a selection");
+    Check(sView.GetControls().Single(c => c.Kind == "TextInput").Value == "", "selection: the selection was deleted");
+    sView.InsertText("xy");
+    sView.Evaluate("document.querySelector('input').setSelectionRange(0, 2);");
+    Check(sView.SendKey("ArrowLeft") && SelStart("input") == 0 && SelEnd("input") == 0, "selection: a plain arrow collapses to the near edge");
+    Check(sView.SendKey("Shift+ArrowRight") && SelStart("input") == 0 && SelEnd("input") == 1, "selection: Shift+Arrow extends the selection");
+    sView.Evaluate("document.querySelector('input').selectionStart = 2;");
+    Check(SelStart("input") == 2 && SelEnd("input") == 2, "selection: setting selectionStart moves the range");
+    var sArea = sView.GetControls().Single(c => c.Kind == "TextArea");
+    var sAreaBox = sArea.Box!.Value;
+    sView.DispatchClick(sAreaBox.X + sAreaBox.Width / 2, sAreaBox.Y + sAreaBox.Height / 2);
+    sView.Evaluate("document.querySelector('textarea').setSelectionRange(1, 3);");
+    sView.InsertText("Z");
+    Check(sView.GetControls().Single(c => c.Kind == "TextArea").Value == "aZd", "selection: a textarea selection is replaced the same way");
+    Console.WriteLine("Browser selection checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - selection checks not run");
+
+// ---- 15. IME composition (page side) ----------------------------------
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var mView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await mView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "input:hello\nscript:const log = (t) => { document.querySelector('p').textContent += t; }; document.querySelector('input').addEventListener('compositionstart', () => log('S')); document.querySelector('input').addEventListener('compositionupdate', () => log('U')); document.querySelector('input').addEventListener('compositionend', () => log('E'));\ntext:"));
+    await mView.RunScriptsAsync();
+    mView.Relayout(400, 300);
+    var mInput = mView.GetControls().Single(c => c.Kind == "TextInput");
+    var mBox = mInput.Box!.Value;
+    mView.DispatchClick(mBox.X + mBox.Width / 2, mBox.Y + mBox.Height / 2);
+    mView.Evaluate("document.querySelector('input').setSelectionRange(1, 3);");
+    Check(mView.BeginComposition(), "ime: a composition begins on the focused input");
+    Check(mView.UpdateComposition("XY"), "ime: the composition updates");
+    Check(mView.GetControls().Single(c => c.Kind == "TextInput").Value == "hello", "ime: the value is untouched while composing");
+    Check(!mView.InsertText("!"), "ime: direct text entry is refused during a composition");
+    Check(mView.EndComposition(), "ime: the composition commits");
+    Check(mView.GetControls().Single(c => c.Kind == "TextInput").Value == "hXYo", "ime: the commit replaced the selected range");
+    Check(mView.Evaluate("document.querySelector('p').textContent") as string == "SUE", "ime: compositionstart/update/end fired in order");
+    Check(mView.BeginComposition() && mView.UpdateComposition("zz"), "ime: a second composition begins");
+    Check(mView.SendKey("Escape"), "ime: Escape cancels the composition");
+    Check(mView.GetControls().Single(c => c.Kind == "TextInput").Value == "hXYo", "ime: the cancelled composition changed nothing");
+    Console.WriteLine("Browser IME checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - IME checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
@@ -279,25 +543,154 @@ sealed class FakeFetcher : PageFetcher
 
 /// <summary>A parser for the fake line format: text:X, link:href, img:src —
 /// enough tree to exercise the document, stylesheet and image stages.</summary>
+/// <summary>Records every request and answers with a one-line page,
+/// so submission checks can assert the exact URL, method and body.</summary>
+sealed class RecordingFetcher : PageFetcher
+{
+    public List<(string Url, string Method, string? Body)> Requests { get; } = [];
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        Requests.Add((uri.OriginalString, "GET", null));
+        return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, string method, byte[]? body, string? contentType, CancellationToken cancellationToken = default)
+    {
+        Requests.Add((uri.OriginalString, method, body is null ? null : Encoding.UTF8.GetString(body)));
+        return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+    }
+}
+
 sealed class FakeParser : IHtmlByteParser
 {
     public ParsedHtml Parse(ReadOnlyMemory<byte> bytes, string? encodingOverride)
     {
         var bodyChildren = new List<ImportedHtmlNode>();
+        List<ImportedHtmlNode>? formChildren = null;
+        ImportedHtmlAttribute[] formAttrs = [];
+        void Add(ImportedHtmlNode node) => (formChildren ?? bodyChildren).Add(node);
         foreach (var line in Encoding.UTF8.GetString(bytes.Span).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
+            if (line.StartsWith("form:", StringComparison.Ordinal))
+            {
+                formChildren = new List<ImportedHtmlNode>();
+                formAttrs = [new("action", line[5..])];
+                continue;
+            }
+            if (line.StartsWith("formpost:", StringComparison.Ordinal))
+            {
+                formChildren = new List<ImportedHtmlNode>();
+                formAttrs = [new("action", line[9..]), new("method", "post")];
+                continue;
+            }
+            if (line == "endform")
+            {
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "form", Attributes: formAttrs, Children: (formChildren ?? []).ToArray()));
+                formChildren = null;
+                continue;
+            }
+            if (line.StartsWith("range:", StringComparison.Ordinal))
+            {
+                var parts = line[6..].Split(':');
+                var attrs = new List<ImportedHtmlAttribute> { new("type", "range"), new("name", parts[0]), new("min", parts[1]), new("max", parts[2]) };
+                if (parts.Length > 3 && parts[3].Length > 0) attrs.Add(new("value", parts[3]));
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: attrs.ToArray()));
+                continue;
+            }
+            if (line.StartsWith("color:", StringComparison.Ordinal))
+            {
+                var parts = line[6..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "color"), new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("file:", StringComparison.Ordinal))
+            {
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "file"), new("name", line[5..])]));
+                continue;
+            }
+            if (line.StartsWith("hidden:", StringComparison.Ordinal))
+            {
+                var parts = line[7..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "hidden"), new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("date:", StringComparison.Ordinal))
+            {
+                var parts = line[5..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "date"), new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("ninput:", StringComparison.Ordinal))
+            {
+                var parts = line[7..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("nreq:", StringComparison.Ordinal))
+            {
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("name", line[5..]), new("required", "")]));
+                continue;
+            }
+            if (line.StartsWith("nemail:", StringComparison.Ordinal))
+            {
+                var parts = line[7..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("name", parts[0]), new("type", "email"), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("ncheck:", StringComparison.Ordinal))
+            {
+                var parts = line[7..].Split(':');
+                var attrs = new List<ImportedHtmlAttribute> { new("type", "checkbox"), new("name", parts[0]) };
+                if (parts.Length > 1 && parts[1] == "1") attrs.Add(new("checked", ""));
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: attrs.ToArray()));
+                continue;
+            }
+            if (line.StartsWith("nsubmit:", StringComparison.Ordinal))
+            {
+                var parts = line[8..].Split(':', 2);
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("type", "submit"), new("name", parts[0]), new("value", parts.Length > 1 ? parts[1] : "")]));
+                continue;
+            }
+            if (line.StartsWith("nreset:", StringComparison.Ordinal))
+            {
+                Add(new(ImportedHtmlKind.Element, "button", Attributes: [new("type", "reset")], Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
+                continue;
+            }
             if (line.StartsWith("text:", StringComparison.Ordinal))
-                bodyChildren.Add(new(ImportedHtmlKind.Element, "p", Children: [new(ImportedHtmlKind.Text, Text: line[5..])]));
+                Add(new(ImportedHtmlKind.Element, "p", Children: [new(ImportedHtmlKind.Text, Text: line[5..])]));
             else if (line.StartsWith("link:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "link", Attributes: [new("rel", "stylesheet"), new("href", line[5..])]));
             else if (line.StartsWith("script:", StringComparison.Ordinal))
-                bodyChildren.Add(new(ImportedHtmlKind.Element, "script", Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
+                Add(new(ImportedHtmlKind.Element, "script", Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
             else if (line.StartsWith("img:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "img", Attributes: [new("src", line[4..])]));
             else if (line.StartsWith("input:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("value", line[6..])]));
             else if (line.StartsWith("button:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "button", Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
+            else if (line.StartsWith("checkbox:", StringComparison.Ordinal))
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "input", Attributes: line[9..] == "1"
+                    ? [new("type", "checkbox"), new("checked", "")]
+                    : [new("type", "checkbox")]));
+            else if (line.StartsWith("radio:", StringComparison.Ordinal))
+            {
+                var radioParts = line[6..].Split(':');
+                var radioAttrs = new List<ImportedHtmlAttribute> { new("type", "radio"), new("name", radioParts[0]) };
+                if (radioParts.Length > 1 && radioParts[1] == "1") radioAttrs.Add(new("checked", ""));
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "input", Attributes: radioAttrs.ToArray()));
+            }
+            else if (line.StartsWith("textarea:", StringComparison.Ordinal))
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "textarea", Children: [new(ImportedHtmlKind.Text, Text: line[9..])]));
+            else if (line.StartsWith("select:", StringComparison.Ordinal))
+            {
+                var selectParts = line[7..].Split(':');
+                int selectedIndex = int.Parse(selectParts[0]);
+                var optionNodes = selectParts[1].Split(',').Select((label, i) => new ImportedHtmlNode(ImportedHtmlKind.Element, "option",
+                    Attributes: i == selectedIndex ? [new("selected", "")] : [],
+                    Children: [new(ImportedHtmlKind.Text, Text: label)])).ToArray();
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "select", Children: optionNodes));
+            }
         }
         var html = new ImportedHtmlNode(ImportedHtmlKind.Element, "html", Children:
         [

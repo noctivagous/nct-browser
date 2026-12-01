@@ -9,6 +9,29 @@
 <label for="note">Note</label>
 <input id="note" type="text" placeholder="type here">
 <p><button id="save" type="button">Save name</button></p>
+<p><input id="agree" type="checkbox"> <label for="agree" style="display:inline">Agree</label></p>
+<p><input id="size-s" type="radio" name="size" checked> Small
+   <input id="size-l" type="radio" name="size"> Large</p>
+<label for="bio">Bio</label>
+<textarea id="bio" rows="3" cols="24">first line</textarea>
+<label for="color">Colour</label>
+<select id="color">
+  <option>Red</option>
+  <option selected>Green</option>
+  <option>Blue</option>
+</select>
+<label for="vol">Volume</label>
+<input id="vol" type="range" min="0" max="10" value="3">
+<label for="tint">Tint</label>
+<input id="tint" type="color" value="#ff0000">
+<label for="up">Upload</label>
+<input id="up" type="file">
+<form action="controls.html" method="get">
+  <label>Query <input id="q" name="q" type="text" value="hi there"></label>
+  <label><input id="ok" name="ok" type="checkbox" checked> OK</label>
+  <p><input id="send" type="submit" name="send" value="Send"></p>
+</form>
+<p id="famout">families idle</p>
 <p id="out">not saved yet</p>
 <script>
   document.getElementById('save').addEventListener('click', function () {
@@ -16,5 +39,11 @@
   });
   document.getElementById('name').addEventListener('input', function () {
     document.getElementById('out').textContent = 'editing: ' + document.getElementById('name').value;
+  });
+  document.getElementById('agree').addEventListener('change', function () {
+    document.getElementById('famout').textContent = 'agree: ' + document.getElementById('agree').checked;
+  });
+  document.getElementById('color').addEventListener('change', function () {
+    document.getElementById('famout').textContent = 'colour: ' + document.getElementById('color').value;
   });
 </script>

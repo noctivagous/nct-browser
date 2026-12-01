@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<title>Forms fixture</title>
+<style>body { font-family: Arial; font-size: 16px; } label { display: block; margin: 10px 0 3px; }</style>
+<form id="join" action="https://example.test/join" method="get">
+  <label>Email <input id="email" name="email" type="email" required></label>
+  <label>Code <input id="code" name="code" pattern="[0-9]{4}"></label>
+  <p><input id="go" type="submit" name="go" value="Join"></p>
+</form>
+<p id="out">idle</p>
+<script>
+  document.getElementById('email').addEventListener('invalid', function () {
+    document.getElementById('out').textContent = 'invalid: email';
+  });
+  document.getElementById('join').addEventListener('submit', function () {
+    document.getElementById('out').textContent = 'submit fired';
+  });
+</script>

@@ -255,14 +255,118 @@ Controls are built on one host contract, not per-widget paths:
   reaches controls through `IControlBridge`: `element.value`
   get/set, `element.focus()`, `element.click()`,
   `document.activeElement`.
-- **First families:** text inputs (`input` with a text-like or
-  missing `type`) and buttons (`<button>`, `input` of type
-  button/submit/reset). **Not implemented, deliberately:** form
-  submission (a submit button's activation stops at the click
-  event), constraint validation, `textarea`/`select`/checkbox/radio
-  and the other input types (they keep ordinary boxes until their
-  family joins the contract), selection ranges beyond a caret, and
-  IME composition.
+- **Families.** Text inputs (`input` with a text-like or missing
+  `type`), buttons (`<button>`, `input` of type
+  button/submit/reset), checkbox, radio, textarea and select joined
+  the same contract — no family has its own layout or interaction
+  path:
+  - *State* adds `Checked` (checkbox/radio, from the `checked`
+    attribute) and `SelectedIndex` (select). A select's options are
+    document data and are read live; only the index is state. A
+    textarea's initial value is its text content.
+  - *Metrics:* checkbox/radio a fixed 13×13; textarea `cols` × the
+    "0" advance by `rows` line heights; select the widest option
+    label + padding + arrow allowance. The UA sheet gives textarea
+    and select the input/button chrome, and takes the generic input
+    chrome off checkbox/radio (attribute selectors outrank the
+    element rule) since those paint their own box.
+  - *Painting:* a check mark or radio dot in the content box, the
+    textarea's lines top-aligned with a caret on its line, the
+    select's selected label left-aligned with a drop-down arrow.
+  - *Activation:* state changes land before the click event is
+    dispatched, so handlers observe the new state — a checkbox
+    toggles, a radio checks and unchecks its group (same non-empty
+    `name`; peers get no events); `input` and `change` follow the
+    click. Keys mirror it: Space toggles or checks, arrows move a
+    select's selection directly, Enter inserts a newline in a
+    textarea. A select's click opens its drop-down instead (see
+    Popups below), and form behaviour follows activation (see
+    Submission below).
+  - *Script facets* through the same bridge: `element.checked`
+    get/set (setting a radio checks its group), a select's
+    `element.value` (names an option; unknown values select
+    nothing) and `element.selectedIndex`.
+  - One marshaling fact the family checks caught: JavaScriptCore's
+    C `bool` is one byte, so `JSValueToBoolean` is imported with
+    `UnmanagedType.I1` — an unmarshalled .NET `bool` reads four
+    bytes of the return register and can see garbage above AL.
+- **Submission.** A control's form owner is its nearest `form`
+  ancestor. Activating a submit button (or an image button, which
+  contributes its click coordinates as `name.x`/`name.y`) runs the
+  submission pipeline after the click event, unless the click was
+  prevented: interactive validation (below), the cancelable
+  `submit` event, then the data set of successful controls in
+  document order (named, not disabled; checkbox/radio only when
+  checked, with the `value` attribute or `on`; a select's selected
+  option value; a file control's chosen file name; the submitter's
+  own name/value). GET replaces the action URL's query with the
+  `application/x-www-form-urlencoded` data set; POST sends it as
+  the body through the fetcher's method overload — both navigate
+  on the normal PageContext pipeline and land in
+  `LastSubmissionTask`. Enter in a text control is implicit
+  submission (the form's default button if any, else a lone text
+  control submits directly); a reset button fires the cancelable
+  `reset` event and restores every control's document defaults;
+  `form.requestSubmit()` runs the same pipeline from script.
+- **Constraint validation.** Computed per control from its state
+  and the document's validation attributes: `valueMissing`
+  (required, per kind — a radio group's missing value is shared),
+  `typeMismatch` (email/url/number and the date/time formats for
+  text-typed inputs), `patternMismatch` (anchored), `tooLong` /
+  `tooShort`, `rangeUnderflow` / `rangeOverflow` / `stepMismatch`
+  (numeric), and `customError` from `setCustomValidity`. Script
+  sees `validity`, `validationMessage`, `checkValidity()` and
+  `reportValidity()` on controls and forms; submission runs the
+  interactive form (invalid events on every failing control,
+  focus to the first) unless `novalidate` / `formnovalidate`
+  suppresses it. Disabled controls are barred from validation.
+- **The remaining input types** joined the contract: range
+  (track and thumb painted from the value's fraction; clicks set
+  by position, arrows/Home/End step, script values clamped and
+  snapped), color (a swatch; its popup below), file (a Choose
+  File button + the chosen name; the host holds the name only and
+  script reads the `C:\fakepath\` form), image (paints its
+  image, submits click coordinates), hidden (a zero box that
+  still submits). The date/time types are text-editable controls
+  in this slice — they render, edit, validate by format and
+  submit; calendar/clock picker UI is not modelled.
+- **Popups.** A select's activation opens its drop-down and a
+  color control's opens a 16-color palette, both painted by the
+  page view as a post-pass above the fragments (so screenshots
+  and the debug tools see them), with geometry shared between
+  painting and hit testing. Clicks choose or dismiss, arrows
+  move the highlight, Enter/Space choose, Escape dismisses;
+  choosing fires `input`/`change`. Closed selects still take
+  arrow keys directly. The list always hangs below its anchor —
+  flipping above near the viewport's bottom edge is not done.
+- **Selection.** Text controls carry an anchor and a caret; the
+  selection runs between them. Typing replaces it, Backspace and
+  Delete remove it, plain arrows collapse it to the near edge,
+  Shift+arrows extend it, Home/End are line-aware in a textarea.
+  Script sees `selectionStart` / `selectionEnd`,
+  `setSelectionRange()` and `select()`; the selection paints as
+  a highlight behind the text. There is no selection direction.
+- **IME composition (page side).** The view runs the composition
+  state machine a platform IME drives: begin (the current
+  selection is the range the composition will replace), updates
+  that leave the value untouched and paint underlined in place,
+  commit (an `input` event) or cancel, with
+  `compositionstart` / `compositionupdate` / `compositionend`
+  events (no data payload). The debug server drives it
+  (`POST /ime?op=...`). The platform hookup — a native edit host
+  so a real candidate window appears — is shell work, not done.
+- **A marshaling fact the validation checks caught:**
+  JavaScriptCore's C `bool` is one byte on BOTH sides of the
+  boundary — `JSValueToBoolean` returns it (the engine's Convert
+  read every JS `false` as garbage-true until it was imported
+  with `UnmanagedType.I1`) and `JSValueMakeBoolean` takes it.
+- **Not implemented, deliberately:** `multipart/form-data`
+  submission encoding, the `form` attribute's out-of-tree
+  control association, `form.submit()` (which would bypass
+  validation and the submit event), a native file-picker dialog
+  (the shell seam is `SetControlFile`), the platform IME hookup,
+  date/time picker UI, selection direction, and a select popup
+  that flips above its anchor.
 
 ## Script-aware font fallback
 

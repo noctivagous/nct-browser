@@ -139,6 +139,7 @@ public static class DebugInfo
         return JsonSerializer.Serialize(new
         {
             focused = view.FocusedControlId,
+            popup = view.GetPopup() is { } popup ? new { nodeId = popup.NodeId, kind = popup.Kind, highlight = popup.Highlight, options = popup.Options } : null,
             controls = view.GetControls().Select(c => new
             {
                 nodeId = c.NodeId,
@@ -147,6 +148,8 @@ public static class DebugInfo
                 role = c.Role,
                 name = c.Name,
                 value = c.Value,
+                checkedState = c.Checked,
+                selectedIndex = c.SelectedIndex,
                 focused = c.Focused,
                 box = c.Box is { } b ? new { x = b.X, y = b.Y, width = b.Width, height = b.Height } : null,
             }).ToArray(),
