@@ -39,14 +39,18 @@ public static class PageOrigin
         return page is not null && other is not null && page.Value == other.Value;
     }
 
-    /// <summary>The fetch gate: throws unless the target is
-    /// same-origin with the page. A page without an establishable
-    /// origin fails closed — script fetch is unavailable to it.</summary>
-    public static void CheckSameOrigin(Uri? pageUri, Uri target)
+    /// <summary>The serialized origin (the URL Standard's ASCII
+    /// serialization: scheme "://" host, with ":port" only when the
+    /// port is not the scheme's default, and no trailing slash) —
+    /// the value an Origin header carries and an
+    /// Access-Control-Allow-Origin must exactly match. Null when
+    /// the URL establishes no origin.</summary>
+    public static string? Serialize(Uri? uri)
     {
-        if (Of(pageUri) is null)
-            throw new UnauthorizedAccessException("Script fetch is unavailable: the page has no establishable origin.");
-        if (!SameOrigin(pageUri, target))
-            throw new UnauthorizedAccessException("Cross-origin fetch is blocked: this subset is same-origin only (CORS is not implemented).");
+        if (Of(uri) is not { } origin) return null;
+        var defaultPort = origin.Scheme == Uri.UriSchemeHttps ? 443 : 80;
+        return origin.Port == defaultPort
+            ? $"{origin.Scheme}://{origin.Host}"
+            : $"{origin.Scheme}://{origin.Host}:{origin.Port}";
     }
 }

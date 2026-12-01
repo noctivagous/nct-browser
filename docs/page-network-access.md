@@ -225,6 +225,21 @@ pages keep access to their own networks. The development override
 is NCT_ALLOW_PRIVATE_NETWORK=1, logged at shell startup when
 active. Still open, unchanged: top-level navigation is exempt
 (user-typed by design; script-initiated navigation shares that
-transport — the recorded follow-up), there is no process
-isolation, and CORS remains the separate follow-on in
-docs/cors-design.md.
+transport — the recorded follow-up), and there is no process
+isolation.
+
+## Update (2026-12-01): CORS for script fetch
+
+The same-origin-only fetch subset is replaced by the CORS slice
+of docs/cors-design.md (Checks section 34). Script fetch() may
+now read a cross-origin response when the response grants it
+(Access-Control-Allow-Origin echoing the page origin, or "*"),
+with response headers filtered to the CORS-exposed set.
+Cross-origin requests are SENT — CORS protects reading, not
+sending — but they go without credentials (no cookies sent, none
+stored) and carry the Origin header; the private-network gate
+above is what protects local services from being addressed at
+all. Unsupported fetch options reject rather than being ignored.
+Not claimed: preflight (the binding can only issue simple
+requests), credentials modes beyond the conservative default, or
+Fetch conformance generally.

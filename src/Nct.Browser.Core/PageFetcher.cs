@@ -6,13 +6,24 @@ using Nct.Browser.Core.Resources;
 
 namespace Nct.Browser.Core;
 
-public sealed record FetchedPage(Uri FinalUri, int StatusCode, string? ContentType, string? CharacterSet, byte[] Bytes);
+public sealed record FetchedPage(Uri FinalUri, int StatusCode, string? ContentType, string? CharacterSet, byte[] Bytes)
+{
+    /// <summary>The final response's headers (response headers then
+    /// content headers, duplicates preserved), populated by the real
+    /// transports. CORS evaluation and script-visible header
+    /// filtering read this (docs/cors-design.md §1); stub transports
+    /// may leave it empty, in which case cross-origin evaluation
+    /// fails closed and same-origin reads fall back to the
+    /// ContentType/CharacterSet fields.</summary>
+    public IReadOnlyList<KeyValuePair<string, string>> Headers { get; init; } = [];
+}
 
 /// <summary>Fetches pages as raw bytes. Decoding is the parser's job; the fetcher never interprets the body.</summary>
 public class PageFetcher : IResourceFetcher
 {
     private readonly HttpClient client;
     private readonly HttpClient? checkedClient;
+    private readonly HttpClient? checkedNoCookiesClient;
 
     /// <summary>The session's cookie store. The default constructor wires
     /// it into both HTTP handlers, so stored cookies are sent and
@@ -21,7 +32,7 @@ public class PageFetcher : IResourceFetcher
     /// clients' own handlers decide the wire behaviour.</summary>
     public CookieJar Cookies { get; } = new();
 
-    public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateCheckedClient(Cookies); }
+    public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateCheckedClient(Cookies); checkedNoCookiesClient = CreateCheckedClient(null); }
     public PageFetcher(HttpClient client) => this.client = client;
     /// <summary>The checked client must use a handler with automatic redirects disabled.</summary>
     public PageFetcher(HttpClient client, HttpClient checkedClient) { this.client = client; this.checkedClient = checkedClient; }
@@ -64,19 +75,32 @@ public class PageFetcher : IResourceFetcher
         public void Dispose() => CurrentAddressGate.Value = previous;
     }
 
-    private static HttpClient CreateCheckedClient(CookieJar cookies)
+    /// <summary>The checked handler; with cookies == null it neither
+    /// sends nor stores cookies (the credentials-omitted client the
+    /// script-fetch CORS path uses for cross-origin hops).</summary>
+    private static HttpClient CreateCheckedClient(CookieJar? cookies)
     {
         var handler = new SocketsHttpHandler
         {
             AutomaticDecompression = System.Net.DecompressionMethods.All,
             AllowAutoRedirect = false,
-            CookieContainer = cookies.Container,
-            UseCookies = true,
+            UseCookies = cookies is not null,
             ConnectCallback = ConnectCheckedAsync,
         };
+        if (cookies is not null) handler.CookieContainer = cookies.Container;
         var client = new HttpClient(handler);
         client.DefaultRequestHeaders.UserAgent.ParseAdd("NctBrowser/0.1");
         return client;
+    }
+
+    private static IReadOnlyList<KeyValuePair<string, string>> CollectHeaders(HttpResponseMessage response)
+    {
+        var headers = new List<KeyValuePair<string, string>>();
+        foreach (var header in response.Headers)
+            foreach (var value in header.Value) headers.Add(new(header.Key, value));
+        foreach (var header in response.Content.Headers)
+            foreach (var value in header.Value) headers.Add(new(header.Key, value));
+        return headers;
     }
 
     private static async ValueTask<Stream> ConnectCheckedAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
@@ -155,7 +179,64 @@ public class PageFetcher : IResourceFetcher
                 continue;
             }
             var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-            return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes);
+            return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
+        }
+    }
+
+    /// <summary>Script fetch() transport (docs/cors-design.md): the
+    /// checked redirect loop with per-hop origin awareness. Each hop
+    /// runs the caller's policy check before sending; a hop the
+    /// caller's predicate calls cross-origin goes WITHOUT cookies
+    /// (credentials-omitted — the binding has no credentials option)
+    /// and carries the serialized page Origin header, while a
+    /// same-origin hop uses the cookie-carrying client. The address
+    /// gate in scope applies as for every checked fetch. CORS
+    /// evaluation of the final response is the CALLER's job — this
+    /// method returns the response with its headers either way,
+    /// because a CORS failure means "sent but never exposed".</summary>
+    public virtual async Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(uri);
+        ArgumentNullException.ThrowIfNull(isCrossOrigin);
+        ArgumentNullException.ThrowIfNull(check);
+        var withCookies = checkedClient ?? throw new NotSupportedException("This transport cannot enforce redirect policy.");
+        var withoutCookies = checkedNoCookiesClient ?? throw new NotSupportedException("This transport cannot enforce redirect policy.");
+        var method = "GET";
+        byte[]? body = null;
+        string? contentType = null;
+        var current = uri;
+        for (var redirects = 0; ; redirects++)
+        {
+            check(current);
+            IReadOnlyList<IPAddress>? pinned = null;
+            if (CurrentAddressGate.Value is { } gate)
+                pinned = await gate(current, cancellationToken);
+            var cross = isCrossOrigin(current);
+            using var request = new HttpRequestMessage(new HttpMethod(method), current);
+            if (pinned is not null) request.Options.Set(PinnedAddressesKey, pinned);
+            if (cross && originHeader is not null)
+                request.Headers.TryAddWithoutValidation("Origin", originHeader);
+            if (body is not null)
+            {
+                request.Content = new ByteArrayContent(body);
+                if (contentType is not null) request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+            }
+            using var response = await (cross ? withoutCookies : withCookies).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            int status = (int)response.StatusCode;
+            if (status is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
+            {
+                if (redirects >= 20) throw new HttpRequestException("Too many redirects.");
+                current = new Uri(current, location);
+                if ((status is 301 or 302 && method.Equals("POST", StringComparison.OrdinalIgnoreCase)) || (status == 303 && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)))
+                {
+                    method = "GET";
+                    body = null;
+                    contentType = null;
+                }
+                continue;
+            }
+            var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+            return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
         }
     }
     public virtual async Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
@@ -163,7 +244,7 @@ public class PageFetcher : IResourceFetcher
         ArgumentNullException.ThrowIfNull(uri);
         using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseContentRead, cancellationToken);
         var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes);
+        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
     }
 
     /// <summary>Fetches with an explicit method and body — form
@@ -179,6 +260,6 @@ public class PageFetcher : IResourceFetcher
         }
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
         var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes);
+        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
     }
 }

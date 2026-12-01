@@ -1705,19 +1705,39 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 try
                 {
-                    // Both checks run per hop inside the checked
-                    // transport, BEFORE the hop's request is sent —
-                    // so a cross-origin redirect target is rejected
-                    // without the request (or its cookies) ever
-                    // reaching it. The origin rule applies to script
-                    // fetch only; subresources and navigation use
-                    // PageNetworkPolicy alone.
-                    var fetched = await view.fetcher.FetchCheckedAsync(target, uri =>
+                    // Script fetch (docs/cors-design.md): the
+                    // capability/mixed-content check and the
+                    // private-network gate run per hop BEFORE each
+                    // request is sent. Cross-origin hops go without
+                    // credentials and carry the Origin header; the
+                    // final response is then CORS-evaluated —
+                    // same-origin results expose all headers, a
+                    // cross-origin result only its CORS-exposed set,
+                    // and a result with no valid grant is discarded
+                    // here (it was received; it is never exposed).
+                    // Subresources and navigation do not use this
+                    // path; they take PageNetworkPolicy and the
+                    // address gate alone.
+                    var serializedOrigin = PageOrigin.Serialize(context.Uri)!;
+                    FetchedPage fetched;
+                    using (Nct.Browser.Core.PageFetcher.BeginAddressGate(PrivateNetworkGate.ForPage(context.Uri)))
                     {
-                        PageNetworkPolicy.Check(context, uri);
-                        PageOrigin.CheckSameOrigin(context.Uri, uri);
-                    }, context.Token);
-                    view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes), null);
+                        fetched = await view.fetcher.FetchForScriptAsync(target,
+                            hop => !PageOrigin.SameOrigin(context.Uri, hop),
+                            serializedOrigin,
+                            uri => PageNetworkPolicy.Check(context, uri), context.Token);
+                    }
+                    if (PageOrigin.SameOrigin(context.Uri, fetched.FinalUri))
+                    {
+                        view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, fetched.Headers), null);
+                        return;
+                    }
+                    if (!CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentials: false))
+                    {
+                        view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("CORS: the cross-origin response carries no Access-Control-Allow-Origin grant for this origin; the body is not exposed."));
+                        return;
+                    }
+                    view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ExposedHeaders(fetched.Headers, credentials: false)), null);
                 }
                 catch (Exception ex)
                 {

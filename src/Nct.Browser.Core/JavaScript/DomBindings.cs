@@ -352,11 +352,16 @@ internal sealed class DomBindings : IDisposable
     // statics (AbortSignal.abort / .timeout), an event-handler attribute
     // (onabort) and addEventListener/removeEventListener for one event
     // type. DOMException is not modelled: the default reasons are Error
-    // objects renamed AbortError / TimeoutError. fetch() is the minimal
-    // Fetch-facing slice: GET only, no options object beyond a URL (or
-    // an object with a url property), no request headers or body, no
-    // AbortSignal integration, no CORS enforcement — the checked
-    // transport's capability and redirect policy are what gate it.
+    // objects renamed AbortError / TimeoutError. fetch() is a
+    // GET-only slice: a URL (or an object with a url property) plus
+    // an init object whose supported members are mode: "cors" and
+    // credentials: "same-origin" (the defaults). Anything beyond
+    // that — a non-GET method, author headers, a body, another
+    // mode or credentials value, a signal — REJECTS with a
+    // TypeError rather than being silently ignored (cors-design.md
+    // §6: unsupported options fail closed). Cross-origin responses
+    // are CORS-evaluated by the host bridge; no AbortSignal
+    // integration.
 
     private sealed class AbortSignalState(DomBindings bindings)
     {
@@ -787,14 +792,15 @@ internal sealed class DomBindings : IDisposable
     {
         if (network is null || args.Length == 0) return JSValueMakeUndefined(ctx);
         string url;
+        string? unsupported = null;
         if (JSValueIsObject(ctx, args[0]))
         {
-            var urlName = JSStringCreateWithUTF8CString("url");
-            var urlValue = JSObjectGetProperty(ctx, args[0], urlName, out _);
-            JSStringRelease(urlName);
-            url = ToManagedString(ctx, urlValue);
+            url = GetStringProp(ctx, args[0], "url") ?? "";
+            unsupported = UnsupportedFetchOption(ctx, args[0]);
         }
         else url = ToManagedString(ctx, args[0]);
+        if (unsupported is null && args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+            unsupported = UnsupportedFetchOption(ctx, args[1]);
         var call = new FetchCall(this);
         fetchCalls.Add(call);
         var executor = MakeHostFunction("fetchExecutor", call);
@@ -807,8 +813,46 @@ internal sealed class DomBindings : IDisposable
             if (ex != IntPtr.Zero || promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
         }
         finally { Marshal.FreeHGlobal(buffer); }
+        if (unsupported is not null)
+        {
+            CompleteFetch(call, null, new PageFetchFailure($"fetch option not supported in this subset: {unsupported}"));
+            return promise;
+        }
         network.Fetch(url, (result, failure) => CompleteFetch(call, result, failure));
         return promise;
+    }
+
+    /// <summary>Reads a string property of a JS object, or null when
+    /// absent or not a string.</summary>
+    private string? GetStringProp(IntPtr ctx, IntPtr obj, string name)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        var value = JSObjectGetProperty(ctx, obj, jsName, out _);
+        JSStringRelease(jsName);
+        return value != IntPtr.Zero && JSValueIsString(ctx, value) ? ToManagedString(ctx, value) : null;
+    }
+
+    private bool HasFetchProp(IntPtr ctx, IntPtr obj, string name)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        var value = JSObjectGetProperty(ctx, obj, jsName, out _);
+        JSStringRelease(jsName);
+        return value != IntPtr.Zero && !JSValueIsUndefined(ctx, value) && !JSValueIsNull(ctx, value);
+    }
+
+    /// <summary>Names the first fetch option outside the supported
+    /// subset (cors-design.md §6), or null when the object — a
+    /// Request or an init dictionary — stays within it.</summary>
+    private string? UnsupportedFetchOption(IntPtr ctx, IntPtr options)
+    {
+        if (GetStringProp(ctx, options, "method") is { } method && !method.Equals("GET", StringComparison.OrdinalIgnoreCase))
+            return $"method '{method}' (GET only)";
+        if (HasFetchProp(ctx, options, "headers")) return "headers (no author headers)";
+        if (HasFetchProp(ctx, options, "body")) return "body (no request body)";
+        if (GetStringProp(ctx, options, "mode") is { } mode && mode != "cors") return $"mode '{mode}'";
+        if (GetStringProp(ctx, options, "credentials") is { } credentials && credentials != "same-origin") return $"credentials '{credentials}'";
+        if (HasFetchProp(ctx, options, "signal")) return "signal (AbortSignal is not wired to fetch)";
+        return null;
     }
 
     private IntPtr FetchExecutor(IntPtr ctx, HostFunction host, IntPtr[] args)
@@ -884,6 +928,16 @@ internal sealed class DomBindings : IDisposable
     {
         if (host.State is not ResponseState state || args.Length == 0) return JSValueMakeNull(ctx);
         var name = ToManagedString(ctx, args[0]).ToLowerInvariant();
+        // The host supplies only script-visible headers (all of
+        // them same-origin, the CORS-exposed set cross-origin), so
+        // a plain lookup is the whole policy here. Duplicate values
+        // combine with ", " as the Headers class specifies.
+        if (state.Result.Headers is { } headers)
+        {
+            var values = headers.Where(h => string.Equals(h.Key, name, StringComparison.OrdinalIgnoreCase)).Select(h => h.Value).ToList();
+            if (values.Count > 0) return MakeString(ctx, string.Join(", ", values));
+            if (name != "content-type") return JSValueMakeNull(ctx);
+        }
         if (name == "content-type" && state.Result.ContentType is { } contentType)
             return MakeString(ctx, state.Result.CharacterSet is { Length: > 0 } cs && !contentType.Contains("charset", StringComparison.OrdinalIgnoreCase)
                 ? contentType + "; charset=" + cs : contentType);
@@ -2319,6 +2373,9 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsConstructor(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsObject(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsString(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsUndefined(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsNull(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern bool JSObjectIsFunction(IntPtr ctx, IntPtr obj);

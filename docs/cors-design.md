@@ -1,7 +1,19 @@
-# CORS: follow-on design (not implemented)
+# CORS: follow-on design
 
-Status: **design only.** Today script `fetch()` is same-origin only
-(docs/page-network-access.md). This records how Cross-Origin
+Status: **implemented as designed** (2026-12-01, Checks section
+34) — response headers reach the policy (FetchedPage.Headers),
+cross-origin hops are credentials-omitted on a cookieless client
+variant and carry the serialized Origin header, the final
+response is CORS-evaluated with exposed-header filtering, and
+unsupported fetch options (non-GET method, author headers, body,
+other modes/credentials, signal) reject instead of being silently
+ignored. Two recorded deviations: same-origin requests carry no
+Origin header in this slice (the design required it only for
+cross-origin), and the §5 intermediate-hop rule is implemented as
+"only the final response is evaluated" exactly as written — a
+chain that leaves and returns evaluates the same-origin final
+response, with the cross-origin hops still sent credential-free.
+The design text below stands as written before implementation. This records how Cross-Origin
 Resource Sharing would be added, grounded in what the current
 binding and transport actually support — and what must change
 before any of it can be claimed. Nothing here is Fetch or CORS

@@ -868,7 +868,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(Equals(fView.Evaluate("window.__fc"), "text/plain; charset=utf-8"), "f: content-type header readable");
     fView.Evaluate("window.__fx = 'pending'; fetch('https://example.test/data').then(() => { window.__fx = 'resolved'; }).catch(e => { window.__fx = 'error:' + e.name; });");
     for (int i = 0; i < 20 && Equals(fView.Evaluate("window.__fx"), "pending"); i++) { fView.PumpScriptTasks(); await Task.Delay(10); }
-    Check(Equals(fView.Evaluate("window.__fx"), "error:TypeError"), "f: a cross-origin fetch rejects under the same-origin subset (section 31 covers the transport)");
+    Check(Equals(fView.Evaluate("window.__fx"), "error:TypeError"), "f: a cross-origin fetch rejects when the response carries no CORS grant (sections 31/34 cover the transport)");
     using var fDenied = new BrowserPageView(new BrowserSession(new FakeParser(), fStub), fStub);
     await fDenied.NavigateAsync(new Uri("https://f.test/"));
     await fDenied.RunScriptsAsync();
@@ -1194,10 +1194,14 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
     Console.WriteLine("Browser snapshot-coherence checks passed");
 }
 
-// ---- 31. Script fetch: the same-origin subset. PageOrigin is pure;
-// the integration arm runs the real transport, the real cookie jar
-// and the real JavaScript binding against two loopback servers whose
-// only difference is the port — which makes them different origins.
+// ---- 31. Script fetch: origins and the transport. PageOrigin is
+// pure; the integration arm runs the real transport, the real
+// cookie jar and the real JavaScript binding against two loopback
+// servers whose only difference is the port — which makes them
+// different origins. Cross-origin behaviour itself (CORS grants,
+// the request now being SENT and the response filtered) is
+// section 34; here the cross-origin fetches reject because the
+// second server grants nothing.
 {
     Check(PageOrigin.Of(new Uri("http://EXAMPLE.com./path")) == PageOrigin.Of(new Uri("http://example.com:80/")), "origin: case, trailing dot and the explicit default port normalize away");
     Check(PageOrigin.Of(new Uri("https://a.test/")) == PageOrigin.Of(new Uri("https://a.test:443/x")), "origin: https default port is 443");
@@ -1207,8 +1211,10 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
     Check(PageOrigin.SameOrigin(new Uri("http://[::1]:8080/"), new Uri("http://[::1]:8080/x")), "origin: IPv6 literals compare by address and port");
     Check(PageOrigin.Of(new Uri("data:text/html,hi")) is null && PageOrigin.Of(new Uri("about:blank")) is null && PageOrigin.Of(new Uri("file:///tmp/x")) is null && PageOrigin.Of(null) is null,
         "origin: opaque and unavailable origins establish nothing (policies fail closed)");
-    Check(Throws<UnauthorizedAccessException>(() => PageOrigin.CheckSameOrigin(new Uri("about:blank"), new Uri("http://a.test/"))), "origin: an opaque page origin fails closed");
-    Check(Throws<UnauthorizedAccessException>(() => PageOrigin.CheckSameOrigin(new Uri("http://a.test/"), new Uri("http://b.test/"))), "origin: a cross-origin target is denied");
+    Check(PageOrigin.Of(new Uri("about:blank")) is null, "origin: an opaque page origin establishes nothing (the bridge fails closed for it)");
+    Check(!PageOrigin.SameOrigin(new Uri("http://a.test/"), new Uri("http://b.test/")), "origin: different hosts are not same-origin");
+    Check(PageOrigin.Serialize(new Uri("http://EXAMPLE.com.:80/x")) == "http://example.com" && PageOrigin.Serialize(new Uri("https://a.test:8443/")) == "https://a.test:8443" && PageOrigin.Serialize(new Uri("http://[::1]:8080/")) == "http://[::1]:8080",
+        "origin: serialization omits default ports, keeps non-default ones, and brackets IPv6");
 
     if (JavaScriptCoreEngine.IsAvailable)
     {
@@ -1258,10 +1264,10 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
             return null;
         }
         Check(await Result("same") == "ok:200:a-data", "fetch subset: a same-origin fetch resolves with the body");
-        Check(await Result("crossPort") == "err", "fetch subset: a cross-origin fetch (distinct port) rejects");
-        Check(serverB.Requests.Count == 0, "fetch subset: the cross-origin request was never sent");
-        Check(await Result("redirCross") == "err", "fetch subset: a cross-origin redirect rejects");
-        Check(serverB.Requests.Count == 0, "fetch subset: the redirect target was rejected BEFORE its request was sent (no request, no cookies)");
+        Check(await Result("crossPort") == "err", "fetch subset: a cross-origin fetch (distinct port) rejects without a CORS grant");
+        Check(serverB.Requests.Count == 1 && serverB.Requests[0].Cookie is null, "fetch subset: the cross-origin request WAS sent (CORS protects reading) but carried no cookies");
+        Check(await Result("redirCross") == "err", "fetch subset: a cross-origin redirect target without a grant rejects");
+        Check(serverB.Requests.Count == 2 && serverB.Requests.All(r => r.Cookie is null), "fetch subset: the redirect hop was also sent credential-free; the response was discarded, not read");
         Check(await Result("setCookie") == "ok:200", "fetch subset: the cookie-setting fetch succeeds");
         Check(await Result("redirSame") == "ok:200:a-data", "fetch subset: a same-origin redirect resolves");
         Check(serverA.Requests.Any(r => r.Path == "/data" && r.Cookie is not null && r.Cookie.Contains("sid=abc")),
@@ -1274,7 +1280,7 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
         cancelled.Cancel();
         var pageA = new Uri($"http://127.0.0.1:{serverA.Port}/");
         Check(await ThrowsAsync<OperationCanceledException>(realFetcher.FetchCheckedAsync(new Uri($"http://127.0.0.1:{serverA.Port}/data"),
-            uri => PageOrigin.CheckSameOrigin(pageA, uri), cancelled.Token)),
+            uri => { if (!PageOrigin.SameOrigin(pageA, uri)) throw new UnauthorizedAccessException(); }, cancelled.Token)),
             "fetch subset: a cancelled token unwinds the checked fetch");
 
         // Navigation replacement: a fetch in flight on page A must
@@ -1401,6 +1407,121 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
     Console.WriteLine("Browser private-network gate checks passed");
 }
 
+// ---- 34. CORS for script fetch (docs/cors-design.md). The policy
+// is pure; the integration arm runs two loopback servers (distinct
+// ports = distinct origins) through the real transport and the
+// real binding. The defining inversion from the old same-origin
+// subset: a cross-origin request IS sent — CORS protects reading,
+// not sending — and a response without a grant is discarded by
+// the bridge, never exposed to script.
+{
+    static IReadOnlyList<KeyValuePair<string, string>> H(params (string, string)[] pairs) =>
+        pairs.Select(p => new KeyValuePair<string, string>(p.Item1, p.Item2)).ToList();
+    Check(CorsPolicy.Allows(H(("Access-Control-Allow-Origin", "http://a.test")), "http://a.test", credentials: false),
+        "cors: an exact origin echo allows");
+    Check(CorsPolicy.Allows(H(("Access-Control-Allow-Origin", "*")), "http://a.test", credentials: false),
+        "cors: the wildcard allows without credentials");
+    Check(!CorsPolicy.Allows(H(("Access-Control-Allow-Origin", "*")), "http://a.test", credentials: true),
+        "cors: the wildcard is invalid with credentials");
+    Check(!CorsPolicy.Allows(H(), "http://a.test", credentials: false),
+        "cors: a missing grant blocks");
+    Check(!CorsPolicy.Allows(H(("Access-Control-Allow-Origin", "http://a.test"), ("Access-Control-Allow-Origin", "http://b.test")), "http://a.test", credentials: false),
+        "cors: conflicting grant values block (no first-wins)");
+    Check(CorsPolicy.Allows(H(("Access-Control-Allow-Origin", "http://a.test"), ("Access-Control-Allow-Origin", "http://a.test")), "http://a.test", credentials: false),
+        "cors: a duplicated identical grant is one value");
+    Check(!CorsPolicy.Allows(H(("Access-Control-Allow-Origin", "http://other.test")), "http://a.test", credentials: false),
+        "cors: a grant for another origin blocks");
+    Check(CorsPolicy.Allows(H(("Access-Control-Allow-Origin", "http://a.test"), ("Access-Control-Allow-Credentials", "true")), "http://a.test", credentials: true),
+        "cors: credentials pass with an echo and Allow-Credentials");
+    Check(!CorsPolicy.Allows(H(("Access-Control-Allow-Origin", "http://a.test")), "http://a.test", credentials: true),
+        "cors: credentials without Allow-Credentials block");
+    var filtered = CorsPolicy.ExposedHeaders(H(("Content-Type", "text/plain"), ("X-Secret", "yes"), ("X-Other", "no")), credentials: false);
+    Check(filtered.Any(h => h.Key == "Content-Type") && !filtered.Any(h => h.Key == "X-Secret"),
+        "cors: without an expose list only safelisted response headers are visible");
+    var exposed = CorsPolicy.ExposedHeaders(H(("X-Secret", "yes"), ("Access-Control-Expose-Headers", "X-Secret")), credentials: false);
+    Check(exposed.Any(h => h.Key == "X-Secret"), "cors: an exposed header becomes visible");
+    Check(CorsPolicy.ExposedHeaders(H(("X-Any", "1"), ("Access-Control-Expose-Headers", "*")), credentials: false).Any(h => h.Key == "X-Any")
+        && !CorsPolicy.ExposedHeaders(H(("X-Any", "1"), ("Access-Control-Expose-Headers", "*")), credentials: true).Any(h => h.Key == "X-Any"),
+        "cors: expose-* applies only without credentials");
+
+    if (JavaScriptCoreEngine.IsAvailable)
+    {
+        var aPort = 0;
+        var aOrigin = "";
+        using var corsB = new MiniHttpServer(path => path switch
+        {
+            "/star" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *", "b-star"),
+            "/echo" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin}\r\nAccess-Control-Expose-Headers: X-Secret\r\nX-Secret: yes\r\nX-Hidden: no", "b-echo"),
+            "/none" => (200, "Content-Type: text/plain", "b-none"),
+            "/wrong" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: http://wrong.test", "b-wrong"),
+            "/set-cross" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nSet-Cookie: cross=1; Path=/", "set"),
+            "/redir-to-a" => (302, $"Location: http://127.0.0.1:{aPort}/data", ""),
+            _ => (200, "Content-Type: text/html", "<title>b</title><p>page b</p>"),
+        });
+        using var corsA = new MiniHttpServer(path => path switch
+        {
+            "/data" => (200, "Content-Type: text/plain", "a-data"),
+            _ => (200, "Content-Type: text/html", "<title>a</title><p>page a</p>"),
+        });
+        aPort = corsA.Port;
+        aOrigin = $"http://127.0.0.1:{corsA.Port}";
+        var corsHtml = $$"""
+            <html><head><title>cors tests</title></head><body><script>
+            window.__r = {};
+            async function t(name, url) {
+              try { var resp = await fetch(url); window.__r[name] = 'ok:' + resp.status + ':' + (await resp.text()); window.__r[name + 'Secret'] = resp.headers.get('x-secret'); window.__r[name + 'Hidden'] = resp.headers.get('x-hidden'); }
+              catch (e) { window.__r[name] = 'err'; }
+            }
+            window.__run = (async () => {
+              await t('star', 'http://127.0.0.1:{{corsB.Port}}/star');
+              await t('echo', 'http://127.0.0.1:{{corsB.Port}}/echo');
+              await t('none', 'http://127.0.0.1:{{corsB.Port}}/none');
+              await t('wrong', 'http://127.0.0.1:{{corsB.Port}}/wrong');
+              await t('redirToA', 'http://127.0.0.1:{{corsB.Port}}/redir-to-a');
+              await t('crossSet', 'http://127.0.0.1:{{corsB.Port}}/set-cross');
+              await t('starAgain', 'http://127.0.0.1:{{corsB.Port}}/star');
+              await t('sameData', '/data');
+              try { await fetch('/data', { method: 'POST' }); window.__r.post = 'resolved'; } catch (e) { window.__r.post = 'err:' + e.name; }
+              try { await fetch('/data', { headers: { 'X-A': '1' } }); window.__r.hdr = 'resolved'; } catch (e) { window.__r.hdr = 'err:' + e.name; }
+            })();
+            </script></body></html>
+            """;
+        corsA.SetRoot(corsHtml);
+        var corsFetcher = new PageFetcher();
+        using var corsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), corsFetcher), corsFetcher, networkGrant);
+        await corsView.NavigateAsync(new Uri($"http://127.0.0.1:{corsA.Port}/"));
+        async Task<string?> CResult(string key)
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                corsView.PumpScriptTasks();
+                if (corsView.Evaluate($"window.__r && window.__r.{key}") is string s) return s;
+                await Task.Delay(25);
+            }
+            return null;
+        }
+        Check(await CResult("star") == "ok:200:b-star", "cors: a wildcard grant exposes the body");
+        Check(await CResult("echo") == "ok:200:b-echo", "cors: an echoed-origin grant exposes the body");
+        Check(await CResult("echoSecret") == "yes", "cors: an exposed response header is readable");
+        Check(await CResult("sameData") == "ok:200:a-data" && corsView.Evaluate("window.__r.echoHidden") is null,
+            "cors: an unexposed response header is filtered out");
+        Check(await CResult("none") == "err", "cors: no grant rejects");
+        Check(corsB.Requests.Any(r => r.Path == "/none"), "cors: the ungranted request WAS sent — CORS protects reading, not sending");
+        Check(await CResult("wrong") == "err", "cors: a grant for a different origin rejects");
+        Check(await CResult("redirToA") == "ok:200:a-data", "cors: a redirect chain ending same-origin resolves (only the final response is evaluated)");
+        Check(await CResult("crossSet") == "ok:200:set" && await CResult("starAgain") == "ok:200:b-star", "cors: the cross-origin cookie-setting fetch itself resolves under its grant");
+        var starRequests = corsB.Requests.Where(r => r.Path == "/star").ToList();
+        Check(starRequests.Count == 2 && starRequests.All(r => r.Cookie is null),
+            "cors: cross-origin requests never carry cookies — the cross-origin Set-Cookie was not stored either");
+        Check(starRequests.All(r => r.Origin == aOrigin), "cors: cross-origin requests carry the serialized Origin header");
+        Check(corsA.Requests.Any(r => r.Path == "/data" && r.Origin is null), "cors: same-origin requests carry no Origin header in this slice");
+        Check(await CResult("post") == "err:TypeError", "cors: a non-GET fetch option rejects instead of being silently ignored (fail closed)");
+        Check(await CResult("hdr") == "err:TypeError", "cors: author headers in fetch options reject (fail closed)");
+        Console.WriteLine("Browser CORS checks passed");
+    }
+    else Console.WriteLine("Browser CORS integration skipped (JavaScriptCore unavailable)");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -1411,8 +1532,8 @@ static bool Throws<T>(Action action) where T : Exception
 }
 
 /// <summary>A one-request-per-connection loopback HTTP responder on
-/// an ephemeral port, scripted by path. Records every request's path
-/// and Cookie header. The Gated response waits for ReleaseGate.</summary>
+/// an ephemeral port, scripted by path. Records every request's path,
+/// Cookie and Origin headers. The Gated response waits for ReleaseGate.</summary>
 sealed class MiniHttpServer : IDisposable
 {
     public static readonly (int Status, string Headers, string Body) Gated = (-1, "", "");
@@ -1420,7 +1541,7 @@ sealed class MiniHttpServer : IDisposable
     private readonly Func<string, (int Status, string Headers, string Body)> responder;
     private readonly CancellationTokenSource stop = new();
     private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly List<(string Path, string? Cookie)> requests = new();
+    private readonly List<(string Path, string? Cookie, string? Origin)> requests = new();
     private string? rootHtml;
 
     public MiniHttpServer(Func<string, (int Status, string Headers, string Body)> responder)
@@ -1433,7 +1554,7 @@ sealed class MiniHttpServer : IDisposable
     }
 
     public int Port { get; }
-    public List<(string Path, string? Cookie)> Requests { get { lock (requests) return new(requests); } }
+    public List<(string Path, string? Cookie, string? Origin)> Requests { get { lock (requests) return new(requests); } }
     public void SetRoot(string html) => rootHtml = html;
     public void ReleaseGate() => gate.TrySetResult();
 
@@ -1455,22 +1576,38 @@ sealed class MiniHttpServer : IDisposable
             try
             {
                 var stream = client.GetStream();
+                // A peer that opens with something that is not HTTP
+                // (a TLS ClientHello) sends a few hundred bytes then
+                // waits for a reply that is not HTTP either: bound
+                // the header read so the fixture closes instead of
+                // deadlocking both sides.
+                using var headerTimeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                headerTimeout.CancelAfter(TimeSpan.FromSeconds(5));
                 var headerBytes = new List<byte>();
                 var one = new byte[1];
                 while (headerBytes.Count < 16384)
                 {
-                    if (await stream.ReadAsync(one, stop.Token) == 0) return;
+                    if (await stream.ReadAsync(one, headerTimeout.Token) == 0) return;
                     headerBytes.Add(one[0]);
                     int n = headerBytes.Count;
                     if (n >= 4 && headerBytes[n - 4] == '\r' && headerBytes[n - 3] == '\n' && headerBytes[n - 2] == '\r' && headerBytes[n - 1] == '\n') break;
                 }
                 var text = Encoding.ASCII.GetString(headerBytes.ToArray());
                 var lines = text.Split("\r\n");
+                // Not an HTTP request line (a TLS ClientHello from
+                // an https-to-http probe looks like this): close, so
+                // the peer's handshake fails fast instead of both
+                // sides waiting on each other forever.
+                if (!lines[0].StartsWith("GET ") && !lines[0].StartsWith("POST ") && !lines[0].StartsWith("HEAD ")) return;
                 var path = lines[0].Split(' ')[1].Split('?')[0];
                 string? cookie = null;
+                string? origin = null;
                 foreach (var line in lines)
+                {
                     if (line.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)) cookie = line[7..].Trim();
-                lock (requests) requests.Add((path, cookie));
+                    if (line.StartsWith("Origin:", StringComparison.OrdinalIgnoreCase)) origin = line[7..].Trim();
+                }
+                lock (requests) requests.Add((path, cookie, origin));
                 var (status, headers, body) = path == "/" && rootHtml is not null ? (200, "Content-Type: text/html", rootHtml) : responder(path);
                 if (status == Gated.Status) { await gate.Task.WaitAsync(stop.Token); (status, headers, body) = (200, "Content-Type: text/plain", "late"); }
                 var bodyBytes = Encoding.UTF8.GetBytes(body);
@@ -1822,6 +1959,16 @@ sealed class FakeParser : IHtmlByteParser
 sealed class FetchStubFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("hello fetch")));
+    }
+
+    /// <summary>Script fetch: the same canned response, with no
+    /// header set — a cross-origin result therefore carries no
+    /// CORS grant and the bridge blocks it (section 34 exercises
+    /// the real transport's grants).</summary>
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
     {
         check(uri);
         return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("hello fetch")));
