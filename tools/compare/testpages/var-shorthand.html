@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; font-family: Arial; font-size: 16px; }
+  .case { width: 300px; outline: 1px solid #999; margin-bottom: 10px; }
+  :root { --f: italic bold 20px/1.5 serif; --b: 3px dashed red; --bg: blue; --w: bold; --gap: 6px; }
+  #v1 { font: var(--f); }
+  #v2 { border: var(--b); height: 20px; }
+  #v3 { background: var(--bg); height: 20px; }
+  #v4 { font: var(--w) 18px serif; }
+  #v5 { font: var(--nope); }
+  #v6 { --f2: 22px monospace; font: var(--f2); font-size: 9px; }
+  #v7 { margin: var(--gap) 0; height: 10px; }
+  #v8 { font: var(--late, 12px monospace); }
+</style></head>
+<body>
+<div class="case" id="v1">Big serif</div>
+<div class="case" id="v2"></div>
+<div class="case" id="v3"></div>
+<div class="case" id="v4">Partial var</div>
+<div class="case" id="v5">Unset inherits</div>
+<div class="case" id="v6">Longhand wins</div>
+<div class="case" id="v7"></div>
+<div class="case" id="v8">Fallback font</div>
+</body></html>

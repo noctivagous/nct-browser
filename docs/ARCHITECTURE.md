@@ -764,9 +764,17 @@ ordinary property values are substituted, with nested fallbacks. A
 value that cannot be substituted (an undefined reference without a
 fallback, or a cycle) is invalid at computed-value time: the
 property is unset, leaving the inherited or initial value.
-Substitution happens on longhand values; a shorthand (font,
-background) whose value contains var() is not expanded - recorded
-here rather than hidden.
+Shorthands whose values contain var() follow the
+pending-substitution model: the shorthand cannot be expanded
+until its value is substituted, so at resolution time the
+substituted value is expanded and each longhand component
+applies at the shorthand's own cascade position — it beats a
+longhand winner from a weaker position and loses to a stronger
+one, and a failed substitution unsets the longhands it would
+have set. This covers font, background, border, margin and
+padding (margin and padding now expand into longhand offers for
+literal values too, so shorthand/longhand competition is
+position-correct for all six).
 
 Selectors: the parser now accepts pseudo-classes and
 pseudo-elements instead of dropping the whole selector. Structural
