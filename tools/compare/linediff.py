@@ -75,17 +75,29 @@ LINES_JS = r"""
   };
   window.__nctLineBlocks = [];
   const blocks = [];
+  // A text block is a block-level element (display is not inline) whose
+  // own text — its text nodes plus those of inline descendants, pruning
+  // at nested block-level elements — is non-blank. Inline elements are
+  // never blocks: their words belong to the containing block's lines,
+  // which is how NCT attributes them too.
+  const ownTextNodes = (el) => {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (c.nodeType === 3) out.push(c);
+        else if (c.nodeType === 1 && getComputedStyle(c).display === "inline") walk(c);
+      }
+    };
+    walk(el);
+    return out;
+  };
   for (const el of document.querySelectorAll("body *")) {
-    let hasText = false;
-    for (const n of el.childNodes)
-      if (n.nodeType === 3 && n.textContent.trim()) { hasText = true; break; }
-    if (!hasText) continue;
     const cs = getComputedStyle(el);
-    if (cs.display === "none" || cs.visibility === "hidden") continue;
+    if (cs.display === "none" || cs.display === "inline" || cs.visibility === "hidden") continue;
+    const textNodes = ownTextNodes(el);
+    if (!textNodes.some(n => n.textContent.trim())) continue;
     const words = [];
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
+    for (const node of textNodes) {
       const text = node.textContent;
       // Words, with each CJK character as its own token — the same
       // segmentation NCT's line breaking uses (UAX #14 breaks between

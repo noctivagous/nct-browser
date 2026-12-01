@@ -107,7 +107,8 @@ fragments' placed widths, word-only widths, trailing-space advances
 and resolved faces. Chrome's side word-ranges come from DOM Ranges
 over the live page (CJK characters are single tokens, matching NCT's
 segmentation). Lines inside flex/grid/table items and inline-blocks
-are not recorded yet — blocks that appear only in Chrome are reported
+are not recorded yet; lines inside positioned subtrees are. Blocks
+that appear only in Chrome are reported
 as missing NCT output (see `testpages/flex-text.html`), and blocks
 only in NCT are reported as having no Chrome counterpart, so neither
 side's omissions pass silently.
