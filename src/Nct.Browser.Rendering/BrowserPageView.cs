@@ -1613,9 +1613,52 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (sheet is not null) context.AuthorSheets.Add(sheet);
         }
         foreach (var sheet in context.AuthorSheets) context.StyleDiagnostics.AddRange(sheet.Diagnostics);
+        await CollectFontFacesAsync(context, cancellationToken);
         BrowserDebugLog.Log("style", $"collected {context.AuthorSheets.Count} author sheet(s), {context.AuthorSheets.Sum(sh => sh.Rules.Count)} rule(s), {context.StyleDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.StyleDiagnostics) BrowserDebugLog.Log("style", diagnostic);
         context.StyleRevision++;
+    }
+
+    /// <summary>Fetches and registers the context's @font-face faces.
+    /// Each rule tries its sources in declaration order until one
+    /// downloads (through the same checked fetch as every page
+    /// resource) and decodes as a typeface; the winner registers
+    /// with the font resolver under this context's ownership, so
+    /// measurement and painting pick it up and disposal removes it.
+    /// A rule whose sources all fail is diagnosed once per context.</summary>
+    private async Task CollectFontFacesAsync(PageContext context, CancellationToken cancellationToken)
+    {
+        if (context.Uri is null) return;
+        foreach (var sheet in context.AuthorSheets)
+        {
+            foreach (var face in sheet.FontFaces)
+            {
+                var key = face.Family + "|" + string.Join(",", face.Sources.Select(s => s.Url)) + "|" + face.WeightMin + "-" + face.WeightMax + "|" + face.Style;
+                if (!context.FontFacesFetched.Add(key)) continue;
+                SKTypeface? typeface = null;
+                string? usedUrl = null;
+                string? lastError = null;
+                foreach (var (url, _) in face.Sources)
+                {
+                    try
+                    {
+                        var fetched = await FetchCheckedForContextAsync(context, new Uri(context.Uri, url), cancellationToken);
+                        if (fetched.StatusCode != 200) { lastError = $"HTTP {fetched.StatusCode}"; continue; }
+                        typeface = SKTypeface.FromData(SKData.CreateCopy(fetched.Bytes));
+                        if (typeface is null) { lastError = "the font data did not decode"; continue; }
+                        usedUrl = url;
+                        break;
+                    }
+                    catch (Exception ex) { lastError = ex.Message; }
+                }
+                if (typeface is not null)
+                {
+                    FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface);
+                    BrowserDebugLog.Log("font", $"registered @font-face '{face.Family}' ({face.Style} {face.WeightMin}-{face.WeightMax}) from {usedUrl}");
+                }
+                else context.StyleDiagnostics.Add($"@font-face '{face.Family}': no source could be loaded ({lastError})");
+            }
+        }
     }
 
     // ---- Scripts ----

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -2769,6 +2770,50 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - script-order checks not run");
 
+// ---- 55. @font-face (Slashdot task): the rule is parsed, the font
+// is fetched through the checked resource path, registered under
+// the page context, and matched by family in measurement — text in
+// the registered family measures exactly like the typeface the
+// font was decoded from (here a system font's bytes standing in
+// for a redistributable test font), while an unregistered family
+// falls back. Slashdot's sdicon icon font is the site check.
+// The probe text is "QQ": Arial and Times New Roman coincide on
+// most short strings (Arial kerns Q,j by exactly its Q-advance
+// difference — Chrome-verified), but their Q advances differ.
+if (LexborHtmlParser.IsAvailable && File.Exists(@"C:\Windows\Fonts\arial.ttf") && File.Exists(@"C:\Windows\Fonts\times.ttf"))
+{
+    var fontFetch = new FontFaceFetcher(@"C:\Windows\Fonts\arial.ttf");
+    var f55View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fontFetch), fontFetch, networkGrant);
+    await f55View.NavigateAsync(new Uri("https://fontface.test/"));
+    var f55 = f55View.Relayout(600, 300)!;
+    var ps55 = f55View.Document!.Descendants(f55View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+    double TextWidth55(int i)
+    {
+        var textId = ps55[i].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+        return f55.Fragments.First(f => f.SourceNodeId == textId).BorderBox.Width;
+    }
+    Check(Math.Abs(TextWidth55(0) - TextWidth55(1)) < 0.01, $"font-face: the registered face measures like its source typeface (web {TextWidth55(0)} vs system {TextWidth55(1)})");
+    Check(!f55View.StyleDiagnostics.Any(d => d.Contains("@font-face")), "font-face: no font diagnostics on the happy path");
+    f55View.Dispose();
+    // A second page registering the same family name from different
+    // bytes must measure with ITS font: the first page's registration
+    // died with its context (no registry leakage across pages).
+    var fontFetch2 = new FontFaceFetcher(@"C:\Windows\Fonts\times.ttf");
+    using var f55bView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fontFetch2), fontFetch2, networkGrant);
+    await f55bView.NavigateAsync(new Uri("https://fontface.test/"));
+    var f55b = f55bView.Relayout(600, 300)!;
+    var ps55b = f55bView.Document!.Descendants(f55bView.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+    double TextWidth55b(int i)
+    {
+        var textId = ps55b[i].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+        return f55b.Fragments.First(f => f.SourceNodeId == textId).BorderBox.Width;
+    }
+    Check(Math.Abs(TextWidth55b(0) - TextWidth55b(2)) < 0.01, $"font-face: the second page's registration measures like its own bytes (web {TextWidth55b(0)} vs Times {TextWidth55b(2)})");
+    Check(Math.Abs(TextWidth55b(0) - TextWidth55b(1)) > 0.5, $"font-face: the first page's Arial registration did not leak (web {TextWidth55b(0)} vs Arial {TextWidth55b(1)})");
+    Console.WriteLine("Browser font-face checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable or no system font fixture - font-face checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -2992,6 +3037,31 @@ sealed class ScriptOrderFetcher : PageFetcher
             default:
                 return new(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""));
         }
+    }
+}
+
+/// <summary>Serves the section-55 page (@font-face registering
+/// 'TestFace' from a font URL) and the font itself — a system
+/// font's bytes as the stand-in test font — through the checked
+/// fetch path.</summary>
+sealed class FontFaceFetcher(string fontFile) : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "@font-face { font-family: 'TestFace'; src: url('https://fontface.test/testface.ttf') format('truetype'); }"
+        + "p { font-size: 32px; } .web { font-family: 'TestFace'; } .sys { font-family: Arial; } .tnr { font-family: 'Times New Roman'; }"
+        + "</style></head><body>"
+        + "<p class=\"web\">QQ</p><p class=\"sys\">QQ</p><p class=\"tnr\">QQ</p>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        if (uri.AbsolutePath == "/testface.ttf")
+            return Task.FromResult(new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile)));
+        return Task.FromResult(new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()));
     }
 }
 

@@ -80,6 +80,10 @@ public sealed class PageContext : IDisposable
     // ---- Collected resources (this navigation's own) ----
 
     internal List<CssStylesheet> AuthorSheets { get; } = [];
+    /// <summary>@font-face rules already fetched for this context
+    /// (identity: family + sources + weight range + style), so the
+    /// post-script style re-collection does not refetch them.</summary>
+    internal HashSet<string> FontFacesFetched { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, SKImage> Images { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, (double Width, double Height)> ImageSizes { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, BrowserDocument.Node> SvgRoots { get; } = new(StringComparer.Ordinal);
@@ -198,6 +202,7 @@ public sealed class PageContext : IDisposable
         Cancellation.Cancel();
         JsEngine?.Dispose();
         JsEngine = null;
+        FontResolver.UnregisterWebFonts(this);
         lock (ResourceGate)
         {
             foreach (var image in Images.Values) image.Dispose();
