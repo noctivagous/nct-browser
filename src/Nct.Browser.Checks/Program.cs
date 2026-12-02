@@ -2928,6 +2928,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check((string?)Ev("localStorage.removeItem('long'); var fill = 'x'.repeat(1000000); for (var i = 0; i < 5; i++) localStorage.setItem('fill' + i, fill); 'filled'") == "filled", "storage: five 1M values fit under the quota");
     Check((string?)Ev("try { localStorage.setItem('one-more', 'x'.repeat(300000)); 'no-throw' } catch (e) { e.name }") == "QuotaExceededError", "storage: a setItem past the quota throws QuotaExceededError");
     Check((bool?)Ev("localStorage.getItem('one-more') === null") == true, "storage: the failed setItem stored nothing");
+    Check((string?)Ev("try { localStorage.setItem('fill0', 'y'.repeat(2000000)); 'no-throw' } catch (e) { e.name }") == "QuotaExceededError", "storage: an over-quota overwrite also throws QuotaExceededError");
+    Check((string?)Ev("localStorage.getItem('fill0').length + '|' + localStorage.getItem('fill0')[0] + '|' + localStorage.length + '|' + Object.keys(localStorage).join(',')") == "1000000|x|7|n,named,fill0,fill1,fill2,fill3,fill4", "storage: a rejected write leaves the previous value, the reported length and the key order unchanged");
     Check((string?)Ev("localStorage.clear(); localStorage.length + '|' + (localStorage.getItem('n') === null)") == "0|true", "storage: clear empties the area");
     // Persistence across a restart: a fresh store instance over the
     // same file sees what a previous instance wrote.
