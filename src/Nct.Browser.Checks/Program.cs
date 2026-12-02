@@ -2328,16 +2328,16 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
         using var handoff = new BrowserWorkScheduler(coordinator: new WorkBudgetCoordinator());
         using var cancel = new CancellationTokenSource();
         using var releaseDiscard = new ManualResetEventSlim();
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handoffStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var produce = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var discarding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handle = handoff.Enqueue(new WorkRequest<string>
         {
             Name = "discard handoff", PageKey = pageA, Cancellation = cancel.Token,
-            Run = _ => { started.TrySetResult(); return produce.Task; },
+            Run = _ => { handoffStarted.TrySetResult(); return produce.Task; },
             DiscardResult = _ => { discarding.TrySetResult(); releaseDiscard.Wait(TimeSpan.FromSeconds(10)); },
         });
-        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await handoffStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cancel.Cancel();
         produce.SetResult("payload");
         await discarding.Task.WaitAsync(TimeSpan.FromSeconds(10));
