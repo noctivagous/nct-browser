@@ -2746,6 +2746,29 @@ if (JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: JavaScriptCore unavailable - document-url checks not run");
 
+// ---- 54. Script eligibility + async/defer (Slashdot task): non-JS
+// script types are data and never execute (Slashdot's handlebars
+// templates produced phantom private-name syntax errors); module
+// scripts wait for the module slice; async scripts execute when
+// their fetch completes — ahead of a slow in-order script — while
+// defer scripts keep document order in the post-parse pass.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ordFetch = new ScriptOrderFetcher();
+    using var o54View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ordFetch), ordFetch, networkGrant);
+    var nav54 = o54View.NavigateAsync(new Uri("https://ord.test/"));
+    await ordFetch.ClassicRequested.Task;
+    ordFetch.ReleaseClassic();
+    await ordFetch.SlowAsyncRequested.Task;
+    ordFetch.ReleaseSlowAsync();
+    await nav54;
+    Check(o54View.Evaluate("__order.join(',')") as string == "start,fast-async,slow-classic,inline-after,defer,slow-async",
+        $"script-order: async beats the gated classic, defer keeps order, slow async lands last (got {o54View.Evaluate("__order.join(',')")})");
+    Check(o54View.ScriptDiagnostics.Count == 0, $"script-order: no script on the page is diagnosed (templates and text/plain never execute) — {string.Join(" | ", o54View.ScriptDiagnostics)}");
+    Console.WriteLine("Browser script-order checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - script-order checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -2920,6 +2943,55 @@ sealed class RedirectStubFetcher : PageFetcher
         if (uri.AbsolutePath == "/start")
             return Task.FromResult(new FetchedPage(new Uri("https://docurl.test/landing?from=start"), 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
         return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:other")));
+    }
+}
+
+/// <summary>Serves the section-54 page and its scripts: the classic
+/// script and the slow async script sit behind gates so the test
+/// controls completion order exactly.</summary>
+sealed class ScriptOrderFetcher : PageFetcher
+{
+    private readonly TaskCompletionSource classicGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource slowAsyncGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ClassicRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource SlowAsyncRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void ReleaseClassic() => classicGate.TrySetResult();
+    public void ReleaseSlowAsync() => slowAsyncGate.TrySetResult();
+
+    private const string Html = "<html><head></head><body>"
+        + "<script>window.__order = ['start']</script>"
+        + "<script async src=\"https://ord.test/fast-async.js\"></script>"
+        + "<script src=\"https://ord.test/slow-classic.js\"></script>"
+        + "<script>__order.push('inline-after')</script>"
+        + "<script async src=\"https://ord.test/slow-async.js\"></script>"
+        + "<script type=\"text/x-handlebars-template\">{{#each items}}<li>{{name}}</li>{{/each}}</script>"
+        + "<script type=\"text/plain\">__order.push('plain-ran')</script>"
+        + "<script defer src=\"https://ord.test/defer.js\"></script>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        switch (uri.AbsolutePath)
+        {
+            case "/slow-classic.js":
+                ClassicRequested.TrySetResult();
+                await classicGate.Task;
+                return new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("__order.push('slow-classic')"));
+            case "/slow-async.js":
+                SlowAsyncRequested.TrySetResult();
+                await slowAsyncGate.Task;
+                return new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("__order.push('slow-async')"));
+            case "/fast-async.js":
+                return new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("__order.push('fast-async')"));
+            case "/defer.js":
+                return new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("__order.push('defer')"));
+            default:
+                return new(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""));
+        }
     }
 }
 

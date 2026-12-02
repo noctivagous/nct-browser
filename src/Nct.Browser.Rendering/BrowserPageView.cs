@@ -1621,14 +1621,32 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     // ---- Scripts ----
 
     /// <summary>
-    /// Executes the current page's scripts in document order against the DOM
-    /// bindings: inline script text, and src scripts fetched relative to the
-    /// page URI. defer/async are not honoured in v1 — everything runs after
-    /// parsing, in order. A failing script is diagnosed and the rest still
-    /// run. The run belongs to the context that was current when it started:
+    /// Executes the current page's scripts against the DOM bindings:
+    /// inline script text, and src scripts fetched relative to the
+    /// page URI. Eligibility follows the HTML rules: only classic
+    /// JavaScript types execute — a non-JS type (a template, JSON, an
+    /// import map) is data and is never fed to the parser, and module
+    /// scripts wait for the module slice. Ordering in this
+    /// architecture: everything runs after parsing; in-order scripts
+    /// (classic and defer alike, which is exactly defer's contract)
+    /// execute in document order, while async scripts execute as
+    /// soon as their fetch completes — ahead of later in-order
+    /// scripts when already available, the rest in completion order
+    /// at the end of the pass. (True parser-blocking timing for
+    /// classic scripts is an architecture limit, unchanged.) A
+    /// failing script is diagnosed and the rest still run. The run
+    /// belongs to the context that was current when it started:
     /// if a newer navigation publishes meanwhile, the run's remaining work
     /// and its re-collection are discarded rather than written anywhere.
     /// </summary>
+    private static bool IsExecutableScriptType(BrowserDocument.Node script, out bool isModule)
+    {
+        isModule = false;
+        var type = script.GetAttribute("type")?.Trim();
+        if (string.IsNullOrEmpty(type)) return true;
+        if (string.Equals(type, "module", StringComparison.OrdinalIgnoreCase)) { isModule = true; return false; }
+        return type.ToLowerInvariant() is "text/javascript" or "application/javascript" or "text/ecmascript" or "application/ecmascript" or "text/jscript";
+    }
     public async Task<IReadOnlyList<string>> RunScriptsAsync(CancellationToken cancellationToken = default)
     {
         var diagnostics = new List<string>();
@@ -1655,32 +1673,114 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.Layout is null && ReferenceEquals(current, context))
             Relayout(LastViewportWidth > 0 ? LastViewportWidth : 1024);
         BrowserDebugLog.Log("script", $"running {scripts.Length} script(s) in page context gen={context.Generation}");
+
+        // Executes one fetched/inline source. Returns false when the
+        // run must stop (the page's context was disposed mid-flight).
+        bool ExecuteSource(int idx, string source)
+        {
+            var scriptTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
+            if (string.IsNullOrWhiteSpace(source)) { context.Trace.End(scriptTrace, TraceState.Skipped, "Empty script"); return true; }
+            var executeTrace = context.Trace.Start("Execute", scriptTrace);
+            try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); return true; }
+            catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
+            catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {idx}: the page's script context was disposed (page replaced)"); return false; }
+        }
+
+        // async scripts: fetches start when the element is reached and
+        // the script executes as soon as its fetch completes — before
+        // the next in-order script whenever it is already available,
+        // while an in-order fetch is outstanding (the parser-blocking
+        // window, in this architecture), and in completion order at
+        // the end of the pass.
+        var pendingAsync = new List<Task<(int Index, string Src, string? Source, string? Error)>>();
+        async Task<(int, string, string?, string?)> FetchAsyncScript(int idx, string src)
+        {
+            try { var target = new Uri(context.Uri!, src); return (idx, src, Decode(await FetchCheckedForContextAsync(context, target, cancellationToken)), null); }
+            catch (Exception ex) { return (idx, src, null, ex.Message); }
+        }
+        async Task<bool> DrainAsync(bool waitForAll)
+        {
+            while (pendingAsync.Count > 0)
+            {
+                var completed = pendingAsync.Where(t => t.IsCompleted).ToArray();
+                if (completed.Length == 0)
+                {
+                    if (!waitForAll) return true;
+                    completed = [await Task.WhenAny(pendingAsync)];
+                }
+                foreach (var t in completed) pendingAsync.Remove(t);
+                foreach (var t in completed)
+                {
+                    var (idx, src, source, error) = await t;
+                    if (!ReferenceEquals(current, context)) { diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded"); return false; }
+                    if (error is not null) { diagnostics.Add($"script {idx}: fetch failed ({src}): {error}"); continue; }
+                    if (!ExecuteSource(idx, source!)) return false;
+                }
+            }
+            return true;
+        }
+
+        // The in-order path: fetch (when external), then execute.
+        // While the fetch is outstanding, completed async scripts run
+        // first — a slow classic script does not hold back an async
+        // script that has already arrived.
+        async Task<bool> FetchAndExecuteInOrder(BrowserDocument.Node script, int idx)
+        {
+            string source;
+            if (script.GetAttribute("src") is { Length: > 0 } src)
+            {
+                if (context.Uri is null) { diagnostics.Add($"script {idx}: src not fetched (no base URI): {src}"); return true; }
+                var scriptTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
+                var fetchTrace = context.Trace.Start($"Fetch: {src}", scriptTrace);
+                try
+                {
+                    var target = new Uri(context.Uri, src);
+                    var fetchTask = FetchCheckedForContextAsync(context, target, cancellationToken);
+                    while (!fetchTask.IsCompleted && pendingAsync.Count > 0)
+                    {
+                        var winner = await Task.WhenAny(fetchTask, Task.WhenAny(pendingAsync));
+                        if (winner == fetchTask) break;
+                        if (!await DrainAsync(waitForAll: false)) { context.Trace.End(fetchTrace, TraceState.Cancelled, "page replaced"); context.Trace.End(scriptTrace, TraceState.Cancelled, "page replaced"); return false; }
+                    }
+                    source = Decode(await fetchTask);
+                    context.Trace.End(fetchTrace); context.Trace.End(scriptTrace);
+                }
+                catch (Exception ex) { diagnostics.Add($"script {idx}: fetch failed ({src}): {ex.Message}"); context.Trace.End(fetchTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return true; }
+                if (!ReferenceEquals(current, context))
+                {
+                    diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded");
+                    return false;
+                }
+            }
+            else source = TextOf(script);
+            return ExecuteSource(idx, source);
+        }
+
         int index = 0;
         foreach (var script in scripts)
         {
             index++;
-            var scriptTrace = context.Trace.Start($"Script {index}", context.TraceRoot);
-            string source;
-            if (script.GetAttribute("src") is { Length: > 0 } src)
+            if (!IsExecutableScriptType(script, out var isModule))
             {
-                if (context.Uri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {src}"); context.Trace.End(scriptTrace, TraceState.Failed, diagnostics[^1]); continue; }
-                var fetchTrace = context.Trace.Start($"Fetch: {src}", scriptTrace);
-                try { var target = new Uri(context.Uri, src); source = Decode(await FetchCheckedForContextAsync(context, target, cancellationToken)); context.Trace.End(fetchTrace); }
-                catch (Exception ex) { diagnostics.Add($"script {index}: fetch failed ({src}): {ex.Message}"); context.Trace.End(fetchTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); continue; }
-                if (!ReferenceEquals(current, context))
-                {
-                    diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded");
-                    context.Trace.End(scriptTrace, TraceState.Cancelled, diagnostics[^1]);
-                    return diagnostics;
-                }
+                // Non-JavaScript script elements (templates, JSON,
+                // import maps) are data, never code — browsers do not
+                // execute them, and feeding one to the JS parser
+                // produces phantom syntax errors (Slashdot's two
+                // handlebars templates read as private-name errors).
+                var skipTrace = context.Trace.Start($"Script {index}", context.TraceRoot);
+                context.Trace.End(skipTrace, TraceState.Skipped, isModule ? "module scripts are not executed yet" : $"script type '{script.GetAttribute("type")}' is not JavaScript");
+                continue;
             }
-            else source = TextOf(script);
-            if (string.IsNullOrWhiteSpace(source)) { context.Trace.End(scriptTrace, TraceState.Skipped, "Empty script"); continue; }
-            var executeTrace = context.Trace.Start("Execute", scriptTrace);
-            try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); }
-            catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {index}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {index} threw: {ex.Message}"); }
-            catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {index}: the page's script context was disposed (page replaced)"); return diagnostics; }
+            if (script.GetAttribute("src") is { Length: > 0 } asyncSrc && script.GetAttribute("async") is not null)
+            {
+                if (context.Uri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {asyncSrc}"); continue; }
+                pendingAsync.Add(FetchAsyncScript(index, asyncSrc));
+                continue;
+            }
+            if (!await DrainAsync(waitForAll: false)) return diagnostics;
+            if (!await FetchAndExecuteInOrder(script, index)) return diagnostics;
         }
+        if (!await DrainAsync(waitForAll: true)) return diagnostics;
         if (!ReferenceEquals(current, context))
         {
             diagnostics.Add("page was replaced while scripts ran; results discarded");
