@@ -3161,6 +3161,42 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - URL/Image checks not run");
 
+// ---- 65. SVG files as <img> resources (Tom's Hardware residual):
+// Skia has no SVG codec, so fetched SVGs "did not decode" while
+// inline <svg> painted. The decode path now falls back to
+// rasterizing the file with the inline painter (SvgImageRasterizer):
+// the root's width/height give the intrinsic size; a viewBox-only
+// SVG fits the default object size (300x150) preserving ratio.
+// A genuinely undecodable resource still reports the diagnostic.
+if (LexborHtmlParser.IsAvailable)
+{
+    var svgImgFetch = new SvgImgFetcher();
+    using var svgImgView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), svgImgFetch), svgImgFetch, networkGrant);
+    await svgImgView.NavigateAsync(new Uri("https://svgimg.test/"));
+    for (int i = 0; i < 100 && svgImgView.ImageCount < 2; i++) await Task.Delay(50);
+    Check(svgImgView.ImageCount == 2, $"svg-img: both SVG images land (count {svgImgView.ImageCount})");
+    Check(!svgImgView.ImageDiagnostics.Any(d => d.Contains("did not decode") && (d.Contains("icon.svg") || d.Contains("ratio.svg"))), "svg-img: no did-not-decode diagnostic for the SVG files");
+    Check(svgImgView.ImageDiagnostics.Any(d => d.Contains("did not decode") && d.Contains("bad.png")), "svg-img: a non-SVG undecodable image still reports did-not-decode");
+    svgImgView.Relayout(800, 600);
+    var iconNode = svgImgView.Document!.Descendants(svgImgView.Document.DocumentNode).First(n => n.GetAttribute("src") == "icon.svg");
+    var ratioNode = svgImgView.Document!.Descendants(svgImgView.Document.DocumentNode).First(n => n.GetAttribute("src") == "ratio.svg");
+    var iconBox = svgImgView.Layout!.Fragments.First(f => f.SourceNodeId == iconNode.Id && f.Text is null).BorderBox;
+    var ratioBox = svgImgView.Layout!.Fragments.First(f => f.SourceNodeId == ratioNode.Id && f.Text is null).BorderBox;
+    Check(Math.Abs(iconBox.Width - 40) < 0.6 && Math.Abs(iconBox.Height - 20) < 0.6, $"svg-img: width/height attributes give the intrinsic size (box {iconBox.Width}x{iconBox.Height})");
+    Check(Math.Abs(ratioBox.Width - 150) < 0.6 && Math.Abs(ratioBox.Height - 150) < 0.6, $"svg-img: a viewBox-only SVG fits 300x150 preserving ratio (box {ratioBox.Width}x{ratioBox.Height})");
+    using var svgSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    svgImgView.Paint(svgSurface.Canvas, 800);
+    svgSurface.Canvas.Flush();
+    using var svgSnapshot = svgSurface.Snapshot();
+    using var svgBitmap = SkiaSharp.SKBitmap.FromImage(svgSnapshot);
+    var iconPx = svgBitmap.GetPixel((int)(iconBox.X + 5), (int)(iconBox.Y + 5));
+    var ratioPx = svgBitmap.GetPixel((int)(ratioBox.X + 75), (int)(ratioBox.Y + 75));
+    Check(iconPx.Red > 200 && iconPx.Green < 60 && iconPx.Blue < 60, $"svg-img: the attribute-sized SVG paints its rect (pixel {iconPx})");
+    Check(ratioPx.Green > 200 && ratioPx.Red < 60 && ratioPx.Blue < 60, $"svg-img: the viewBox SVG paints its rect (pixel {ratioPx})");
+    Console.WriteLine("Browser SVG-image checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - SVG-image checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3501,6 +3537,34 @@ sealed class UrlTestFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<html><body>url</body></html>")));
+}
+
+/// <summary>Section 65's fetcher: a page with two SVG-file images
+/// (one attribute-sized, one viewBox-only) and one undecodable
+/// resource.</summary>
+sealed class SvgImgFetcher : PageFetcher
+{
+    private const string Html = "<html><body>"
+        + "<img src=\"icon.svg\">"
+        + "<img src=\"ratio.svg\">"
+        + "<img src=\"bad.png\">"
+        + "</body></html>";
+    private const string IconSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><rect width=\"40\" height=\"20\" fill=\"#ff0000\"/></svg>";
+    private const string RatioSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" fill=\"#00ff00\"/></svg>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/icon.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(IconSvg)),
+            "/ratio.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(RatioSvg)),
+            _ => new FetchedPage(uri, 200, "image/png", null, Encoding.UTF8.GetBytes("this is not an image")),
+        });
+    }
 }
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs

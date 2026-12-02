@@ -557,7 +557,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     {
                         var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
                         SKImage? image;
-                        try { image = SKImage.FromEncodedData(fetched.Bytes); }
+                        try { image = ImageDecoding.Decode(fetched); }
                         catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
                         if (image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); return Task.FromResult<SKImage?>(null); }
                         // A decode that finishes after cancellation
@@ -665,7 +665,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (context.Token.IsCancellationRequested) return;
                 var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
                 SKImage? image;
-                try { image = SKImage.FromEncodedData(fetched.Bytes); }
+                try { image = ImageDecoding.Decode(fetched); }
                 catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
                 if (image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
                 context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}");
