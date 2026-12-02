@@ -27,11 +27,11 @@ This is a target boundary, not a claim that the layers exist today. Build on `Pa
 
 ## 2. Define concurrency-aware contracts
 
-- [ ] Define a work item and lifecycle that represent identity, page generation, urgency, dependencies or explicit unknown dependencies, execution requirement, cancellation and completion/failure. Keep browser semantic decisions in the page work model and components rather than encoding CSS or DOM rules in the generic scheduler.
-- [ ] Define the boundaries among the page work model, bounded scheduler, executors and serialized page owner. Document how UI-affine operations are dispatched and how completion is returned to the owner.
-- [ ] Define resource budgets, including per-page and shared limits, eligibility, bounded queues/backpressure, reprioritization, fairness and starvation prevention. Initial policy and limits should be simple and measurable, not based on assumed page categories.
-- [ ] Specify cancellation before dispatch, while queued, while running and after completion; cooperative cancellation does not guarantee an in-flight operation has stopped. Define error propagation, ownership/disposal of results and shutdown behavior.
-- [ ] Specify generation and input-revision validation immediately before accepting results. Paint, hit testing, controls and accessibility-facing geometry must use a coherent snapshot. Live DOM and JavaScript state must not be concurrently read or mutated by workers without a proven safe contract.
+- [x] Define a work item and lifecycle that represent identity, page generation, urgency, dependencies or explicit unknown dependencies, execution requirement, cancellation and completion/failure. Keep browser semantic decisions in the page work model and components rather than encoding CSS or DOM rules in the generic scheduler.
+- [x] Define the boundaries among the page work model, bounded scheduler, executors and serialized page owner. Document how UI-affine operations are dispatched and how completion is returned to the owner.
+- [x] Define resource budgets, including per-page and shared limits, eligibility, bounded queues/backpressure, reprioritization, fairness and starvation prevention. Initial policy and limits should be simple and measurable, not based on assumed page categories.
+- [x] Specify cancellation before dispatch, while queued, while running and after completion; cooperative cancellation does not guarantee an in-flight operation has stopped. Define error propagation, ownership/disposal of results and shutdown behavior.
+- [x] Specify generation and input-revision validation immediately before accepting results. Paint, hit testing, controls and accessibility-facing geometry must use a coherent snapshot. Live DOM and JavaScript state must not be concurrently read or mutated by workers without a proven safe contract.
 
 ## 3. Implement a minimal bounded scheduler
 
