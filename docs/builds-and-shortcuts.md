@@ -1,0 +1,103 @@
+# Builds, publishes and the desktop shortcuts
+
+How to tell exactly what a running NCT Browser contains, and how
+the two desktop shortcuts on the development rig are kept honest.
+
+## Build provenance is baked in, not looked up
+
+Every build of the App embeds its provenance at build time
+(the `NctGenerateBuildInfo` target in
+`src/Nct.Browser.App/Nct.Browser.App.csproj` generates the
+`BuildInfo` constants into the assembly):
+
+- the browser repo commit the source came from,
+- the layout-engine submodule commit,
+- the build configuration (Debug or Release),
+- the build time (UTC),
+- whether the source tree had uncommitted changes ("dirty").
+
+The running app reads these constants from its own executable —
+never from a git checkout on disk at launch time, which could
+describe completely different source than the binary. The same
+block appears in three places, always identical:
+
+- the **About** panel (toolbar button) in the app,
+- the debug **State** text (Debug window and the debug server's
+  `/state`),
+- the header of the Activity drawer's **copied report**.
+
+The constants include a machine-scannable summary line
+(`NCTBUILD|browser=…|engine=…|config=…|built=…|dirty=…`) that
+publish and check scripts grep out of the built binary to verify
+an executable without launching it.
+
+## The two shortcuts
+
+| Shortcut | Target | What it is |
+|---|---|---|
+| **NCT Browser (Release)** | `C:\dev\nct-browser-stable\Nct.Browser.App.exe` | A published snapshot (`dotnet publish -c Release`), refreshed only by an explicit publish. It changes when someone publishes, never when source changes. |
+| **NCT Browser (Debug)** | `C:\dev\nct-browser\src\Nct.Browser.App\bin\Debug\net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe` | **The last Debug build output — not automatically the latest source.** It contains whatever was built most recently; if nobody has built since a commit landed, it is stale by exactly that much. Its About panel says which commit it was built from. |
+
+**Debug server:** NEITHER shortcut enables it. The debug server
+is opt-in per launch via the `NCT_DEBUG_TOKEN` environment
+variable (token-protected, loopback-only — see
+docs/page-network-access.md and the privilege-boundary notes);
+a shortcut carries no token and no secret. Launch scripts that
+need the server set the variable for that process only.
+
+## Publishing (Release)
+
+`publish-stable.ps1` (in `C:\dev`, source in the workspace's
+`wsl-rig` folder):
+
+1. Reports the source revisions it is about to publish (browser
+   HEAD, engine submodule HEAD, dirty state) and the destination.
+2. **Stops any running NCT Browser first — republishing requires
+   the browser closed**, because the publish overwrites the
+   executable the running instance has open. The script says so
+   when it does it.
+3. Publishes Release into `C:\dev\nct-browser-stable`.
+4. Verifies the published executable: its embedded `NCTBUILD`
+   summary must name the reported revisions and the Release
+   configuration, and a launched instance (started with the
+   debug token set for that process only, from the launch
+   script's existing configuration — never printed) must show
+   the **Activity** button in its toolbar and report the same
+   revision in `/state`.
+
+## Checking for staleness
+
+`check-shortcuts.ps1` (same homes as the publish script) is the
+repeatable check, runnable any time:
+
+- both shortcuts exist and point at the executables in the table
+  above (a shortcut aimed anywhere else is reported as wrong);
+- each target executable exists and carries readable build
+  metadata;
+- the **Release** publish is compared against the repo HEAD:
+  a mismatch is reported as **STALE** (the fix is a publish);
+- the **Debug** output's revision is reported with whether it
+  matches HEAD — lagging is expected between builds and is
+  information, not failure.
+
+## Landing rule — three separate states
+
+Status reports distinguish three states, because they are
+refreshed by three different acts and any one can lag the
+others (the stale Release publish of 2026-12-01 happened
+because only the first two had been refreshed):
+
+1. **Committed and pushed** — the commit is on the remote's
+   main, landing-verified by read-back.
+2. **Built** — a Debug (or Release) build output exists that
+   was compiled from that commit.
+3. **Published to the desktop shortcut** — the executable the
+   shortcut actually launches carries that commit's embedded
+   build metadata, verified in the binary and in the running
+   app's displayed revision (About panel or `/state`).
+
+A commit is not "ready to try" until the state the user will
+actually open — for the desktop, state 3 — has been refreshed
+and verified. A report names which of the three states it has
+established and which it has not; "pushed" alone never implies
+"ready to try".

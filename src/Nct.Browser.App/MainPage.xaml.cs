@@ -170,7 +170,7 @@ public partial class MainPage : ContentPage
     private void RefreshActivity()
     {
         activitySnapshot = view.GetPipelineTrace();
-        activityContents = activitySnapshot?.ToText() ?? "No navigation trace yet.";
+        activityContents = DebugInfo.BuildText() + Environment.NewLine + (activitySnapshot?.ToText() ?? "No navigation trace yet.");
         RenderActivityTree();
     }
 
@@ -210,7 +210,21 @@ public partial class MainPage : ContentPage
     private void OnActivity(object? sender, EventArgs e)
     {
         ActivityDrawer.IsVisible = !ActivityDrawer.IsVisible;
-        if (ActivityDrawer.IsVisible) RefreshActivity();
+        if (ActivityDrawer.IsVisible) { AboutPanel.IsVisible = false; RefreshActivity(); }
+    }
+
+    /// <summary>The About / Build Info panel: this executable's
+    /// baked-in provenance (DebugInfo.BuildText) and its own path,
+    /// so what is running is identifiable from the app itself —
+    /// see docs/builds-and-shortcuts.md.</summary>
+    private void OnAbout(object? sender, EventArgs e)
+    {
+        AboutPanel.IsVisible = !AboutPanel.IsVisible;
+        if (AboutPanel.IsVisible)
+        {
+            ActivityDrawer.IsVisible = false;
+            AboutText.Text = DebugInfo.BuildText() + $"executable: {Environment.ProcessPath}";
+        }
     }
 
     private async void OnCopyActivity(object? sender, EventArgs e)
