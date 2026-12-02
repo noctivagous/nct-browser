@@ -38,6 +38,26 @@ an executable without launching it.
 | **NCT Browser (Release)** | `C:\dev\nct-browser-stable\Nct.Browser.App.exe` | A published snapshot (`dotnet publish -c Release`), refreshed only by an explicit publish. It changes when someone publishes, never when source changes. |
 | **NCT Browser (Debug)** | `C:\dev\nct-browser\src\Nct.Browser.App\bin\Debug\net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe` | **The last Debug build output — not automatically the latest source.** It contains whatever was built most recently; if nobody has built since a commit landed, it is stale by exactly that much. Its About panel says which commit it was built from. |
 
+## Refresh and launch both configurations
+
+1. Identify the intended browser and engine commits and the source checkout.
+   Both scripts below use `C:\dev\nct-browser`, which may be a different
+   checkout from the one being edited. Synchronize deliberately and preserve
+   any uncommitted changes; a commit hash alone cannot identify dirty changes.
+2. Account for any work in running browser windows. Both scripts stop browser
+   processes; the publish script also starts a verification instance.
+3. Run `C:\dev\app-rebuild.ps1` and require `build exit=0` to refresh Debug.
+4. Run `C:\dev\publish-stable.ps1` and require successful verification to
+   refresh Release. A build by itself does not update the published snapshot.
+5. Run `C:\dev\check-shortcuts.ps1`. Check both shortcut targets and compare
+   both embedded browser and engine commits, configurations, and dirty flags
+   against the intended source. Its Release CURRENT result checks browser HEAD
+   only; a stale Debug build is informational and does not cause a failure.
+   Require `dirty=false` when a clean committed build is intended.
+6. Launch the requested shortcut and confirm the running app's About panel or
+   authenticated debug `/state` shows the expected provenance. Report source,
+   Debug build, and Release publish separately.
+
 **Debug server:** NEITHER shortcut enables it. The debug server
 is opt-in per launch via the `NCT_BROWSER_DEBUG_SERVER=1`
 environment variable, with a random token generated at each
