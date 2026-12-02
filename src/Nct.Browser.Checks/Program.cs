@@ -2599,6 +2599,36 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     Console.WriteLine("Browser multi-view bench recorded");
 }
 
+// ---- 50. Indefinite flex main size (Tom's Hardware T01): a column
+// flex container with an auto height has an INDEFINITE main size, so
+// flex-grow has no free space to distribute. Before the fix,
+// ResolveMain handed the grow item an infinite main size; the
+// container's height went infinite and downstream arithmetic turned
+// it into NaN line bounds that wedged paint on tomshardware.com
+// (a column flex promo block with a flex-grow child). The container
+// must size to its items' base sizes (30 + 50 = 80), the following
+// block must stack directly below it, and every fragment must land
+// at finite coordinates.
+if (LexborHtmlParser.IsAvailable)
+{
+    var flexFetch = new FlexColumnFetcher();
+    using var f50View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), flexFetch), flexFetch, networkGrant);
+    await f50View.NavigateAsync(new Uri("https://flexcol.test/"));
+    var f50 = f50View.Relayout(400, 300)!;
+    Check(f50.Fragments.All(f => double.IsFinite(f.BorderBox.X) && double.IsFinite(f.BorderBox.Y) && double.IsFinite(f.BorderBox.Width) && double.IsFinite(f.BorderBox.Height)),
+        "flex-column-indefinite: every fragment lands at finite coordinates");
+    Check(double.IsFinite(f50.ContentHeight), $"flex-column-indefinite: content height is finite ({f50.ContentHeight})");
+    var first50 = f50.Fragments.First(f => f.Text == "first");
+    var second50 = f50.Fragments.First(f => f.Text == "second");
+    var after50 = f50.Fragments.First(f => f.Text == "after");
+    Check(Math.Abs(second50.BorderBox.Y - (first50.BorderBox.Y + 30)) < 0.01,
+        $"flex-column-indefinite: the grow item keeps its 30px base size (second at {second50.BorderBox.Y}, first at {first50.BorderBox.Y})");
+    Check(Math.Abs(after50.BorderBox.Y - (first50.BorderBox.Y + 80)) < 0.01,
+        $"flex-column-indefinite: the container sizes to its items (after at {after50.BorderBox.Y}, first at {first50.BorderBox.Y})");
+    Console.WriteLine("Browser flex-column indefinite-main checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - flex-column indefinite-main check not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -2714,6 +2744,24 @@ sealed class MiniHttpServer : IDisposable
     }
 
     public void Dispose() { stop.Cancel(); listener.Stop(); stop.Dispose(); }
+}
+
+/// <summary>Serves the section-50 fixture: an auto-height column
+/// flex container whose first item grows, over fixed-height items,
+/// followed by a plain block.</summary>
+sealed class FlexColumnFetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + ".col { display: flex; flex-direction: column; }"
+        + ".grow { flex-grow: 1; height: 30px; }"
+        + ".fixed { height: 50px; }"
+        + "</style></head><body>"
+        + "<div class=\"col\"><div class=\"grow\">first</div><div class=\"fixed\">second</div></div>"
+        + "<div>after</div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
