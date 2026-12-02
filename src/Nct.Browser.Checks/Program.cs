@@ -2322,6 +2322,37 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
         discardSched.DrainDisposalsSync();
     }
 
+    // A separate enqueue can flush scheduler completions while a discarded
+    // payload is being disposed. The original handle must remain pending.
+    {
+        using var handoff = new BrowserWorkScheduler(coordinator: new WorkBudgetCoordinator());
+        using var cancel = new CancellationTokenSource();
+        using var releaseDiscard = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var produce = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var discarding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handle = handoff.Enqueue(new WorkRequest<string>
+        {
+            Name = "discard handoff", PageKey = pageA, Cancellation = cancel.Token,
+            Run = _ => { started.TrySetResult(); return produce.Task; },
+            DiscardResult = _ => { discarding.TrySetResult(); releaseDiscard.Wait(TimeSpan.FromSeconds(10)); },
+        });
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancel.Cancel();
+        produce.SetResult("payload");
+        await discarding.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            using var alreadyCancelled = new CancellationTokenSource();
+            alreadyCancelled.Cancel();
+            var other = handoff.Enqueue(new WorkRequest { Name = "flush", PageKey = pageA, Cancellation = alreadyCancelled.Token, Run = _ => Task.CompletedTask });
+            await Swallow(other.Completion);
+            Check(!handle.Completion.IsCompleted, "scheduler discard: concurrent completion flush cannot overtake disposal");
+        }
+        finally { releaseDiscard.Set(); }
+        await Swallow(handle.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
     // M. Stress (lifecycle fix 2): concurrent caller cancels,
     // dependency cascades and enqueue churn across threads, with
     // a watchdog — the registration-disposal deadlock this guards

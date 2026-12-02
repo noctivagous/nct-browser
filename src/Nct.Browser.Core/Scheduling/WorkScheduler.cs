@@ -600,6 +600,10 @@ public sealed class BrowserWorkScheduler : IDisposable
         lock (gate)
         {
             if (item.Settled) return; // cannot happen today; settle is single-path
+            // Cancellation may have acquired the gate after the earlier
+            // check but before settlement. Decide while holding the same
+            // gate used by CancelItem, not from the stale pre-lock reading.
+            if (item.Cts.IsCancellationRequested) cancelled = true;
             var perPage = runningByPage.TryGetValue(item.PageKey, out var counts) ? counts : (Io: 0, Cpu: 0);
             switch (item.Execution)
             {
@@ -625,7 +629,10 @@ public sealed class BrowserWorkScheduler : IDisposable
                 item.Handle.CancelReason ??= disposed ? "shutdown" : "caller";
                 settledCancelled++;
                 trace?.OnWorkEvent(new WorkTraceEvent(item.Handle.Id, item.Handle.Name, item.Handle.Generation, WorkTraceKind.Cancelled, item.Handle.CancelReason));
-                pendingCompletions.Add(item.CancelCompletion);
+                // A produced result must be discarded before this handle
+                // completes. Other threads can flush pendingCompletions
+                // while the discard runs, so keep this completion private.
+                if (!hasDiscard) pendingCompletions.Add(item.CancelCompletion);
                 CascadeDependents(item);
             }
             else if (failure is not null)
@@ -658,6 +665,7 @@ public sealed class BrowserWorkScheduler : IDisposable
             // discard must not fault this fire-and-forget runner.
             try { item.Discard!(discardPayload); }
             catch { /* disposal is best-effort by contract */ }
+            item.CancelCompletion();
         }
         // Release the process-wide slot AFTER the discard (so a
         // completion observer never sees the item settled before
