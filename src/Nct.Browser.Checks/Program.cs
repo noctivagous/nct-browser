@@ -2465,6 +2465,33 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     Console.WriteLine("Browser incremental-admission checks passed");
 }
 
+// ---- 48. Stylesheet fetches through the scheduler: application
+// stays in document order although fetches complete in reverse
+// order (each sheet's response waits for the NEXT sheet's
+// request), and a page with more sheets than the queue bound is
+// collected in full via incremental admission. The winning
+// color identifies the last-applied sheet: document order ends
+// at sheet 12 (#787878); completion order would end at sheet 1.
+{
+    var stylesFetch = new ManyStylesFetcher(12);
+    using var s48View = new BrowserPageView(new BrowserSession(new FakeParser(), stylesFetch), stylesFetch, networkGrant);
+    await s48View.NavigateAsync(new Uri("https://styles.test/"));
+    Check(s48View.AuthorSheetCount == 12, $"styles-scheduler: all twelve sheets collected (count {s48View.AuthorSheetCount})");
+    s48View.Relayout(400, 300);
+    var styledFrag = s48View.Layout!.Fragments.First(f => f.Text == "styled");
+    Check(styledFrag.Color == "#787878", $"styles-scheduler: application kept document order (winning color {styledFrag.Color})");
+
+    var stylesFetch2 = new ManyStylesFetcher(12);
+    using var s48Small = new BrowserPageView(new BrowserSession(new FakeParser(), stylesFetch2), stylesFetch2, networkGrant,
+        workBudget: new WorkBudget(MaxQueuedPerPage: 8));
+    await s48Small.NavigateAsync(new Uri("https://styles.test/"));
+    Check(s48Small.AuthorSheetCount == 12, $"styles-scheduler: all twelve sheets collected under a queue bound of 8 (count {s48Small.AuthorSheetCount})");
+    s48Small.Relayout(400, 300);
+    var styledFrag2 = s48Small.Layout!.Fragments.First(f => f.Text == "styled");
+    Check(styledFrag2.Color == "#787878", $"styles-scheduler: document order also holds under the small bound (winning color {styledFrag2.Color})");
+    Console.WriteLine("Browser stylesheet-scheduler checks passed");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3108,6 +3135,39 @@ internal sealed class NavStubFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+}
+
+/// <summary>Serves one page naming N linked stylesheets over a
+/// paragraph. Sheet i colors the paragraph with gray (i+1)*10
+/// and its response waits until sheet i+1 has been requested, so
+/// fetches complete in reverse document order (section 48).</summary>
+sealed class ManyStylesFetcher : PageFetcher
+{
+    private readonly int count;
+    private readonly TaskCompletionSource[] requested;
+    public ManyStylesFetcher(int count)
+    {
+        this.count = count;
+        requested = Enumerable.Range(0, count).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var lines = string.Join("\n", Enumerable.Range(0, count).Select(i => $"link:s{i}.css")) + "\ntext:styled";
+        return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes(lines)));
+    }
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        var name = uri.Segments[^1]; // s{i}.css
+        var index = int.Parse(name[1..^4]);
+        requested[index].TrySetResult();
+        if (index < count - 1) await requested[index + 1].Task.WaitAsync(cancellationToken);
+        var v = (index + 1) * 10;
+        var css = $"p {{ color: #{v:x2}{v:x2}{v:x2} }}";
+        return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(css));
+    }
 }
 
 /// <summary>Serves one page naming N distinct images, and the

@@ -156,12 +156,14 @@ fetch-delay-bound and both paths sit on the same floor); the
 priority experiment is inconclusive on uncontended fixtures.
 This is scaffolding with hard bounds and visibility, not a
 proven speedup, and it makes no event-loop conformance claim.
-Stylesheet fetches still use their own per-collection
-semaphore and are the recommended next integration, together
-with a contended two-page bench fixture to settle the priority
-experiment; the growing-document discovery gap (no collection
-trigger after the post-script pass) is recorded in the
-evaluation doc.
+Stylesheet fetches joined the scheduler after the lifecycle
+fixes (Checks §48: application stays in document order under
+reverse completion order, and under a queue bound smaller
+than the sheet count); the pre-scheduler semaphore path
+remains under the same `NCT_WORK_SCHEDULER=0` switch. The
+growing-document discovery gap (no collection trigger after
+the post-script pass) is recorded in the evaluation doc as
+open product work.
 
 ## Script scheduling
 

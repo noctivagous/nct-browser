@@ -1523,14 +1523,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.StyleDiagnostics.Clear();
         var document = context.Document;
         if (document is null) return;
-        // Linked sheets are fetched concurrently (bounded at 4), but
+        // Linked sheets are fetched concurrently (bounded), but
         // applied strictly in document order: cascade order must never
         // depend on fetch completion order. Each slot carries its own
         // result or error; the apply loop awaits slots in order.
+        // Scheduler integration (after the lifecycle fixes): fetches
+        // are AsyncIo work items sharing the page's I/O budget with
+        // images; parsing stays on this flow and application stays in
+        // document order. NCT_WORK_SCHEDULER=0 keeps the pre-scheduler
+        // semaphore path, as with images.
         var fetchGate = new SemaphoreSlim(4);
         var slots = new List<Task<(CssStylesheet? Sheet, string? Error)>>();
+        var outstanding = new List<WorkHandle<FetchedPage>>();
 
-        async Task<(CssStylesheet?, string?)> FetchSheetAsync(Uri target, string href)
+        async Task<(CssStylesheet?, string?)> FetchSheetLegacyAsync(Uri target, string href)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             try
@@ -1548,6 +1554,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}"); }
         }
 
+        async Task<(CssStylesheet?, string?)> FetchSheetScheduledAsync(Uri target, string href)
+        {
+            var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
+            var handle = workScheduler.Enqueue(new WorkRequest<FetchedPage>
+            {
+                Name = $"Stylesheet: {target}",
+                PageKey = context,
+                Generation = context.Generation,
+                Execution = WorkExecution.AsyncIo,
+                Cancellation = cancellationToken,
+                Run = token => FetchCheckedForContextAsync(context, target, token),
+            });
+            outstanding.Add(handle);
+            try
+            {
+                var fetched = await handle.Result;
+                var sheet = CssStylesheetParser.Parse(Decode(fetched));
+                context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
+                return (sheet, null);
+            }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}"); }
+        }
+
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
         {
             if (string.Equals(element.Name, "style", StringComparison.OrdinalIgnoreCase))
@@ -1560,7 +1589,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                      && element.GetAttribute("href") is { Length: > 0 } href)
             {
                 if (baseUri is null) { context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
-                slots.Add(FetchSheetAsync(new Uri(baseUri, href), href));
+                var target = new Uri(baseUri, href);
+                if (!WorkSchedulerEnabled) { slots.Add(FetchSheetLegacyAsync(target, href)); continue; }
+                // Incremental admission, as in the image pass: a
+                // page with more sheets than the queue bound is
+                // still collected in full.
+                while (!context.Token.IsCancellationRequested)
+                {
+                    outstanding.RemoveAll(h => h.Completion.IsCompleted);
+                    if (outstanding.Count < AdmissionWindow) break;
+                    await Task.WhenAny(outstanding.Select(h => h.Completion));
+                }
+                if (context.Token.IsCancellationRequested) return;
+                slots.Add(FetchSheetScheduledAsync(target, href));
             }
         }
         foreach (var slot in slots)
