@@ -143,9 +143,11 @@ public static class ModuleTransform
 
         private char PeekAfterWord()
         {
-            var i = pos;
-            while (i < src.Length && char.IsWhiteSpace(src[i])) i++;
-            return i < src.Length ? src[i] : '\0';
+            var saved = pos;
+            SkipTrivia();
+            var result = pos < src.Length ? src[pos] : '\0';
+            pos = saved;
+            return result;
         }
 
         private static bool IsIdentStart(char c) => char.IsLetter(c) || c is '_' or '$';
@@ -180,7 +182,8 @@ public static class ModuleTransform
                 var c = src[pos];
                 if (c == '\\') { pos += 2; continue; }
                 if (c == '`' && nested == 0) { pos++; break; }
-                if (c == '$' && Peek(1) == '{') { nested++; pos += 2; continue; }
+                if (c == '$' && Peek(1) == '{')
+                    throw new ModuleTransformException("template interpolation is not supported by the experimental module transform");
                 if (c == '}' && nested > 0) { nested--; pos++; continue; }
                 if (c is '"' or '\'' && nested > 0) { CopyStringNested(c); continue; }
                 pos++;
@@ -254,7 +257,7 @@ public static class ModuleTransform
             var start = pos;
             while (pos < src.Length && src[pos] != quote)
             {
-                if (src[pos] == '\\') pos++;
+                if (src[pos] == '\\') throw new ModuleTransformException("escaped module specifiers are not supported by the experimental module transform");
                 pos++;
             }
             if (pos >= src.Length) return null;
@@ -415,7 +418,7 @@ public static class ModuleTransform
                         var name = ReadIdentifier() ?? throw new ModuleTransformException("export: expected a declarator name");
                         body.Append(name);
                         exportBindings.Add((name, name));
-                        CopyUntilSemicolon();
+                        CopyUntilSemicolon(rejectTopLevelComma: true);
                         return;
                     }
                     case "function":
@@ -511,7 +514,7 @@ public static class ModuleTransform
         /// terminating ';' at nesting depth 0 (or end of input),
         /// tracking lexical state so semicolons inside strings,
         /// templates, regexes and brackets do not end the copy.</summary>
-        private void CopyUntilSemicolon()
+        private void CopyUntilSemicolon(bool rejectTopLevelComma = false)
         {
             var localDepth = 0;
             var lastKind = 0;
@@ -519,6 +522,8 @@ public static class ModuleTransform
             {
                 var c = src[pos];
                 if (c == ';' && localDepth == 0) { body.Append(c); pos++; canStartStatement = true; lastTokenKind = 0; return; }
+                if (c == ',' && localDepth == 0 && rejectTopLevelComma)
+                    throw new ModuleTransformException("multiple exported declarators are not supported by the experimental module transform");
                 if (char.IsWhiteSpace(c)) { body.Append(c); pos++; continue; }
                 if (c == '/' && Peek(1) == '/') { CopyLineComment(); continue; }
                 if (c == '/' && Peek(1) == '*') { CopyBlockComment(); continue; }
@@ -585,10 +590,20 @@ public static class ModuleTransform
                 if (import.NamespaceName is not null)
                     sb.Append("const ").Append(import.NamespaceName).Append(" = ").Append(dep).Append(";\n");
                 if (import.DefaultName is not null)
+                {
+                    sb.Append("if (!Object.prototype.hasOwnProperty.call(").Append(dep).Append(", \"default\")) throw new SyntaxError(\"Missing default export\");\n");
                     sb.Append("const ").Append(import.DefaultName).Append(" = ").Append(dep).Append(".default;\n");
+                }
                 foreach (var (imported, local) in import.Named)
+                {
+                    sb.Append("if (!Object.prototype.hasOwnProperty.call(").Append(dep).Append(", \"").Append(imported).Append("\")) throw new SyntaxError(\"Missing export: ").Append(imported).Append("\");\n");
                     sb.Append("const ").Append(local).Append(" = ").Append(dep).Append('.').Append(imported).Append(";\n");
+                }
             }
+            foreach (var (depIndex, named, star, _) in reExports)
+                if (!star)
+                    foreach (var (imported, _) in named)
+                        sb.Append("if (!Object.prototype.hasOwnProperty.call({dep:").Append(depIndex).Append("}, \"").Append(imported).Append("\")) throw new SyntaxError(\"Missing export: ").Append(imported).Append("\");\n");
             return sb.ToString();
         }
 

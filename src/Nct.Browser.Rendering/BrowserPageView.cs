@@ -641,7 +641,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         lock (context.ResourceGate) context.FrameDiagnostics.Add($"iframe not loaded (cross-origin frames are outside the pilot): {target}");
                         continue;
                     }
-                    var fetched = await FetchCheckedForContextAsync(context, target, context.Token);
+                    FetchedPage fetched;
+                    using (Nct.Browser.Core.PageFetcher.BeginAddressGate(AddressGateFor(context.Uri)))
+                    {
+                        fetched = await fetcher.FetchCheckedAsync(target, hop =>
+                        {
+                            PageNetworkPolicy.Check(context, hop);
+                            if (!PageOrigin.SameOrigin(baseUri, hop))
+                                throw new UnauthorizedAccessException("Cross-origin iframe redirects are outside the same-origin pilot.");
+                        }, context.Token, cookieInitiator: context.Uri, cookieKind: CookieJar.RequestKind.Subresource);
+                    }
                     var child = new BrowserDocumentSlot().Load(session.Parser, fetched.Bytes, fetched.CharacterSet);
                     var sheets = await CollectChildSheetsAsync(context, child.Document, fetched.FinalUri);
                     if (context.Token.IsCancellationRequested) return;
@@ -2756,10 +2765,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var effectiveHeaders = request.ContentType is { } ct
                         ? [.. request.Headers, new KeyValuePair<string, string>("Content-Type", ct)]
                         : request.Headers;
+                    bool needsPreflight = crossOrigin && !CorsPolicy.IsSimpleRequest(request.Method, effectiveHeaders);
+                    void CheckScriptHop(Uri hop)
+                    {
+                        PageNetworkPolicy.Check(context, hop);
+                        if (request.Mode == "same-origin" && !PageOrigin.SameOrigin(context.Uri, hop))
+                            throw new UnauthorizedAccessException("fetch mode 'same-origin' forbids a cross-origin redirect.");
+                        // Per-hop CORS checks and redirected preflights are not
+                        // implemented. Deny these redirects before sending a
+                        // request rather than carrying an earlier grant forward.
+                        if (!PageOrigin.SameOrigin(target, hop))
+                            throw new UnauthorizedAccessException("Cross-origin fetch redirects are not supported.");
+                        if (needsPreflight && hop != target)
+                            throw new UnauthorizedAccessException("Redirects after CORS preflight are not supported.");
+                    }
                     FetchedPage fetched;
                     using (Nct.Browser.Core.PageFetcher.BeginAddressGate(view.AddressGateFor(context.Uri)))
                     {
-                        if (crossOrigin && !CorsPolicy.IsSimpleRequest(request.Method, effectiveHeaders))
+                        if (needsPreflight)
                         {
                             var nonSafelisted = CorsPolicy.NonSafelistedHeaderNames(effectiveHeaders);
                             var preflight = await view.fetcher.FetchPreflightAsync(target, request.Method, nonSafelisted,
@@ -2787,16 +2810,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                             ? await view.fetcher.FetchForScriptAsync(target,
                                 hop => !PageOrigin.SameOrigin(context.Uri, hop),
                                 serializedOrigin,
-                                uri => PageNetworkPolicy.Check(context, uri), context.Token)
+                                CheckScriptHop, context.Token)
                             : await view.fetcher.FetchForScriptRequestAsync(
                                 new ScriptFetchRequest(target, request.Method, request.Headers, request.Body, request.ContentType, credentials, context.Uri),
                                 hop => !PageOrigin.SameOrigin(context.Uri, hop),
                                 serializedOrigin,
-                                uri => PageNetworkPolicy.Check(context, uri), context.Token);
+                                CheckScriptHop, context.Token);
                     }
                     if (PageOrigin.SameOrigin(context.Uri, fetched.FinalUri))
                     {
-                        view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, fetched.Headers), null);
+                        view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ScriptVisibleHeaders(fetched.Headers)), null);
                         return;
                     }
                     var credentialed = credentials == ScriptCredentials.Include;

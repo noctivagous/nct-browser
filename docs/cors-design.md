@@ -194,3 +194,12 @@ against two loopback origins):
 - Two section-34 assertions that pinned the old fail-closed
   rejection of POST and author-header fetches were updated to the
   new supported behavior in the same change.
+# Redirect restriction in the experimental Fetch implementation
+
+Script fetches currently reject redirects that change origin, and reject all
+redirects after a CORS preflight. The checks run before sending the redirected
+request. This is a conservative limitation until response CORS validation and
+preflight authorization are implemented for each redirect hop. Same-origin
+mode also rejects cross-origin redirects. These restrictions can reject requests
+that a conforming browser would permit.
+

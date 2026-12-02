@@ -2,6 +2,12 @@
 
 ## Objective and boundary
 
+The experimental transform rejects template interpolation, escaped module
+specifiers and multiple exported declarators instead of guessing. It checks
+named and default imports and named re-exports for missing properties, but
+dependencies may already have executed before a missing export is detected;
+this is not equivalent to native module linking. Live bindings remain unsupported.
+
 Add standards-informed JavaScript module support to NCT Browser in independently tested slices. Modules must execute in the page's JavaScript realm and share its document, host bindings, lifecycle and event-loop integration. Keep HTML and web loading semantics in the browser, JavaScript module semantics in a capable runtime, resource policy in the existing network path, and preserve the guideline-based layout kernel.
 
 The [Slashdot/Tom's Hardware investigation](../testref-websites/slashdot.md) recorded module scripts on Tom's Hardware and scoped a source-transform approach. That earlier note is a candidate, not a settled implementation choice: it explicitly lacks live bindings and correct cyclic-module evaluation. Evaluate native runtime integration and alternatives first. A limited transform, if ultimately selected, must be explicitly experimental, parse JavaScript correctly, reject unsupported semantics rather than silently misexecute them, and never be represented as full module support.

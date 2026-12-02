@@ -69,13 +69,13 @@ public sealed class CookieJar
     private void RecordSameSite(Uri uri, string setCookieHeader)
     {
         var mode = ParseSameSite(setCookieHeader);
-        var firstPair = setCookieHeader.Split(';')[0];
-        var eq = firstPair.IndexOf('=');
-        if (eq <= 0) return;
-        var name = firstPair[..eq].Trim();
-        foreach (Cookie cookie in Container.GetCookies(uri))
-            if (cookie.Name == name)
-                lock (sameSiteLock) sameSiteByCookie[(cookie.Name, cookie.Domain, cookie.Path)] = mode;
+        // Parse the stored cookie's complete identity, including a Path that
+        // does not match the response URL. Updating every same-name cookie
+        // would change the policy of unrelated paths or domains.
+        var parsed = new CookieContainer();
+        parsed.SetCookies(uri, setCookieHeader);
+        foreach (Cookie cookie in parsed.GetAllCookies())
+            lock (sameSiteLock) sameSiteByCookie[(cookie.Name, cookie.Domain, cookie.Path)] = mode;
     }
 
     /// <summary>The recorded SameSite mode of a stored cookie

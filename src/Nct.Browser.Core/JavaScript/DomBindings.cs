@@ -999,12 +999,9 @@ internal sealed class DomBindings : IDisposable
             if (filter != IntPtr.Zero && JSValueIsObject(ctx, filter))
             {
                 var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, filter, "length"), out _);
-                if (length > 0)
-                {
-                    reg.AttributeFilter = new HashSet<string>(StringComparer.Ordinal);
-                    for (var i = 0; i < length; i++)
-                        if (ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, filter, (uint)i, out _)) is { } name) reg.AttributeFilter.Add(name);
-                }
+                reg.AttributeFilter = new HashSet<string>(StringComparer.Ordinal);
+                for (var i = 0; i < length; i++)
+                    if (ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, filter, (uint)i, out _)) is { } name) reg.AttributeFilter.Add(name);
             }
             // The spec's implications: oldValue/filter options imply
             // their observation type.

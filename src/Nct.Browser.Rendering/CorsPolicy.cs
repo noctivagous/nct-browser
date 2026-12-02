@@ -27,6 +27,10 @@ public static class CorsPolicy
         "Expires", "Last-Modified", "Pragma",
     };
 
+    public static IReadOnlyList<KeyValuePair<string, string>> ScriptVisibleHeaders(IReadOnlyList<KeyValuePair<string, string>> headers) =>
+        headers.Where(h => !h.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase)
+            && !h.Key.Equals("Set-Cookie2", StringComparison.OrdinalIgnoreCase)).ToList();
+
     /// <summary>Evaluates the final response's CORS grant for a
     /// cross-origin fetch. Blocked when: no
     /// Access-Control-Allow-Origin; more than one DISTINCT value
@@ -77,7 +81,9 @@ public static class CorsPolicy
                 else if (trimmed.Length > 0) exposed.Add(trimmed);
             }
         }
-        return headers.Where(h => exposeAll || exposed.Contains(h.Key)).ToList();
+        // Forbidden response-header names are never exposed to script, even
+        // when the server explicitly exposes them or uses a wildcard.
+        return ScriptVisibleHeaders(headers).Where(h => exposeAll || exposed.Contains(h.Key)).ToList();
     }
 
     private static IEnumerable<string> HeaderValues(IReadOnlyList<KeyValuePair<string, string>> headers, string name) =>
@@ -100,12 +106,15 @@ public static class CorsPolicy
     /// Range header makes the request preflight — the safe side.</summary>
     public static bool IsSafelistedHeader(string name, string value)
     {
-        if (name.Equals("Accept", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase)
+        if (System.Text.Encoding.UTF8.GetByteCount(value) > 128) return false;
+        if (name.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase)
             || name.Equals("Content-Language", StringComparison.OrdinalIgnoreCase))
-            return true;
+            return value.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or ' ' or '*' or ',' or '-' or '.' or ';' or '=');
+        bool hasUnsafeByte = value.Any(c => (c < 0x20 && c != '\t') || c == 0x7f || "\"():<>?@[\\]{}".Contains(c));
+        if (name.Equals("Accept", StringComparison.OrdinalIgnoreCase)) return !hasUnsafeByte;
         if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
         {
+            if (hasUnsafeByte) return false;
             var mediaType = value.Split(';')[0].Trim();
             return SafelistedContentTypes.Contains(mediaType);
         }
@@ -162,7 +171,8 @@ public static class CorsPolicy
         var wildcardHeaders = allowedHeaders.Contains("*") && !credentials;
         foreach (var name in nonSafelistedHeaderNames)
         {
-            if (!wildcardHeaders && !allowedHeaders.Any(h => h.Equals(name, StringComparison.OrdinalIgnoreCase)))
+            if ((!wildcardHeaders || name.Equals("authorization", StringComparison.OrdinalIgnoreCase))
+                && !allowedHeaders.Any(h => h.Equals(name, StringComparison.OrdinalIgnoreCase)))
                 return (false, $"the preflight response does not allow the header {name}");
         }
         return (true, "");
