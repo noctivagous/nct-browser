@@ -2842,6 +2842,32 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - calc checks not run");
 
+// ---- 57. Table fixup (Slashdot task): the exact child isolated
+// from the live page was a whitespace-only text node directly
+// under <table id="bottomadtable"> — box generation kept it (a row
+// group is not a "block-level sibling"), and table layout dropped
+// it with a diagnostic on every layout. CSS 2.1 §17.2.1: such text
+// generates no box, a caption is a caption, and misplaced content
+// (here script-inserted, the form-in-table shape) is wrapped in
+// anonymous row/cell boxes and renders instead of vanishing.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var tableFetch = new TableFixupFetcher();
+    using var t57View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), tableFetch), tableFetch, networkGrant);
+    await t57View.NavigateAsync(new Uri("https://tablefix.test/"));
+    var t57 = t57View.Relayout(600, 400)!;
+    Check(!t57.Diagnostics.Any(d => d.Contains("non-row child")), "table fixup: no table child is skipped");
+    Check(t57.Fragments.Any(f => f.Text == "MisText"), "table fixup: script-inserted misplaced content renders inside the table");
+    var doc57 = t57View.Document!;
+    var form57 = doc57.Descendants(doc57.DocumentNode).First(n => n.GetAttribute("id") == "frm");
+    Check(t57.Fragments.Any(f => f.SourceNodeId == form57.Id), "table fixup: a form inserted into a table keeps its box (form semantics preserved)");
+    var cap57 = t57.Fragments.First(f => f.Text == "CapText");
+    var cell57 = t57.Fragments.First(f => f.Text == "CellText");
+    Check(cap57.BorderBox.Y < cell57.BorderBox.Y, $"table fixup: the caption renders above the rows (caption y {cap57.BorderBox.Y}, cell y {cell57.BorderBox.Y})");
+    Console.WriteLine("Browser table-fixup checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - table-fixup checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3102,6 +3128,28 @@ sealed class CalcFetcher : PageFetcher
         + "#c { font-size: calc(10px + 6px); width: calc((100% - 40px) / 2); }"
         + "</style></head><body>"
         + "<div id=\"a\"></div><div id=\"b\"></div><div id=\"c\">Q</div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section-57 table-fixup page: one table in
+/// the exact Slashdot shape (whitespace text directly under the
+/// table, only a row group beside it) and one with a caption whose
+/// script inserts a misplaced div and a form into the table.</summary>
+sealed class TableFixupFetcher : PageFetcher
+{
+    private const string Html = "<html><body>"
+        + "<table id=\"t1\">\n  <tbody><tr><td>FirstText</td></tr></tbody>\n</table>"
+        + "<table id=\"t2\"><caption>CapText</caption><tbody><tr><td>CellText</td></tr></tbody></table>"
+        + "<script>"
+        + "var d = document.createElement('div'); d.textContent = 'MisText';"
+        + "document.getElementById('t2').appendChild(d);"
+        + "var f = document.createElement('form'); f.id = 'frm';"
+        + "f.appendChild(document.createElement('input'));"
+        + "document.getElementById('t2').appendChild(f);"
+        + "</script>"
         + "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
