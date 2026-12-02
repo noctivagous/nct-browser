@@ -9,6 +9,7 @@ using Nct.Browser.Core.Lexbor;
 using Nct.Browser.Core.Resources;
 using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.Network;
+using Nct.Browser.Core.Scheduling;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
 
@@ -2091,6 +2092,176 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or lexbor unavailable)");
 
+// ---- 43. The bounded work scheduler: budgets, urgency, aging,
+// dependencies, cancellation at each stage, queue bounds,
+// shutdown — all deterministic (manual executor, fake clock,
+// TaskCompletionSource gates; no timing sleeps).
+{
+    static async Task Swallow(Task task) { try { await task; } catch { /* the state assertions carry the meaning */ } }
+    var fakeClock = new FakeClock();
+    var sink = new ListSink();
+    var exec = new ManualWorkExecutor();
+    var pageA = new object();
+    var pageB = new object();
+    using var sched = new BrowserWorkScheduler(
+        new WorkBudget(MaxConcurrentIoPerPage: 1, MaxConcurrentIoTotal: 2, MaxConcurrentCpuPerPage: 1, MaxConcurrentCpuTotal: 2, MaxQueuedPerPage: 2, MaxQueuedTotal: 8),
+        ioExecutor: exec, cpuExecutor: exec, trace: sink, clock: fakeClock);
+    var started = new List<string>();
+    WorkRequest Gated(string name, object page, TaskCompletionSource gate, WorkUrgency urgency = WorkUrgency.Normal,
+        IReadOnlyList<WorkHandle>? deps = null, CancellationToken ct = default) =>
+        new() { Name = name, PageKey = page, Urgency = urgency, DependsOn = deps, Cancellation = ct,
+                Run = async token => { lock (started) started.Add(name); await gate.Task; } };
+
+    // A. Per-page budget + FIFO.
+    var g1 = new TaskCompletionSource(); var g2 = new TaskCompletionSource(); var g3 = new TaskCompletionSource();
+    var h1 = sched.Enqueue(Gated("a1", pageA, g1));
+    var h2 = sched.Enqueue(Gated("a2", pageA, g2));
+    var h3 = sched.Enqueue(Gated("b1", pageB, g3));
+    Check(exec.PendingCount == 2 && h1.State == WorkState.Running && h3.State == WorkState.Running && h2.State == WorkState.Queued,
+        "scheduler: per-page budget admits one per page; the second same-page item queues");
+    exec.RunAll();
+    Check(started.SequenceEqual(new[] { "a1", "b1" }), "scheduler: dispatched work starts in dispatch order");
+    g1.SetResult();
+    await h1.Completion;
+    Check(h1.State == WorkState.Completed && h2.State == WorkState.Running, "scheduler: completing a run admits the queued same-page item");
+    exec.RunAll();
+
+    // B. Urgency outranks arrival order.
+    var g4 = new TaskCompletionSource(); var g5 = new TaskCompletionSource();
+    var hBg = sched.Enqueue(Gated("a-bg", pageA, g4, WorkUrgency.Background));
+    var hUrg = sched.Enqueue(Gated("a-urg", pageA, g5, WorkUrgency.Urgent));
+    Check(hBg.State == WorkState.Queued && hUrg.State == WorkState.Queued, "scheduler: both wait behind the running item");
+    g2.SetResult();
+    await h2.Completion;
+    Check(hUrg.State == WorkState.Running && hBg.State == WorkState.Queued, "scheduler: urgency outranks arrival order");
+    exec.RunAll();
+    g5.SetResult(); await hUrg.Completion;
+    exec.RunAll();
+    Check(hBg.State == WorkState.Running, "scheduler: the background item runs once the slot frees");
+
+    // C. Aging: a Background item that waited a minute ties with
+    // a fresh Normal item and wins on arrival order.
+    var g6 = new TaskCompletionSource(); var g7 = new TaskCompletionSource();
+    var hOld = sched.Enqueue(Gated("a-old", pageA, g6, WorkUrgency.Background));
+    fakeClock.Advance(TimeSpan.FromMinutes(1));
+    var hNew = sched.Enqueue(Gated("a-new", pageA, g7, WorkUrgency.Normal));
+    g4.SetResult(); await hBg.Completion;
+    Check(hOld.State == WorkState.Running && hNew.State == WorkState.Queued, "scheduler: aging lifts a long-waiting background item");
+    exec.RunAll();
+    g6.SetResult(); await hOld.Completion;
+    exec.RunAll();
+    g7.SetResult(); await hNew.Completion;
+    g3.SetResult(); await h3.Completion;
+    await sched.WhenSettled;
+    Check(sched.Snapshot.Queued == 0 && sched.Snapshot.Completed >= 7, "scheduler: WhenSettled completes once everything drains");
+
+    // D. Dependencies: wait for completion; failure cancels.
+    var gA = new TaskCompletionSource(); var gChild = new TaskCompletionSource();
+    var hDep = sched.Enqueue(Gated("dep", pageA, gA));
+    var hChild = sched.Enqueue(Gated("child", pageA, gChild, deps: [hDep]));
+    exec.RunAll();
+    Check(hDep.State == WorkState.Running && hChild.State == WorkState.Queued, "scheduler: a dependent waits for its dependency");
+    var hFail = sched.Enqueue(new WorkRequest { Name = "failer", PageKey = pageB, Run = token => throw new InvalidOperationException("boom") });
+    var hOrphan = sched.Enqueue(Gated("orphan", pageB, new TaskCompletionSource(), deps: [hFail]));
+    exec.RunAll();
+    await Swallow(hFail.Completion);
+    Check(hFail.State == WorkState.Failed && hFail.Error is InvalidOperationException, "scheduler: a throwing item fails with its exception");
+    Check(hOrphan.State == WorkState.Cancelled && hOrphan.CancelReason == "dependency" && !started.Contains("orphan"),
+        "scheduler: a failed dependency cancels its dependent, which never runs");
+    gA.SetResult(); await hDep.Completion;
+    exec.RunAll();
+    Check(hChild.State == WorkState.Running, "scheduler: a completed dependency admits its dependent");
+
+    // E. Cancelling a running item cancels its queued dependent
+    // when it settles.
+    var hChild2 = sched.Enqueue(Gated("child2", pageA, new TaskCompletionSource(), deps: [hChild]));
+    hChild.Cancel();
+    gChild.SetResult();
+    await Swallow(hChild.Completion);
+    Check(hChild.State == WorkState.Cancelled, "scheduler: a running item cancelled mid-flight settles Cancelled");
+    Check(hChild2.State == WorkState.Cancelled && hChild2.CancelReason == "dependency", "scheduler: the cancellation cascades to the dependent");
+
+    // F. Cancellation while queued: the delegate never runs.
+    var gBlock = new TaskCompletionSource();
+    var hBlock = sched.Enqueue(Gated("blocker", pageB, gBlock));
+    exec.RunAll();
+    using var callerCts = new CancellationTokenSource();
+    var hQ = sched.Enqueue(Gated("queued", pageB, new TaskCompletionSource(), ct: callerCts.Token));
+    Check(hQ.State == WorkState.Queued, "scheduler: the item queues behind the blocker");
+    callerCts.Cancel();
+    Check(hQ.State == WorkState.Cancelled && hQ.CancelReason == "caller" && !started.Contains("queued"),
+        "scheduler: cancelling queued work settles it without running it");
+    gBlock.SetResult(); await hBlock.Completion;
+
+    // G. Cancellation while running: signalled cooperatively; a
+    // late success still settles Cancelled.
+    var gRun = new TaskCompletionSource();
+    var tokenSeen = new TaskCompletionSource();
+    var hRun = sched.Enqueue(new WorkRequest { Name = "runner", PageKey = pageB, Run = async token => { token.Register(() => tokenSeen.TrySetResult()); await gRun.Task; } });
+    exec.RunAll();
+    Check(hRun.State == WorkState.Running, "scheduler: the runner is running");
+    hRun.Cancel();
+    Check(tokenSeen.Task.IsCompleted, "scheduler: running work receives the cancellation signal");
+    gRun.SetResult();
+    await Swallow(hRun.Completion);
+    Check(hRun.State == WorkState.Cancelled, "scheduler: a late success after cancellation settles Cancelled");
+
+    // H. Queue bound: rejection settles Cancelled with the
+    // reason, reaches the trace, and the scheduler keeps working.
+    var gFill = new TaskCompletionSource();
+    var hFill = sched.Enqueue(Gated("fill", pageB, gFill));
+    exec.RunAll();
+    var hQ1 = sched.Enqueue(Gated("q1", pageB, new TaskCompletionSource()));
+    var hQ2 = sched.Enqueue(Gated("q2", pageB, new TaskCompletionSource()));
+    var hQ3 = sched.Enqueue(Gated("q3", pageB, new TaskCompletionSource()));
+    Check(hQ1.State == WorkState.Queued && hQ2.State == WorkState.Queued
+        && hQ3.State == WorkState.Cancelled && hQ3.CancelReason == "queue full",
+        "scheduler: enqueueing past the per-page queue bound rejects the item");
+    Check(sink.Events.Any(e => e.Kind == WorkTraceKind.Rejected && e.Name == "q3"), "scheduler: the rejection reaches the trace sink");
+    gFill.SetResult(); await hFill.Completion;
+    exec.RunAll();
+    hQ1.Cancel(); hQ2.Cancel();
+
+    // I. Typed results, and the trace lifecycle of a clean item.
+    var hVal = sched.Enqueue(new WorkRequest<int> { Name = "value", PageKey = pageA, Run = token => Task.FromResult(42) });
+    exec.RunAll();
+    Check(await hVal.Result == 42 && hVal.State == WorkState.Completed, "scheduler: a typed result is delivered");
+    var kinds = sink.Events.Where(e => e.Name == "value").Select(e => e.Kind).ToList();
+    Check(kinds.SequenceEqual(new[] { WorkTraceKind.Queued, WorkTraceKind.Started, WorkTraceKind.Completed }),
+        "scheduler: the trace records the lifecycle in order");
+
+    // The Activity sink: scheduler transitions land in the page
+    // trace as spans the drawer already knows how to draw.
+    using var traceContext = new PageContext(99, new Uri("https://example.test/"));
+    var traceSink = new PipelineTraceWorkSink(traceContext);
+    using var sched3 = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec, trace: traceSink);
+    var gT = new TaskCompletionSource();
+    var hT = sched3.Enqueue(Gated("traced", pageA, gT));
+    exec.RunAll();
+    gT.SetResult(); await hT.Completion;
+    var entries = traceContext.Trace.Snapshot().Entries;
+    Check(entries.Any(e => e.Name == "Work queued: traced" && e.State == TraceState.Completed)
+        && entries.Any(e => e.Name == "Work: traced" && e.State == TraceState.Completed),
+        "scheduler: transitions reach the page trace for the Activity drawer");
+
+    // J. Shutdown: queued work cancels; new work is refused;
+    // running work is signalled and settles Cancelled.
+    using var sched2 = new BrowserWorkScheduler(new WorkBudget(MaxConcurrentIoTotal: 1), ioExecutor: exec, cpuExecutor: exec);
+    var gS = new TaskCompletionSource();
+    var hs1 = sched2.Enqueue(Gated("s1", pageA, gS));
+    var hs2 = sched2.Enqueue(Gated("s2", pageA, new TaskCompletionSource()));
+    exec.RunAll();
+    sched2.Dispose();
+    Check(hs2.State == WorkState.Cancelled && hs2.CancelReason == "shutdown", "scheduler: shutdown cancels queued work");
+    var refused = false;
+    try { sched2.Enqueue(Gated("late", pageA, new TaskCompletionSource())); } catch (ObjectDisposedException) { refused = true; }
+    Check(refused, "scheduler: enqueueing after shutdown is refused");
+    gS.SetResult();
+    await Swallow(hs1.Completion);
+    Check(hs1.State == WorkState.Cancelled, "scheduler: shutdown signals running work, which settles Cancelled");
+    Console.WriteLine("Browser work-scheduler checks passed");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -2727,3 +2898,20 @@ internal sealed class FormScriptFetcher : PageFetcher
             Encoding.UTF8.GetBytes("text:before\nscript:document.querySelector('p').textContent = 'script ran'")));
     }
 }
+
+/// <summary>A manually advanced clock for the scheduler checks:
+/// aging must be testable without waiting.</summary>
+sealed class FakeClock : TimeProvider
+{
+    private DateTimeOffset now = DateTimeOffset.UtcNow;
+    public override DateTimeOffset GetUtcNow() => now;
+    public void Advance(TimeSpan by) => now += by;
+}
+
+/// <summary>Collects scheduler trace events for assertions.</summary>
+sealed class ListSink : IWorkTraceSink
+{
+    public List<WorkTraceEvent> Events { get; } = [];
+    public void OnWorkEvent(WorkTraceEvent e) { lock (Events) Events.Add(e); }
+}
+

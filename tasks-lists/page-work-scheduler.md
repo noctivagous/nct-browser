@@ -35,10 +35,10 @@ This is a target boundary, not a claim that the layers exist today. Build on `Pa
 
 ## 3. Implement a minimal bounded scheduler
 
-- [ ] Implement a small injectable browser-local scheduler/executor contract that can run eligible asynchronous I/O, isolated CPU work and page-owner-dispatched work without a dedicated thread per network request. UI-affine work must use the host dispatcher.
-- [ ] Provide an initial straightforward policy and a deterministic test implementation or controllable executor. Define how dependencies are satisfied or fail, and ensure the scheduler can settle without polling.
-- [ ] Test shared and per-page concurrency limits across multiple page contexts, queue bounds, priority behavior, fairness, errors, cancellation at each stage, shutdown and no work after teardown. Test race conditions deterministically with gates, not timing sleeps.
-- [ ] Instrument queue, running, completion, failure and cancellation states in the existing Activity trace. Bound retained diagnostics and avoid storing secrets or page text unnecessarily.
+- [x] Implement a small injectable browser-local scheduler/executor contract that can run eligible asynchronous I/O, isolated CPU work and page-owner-dispatched work without a dedicated thread per network request. UI-affine work must use the host dispatcher.
+- [x] Provide an initial straightforward policy and a deterministic test implementation or controllable executor. Define how dependencies are satisfied or fail, and ensure the scheduler can settle without polling.
+- [x] Test shared and per-page concurrency limits across multiple page contexts, queue bounds, priority behavior, fairness, errors, cancellation at each stage, shutdown and no work after teardown. Test race conditions deterministically with gates, not timing sleeps.
+- [x] Instrument queue, running, completion, failure and cancellation states in the existing Activity trace. Bound retained diagnostics and avoid storing secrets or page text unnecessarily.
 
 ## 4. Integrate one existing path
 
