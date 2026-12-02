@@ -162,7 +162,7 @@ public class PageFetcher : IResourceFetcher
             if (body is not null)
             {
                 request.Content = new ByteArrayContent(body);
-                if (contentType is not null) request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+                if (contentType is not null) request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
             }
             using var response = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             int status = (int)response.StatusCode;
@@ -219,7 +219,7 @@ public class PageFetcher : IResourceFetcher
             if (body is not null)
             {
                 request.Content = new ByteArrayContent(body);
-                if (contentType is not null) request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+                if (contentType is not null) request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
             }
             using var response = await (cross ? withoutCookies : withCookies).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             int status = (int)response.StatusCode;
@@ -256,7 +256,7 @@ public class PageFetcher : IResourceFetcher
         if (body is not null)
         {
             request.Content = new ByteArrayContent(body);
-            if (contentType is not null) request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+            if (contentType is not null) request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
         }
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
         var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);

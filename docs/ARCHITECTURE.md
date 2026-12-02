@@ -1078,3 +1078,14 @@ and strut-ib.html in tools/compare/testpages; the Google homepage
 comparison stands at 30 within tolerance / 21 mismatched, the
 remainder being control sizing, table column/spacing distribution
 and the header cluster.
+
+Platform proof (controls programme slice 4, 2026-12-01) is
+recorded in docs/accessibility-platform-proof.md: the UIA audit
+found the drawn page surface reaches Windows accessibility as a
+single unnamed pane — no page role, name, value, state, focus or
+group is bridged yet, though the internal control snapshot
+computes all of them; the OS file picker was driven end to end
+and its submission exposed (and Checks §39 now covers) a broken
+multipart Content-Type construction in the fetcher; the IME
+candidate-window session is blocked on the rig having no
+candidate-window IME installed.

@@ -1807,6 +1807,46 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("Browser fieldset checks skipped (JavaScriptCore or lexbor unavailable)");
 
+// ---- 39. Multipart submission through the REAL fetcher: a file
+// control's name and bytes travel in a multipart/form-data body
+// whose Content-Type the HTTP layer accepts. (The fake-fetcher
+// sections cannot see this layer: the header is only constructed
+// inside PageFetcher. Found by slice 4's manual OS-picker proof —
+// every multipart submission failed there with a header-format
+// error while urlencoded forms worked.)
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var upServer = new MiniHttpServer(_ => (200, "Content-Type: text/html", "<p>ok</p>"));
+    using var uView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: networkGrant);
+    upServer.SetRoot($"""
+        <form action="http://127.0.0.1:{upServer.Port}/upload" method="post" enctype="multipart/form-data">
+        <input type="text" name="note" value="hello">
+        <input type="file" id="up" name="upload">
+        </form>
+        """);
+    await uView.NavigateAsync(new Uri($"http://127.0.0.1:{upServer.Port}/"));
+    await uView.RunScriptsAsync();
+    uView.Relayout(800, 600);
+    var uDoc = uView.Document!;
+    var upNode = uDoc.Descendants(uDoc.DocumentNode).First(n => n.GetAttribute("id") == "up");
+    var fileBytes = new byte[] { 0x4E, 0x43, 0x54, 0x00, 0xFF, 0x42 };
+    Check(uView.SetControlFile(upNode.Id, "proof.bin", fileBytes, "application/octet-stream"),
+        "multipart: the host accepts a chosen file for the control");
+    uView.Evaluate("document.querySelector('form').requestSubmit()");
+    if (uView.LastSubmissionTask is { } uSub) await uSub;
+    var upReq = upServer.Requests.LastOrDefault(r => r.Path == "/upload");
+    Check(upReq.Path is not null, "multipart: the submission reached the server");
+    Check(upReq.ContentType is not null && upReq.ContentType.StartsWith("multipart/form-data; boundary=", StringComparison.Ordinal),
+        $"multipart: the Content-Type carries the boundary (got: {upReq.ContentType})");
+    var upBody = upReq.Body is not null ? Encoding.Latin1.GetString(upReq.Body) : "";
+    Check(upBody.Contains("name=\"note\"") && upBody.Contains("hello")
+        && upBody.Contains("filename=\"proof.bin\"")
+        && upBody.Contains(Encoding.Latin1.GetString(fileBytes)),
+        "multipart: the body carries the text field, the file name and the exact file bytes");
+    Console.WriteLine("Browser multipart checks passed");
+}
+else Console.WriteLine("Browser multipart checks skipped (JavaScriptCore or lexbor unavailable)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -1826,7 +1866,7 @@ sealed class MiniHttpServer : IDisposable
     private readonly Func<string, (int Status, string Headers, string Body)> responder;
     private readonly CancellationTokenSource stop = new();
     private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly List<(string Path, string? Cookie, string? Origin)> requests = new();
+    private readonly List<(string Path, string? Cookie, string? Origin, string? ContentType, byte[]? Body)> requests = new();
     private string? rootHtml;
 
     public MiniHttpServer(Func<string, (int Status, string Headers, string Body)> responder)
@@ -1839,7 +1879,7 @@ sealed class MiniHttpServer : IDisposable
     }
 
     public int Port { get; }
-    public List<(string Path, string? Cookie, string? Origin)> Requests { get { lock (requests) return new(requests); } }
+    public List<(string Path, string? Cookie, string? Origin, string? ContentType, byte[]? Body)> Requests { get { lock (requests) return new(requests); } }
     public void SetRoot(string html) => rootHtml = html;
     public void ReleaseGate() => gate.TrySetResult();
 
@@ -1887,12 +1927,29 @@ sealed class MiniHttpServer : IDisposable
                 var path = lines[0].Split(' ')[1].Split('?')[0];
                 string? cookie = null;
                 string? origin = null;
+                string? contentType = null;
+                int contentLength = 0;
                 foreach (var line in lines)
                 {
                     if (line.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)) cookie = line[7..].Trim();
                     if (line.StartsWith("Origin:", StringComparison.OrdinalIgnoreCase)) origin = line[7..].Trim();
+                    if (line.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase)) contentType = line[13..].Trim();
+                    if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) int.TryParse(line[15..].Trim(), out contentLength);
                 }
-                lock (requests) requests.Add((path, cookie, origin));
+                byte[]? requestBody = null;
+                if (contentLength > 0)
+                {
+                    requestBody = new byte[contentLength];
+                    int read = 0;
+                    while (read < contentLength)
+                    {
+                        int n = await stream.ReadAsync(requestBody.AsMemory(read), headerTimeout.Token);
+                        if (n == 0) break;
+                        read += n;
+                    }
+                    if (read < contentLength) requestBody = requestBody[..read];
+                }
+                lock (requests) requests.Add((path, cookie, origin, contentType, requestBody));
                 var (status, headers, body) = path == "/" && rootHtml is not null ? (200, "Content-Type: text/html", rootHtml) : responder(path);
                 if (status == Gated.Status) { await gate.Task.WaitAsync(stop.Token); (status, headers, body) = (200, "Content-Type: text/plain", "late"); }
                 var bodyBytes = Encoding.UTF8.GetBytes(body);
