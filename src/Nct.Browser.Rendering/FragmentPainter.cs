@@ -57,6 +57,10 @@ public static class FragmentPainter
                     fill.Color = bg;
                     canvas.DrawRect(skRect, fill);
                 }
+                // The background image paints above the color, below
+                // the border and content (CSS 2.1 painting order);
+                // only linear gradients are supported in this slice.
+                GradientBackground.TryPaint(canvas, skRect, style?.Get("background-image"));
                 double borderWidth = BorderWidth(style);
                 if (fragment.SourceNodeId is { } imageNodeId && images?.Invoke(imageNodeId) is { } image)
                 {
@@ -670,7 +674,7 @@ public static class FragmentPainter
         if (blob is not null) canvas.DrawText(blob, (float)x, (float)baselineY, paint);
     }
 
-    private static SKColor? ParseColor(string? raw)
+    internal static SKColor? ParseColor(string? raw)
     {
         if (raw is null) return null;
         try

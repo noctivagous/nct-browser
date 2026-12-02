@@ -2953,6 +2953,50 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - storage checks not run");
 
+// ---- 60. linear-gradient backgrounds (Slashdot task): the painter
+// renders the computed background-image's gradient layer over the
+// background color. Verified by sampling painted pixels: direction
+// keywords and angles, explicit stop positions, the shorthand
+// carrying the gradient, and a translucent gradient blending over
+// the background color beneath it.
+if (LexborHtmlParser.IsAvailable)
+{
+    var gradientPage = """
+        <html><head><style>
+        div { width: 200px; height: 100px; }
+        #g1 { background-image: linear-gradient(to bottom, rgb(255,0,0), rgb(0,0,255)); }
+        #g2 { background: linear-gradient(to right, rgb(0,0,0) 25%, rgb(255,255,255) 75%); }
+        #g3 { background-color: rgb(0,255,0); background-image: linear-gradient(to bottom, rgba(255,0,0,0.5), rgba(255,0,0,0.5)); }
+        #g4 { background-image: linear-gradient(90deg, rgb(255,0,0), rgb(0,0,255)); }
+        </style></head><body>
+        <div id="g1"></div><div id="g2"></div><div id="g3"></div><div id="g4"></div>
+        </body></html>
+        """;
+    var gradientFetch = new StorageFetcher();
+    using var gView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gradientFetch), gradientFetch, networkGrant);
+    await gView.LoadBytesAsync(Encoding.UTF8.GetBytes(gradientPage));
+    gView.Relayout(800, 600);
+    using var gSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    gView.Paint(gSurface.Canvas, 800);
+    gSurface.Canvas.Flush();
+    using var gSnapshot = gSurface.Snapshot();
+    using var gBitmap = SkiaSharp.SKBitmap.FromImage(gSnapshot);
+    SkiaSharp.SKColor Px(string id, double dx, double dy)
+    {
+        var node = gView.Document!.Descendants(gView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = gView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return gBitmap.GetPixel((int)(box.X + dx), (int)(box.Y + dy));
+    }
+    bool Near(SkiaSharp.SKColor px, int r, int g, int b) => Math.Abs(px.Red - r) <= 10 && Math.Abs(px.Green - g) <= 10 && Math.Abs(px.Blue - b) <= 10;
+    Check(Near(Px("g1", 100, 3), 255, 0, 0) && Near(Px("g1", 100, 96), 0, 0, 255), "gradient: to bottom runs red at the top to blue at the bottom");
+    Check(Near(Px("g1", 100, 50), 128, 0, 128), "gradient: the midpoint blends the stops");
+    Check(Near(Px("g2", 10, 50), 0, 0, 0) && Near(Px("g2", 100, 50), 128, 128, 128) && Near(Px("g2", 190, 50), 255, 255, 255), "gradient: explicit percentage stops hold, blend and hold (shorthand-carried)");
+    Check(Near(Px("g3", 100, 50), 128, 128, 0), "gradient: a translucent gradient blends over the background color");
+    Check(Near(Px("g4", 3, 50), 255, 0, 0) && Near(Px("g4", 196, 50), 0, 0, 255), "gradient: 90deg runs left to right like 'to right'");
+    Console.WriteLine("Browser gradient checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - gradient checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
