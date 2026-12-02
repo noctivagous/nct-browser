@@ -18,4 +18,52 @@
     <PackageReference Include="Microsoft.Maui.Controls" Version="10.0.0" />
     <PackageReference Include="SkiaSharp.Views.Maui.Controls" Version="3.119.1" />
   </ItemGroup>
+
+  <!-- Build provenance, baked in at build time (docs/builds-and-shortcuts.md).
+       The running app reports what IT was built from — the browser commit,
+       the layout-engine submodule commit, the configuration, the build
+       time and whether the source tree had uncommitted changes — read from
+       constants compiled into this assembly, never from whatever git
+       checkout happens to be on disk when the app launches. The Summary
+       constant's pipe format is deliberately machine-scannable in the
+       built binary, so publish/check scripts can verify an executable's
+       provenance without launching it. Git failures degrade every value
+       to "unknown" rather than failing the build. -->
+  <Target Name="NctGenerateBuildInfo" BeforeTargets="BeforeBuild">
+    <PropertyGroup>
+      <NctRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..'))</NctRepoRoot>
+      <NctBuildInfoFile>$(IntermediateOutputPath)NctBuildInfo.g.cs</NctBuildInfoFile>
+    </PropertyGroup>
+    <Exec Command="git -C &quot;$(NctRepoRoot)&quot; rev-parse HEAD" ConsoleToMSBuild="true" ContinueOnError="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="NctBrowserCommit" />
+    </Exec>
+    <Exec Command="git -C &quot;$(NctRepoRoot)\external\nct-layout-engine&quot; rev-parse HEAD" ConsoleToMSBuild="true" ContinueOnError="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="NctEngineCommit" />
+    </Exec>
+    <Exec Command="git -C &quot;$(NctRepoRoot)&quot; status --porcelain" ConsoleToMSBuild="true" ContinueOnError="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="NctGitStatus" />
+    </Exec>
+    <PropertyGroup>
+      <NctBrowserCommit Condition="'$(NctBrowserCommit)' == ''">unknown</NctBrowserCommit>
+      <NctEngineCommit Condition="'$(NctEngineCommit)' == ''">unknown</NctEngineCommit>
+      <NctSourceDirty Condition="'$(NctGitStatus)' != ''">true</NctSourceDirty>
+      <NctSourceDirty Condition="'$(NctGitStatus)' == ''">false</NctSourceDirty>
+      <NctBuiltUtc>$([System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))</NctBuiltUtc>
+      <NctSummary>NCTBUILD|browser=$(NctBrowserCommit)|engine=$(NctEngineCommit)|config=$(Configuration)|built=$(NctBuiltUtc)|dirty=$(NctSourceDirty)</NctSummary>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="true" Lines="namespace Nct.Browser.App%3B" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="// Generated at build time by the NctGenerateBuildInfo target in Nct.Browser.App.csproj. Do not edit." />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="public static class BuildInfo" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="{" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="    public const string BrowserCommit = &quot;$(NctBrowserCommit)&quot;%3B" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="    public const string EngineCommit = &quot;$(NctEngineCommit)&quot;%3B" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="    public const string Configuration = &quot;$(Configuration)&quot;%3B" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="    public const string BuiltUtc = &quot;$(NctBuiltUtc)&quot;%3B" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="    public const bool SourceDirty = $(NctSourceDirty)%3B" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="    public const string Summary = &quot;$(NctSummary)&quot;%3B" />
+    <WriteLinesToFile File="$(NctBuildInfoFile)" Overwrite="false" Lines="}" />
+    <ItemGroup>
+      <Compile Include="$(NctBuildInfoFile)" />
+    </ItemGroup>
+  </Target>
 </Project>
