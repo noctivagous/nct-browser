@@ -2814,6 +2814,34 @@ if (LexborHtmlParser.IsAvailable && File.Exists(@"C:\Windows\Fonts\arial.ttf") &
 }
 else Console.WriteLine("skip: lexbor unavailable or no system font fixture - font-face checks not run");
 
+// ---- 56. calc() (Slashdot task): typed arithmetic resolves at the
+// used-value boundary — a percentage/length mix for width, a
+// product-plus-length for height, an em sum for a margin, a
+// parenthesised division for a second width, a length sum for
+// font-size — and a type-mixing calc (length + number) is invalid,
+// leaving the property at its automatic value.
+if (LexborHtmlParser.IsAvailable)
+{
+    var calcFetch = new CalcFetcher();
+    using var c56View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), calcFetch), calcFetch, networkGrant);
+    await c56View.NavigateAsync(new Uri("https://calc.test/"));
+    var c56 = c56View.Relayout(600, 400)!;
+    var doc56 = c56View.Document!;
+    Fragment BoxOf56(string id)
+    {
+        var node = doc56.Descendants(doc56.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == id);
+        return c56.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null);
+    }
+    var a56 = BoxOf56("a");
+    Check(Math.Abs(a56.BorderBox.Width - 282) < 0.01 && Math.Abs(a56.BorderBox.Height - 45) < 0.01 && Math.Abs(a56.BorderBox.X - 28) < 0.01, $"calc: width calc(50% - 10px), height calc(20px * 2 + 5px), margin-left calc(1em + 4px) (got {a56.BorderBox})");
+    var b56 = BoxOf56("b");
+    Check(Math.Abs(b56.BorderBox.Width - 584) < 0.01 && Math.Abs(b56.BorderBox.Height - 30) < 0.01, $"calc: width calc(10px + 5) is invalid and stays automatic (got {b56.BorderBox})");
+    var c56Box = BoxOf56("c");
+    Check(Math.Abs(c56Box.BorderBox.Width - 272) < 0.01, $"calc: width calc((100% - 40px) / 2) (got {c56Box.BorderBox})");
+    Console.WriteLine("Browser calc checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - calc checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3063,6 +3091,21 @@ sealed class FontFaceFetcher(string fontFile) : PageFetcher
             return Task.FromResult(new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile)));
         return Task.FromResult(new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()));
     }
+}
+
+/// <summary>Serves the section-56 calc() page.</summary>
+sealed class CalcFetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "#a { width: calc(50% - 10px); height: calc(20px * 2 + 5px); margin-left: calc(1em + 4px); }"
+        + "#b { width: calc(10px + 5); height: 30px; }"
+        + "#c { font-size: calc(10px + 6px); width: calc((100% - 40px) / 2); }"
+        + "</style></head><body>"
+        + "<div id=\"a\"></div><div id=\"b\"></div><div id=\"c\">Q</div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
