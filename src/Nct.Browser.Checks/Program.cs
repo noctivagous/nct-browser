@@ -4139,6 +4139,43 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("85: skipped (no Lexbor/JSC)");
 
+
+// 86: text encoding and Blob (web-platform API programme,
+// slice 4a): TextEncoder/TextDecoder (UTF-8 + Latin1 labels,
+// fatal mode, BOM handling) and Blob construction, slicing and
+// the promise readbacks — including the digest tie-in slice 1
+// had to route around.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var tbFetcher = new ApiFetcher();
+    var tbView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), tbFetcher), tbFetcher, pageCapabilities: networkGrant);
+    await tbView.NavigateAsync(new Uri("https://api.test/"));
+    string TEv(string script) => tbView.Evaluate(script) as string ?? "";
+    bool TB(string script) => TEv(script) == "yes";
+    string TProbe(string expr) => TEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    Check(TB("typeof TextEncoder === 'function' && typeof TextDecoder === 'function' && typeof Blob === 'function' ? 'yes' : 'no'"), "86: the constructors exist as functions");
+    Check(TB("(function(){ var b = new TextEncoder().encode('héllo'); return (b instanceof Uint8Array && b.length === 6 && b[1] === 195 && b[2] === 169 && new TextEncoder().encoding === 'utf-8') ? 'yes' : 'no'; })()"), "86: TextEncoder encodes UTF-8");
+    Check(TB("new TextDecoder().decode(new TextEncoder().encode('héllo')) === 'héllo' ? 'yes' : 'no'"), "86: TextDecoder round-trips UTF-8");
+    Check(TB("new TextDecoder().decode() === '' && new TextDecoder('utf8').encoding === 'utf-8' && new TextDecoder('latin1').encoding === 'iso-8859-1' ? 'yes' : 'no'"), "86: decoder labels normalize");
+    Check(TProbe("new TextDecoder('bogus-label')") == "ERR:RangeError", "86: an unknown encoding label is a RangeError");
+    Check(TProbe("new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xff]))") == "ERR:TypeError", "86: a fatal decoder throws TypeError on invalid bytes");
+    Check(TB("new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 65])) === 'A' && new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array([0xef, 0xbb, 0xbf, 65])) === '\\uFEFFA' ? 'yes' : 'no'"), "86: the BOM is stripped unless ignoreBOM");
+
+    tbView.Evaluate("crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then(ab => { window.__d2 = Array.from(new Uint8Array(ab)).map(b => b.toString(16).padStart(2, '0')).join(''); }, e => { window.__d2 = 'ERR:' + e.name; });");
+    for (int i = 0; i < 50 && TEv("window.__d2 || ''") == ""; i++) { tbView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(TEv("window.__d2 || ''") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "86: subtle.digest over TextEncoder output matches the known vector");
+
+    Check(TB("(function(){ var b = new Blob(['hé', new Uint8Array([108, 108]), 'o'], { type: 'TEXT/PLAIN' }); return (b.size === 6 && b.type === 'text/plain') ? 'yes' : 'no'; })()"), "86: a Blob assembles string and buffer parts; its type normalizes");
+    tbView.Evaluate("window.__blob = new Blob(['hé', new Uint8Array([108, 108]), 'o']); window.__bt = 'pending'; window.__blob.text().then(t => window.__bt = t); window.__blob.arrayBuffer().then(ab => window.__ba = ab.byteLength); window.__blob.slice(1, 3).text().then(t => window.__bs = t);");
+    for (int i = 0; i < 50 && TEv("window.__bt || ''") == "pending"; i++) { tbView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(TEv("window.__bt || ''") == "héllo", "86: Blob.text() resolves with the assembled string");
+    Check(TB("window.__ba === 6 && window.__bs === 'é' ? 'yes' : 'no'"), "86: Blob.arrayBuffer() and slice() agree with the parts");
+    Check(TB("(function(){ var b = new Blob(['ab']); return (new Blob([b, 'c']).size === 3) ? 'yes' : 'no'; })()"), "86: a Blob part contributes its bytes");
+    tbView.Dispose();
+}
+else Console.WriteLine("86: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

@@ -225,6 +225,17 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callHistoryBack = CallHistoryBack;
     private static readonly CallAsFunctionCallback callHistoryForward = CallHistoryForward;
     private static readonly CallAsFunctionCallback callHistoryGo = CallHistoryGo;
+    private static readonly GetPropertyCallback getTextEncoderEncoding = GetTextEncoderEncoding;
+    private static readonly CallAsFunctionCallback callTextEncode = CallTextEncode;
+    private static readonly GetPropertyCallback getTextDecoderEncoding = GetTextDecoderEncoding;
+    private static readonly GetPropertyCallback getTextDecoderFatal = GetTextDecoderFatal;
+    private static readonly GetPropertyCallback getTextDecoderIgnoreBom = GetTextDecoderIgnoreBom;
+    private static readonly CallAsFunctionCallback callTextDecode = CallTextDecode;
+    private static readonly GetPropertyCallback getBlobSize = GetBlobSize;
+    private static readonly GetPropertyCallback getBlobType = GetBlobType;
+    private static readonly CallAsFunctionCallback callBlobText = CallBlobText;
+    private static readonly CallAsFunctionCallback callBlobArrayBuffer = CallBlobArrayBuffer;
+    private static readonly CallAsFunctionCallback callBlobSlice = CallBlobSlice;
     private static readonly GetPropertyCallback getEventPhase = GetEventPhase;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventDetail = GetEventDetail;
@@ -267,6 +278,14 @@ internal sealed class DomBindings : IDisposable
     private IntPtr historyClass;
     private string scrollRestoration = "auto";
     private IntPtr performanceClass;
+    private IntPtr textEncoderClass;
+    private IntPtr textDecoderClass;
+    private IntPtr blobClass;
+
+    private sealed class TextDecoderState { public required System.Text.Encoding Encoding; public bool Fatal; public bool IgnoreBom; }
+    private sealed class TextDecoderHolder(TextDecoderState state, DomBindings bindings) { public TextDecoderState State = state; public DomBindings Bindings = bindings; }
+    private sealed class BlobState { public required byte[] Data; public required string Type; }
+    private sealed class BlobHolder(BlobState state, DomBindings bindings) { public BlobState State = state; public DomBindings Bindings = bindings; }
     private readonly Dictionary<IntPtr, string> interfaceNames = [];
     private IntPtr hasInstanceFunction;
     private IntPtr nodePrototype;
@@ -414,6 +433,7 @@ internal sealed class DomBindings : IDisposable
         var args = new IntPtr[count];
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
         if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
+        if (host.Name == "makeTextDecoder") return bindings.MakeTextDecoderObject(ctx, args, out exception);
         if (host.Name.StartsWith("base64.", StringComparison.Ordinal) || host.Name.StartsWith("perf.", StringComparison.Ordinal) || host.Name.StartsWith("crypto.", StringComparison.Ordinal))
             return bindings.PlatformDispatch(ctx, host.Name, args, out exception);
         return host.Name switch
@@ -431,6 +451,8 @@ internal sealed class DomBindings : IDisposable
             "mutationDeliver" => bindings.DeliverMutations(ctx, host),
             "interfaceHasInstance" => bindings.InterfaceHasInstance(ctx, thisObject, args),
             "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
+            "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
+            "makeBlob" => bindings.MakeBlobObject(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
             "fetch" => bindings.StartFetch(ctx, args),
             "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
@@ -4901,6 +4923,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("crypto", crypto);
 
         InstallInterfaces();
+        InstallTextAndBlob();
     }
 
     private void InstallInterfaces()
@@ -5325,6 +5348,295 @@ internal sealed class DomBindings : IDisposable
     [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "malloc")] private static extern IntPtr CryptoMalloc(nuint size);
     [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "free")] private static extern void CryptoFree(IntPtr ptr);
 
+    // ---- text encoding and Blob (API programme, slice 4a) ------------
+    //
+    // TextEncoder/TextDecoder cover UTF-8 (plus the Latin1 labels
+    // the WHATWG encoding standard maps to windows-1252, decoded
+    // here as ISO-8859-1). Blob parts accept strings, buffer
+    // sources and other Blobs. The constructors are evaluated
+    // functions for the same measured reason as the interfaces
+    // (JSObjectMakeConstructor reports typeof "object").
+
+    private void InstallTextAndBlob()
+    {
+        textEncoderClass = CreateClass("NctTextEncoder",
+            [("encoding", getTextEncoderEncoding, null, 2)],
+            [("encode", callTextEncode, 0)]);
+        textDecoderClass = CreateClass("NctTextDecoder",
+            [("encoding", getTextDecoderEncoding, null, 2), ("fatal", getTextDecoderFatal, null, 2), ("ignoreBOM", getTextDecoderIgnoreBom, null, 2)],
+            [("decode", callTextDecode, 0)]);
+        blobClass = CreateClass("NctBlob",
+            [("size", getBlobSize, null, 2), ("type", getBlobType, null, 2)],
+            [("text", callBlobText, 0), ("arrayBuffer", callBlobArrayBuffer, 0), ("slice", callBlobSlice, 0)]);
+        SetGlobal("__nctMakeTextEncoder", MakeHostFunction("makeTextEncoder"));
+        SetGlobal("__nctMakeTextDecoder", MakeHostFunction("makeTextDecoder"));
+        SetGlobal("__nctMakeBlob", MakeHostFunction("makeBlob"));
+        SetGlobal("TextEncoder", EvaluateFunction("(function TextEncoder() { return __nctMakeTextEncoder(); })"));
+        SetGlobal("TextDecoder", EvaluateFunction("(function TextDecoder(label, options) { return __nctMakeTextDecoder(label, options); })"));
+        SetGlobal("Blob", EvaluateFunction("(function Blob(parts, options) { return __nctMakeBlob(parts, options); })"));
+    }
+
+    private IntPtr MakeTextEncoderObject(IntPtr ctx)
+    {
+        var obj = JSObjectMake(ctx, textEncoderClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        JSValueProtect(ctx, obj);
+        return obj;
+    }
+
+    private IntPtr MakeTextDecoderObject(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var label = args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) ? ToManagedString(ctx, args[0]) : "utf-8";
+        var normalized = label.Trim().ToLowerInvariant();
+        System.Text.Encoding encoding;
+        if (normalized is "utf-8" or "utf8" or "unicode-1-1-utf-8") encoding = new System.Text.UTF8Encoding(false, false);
+        else if (normalized is "iso-8859-1" or "latin1" or "l1" or "us-ascii" or "ascii" or "windows-1252") encoding = System.Text.Encoding.Latin1;
+        else
+        {
+            exception = MakeNamedError("RangeError", $"The encoding label '{label}' is not supported.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var state = new TextDecoderState { Encoding = encoding };
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            state.Fatal = JSValueToBoolean(ctx, GetNamedProp(ctx, args[1], "fatal"));
+            state.IgnoreBom = JSValueToBoolean(ctx, GetNamedProp(ctx, args[1], "ignoreBOM"));
+        }
+        var obj = JSObjectMake(ctx, textDecoderClass, GCHandle.ToIntPtr(GCHandle.Alloc(new TextDecoderHolder(state, this))));
+        JSValueProtect(ctx, obj);
+        return obj;
+    }
+
+    private static TextDecoderState? DecoderOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as TextDecoderHolder)?.State;
+    }
+
+    private static BlobHolder? BlobHolderOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as BlobHolder;
+    }
+
+    private static BlobState? BlobOf(IntPtr ctx, IntPtr obj)
+    {
+        if (!JSValueIsObject(ctx, obj)) return null;
+        return BlobHolderOf(obj)?.State;
+    }
+
+    /// <summary>Reads a BufferSource (typed array, ArrayBuffer, or
+    /// DataView-shaped object) into managed bytes. Lengths come
+    /// from the dedicated ByteLength functions — the BytesPtr
+    /// out-parameters read 0 on this JavaScriptCore build.</summary>
+    private static byte[]? BytesFromBufferSource(IntPtr ctx, IntPtr value)
+    {
+        if (!JSValueIsObject(ctx, value)) return null;
+        var kind = JSValueGetTypedArrayType(ctx, value);
+        IntPtr ptr;
+        nuint length;
+        if (kind == 9)
+        {
+            ptr = JSObjectGetArrayBufferBytesPtr(ctx, value, out _);
+            length = JSObjectGetArrayBufferByteLength(ctx, value);
+        }
+        else if (kind is >= 0 and <= 8 or 11 or 12)
+        {
+            ptr = JSObjectGetTypedArrayBytesPtr(ctx, value, out _);
+            length = JSObjectGetTypedArrayByteLength(ctx, value);
+        }
+        else
+        {
+            var buffer = GetNamedProp(ctx, value, "buffer");
+            if (buffer == IntPtr.Zero || !JSValueIsObject(ctx, buffer)) return null;
+            var basePtr = JSObjectGetArrayBufferBytesPtr(ctx, buffer, out _);
+            if (basePtr == IntPtr.Zero) return null;
+            var offset = (int)JSValueToNumber(ctx, GetNamedProp(ctx, value, "byteOffset"), out _);
+            var len = (int)JSValueToNumber(ctx, GetNamedProp(ctx, value, "byteLength"), out _);
+            ptr = basePtr + offset;
+            length = (nuint)len;
+        }
+        if (ptr == IntPtr.Zero || length > 256 * 1024 * 1024) return null;
+        var bytes = new byte[(int)length];
+        if (bytes.Length > 0) Marshal.Copy(ptr, bytes, 0, bytes.Length);
+        return bytes;
+    }
+
+    private IntPtr MakeUint8Array(IntPtr ctx, byte[] bytes)
+    {
+        var array = JSObjectMakeTypedArray(ctx, 3, (nuint)bytes.Length, out _);
+        if (array == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        var ptr = JSObjectGetTypedArrayBytesPtr(ctx, array, out _);
+        if (ptr != IntPtr.Zero && bytes.Length > 0) Marshal.Copy(bytes, 0, ptr, bytes.Length);
+        JSValueProtect(ctx, array);
+        return array;
+    }
+
+    private IntPtr MakeArrayBufferFromBytes(IntPtr ctx, byte[] bytes)
+    {
+        var buffer = CryptoMalloc((nuint)bytes.Length);
+        if (bytes.Length > 0) Marshal.Copy(bytes, 0, buffer, bytes.Length);
+        return JSObjectMakeArrayBufferWithBytesNoCopy(ctx, buffer, (nuint)bytes.Length, arrayBufferDeallocator, IntPtr.Zero);
+    }
+
+    private IntPtr ResolvedPromise(IntPtr ctx, IntPtr value)
+    {
+        var promiseCtor = GetGlobalProp("Promise");
+        var resolve = GetNamedProp(ctx, promiseCtor, "resolve");
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, value);
+            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private IntPtr MakeBlobObject(IntPtr ctx, IntPtr[] args)
+    {
+        var chunks = new List<byte[]>();
+        if (args.Length >= 1 && JSValueIsObject(ctx, args[0]))
+        {
+            var parts = args[0];
+            var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, parts, "length"), out _);
+            for (int i = 0; i < Math.Min(length, 100000); i++)
+                chunks.Add(BlobPartBytes(ctx, JSObjectGetPropertyAtIndex(ctx, parts, (uint)i, out _)));
+        }
+        var type = "";
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            var raw = ToManagedString(ctx, GetNamedProp(ctx, args[1], "type"));
+            if (raw.All(c => c is >= ' ' and <= '~')) type = raw.ToLowerInvariant();
+        }
+        var total = chunks.Sum(c => c.Length);
+        var data = new byte[total];
+        var at = 0;
+        foreach (var chunk in chunks) { chunk.CopyTo(data, at); at += chunk.Length; }
+        var obj = JSObjectMake(ctx, blobClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BlobHolder(new BlobState { Data = data, Type = type }, this))));
+        JSValueProtect(ctx, obj);
+        return obj;
+    }
+
+    private byte[] BlobPartBytes(IntPtr ctx, IntPtr part)
+    {
+        if (JSValueIsString(ctx, part)) return System.Text.Encoding.UTF8.GetBytes(ToManagedString(ctx, part));
+        if (BlobOf(ctx, part) is { } blob) return blob.Data;
+        return BytesFromBufferSource(ctx, part) ?? System.Text.Encoding.UTF8.GetBytes(ToManagedString(ctx, part));
+    }
+
+    private static IntPtr GetTextEncoderEncoding(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, "utf-8");
+    }
+
+    private static IntPtr CallTextEncode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = BindingsOfObject(thisObject);
+        if (bindings is null) return JSValueMakeUndefined(ctx);
+        var text = count >= 1 ? ToManagedString(ctx, ReadArg(arguments, 0)) : "";
+        return bindings.MakeUint8Array(ctx, System.Text.Encoding.UTF8.GetBytes(text));
+    }
+
+    private static IntPtr GetTextDecoderEncoding(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DecoderOf(obj);
+        return MakeString(ctx, state is null ? "utf-8" : state.Encoding.Equals(System.Text.Encoding.Latin1) ? "iso-8859-1" : "utf-8");
+    }
+
+    private static IntPtr GetTextDecoderFatal(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, DecoderOf(obj)?.Fatal ?? false);
+    }
+
+    private static IntPtr GetTextDecoderIgnoreBom(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, DecoderOf(obj)?.IgnoreBom ?? false);
+    }
+
+    private static IntPtr CallTextDecode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var priv = JSObjectGetPrivate(thisObject);
+        var holder = priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as TextDecoderHolder;
+        var state = holder?.State;
+        if (state is null) return MakeString(ctx, "");
+        var bytes = count >= 1 ? BytesFromBufferSource(ctx, ReadArg(arguments, 0)) ?? [] : [];
+        // The UTF-8 BOM is skipped by hand: Encoding.GetPreamble
+        // returns it only for emit-BOM encoding instances, which
+        // these are not.
+        if (!state.IgnoreBom && state.Encoding.CodePage == 65001 && bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            bytes = bytes.AsSpan(3).ToArray();
+        try
+        {
+            var encoding = state.Fatal
+                ? System.Text.Encoding.GetEncoding(state.Encoding.CodePage, System.Text.EncoderFallback.ExceptionFallback, System.Text.DecoderFallback.ExceptionFallback)
+                : state.Encoding;
+            return MakeString(ctx, encoding.GetString(bytes));
+        }
+        catch (System.Text.DecoderFallbackException)
+        {
+            exception = holder!.Bindings.MakeNamedError("TypeError", "The encoded data was not valid for the decoder's encoding.");
+            return JSValueMakeUndefined(ctx);
+        }
+    }
+
+    private static IntPtr GetBlobSize(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, BlobHolderOf(obj)?.State.Data.Length ?? 0);
+    }
+
+    private static IntPtr GetBlobType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, BlobHolderOf(obj)?.State.Type ?? "");
+    }
+
+    private static IntPtr CallBlobText(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var holder = BlobHolderOf(thisObject);
+        if (holder is null) return JSValueMakeUndefined(ctx);
+        return holder.Bindings.ResolvedPromise(ctx, MakeString(ctx, System.Text.Encoding.UTF8.GetString(holder.State.Data)));
+    }
+
+    private static IntPtr CallBlobArrayBuffer(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var holder = BlobHolderOf(thisObject);
+        if (holder is null) return JSValueMakeUndefined(ctx);
+        return holder.Bindings.ResolvedPromise(ctx, holder.Bindings.MakeArrayBufferFromBytes(ctx, holder.State.Data));
+    }
+
+    private static IntPtr CallBlobSlice(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var holder = BlobHolderOf(thisObject);
+        if (holder is null) return JSValueMakeUndefined(ctx);
+        var bindings = holder.Bindings;
+        var state = holder.State;
+        var size = state.Data.Length;
+        var start = count >= 1 ? (int)JSValueToNumber(ctx, ReadArg(arguments, 0), out _) : 0;
+        var end = count >= 2 && !JSValueIsUndefined(ctx, ReadArg(arguments, 1)) ? (int)JSValueToNumber(ctx, ReadArg(arguments, 1), out _) : size;
+        start = start < 0 ? Math.Max(size + start, 0) : Math.Min(start, size);
+        end = end < 0 ? Math.Max(size + end, 0) : Math.Min(end, size);
+        var span = Math.Max(end - start, 0);
+        var type = "";
+        if (count >= 3)
+        {
+            var raw = ToManagedString(ctx, ReadArg(arguments, 2));
+            if (raw.All(c => c is >= ' ' and <= '~')) type = raw.ToLowerInvariant();
+        }
+        var obj = JSObjectMake(ctx, bindings.blobClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BlobHolder(new BlobState { Data = state.Data.AsSpan(start, span).ToArray(), Type = type }, bindings))));
+        JSValueProtect(ctx, obj);
+        return obj;
+    }
+
     // ---- helpers ----------------------------------------------------------------
 
     private static IntPtr ReadArg(IntPtr arguments, int index) => Marshal.ReadIntPtr(arguments, index * IntPtr.Size);
@@ -5485,6 +5797,7 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetTypedArrayBytesPtr(IntPtr ctx, IntPtr obj, out nuint byteLength);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetArrayBufferBytesPtr(IntPtr ctx, IntPtr obj, out nuint byteLength);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSObjectGetTypedArrayByteLength(IntPtr ctx, IntPtr obj);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeTypedArray(IntPtr ctx, int arrayType, nuint length, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSObjectGetArrayBufferByteLength(IntPtr ctx, IntPtr obj);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArrayBufferWithBytesNoCopy(IntPtr ctx, IntPtr bytes, nuint byteLength, ArrayBufferDeallocator deallocator, IntPtr deallocatorContext);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPrivate(IntPtr obj);

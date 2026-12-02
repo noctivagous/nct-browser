@@ -38,7 +38,7 @@ Before each slice, inspect the current source, pinned engine, working trees, act
 
 - [ ] Audit Fetch, Request, Response, Headers, body consumption, credentials, CORS, redirects and AbortSignal against current code and controlled multi-origin cases. Verify each redirect hop and response exposure.
 - [ ] Add demonstrated XMLHttpRequest behavior with event ordering, abort, response types, credentials and the same network policy boundaries.
-- [ ] Stage Blob, File, FormData, ArrayBuffer and text encoding support needed by requests and responses; specify ownership, limits and conversion rules.
+- [x] Stage Blob, File, FormData, ArrayBuffer and text encoding support needed by requests and responses; specify ownership, limits and conversion rules. — Blob and text encoding landed in slice 4a (below); File and FormData remain staged with XMLHttpRequest in slice 4b.
 - [ ] Preserve private-network checks, origin isolation, cookie policy, resource limits and cancellation across all transports. Test allowed and denied cases without weakening existing gates.
 
 ## 5. Script lifecycle and scheduling
@@ -119,3 +119,14 @@ Implemented:
 Tests: Checks §85 (14 assertions): entry/state basics, SecurityError and DataCloneError by name, replaceState, in-place back/forward/go with popstate state, out-of-range no-op, forward truncation, hashchange on fragment traversal, cross-document append, and cross-document traversal restoring state into the reloaded document (observed through localStorage, which outlives the realm). Full gate after the slice: Checks §§1–85, 859 ok / 0 failed; the App (shell changes) builds clean.
 
 Remaining gaps recorded: no scroll-position restoration (`scrollRestoration` is a stored string only); state is the JSON subset, not full structured clone (no Date/Map/Set/Blob/ArrayBuffer states, no identity preservation); a traversal that crosses several entries reloads the target document directly rather than stepping; `history` traversal initiated while a navigation is building is not queued against it.
+
+## Programme record — slice 4a: TextEncoder/TextDecoder and Blob (2026-12-02)
+
+Implemented in `DomBindings.cs` (constructors are evaluated functions, per the slice-1 finding):
+
+- `TextEncoder` (UTF-8 only, as the standard requires) and `TextDecoder` for the UTF-8 labels and the Latin1 family of labels (decoded as ISO-8859-1; the standard maps them to windows-1252 — the 0x80–0x9F range differs and is recorded as a gap). Unknown labels throw `RangeError` from the constructor; `fatal: true` decoding throws `TypeError` on invalid sequences; the UTF-8 BOM is stripped unless `ignoreBOM` (stripped by hand — .NET's `GetPreamble` only returns it for emit-BOM instances). `decode` accepts typed arrays, ArrayBuffers and DataView-shaped objects; buffer-source lengths come from the dedicated ByteLength functions (slice 1's measured quirk), shared now through one `BytesFromBufferSource` helper.
+- `Blob`: parts accept strings (UTF-8), buffer sources and other Blobs; the type is lowercased and dropped unless printable ASCII. `size`/`type`, `slice` with the standard clamping, and promise `text()`/`arrayBuffer()` readbacks (the arrayBuffer is a real ArrayBuffer over a CRT-owned copy, the digest path's ownership pattern). Blobs are realm objects whose state (bytes + type) lives in their private data — no registry, no cross-realm handles.
+
+Tests: Checks §86 (12 assertions): constructor shapes, UTF-8 round-trip, label normalization, RangeError/TypeError names, BOM both ways, the §83 digest tie-in now written the way a page writes it (`subtle.digest` over `TextEncoder` output, known vector), Blob assembly/type/slice/readbacks, Blob-in-Blob. Full gate after the slice: Checks §§1–86, 871 ok / 0 failed.
+
+Remaining gaps recorded: `TextEncoder.encodeInto` and streaming decode (`{stream: true}`) absent; decoder labels beyond UTF-8/Latin1 absent (no UTF-16); windows-1252's printable range for 0x80–0x9F not reproduced; `File` is not yet distinct from Blob (no name/lastModified); Blob URLs (`URL.createObjectURL`) not yet provided.
