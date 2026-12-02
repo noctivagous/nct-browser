@@ -109,6 +109,50 @@ plan, section 4):
   section 4). Image decode was the one CPU stage inside the old
   publication path; it now runs on the collection workers.
 
+## Page work scheduler
+
+A bounded, browser-local scheduler (`BrowserWorkScheduler` in
+Core's Scheduling namespace; contracts in
+`docs/page-work-contracts.md`, inventory in
+`docs/page-work-inventory.md`) queues resource work under
+per-page and shared budgets: work items carry an opaque page
+key, a generation (tracing only), an urgency, dependencies and
+an execution class (asynchronous I/O, isolated CPU, page-owner
+dispatch). Dispatch is urgency-ordered with FIFO within an
+urgency and one-step-per-minute aging; a failed or cancelled
+dependency cancels its dependents; queue bounds reject rather
+than block; cancellation of running work is cooperative and a
+late success settles Cancelled. Results return to the page
+owner, which validates them exactly as before (token, disposal,
+accept-under-gate) — the scheduler applies nothing and holds
+no browser semantics; the JS task queue is untouched by it.
+
+The pilot routes **image fetch and decode** through it (fetch:
+4 per page / 8 total, replacing the per-pass semaphore; decode:
+2 per page / 4 total, previously unbounded), one scheduler per
+view so the totals span the displayed and building pages.
+Scheduler transitions are forwarded into each context's
+pipeline trace, so the Activity drawer shows queued and running
+work beside the fetch/decode spans. The pre-pilot image path is
+retained behind `NCT_WORK_SCHEDULER=0` as the A/B baseline and
+fallback, and one priority experiment (post-script fetches at
+Background urgency) sits behind
+`NCT_WORK_SCHEDULER_PRIORITY=1`, default off.
+
+Evaluation (`docs/page-work-evaluation.md`, rig bench, 2026-12-02):
+correctness identical to the legacy path on every fixture;
+no performance difference established (the fixtures are
+fetch-delay-bound and both paths sit on the same floor); the
+priority experiment is inconclusive on uncontended fixtures.
+This is scaffolding with hard bounds and visibility, not a
+proven speedup, and it makes no event-loop conformance claim.
+Stylesheet fetches still use their own per-collection
+semaphore and are the recommended next integration, together
+with a contended two-page bench fixture to settle the priority
+experiment; the growing-document discovery gap (no collection
+trigger after the post-script pass) is recorded in the
+evaluation doc.
+
 ## Script scheduling
 
 `IJsEngine` carries a scheduling contract — a documented subset of the

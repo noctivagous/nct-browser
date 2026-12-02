@@ -55,6 +55,6 @@ This is a target boundary, not a claim that the layers exist today. Build on `Pa
 
 ## 6. Completion and handoff
 
-- [ ] Run relevant browser and engine checks, deterministic scheduler tests, progressive-presentation and navigation regressions, and supported Windows rig comparisons. Record exact commands, revisions, results and unavailable checks.
-- [ ] Update the page work model and architecture documentation to describe the actual ownership, scheduling, limits, instrumentation and remaining gaps. Distinguish scaffolding from proven performance improvements and avoid claims of full event-loop conformance.
-- [ ] Recommend the next measured integration. Do not introduce full parallel layout, persistent cross-navigation caching, streaming HTML or a general-purpose `Nct.Platform` scheduler without a separately justified task.
+- [x] Run relevant browser and engine checks, deterministic scheduler tests, progressive-presentation and navigation regressions, and supported Windows rig comparisons. Record exact commands, revisions, results and unavailable checks.
+- [x] Update the page work model and architecture documentation to describe the actual ownership, scheduling, limits, instrumentation and remaining gaps. Distinguish scaffolding from proven performance improvements and avoid claims of full event-loop conformance.
+- [x] Recommend the next measured integration. Do not introduce full parallel layout, persistent cross-navigation caching, streaming HTML or a general-purpose `Nct.Platform` scheduler without a separately justified task.
