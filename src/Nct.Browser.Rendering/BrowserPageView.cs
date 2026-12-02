@@ -727,7 +727,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// canvas, each clipped to and translated into its iframe's
     /// content box. Child images and child canvases are not
     /// collected in the pilot, so their lookups come back empty.</summary>
-    private void PaintChildFrames(SKCanvas canvas, PageContext context)
+    private void PaintChildFrames(SKCanvas canvas, PageContext context, SKRect? visibleRect = null)
     {
         List<ChildFrame> frames;
         lock (context.ResourceGate) frames = context.ChildFrames.Values.ToList();
@@ -735,6 +735,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (frame.Layout is null || frame.Styles is null) continue;
             var rect = frame.ContentRect;
+            if (visibleRect is { } visible && !new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height)).IntersectsWith(visible)) continue;
             canvas.Save();
             canvas.ClipRect(new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height)));
             canvas.Translate((float)rect.X, (float)rect.Y);
@@ -3229,6 +3230,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
     {
+        // Layout reads the live document and styles; scripts mutate
+        // both under the engine gate. Take the same gate so a layout
+        // never enumerates a collection mid-mutation (observed live
+        // on slashdot.org: a paint-time relayout racing the script
+        // stage corrupted a child list and latched the surface).
+        if (current?.JsEngine?.SyncRoot is { } sync)
+        {
+            lock (sync) return RelayoutCore(viewportWidth, viewportHeight);
+        }
+        return RelayoutCore(viewportWidth, viewportHeight);
+    }
+
+    private LayoutResult? RelayoutCore(double viewportWidth, double viewportHeight = 768)
+    {
         var context = current;
         if (context?.Document is not { } document) return null;
         RefreshDisabledStates(context, document);
@@ -3921,9 +3936,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private int firstPaintLoggedGeneration;
 
     /// <summary>Paints at the given viewport width, relayouting first if needed.</summary>
-    public void Paint(SKCanvas canvas, double viewportWidth)
+    public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
+        // Painting walks the document (transform composition, child
+        // frames) as well as the layout snapshot: the same gate as
+        // Relayout, held across the whole paint.
+        if (current?.JsEngine?.SyncRoot is { } sync)
+        {
+            lock (sync) { PaintCore(canvas, viewportWidth, visibleRect); }
+            return;
+        }
+        PaintCore(canvas, viewportWidth, visibleRect);
+    }
+
+    private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
+    {
         if (Relayout(viewportWidth) is { } laidOut && current is { } context && context.Styles is not null)
         {
             var paintTrace = context.Trace.Start("Paint", context.TraceRoot);
@@ -3932,8 +3960,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var selectionRects = context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
                     ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
                 FragmentPainter.Paint(canvas, laidOut, context.Styles, images: ImageLookupFor(context), background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context),
-                    selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null);
-                PaintChildFrames(canvas, context);
+                    selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
+                    cullRect: visibleRect);
+                PaintChildFrames(canvas, context, visibleRect);
                 context.Trace.End(paintTrace);
             }
             catch (Exception ex) { context.Trace.End(paintTrace, TraceState.Failed, ex.Message); throw; }

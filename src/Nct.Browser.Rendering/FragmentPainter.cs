@@ -28,6 +28,14 @@ public static class FragmentPainter
         return data.ToArray();
     }
 
+    /// <summary>True when the style carries a real box-shadow (its paint
+    /// can extend beyond the fragment's border box).</summary>
+    private static bool HasBoxShadow(ComputedStyle? style)
+    {
+        var raw = style?.Get("box-shadow");
+        return raw is not null && raw.Trim().Length > 0 && !raw.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Paints the fragments onto any canvas (a live view surface, or a
     /// bitmap for export). The caller owns clearing and scaling.</summary>
     /// <param name="images">Optional decoded-image lookup by source node id; a
@@ -35,7 +43,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -56,8 +64,26 @@ public static class FragmentPainter
             var rect = fragment.BorderBox;
             if (rect.Width <= 0 || rect.Height <= 0) continue;
             var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
+            SKMatrix matrix = default;
+            bool hasMatrix = transforms is not null && fragment.SourceNodeId is { } transformId0 && transforms.TryGetValue(transformId0, out matrix);
+            // Viewport culling: a fragment whose painted bounds miss the
+            // cull rect contributes nothing there. A fragment carrying a
+            // box-shadow is never culled (its shadow can reach into the
+            // region from a box outside it); a transformed fragment is
+            // tested by its mapped bounds; text is grown for glyph
+            // overhang. Paint order among the survivors is unchanged.
+            if (cullRect is { } cull && !HasBoxShadow(style))
+            {
+                var test = hasMatrix ? matrix.MapRect(skRect) : skRect;
+                if (fragment.Text is not null)
+                {
+                    var grow = (float)Math.Max(2, (fragment.FontSize > 0 ? fragment.FontSize : 16) * 0.3);
+                    test = new SKRect(test.Left - grow, test.Top - 1, test.Right + grow, test.Bottom + 1);
+                }
+                if (!test.IntersectsWith(cull)) continue;
+            }
             bool transformed = false;
-            if (transforms is not null && fragment.SourceNodeId is { } transformId && transforms.TryGetValue(transformId, out var matrix))
+            if (hasMatrix)
             {
                 canvas.Save();
                 canvas.Concat(matrix);

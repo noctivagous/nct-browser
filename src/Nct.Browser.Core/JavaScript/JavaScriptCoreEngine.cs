@@ -141,6 +141,14 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     }
 
     private readonly object gate = new();
+
+    /// <summary>The lock every engine entry point takes while it runs
+    /// page code or touches page state. Hosts that read the same state
+    /// off the engine's thread — layout and painting above all — take
+    /// this lock so a read never enumerates a collection a script is
+    /// mutating. It is a Monitor: re-entrant for code already running
+    /// under it (bindings that trigger layout mid-evaluation).</summary>
+    public object SyncRoot => gate;
     private readonly JsTaskScheduler scheduler = new();
     private IntPtr group;
     private IntPtr context;

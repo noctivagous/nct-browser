@@ -92,3 +92,12 @@ Environment: rig desktop-499qg3d, Windows 11 Pro 10.0.26200, i7-8700 (6c/12t), 1
 - Direct UI-thread occupancy / event-loop latency measurement (§2) — thread ownership is documented and the windowed Responding sampling stands in for it this round.
 - Formal responsiveness targets beyond the measured NVIDIA outcomes, bounded-retry review, and per-page/process limit review (§4).
 - Infinite-script and slow-network fixture breadth, input-latency measurement (§5).
+
+Cross-reference (2026-12-02, scrolling-and-paint milestone): the
+paint path now culls to the visible band and the shell surface is
+viewport-sized, so the "paint-triggered relayout runs on the UI
+thread" residual above now costs a band traversal plus any
+relayout the paint carries; the relayout itself is unchanged.
+Layout and paint also serialize against script execution through
+the engine gate — see scrolling-and-paint-performance.md's
+programme record for the race that forced it and the numbers.

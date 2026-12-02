@@ -23,6 +23,24 @@ public partial class MainPage : ContentPage
     private readonly List<Uri> history = [];
     private int historyIndex = -1;
     private double appliedContentHeight = -1;
+    private double appliedSurfaceHeight = -1;
+
+    /// <summary>The surface is viewport-sized: it covers the visible band
+    /// (or the whole document when the document is shorter). The host grid
+    /// carries the document height so the ScrollView scrolls the full
+    /// extent; the surface sticks to the viewport via TranslationY.</summary>
+    private bool ApplySurfaceHeight()
+    {
+        double viewport = Scroller.Height > 0 ? Scroller.Height : 600;
+        double want = appliedContentHeight > 0 ? Math.Min(viewport, appliedContentHeight) : viewport;
+        if (Math.Abs(want - appliedSurfaceHeight) > 1)
+        {
+            appliedSurfaceHeight = want;
+            Surface.HeightRequest = want;
+            return true;
+        }
+        return false;
+    }
     private bool autoLoaded;
     private bool paintFailed;
     private double lastPaintWidth, lastPaintHeight;
@@ -78,8 +96,8 @@ public partial class MainPage : ContentPage
         // :active): the view hit-tests the position and re-runs the
         // cascade when the hovered or pressed element changes.
         var pointer = new PointerGestureRecognizer();
-        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X, p.Y)) Surface.InvalidateSurface(); };
-        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X, p.Y)) Surface.InvalidateSurface(); };
+        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
+        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
         pointer.PointerReleased += (_, _) => { if (view.PointerReleased()) Surface.InvalidateSurface(); };
         pointer.PointerExited += (_, _) => { if (view.PointerExited()) Surface.InvalidateSurface(); };
         Surface.GestureRecognizers.Add(pointer);
@@ -91,7 +109,8 @@ public partial class MainPage : ContentPage
         ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
-        Scroller.Scrolled += (_, _) => HideImeHost();
+        Scroller.Scrolled += (_, e) => { HideImeHost(); Surface.TranslationY = e.ScrollY; Surface.InvalidateSurface(); };
+        Scroller.SizeChanged += (_, _) => { if (ApplySurfaceHeight()) Surface.InvalidateSurface(); };
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
     }
@@ -434,11 +453,12 @@ public partial class MainPage : ContentPage
         BackButton.IsEnabled = historyIndex > 0;
         ForwardButton.IsEnabled = historyIndex < history.Count - 1;
         appliedContentHeight = -1;
+        appliedSurfaceHeight = -1;
         // Invalidate FIRST and scroll unawaited: ScrollToAsync(0, 0) never
         // completes when the view is already at the origin (observed live —
         // the await parked here, the surface was never invalidated, and
         // navigated pages kept the previous paint / no paint at all).
-        BrowserDebugLog.Log("shell", $"navigation settled; invalidating surface (heightRequest={Surface.HeightRequest})");
+        BrowserDebugLog.Log("shell", $"navigation settled; invalidating surface (hostHeightRequest={SurfaceHost.HeightRequest})");
         Surface.InvalidateSurface();
         _ = Scroller.ScrollToAsync(0, 0, false);
     }
@@ -450,7 +470,19 @@ public partial class MainPage : ContentPage
         {
             lastPaintWidth = e.Info.Width;
             lastPaintHeight = e.Info.Height;
-            view.Paint(e.Surface.Canvas, e.Info.Width);
+            var clipBounds = e.Surface.Canvas.DeviceClipBounds;
+            var paintWatch = System.Diagnostics.Stopwatch.StartNew();
+            // The surface is viewport-sized and stuck to the visible band
+            // (see the Scrolled handler): paint document coordinates by
+            // translating the canvas, and let the painter cull everything
+            // outside the band.
+            float scrollYPx = (float)(Scroller.ScrollY * Density);
+            e.Surface.Canvas.Translate(0, -scrollYPx);
+            var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, e.Info.Width, scrollYPx + e.Info.Height);
+            view.Paint(e.Surface.Canvas, e.Info.Width, visibleRect);
+            paintWatch.Stop();
+            if (paintWatch.ElapsedMilliseconds >= 16)
+                BrowserDebugLog.Log("paint", $"paint took {paintWatch.ElapsedMilliseconds}ms surface {e.Info.Width}x{e.Info.Height} clip {clipBounds.Left:F0},{clipBounds.Top:F0}-{clipBounds.Right:F0},{clipBounds.Bottom:F0}");
             if (view.Layout is { } layout)
             {
                 // The window area around the canvas takes the page's own
@@ -465,7 +497,8 @@ public partial class MainPage : ContentPage
                 if (Math.Abs(heightDips - appliedContentHeight) > 1)
                 {
                     appliedContentHeight = heightDips;
-                    Surface.HeightRequest = heightDips;
+                    SurfaceHost.HeightRequest = heightDips;
+                    ApplySurfaceHeight();
                 }
             }
             else BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} — no layout yet");
@@ -482,7 +515,7 @@ public partial class MainPage : ContentPage
     {
         var position = e.GetPosition(Surface);
         if (position is null) return;
-        double x = position.Value.X * Density, y = position.Value.Y * Density;
+        double x = position.Value.X * Density, y = (position.Value.Y + Scroller.ScrollY) * Density;
         if (view.DispatchClick(x, y))
         {
             Surface.InvalidateSurface();

@@ -3899,6 +3899,84 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("80: skipped (native module aliases unavailable)");
 
+
+// 81: viewport-culled painting must be pixel-identical to a full
+// paint inside the painted band — including a box-shadow cast into
+// the band from a box outside it (shadow casters are never culled)
+// and a transformed fragment whose layout box sits in another band
+// (culled by its mapped bounds). Bands are compared exhaustively.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable)
+{
+    var cullFetcher = new CullFetcher();
+    var cullView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), cullFetcher), cullFetcher, pageCapabilities: networkGrant);
+    await cullView.NavigateAsync(new Uri("https://cull.test/"));
+    const int cullWidth = 400, cullHeight = 2800, bandHeight = 700;
+    using var fullSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(cullWidth, cullHeight));
+    cullView.Paint(fullSurface.Canvas, cullWidth);
+    fullSurface.Canvas.Flush();
+    using var fullSnap = fullSurface.Snapshot();
+    using var fullBitmap = SkiaSharp.SKBitmap.FromImage(fullSnap);
+    int bandsChecked = 0;
+    for (int bandTop = 0; bandTop < cullHeight; bandTop += bandHeight)
+    {
+        using var bandSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(cullWidth, bandHeight));
+        bandSurface.Canvas.Translate(0, -bandTop);
+        cullView.Paint(bandSurface.Canvas, cullWidth, new SkiaSharp.SKRect(0, bandTop, cullWidth, bandTop + bandHeight));
+        bandSurface.Canvas.Flush();
+        using var bandSnap = bandSurface.Snapshot();
+        using var bandBitmap = SkiaSharp.SKBitmap.FromImage(bandSnap);
+        int diffs = 0;
+        for (int y = 0; y < bandHeight; y++)
+            for (int x = 0; x < cullWidth; x++)
+                if (bandBitmap.GetPixel(x, y) != fullBitmap.GetPixel(x, bandTop + y)) diffs++;
+        Check(diffs == 0, $"81: band {bandTop}-{bandTop + bandHeight} of the culled paint matches the full paint pixel for pixel ({diffs} differ)");
+        bandsChecked++;
+    }
+    Check(bandsChecked == 4, "81: all four bands compared");
+    // Spot-check the three effects the culling rules protect.
+    Check(fullBitmap.GetPixel(10, 1350) == new SkiaSharp.SKColor(0, 0, 255), "81: the shadow lands in its band in the full paint");
+    Check(fullBitmap.GetPixel(10, 2580) == new SkiaSharp.SKColor(0, 200, 0), "81: the transformed block paints at its mapped position");
+    cullView.Dispose();
+}
+else Console.WriteLine("81: skipped (no Lexbor)");
+
+
+// 82: painting and relayout are serialized against script
+// execution through the engine gate. A timer mutates the DOM
+// continuously (pumped here) while a second thread paints in a
+// loop; before the gate, this pairing corrupted a child list on
+// slashdot.org and latched the surface (the paint threw, the page
+// never settled). The guard asserts the pairing stays clean and
+// the document keeps growing/shrinking under the painter.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var stressFetcher = new StressFetcher();
+    var stressView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), stressFetcher), stressFetcher, pageCapabilities: networkGrant);
+    await stressView.NavigateAsync(new Uri("https://stress.test/"));
+    using var stressSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 300));
+    Exception? paintError = null;
+    bool stopPainting = false;
+    var painter = Task.Run(() =>
+    {
+        while (!Volatile.Read(ref stopPainting))
+        {
+            try { stressView.Paint(stressSurface.Canvas, 400); }
+            catch (Exception ex) { paintError = ex; break; }
+        }
+    });
+    for (int i = 0; i < 400 && paintError is null; i++)
+    {
+        stressView.PumpScriptTasks();
+        stressView.Relayout(400);
+    }
+    Volatile.Write(ref stopPainting, true);
+    await painter;
+    Check(paintError is null, $"82: concurrent paint + relayout against a mutating document stays clean ({paintError?.GetType().Name}: {paintError?.Message})");
+    Check((stressView.Evaluate("window.__mutations") as double?) is > 50, "82: the mutation timer ran throughout the painting");
+    stressView.Dispose();
+}
+else Console.WriteLine("82: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4315,6 +4393,56 @@ sealed class MutationFetcher : PageFetcher
 /// two cross-origin module hosts — one CORS-granted, one not.
 /// Same-origin module fetches ride the checked path, cross-origin
 /// ones the script transport; both are served here by path.</summary>
+
+
+/// <summary>Section 81's page: stacked blocks over ~2,800px — a
+/// shadow caster whose shadow lands two bands below its box, and a
+/// transformed block painting far from its layout box.</summary>
+
+/// <summary>Section 82's page: an interval mutates the DOM on
+/// every tick (append + remove), counting its own runs.</summary>
+sealed class StressFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><body><div id="root"></div>
+        <script>
+        window.__mutations = 0;
+        setInterval(() => {
+            const d = document.createElement('div');
+            d.textContent = 'node ' + window.__mutations;
+            document.body.appendChild(d);
+            if (document.body.children.length > 40) document.body.removeChild(document.body.children[0]);
+            window.__mutations++;
+        }, 0);
+        </script></body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class CullFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><head><style>
+        body { margin: 0; }
+        .a { height: 100px; background: rgb(255,0,0); }
+        .spacer { height: 800px; }
+        .caster { height: 100px; background: rgb(0,0,0); box-shadow: 0 400px 0 0 rgb(0,0,255); }
+        .moved { height: 100px; background: rgb(0,200,0); transform: translateY(1500px); }
+        .spacer2 { height: 1300px; }
+        .tail { height: 100px; background: rgb(255,200,0); }
+        p { font-size: 20px; margin: 0; }
+        </style></head><body>
+        <div class="a"></div><div class="spacer"></div><div class="caster"></div>
+        <p>band text sample for glyph overhang</p>
+        <div class="moved"></div><div class="spacer2"></div><div class="tail"></div>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
 
 sealed class RedirectModuleFetcher : PageFetcher
 {

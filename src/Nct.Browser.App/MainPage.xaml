@@ -28,7 +28,9 @@
         <Grid Grid.Row="2" ColumnDefinitions="*,Auto">
           <Grid Grid.Column="0">
             <ScrollView x:Name="Scroller" HorizontalScrollBarVisibility="Never">
-                <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" HeightRequest="600" VerticalOptions="Start" />
+                <Grid x:Name="SurfaceHost" VerticalOptions="Start" HeightRequest="600">
+                    <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" HeightRequest="600" VerticalOptions="Start" />
+                </Grid>
             </ScrollView>
             <!-- The platform IME hosts: real native edit controls the
                  shell lays over the focused page control, so the OS
