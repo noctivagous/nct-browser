@@ -423,18 +423,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// on the caller's thread as (node id, src) pairs. Collection runs
     /// on background tasks while scripts may mutate the document, so
     /// the enumeration never happens on a worker thread.</summary>
-    private static List<(string NodeId, string Src)> SnapshotImageTargets(PageContext context)
+    private List<(string NodeId, string Src)> SnapshotImageTargets(PageContext context)
     {
         var targets = new List<(string, string)>();
         var document = context.Document;
         if (document is null) return targets;
+        double viewportWidth = LastViewportWidth > 0 ? LastViewportWidth : 1024;
+        double viewportHeight = LastViewportHeight > 0 ? LastViewportHeight : 768;
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
         {
-            bool isImage = string.Equals(element.Name, "img", StringComparison.OrdinalIgnoreCase)
-                || (string.Equals(element.Name, "input", StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(element.GetAttribute("type"), "image", StringComparison.OrdinalIgnoreCase));
+            bool isInputImage = string.Equals(element.Name, "input", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(element.GetAttribute("type"), "image", StringComparison.OrdinalIgnoreCase);
+            bool isImage = isInputImage || string.Equals(element.Name, "img", StringComparison.OrdinalIgnoreCase);
             if (!isImage) continue;
-            if (element.GetAttribute("src") is { Length: > 0 } src) targets.Add((element.Id, src));
+            // An <img>'s loadable source is the picture/srcset
+            // selection, not necessarily its src; an image input
+            // keeps the plain src rule.
+            var src = isInputImage
+                ? element.GetAttribute("src")
+                : ImageSourceSelection.Select(element, viewportWidth, viewportHeight);
+            if (src is { Length: > 0 }) targets.Add((element.Id, src));
         }
         return targets;
     }

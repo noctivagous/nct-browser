@@ -2868,6 +2868,29 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - table-fixup checks not run");
 
+// ---- 58. <picture>/<source>/srcset (Tom's Hardware task: 94
+// pictures, 188 srcset attributes): the URL an img loads is the
+// selection, not necessarily its src. Asserted on the fetcher's
+// recorded requests — the observable end of the pipeline — at the
+// pre-layout snapshot viewport (1024, the collection default).
+if (LexborHtmlParser.IsAvailable)
+{
+    var srcsetFetch = new SrcsetFetcher();
+    using var s58View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), srcsetFetch), srcsetFetch, networkGrant);
+    await s58View.NavigateAsync(new Uri("https://srcset.test/"));
+    for (int i = 0; i < 100 && s58View.ImageCount < 7; i++) await Task.Delay(50);
+    Check(s58View.ImageCount == 7, $"srcset: all seven images land (count {s58View.ImageCount})");
+    var got58 = srcsetFetch.ImageRequests;
+    Check(got58.Contains("https://srcset.test/d1.png") && !got58.Contains("https://srcset.test/d2.png"), "srcset: density candidates pick the smallest density >= 1 (1x over 2x)");
+    Check(got58.Contains("https://srcset.test/w800.png") && !got58.Contains("https://srcset.test/w400.png") && !got58.Contains("https://srcset.test/w1600.png"), "srcset: width candidates resolve sizes (50vw of 1024 = 512 -> 800w)");
+    Check(got58.Contains("https://srcset.test/pic-small.png") && !got58.Contains("https://srcset.test/pic-big.png") && !got58.Contains("https://srcset.test/pic-own.png"), "picture: the first source whose media matches supplies the image");
+    Check(got58.Contains("https://srcset.test/img4.png") && !got58.Contains("https://srcset.test/future.png"), "picture: a source with an unsupported type is passed over");
+    Check(got58.Contains("https://srcset.test/good.png") && !got58.Contains("https://srcset.test/bad.png"), "srcset: an invalid candidate (0w) is dropped; the largest wins when none meets the need");
+    Check(got58.Contains("https://srcset.test/only.png") && !got58.Contains("https://srcset.test/fallback.png"), "srcset: the img's own srcset beats its src");
+    Console.WriteLine("Browser srcset checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - srcset checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3154,6 +3177,37 @@ sealed class TableFixupFetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section-58 srcset page and a 1x1 PNG for
+/// every image URL, recording the image requests so the test can
+/// assert which candidate each img actually loaded.</summary>
+sealed class SrcsetFetcher : PageFetcher
+{
+    private static readonly byte[] Png = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=");
+
+    private const string Html = "<html><body>"
+        + "<img src=\"d0.png\" srcset=\"d1.png 1x, d2.png 2x\">"
+        + "<img srcset=\"w400.png 400w, w800.png 800w, w1600.png 1600w\" sizes=\"(max-width: 1200px) 50vw, 300px\">"
+        + "<picture><source media=\"(max-width: 1200px)\" srcset=\"pic-small.png\"><source media=\"(min-width: 2000px)\" srcset=\"pic-big.png\"><img src=\"pic-own.png\"></picture>"
+        + "<picture><source type=\"image/x-future-format\" srcset=\"future.png\"><img src=\"img4.png\"></picture>"
+        + "<img srcset=\"bad.png 0w, good.png 600w\">"
+        + "<img src=\"fallback.png\" srcset=\"only.png 300w\" sizes=\"300px\">"
+        + "<img src=\"img7.png\">"
+        + "</body></html>";
+
+    public List<string> ImageRequests { get; } = [];
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        ImageRequests.Add(uri.OriginalString);
+        return Task.FromResult(new FetchedPage(uri, 200, "image/png", null, Png));
+    }
 }
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
