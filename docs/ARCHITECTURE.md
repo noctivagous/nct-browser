@@ -398,6 +398,47 @@ Controls are built on one host contract, not per-widget paths:
   — options filtered live against the input's text
   (case-insensitive substring), opening on click or on typing,
   choosing one sets the value and fires input/change.
+- **Page text selection.** A selection is two document
+  positions (text node + character offset, in the layout's
+  recorded offset space), held beside — never inside — the
+  control state, so a control's own text selection is untouched
+  by it and clicking into a control clears the page selection.
+  Everything derives from the one layout snapshot: the word
+  fragments carry their source node, offset and measured face,
+  so hit testing (pointer press/drag through the view's pointer
+  handlers), the painted highlight, keyboard extension
+  (Shift+arrows step one document character, spaces between
+  words included; Shift+Home/End use the line records; plain
+  arrows collapse to an end) and text extraction all read the
+  same geometry, with character x positions from the same shaped
+  advances the painter uses. Bidi is handled through the line
+  records' embedding levels (an RTL run's logical start is its
+  right edge). Extraction joins words with the node's own
+  in-between characters, a space across inline boundaries, and a
+  newline across blocks. The endpoints are document-anchored:
+  the selection survives relayout and scrolling, and collapses
+  when an endpoint's node leaves the document; navigation
+  replaces the page context and with it the selection.
+  `selectionchange` fires on the document when a drag ends or
+  the keyboard moves an end. The script surface is deliberately
+  small — `getSelection()` (on window and document) returns an
+  object with anchor/focus node+offset, `isCollapsed`,
+  `rangeCount` (0 or 1), `type`, `toString()` and
+  `removeAllRanges()`; there are no Range objects
+  (`getRangeAt`/`addRange`/`collapse`/`setBaseAndExtent` do not
+  exist) and **no Selection API conformance is claimed**. Not
+  supported: clipboard integration (no copy/cut wiring to the
+  OS clipboard), touch selection (handles, magnification),
+  double-click word / triple-click paragraph selection,
+  accessibility exposure of the selection (the slice-4 audit
+  found no UIA bridge for page content at all), and complex-text
+  selection granularity beyond the shaped-cluster advances
+  (grapheme-cluster caret snapping is not modelled). Line
+  records cover block-flow runs; text inside flex/grid/table
+  items and inline-blocks still selects and extracts (its
+  fragments are painted text), with direction assumed LTR and
+  Home/End falling back to the node's extent where no line
+  record exists.
 - **Labels.** `<label>` association lives in `LabelAssociation`
   (Core, shared by the host and the script bindings): the labeled
   control is the `for` target when present (an unresolvable `for`

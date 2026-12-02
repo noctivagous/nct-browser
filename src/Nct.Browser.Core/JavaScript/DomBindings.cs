@@ -142,6 +142,16 @@ internal sealed class DomBindings : IDisposable
     private static readonly SetPropertyCallback setOpen = SetOpen;
     private static readonly GetPropertyCallback getReturnValue = GetReturnValue;
     private static readonly SetPropertyCallback setReturnValue = SetReturnValue;
+    private static readonly GetPropertyCallback getSelectionAnchorNode = GetSelectionAnchorNode;
+    private static readonly GetPropertyCallback getSelectionAnchorOffset = GetSelectionAnchorOffset;
+    private static readonly GetPropertyCallback getSelectionFocusNode = GetSelectionFocusNode;
+    private static readonly GetPropertyCallback getSelectionFocusOffset = GetSelectionFocusOffset;
+    private static readonly GetPropertyCallback getSelectionIsCollapsed = GetSelectionIsCollapsed;
+    private static readonly GetPropertyCallback getSelectionRangeCount = GetSelectionRangeCount;
+    private static readonly GetPropertyCallback getSelectionType = GetSelectionType;
+    private static readonly CallAsFunctionCallback callSelectionToString = CallSelectionToString;
+    private static readonly CallAsFunctionCallback callSelectionRemoveAllRanges = CallSelectionRemoveAllRanges;
+    private static readonly CallAsFunctionCallback callDocumentGetSelection = CallDocumentGetSelection;
     private static readonly CallAsFunctionCallback callDialogShow = CallDialogShow;
     private static readonly CallAsFunctionCallback callDialogShowModal = CallDialogShowModal;
     private static readonly CallAsFunctionCallback callDialogClose = CallDialogClose;
@@ -176,6 +186,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr styleClass;
     private readonly Dictionary<string, IntPtr> styleWrappers = new(StringComparer.Ordinal);
     private IntPtr documentClass;
+    private IntPtr selectionClass;
     private IntPtr navigatorClass;
     private IntPtr abortControllerClass;
     private IntPtr abortSignalClass;
@@ -203,6 +214,20 @@ internal sealed class DomBindings : IDisposable
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
+        selectionClass = CreateClass("NctSelection",
+        [
+            ("anchorNode", getSelectionAnchorNode, null, 2),
+            ("anchorOffset", getSelectionAnchorOffset, null, 2),
+            ("focusNode", getSelectionFocusNode, null, 2),
+            ("focusOffset", getSelectionFocusOffset, null, 2),
+            ("isCollapsed", getSelectionIsCollapsed, null, 2),
+            ("rangeCount", getSelectionRangeCount, null, 2),
+            ("type", getSelectionType, null, 2),
+        ],
+        [
+            ("toString", callSelectionToString, 0),
+            ("removeAllRanges", callSelectionRemoveAllRanges, 0),
+        ]);
         classListClass = CreateClass("NctClassList", [], ClassListFunctions());
         eventClass = CreateClass("NctEvent", EventValues(), EventFunctions());
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
@@ -232,6 +257,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("clearTimeout", MakeHostFunction("clearTimeout"));
         SetGlobal("setInterval", MakeHostFunction("setInterval"));
         SetGlobal("clearInterval", MakeHostFunction("clearInterval"));
+        SetGlobal("getSelection", MakeHostFunction("getSelection"));
         queueMicrotaskFunction = CreateQueueMicrotaskFunction();
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
@@ -304,6 +330,7 @@ internal sealed class DomBindings : IDisposable
             "AbortSignal.abort" => bindings.AbortSignalStatic(ctx, args),
             "AbortSignal.timeout" => bindings.AbortSignalTimeout(ctx, args),
             "performanceNow" => JSValueMakeNumber(ctx, bindings.clock.Elapsed.TotalMilliseconds),
+            "getSelection" => bindings.MakeSelectionObject(),
             "fetch" => bindings.StartFetch(ctx, args),
             "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
             "responseText" => bindings.ResponseText(ctx, host),
@@ -1540,6 +1567,95 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    // ---- getSelection: a deliberately small, read-mostly surface
+    // over the host's page selection. anchor/focus ends, collapse
+    // state, rangeCount (0 or 1), type, toString() and
+    // removeAllRanges(). There are no Range objects: getRangeAt,
+    // addRange, collapse and setBaseAndExtent do not exist here,
+    // and no Selection API conformance is claimed (see the
+    // architecture doc's selection notes). ----
+
+    private IntPtr MakeSelectionObject()
+    {
+        var handle = GCHandle.Alloc(new BindingsHolder(this));
+        return JSObjectMake(context, selectionClass, GCHandle.ToIntPtr(handle));
+    }
+
+    private static IntPtr CallDocumentGetSelection(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        return target is null ? JSValueMakeNull(ctx) : target.Bindings.MakeSelectionObject();
+    }
+
+    private static DomBindings? SelectionBindingsOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as BindingsHolder)?.Bindings;
+    }
+
+    private static IntPtr GetSelectionAnchorNode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = SelectionBindingsOf(obj);
+        if (bindings?.controls?.GetPageSelection() is not { } selection) return JSValueMakeNull(ctx);
+        var node = bindings.document.Descendants(bindings.document.DocumentNode).FirstOrDefault(n => n.Id == selection.AnchorNodeId);
+        return node is null ? JSValueMakeNull(ctx) : bindings.WrapElement(node);
+    }
+
+    private static IntPtr GetSelectionFocusNode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = SelectionBindingsOf(obj);
+        if (bindings?.controls?.GetPageSelection() is not { } selection) return JSValueMakeNull(ctx);
+        var node = bindings.document.Descendants(bindings.document.DocumentNode).FirstOrDefault(n => n.Id == selection.FocusNodeId);
+        return node is null ? JSValueMakeNull(ctx) : bindings.WrapElement(node);
+    }
+
+    private static IntPtr GetSelectionAnchorOffset(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, SelectionBindingsOf(obj)?.controls?.GetPageSelection()?.AnchorOffset ?? 0);
+    }
+
+    private static IntPtr GetSelectionFocusOffset(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, SelectionBindingsOf(obj)?.controls?.GetPageSelection()?.FocusOffset ?? 0);
+    }
+
+    private static IntPtr GetSelectionIsCollapsed(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, SelectionBindingsOf(obj)?.controls?.GetPageSelection()?.Collapsed ?? true);
+    }
+
+    private static IntPtr GetSelectionRangeCount(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, SelectionBindingsOf(obj)?.controls?.GetPageSelection() is null ? 0 : 1);
+    }
+
+    private static IntPtr GetSelectionType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var selection = SelectionBindingsOf(obj)?.controls?.GetPageSelection();
+        return MakeString(ctx, selection is null ? "None" : selection.Collapsed ? "Caret" : "Range");
+    }
+
+    private static IntPtr CallSelectionToString(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, SelectionBindingsOf(thisObject)?.controls?.GetPageSelection()?.Text ?? "");
+    }
+
+    private static IntPtr CallSelectionRemoveAllRanges(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        SelectionBindingsOf(thisObject)?.controls?.ClearPageSelection();
+        return JSValueMakeUndefined(ctx);
+    }
+
     private static bool SetChecked(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -2054,7 +2170,8 @@ internal sealed class DomBindings : IDisposable
         ("querySelector", callQuerySelector, 0),
         ("querySelectorAll", callQuerySelectorAll, 0),
         ("addEventListener", callAddEventListener, 0),
-        ("removeEventListener", callRemoveEventListener, 0)
+        ("removeEventListener", callRemoveEventListener, 0),
+        ("getSelection", callDocumentGetSelection, 0)
     ];
 
     private static IntPtr GetDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)

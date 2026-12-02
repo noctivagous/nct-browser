@@ -58,7 +58,20 @@ public interface IControlBridge
 
     string? FocusedControlId { get; }
     void FocusControl(string nodeId);
+
+    /// <summary>The page-level text selection (never a control's
+    /// internal selection), or null when there is none.</summary>
+    PageSelectionInfo? GetPageSelection();
+    void ClearPageSelection();
 }
+
+/// <summary>A snapshot of the page selection for script: the
+/// anchor and focus ends as (text node id, character offset in
+/// that node — the layout's offset space), and the extracted
+/// text. This backs a deliberately small getSelection() surface;
+/// it is not a Selection API implementation (no Ranges).</summary>
+public sealed record PageSelectionInfo(
+    string AnchorNodeId, int AnchorOffset, string FocusNodeId, int FocusOffset, bool Collapsed, string Text);
 
 /// <summary>One control's constraint-validation result, mirroring the
 /// DOM ValidityState flags. CustomError carries a message set through

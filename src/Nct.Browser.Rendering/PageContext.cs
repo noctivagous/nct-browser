@@ -105,6 +105,12 @@ public sealed class PageContext : IDisposable
     /// are kept mutually exclusive by the focus setters.</summary>
     internal string? FocusedElementId { get; set; }
 
+    /// <summary>The page-level text selection (never a control's
+    /// internal selection). DOM-anchored, so it survives relayout;
+    /// validated lazily — an endpoint whose node has left the
+    /// document collapses it.</summary>
+    internal PageSelectionState? PageSelection { get; set; }
+
     /// <summary>The element under the pointer and the element being
     /// pressed, if any: the hover/active halves of the interaction
     /// state dynamic pseudo-classes match against. Set by the view's

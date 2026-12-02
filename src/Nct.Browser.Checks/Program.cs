@@ -2001,6 +2001,96 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("Browser disclosure/dialog/datalist checks skipped (JavaScriptCore or lexbor unavailable)");
 
+// ---- 42. Page-level text selection: pointer drag, extraction,
+// keyboard extension, painting, mutation invalidation, and
+// isolation from control selection.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    const string selPage = """
+        <p id="p1">Alpha bravo charlie delta echo</p>
+        <p id="p2">Second paragraph here</p>
+        <p id="p3" dir="rtl">אבג דהו</p>
+        <input id="inp" value="control text">
+        """;
+    using var sView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await sView.LoadBytesAsync(Encoding.UTF8.GetBytes(selPage));
+    await sView.RunScriptsAsync();
+    sView.Relayout(800, 600);
+    var p1Text = sView.Document!.Descendants(sView.Document.DocumentNode).First(n => n.GetAttribute("id") == "p1").Children[0];
+    Nct.Layout.Browser.Fragment Word(string text) => sView.Layout!.Fragments.First(f => f.SourceNodeId == p1Text.Id && f.Text == text);
+    var bravo = Word("bravo");
+    var delta = Word("delta");
+    sView.Evaluate("window.__selChanges = 0; document.addEventListener('selectionchange', () => window.__selChanges++)");
+    // Drag from the start of "bravo" to the end of "delta".
+    sView.PointerPressed(bravo.BorderBox.X + 0.5, bravo.BorderBox.Y + 2);
+    Check(sView.GetSelectedText() == "", "selection: a press alone selects nothing (collapsed)");
+    sView.PointerMoved(delta.BorderBox.X + delta.BorderBox.Width - 0.5, delta.BorderBox.Y + 2);
+    sView.PointerReleased();
+    Check(sView.GetSelectedText() == "bravo charlie delta", $"selection: the drag extracts the words between (got: '{sView.GetSelectedText()}')");
+    Check(Convert.ToInt32(sView.Evaluate("window.__selChanges")) == 1, "selection: selectionchange fired once at the drag's end");
+    Check(sView.Evaluate("getSelection().rangeCount") is double rc && rc == 1
+        && sView.Evaluate("getSelection().anchorOffset") is double ao && ao == 6
+        && sView.Evaluate("getSelection().focusOffset") is double fo && fo == 25
+        && sView.Evaluate("getSelection().toString()") as string == "bravo charlie delta",
+        "selection: getSelection reports the anchor, focus and text");
+    // Keyboard: one step consumes the space, the next enters "echo".
+    sView.SendKey("Shift+ArrowRight");
+    Check(sView.Evaluate("getSelection().focusOffset") is double f1 && f1 == 26, "selection: Shift+Right steps over the space");
+    sView.SendKey("Shift+ArrowRight");
+    Check(sView.GetSelectedText() == "bravo charlie delta e", $"selection: extension enters the next word (got: '{sView.GetSelectedText()}')");
+    // Shift+Home takes the focus to the line's start; the range
+    // flips and now covers the first word.
+    sView.SendKey("Shift+Home");
+    Check(sView.GetSelectedText() == "Alpha", $"selection: Shift+Home flips the range to the line start (got: '{sView.GetSelectedText()}')");
+    // Relayout at another width keeps the same selected text.
+    sView.Relayout(300, 600);
+    Check(sView.GetSelectedText() == "Alpha", "selection: the endpoints are document-anchored across relayout");
+    sView.Relayout(800, 600);
+    // Painting: the highlight color covers the selected word.
+    using (var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 200)))
+    {
+        sView.Paint(surface.Canvas, 800);
+        surface.Canvas.Flush();
+        using var snapshot = surface.Snapshot();
+        using var bitmap = SkiaSharp.SKBitmap.FromImage(snapshot);
+        int highlighted = 0;
+        for (int y = 0; y < bitmap.Height; y++)
+            for (int x = 0; x < bitmap.Width; x++)
+            {
+                var px = bitmap.GetPixel(x, y);
+                if (px.Red == 172 && px.Green == 206 && px.Blue == 247) highlighted++;
+            }
+        Check(highlighted > 200, $"selection: the highlight paints under the selected text ({highlighted}px)");
+    }
+    // Bidi: in the RTL paragraph the first logical word sits at
+    // the right; dragging from its right edge to the second word's
+    // left edge selects the logical string.
+    var p3Text = sView.Document!.Descendants(sView.Document.DocumentNode).First(n => n.GetAttribute("id") == "p3").Children[0];
+    var rtlWords = sView.Layout!.Fragments.Where(f => f.SourceNodeId == p3Text.Id && f.Text is not null).OrderBy(f => f.SourceOffset).ToList();
+    Check(rtlWords.Count == 2, $"selection: the RTL paragraph lays out as two words (got {rtlWords.Count})");
+    var rtlFirst = rtlWords[0];
+    var rtlSecond = rtlWords[1];
+    sView.PointerPressed(rtlFirst.BorderBox.X + rtlFirst.BorderBox.Width - 0.5, rtlFirst.BorderBox.Y + 2);
+    sView.PointerMoved(rtlSecond.BorderBox.X + 0.5, rtlSecond.BorderBox.Y + 2);
+    sView.PointerReleased();
+    Check(sView.GetSelectedText() == "אבג דהו", $"selection: the RTL drag extracts the logical text (got: '{sView.GetSelectedText()}')");
+    // Mutation: replacing the text removes the endpoint's node and
+    // collapses the selection.
+    sView.Evaluate("document.getElementById('p3').textContent = 'Changed entirely'");
+    Check(sView.GetSelectedText() == "" && sView.Evaluate("getSelection().rangeCount") is double rc2 && rc2 == 0,
+        "selection: losing an endpoint's node collapses the selection");
+    // Control isolation: clicking the input and shift-selecting in
+    // it uses the control's own selection, never the page's.
+    var inpBox = sView.GetControls().First(c => c.NodeId == sView.Document.Descendants(sView.Document.DocumentNode).First(n => n.GetAttribute("id") == "inp").Id).Box!.Value;
+    sView.DispatchClick(inpBox.X + inpBox.Width / 2, inpBox.Y + inpBox.Height / 2);
+    sView.SendKey("Shift+ArrowLeft");
+    Check(sView.GetSelectedText() == ""
+        && sView.Evaluate("document.getElementById('inp').selectionStart") is double ss && ss == "control text".Length - 1,
+        "selection: a control's shift-selection stays the control's own");
+    Console.WriteLine("Browser page-selection checks passed");
+}
+else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or lexbor unavailable)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

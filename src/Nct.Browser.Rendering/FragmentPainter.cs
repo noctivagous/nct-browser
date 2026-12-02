@@ -35,7 +35,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -113,6 +113,14 @@ public static class FragmentPainter
                 var metrics = font.Metrics;
                 double lineHeight = metrics.Descent - metrics.Ascent;
                 double baselineY = rect.Y + (lineHeight > 0 ? rect.Height * (-metrics.Ascent / lineHeight) : -metrics.Ascent);
+                // The page selection's highlight for this run,
+                // under its glyphs (the geometry is the view's,
+                // computed from this same layout snapshot).
+                if (selectionRect?.Invoke(fragment) is { } selRect)
+                {
+                    using var selPaint = new SKPaint { Color = new SKColor(172, 206, 247), Style = SKPaintStyle.Fill };
+                    canvas.DrawRect(new SKRect((float)selRect.X, (float)selRect.Y, (float)(selRect.X + selRect.Width), (float)(selRect.Y + selRect.Height)), selPaint);
+                }
                 // Paint per fallback segment from the SAME shaped result
                 // the measurer used: glyph IDs, glyph origins (advances
                 // and offsets, kerning included) and the segment's own

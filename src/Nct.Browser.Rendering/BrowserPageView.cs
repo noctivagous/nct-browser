@@ -989,6 +989,38 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (key is "Enter" or " ") return ActivateSummary(context, focusedElement);
             return false;
         }
+        // Page selection keys: Shift+arrows extend the focus end,
+        // plain arrows collapse to an end. They belong to the page
+        // selection unless a text control owns the keyboard (its
+        // own selection machinery) or a popup is open.
+        if (context is not null && context.Popup is null
+            && !(context.FocusedControlId is { } fcId && context.Controls.TryGetValue(fcId, out var fcState)
+                 && fcState.Kind is ControlKind.TextInput or ControlKind.TextArea)
+            && ValidSelection(context) is { } pageSelection && context.Layout is { } keyLayout && context.Document is { } selDocument)
+        {
+            var order = SelectionGeometry.NodeOrder(selDocument);
+            switch (key)
+            {
+                case "Shift+ArrowRight":
+                    pageSelection.Focus = SelectionGeometry.Step(keyLayout, selDocument, pageSelection.Focus, +1);
+                    FireSelectionChange(context); return true;
+                case "Shift+ArrowLeft":
+                    pageSelection.Focus = SelectionGeometry.Step(keyLayout, selDocument, pageSelection.Focus, -1);
+                    FireSelectionChange(context); return true;
+                case "Shift+Home":
+                    pageSelection.Focus = SelectionGeometry.LineExtent(keyLayout, pageSelection.Focus).Start;
+                    FireSelectionChange(context); return true;
+                case "Shift+End":
+                    pageSelection.Focus = SelectionGeometry.LineExtent(keyLayout, pageSelection.Focus).End;
+                    FireSelectionChange(context); return true;
+                case "ArrowRight" when !pageSelection.Collapsed:
+                    pageSelection.Anchor = pageSelection.Focus = SelectionGeometry.Ordered(pageSelection, order).End;
+                    FireSelectionChange(context); return true;
+                case "ArrowLeft" when !pageSelection.Collapsed:
+                    pageSelection.Anchor = pageSelection.Focus = SelectionGeometry.Ordered(pageSelection, order).Start;
+                    FireSelectionChange(context); return true;
+            }
+        }
         if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state)) return false;
         if (state.ComposingText is not null)
         {
@@ -2012,6 +2044,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 context.FocusedControlId = nodeId;
                 context.FocusedElementId = null;
+                context.PageSelection = null;
             }
             else if (NodeOf(context, nodeId) is { } node && IsSummary(node))
             {
@@ -2020,6 +2053,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 context.FocusedControlId = null;
             }
         }
+
+        public PageSelectionInfo? GetPageSelection()
+        {
+            if (context.PageSelection is not { } selection || context.Document is not { } document || context.Layout is not { } layout) return null;
+            var nodes = document.Descendants(document.DocumentNode).Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+            if (!nodes.Contains(selection.Anchor.NodeId) || !nodes.Contains(selection.Focus.NodeId)) return null;
+            return new PageSelectionInfo(selection.Anchor.NodeId, selection.Anchor.Offset,
+                selection.Focus.NodeId, selection.Focus.Offset, selection.Collapsed,
+                SelectionGeometry.SelectedText(layout, document, selection));
+        }
+
+        public void ClearPageSelection() => context.PageSelection = null;
     }
 
     /// <summary>The layout bridge script reads offset sizes through:
@@ -2439,13 +2484,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return true;
     }
 
-    /// <summary>Pointer moved over the page: updates :hover state.
-    /// Returns true when the hovered element changed — the shell
-    /// repaints, and Relayout re-runs the cascade for the new state.</summary>
-    public bool PointerMoved(double x, double y) => SetHovered(HitNodeId(x, y));
+    /// <summary>Pointer moved over the page: updates :hover state,
+    /// and extends a dragging page selection. Returns true when
+    /// anything changed — the shell repaints, and Relayout re-runs
+    /// the cascade for the new state.</summary>
+    public bool PointerMoved(double x, double y)
+    {
+        var changed = SetHovered(HitNodeId(x, y));
+        var context = current;
+        if (context?.PageSelection is { Dragging: true } selection && context.Layout is { } layout
+            && SelectionGeometry.PositionAtPoint(layout, x, y) is { } position && position != selection.Focus)
+        {
+            selection.Focus = position;
+            changed = true;
+        }
+        return changed;
+    }
 
     /// <summary>Pointer pressed: the pressed element gains :active
-    /// (and :hover, being under the pointer).</summary>
+    /// (and :hover, being under the pointer). A press on text
+    /// starts a page selection there (a press on a control or on
+    /// empty space clears any page selection instead).</summary>
     public bool PointerPressed(double x, double y)
     {
         var context = current;
@@ -2453,16 +2512,80 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var nodeId = HitNodeId(x, y);
         var changed = SetHovered(nodeId);
         if (context.ActiveNodeId != nodeId) { context.ActiveNodeId = nodeId; changed = true; }
+        bool onControl = nodeId is not null && context.Controls.ContainsKey(nodeId);
+        if (!onControl && context.Layout is { } layout && SelectionGeometry.PositionAtPoint(layout, x, y) is { } position)
+        {
+            context.PageSelection = new PageSelectionState { Anchor = position, Focus = position, Dragging = true };
+            changed = true;
+        }
+        else if (context.PageSelection is not null)
+        {
+            context.PageSelection = null;
+            changed = true;
+        }
         return changed;
     }
 
-    /// <summary>Pointer released: :active clears.</summary>
+    /// <summary>Pointer released: :active clears, and a selection
+    /// drag ends (firing selectionchange when it selected
+    /// something).</summary>
     public bool PointerReleased()
     {
         var context = current;
-        if (context is null || context.ActiveNodeId is null) return false;
-        context.ActiveNodeId = null;
-        return true;
+        if (context is null) return false;
+        bool changed = false;
+        if (context.ActiveNodeId is not null) { context.ActiveNodeId = null; changed = true; }
+        if (context.PageSelection is { Dragging: true } selection)
+        {
+            selection.Dragging = false;
+            changed = true;
+            if (!selection.Collapsed) FireSelectionChange(context);
+        }
+        return changed;
+    }
+
+    private static void FireSelectionChange(PageContext context)
+    {
+        // Dispatched on the document node itself (the id-based
+        // control-event helper only resolves descendants).
+        if (context.Document is { } document && context.JsEngine is { } engine)
+            engine.DispatchEvent(document.DocumentNode, "selectionchange");
+    }
+
+    /// <summary>The current page selection, validated against the
+    /// document: an endpoint whose text node has been removed
+    /// collapses the whole selection (the mutation rule).</summary>
+    internal PageSelectionState? ValidSelection(PageContext context)
+    {
+        if (context.PageSelection is not { } selection) return null;
+        if (context.Document is not { } document) { context.PageSelection = null; return null; }
+        var nodes = document.Descendants(document.DocumentNode).Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+        if (!nodes.Contains(selection.Anchor.NodeId) || !nodes.Contains(selection.Focus.NodeId))
+        {
+            context.PageSelection = null;
+            return null;
+        }
+        return selection;
+    }
+
+    /// <summary>The selected page text ("" when nothing is
+    /// selected), extracted from the current layout snapshot.</summary>
+    public string GetSelectedText()
+    {
+        var context = current;
+        if (context is null || context.Layout is not { } layout || context.Document is not { } document
+            || ValidSelection(context) is not { } selection) return "";
+        return SelectionGeometry.SelectedText(layout, document, selection);
+    }
+
+    /// <summary>The selection's script-facing snapshot (the
+    /// bridge's answer for getSelection()).</summary>
+    internal PageSelectionInfo? SelectionSnapshot()
+    {
+        var context = current;
+        if (context is null || context.Document is not { } document || ValidSelection(context) is not { } selection) return null;
+        return new PageSelectionInfo(selection.Anchor.NodeId, selection.Anchor.Offset,
+            selection.Focus.NodeId, selection.Focus.Offset, selection.Collapsed, GetSelectedText());
     }
 
     /// <summary>Pointer left the page surface: :hover and :active clear.</summary>
@@ -2577,6 +2700,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             context.FocusedControlId = node.Id;
             context.FocusedElementId = null;
+            context.PageSelection = null; // focus moved into a control; its own selection rules apply
         }
         bool activated = false;
         switch (state.Kind)
@@ -2665,7 +2789,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var paintTrace = context.Trace.Start("Paint", context.TraceRoot);
             try
             {
-                FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; }, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+                var selectionRects = context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
+                    ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
+                FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; }, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context),
+                    selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null);
                 context.Trace.End(paintTrace);
             }
             catch (Exception ex) { context.Trace.End(paintTrace, TraceState.Failed, ex.Message); throw; }
