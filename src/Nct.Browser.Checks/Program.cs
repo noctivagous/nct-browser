@@ -191,6 +191,30 @@ Check(PageText(view) == "page F" && view.ImageCount == 0, "E's late image never 
 }
 
 // ---- 4. Failure policy: a failed navigation keeps the last displayed page.
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    var lifecycleFetcher = new FakeFetcher();
+    using var lifecycleView = new BrowserPageView(new BrowserSession(new FakeParser(), lifecycleFetcher), lifecycleFetcher, networkGrant);
+    var updated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    lifecycleView.ContentChanged += () => { if (lifecycleView.ImageCount > 0) updated.TrySetResult(); };
+    await lifecycleView.NavigateAsync(new Uri("https://lifecycle.test/"));
+    await lifecycleFetcher.Arrived("https://e.test/e.png").WaitAsync(TimeSpan.FromSeconds(10));
+    lifecycleFetcher.Release("https://e.test/e.png");
+    await updated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    Check(lifecycleView.ImageCount == 1, "DOMContentLoaded-inserted image is fetched and decoded");
+
+    var replacementFetcher = new FakeFetcher();
+    using var replacementView = new BrowserPageView(new BrowserSession(new FakeParser(), replacementFetcher), replacementFetcher, networkGrant);
+    await replacementView.NavigateAsync(new Uri("https://lifecycle.test/"));
+    await replacementFetcher.Arrived("https://e.test/e.png").WaitAsync(TimeSpan.FromSeconds(10));
+    await replacementView.NavigateAsync(new Uri("https://f.test/"));
+    await replacementFetcher.ImageCancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    replacementFetcher.Release("https://e.test/e.png");
+    Check(replacementView.CurrentUri?.Host == "f.test" && replacementView.ImageCount == 0, "replacement page excludes DOMContentLoaded image from old page");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - DOMContentLoaded image check not run");
+
+// ---- 4. Failure policy: a failed navigation keeps the last displayed page.
 var generationBefore = view.CurrentGeneration;
 Check(await ThrowsAsync<HttpRequestException>(view.NavigateAsync(new Uri("https://g.test/"))), "failed navigation surfaces its exception");
 Check(PageText(view) == "page F" && view.CurrentGeneration == generationBefore, "failed navigation left the displayed page live");
@@ -2751,6 +2775,7 @@ sealed class PostRedirectHandler(int status) : HttpMessageHandler
 
 sealed class FakeFetcher : PageFetcher
 {
+    public TaskCompletionSource ImageCancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
     {
         check(uri);
@@ -2785,13 +2810,15 @@ sealed class FakeFetcher : PageFetcher
         {
             case "https://a.test/": return await Gated(url, "text:page A", cancellationToken);
             case "https://b.test/": return Page(url, "text:page B");
+            case "https://lifecycle.test/": return Page(url, "script:document.addEventListener('DOMContentLoaded', function() { var img = document.createElement('img'); img.setAttribute('src', 'https://e.test/e.png'); document.body.appendChild(img); });\ntext:lifecycle");
             case "https://mixed.test/": return Page(url, "link:http://insecure.test/style.css\ntext:mixed");
             case "https://c.test/": return Page(url, "link:c.css\ntext:page C");
             case "https://c.test/c.css": return await Gated(url, "p { color: rgb(1, 2, 3) }", cancellationToken);
             case "https://d.test/": return Page(url, "text:page D");
             case "https://e.test/": return Page(url, "img:e.png\ntext:page E");
             case "https://e.test/e.png":
-                await Gate(url).Task.WaitAsync(cancellationToken);
+                try { await Gate(url).Task.WaitAsync(cancellationToken); }
+                catch (OperationCanceledException) { ImageCancelled.TrySetResult(); throw; }
                 return new(new Uri(url), 200, "image/png", null, Png);
             case "https://f.test/": return Page(url, "text:page F");
             case "https://g.test/": throw new HttpRequestException("boom");
