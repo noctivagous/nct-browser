@@ -6,6 +6,8 @@ This is a prioritized map of major work, not a claim that every feature is missi
 
 Related detailed lists: [major feature programmes](major-browser-feature-programmes.md), [JavaScript modules](javascript-module-scripts.md), [page work model](page-work-model.md), and [page work scheduler](page-work-scheduler.md). Existing planning sources include [standards backlog](../docs/standards-backlog.md), [architecture](../docs/ARCHITECTURE.md), [security boundary](../docs/PRIVILEGE-BOUNDARY.md), and [site reference](../testref-websites/slashdot.md).
 
+Actionable checklists for each level are in [priority task lists](priority-task-lists.md).
+
 ## Architecture rules
 
 - Preserve `Nct.Layout`'s guideline geometry and existing browser formatting layer. Generic geometry and reusable scaffolding belong in the engine; web-specific behavior belongs in its browser formatting layer or the browser, according to existing dependencies. Do not introduce a render tree, compositor or new process architecture merely to match a textbook pipeline.
