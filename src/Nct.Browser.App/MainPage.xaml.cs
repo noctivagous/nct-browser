@@ -20,8 +20,6 @@ namespace Nct.Browser.App;
 public partial class MainPage : ContentPage
 {
     private readonly BrowserPageView view;
-    private readonly List<Uri> history = [];
-    private int historyIndex = -1;
     private double appliedContentHeight = -1;
     private double appliedSurfaceHeight = -1;
 
@@ -88,6 +86,7 @@ public partial class MainPage : ContentPage
         // pipeline/collector threads; marshal to the UI thread.
         view.PagePublished += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
         view.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
+        view.HistoryChanged += () => MainThread.BeginInvokeOnMainThread(UpdateHistoryUi);
         view.NavigationProgress += info => MainThread.BeginInvokeOnMainThread(() => OnNavigationProgress(info));
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
@@ -102,7 +101,7 @@ public partial class MainPage : ContentPage
         pointer.PointerExited += (_, _) => { if (view.PointerExited()) Surface.InvalidateSurface(); };
         Surface.GestureRecognizers.Add(pointer);
         DebugBridge.Current.View = view;
-        DebugBridge.Current.Navigate = uri => NavigateToAsync(uri, push: true);
+        DebugBridge.Current.Navigate = uri => NavigateToAsync(uri);
         DebugBridge.Current.SurfaceSize = () => (lastPaintWidth, lastPaintHeight);
         ImeEntry.TextChanged += OnImeHostTextChanged;
         ImeEditor.TextChanged += OnImeHostTextChanged;
@@ -188,7 +187,7 @@ public partial class MainPage : ContentPage
         if (!string.IsNullOrEmpty(text) && Uri.TryCreate(text, UriKind.Absolute, out var uri))
         {
             BrowserDebugLog.Log("shell", $"auto-loading start page {uri}");
-            _ = NavigateToAsync(uri, push: true);
+            _ = NavigateToAsync(uri);
         }
     }
 
@@ -375,24 +374,30 @@ public partial class MainPage : ContentPage
         if (string.IsNullOrEmpty(text)) return;
         if (!Uri.TryCreate(text, UriKind.Absolute, out var uri))
             uri = new Uri("https://" + text);
-        _ = NavigateToAsync(uri, push: true);
+        _ = NavigateToAsync(uri);
     }
 
-    private void OnBack(object? sender, EventArgs e)
+    private void OnBack(object? sender, EventArgs e) => _ = TraverseAsync(-1);
+
+    private void OnForward(object? sender, EventArgs e) => _ = TraverseAsync(1);
+
+    private async Task TraverseAsync(int delta)
     {
-        if (historyIndex <= 0) return;
-        historyIndex--;
-        _ = NavigateToAsync(history[historyIndex], push: false);
+        await view.TraverseHistoryAsync(delta);
+        UpdateHistoryUi();
     }
 
-    private void OnForward(object? sender, EventArgs e)
+    /// <summary>Reflects the view's session history: back/forward
+    /// availability and the address bar (pushState changes the URL
+    /// without a navigation, and the bar follows it).</summary>
+    private void UpdateHistoryUi()
     {
-        if (historyIndex >= history.Count - 1) return;
-        historyIndex++;
-        _ = NavigateToAsync(history[historyIndex], push: false);
+        BackButton.IsEnabled = view.SessionHistoryIndex > 0;
+        ForwardButton.IsEnabled = view.SessionHistoryIndex < view.SessionHistoryCount - 1;
+        if (view.CurrentUri is { } uri && UrlEntry.Text != uri.ToString()) UrlEntry.Text = uri.ToString();
     }
 
-    private async Task NavigateToAsync(Uri uri, bool push)
+    private async Task NavigateToAsync(Uri uri)
     {
         paintFailed = false;
         HideImeHost();
@@ -421,15 +426,7 @@ public partial class MainPage : ContentPage
             var notes = diagnostics.Count + view.StyleDiagnostics.Count + view.ImageDiagnostics.Count + scriptDiagnostics.Count;
             SetStatus(notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}");
             if ((view.CurrentUri ?? (uri.IsFile ? uri : null)) is { } finalUri)
-            {
                 UrlEntry.Text = finalUri.ToString();
-                if (push)
-                {
-                    history.RemoveRange(historyIndex + 1, history.Count - historyIndex - 1);
-                    history.Add(finalUri);
-                    historyIndex = history.Count - 1;
-                }
-            }
         }
         catch (OperationCanceledException)
         {
@@ -450,8 +447,7 @@ public partial class MainPage : ContentPage
             // row its replacement is reporting into.
             if (ReferenceEquals(navigationCts, cts)) { navigationCts = null; EndProgress(); }
         }
-        BackButton.IsEnabled = historyIndex > 0;
-        ForwardButton.IsEnabled = historyIndex < history.Count - 1;
+        UpdateHistoryUi();
         appliedContentHeight = -1;
         appliedSurfaceHeight = -1;
         // Invalidate FIRST and scroll unawaited: ScrollToAsync(0, 0) never
@@ -551,7 +547,7 @@ public partial class MainPage : ContentPage
         if (view.HitTestLink(x, y) is { } link && Uri.TryCreate(link, UriKind.Absolute, out var uri))
         {
             UrlEntry.Text = link;
-            _ = NavigateToAsync(uri, push: true);
+            _ = NavigateToAsync(uri);
         }
         else Surface.InvalidateSurface();
     }

@@ -4085,6 +4085,60 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("84: skipped (no Lexbor/JSC)");
 
+
+// 85: session history (web-platform API programme, slice 3): the
+// view owns the entry list; pushState/replaceState add and update
+// same-document entries, traversal settles in place or reloads
+// and restores, and popstate/hashchange fire with the entry's
+// state. State crosses documents as its JSON form.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var histFetcher = new HistFetcher();
+    var histView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), histFetcher), histFetcher, pageCapabilities: networkGrant);
+    await histView.NavigateAsync(new Uri("https://hist.test/a"));
+    string HEv(string script) => histView.Evaluate(script) as string ?? "";
+    bool HB(string script) => HEv(script) == "yes";
+    string HProbe(string expr) => HEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    Check(HB("history.length === 1 && history.state === null ? 'yes' : 'no'"), "85: a fresh document has one entry and null state");
+    histView.Evaluate("history.pushState({ n: 1 }, '', '/a2');");
+    Check(HB("location.pathname === '/a2' && history.length === 2 && history.state.n === 1 ? 'yes' : 'no'"), "85: pushState updates the URL, length and state");
+    Check(HProbe("history.pushState({}, '', 'https://other.test/x')") == "ERR:SecurityError", "85: a cross-origin pushState URL is a SecurityError");
+    Check(HProbe("(function(){ var o = {}; o.self = o; history.pushState(o, ''); })()") == "ERR:DataCloneError", "85: cyclic state is a DataCloneError");
+    histView.Evaluate("history.replaceState({ n: 2 }, '', '/a3');");
+    Check(HB("location.pathname === '/a3' && history.length === 2 && history.state.n === 2 ? 'yes' : 'no'"), "85: replaceState rewrites the current entry in place");
+
+    histView.Evaluate("window.__pop = 'unset'; window.addEventListener('popstate', e => { window.__pop = JSON.stringify(e.state); }); history.back();");
+    histView.PumpScriptTasks();
+    Check(HB("location.pathname === '/a' && window.__pop === 'null' ? 'yes' : 'no'"), "85: back() traverses in place and fires popstate with the entry state");
+    histView.Evaluate("history.forward();");
+    histView.PumpScriptTasks();
+    Check(HB("location.pathname === '/a3' && window.__pop === '{\"n\":2}' ? 'yes' : 'no'"), "85: forward() restores the pushed state");
+    histView.Evaluate("history.go(-1);");
+    histView.PumpScriptTasks();
+    Check(HB("location.pathname === '/a' ? 'yes' : 'no'"), "85: go(-1) traverses by delta");
+    histView.Evaluate("history.go(10);");
+    histView.PumpScriptTasks();
+    Check(HB("location.pathname === '/a' && history.length === 2 ? 'yes' : 'no'"), "85: an out-of-range go() is a no-op");
+
+    histView.Evaluate("history.pushState(null, '', '/a#frag'); history.replaceState({ n: 7 }, '', '/a#frag');");
+    Check(HB("history.length === 2 && location.hash === '#frag' && history.state.n === 7 ? 'yes' : 'no'"), "85: pushState truncates the forward entries");
+    histView.Evaluate("history.back();");
+    histView.PumpScriptTasks();
+    Check(HEv("localStorage.getItem('hist-hash') || ''") == "https://hist.test/a", "85: traversing off a fragment entry fires hashchange with the new URL");
+
+    histView.Evaluate("history.forward();");
+    histView.PumpScriptTasks();
+    await histView.NavigateAsync(new Uri("https://hist.test/b"));
+    Check(HB("history.length === 3 && history.state === null ? 'yes' : 'no'"), "85: a cross-document navigation appends an entry");
+    histView.Evaluate("localStorage.removeItem('hist-pop'); history.back();");
+    for (int i = 0; i < 100 && HEv("localStorage.getItem('hist-pop') || ''") != "{\"n\":7}"; i++) { histView.PumpScriptTasks(); await Task.Delay(20); }
+    Check(HEv("localStorage.getItem('hist-pop') || ''") == "{\"n\":7}", "85: cross-document traversal reloads, restores state and fires popstate in the new document");
+    Check(HB("location.pathname === '/a' && location.hash === '#frag' && history.length === 3 && history.state.n === 7 ? 'yes' : 'no'"), "85: the restored document sees the entry URL and state");
+    histView.Dispose();
+}
+else Console.WriteLine("85: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4512,6 +4566,24 @@ sealed class MutationFetcher : PageFetcher
 
 /// <summary>Section 83's page: a div with a child, an svg subtree
 /// and a paragraph.</summary>
+
+/// <summary>Section 85's pages: every path serves the same page,
+/// whose script records popstate state and hashchange URLs into
+/// localStorage — the store outlives document replacement in the
+/// view, so the checks can observe events in a reloaded document.</summary>
+sealed class HistFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><body><h1>hist</h1><script>
+        window.addEventListener('popstate', e => localStorage.setItem('hist-pop', JSON.stringify(e.state)));
+        window.addEventListener('hashchange', e => localStorage.setItem('hist-hash', e.newURL));
+        </script></body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
 sealed class ApiFetcher : PageFetcher
 {
     private const string Html = """

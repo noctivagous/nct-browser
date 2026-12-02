@@ -209,6 +209,29 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    /// <summary>Fires popstate at the window with the traversed
+    /// entry's serialized state (see the session-history model in
+    /// the view). Returns true when a listener called preventDefault.</summary>
+    public bool DispatchPopState(string? stateJson)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.DispatchPopStateEvent(stateJson) ?? false;
+        }
+    }
+
+    /// <summary>Fires hashchange at the window for a traversal
+    /// whose fragment moved.</summary>
+    public bool DispatchHashChange(string oldUrl, string newUrl)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.DispatchHashChangeEvent(oldUrl, newUrl) ?? false;
+        }
+    }
+
     /// <summary>Dispatches a bubbling click event from the given node through the
     /// DOM bindings. Returns true when a listener called preventDefault.</summary>
     public bool DispatchClick(BrowserDocument.Node target)

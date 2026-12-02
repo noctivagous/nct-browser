@@ -216,6 +216,15 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback styleGetProperty = StyleGetProperty;
     private static readonly SetPropertyCallback styleSetProperty = StyleSetProperty;
     private static readonly GetPropertyCallback getEventType = GetEventType;
+    private static readonly GetPropertyCallback getHistoryLength = GetHistoryLength;
+    private static readonly GetPropertyCallback getHistoryState = GetHistoryState;
+    private static readonly GetPropertyCallback getScrollRestoration = GetScrollRestoration;
+    private static readonly SetPropertyCallback setScrollRestoration = SetScrollRestoration;
+    private static readonly CallAsFunctionCallback callHistoryPushState = CallHistoryPushState;
+    private static readonly CallAsFunctionCallback callHistoryReplaceState = CallHistoryReplaceState;
+    private static readonly CallAsFunctionCallback callHistoryBack = CallHistoryBack;
+    private static readonly CallAsFunctionCallback callHistoryForward = CallHistoryForward;
+    private static readonly CallAsFunctionCallback callHistoryGo = CallHistoryGo;
     private static readonly GetPropertyCallback getEventPhase = GetEventPhase;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventDetail = GetEventDetail;
@@ -255,6 +264,8 @@ internal sealed class DomBindings : IDisposable
     private Action<WebStorage.StorageMutation>? sessionStorageMutationHandler;
     private readonly Dictionary<string, IntPtr> storageMethods = new(StringComparer.Ordinal);
     private IntPtr locationClass;
+    private IntPtr historyClass;
+    private string scrollRestoration = "auto";
     private IntPtr performanceClass;
     private readonly Dictionary<IntPtr, string> interfaceNames = [];
     private IntPtr hasInstanceFunction;
@@ -687,6 +698,193 @@ internal sealed class DomBindings : IDisposable
         var location = JSObjectMake(context, locationClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
         locationObject = location;
         InstallLocationAccessor();
+        InstallHistory();
+    }
+
+    /// <summary>The page-visible history object: the view owns the
+    /// session-history list (it outlives this document's realm);
+    /// the bindings own only the state serialization — state is
+    /// stored as its JSON.stringify form, the structured-clone
+    /// subset recorded in the API programme — and the popstate /
+    /// hashchange delivery on traversal.</summary>
+    private void InstallHistory()
+    {
+        historyClass = CreateClass("NctHistory",
+        [
+            ("length", getHistoryLength, null, 2),
+            ("state", getHistoryState, null, 2),
+            ("scrollRestoration", getScrollRestoration, setScrollRestoration, 0)
+        ],
+        [
+            ("pushState", callHistoryPushState, 0),
+            ("replaceState", callHistoryReplaceState, 0),
+            ("back", callHistoryBack, 0),
+            ("forward", callHistoryForward, 0),
+            ("go", callHistoryGo, 0)
+        ]);
+        var history = JSObjectMake(context, historyClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        SetGlobal("history", history);
+    }
+
+    private static IntPtr GetHistoryLength(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, BindingsOfObject(obj)?.navigation?.HistoryLength ?? 0);
+    }
+
+    private static IntPtr GetHistoryState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = BindingsOfObject(obj);
+        if (bindings is null) return JSValueMakeNull(ctx);
+        return bindings.navigation?.HistoryStateJson is { } json ? bindings.JsonParse(ctx, json) : JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetScrollRestoration(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, BindingsOfObject(obj)?.scrollRestoration ?? "auto");
+    }
+
+    private static bool SetScrollRestoration(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(obj) is { } bindings)
+        {
+            var text = ToManagedString(ctx, value);
+            if (text is "auto" or "manual") bindings.scrollRestoration = text;
+        }
+        return true;
+    }
+
+    private static IntPtr CallHistoryPushState(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception) =>
+        HistoryStateCall(ctx, thisObject, count, arguments, out exception, replace: false);
+
+    private static IntPtr CallHistoryReplaceState(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception) =>
+        HistoryStateCall(ctx, thisObject, count, arguments, out exception, replace: true);
+
+    private static IntPtr HistoryStateCall(IntPtr ctx, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception, bool replace)
+    {
+        exception = IntPtr.Zero;
+        var bindings = BindingsOfObject(thisObject);
+        if (bindings?.navigation is not { } nav) return JSValueMakeUndefined(ctx);
+        var stateJson = bindings.JsonStringify(ctx, count >= 1 ? ReadArg(arguments, 0) : JSValueMakeUndefined(ctx), out var serError);
+        if (serError != IntPtr.Zero) { exception = serError; return JSValueMakeUndefined(ctx); }
+        string? url = null;
+        if (count >= 3 && !JSValueIsUndefined(ctx, ReadArg(arguments, 2)) && !JSValueIsNull(ctx, ReadArg(arguments, 2)))
+            url = ToManagedString(ctx, ReadArg(arguments, 2));
+        try
+        {
+            if (replace) nav.ReplaceHistoryState(stateJson, url);
+            else nav.PushHistoryState(stateJson, url);
+        }
+        catch (HistoryBridgeException ex) { exception = bindings.MakeNamedError(ex.ErrorName, ex.Message); }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallHistoryBack(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        BindingsOfObject(thisObject)?.navigation?.TraverseHistory(-1);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallHistoryForward(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        BindingsOfObject(thisObject)?.navigation?.TraverseHistory(1);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallHistoryGo(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject)?.navigation is { } nav && count >= 1)
+        {
+            var delta = (int)JSValueToNumber(ctx, ReadArg(arguments, 0), out _);
+            if (delta == 0) { if (nav.CurrentUrl is { } url) nav.Navigate(url); }
+            else nav.TraverseHistory(delta);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Serializes a state value with the realm's own
+    /// JSON.stringify: an undefined result (undefined, functions,
+    /// symbols) stores as null state; a throw (cyclic structures,
+    /// BigInt) becomes a DataCloneError, the name browsers use for
+    /// uncloneable state.</summary>
+    private string? JsonStringify(IntPtr ctx, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var json = GetGlobalProp("JSON");
+        var stringify = GetNamedProp(ctx, json, "stringify");
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, value);
+            var result = JSObjectCallAsFunction(ctx, stringify, json, 1, args, out var ex);
+            if (ex != IntPtr.Zero) { exception = MakeNamedError("DataCloneError", "The provided value cannot be serialized into history state."); return null; }
+            return JSValueIsUndefined(ctx, result) ? null : ToManagedString(ctx, result);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private IntPtr JsonParse(IntPtr ctx, string json)
+    {
+        var jsonObject = GetGlobalProp("JSON");
+        var parse = GetNamedProp(ctx, jsonObject, "parse");
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, MakeString(ctx, json));
+            var result = JSObjectCallAsFunction(ctx, parse, jsonObject, 1, args, out var ex);
+            return ex != IntPtr.Zero || result == IntPtr.Zero ? JSValueMakeNull(ctx) : result;
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    /// <summary>Fires popstate at the window with the traversed
+    /// entry's state (parsed back into this realm). Called by the
+    /// view through the engine when a traversal settles.</summary>
+    internal bool DispatchPopStateEvent(string? stateJson)
+    {
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("popstate", out var list) || list.Count == 0) return false;
+        var state = new EventState { Type = "popstate", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        SetProp(eventObject, "state", stateJson is null ? JSValueMakeNull(context) : JsonParse(context, stateJson));
+        DeliverToWindowListeners(state, eventObject, list);
+        return state.Prevented;
+    }
+
+    /// <summary>Fires hashchange at the window for a traversal (or
+    /// fragment navigation) where the fragment changed.</summary>
+    internal bool DispatchHashChangeEvent(string oldUrl, string newUrl)
+    {
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("hashchange", out var list) || list.Count == 0) return false;
+        var state = new EventState { Type = "hashchange", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        SetProp(eventObject, "oldURL", MakeString(context, oldUrl));
+        SetProp(eventObject, "newURL", MakeString(context, newUrl));
+        DeliverToWindowListeners(state, eventObject, list);
+        return state.Prevented;
+    }
+
+    private void DeliverToWindowListeners(EventState state, IntPtr eventObject, List<ListenerEntry> list)
+    {
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, eventObject);
+            var global = JSContextGetGlobalObject(context);
+            foreach (var entry in list.ToArray())
+            {
+                if (entry.Once) RemoveListener(WindowListenerKey, state.Type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, global, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (state.StoppedImmediate) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
     }
 
     /// <summary>window.location is an ACCESSOR on the global object,

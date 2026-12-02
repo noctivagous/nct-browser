@@ -69,6 +69,35 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private PageContext? building;
     private int latestGeneration;
 
+    // Session history for this browsing context, owned by the view
+    // because it outlives every document realm: cross-document
+    // entries are appended at publish, pushState adds entries that
+    // share the current context's generation, and traversal either
+    // settles in place (same generation) or reloads the target
+    // entry's document and restores it (state + popstate after the
+    // new document's scripts). The shell reads this model for its
+    // back/forward buttons instead of keeping a list of its own.
+    private sealed class SessionHistoryEntry
+    {
+        public required Uri Url;
+        public string? StateJson;
+        public int Generation;
+    }
+
+    private readonly List<SessionHistoryEntry> sessionHistory = [];
+    private int sessionIndex = -1;
+    private int pendingHistoryRestore = -1;
+    private int pendingRestoreSerial;
+    private int publishSerial;
+    private (string? StateJson, Uri FromUrl, Uri ToUrl, int Generation)? pendingPopState;
+
+    /// <summary>Raised when session history changes: a publish, a
+    /// pushState/replaceState, or a traversal.</summary>
+    public event Action? HistoryChanged;
+
+    public int SessionHistoryIndex { get { lock (gate) return sessionIndex; } }
+    public int SessionHistoryCount { get { lock (gate) return sessionHistory.Count; } }
+
     /// <summary>The view's work scheduler (page work programme,
     /// pilot: image fetch and decode). One per view, so its total
     /// budgets span the displayed page and a building one. The
@@ -521,9 +550,170 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (ReferenceEquals(building, context)) building = null;
         }
         BrowserDebugLog.Log("nav", $"published page context gen={context.Generation} uri={context.Uri}");
+        RecordHistoryOnPublish(context);
         Stage(context, "published");
         if (old is not null) { UnregisterTraceContext(old); old.Dispose(); }
         PagePublished?.Invoke();
+    }
+
+    private void RecordHistoryOnPublish(PageContext context)
+    {
+        lock (gate)
+        {
+            publishSerial++;
+            if (pendingHistoryRestore >= 0 && pendingRestoreSerial == publishSerial
+                && pendingHistoryRestore < sessionHistory.Count)
+            {
+                var entry = sessionHistory[pendingHistoryRestore];
+                sessionIndex = pendingHistoryRestore;
+                entry.Generation = context.Generation;
+                if (context.Uri is { } finalUri) entry.Url = finalUri;
+                pendingPopState = (entry.StateJson, traversalFromUrl ?? entry.Url, entry.Url, context.Generation);
+            }
+            else
+            {
+                if (sessionIndex < sessionHistory.Count - 1)
+                    sessionHistory.RemoveRange(sessionIndex + 1, sessionHistory.Count - sessionIndex - 1);
+                sessionHistory.Add(new SessionHistoryEntry { Url = context.Uri ?? new Uri("about:blank"), Generation = context.Generation });
+                sessionIndex = sessionHistory.Count - 1;
+            }
+            pendingHistoryRestore = -1;
+        }
+        HistoryChanged?.Invoke();
+    }
+
+    private Uri? traversalFromUrl;
+
+    /// <summary>Completes a cross-document traversal once the
+    /// restored document's scripts and lifecycle events have run:
+    /// popstate with the entry's state, and hashchange when the
+    /// fragment moved. Called at the end of the script stage.</summary>
+    private void CompleteHistoryRestore(PageContext context)
+    {
+        (string? StateJson, Uri FromUrl, Uri ToUrl, int Generation)? pending;
+        lock (gate)
+        {
+            pending = pendingPopState;
+            if (pending is { } p && p.Generation == context.Generation) pendingPopState = null;
+            else pending = null;
+        }
+        if (pending is not { } pop || context.JsEngine is not { } engine) return;
+        engine.DispatchPopState(pop.StateJson);
+        if (pop.FromUrl.Fragment != pop.ToUrl.Fragment)
+            engine.DispatchHashChange(pop.FromUrl.ToString(), pop.ToUrl.ToString());
+    }
+
+    internal int HistoryLengthFor(PageContext context)
+    {
+        lock (gate) return ReferenceEquals(current, context) || ReferenceEquals(building, context) ? sessionHistory.Count : 0;
+    }
+
+    internal string? HistoryStateFor(PageContext context)
+    {
+        lock (gate)
+        {
+            if (!ReferenceEquals(current, context) || sessionIndex < 0) return null;
+            var entry = sessionHistory[sessionIndex];
+            return entry.Generation == context.Generation ? entry.StateJson : null;
+        }
+    }
+
+    internal void PushHistoryState(PageContext context, string? stateJson, string? url)
+    {
+        if (!ReferenceEquals(current, context) && !ReferenceEquals(building, context)) return;
+        lock (gate)
+        {
+            var target = ResolveHistoryUrl(context, url);
+            if (sessionIndex < sessionHistory.Count - 1)
+                sessionHistory.RemoveRange(sessionIndex + 1, sessionHistory.Count - sessionIndex - 1);
+            sessionHistory.Add(new SessionHistoryEntry { Url = target, StateJson = stateJson, Generation = context.Generation });
+            sessionIndex = sessionHistory.Count - 1;
+            context.Uri = target;
+        }
+        HistoryChanged?.Invoke();
+    }
+
+    internal void ReplaceHistoryState(PageContext context, string? stateJson, string? url)
+    {
+        if (!ReferenceEquals(current, context) && !ReferenceEquals(building, context)) return;
+        lock (gate)
+        {
+            if (sessionIndex < 0) return;
+            var target = ResolveHistoryUrl(context, url);
+            var entry = sessionHistory[sessionIndex];
+            entry.Url = target;
+            entry.StateJson = stateJson;
+            context.Uri = target;
+        }
+        HistoryChanged?.Invoke();
+    }
+
+    private Uri ResolveHistoryUrl(PageContext context, string? url)
+    {
+        var baseUri = (sessionIndex >= 0 ? sessionHistory[sessionIndex].Url : context.Uri)
+            ?? throw new HistoryBridgeException("SecurityError", "History state requires a current URL.");
+        if (url is null) return baseUri;
+        if (!Uri.TryCreate(baseUri, url, out var target) || !SameOrigin(baseUri, target))
+            throw new HistoryBridgeException("SecurityError", $"Cannot create a history entry for '{url}': the URL must be same-origin with the current entry.");
+        return target;
+    }
+
+    private static bool SameOrigin(Uri a, Uri b) =>
+        a.Scheme == b.Scheme && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase) && a.Port == b.Port;
+
+    internal void TraverseHistoryFrom(PageContext context, int delta)
+    {
+        if (!ReferenceEquals(current, context)) return;
+        _ = TraverseHistoryAsync(delta);
+    }
+
+    /// <summary>Moves through session history. Same-generation
+    /// targets settle in place (URL update, popstate queued on the
+    /// page's task queue, hashchange when the fragment moved);
+    /// other targets reload through the navigation pipeline and
+    /// are restored at publish. Out-of-range deltas are no-ops.</summary>
+    public async Task TraverseHistoryAsync(int delta)
+    {
+        SessionHistoryEntry target;
+        PageContext context;
+        bool inPlace;
+        lock (gate)
+        {
+            var t = sessionIndex + delta;
+            if (delta == 0 || t < 0 || t >= sessionHistory.Count || current is null) return;
+            target = sessionHistory[t];
+            context = current;
+            traversalFromUrl = sessionHistory[sessionIndex].Url;
+            inPlace = target.Generation == context.Generation;
+            if (inPlace)
+            {
+                sessionIndex = t;
+                context.Uri = target.Url;
+            }
+            else
+            {
+                pendingHistoryRestore = t;
+                pendingRestoreSerial = publishSerial + 1;
+            }
+        }
+        HistoryChanged?.Invoke();
+        if (inPlace)
+        {
+            var fromUrl = traversalFromUrl!;
+            var stateJson = target.StateJson;
+            var toUrl = target.Url;
+            context.JsEngine?.QueueTask(() =>
+            {
+                if (context.IsDisposed || context.JsEngine is not { } engine) return;
+                engine.DispatchPopState(stateJson);
+                if (fromUrl.Fragment != toUrl.Fragment)
+                    engine.DispatchHashChange(fromUrl.ToString(), toUrl.ToString());
+            });
+            ContentChanged?.Invoke();
+            return;
+        }
+        try { await NavigateAsync(target.Url); }
+        catch { lock (gate) { if (pendingHistoryRestore >= 0) pendingHistoryRestore = -1; } }
     }
 
     // ---- Resource collection (into the navigation's own context) ----
@@ -2452,6 +2642,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         catch (ObjectDisposedException) { diagnostics.Add("the page's script context was disposed during lifecycle events (page replaced)"); return diagnostics; }
         if (ReferenceEquals(current, context) && document.Version != context.ImageDiscoveryVersion)
             StartImageCollection(context, context.Uri, postScript: true);
+        if (ReferenceEquals(current, context)) CompleteHistoryRestore(context);
         ScriptDiagnostics = diagnostics;
         return diagnostics;
     }
@@ -2869,6 +3060,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private sealed class PageNavigationBridge(BrowserPageView view, PageContext context) : INavigationBridge
     {
         public string? CurrentUrl => context.Uri?.ToString();
+
+        public int HistoryLength => view.HistoryLengthFor(context);
+
+        public string? HistoryStateJson => view.HistoryStateFor(context);
+
+        public void PushHistoryState(string? stateJson, string? url) => view.PushHistoryState(context, stateJson, url);
+
+        public void ReplaceHistoryState(string? stateJson, string? url) => view.ReplaceHistoryState(context, stateJson, url);
+
+        public void TraverseHistory(int delta) => view.TraverseHistoryFrom(context, delta);
 
         public void Navigate(string url)
         {

@@ -31,7 +31,7 @@ Before each slice, inspect the current source, pinned engine, working trees, act
 ## 3. Navigation, URLs and application state
 
 - [ ] Audit location, URL and URLSearchParams behavior and implement demonstrated gaps, including encoding, relative resolution, fragments and origin rules.
-- [ ] Implement page-visible history and session-history state: `pushState`, `replaceState`, back/forward, `popstate`, hash navigation and navigation replacement. Define browsing-context ownership and state cloning.
+- [x] Implement page-visible history and session-history state: `pushState`, `replaceState`, back/forward, `popstate`, hash navigation and navigation replacement. Define browsing-context ownership and state cloning.
 - [ ] Verify localStorage, sessionStorage and storage events across origins and views, including persistence, quota, privacy and page teardown.
 
 ## 4. Networking and data
@@ -105,3 +105,17 @@ Implemented in `DomBindings.cs`:
 Tests: Checks §84 (11 assertions) pins the phase order and `eventPhase` values, capture for non-bubbling events, both stop semantics, once, capture-aware removal, dedup, and the two MutationObserver fixtures. Full gate after the slice: Checks §§1–84, 845 ok / 0 failed.
 
 Remaining gaps recorded: no focus/blur or input-event specific behavior beyond the generic dispatch; listener exception reporting still collects into `DispatchErrors` without a page-visible error event; `composedPath()` and capture-phase delivery to window listeners are absent (window listeners remain a separate bucket fired by the pipeline, not a path step); transient registered observers (removed-node observation) remain out of scope, as recorded in §69.
+
+## Programme record — slice 3: session history (2026-12-02)
+
+Ownership (the joint model the priority programme's P6 audit required before any pushState work): the VIEW owns the session-history list for its browsing context, because it outlives every document realm. Entries carry URL, state, and the generation of the document that created them; cross-document entries append at publish (forward entries truncated, as in browsers), pushState entries share the current generation. The shell's own URL list is deleted — its back/forward buttons now call the view's traversal and its address bar follows the view's HistoryChanged event, so script-initiated and pushState navigations are reflected too (the old shell list silently missed both).
+
+Implemented:
+
+- Bindings: a `history` object (`length`, `state`, `scrollRestoration` accepted with no scroll behavior, `pushState`/`replaceState`/`back`/`forward`/`go`; `go(0)` reloads through the normal navigation path). State is serialized with the realm's own `JSON.stringify` and stored as text — the structured-clone subset for this browser: JSON-shaped values round-trip exactly, `undefined` stores as null, cyclic or BigInt state raises `DataCloneError`, functions and symbols drop per JSON rules. Cross-origin (or unresolvable) state URLs raise `SecurityError`; the document URL itself (`PageContext.Uri`) follows the current entry, so `location`, fetch base resolution and the shell all read the traversed/pushed URL.
+- View: in-place traversal for same-generation targets (index move, URL update, popstate queued on the page's task queue, hashchange when the fragment moved); cross-generation traversal reloads through the pipeline and, once the restored document's scripts and lifecycle events have run, fires popstate with the entry's state (and hashchange on a fragment move). A restore is bound to the next publish by a serial, so a superseding navigation cannot consume it; a failed traversal navigation clears the pending restore.
+- popstate/hashchange are window events whose payload (`state`, `oldURL`/`newURL`) is set as own properties on the event object at dispatch.
+
+Tests: Checks §85 (14 assertions): entry/state basics, SecurityError and DataCloneError by name, replaceState, in-place back/forward/go with popstate state, out-of-range no-op, forward truncation, hashchange on fragment traversal, cross-document append, and cross-document traversal restoring state into the reloaded document (observed through localStorage, which outlives the realm). Full gate after the slice: Checks §§1–85, 859 ok / 0 failed; the App (shell changes) builds clean.
+
+Remaining gaps recorded: no scroll-position restoration (`scrollRestoration` is a stored string only); state is the JSON subset, not full structured clone (no Date/Map/Set/Blob/ArrayBuffer states, no identity preservation); a traversal that crosses several entries reloads the target document directly rather than stepping; `history` traversal initiated while a navigation is building is not queued against it.
