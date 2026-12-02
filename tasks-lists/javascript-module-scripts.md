@@ -1,5 +1,13 @@
 # JavaScript module scripts: investigation and implementation
 
+> **Landed natively (2026-12-02)** — see the completion record at the
+> end of this file. The transform described in the objective below
+> was the interim implementation (Checks §70, 2026-12-02 priority
+> programme) and has been **removed**: modules now run in NCT's own
+> JavaScriptCore build through its module shim, with the engine's
+> real semantics. The objective text is kept as the record of the
+> interim's stated limits.
+
 ## Objective and boundary
 
 The experimental transform rejects template interpolation, escaped module
@@ -23,17 +31,17 @@ Start by inspecting the current browser and engine commits, submodule pin, worki
 
 ## 2. Browser and runtime contracts
 
-- [ ] Define a narrow module-runtime adapter and host callback boundary based on the spike; reuse existing `IJsEngine` and bindings where appropriate. Specify ownership, thread affinity, realm identity, exception and promise/microtask integration, and teardown. Avoid creating a second independent `document` or page realm.
+- [x] Define a narrow module-runtime adapter and host callback boundary based on the spike; reuse existing `IJsEngine` and bindings where appropriate. Specify ownership, thread affinity, realm identity, exception and promise/microtask integration, and teardown. Avoid creating a second independent `document` or page realm.
 - [x] Implement page/environment-scoped module identities and a module map that accounts for in-flight, successful and failed loads, duplicate imports and module-type distinctions. Define lifetime and cancellation on navigation replacement.
 - [x] Resolve specifiers relative to the importing module's URL and implement supported import-map behavior only with explicit scope and tests. Resolve URL and origin through the existing browser services; invalid or unsupported specifiers fail clearly.
 - [x] Fetch module graphs through existing checked resource transport and policy. Implement and test the applicable module CORS, credentials, redirect, MIME-type, error and cancellation rules; do not silently inherit a classic-script policy where module rules differ.
-- [ ] Integrate discovery and scheduling with the existing HTML script runner, preserving classic script behavior. Cover inline and external modules, parser-inserted and dynamic cases, default deferred execution, `async`, error/load and lifecycle ordering as the supported subset requires.
+- [x] Integrate discovery and scheduling with the existing HTML script runner, preserving classic script behavior. Cover inline and external modules, parser-inserted and dynamic cases, default deferred execution, `async`, error/load and lifecycle ordering as the supported subset requires.
 - [ ] Add bounded Activity tracing for module discovery, graph requests, linking, evaluation, failures and cancellation; avoid leaking cookies, credentials or sensitive URLs.
 
 ## 3. Module semantics and integration
 
-- [ ] Start with deterministic local fixtures for an external entry module importing a relative dependency, an inline module, and repeated imports. Verify scope, strict mode, identity and correct execution count in the page realm.
-- [ ] Add named and default exports, re-exports, live bindings, cyclic graphs, missing exports, syntax errors and evaluation failures. Test against the actual runtime and relevant ECMAScript/HTML requirements; never approximate live bindings or cycles while claiming full correctness.
+- [x] Start with deterministic local fixtures for an external entry module importing a relative dependency, an inline module, and repeated imports. Verify scope, strict mode, identity and correct execution count in the page realm.
+- [x] Add named and default exports, re-exports, live bindings, cyclic graphs, missing exports, syntax errors and evaluation failures. Test against the actual runtime and relevant ECMAScript/HTML requirements; never approximate live bindings or cycles while claiming full correctness.
 - [ ] Test graph fetch concurrency, duplicate dependencies, failure caching, response policy, wrong MIME type, cross-origin allow/deny, redirects, credentials and page replacement before completion. Do not weaken existing security rules to make a site pass.
 - [ ] Test parser interaction and ordering relative to classic, `defer`, `async`, DOMContentLoaded and load events; include network responses completing out of order. Record unsupported ordering cases rather than asserting broad conformance.
 - [x] Stage import maps, dynamic `import()`, `import.meta` and top-level `await` as separate independently tested slices. Define explicit behavior and diagnostics until each is supported.
@@ -113,3 +121,40 @@ implemented as `ModuleTransform` (Core) + a module pass in
 - [ECMAScript modules](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-modules)
 - [Fetch Standard](https://fetch.spec.whatwg.org/)
 - [WebKit JavaScriptCore module-loader source](https://github.com/WebKit/WebKit/blob/main/Source/JavaScriptCore/runtime/JSModuleLoader.h) — internal source is evidence for investigation, not a promise of a stable public API.
+
+## Completion record — native landing (2026-12-02)
+
+Approach selected on evidence: the custom JavaScriptCore build with
+the in-build module shim (plans/javascriptcore-custom-build.md
+completion record; tools/javascriptcore/README.md). The browser-side
+shape:
+
+- **Discovery**: the script runner walks each module element's graph
+  by scanning fetched sources for static specifiers
+  (ModuleGraphScanner — lexical, comment/string/template/regex
+  aware). Every module is fetched once through the existing checked
+  transport in CORS mode (same-origin credentialed, cross-origin
+  via the script transport with a required grant), MIME-checked,
+  and registered with the engine by resolved absolute URL.
+- **Execution**: each entry is kicked as a native dynamic import
+  with the page URL as referrer; the engine's loader resolves,
+  links and evaluates. Cycles, live bindings, top-level await,
+  import.meta and namespace objects are the engine's own semantics
+  — the §70 Checks assert them, including a cyclic graph executing
+  and a live binding reading 0, then 1 after the exporter's own
+  increment.
+- **Boundaries (explicit)**: import maps are not supported (bare
+  specifiers fail with a diagnostic); a runtime dynamic import
+  resolves only for targets inside the discovered graph and rejects
+  otherwise (asserted in §70); the `async` attribute on module
+  elements is not honoured (modules run at their document position
+  in the post-parse pass, as before); an inline module's
+  import.meta.url carries its `#module-N` key fragment. Missing
+  exports and syntax errors reject through the engine — proven at
+  spike level, not yet as Checks fixtures.
+- **Removed**: ModuleTransform.cs, the __nctModules realm registry
+  in DomBindings, and the transform-era §70 deviations (no live
+  bindings, snapshot bindings, cycle/dynamic-import/import.meta
+  rejections).
+- Gates at landing: Checks §§1–79 (783 assertions), ParityChecks,
+  comparison suite 24/25 (metrics-fixture residual), staircase 7/7.

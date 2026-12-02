@@ -26,6 +26,68 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         NativeLibrary.TryLoad(Lib, typeof(JavaScriptCoreEngine).Assembly, null, out _));
     public static bool IsAvailable => available.Value;
 
+    // ---- native module support (custom JavaScriptCore build) ----
+    // The custom build exports NCTJSCSetModuleFetchCallback (see
+    // tools/javascriptcore/README.md); stock DLLs do not, and then
+    // ModulesAvailable is false and module scripts fail with a
+    // diagnostic. Registration is process-global in the shim; the
+    // callback receives the requesting context, and this registry
+    // routes it to that context's engine, whose source map the view
+    // filled from the checked transport before evaluation — the
+    // engine itself never fetches anything.
+    private static readonly object moduleGate = new();
+    private static readonly Dictionary<IntPtr, WeakReference<JavaScriptCoreEngine>> enginesByContext = new();
+    private static ModuleFetchCallback? moduleFetchDelegate;
+    private static readonly Lazy<bool> modulesAvailable = new(InitModuleSupport);
+
+    /// <summary>True when the loaded JavaScriptCore is NCT's custom
+    /// build with the module shim: native ES modules can run.</summary>
+    public static bool ModulesAvailable => modulesAvailable.Value;
+
+    private static bool InitModuleSupport()
+    {
+        if (!IsAvailable) return false;
+        if (!NativeLibrary.TryLoad(Lib, typeof(JavaScriptCoreEngine).Assembly, null, out var handle)) return false;
+        if (!NativeLibrary.TryGetExport(handle, "NCTJSCSetModuleFetchCallback", out var export)) return false;
+        var setter = Marshal.GetDelegateForFunctionPointer<SetModuleFetchCallbackNative>(export);
+        moduleFetchDelegate = OnModuleFetch;
+        setter(Marshal.GetFunctionPointerForDelegate(moduleFetchDelegate), IntPtr.Zero);
+        return true;
+    }
+
+    private static IntPtr OnModuleFetch(IntPtr host, IntPtr ctx, IntPtr keyPtr, IntPtr referrerPtr)
+    {
+        try
+        {
+            var key = Marshal.PtrToStringUni(keyPtr);
+            if (key is null) return IntPtr.Zero;
+            JavaScriptCoreEngine? engine;
+            lock (moduleGate)
+            {
+                if (!enginesByContext.TryGetValue(ctx, out var weak) || !weak.TryGetTarget(out engine))
+                    return IntPtr.Zero;
+            }
+            // The fetch runs on the evaluating thread, which already
+            // holds the engine gate through Evaluate — Monitor is
+            // reentrant, so this cannot deadlock in that flow.
+            string? source;
+            lock (engine.gate)
+            {
+                if (engine.disposed) return IntPtr.Zero;
+                source = engine.moduleSources.TryGetValue(key, out var s) ? s : null;
+            }
+            if (source is null) return IntPtr.Zero;
+            // The shim frees the returned buffer with the CRT free();
+            // allocate from the same CRT (ucrtbase) so the pair matches.
+            var buffer = Malloc((nuint)((source.Length + 1) * 2));
+            if (buffer == IntPtr.Zero) return IntPtr.Zero;
+            Marshal.Copy(source.ToCharArray(), 0, buffer, source.Length);
+            Marshal.WriteInt16(buffer, source.Length * 2, 0);
+            return buffer;
+        }
+        catch { return IntPtr.Zero; }
+    }
+
     private readonly object gate = new();
     private readonly JsTaskScheduler scheduler = new();
     private IntPtr group;
@@ -33,6 +95,11 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private DomBindings? dom;
     private BrowserDocument? boundDocument;
     private bool disposed;
+    private readonly Dictionary<string, string> moduleSources = new(StringComparer.Ordinal);
+    private readonly Dictionary<int, TaskCompletionSource<string?>> moduleCompletions = new();
+    private int moduleCompletionSeq;
+    private ModuleSettleCallback? settleDelegate;
+    private IntPtr settleFunction;
 
     /// <summary>Installs the `document` global, bound to the given managed
     /// document. Script mutations go through the document façade and its
@@ -107,6 +174,98 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         context = JSGlobalContextCreateInGroup(group, IntPtr.Zero);
         if (group == IntPtr.Zero || context == IntPtr.Zero)
             throw new InvalidOperationException("JavaScriptCore failed to create a script context.");
+        _ = ModulesAvailable; // registers the process-wide module fetch callback
+        lock (moduleGate) enginesByContext[context] = new WeakReference<JavaScriptCoreEngine>(this);
+        InstallModuleSettle();
+    }
+
+    /// <summary>Installs the __nctModuleSettle host function the
+    /// module entry kick (EvaluateModuleEntryAsync) completes
+    /// through: (id, ok, errorText). An NCT-internal name, not a
+    /// web API.</summary>
+    private void InstallModuleSettle()
+    {
+        settleDelegate = OnModuleSettle;
+        var name = JSStringCreateWithUTF8CString("__nctModuleSettle");
+        try
+        {
+            var fn = JSObjectMakeFunctionWithCallback(context, name, settleDelegate);
+            if (fn == IntPtr.Zero) return;
+            JSValueProtect(context, fn);
+            settleFunction = fn;
+            var prop = JSStringCreateWithUTF8CString("__nctModuleSettle");
+            try { JSObjectSetProperty(context, JSContextGetGlobalObject(context), prop, fn, 0, out _); }
+            finally { JSStringRelease(prop); }
+        }
+        finally { JSStringRelease(name); }
+    }
+
+    private IntPtr OnModuleSettle(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        try
+        {
+            if (count >= 3)
+            {
+                var id = (int)JSValueToNumber(ctx, Marshal.ReadIntPtr(arguments, 0), out _);
+                var ok = JSValueToBoolean(ctx, Marshal.ReadIntPtr(arguments, IntPtr.Size));
+                var error = ValueToString(Marshal.ReadIntPtr(arguments, IntPtr.Size * 2));
+                TaskCompletionSource<string?>? pending = null;
+                lock (gate)
+                {
+                    if (moduleCompletions.Remove(id, out var found)) pending = found;
+                }
+                pending?.TrySetResult(ok ? null : error);
+            }
+        }
+        catch { /* a settle failure must not escape into the engine */ }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Replaces the module source map the native loader
+    /// serves for this context: resolved absolute URL → source text.
+    /// The view fills it from the checked transport (graph discovery)
+    /// before kicking any module entry; a key absent from the map
+    /// fails its fetch, so an undiscovered module (e.g. a dynamic
+    /// import outside the discovered graph) rejects.</summary>
+    public void SetModuleSources(IReadOnlyDictionary<string, string> sources)
+    {
+        ArgumentNullException.ThrowIfNull(sources);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            moduleSources.Clear();
+            foreach (var (key, source) in sources) moduleSources[key] = source;
+        }
+    }
+
+    /// <summary>Kicks a native module entry by its resolved key and
+    /// completes when the module (and its graph) has evaluated:
+    /// null on success, the error text on rejection. The kick is a
+    /// dynamic import evaluated with the page URL as its source URL,
+    /// so relative resolution inside it behaves as the page's.</summary>
+    public async Task<string?> EvaluateModuleEntryAsync(string key, string baseSourceUrl, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        if (!ModulesAvailable)
+            return "native modules are unavailable in this JavaScriptCore build (the module shim export is missing)";
+        TaskCompletionSource<string?> completion;
+        int id;
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            id = ++moduleCompletionSeq;
+            completion = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            moduleCompletions[id] = completion;
+        }
+        var script = "import(" + System.Text.Json.JsonSerializer.Serialize(key)
+            + ").then(function () { __nctModuleSettle(" + id + ", true, ''); }, function (e) { __nctModuleSettle(" + id
+            + ", false, String(e && e.message ? e.message : e)); })";
+        try { EvaluateCore(script, baseSourceUrl); }
+        catch (JavaScriptException ex) { lock (gate) moduleCompletions.Remove(id); return ex.Message; }
+        catch (ObjectDisposedException) { lock (gate) moduleCompletions.Remove(id); return "the page's script context was disposed"; }
+        using (cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken)))
+            return await completion.Task.ConfigureAwait(false);
     }
 
     public object? Evaluate(string script)
@@ -115,18 +274,32 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            var jsScript = JSStringCreateWithUTF8CString(script);
-            // A zero string means the UTF-8 conversion failed; evaluating a
-            // null script would silently no-op (the U+2019 bug — any script
-            // containing a right single quote vanished without a trace).
-            if (jsScript == IntPtr.Zero) throw new InvalidOperationException("JavaScriptCore could not convert the script text to UTF-8.");
-            try
-            {
-                var result = JSEvaluateScript(context, jsScript, IntPtr.Zero, IntPtr.Zero, 1, out var exception);
-                if (exception != IntPtr.Zero) throw new JavaScriptException(ValueToString(exception));
-                return Convert(result);
-            }
-            finally { JSStringRelease(jsScript); }
+            return EvaluateCore(script, null);
+        }
+    }
+
+    /// <summary>Evaluate under the engine gate (the caller holds it),
+    /// optionally with a source URL — module entry kicks pass the
+    /// page URL so dynamic-import resolution has the page as its
+    /// referrer.</summary>
+    private object? EvaluateCore(string script, string? sourceUrl)
+    {
+        var jsScript = JSStringCreateWithUTF8CString(script);
+        // A zero string means the UTF-8 conversion failed; evaluating a
+        // null script would silently no-op (the U+2019 bug — any script
+        // containing a right single quote vanished without a trace).
+        if (jsScript == IntPtr.Zero) throw new InvalidOperationException("JavaScriptCore could not convert the script text to UTF-8.");
+        var jsUrl = sourceUrl is null ? IntPtr.Zero : JSStringCreateWithUTF8CString(sourceUrl);
+        try
+        {
+            var result = JSEvaluateScript(context, jsScript, IntPtr.Zero, jsUrl, 1, out var exception);
+            if (exception != IntPtr.Zero) throw new JavaScriptException(ValueToString(exception));
+            return Convert(result);
+        }
+        finally
+        {
+            JSStringRelease(jsScript);
+            if (jsUrl != IntPtr.Zero) JSStringRelease(jsUrl);
         }
     }
 
@@ -220,6 +393,13 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             dom?.Dispose();
             dom = null;
             scheduler.Clear();
+            if (context != IntPtr.Zero)
+            {
+                lock (moduleGate) enginesByContext.Remove(context);
+                foreach (var pending in moduleCompletions.Values)
+                    pending.TrySetResult("the page's script context was disposed");
+                moduleCompletions.Clear();
+            }
             if (context != IntPtr.Zero) JSGlobalContextRelease(context);
             if (group != IntPtr.Zero) JSContextGroupRelease(group);
             context = group = IntPtr.Zero;
@@ -239,4 +419,18 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueToBoolean(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueToStringCopy(IntPtr ctx, IntPtr value, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSContextGetGlobalObject(IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeFunctionWithCallback(IntPtr ctx, IntPtr name, ModuleSettleCallback callAsFunction);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, uint attributes, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeUndefined(IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueProtect(IntPtr ctx, IntPtr value);
+    [DllImport("ucrtbase.dll", EntryPoint = "malloc", CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr Malloc(nuint size);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr ModuleFetchCallback(IntPtr host, IntPtr ctx, IntPtr key, IntPtr referrer);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr ModuleSettleCallback(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
+
+    private delegate void SetModuleFetchCallbackNative(IntPtr callback, IntPtr host);
 }

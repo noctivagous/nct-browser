@@ -1311,7 +1311,7 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
         Check(await Result("crossPort") == "err", "fetch subset: a cross-origin fetch (distinct port) rejects without a CORS grant");
         Check(serverB.Requests.Count == 1 && serverB.Requests[0].Cookie is null, "fetch subset: the cross-origin request WAS sent (CORS protects reading) but carried no cookies");
         Check(await Result("redirCross") == "err", "fetch subset: a cross-origin redirect target without a grant rejects");
-        Check(serverB.Requests.Count == 2 && serverB.Requests.All(r => r.Cookie is null), "fetch subset: the redirect hop was also sent credential-free; the response was discarded, not read");
+        Check(serverB.Requests.Count == 1 && serverB.Requests.All(r => r.Cookie is null), "fetch subset: the cross-origin redirect hop is denied BEFORE sending (per-hop CORS is unimplemented — de635ea); only the direct request reached the other origin, credential-free");
         Check(await Result("setCookie") == "ok:200", "fetch subset: the cookie-setting fetch succeeds");
         Check(await Result("redirSame") == "ok:200:a-data", "fetch subset: a same-origin redirect resolves");
         Check(serverA.Requests.Any(r => r.Path == "/data" && r.Cookie is not null && r.Cookie.Contains("sid=abc")),
@@ -1552,7 +1552,7 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
         Check(await CResult("none") == "err", "cors: no grant rejects");
         Check(corsB.Requests.Any(r => r.Path == "/none"), "cors: the ungranted request WAS sent — CORS protects reading, not sending");
         Check(await CResult("wrong") == "err", "cors: a grant for a different origin rejects");
-        Check(await CResult("redirToA") == "ok:200:a-data", "cors: a redirect chain ending same-origin resolves (only the final response is evaluated)");
+        Check(await CResult("redirToA") == "err", "cors: a redirect chain that changes origin rejects before the hop is sent (de635ea restriction, documented in docs/cors-design.md — supersedes the earlier chain-resolves behavior)");
         Check(await CResult("crossSet") == "ok:200:set" && await CResult("starAgain") == "ok:200:b-star", "cors: the cross-origin cookie-setting fetch itself resolves under its grant");
         var starRequests = corsB.Requests.Where(r => r.Path == "/star").ToList();
         Check(starRequests.Count == 2 && starRequests.All(r => r.Cookie is null),
@@ -2785,7 +2785,22 @@ if (LexborHtmlParser.IsAvailable && File.Exists(@"C:\Windows\Fonts\arial.ttf") &
     var fontFetch = new FontFaceFetcher(@"C:\Windows\Fonts\arial.ttf");
     var f55View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fontFetch), fontFetch, networkGrant);
     await f55View.NavigateAsync(new Uri("https://fontface.test/"));
+    // Fonts land in the background since the responsiveness
+    // programme (publication no longer waits for them): poll the
+    // relayout until the registration is visible or 5s pass.
     var f55 = f55View.Relayout(600, 300)!;
+    for (int i = 0; i < 100; i++)
+    {
+        var probePs = f55View.Document!.Descendants(f55View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+        double ProbeWidth(int idx)
+        {
+            var tid = probePs[idx].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+            return f55.Fragments.First(f => f.SourceNodeId == tid).BorderBox.Width;
+        }
+        if (Math.Abs(ProbeWidth(0) - ProbeWidth(1)) < 0.01) break;
+        await Task.Delay(50);
+        f55 = f55View.Relayout(600, 300)!;
+    }
     var ps55 = f55View.Document!.Descendants(f55View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
     double TextWidth55(int i)
     {
@@ -2802,6 +2817,18 @@ if (LexborHtmlParser.IsAvailable && File.Exists(@"C:\Windows\Fonts\arial.ttf") &
     using var f55bView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fontFetch2), fontFetch2, networkGrant);
     await f55bView.NavigateAsync(new Uri("https://fontface.test/"));
     var f55b = f55bView.Relayout(600, 300)!;
+    for (int i = 0; i < 100; i++)
+    {
+        var probePsB = f55bView.Document!.Descendants(f55bView.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+        double ProbeWidthB(int idx)
+        {
+            var tid = probePsB[idx].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+            return f55b.Fragments.First(f => f.SourceNodeId == tid).BorderBox.Width;
+        }
+        if (Math.Abs(ProbeWidthB(0) - ProbeWidthB(2)) < 0.01) break;
+        await Task.Delay(50);
+        f55b = f55bView.Relayout(600, 300)!;
+    }
     var ps55b = f55bView.Document!.Descendants(f55bView.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
     double TextWidth55b(int i)
     {
@@ -3417,12 +3444,16 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - MutationObserver checks not run");
 
-// ---- 70. Module scripts (P2, experimental transform): the graph
-// is fetched in CORS mode, transformed to classic scripts over a
-// hidden realm registry, and evaluated dependency-first, each
-// module once. Cycles, dynamic import and non-JS MIME types fail
-// closed with diagnostics; nothing executes as a classic script.
-if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+// ---- 70. Module scripts (native, custom JSC build): the graph
+// is discovered by scanning static specifiers, fetched in CORS
+// mode through the checked transport, registered with the engine,
+// and executed by the engine's own module loader — cycles, live
+// bindings, top-level await and import.meta are native semantics.
+// A runtime dynamic import resolves when its target is in the
+// discovered graph and rejects when it is not. Non-JS MIME types,
+// ungranted cross-origin responses and bare specifiers fail closed
+// with diagnostics; nothing executes as a classic script.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScriptCoreEngine.ModulesAvailable)
 {
     using var modView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new ModuleFetcher()), pageCapabilities: networkGrant);
     await modView.NavigateAsync(new Uri("https://mod.test/"));
@@ -3430,7 +3461,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check((string?)modView.Evaluate("__order.join(',')") == "dep,main",
         "modules: a dependency evaluates before its importer");
     Check((string?)modView.Evaluate("__main") == "dep-default:42:hi",
-        "modules: default, named and function exports bind through the transform");
+        "modules: default, named and function exports bind");
     Check((string?)modView.Evaluate("__ns") == "42:dep-default",
         "modules: a namespace import reads the dependency's exports object");
     Check((double?)modView.Evaluate("__sharedCount") == 1,
@@ -3439,22 +3470,34 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "modules: named and star re-exports forward the dependency's values");
     Check((string?)modView.Evaluate("__cors") == "cdn-lib",
         "modules: a cross-origin module with a CORS grant executes");
-    Check((bool?)modView.Evaluate("window.__x === undefined && window.__dyn === undefined && window.__notjs === undefined && window.__nocors === undefined && window.__bare === undefined") == true,
-        "modules: cyclic, dynamic-import, wrong-MIME, ungranted-CORS and bare-specifier modules never execute");
+    Check((string?)modView.Evaluate("__x") == "y",
+        "modules: a cyclic graph executes with the engine's linking (the back-edge binding is not read during the cycle)");
+    Check((string?)modView.Evaluate("__live") == "0,1",
+        "modules: bindings are live — an importer reads the export's current value, not a snapshot");
+    Check((string?)modView.Evaluate("__tla") == "tl",
+        "modules: top-level await completes before the entry settles");
+    Check((string?)modView.Evaluate("__meta") == "https://mod.test/meta.js",
+        "modules: import.meta.url is the module's resolved key");
+    Check((double?)modView.Evaluate("__dynNs") == 42,
+        "modules: a dynamic import of a module in the discovered graph resolves to its namespace");
+    Check((string?)modView.Evaluate("__ghost") == "rejected" && (bool?)modView.Evaluate("__ghostEntry === true") == true,
+        "modules: a dynamic import outside the discovered graph rejects (its source was never fetched)");
+    Check((bool?)modView.Evaluate("window.__notjs === undefined && window.__nocors === undefined && window.__bare === undefined") == true,
+        "modules: wrong-MIME, ungranted-CORS and bare-specifier modules never execute");
     Check(modDiagnostics.Any(d => d.Contains("bare specifier")),
         "modules: a bare specifier without an import map is rejected with a diagnostic");
-    Check(modDiagnostics.Any(d => d.Contains("cyclic module imports")),
-        "modules: a cyclic graph is rejected with a diagnostic");
-    Check(modDiagnostics.Any(d => d.Contains("dynamic import()")),
-        "modules: dynamic import() is rejected by the transform with a diagnostic");
+    Check(!modDiagnostics.Any(d => d.Contains("cyclic")),
+        "modules: no diagnostic claims cyclic imports are unsupported (they are native now)");
     Check(modDiagnostics.Any(d => d.Contains("not a JavaScript MIME type")),
         "modules: a non-JavaScript MIME type is refused with a diagnostic");
     Check(modDiagnostics.Any(d => d.Contains("CORS")),
         "modules: a cross-origin module without a CORS grant is refused with a diagnostic");
-    Check((bool?)modView.Evaluate("Object.keys(window).indexOf('__nctModules') === -1 && typeof __nctModules === 'object'") == true,
-        "modules: the registry exists for transformed code but is not an enumerable window key");
+    Check((bool?)modView.Evaluate("typeof __nctModules === 'undefined'") == true,
+        "modules: no transform registry exists on the global (modules are the engine's own)");
     Console.WriteLine("Browser module-script checks passed");
 }
+else if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+    Console.WriteLine("skip: the loaded JavaScriptCore has no module shim - module script checks not run");
 else Console.WriteLine("skip: lexbor or JSC unavailable - module script checks not run");
 
 // ---- 71. fetch() P3 surface: methods, author headers, string
@@ -3772,6 +3815,55 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - iframe checks not run");
 
+// ---- 79. Responsiveness programme: navigation progress reports
+// name the stages as they run; @font-face fonts no longer block
+// publication (they load in the background, concurrently, and
+// register when they land); a data: URL image decodes locally
+// with no network request. Fixture delays: stylesheet 300ms,
+// each of two font faces 1200ms — serial or blocking font work
+// cannot meet the deadlines below.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exists(@"C:\Windows\Fonts\arial.ttf"))
+{
+    var respFetch = new ResponsivenessFetcher(@"C:\Windows\Fonts\arial.ttf");
+    using var respView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), respFetch), respFetch, networkGrant);
+    var progressStages = new List<string>();
+    respView.NavigationProgress += info => { lock (progressStages) progressStages.Add(info.Stage); };
+    var respWatch = System.Diagnostics.Stopwatch.StartNew();
+    await respView.NavigateAsync(new Uri("https://resp.test/"));
+    var navMs = respWatch.ElapsedMilliseconds;
+    Check(navMs < 900, $"responsiveness: navigation completed without waiting for the 1200ms fonts (took {navMs}ms)");
+    string[] stagesSnapshot;
+    lock (progressStages) stagesSnapshot = progressStages.ToArray();
+    Check(stagesSnapshot.Contains("Downloading") && stagesSnapshot.Contains("Loading styles and fonts") && stagesSnapshot.Contains("Running scripts") && stagesSnapshot.Contains("Complete"),
+        $"responsiveness: progress reported the lifecycle stages (saw: {string.Join(", ", stagesSnapshot.Distinct())})");
+    // Both faces land in the background, concurrently: parallel
+    // arrival is ~300 (sheet) + 1200 (one round trip); serial
+    // would need a second 1200ms trip after the first.
+    var fontsDeadline = 2400 - (int)navMs;
+    var fontsLanded = false;
+    for (int i = 0; i < fontsDeadline / 50 && !fontsLanded; i++)
+    {
+        await Task.Delay(50);
+        fontsLanded = FontResolver.Resolve(new FontFace("SlowFaceA")).FamilyName == "Arial"
+            && FontResolver.Resolve(new FontFace("SlowFaceB")).FamilyName == "Arial";
+    }
+    Check(fontsLanded, $"responsiveness: both delayed faces registered concurrently in the background (elapsed {respWatch.ElapsedMilliseconds}ms)");
+    Check(respView.ImageCount == 1, $"responsiveness: the data: image decoded locally (images {respView.ImageCount})");
+    Check(respView.ImageDiagnostics.Count == 0, $"responsiveness: no image diagnostics for the data: image (saw: {string.Join("; ", respView.ImageDiagnostics)})");
+    var respLayout = respView.Relayout(800, 600)!;
+    var imgNode = respView.Document!.Descendants(respView.Document.DocumentNode).First(n => n.Name == "img");
+    var imgBox = respLayout.Fragments.First(f => f.SourceNodeId == imgNode.Id).BorderBox;
+    using var respSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    respView.Paint(respSurface.Canvas, 800);
+    respSurface.Canvas.Flush();
+    using var respSnapshot = respSurface.Snapshot();
+    using var respBitmap = SkiaSharp.SKBitmap.FromImage(respSnapshot);
+    var imgPx = respBitmap.GetPixel((int)(imgBox.X + 2), (int)(imgBox.Y + 2));
+    Check(imgPx.Red > 180 && imgPx.Green < 90 && imgPx.Blue < 90, $"responsiveness: the data: image paints its own pixels (pixel {imgPx})");
+    Console.WriteLine("Browser responsiveness checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable or no system font fixture - responsiveness checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4042,6 +4134,54 @@ sealed class FontFaceFetcher(string fontFile) : PageFetcher
     }
 }
 
+/// <summary>Serves the section-79 responsiveness page: a slow
+/// stylesheet (300ms) declaring two @font-face faces whose font
+/// downloads each take 1200ms, an inline script, and a data: URL
+/// image (a 4x4 red PNG encoded at construction).</summary>
+sealed class ResponsivenessFetcher(string fontFile) : PageFetcher
+{
+    private readonly string dataPng = MakeRedPngBase64();
+
+    private static string MakeRedPngBase64()
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(4, 4));
+        surface.Canvas.Clear(SkiaSharp.SKColors.Red);
+        surface.Canvas.Flush();
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return Convert.ToBase64String(data.ToArray());
+    }
+
+    private string Html => "<html><head><link rel=\"stylesheet\" href=\"https://resp.test/slow.css\"></head><body>"
+        + "<p>responsiveness</p>"
+        + $"<img src=\"data:image/png;base64,{dataPng}\" width=\"8\" height=\"8\">"
+        + "<script>document.title = 'resp';</script>"
+        + "</body></html>";
+
+    private const string Css = "@font-face { font-family: 'SlowFaceA'; src: url('https://resp.test/a.ttf') format('truetype'); }"
+        + "@font-face { font-family: 'SlowFaceB'; src: url('https://resp.test/b.ttf') format('truetype'); }"
+        + "p { font-family: 'SlowFaceA'; }";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        if (uri.AbsolutePath == "/slow.css")
+        {
+            await Task.Delay(300, cancellationToken);
+            return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(Css));
+        }
+        if (uri.AbsolutePath is "/a.ttf" or "/b.ttf")
+        {
+            await Task.Delay(1200, cancellationToken);
+            return new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile));
+        }
+        return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+    }
+}
+
 /// <summary>Serves the section-56 calc() page.</summary>
 sealed class CalcFetcher : PageFetcher
 {
@@ -4154,6 +4294,10 @@ sealed class ModuleFetcher : PageFetcher
         + "<script type=\"module\" src=\"https://mod.test/bare-entry.js\"></script>"
         + "<script type=\"module\" src=\"https://cdn.test/lib.js\"></script>"
         + "<script type=\"module\" src=\"https://nocors.test/lib.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/live-entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/tla-entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/meta.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/ghost-entry.js\"></script>"
         + "</body></html>";
 
     private static FetchedPage Js(Uri uri, string source) =>
@@ -4179,7 +4323,12 @@ sealed class ModuleFetcher : PageFetcher
             "/x.js" => Js(uri, "import { y } from './y.js'; window.__x = y; export const x = 'x';"),
             "/y.js" => Js(uri, "import { x } from './x.js'; export const y = 'y';"),
             "/dyn.js" => Js(uri, "export const p = import('./dep.js'); window.__dyn = true;"),
-            "/dyn-entry.js" => Js(uri, "import { p } from './dyn.js'; window.__dynEntry = true;"),
+            "/dyn-entry.js" => Js(uri, "import { p } from './dyn.js'; p.then(ns => { window.__dynNs = ns.answer; }); window.__dynEntry = true;"),
+            "/live.js" => Js(uri, "export let n = 0; export function inc() { n++; }"),
+            "/live-entry.js" => Js(uri, "import { n, inc } from './live.js'; var before = n; inc(); window.__live = before + ',' + n;"),
+            "/tla-entry.js" => Js(uri, "const v = await Promise.resolve('tl'); window.__tla = v;"),
+            "/meta.js" => Js(uri, "window.__meta = import.meta.url;"),
+            "/ghost-entry.js" => Js(uri, "import('./ghost-target.js').then(() => { window.__ghost = 'loaded'; }, () => { window.__ghost = 'rejected'; }); window.__ghostEntry = true;"),
             "/notjs.js" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("window.__notjs = true;")),
             "/bare-entry.js" => Js(uri, "import x from 'lodash'; window.__bare = true;"),
             _ => new FetchedPage(uri, 404, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("")),

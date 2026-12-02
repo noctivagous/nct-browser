@@ -329,37 +329,6 @@ internal sealed class DomBindings : IDisposable
         InstallMutationObserver();
         InstallUrlAndImage();
         InstallStorage();
-        InstallModuleRegistry();
-    }
-
-    /// <summary>The module registry for the experimental module
-    /// transform (see ModuleTransform): a hidden, non-enumerable,
-    /// non-writable plain object mapping absolute module URLs to
-    /// their exports objects. Transformed module code registers
-    /// its own entry before its body runs and reads its
-    /// dependencies' entries (the runner evaluates dependencies
-    /// first). It is an implementation detail, not a web API: it
-    /// cannot be enumerated, reassigned or deleted from page code.</summary>
-    private void InstallModuleRegistry()
-    {
-        var registry = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
-        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
-        SetProp(descriptor, "value", registry);
-        SetProp(descriptor, "writable", JSValueMakeBoolean(context, false));
-        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, false));
-        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, false));
-        var objectCtor = GetGlobalProp("Object");
-        var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
-        var global = JSContextGetGlobalObject(context);
-        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
-        try
-        {
-            Marshal.WriteIntPtr(args, 0, global);
-            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, "__nctModules"));
-            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
-            JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
-        }
-        finally { Marshal.FreeHGlobal(args); }
     }
 
     private void SetGlobal(string name, IntPtr value)

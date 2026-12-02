@@ -10,6 +10,18 @@ using SkiaSharp;
 
 namespace Nct.Browser.Rendering;
 
+/// <summary>One navigation progress report (responsiveness
+/// programme): the stage the pipeline is in, a human-readable
+/// detail (what is being fetched or run — a host or a file name,
+/// never credentials or page content), and the navigation's
+/// elapsed time. Raised at every stage boundary and as counted
+/// sub-work completes (stylesheets, fonts, scripts), so a shell
+/// can keep a truthful status line current while the page is
+/// busy, and can tell a stall (no report for a while, stage
+/// unchanged) from progress. Raised on pipeline threads;
+/// handlers marshal to their own thread and must be cheap.</summary>
+public sealed record NavigationProgressInfo(int Generation, string Stage, string Detail, long ElapsedMs);
+
 /// <summary>
 /// The page-view a shell hosts. It owns the sequence of PageContexts: each
 /// navigation builds its page inside a fresh context (fetch → import →
@@ -200,6 +212,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// change after publication (an image arrived and was accepted).
     /// Raised on the collecting thread; handlers marshal.</summary>
     public event Action? ContentChanged;
+
+    /// <summary>Navigation progress reports for the building or
+    /// running navigation (see NavigationProgressInfo). Reports
+    /// continue after publication while the published page's
+    /// scripts, fonts and images finish.</summary>
+    public event Action<NavigationProgressInfo>? NavigationProgress;
+
+    private void ReportProgress(PageContext context, string stage, string detail)
+    {
+        var handler = NavigationProgress;
+        if (handler is null) return;
+        try { handler(new NavigationProgressInfo(context.Generation, stage, detail, context.Clock.ElapsedMilliseconds)); }
+        catch { /* a progress handler must never break the pipeline */ }
+    }
     private PipelineTrace? latestTrace;
     public TraceSnapshot? GetPipelineTrace() => latestTrace?.Snapshot();
 
@@ -230,8 +256,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     }
 
     /// <summary>One navigation stage boundary in the debug log, timed
-    /// from the context's clock (see PageContext.Clock).</summary>
-    private static void Stage(PageContext context, string stage)
+    /// from the context's clock (see PageContext.Clock). Stage starts
+    /// also raise a NavigationProgress report under the stage's
+    /// user-facing name, so the shell's status line names the work
+    /// actually in flight.</summary>
+    private void Stage(PageContext context, string stage)
     {
         BrowserDebugLog.Log("nav", $"stage {stage} gen={context.Generation} elapsed={context.Clock.ElapsedMilliseconds}ms");
         lock (context.TraceStages)
@@ -244,6 +273,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             else if (context.TraceStages.Remove(stage, out var id)) context.Trace.End(id);
             else { var marker = context.Trace.Start(stage, context.TraceRoot); context.Trace.End(marker); }
         }
+        var friendly = stage switch
+        {
+            "fetch-start" => ("Downloading", context.RequestedUri?.Host ?? ""),
+            "parse-start" => ("Parsing", ""),
+            "styles-start" => ("Loading styles and fonts", ""),
+            "images-start" => ("Loading images", ""),
+            "scripts-start" => ("Running scripts", ""),
+            "published" => ("Laying out", ""),
+            "scripts" => ("Complete", ""),
+            _ => (null, ""),
+        };
+        if (friendly.Item1 is not null) ReportProgress(context, friendly.Item1, friendly.Item2);
     }
 
     /// <summary>A checked fetch for a page context: the per-hop
@@ -298,8 +339,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return fetched;
     }
 
-    private enum ModuleStep { Evaluated, Failed, Stopped }
-
     private static bool IsJavaScriptMime(string contentType) =>
         contentType.Trim().ToLowerInvariant() is
             "text/javascript" or "application/javascript" or
@@ -307,56 +346,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             "text/jscript" or "application/x-javascript" or
             "text/x-javascript" or "application/x-ecmascript" or
             "text/x-ecmascript";
-
-    /// <summary>Composes the classic script a transformed module
-    /// runs as (see ModuleTransform): the module registers its
-    /// exports object in the realm registry under its absolute URL,
-    /// binds its dependencies' export objects (already evaluated —
-    /// the runner walks the graph depth-first), then runs its
-    /// prologue, body and epilogue inside a strict IIFE so its
-    /// top-level names stay module-scoped.</summary>
-    private static string ComposeModuleScript(string key, Nct.Browser.Core.JavaScript.TransformedModule transformed, IReadOnlyList<string> resolvedDependencies)
-    {
-        string Substitute(string text)
-        {
-            for (var i = 0; i < resolvedDependencies.Count; i++)
-                text = text.Replace("{dep:" + i + "}", "__dep" + i);
-            return text;
-        }
-        var sb = new System.Text.StringBuilder();
-        sb.Append("(function () {\n\"use strict\";\nvar __exports = {};\n__nctModules[")
-          .Append(JsStringLiteral(key)).Append("] = __exports;\n");
-        for (var i = 0; i < resolvedDependencies.Count; i++)
-            sb.Append("var __dep").Append(i).Append(" = __nctModules[").Append(JsStringLiteral(resolvedDependencies[i])).Append("];\n");
-        sb.Append(Substitute(transformed.Prologue));
-        sb.Append(transformed.Body);
-        sb.Append(Substitute(transformed.Epilogue));
-        sb.Append("})();\n");
-        return sb.ToString();
-    }
-
-    private static string JsStringLiteral(string value)
-    {
-        var sb = new System.Text.StringBuilder(value.Length + 2);
-        sb.Append('"');
-        foreach (var c in value)
-        {
-            switch (c)
-            {
-                case '"': sb.Append("\\\""); break;
-                case '\\': sb.Append("\\\\"); break;
-                case '\n': sb.Append("\\n"); break;
-                case '\r': sb.Append("\\r"); break;
-                case '\t': sb.Append("\\t"); break;
-                default:
-                    if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4"));
-                    else sb.Append(c);
-                    break;
-            }
-        }
-        sb.Append('"');
-        return sb.ToString();
-    }
 
     /// <summary>The navigation pipeline with the fetch supplied by the
     /// caller: a plain GET for NavigateAsync, a method+body fetch for
@@ -381,7 +370,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             BrowserDebugLog.Log("nav", $"loaded {page.FinalUri} status={page.StatusCode} bytes={page.Bytes.Length} charset={page.CharacterSet ?? "-"} diagnostics={result.Diagnostics.Count}");
             foreach (var diagnostic in result.Diagnostics) BrowserDebugLog.Log("import", diagnostic);
             Stage(context, "styles-start");
-            await CollectAuthorStylesAsync(context, page.FinalUri, linked.Token);
+            await CollectAuthorStylesAsync(context, page.FinalUri, linked.Token, includeFonts: false);
             ThrowIfSuperseded(context);
             Stage(context, "styles");
             CollectSvgRoots(context);
@@ -394,6 +383,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             Publish(context);
             Stage(context, "images-start");
             StartImageCollection(context, page.FinalUri);
+            StartFontCollection(context);
             StartFrameCollection(context);
             LastNavigationError = null;
             // The published page's scripts run here, in the pipeline,
@@ -436,13 +426,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Document = result.Document;
             Stage(context, "parse");
             Stage(context, "styles-start");
-            await CollectAuthorStylesAsync(context, null, context.Token);
+            await CollectAuthorStylesAsync(context, null, context.Token, includeFonts: false);
             ThrowIfSuperseded(context);
             Stage(context, "styles");
             CollectSvgRoots(context);
             Publish(context);
             Stage(context, "images-start");
             StartImageCollection(context, null);
+            StartFontCollection(context);
             LastNavigationError = null;
             // The published page's scripts run here, in the pipeline,
             // so EVERY navigation (shell, form submission, location)
@@ -879,6 +870,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (context.Token.IsCancellationRequested) break;
             lock (context.ResourceGate) { if (ImageSourceMatches(context, nodeId, src)) continue; }
+            if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
             if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchHandle))
@@ -963,6 +955,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (context.Token.IsCancellationRequested) break;
             lock (context.ResourceGate) { if (ImageSourceMatches(context, nodeId, src)) continue; }
+            if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
             if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchTask))
@@ -982,6 +975,47 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private static void AddImageDiagnostic(PageContext context, string diagnostic)
     {
         lock (context.ResourceGate) context.ImageDiagnostics.Add(diagnostic);
+    }
+
+    /// <summary>Decodes a data: URL image locally — no network
+    /// request is made (the checked transport rightly refuses
+    /// non-HTTP(S) page requests; a data: URL is not a request).
+    /// The payload is size-capped before decoding, and diagnostics
+    /// name only the URL's metadata, never its payload. Repeated
+    /// elements naming the same data: URL decode independently —
+    /// data: payloads are page-authored bytes, typically tiny.</summary>
+    private void AcceptDataUriImage(PageContext context, string nodeId, string src)
+    {
+        var comma = src.IndexOf(',');
+        var label = comma >= 0 ? src[..comma] : "data:";
+        if (comma < 0) { AddImageDiagnostic(context, $"image did not decode ({label}): malformed data: URL"); return; }
+        var meta = src[5..comma];
+        var payload = src[(comma + 1)..];
+        byte[] bytes;
+        try
+        {
+            if (meta.EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+            {
+                if (payload.Length > 64_000_000) { AddImageDiagnostic(context, $"image not decoded ({label}): data: URL exceeds the size limit"); return; }
+                bytes = Convert.FromBase64String(payload);
+            }
+            else bytes = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(payload));
+        }
+        catch (Exception ex) { AddImageDiagnostic(context, $"image did not decode ({label}): {ex.Message}"); return; }
+        var mediaType = meta.Split(';')[0];
+        var fetched = new FetchedPage(new Uri("about:blank"), 200, mediaType.Length > 0 ? mediaType : null, null, bytes);
+        SKImage? image;
+        try { image = ImageDecoding.Decode(fetched); }
+        catch (Exception ex) { AddImageDiagnostic(context, $"image did not decode ({label}): {ex.Message}"); return; }
+        if (image is null) { AddImageDiagnostic(context, $"image did not decode ({label})"); return; }
+        bool accepted;
+        lock (context.ResourceGate)
+        {
+            accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
+            if (accepted) AcceptImage(context, nodeId, src, image);
+        }
+        if (!accepted) { image.Dispose(); return; }
+        if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
     }
 
     /// <summary>Whether the node's collected image already comes
@@ -1826,7 +1860,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (node is not null) engine.DispatchEvent(node, type);
     }
 
-    private async Task CollectAuthorStylesAsync(PageContext context, Uri? baseUri, CancellationToken cancellationToken)
+    private async Task CollectAuthorStylesAsync(PageContext context, Uri? baseUri, CancellationToken cancellationToken, bool includeFonts = true)
     {
         context.AuthorSheets.Clear();
         context.StyleDiagnostics.Clear();
@@ -1848,13 +1882,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         async Task<(CssStylesheet?, string?)> FetchSheetLegacyAsync(Uri target, string href)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 await fetchGate.WaitAsync(cancellationToken);
                 try
                 {
                     var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
+                    var fetchMs = watch.ElapsedMilliseconds;
                     var sheet = CssStylesheetParser.Parse(Decode(fetched));
+                    BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                     context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
                     return (sheet, null);
                 }
@@ -1866,6 +1903,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         async Task<(CssStylesheet?, string?)> FetchSheetScheduledAsync(Uri target, string href)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
             var handle = workScheduler.Enqueue(new WorkRequest<FetchedPage>
             {
                 Name = $"Stylesheet: {target}",
@@ -1879,7 +1917,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             try
             {
                 var fetched = await handle.Result;
+                var fetchMs = watch.ElapsedMilliseconds;
                 var sheet = CssStylesheetParser.Parse(Decode(fetched));
+                BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                 context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
                 return (sheet, null);
             }
@@ -1913,15 +1953,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 slots.Add(FetchSheetScheduledAsync(target, href));
             }
         }
+        var applied = 0;
         foreach (var slot in slots)
         {
             if (context.Token.IsCancellationRequested) return;
             var (sheet, error) = await slot;
+            applied++;
+            ReportProgress(context, "Loading styles and fonts", $"stylesheet {applied} of {slots.Count}");
             if (error is not null) { context.StyleDiagnostics.Add(error); continue; }
             if (sheet is not null) context.AuthorSheets.Add(sheet);
         }
         foreach (var sheet in context.AuthorSheets) context.StyleDiagnostics.AddRange(sheet.Diagnostics);
-        await CollectFontFacesAsync(context, cancellationToken);
+        if (includeFonts) await CollectFontFacesAsync(context, cancellationToken);
         BrowserDebugLog.Log("style", $"collected {context.AuthorSheets.Count} author sheet(s), {context.AuthorSheets.Sum(sh => sh.Rules.Count)} rule(s), {context.StyleDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.StyleDiagnostics) BrowserDebugLog.Log("style", diagnostic);
         context.StyleRevision++;
@@ -1937,16 +1980,46 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private async Task CollectFontFacesAsync(PageContext context, CancellationToken cancellationToken)
     {
         if (context.Uri is null) return;
+        // Faces are gathered in declaration order, fetched
+        // CONCURRENTLY (bounded, like stylesheets — the serial
+        // loop this replaces made a many-face page pay one network
+        // round trip per face before it could publish), and
+        // registered in declaration order once their fetches
+        // settle, so registration never depends on completion
+        // order. Each face keeps its own source fallback order.
+        var faces = new List<CssFontFaceRule>();
         foreach (var sheet in context.AuthorSheets)
         {
             foreach (var face in sheet.FontFaces)
             {
                 var key = face.Family + "|" + string.Join(",", face.Sources.Select(s => s.Url)) + "|" + face.WeightMin + "-" + face.WeightMax + "|" + face.Style;
                 if (!context.FontFacesFetched.Add(key)) continue;
+                faces.Add(face);
+            }
+        }
+        if (faces.Count == 0) return;
+        var gate = new SemaphoreSlim(4);
+        var done = 0;
+        async Task<(CssFontFaceRule Face, SKTypeface? Typeface, string? UsedUrl, string? Error, long Ms)> FetchFaceAsync(CssFontFaceRule face)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            await gate.WaitAsync(cancellationToken);
+            try
+            {
                 SKTypeface? typeface = null;
                 string? usedUrl = null;
                 string? lastError = null;
-                foreach (var (url, _) in face.Sources)
+                // Source order within a face: formats the platform
+                // decoder handles (truetype, opentype, woff) before
+                // woff2, which this Skia build does not decode —
+                // measured on nvidia.com, where every woff2 face
+                // (JetBrains Mono, Source Han Sans) downloaded in
+                // full and failed after ~10s while a usable source
+                // sat later in the same src list. A face offering
+                // only woff2 still tries it.
+                var orderedSources = face.Sources
+                    .OrderBy(s => string.Equals(s.Format, "woff2", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                foreach (var (url, _) in orderedSources)
                 {
                     try
                     {
@@ -1959,14 +2032,54 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     }
                     catch (Exception ex) { lastError = ex.Message; }
                 }
-                if (typeface is not null)
-                {
-                    FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface);
-                    BrowserDebugLog.Log("font", $"registered @font-face '{face.Family}' ({face.Style} {face.WeightMin}-{face.WeightMax}) from {usedUrl}");
-                }
-                else context.StyleDiagnostics.Add($"@font-face '{face.Family}': no source could be loaded ({lastError})");
+                return (face, typeface, usedUrl, lastError, watch.ElapsedMilliseconds);
+            }
+            finally
+            {
+                gate.Release();
+                var n = Interlocked.Increment(ref done);
+                ReportProgress(context, "Loading styles and fonts", $"font {n} of {faces.Count}");
             }
         }
+        var results = await Task.WhenAll(faces.Select(FetchFaceAsync));
+        foreach (var (face, typeface, usedUrl, error, ms) in results)
+        {
+            if (typeface is not null)
+            {
+                FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface);
+                BrowserDebugLog.Log("font", $"registered @font-face '{face.Family}' ({face.Style} {face.WeightMin}-{face.WeightMax}) from {usedUrl} in {ms}ms");
+            }
+            else
+            {
+                BrowserDebugLog.Log("font", $"@font-face '{face.Family}' ({face.Style} {face.WeightMin}-{face.WeightMax}) failed in {ms}ms: {error}");
+                context.StyleDiagnostics.Add($"@font-face '{face.Family}': no source could be loaded ({error})");
+            }
+        }
+    }
+
+    /// <summary>Starts font collection for a published context in
+    /// the background (the image pass's pattern): the page
+    /// publishes and paints with fallback faces first, and when
+    /// the web fonts land the style revision moves and content
+    /// change is raised, so the next paint relayouts with the
+    /// real faces — font-display: swap behaviour, and the reason
+    /// a many-font page no longer waits on its slowest font
+    /// before first paint. Safe to call again after scripts
+    /// (faces already fetched are skipped by identity).</summary>
+    private void StartFontCollection(PageContext context)
+    {
+        context.FontsTask = Task.Run(async () =>
+        {
+            try
+            {
+                await CollectFontFacesAsync(context, context.Token);
+                if (context.IsDisposed || context.Token.IsCancellationRequested) return;
+                context.StyleRevision++;
+                BrowserDebugLog.Log("font", $"font collection complete for gen={context.Generation} at {context.Clock.ElapsedMilliseconds}ms");
+                if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+            }
+            catch (Exception ex) { BrowserDebugLog.Log("font", $"font collection failed: {ex.Message}"); }
+        });
     }
 
     // ---- Scripts ----
@@ -1977,10 +2090,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// page URI. Eligibility follows the HTML rules: only classic
     /// JavaScript types execute — a non-JS type (a template, JSON, an
     /// import map) is data and is never fed to the parser. Module
-    /// scripts execute through the experimental transform (see
-    /// ModuleTransform): their graph is fetched in CORS mode,
-    /// cycles are rejected, and each module runs once, after its
-    /// dependencies, at its document position. Ordering in this
+    /// scripts execute natively (the custom JavaScriptCore build's
+    /// module shim): their graph is discovered by scanning static
+    /// specifiers, fetched in CORS mode through the checked
+    /// transport, registered with the engine, and each entry runs
+    /// once at its document position with the engine's own module
+    /// semantics (cycles, live bindings, top-level await). Ordering in this
     /// architecture: everything runs after parsing; in-order scripts
     /// (classic and defer alike, which is exactly defer's contract)
     /// execute in document order, while async scripts execute as
@@ -2019,7 +2134,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // branch: a scriptless page on a JSC-less build deserves
         // its layout too).
         if (context.Layout is null && ReferenceEquals(current, context))
+        {
+            // The pre-script layout checkpoint, timed separately
+            // from script execution (responsiveness §2): on heavy
+            // pages this checkpoint — not any script — is where
+            // the scripts stage's time goes, and the stage log
+            // alone cannot tell the two apart.
+            var checkpointWatch = System.Diagnostics.Stopwatch.StartNew();
+            ReportProgress(context, "Laying out", "before scripts");
             Relayout(LastViewportWidth > 0 ? LastViewportWidth : 1024);
+            BrowserDebugLog.Log("script", $"pre-script layout checkpoint: {checkpointWatch.ElapsedMilliseconds}ms (gen={context.Generation})");
+        }
         if (!JavaScriptCoreEngine.IsAvailable)
         {
             diagnostics.Add("JavaScriptCore is not present in this build; scripts skipped.");
@@ -2042,103 +2167,120 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         // Executes one fetched/inline source. Returns false when the
         // run must stop (the page's context was disposed mid-flight).
-        bool ExecuteSource(int idx, string source)
+        bool ExecuteSource(int idx, string source, string label = "inline")
         {
             var scriptTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
             if (string.IsNullOrWhiteSpace(source)) { context.Trace.End(scriptTrace, TraceState.Skipped, "Empty script"); return true; }
             var executeTrace = context.Trace.Start("Execute", scriptTrace);
-            try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); return true; }
+            var evalWatch = System.Diagnostics.Stopwatch.StartNew();
+            try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
             catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
             catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {idx}: the page's script context was disposed (page replaced)"); return false; }
         }
 
-        // Module scripts (experimental transform — see
-        // ModuleTransform): the graph is walked depth-first,
-        // dependencies evaluate before their importers, cycles are
-        // rejected with a diagnostic, and each module executes once
-        // per page. State lives for this scripts pass only; dynamic
-        // import is rejected by the transform, so nothing loads
-        // modules after the pass.
-        var moduleStates = new Dictionary<string, ModuleStep>();
-        async Task<ModuleStep> EvaluateModuleAsync(string key, Uri baseUri, string? inlineSource, Uri? fetchUri, HashSet<string> inProgress)
+        // Module scripts (native — the custom JavaScriptCore
+        // build's module shim): the graph is discovered ahead of
+        // evaluation by scanning each fetched module's static
+        // specifiers, every module is fetched once through the
+        // checked transport (CORS mode) and registered with the
+        // engine, and each entry is then kicked as a native dynamic
+        // import. The engine's loader resolves and links the graph
+        // itself — cycles, live bindings, top-level await and
+        // import.meta are the engine's real semantics. A module the
+        // discovery did not reach (a runtime dynamic import outside
+        // the graph) fails its fetch in the engine and rejects.
+        var moduleSources = new Dictionary<string, string>(StringComparer.Ordinal);
+        var moduleFailures = new Dictionary<string, string>(StringComparer.Ordinal);
+        var moduleDiscovered = new HashSet<string>(StringComparer.Ordinal);
+
+        async Task<bool> DiscoverModuleAsync(string key, Uri baseUri, string? inlineSource, Uri? fetchUri)
         {
-            if (moduleStates.TryGetValue(key, out var prior)) return prior;
-            if (!inProgress.Add(key))
+            // Returns false only when the page was replaced mid-walk.
+            if (moduleSources.ContainsKey(key) || moduleFailures.ContainsKey(key)) return true;
+            if (!moduleDiscovered.Add(key)) return true; // a cycle back-edge: the ancestor's walk owns it
+            string source;
+            if (inlineSource is not null) source = inlineSource;
+            else
             {
-                diagnostics.Add($"module {key}: cyclic module imports are not supported by the experimental module transform; the module was not executed");
-                return ModuleStep.Failed;
+                FetchedPage fetched;
+                try { fetched = await FetchModuleAsync(context, fetchUri!, cancellationToken); }
+                catch (Exception ex) { moduleFailures[key] = $"fetch failed: {ex.Message}"; return true; }
+                if (!ReferenceEquals(current, context)) return false;
+                if (fetched.ContentType is { } contentType && !IsJavaScriptMime(contentType))
+                {
+                    moduleFailures[key] = $"the response MIME type '{contentType}' is not a JavaScript MIME type; the module was not executed";
+                    return true;
+                }
+                source = Decode(fetched);
             }
-            try
+            moduleSources[key] = source;
+            foreach (var specifier in Nct.Browser.Core.JavaScript.ModuleGraphScanner.Specifiers(source))
             {
-                string source;
-                if (inlineSource is not null) source = inlineSource;
-                else
+                // Without an import map (not supported), a bare
+                // specifier cannot resolve — it must fail, not
+                // silently resolve as a relative path.
+                if (!Uri.TryCreate(specifier, UriKind.Absolute, out _) && !specifier.StartsWith('/') && !specifier.StartsWith("./", StringComparison.Ordinal) && !specifier.StartsWith("../", StringComparison.Ordinal))
                 {
-                    FetchedPage fetched;
-                    try { fetched = await FetchModuleAsync(context, fetchUri!, cancellationToken); }
-                    catch (Exception ex) { diagnostics.Add($"module {key}: fetch failed: {ex.Message}"); moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed; }
-                    if (!ReferenceEquals(current, context)) return ModuleStep.Stopped;
-                    if (fetched.ContentType is { } contentType && !IsJavaScriptMime(contentType))
-                    {
-                        diagnostics.Add($"module {key}: the response MIME type '{contentType}' is not a JavaScript MIME type; the module was not executed");
-                        moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed;
-                    }
-                    source = Decode(fetched);
+                    moduleFailures[key] = $"the bare specifier '{specifier}' needs an import map, which is not supported; the module was not executed";
+                    moduleSources.Remove(key);
+                    return true;
                 }
-                Nct.Browser.Core.JavaScript.TransformedModule transformed;
-                try { transformed = Nct.Browser.Core.JavaScript.ModuleTransform.Transform(source); }
-                catch (Nct.Browser.Core.JavaScript.ModuleTransformException ex)
+                Uri depUri;
+                try { depUri = new Uri(baseUri, specifier); }
+                catch (Exception ex) { moduleFailures[key] = $"the specifier '{specifier}' does not resolve: {ex.Message}"; moduleSources.Remove(key); return true; }
+                if (!await DiscoverModuleAsync(depUri.AbsoluteUri, depUri, null, depUri)) return false;
+                if (moduleFailures.TryGetValue(depUri.AbsoluteUri, out var depFailure))
                 {
-                    diagnostics.Add($"module {key}: {ex.Message}");
-                    moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed;
+                    moduleFailures[key] = $"dependency {depUri.AbsoluteUri} failed ({depFailure}); the module was not executed";
+                    moduleSources.Remove(key);
+                    return true;
                 }
-                var resolved = new List<string>(transformed.Dependencies.Count);
-                foreach (var specifier in transformed.Dependencies)
-                {
-                    // Without an import map (not supported), a bare
-                    // specifier cannot resolve — it must fail, not
-                    // silently resolve as a relative path.
-                    if (!Uri.TryCreate(specifier, UriKind.Absolute, out _) && !specifier.StartsWith('/') && !specifier.StartsWith("./", StringComparison.Ordinal) && !specifier.StartsWith("../", StringComparison.Ordinal))
-                    {
-                        diagnostics.Add($"module {key}: the bare specifier '{specifier}' needs an import map, which is not supported; the module was not executed");
-                        moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed;
-                    }
-                    Uri depUri;
-                    try { depUri = new Uri(baseUri, specifier); }
-                    catch (Exception ex) { diagnostics.Add($"module {key}: the specifier '{specifier}' does not resolve: {ex.Message}"); moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed; }
-                    resolved.Add(depUri.AbsoluteUri);
-                    var depStep = await EvaluateModuleAsync(depUri.AbsoluteUri, depUri, null, depUri, inProgress);
-                    if (depStep == ModuleStep.Stopped) return ModuleStep.Stopped;
-                    if (depStep == ModuleStep.Failed)
-                    {
-                        diagnostics.Add($"module {key}: dependency {depUri.AbsoluteUri} failed; the module was not executed");
-                        moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed;
-                    }
-                }
-                var composed = ComposeModuleScript(key, transformed, resolved);
-                var moduleTrace = context.Trace.Start($"Module {key}", context.TraceRoot);
-                try { engine.Evaluate(composed); context.Trace.End(moduleTrace); }
-                catch (JavaScriptException ex) { context.Trace.End(moduleTrace, TraceState.Failed, ex.Message); diagnostics.Add($"module {key}: {ex.Message}"); BrowserDebugLog.Log("script", $"module {key} threw: {ex.Message}"); moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed; }
-                catch (ObjectDisposedException) { context.Trace.End(moduleTrace, TraceState.Cancelled, "Page disposed"); return ModuleStep.Stopped; }
-                moduleStates[key] = ModuleStep.Evaluated;
-                return ModuleStep.Evaluated;
             }
-            finally { inProgress.Remove(key); }
+            return true;
         }
 
         async Task<bool> ExecuteModuleElementAsync(BrowserDocument.Node script, int idx)
         {
+            string key;
+            Uri baseUri;
+            string? inlineSource = null;
+            Uri? fetchUri = null;
             if (script.GetAttribute("src") is { Length: > 0 } src)
             {
                 if (context.Uri is null) { diagnostics.Add($"script {idx}: module src not fetched (no base URI): {src}"); return true; }
-                var entryUri = new Uri(context.Uri, src);
-                var step = await EvaluateModuleAsync(entryUri.AbsoluteUri, entryUri, null, entryUri, new HashSet<string>());
-                return step != ModuleStep.Stopped;
+                fetchUri = new Uri(context.Uri, src);
+                key = fetchUri.AbsoluteUri;
+                baseUri = fetchUri;
             }
-            if (context.Uri is null) { diagnostics.Add($"script {idx}: inline module has no base URI"); return true; }
-            var key = context.Uri.AbsoluteUri + "#module-" + idx;
-            var inlineStep = await EvaluateModuleAsync(key, context.Uri, TextOf(script), null, new HashSet<string>());
-            return inlineStep != ModuleStep.Stopped;
+            else
+            {
+                if (context.Uri is null) { diagnostics.Add($"script {idx}: inline module has no base URI"); return true; }
+                key = context.Uri.AbsoluteUri + "#module-" + idx;
+                baseUri = context.Uri;
+                inlineSource = TextOf(script);
+            }
+            if (!await DiscoverModuleAsync(key, baseUri, inlineSource, fetchUri)) return false;
+            if (!ReferenceEquals(current, context)) return false;
+            if (moduleFailures.TryGetValue(key, out var failure))
+            {
+                diagnostics.Add($"module {key}: {failure}");
+                return true;
+            }
+            engine.SetModuleSources(moduleSources);
+            var moduleTrace = context.Trace.Start($"Module {key}", context.TraceRoot);
+            string? error;
+            try { error = await engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, cancellationToken); }
+            catch (OperationCanceledException) { context.Trace.End(moduleTrace, TraceState.Cancelled, "navigation stopped"); return false; }
+            catch (ObjectDisposedException) { context.Trace.End(moduleTrace, TraceState.Cancelled, "Page disposed"); return false; }
+            if (error is not null)
+            {
+                context.Trace.End(moduleTrace, TraceState.Failed, error);
+                diagnostics.Add($"module {key}: {error}");
+                BrowserDebugLog.Log("script", $"module {key} failed: {error}");
+                return true;
+            }
+            context.Trace.End(moduleTrace);
+            return true;
         }
 
         // async scripts: fetches start when the element is reached and
@@ -2169,7 +2311,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var (idx, src, source, error) = await t;
                     if (!ReferenceEquals(current, context)) { diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded"); return false; }
                     if (error is not null) { diagnostics.Add($"script {idx}: fetch failed ({src}): {error}"); continue; }
-                    if (!ExecuteSource(idx, source!)) return false;
+                    if (!ExecuteSource(idx, source!, src)) return false;
                 }
             }
             return true;
@@ -2208,13 +2350,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
             }
             else source = TextOf(script);
-            return ExecuteSource(idx, source);
+            return ExecuteSource(idx, source, script.GetAttribute("src") ?? "inline");
         }
 
         int index = 0;
         foreach (var script in scripts)
         {
             index++;
+            ReportProgress(context, "Running scripts", $"script {index} of {scripts.Length}");
             if (!IsExecutableScriptType(script, out var isModule))
             {
                 if (isModule)
@@ -2260,7 +2403,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // the cascade); images are queued as another background pass —
         // in this subset the lifecycle events below do not wait for
         // images to arrive.
-        await CollectAuthorStylesAsync(context, context.Uri, cancellationToken);
+        await CollectAuthorStylesAsync(context, context.Uri, cancellationToken, includeFonts: false);
+        StartFontCollection(context);
         StartImageCollection(context, context.Uri, postScript: true);
         CollectSvgRoots(context);
         // Lifecycle events, in the order pages expect them: the document's
@@ -3077,11 +3221,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
         var layoutTrace = context.Trace.Start("Layout", context.TraceRoot);
+        var layoutWatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
         var cascadeTrace = context.Trace.Start("Resolve styles", layoutTrace);
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
         context.Trace.End(cascadeTrace);
+        var cascadeMs = layoutWatch.ElapsedMilliseconds;
         context.LaidOutInteraction = interaction;
         // Layout and painting resolve styles by source id; pseudo boxes
         // carry their pseudo key (origin id + "::before"/"::after") as
@@ -3092,9 +3238,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);
         var boxes = BoxGeneration.Generate(document, elementStyles, this, this, pseudoStyles);
         context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
+        var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
         context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
         context.Trace.End(geometryTrace, detail: $"{context.Layout.Fragments.Count} fragments; {context.Layout.Diagnostics.Count} diagnostics");
+        var geometryMs = layoutWatch.ElapsedMilliseconds - cascadeMs - boxesMs;
+        if (layoutWatch.ElapsedMilliseconds >= 100)
+        {
+            var ct = Cascade.LastTimings;
+            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={context.Layout.Fragments.Count}");
+        }
         LayoutChildFrames(context);
         context.Trace.End(layoutTrace);
         context.LaidOutVersion = laidVersion;
