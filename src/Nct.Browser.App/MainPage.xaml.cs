@@ -38,6 +38,7 @@ public partial class MainPage : ContentPage
     public MainPage()
     {
         InitializeComponent();
+        if (LaunchOptions.Current.Url is { } initialUrl) UrlEntry.Text = initialUrl.AbsoluteUri;
         Current = this;
         // Page network access is the product default: pages load
         // their subresources without a special launch setting. The

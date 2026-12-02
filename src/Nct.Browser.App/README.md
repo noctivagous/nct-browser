@@ -12,6 +12,30 @@ The start page in the URL bar loads automatically on launch. A tap first
 dispatches a DOM click through the page's scripts; a link navigates only
 when no listener prevents the default.
 
+## Launch arguments
+
+Pass an absolute HTTP or HTTPS URL to open it in a window. `--url` is
+optional:
+
+```powershell
+.\Nct.Browser.App.exe --url https://slashdot.org/
+```
+
+Render a full-page PNG without opening a window:
+
+```powershell
+.\Nct.Browser.App.exe --headless --screenshot page.png --width 1280 https://slashdot.org/
+```
+
+`--width` defaults to 1024 pixels and accepts 1 through 8192. Headless
+mode uses the same page network capability setting as the app. It captures
+after navigation and initial script execution; image loading is progressive,
+so the capture may precede late images or timers. Output and errors go to
+standard output and standard error, and the exit code is zero on success.
+Use `--help` to display usage. In PowerShell, use `Start-Process -Wait` or
+another process runner that waits for Windows GUI applications when a script
+needs to wait for the PNG and check the exit code.
+
 ## Debug system
 
 Built into the browser from the start, in three faces over one set of
