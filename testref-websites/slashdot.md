@@ -144,6 +144,88 @@ forms, 23 articles, 2 tables, 4 svgs, 2 handlebars templates.
 | S09 | Security/third parties | Same-origin fetch rule, private-network and CORS state are as documented in `docs/page-network-access.md`; the ad/analytics scripts' failures above are API gaps, not policy blocks | — | — | supported for tested case |
 | S10 | Long-page work | Publication at document+styles, then images in ~250ms; scripts stage completed at ~7.8s elapsed (third-party latency, recorded not attributed) | Works | — | supported for tested case |
 
+## Tom's Hardware — verified missing in NCT (capture of 2026-12-02)
+
+Second reference site, same method and matched conditions as the
+Slashdot capture: 2026-12-02 ~02:54 CST, rig, browser `4394598`,
+engine `cc402c3`, Chrome for Testing 158.0.8127.88 with NCT's
+user agent and a fresh profile, width 1084. Artifacts on the rig
+in `C:\dev\flight-evidence\tomshardware\`.
+
+What Chrome received: final URL `https://www.tomshardware.com/`,
+3,522 elements, serialized DOM 1,987,780 bytes, scroll height
+14,941, 153 scripts (16 `type=module`, 37 async, 8 defer), 142
+imgs, 35 iframes (1 in raw HTML; the rest script-inserted ads),
+73 svgs, 3 external stylesheets, a membership modal over
+server-rendered content. Raw HTML: 1.78 MB, 94 `<picture>` with
+94 `<source>` and 188 `srcset` attributes, 104 `loading="lazy"`
+images, maximum element nesting depth ~25.
+
+| ID | Feature | Evidence (this capture) | NCT result | First causal blocker | Status |
+| --- | --- | --- | --- | --- | --- |
+| T01 | Layout termination on this page | NCT published the page (302 ms), completed images (1.5 s) and scripts (2.8 s) stages; a later `Relayout` from `Paint` never returned — process unresponsive with CPU burning ≥2 minutes, debug-log stack shows unbounded `LayoutBox`↔`LayoutBlockChildren` recursion; process had to be killed | Page unreadable; all further per-feature results on this page are blocked behind this | A block-layout recursion/pathology triggered after script execution; the exact construct is not yet reduced (nesting depth alone does not explain it) | **missing** (defect; diagnosis is task 1 below) |
+| T02 | `<picture>` / `<source>` / `srcset` selection | 94 pictures / 188 srcset attributes in raw HTML; no srcset or picture handling anywhere in engine or browser C# (image collection reads `img[src]` only) | Responsive candidates never selected; only the fallback `img` src is used | Not implemented in image collection | **missing** (page-level impact unverified until T01 is fixed) |
+| T03 | Module scripts | 16 `type=module` scripts in Chrome's DOM (the site's Vite-built application code); NCT has no module support (documented) | Module scripts do not execute | Not implemented in the script runner | **missing** |
+| T04 | `loading="lazy"` | 104 images carry it; NCT collects every image eagerly through the scheduler | Behaviour difference only (more upfront work); not a reading blocker | Not implemented | partial |
+| — | Everything else on this page | Blocked behind T01 | — | — | unverified |
+
+## Consolidated task list
+
+The matrices above are the evidence. This list is the forward
+work for both sites, in causal order; sections 3–4 above are
+superseded by it. Each implementation task requires a minimal
+local fixture, an automated regression (Checks / ParityChecks /
+engine tests as applicable), and a re-run of the affected site
+comparison before its box is checked.
+
+Done:
+
+- [x] Reconcile both workstreams' changes; full gate green at `cca51b6`
+- [x] Slashdot dual-browser capture + verified feature matrix (above)
+- [x] Tom's Hardware dual-browser capture + verified list (above)
+
+Diagnosis first:
+
+- [ ] T01: reduce the Tom's Hardware layout hang to a minimal fixture (serve the captured raw HTML/CSS locally, bisect; separate static-construct from script-mutation triggers), identify the exact construct, then fix in the layout engine with a regression
+- [ ] Slashdot jQuery chain: identify the defining script, its fetch/parse/execution result and the first exception, from the captured assets and NCT's script diagnostics; record the causal chain in the matrix (no fake `$`, no page-specific patch)
+
+DOM and script APIs (browser bindings):
+
+- [ ] Attribute selector operators `~= |= ^= $= *=` in the engine selector parser and matcher, shared by CSS and `querySelector(All)`: case-sensitivity flags, escaping, invalid-selector rejection, dynamic attribute changes; regression in ParityChecks + Checks
+- [ ] `getElementsByTagName` / `getElementsByClassName` on document and elements as LIVE collections (mutations visible, wrapper identity stable), per the follow-up note in the reported-findings section
+- [ ] `document.URL` and `document.location` reusing the navigation bridge; getters tested across redirects and page replacement
+- [ ] `async` / `defer` classic-script execution semantics in the script runner, ordering proven by fixture
+
+Stylesheets and fonts (engine + browser):
+
+- [ ] `@font-face`: parse the rule, fetch the font under the page's resource policy, register it with the text/paint stack, match family/weight/style in the cascade, invalidate metrics on arrival; fixture with a redistributable test font; Slashdot `sdicon` icons as the site check
+- [ ] CSS `calc()`: typed arithmetic (lengths, percentages, numbers), nesting and invalid-value handling at computed/used-value boundaries
+- [ ] Table non-row children: capture the exact child node and computed display from the Slashdot poll table first, then implement the applicable table fixup/anonymous-box behaviour preserving form semantics
+- [ ] `<picture>`/`<source>`/`srcset` candidate selection in image collection (media + type + density/width descriptors), wired through the scheduler like `img`
+
+Storage and script scope decisions:
+
+- [ ] `localStorage`: origin-scoped design first (isolation, quota, error surface, persistence and capability policy recorded in `docs/page-network-access.md` terms), then implementation with lifecycle tests
+- [ ] Module scripts: scope as its own slice (import graph, CORS/fetch rules, defer-by-default ordering) before implementing
+- [ ] JavaScriptCore private-name brand checks: identify the bundled JSC version, reproduce the parse failure standalone, and either evaluate a runtime update as a platform change or record the host-dependency blocker — no page-script rewriting
+
+Paint and geometry:
+
+- [ ] `linear-gradient` backgrounds in the painter (angle/direction, color stops, percentage positions)
+- [ ] `box-shadow` painting (offset, blur, spread, inset)
+- [ ] CSS `transform`: geometry in layout/paint and hit testing, staged (2D translate/rotate/scale/matrix first)
+- [ ] Animation (`@keyframes`, transitions): staged separately after the static features, with its own timing/invalidation design
+
+Deferred as separate projects:
+
+- [ ] Iframe browsing contexts (origin, lifecycle, isolation) — only if a defined reading scenario proves a dependency
+
+Exit evidence:
+
+- [ ] Re-run both site captures after the fixes; update both matrices with new results and residuals
+- [ ] Full gate: Checks, ParityChecks, comparison suite, staircase; record revisions and pass/fail in this file
+- [ ] Auto push and Release publish at the end of the programme (standing rule)
+
 ## References
 
 - [Slashdot homepage](https://slashdot.org/) — live content changes.
