@@ -566,6 +566,39 @@ public static class FragmentPainter
             PaintShapedText(canvas, shown, info.Face, info.FontSize, content.X + buttonWidth + 6, baseline, namePaint);
             canvas.Restore();
         }
+        else if (info.Kind is ControlKind.Progress or ControlKind.Meter)
+        {
+            // The whole border box is the gauge: a bordered track
+            // and a filled portion. A determinate progress and an
+            // optimal meter fill in the native green; a meter's
+            // suboptimal and least regions take yellow and red. An
+            // indeterminate progress paints a static segment parked
+            // at the start (Chrome animates it; this paint is a
+            // still — no animation loop drives it).
+            var box = fragment.BorderBox;
+            var track = new SKRect((float)box.X + 0.5f, (float)box.Y + 0.5f, (float)(box.X + box.Width) - 0.5f, (float)(box.Y + box.Height) - 0.5f);
+            using var trackFill = new SKPaint { Color = new SKColor(0xe6, 0xe6, 0xe6), Style = SKPaintStyle.Fill };
+            canvas.DrawRect(track, trackFill);
+            SKColor fillColor = info.BarTone switch
+            {
+                "suboptimal" => new SKColor(0xf2, 0xc2, 0x00),
+                "least" => new SKColor(0xd3, 0x2f, 0x2f),
+                _ => new SKColor(0x00, 0x6d, 0x00),
+            };
+            using var fillPaint = new SKPaint { Color = fillColor, Style = SKPaintStyle.Fill };
+            if (info.Kind == ControlKind.Progress && info.BarFraction is null)
+            {
+                var seg = new SKRect(track.Left + 1, track.Top + 1, track.Left + 1 + (float)((track.Width - 2) * 0.35), track.Bottom - 1);
+                canvas.DrawRect(seg, fillPaint);
+            }
+            else if ((info.BarFraction ?? 0) > 0)
+            {
+                var fill = new SKRect(track.Left + 1, track.Top + 1, track.Left + 1 + (float)((track.Width - 2) * info.BarFraction!.Value), track.Bottom - 1);
+                canvas.DrawRect(fill, fillPaint);
+            }
+            using var trackStroke = new SKPaint { Color = new SKColor(0x76, 0x76, 0x76), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true };
+            canvas.DrawRect(track, trackStroke);
+        }
         else if (info.Kind == ControlKind.ImageButton)
         {
             if (image is not null)

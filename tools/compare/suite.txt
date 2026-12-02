@@ -25,3 +25,5 @@ compare spaces-boundary.html
 compare bare-table.html
 compare metrics-reduced.html
 compare fieldset.html
+compare progress-meter.html
+compare gauge-space3.html

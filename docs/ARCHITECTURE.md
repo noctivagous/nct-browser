@@ -345,6 +345,30 @@ Controls are built on one host contract, not per-widget paths:
   — now implemented.) The fieldset's group role and the legend as
   its accessible name belong to the platform accessibility audit
   (slice 4); the internal control snapshot lists controls only.
+- **Progress and meter.** The gauge elements are replaced
+  controls sized by the host (Chrome's are purely font-relative:
+  progress 10em × 1em, meter 5em × 1em) with a baseline 0.2em
+  above the bottom edge that scales with the used height (fitted
+  from Chrome at two font sizes and three heights, so layout
+  computes it rather than taking the intrinsic metrics'). Their
+  numbers — progress value/max/position, meter
+  value/min/max/low/high/optimum — follow the HTML parsing and
+  clamping rules in `GaugeValues` (Core), shared by the paint
+  info, the control snapshot (roles `progressbar`/`meter`, values
+  live from the attributes) and the script bindings, whose gauge
+  `value`/`max`/`min`/`low`/`high`/`optimum`/`position` IDL
+  attributes are numbers, not strings. The painter draws a
+  bordered track and a filled portion (a meter's fill takes its
+  region's tone — optimal green, suboptimal yellow, least red; an
+  indeterminate progress paints a static segment where Chrome
+  animates one). The gauges are labelable but never focusable and
+  never successful controls: label clicks fire on them without
+  taking focus, and form submission excludes them. Two engine
+  behaviors fell out of their comparison fixtures: a
+  whitespace-only text node between two inline-level siblings in
+  a mixed container is a real collapsible space (box generation
+  used to drop every such node when any block sibling existed,
+  joining the elements), and the gauges' baseline rule above.
 - **Labels.** `<label>` association lives in `LabelAssociation`
   (Core, shared by the host and the script bindings): the labeled
   control is the `for` target when present (an unresolvable `for`

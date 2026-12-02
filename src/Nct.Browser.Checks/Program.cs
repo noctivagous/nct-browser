@@ -1847,6 +1847,74 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("Browser multipart checks skipped (JavaScriptCore or lexbor unavailable)");
 
+// ---- 40. Progress and meter: the gauge elements' value rules,
+// IDL numbers, boxes, snapshot roles, label behaviour and
+// submission exclusion.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    const string gaugePage = """
+        <label id="plab" for="pg1">Upload</label>
+        <progress id="pg1" value="30" max="100"></progress>
+        <progress id="pg2"></progress>
+        <meter id="mt1" value="0.6"></meter>
+        <meter id="mt2" value="30" min="0" max="100" low="40" high="80" optimum="90"></meter>
+        <form action="https://g.test/s"><input type="text" name="t" value="v"><progress name="nope" value="0.5"></progress><meter name="nope2" value="0.5"></meter></form>
+        """;
+    using var gView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await gView.LoadBytesAsync(Encoding.UTF8.GetBytes(gaugePage));
+    await gView.RunScriptsAsync();
+    gView.Relayout(800, 600);
+    object? GEv(string script) => gView.Evaluate(script);
+    double GNum(string script) => Convert.ToDouble(GEv(script), System.Globalization.CultureInfo.InvariantCulture);
+    Check(GNum("document.getElementById('pg1').value") == 30 && GNum("document.getElementById('pg1').max") == 100
+        && Math.Abs(GNum("document.getElementById('pg1').position") - 0.3) < 1e-9,
+        "gauge: progress value/max/position read through the IDL numbers");
+    Check(GNum("document.getElementById('pg2').position") == -1 && GNum("document.getElementById('pg2').value") == 0,
+        "gauge: an indeterminate progress has position -1 and value 0");
+    Check(GNum("document.getElementById('mt1').min") == 0 && GNum("document.getElementById('mt1').max") == 1
+        && GNum("document.getElementById('mt1').low") == 0 && GNum("document.getElementById('mt1').high") == 1
+        && GNum("document.getElementById('mt1').optimum") == 0.5,
+        "gauge: meter defaults are min 0, max 1, low min, high max, optimum midpoint");
+    Check(GNum("document.getElementById('mt2').low") == 40 && GNum("document.getElementById('mt2').high") == 80
+        && GNum("document.getElementById('mt2').optimum") == 90 && GNum("document.getElementById('mt2').value") == 30,
+        "gauge: meter attributes read through");
+    GEv("document.getElementById('pg1').value = 150");
+    Check(GNum("document.getElementById('pg1').value") == 100 && GNum("document.getElementById('pg1').position") == 1,
+        "gauge: a set value clamps to the max");
+    GEv("document.getElementById('pg1').max = 0");
+    Check(GNum("document.getElementById('pg1').max") == 1, "gauge: a non-positive max reads as 1");
+    GEv("document.getElementById('mt2').setAttribute('high', '10')");
+    Check(GNum("document.getElementById('mt2').high") == 40, "gauge: a high below the low rises to the low");
+    GEv("document.getElementById('mt2').setAttribute('min', '200')");
+    Check(GNum("document.getElementById('mt2').max") == 200, "gauge: a max below the min rises to the min");
+    // Boxes and the snapshot.
+    var gControls = gView.GetControls();
+    var pg1 = gControls.First(c => c.NodeId == gView.Document!.Descendants(gView.Document.DocumentNode).First(n => n.GetAttribute("id") == "pg1").Id);
+    var mt1 = gControls.First(c => c.NodeId == gView.Document!.Descendants(gView.Document.DocumentNode).First(n => n.GetAttribute("id") == "mt1").Id);
+    Check(pg1.Kind == "Progress" && pg1.Role == "progressbar" && pg1.Name == "Upload" && pg1.Value == "1",
+        $"gauge: the snapshot shows the progress with its label name and current value ({pg1.Kind}/{pg1.Role}/{pg1.Name}/{pg1.Value})");
+    Check(mt1.Kind == "Meter" && mt1.Role == "meter" && mt1.Value == "0.6", "gauge: the snapshot shows the meter");
+    Check(pg1.Box is { Width: 160, Height: 16 } && mt1.Box is { Width: 80, Height: 16 },
+        $"gauge: default boxes are 10em and 5em wide, 1em tall (progress {pg1.Box?.Width}x{pg1.Box?.Height}, meter {mt1.Box?.Width}x{mt1.Box?.Height})");
+    // A label click reaches the gauge but never focuses it.
+    gView.Evaluate("window.__log=[]; document.getElementById('pg1').addEventListener('click', e => window.__log.push('click'))");
+    gView.DispatchClick(20, (pg1.Box?.Y ?? 0) + 8);
+    Check(gView.Evaluate("window.__log.join(',')") as string == "click" && gView.FocusedControlId is null,
+        "gauge: clicking the label fires the gauge's click without focusing it");
+    // Submission excludes both gauges.
+    var gFetch = new RecordingFetcher();
+    using var gsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gFetch), pageCapabilities: networkGrant);
+    await gsView.LoadBytesAsync(Encoding.UTF8.GetBytes(gaugePage));
+    await gsView.RunScriptsAsync();
+    gsView.Relayout(800, 600);
+    gsView.Evaluate("document.querySelector('form').requestSubmit()");
+    if (gsView.LastSubmissionTask is { } gSub) await gSub;
+    Check(gFetch.Requests.Count == 1 && gFetch.Requests[0].Url == "https://g.test:443/s?t=v",
+        $"gauge: submission carries neither gauge (url: {(gFetch.Requests.Count > 0 ? gFetch.Requests[0].Url : "none")})");
+    Console.WriteLine("Browser gauge checks passed");
+}
+else Console.WriteLine("Browser gauge checks skipped (JavaScriptCore or lexbor unavailable)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

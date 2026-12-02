@@ -540,6 +540,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 // Chrome's range track box is a fixed UA size,
                 // independent of the control font.
                 return new ControlMetrics(129, 16);
+            case ControlKind.Progress:
+                // Chrome: a 10em × 1em replaced box, purely
+                // font-relative (measured at 16px and 32px).
+                return new ControlMetrics(10 * fontSize, fontSize);
+            case ControlKind.Meter:
+                // Chrome: 5em × 1em.
+                return new ControlMetrics(5 * fontSize, fontSize);
             case ControlKind.Color:
                 // Likewise fixed: a 50×27 border box at any font.
                 // The baseline centres on the content box (27 minus
@@ -732,7 +739,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             rangeMin = AttrDouble(rangeNode, "min", 0);
             rangeMax = AttrDouble(rangeNode, "max", 100);
         }
-        return new ControlPaintInfo(state.Kind, state.Value, state.Placeholder, label, context.FocusedControlId == nodeId, state.Caret, state.FontSize, state.Face, state.Checked, state.Disabled, state.SelectionAnchor, state.FileName, rangeMin, rangeMax, state.ComposingText, state.CompositionStart, state.CompositionEnd);
+        double? barFraction = null;
+        string? barTone = null;
+        if (state.Kind is ControlKind.Progress or ControlKind.Meter && context.Document is { } gaugeDoc
+            && gaugeDoc.Descendants(gaugeDoc.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } gaugeNode)
+        {
+            if (state.Kind == ControlKind.Progress)
+            {
+                var (_, _, position) = GaugeValues.Progress(gaugeNode);
+                barFraction = position;
+                barTone = position is null ? "indeterminate" : "progress";
+            }
+            else
+            {
+                barFraction = GaugeValues.MeterFraction(gaugeNode);
+                barTone = GaugeValues.MeterTone(gaugeNode);
+            }
+        }
+        return new ControlPaintInfo(state.Kind, state.Value, state.Placeholder, label, context.FocusedControlId == nodeId, state.Caret, state.FontSize, state.Face, state.Checked, state.Disabled, state.SelectionAnchor, state.FileName, rangeMin, rangeMax, state.ComposingText, state.CompositionStart, state.CompositionEnd, barFraction, barTone);
     }
 
     /// <summary>The current page's focused control, if any.</summary>
@@ -748,6 +772,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context is null || !context.Controls.TryGetValue(nodeId, out var state) || state.Disabled || state.Kind == ControlKind.Hidden) return false;
+        // The gauge elements are labelable but not focusable (as in
+        // Chrome): clicks and labels reach them, focus does not.
+        if (state.Kind is ControlKind.Progress or ControlKind.Meter) return false;
         context.FocusedControlId = nodeId;
         return true;
     }
@@ -804,6 +831,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 ControlKind.Radio => "radio",
                 ControlKind.Select => "combobox",
                 ControlKind.Range => "slider",
+                ControlKind.Progress => "progressbar",
+                ControlKind.Meter => "meter",
                 ControlKind.Hidden => "none",
                 _ => "button",
             };
@@ -812,6 +841,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var options = SelectOptions(document, node);
                 value = state.SelectedIndex >= 0 && state.SelectedIndex < options.Count ? options[state.SelectedIndex].Value : "";
+            }
+            if (state.Kind == ControlKind.Progress && node is not null)
+            {
+                var (pValue, _, _) = GaugeValues.Progress(node);
+                value = pValue is { } pv ? pv.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
+            }
+            if (state.Kind == ControlKind.Meter && node is not null)
+            {
+                var (mValue, _, _, _, _, _) = GaugeValues.Meter(node);
+                value = mValue.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
             if (state.Kind == ControlKind.File) value = state.FileName.Length > 0 ? "C:\\fakepath\\" + state.FileName : "";
             result.Add(new ControlInfo(state.NodeId, state.Kind.ToString(), role, name, value, context.FocusedControlId == state.NodeId, box,
@@ -1955,7 +1994,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public void FocusControl(string nodeId)
         {
-            if (context.Controls.TryGetValue(nodeId, out var state) && !state.Disabled && state.Kind != ControlKind.Hidden)
+            if (context.Controls.TryGetValue(nodeId, out var state) && !state.Disabled && state.Kind != ControlKind.Hidden
+                && state.Kind is not (ControlKind.Progress or ControlKind.Meter))
                 context.FocusedControlId = nodeId;
         }
     }
@@ -2436,7 +2476,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// </summary>
     private bool ActivateAndDispatch(PageContext context, BrowserDocument.Node node, ControlState state, Fragment? fragment, double x, double y, bool forwarded)
     {
-        context.FocusedControlId = node.Id;
+        // The gauge elements take the click but never the focus.
+        if (state.Kind is not (ControlKind.Progress or ControlKind.Meter))
+            context.FocusedControlId = node.Id;
         bool activated = false;
         switch (state.Kind)
         {

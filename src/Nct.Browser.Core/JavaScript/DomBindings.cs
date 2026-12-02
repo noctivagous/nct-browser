@@ -138,6 +138,17 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callSetCustomValidity = CallSetCustomValidity;
     private static readonly CallAsFunctionCallback callRequestSubmit = CallRequestSubmit;
     private static readonly GetPropertyCallback getSelectedIndex = GetSelectedIndex;
+    private static readonly GetPropertyCallback getGaugeMax = GetGaugeMax;
+    private static readonly SetPropertyCallback setGaugeMax = SetGaugeMax;
+    private static readonly GetPropertyCallback getGaugeMin = GetGaugeMin;
+    private static readonly SetPropertyCallback setGaugeMin = SetGaugeMin;
+    private static readonly GetPropertyCallback getGaugeLow = GetGaugeLow;
+    private static readonly SetPropertyCallback setGaugeLow = SetGaugeLow;
+    private static readonly GetPropertyCallback getGaugeHigh = GetGaugeHigh;
+    private static readonly SetPropertyCallback setGaugeHigh = SetGaugeHigh;
+    private static readonly GetPropertyCallback getGaugeOptimum = GetGaugeOptimum;
+    private static readonly SetPropertyCallback setGaugeOptimum = SetGaugeOptimum;
+    private static readonly GetPropertyCallback getGaugePosition = GetGaugePosition;
     private static readonly SetPropertyCallback setSelectedIndex = SetSelectedIndex;
     private static readonly CallAsFunctionCallback callFocus = CallFocus;
     private static readonly CallAsFunctionCallback callClickElement = CallClickElement;
@@ -1089,6 +1100,12 @@ internal sealed class DomBindings : IDisposable
         ("validity", getValidity, null, 2),
         ("validationMessage", getValidationMessage, null, 2),
         ("selectedIndex", getSelectedIndex, setSelectedIndex, 0),
+        ("max", getGaugeMax, setGaugeMax, 0),
+        ("min", getGaugeMin, setGaugeMin, 0),
+        ("low", getGaugeLow, setGaugeLow, 0),
+        ("high", getGaugeHigh, setGaugeHigh, 0),
+        ("optimum", getGaugeOptimum, setGaugeOptimum, 0),
+        ("position", getGaugePosition, null, 0),
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
         ("style", getStyle, null, 2)
@@ -1149,11 +1166,25 @@ internal sealed class DomBindings : IDisposable
         (name.Equals("input", StringComparison.OrdinalIgnoreCase) || name.Equals("button", StringComparison.OrdinalIgnoreCase)
          || name.Equals("textarea", StringComparison.OrdinalIgnoreCase) || name.Equals("select", StringComparison.OrdinalIgnoreCase));
 
+    private static bool IsGauge(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } name
+        && (name.Equals("progress", StringComparison.OrdinalIgnoreCase) || name.Equals("meter", StringComparison.OrdinalIgnoreCase));
+
     private static IntPtr GetValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target is null || !IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        // The gauge elements' value IDL attribute is a NUMBER,
+        // sanitized by the HTML rules (GaugeValues) — unlike the
+        // string value of the state-backed controls below.
+        if (IsGauge(target.Node))
+        {
+            if (target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase))
+                return JSValueMakeNumber(ctx, GaugeValues.Progress(target.Node).Value ?? 0);
+            return JSValueMakeNumber(ctx, GaugeValues.Meter(target.Node).Value);
+        }
+        if (!IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
         // The host's control state is the live value; without a bridge
         // (bare bindings), the value attribute is all there is.
         var value = target.Bindings.controls?.GetControlValue(target.Node.Id) ?? target.Node.GetAttribute("value") ?? "";
@@ -1164,11 +1195,71 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target is null || !IsFormControl(target.Node)) return false;
+        if (target is null) return false;
+        if (IsGauge(target.Node))
+        {
+            double number = JSValueToNumber(ctx, value, out _);
+            return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "value",
+                number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        }
+        if (!IsFormControl(target.Node)) return false;
         var text = ToManagedString(ctx, value);
         if (target.Bindings.controls is { } bridge) bridge.SetControlValue(target.Node.Id, text);
         else target.Bindings.document.SetAttribute(target.Node, "value", text);
         return true;
+    }
+
+    // ---- gauge elements (progress / meter): numeric IDL attributes
+    // reflecting the content attributes through GaugeValues ----
+
+    private static IntPtr GetGaugeNumber(IntPtr ctx, IntPtr obj, string attribute, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsGauge(target.Node)) return JSValueMakeUndefined(ctx);
+        bool progress = target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase);
+        var meter = GaugeValues.Meter(target.Node);
+        return attribute switch
+        {
+            "max" => JSValueMakeNumber(ctx, progress ? GaugeValues.Progress(target.Node).Max : meter.Max),
+            "min" when !progress => JSValueMakeNumber(ctx, meter.Min),
+            "low" when !progress => JSValueMakeNumber(ctx, meter.Low),
+            "high" when !progress => JSValueMakeNumber(ctx, meter.High),
+            "optimum" when !progress => JSValueMakeNumber(ctx, meter.Optimum),
+            _ => JSValueMakeUndefined(ctx),
+        };
+    }
+
+    private static bool SetGaugeNumber(IntPtr ctx, IntPtr obj, IntPtr value, string attribute, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsGauge(target.Node)) return false;
+        bool progress = target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase);
+        if (progress && attribute != "max") return false;
+        double number = JSValueToNumber(ctx, value, out _);
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute,
+            number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    private static IntPtr GetGaugeMax(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) => GetGaugeNumber(ctx, obj, "max", out exception);
+    private static bool SetGaugeMax(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) => SetGaugeNumber(ctx, obj, value, "max", out exception);
+    private static IntPtr GetGaugeMin(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) => GetGaugeNumber(ctx, obj, "min", out exception);
+    private static bool SetGaugeMin(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) => SetGaugeNumber(ctx, obj, value, "min", out exception);
+    private static IntPtr GetGaugeLow(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) => GetGaugeNumber(ctx, obj, "low", out exception);
+    private static bool SetGaugeLow(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) => SetGaugeNumber(ctx, obj, value, "low", out exception);
+    private static IntPtr GetGaugeHigh(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) => GetGaugeNumber(ctx, obj, "high", out exception);
+    private static bool SetGaugeHigh(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) => SetGaugeNumber(ctx, obj, value, "high", out exception);
+    private static IntPtr GetGaugeOptimum(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) => GetGaugeNumber(ctx, obj, "optimum", out exception);
+    private static bool SetGaugeOptimum(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) => SetGaugeNumber(ctx, obj, value, "optimum", out exception);
+
+    private static IntPtr GetGaugePosition(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsGauge(target.Node)
+            || !target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase)) return JSValueMakeUndefined(ctx);
+        return JSValueMakeNumber(ctx, GaugeValues.Progress(target.Node).Position ?? -1);
     }
 
     private static IntPtr GetChecked(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)

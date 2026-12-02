@@ -87,7 +87,7 @@ public sealed class ControlState
 }
 
 /// <summary>What the painter needs for one control fragment.</summary>
-public sealed record ControlPaintInfo(ControlKind Kind, string Text, string? Placeholder, string Label, bool Focused, int Caret, double FontSize, FontFace Face, bool Checked = false, bool Disabled = false, int SelectionAnchor = -1, string FileName = "", double RangeMin = 0, double RangeMax = 100, string? ComposingText = null, int CompositionStart = 0, int CompositionEnd = 0);
+public sealed record ControlPaintInfo(ControlKind Kind, string Text, string? Placeholder, string Label, bool Focused, int Caret, double FontSize, FontFace Face, bool Checked = false, bool Disabled = false, int SelectionAnchor = -1, string FileName = "", double RangeMin = 0, double RangeMax = 100, string? ComposingText = null, int CompositionStart = 0, int CompositionEnd = 0, double? BarFraction = null, string? BarTone = null);
 
 /// <summary>An open control popup (a select's drop-down list, a
 /// color control's palette), owned by the page context. The anchor
