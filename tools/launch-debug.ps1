@@ -82,10 +82,13 @@ function Set-LauncherShortcut {
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $wantArgs = "-ExecutionPolicy Bypass -File `"$PSScriptRoot\launch-debug.ps1`""
     $shell = New-Object -ComObject WScript.Shell
+    $recorded = Get-RecordedTarget
+    $wantIcon = if ($recorded -and (Test-Path -LiteralPath $recorded)) { "$recorded,0" } else { $null }
     $needsSave = $true
     if (Test-Path -LiteralPath $shortcutPath) {
         $existing = $shell.CreateShortcut($shortcutPath)
-        if ($existing.TargetPath -eq $psExe -and $existing.Arguments -eq $wantArgs -and $existing.WorkingDirectory -eq $repo) { $needsSave = $false }
+        if ($existing.TargetPath -eq $psExe -and $existing.Arguments -eq $wantArgs -and $existing.WorkingDirectory -eq $repo -and
+            (-not $wantIcon -or $existing.IconLocation -eq $wantIcon)) { $needsSave = $false }
     }
     if (-not $needsSave) { return }
     $link = $shell.CreateShortcut($shortcutPath)
@@ -93,8 +96,7 @@ function Set-LauncherShortcut {
     $link.Arguments = $wantArgs
     $link.WorkingDirectory = $repo
     $link.Description = 'Builds the current Debug NCT Browser first if stale, then launches it (tools\launch-debug.ps1)'
-    $recorded = Get-RecordedTarget
-    if ($recorded -and (Test-Path -LiteralPath $recorded)) { $link.IconLocation = "$recorded,0" }
+    if ($wantIcon) { $link.IconLocation = $wantIcon }
     $link.Save()
     Write-Host "Desktop icon set to run this script: $shortcutPath"
 }
