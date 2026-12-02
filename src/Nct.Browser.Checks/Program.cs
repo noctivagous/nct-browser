@@ -1685,6 +1685,54 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("Browser label checks skipped (JavaScriptCore or lexbor unavailable)");
 
+// ---- 37. Control metrics calibration: the host's intrinsic sizes
+// compose with the UA sheet's control defaults (13.3333px control
+// font, per-kind padding/border/box-sizing) to land on Chrome's
+// measured boxes. Sizes asserted here are Chrome for Testing's at
+// the default control font; the geometry suite (metrics-reduced,
+// forms, controls) holds the full comparison.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var mView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await mView.LoadBytesAsync(Encoding.UTF8.GetBytes("""
+        <div><input type="text" id="t1"></div>
+        <div><button id="btn">Save</button></div>
+        <div><select id="sel"><option>Alpha</option><option>Beta longer</option></select></div>
+        <div><textarea id="ta" rows="2" cols="20">x</textarea></div>
+        <div id="after">after</div>
+        <div><input type="date" id="dt"></div>
+        <div><input type="range" id="rg"></div>
+        """));
+    await mView.RunScriptsAsync();
+    mView.Relayout(800, 600);
+    var mDoc = mView.Document!;
+    BrowserDocument.Node MById(string id) => mDoc.Descendants(mDoc.DocumentNode).First(n => n.GetAttribute("id") == id);
+    (double W, double H) MBox(string id)
+    {
+        var c = mView.GetControls().Single(c => c.NodeId == MById(id).Id);
+        return c.Box is { } b ? (b.Width, b.Height) : (0, 0);
+    }
+    bool Near(double a, double b) => Math.Abs(a - b) <= 1.0;
+    var (t1w, t1h) = MBox("t1");
+    Check(Near(t1w, 177) && Near(t1h, 21), $"metrics: a default text input is Chrome's 177x21 (got {t1w}x{t1h})");
+    var (bw, bh) = MBox("btn");
+    Check(Near(bw, 46.4) && Near(bh, 21), $"metrics: a button is its label + 16, one line tall (got {bw}x{bh})");
+    var (sw, sh) = MBox("sel");
+    Check(Near(sw, 91) && Near(sh, 19), $"metrics: a select is its widest option + 23, 19 tall (got {sw}x{sh})");
+    var (taw, tah) = MBox("ta");
+    Check(Near(taw, 168) && Near(tah, 36), $"metrics: a 20x2 textarea is 168x36 (got {taw}x{tah})");
+    var mLayout = mView.Relayout(800, 600)!;
+    double FragY(string id) => mLayout.Fragments.First(f => f.SourceNodeId == MById(id).Id).BorderBox.Y;
+    Check(Near(FragY("after") - FragY("ta"), 40),
+        "metrics: a textarea's line grows by the strut descent below its bottom edge (bottom-edge baseline)");
+    var (dw, dh) = MBox("dt");
+    Check(Math.Abs(dw - 116.3) <= 1.5 && Near(dh, 21), $"metrics: a date input takes Chrome's field width (got {dw}x{dh})");
+    var (rw, rh) = MBox("rg");
+    Check(Near(rw, 129) && Near(rh, 16), $"metrics: a range is Chrome's fixed 129x16 (got {rw}x{rh})");
+    Console.WriteLine("Browser control-metrics checks passed");
+}
+else Console.WriteLine("Browser control-metrics checks skipped (JavaScriptCore or lexbor unavailable)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

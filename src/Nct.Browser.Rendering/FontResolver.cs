@@ -8,7 +8,8 @@ namespace Nct.Browser.Rendering;
 /// typeface through SKFontManager, the same resolution for measurement and
 /// painting so the two can never drift apart. Generic families map the way
 /// Chrome maps them on Windows: system-ui is the OS UI font (Segoe UI),
-/// sans-serif is Arial, serif is Times New Roman, monospace is Courier New.
+/// sans-serif is Arial, serif is Times New Roman, monospace is Consolas
+/// (the reference Chrome's fixed-font default on Windows, measured).
 /// A page that specifies no family at all gets the browser default — Times
 /// New Roman, Chrome's default standard font. Resolved typefaces are cached
 /// for the process lifetime (the set of faces a page uses is small).
@@ -27,8 +28,8 @@ public static class FontResolver
             ["sans-serif"] = "Arial",
             ["serif"] = "Times New Roman",
             ["ui-serif"] = "Times New Roman",
-            ["monospace"] = "Courier New",
-            ["ui-monospace"] = "Courier New",
+            ["monospace"] = "Consolas",
+            ["ui-monospace"] = "Consolas",
             ["cursive"] = "Comic Sans MS",
             ["fantasy"] = "Impact",
             ["math"] = "Cambria Math",

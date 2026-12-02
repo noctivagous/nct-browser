@@ -299,6 +299,29 @@ Controls are built on one host contract, not per-widget paths:
   content from the control state — value or grayed placeholder
   clipped to the content box, caret when focused, centred label,
   accent focus ring.
+- **Metrics calibration.** Control sizes are calibrated against
+  Chrome for Testing, not estimated: the UA sheet carries Chrome's
+  control defaults (13.3333px control font — Arial, monospace for
+  textarea — per-kind padding, border widths, checkbox/radio/range
+  margins, and border-box sizing for button/select/color/
+  checkbox/radio/button-inputs), and the host's formulas compose
+  with them: heights are built from the font's natural line height
+  (text inputs exactly one line; buttons/selects one line plus
+  their chrome), a text field's width is `size` × round(advance of
+  "x") plus a font-derived allowance, a textarea is `cols` advances
+  plus one line height (the scroll gutter) by `rows` lines, range
+  (129×16) and color (50×27) are fixed UA sizes, and the date/time
+  family takes Chrome's measured field widths. A control's
+  intrinsic size is stated in its sizing box — under border-box
+  sizing the metrics already include padding and border, which the
+  layout honours for controls (an image's natural size stays a
+  content size). Baselines: text-bearing controls centre their line
+  in the content box; textarea, checkbox, radio and range align on
+  the bottom edge, so their line boxes grow by the strut's descent
+  exactly as Chrome's do. forms.html, controls.html and the reduced
+  metrics fixture compare box-for-box clean against Chrome; Checks
+  §37 pins the sizes. Date/time controls have no field editor yet —
+  only their intrinsic size is calibrated.
 - **Labels.** `<label>` association lives in `LabelAssociation`
   (Core, shared by the host and the script bindings): the labeled
   control is the `for` target when present (an unresolvable `for`
