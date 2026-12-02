@@ -3864,6 +3864,41 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exi
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable or no system font fixture - responsiveness checks not run");
 
+
+// 80. Module redirects: a module's identity is its final
+// response URL. Discovery registers sources under
+// FetchedPage.FinalUri, resolves dependencies against it, and
+// records requested -> final aliases; the engine's resolve step
+// canonicalizes through them, so relative imports,
+// import.meta.url, caching, cycles and repeated imports all key
+// on the final URL. The fake transport models a redirect by
+// returning a FetchedPage whose FinalUri differs from the
+// request (a chain collapses to its final URL, which is all a
+// transport reports). Requires the shim's resolve callback.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.ModuleAliasesAvailable)
+{
+    var redirFetcher = new RedirectModuleFetcher();
+    using var redirView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), redirFetcher), redirFetcher, pageCapabilities: networkGrant);
+    await redirView.NavigateAsync(new Uri("https://rdir.test/"));
+    string Eval(string script) => redirView.Evaluate(script) as string ?? "";
+    Check(Eval("window.__helper") == "right-dir", "80: a redirected entry's relative import resolves against the final URL's directory");
+    Check(Eval("window.__lib") == "v3-util", "80: a dependency redirecting to another directory resolves its own imports there");
+    Check(Eval("window.__mainMeta") == "https://rdir.test/app/v2/main.js", "80: import.meta.url reports the final URL");
+    Check(Eval("window.__depMeta") == "https://rdir.test/app/v2/meta.js", "80: an unredirected module's import.meta.url is its request URL");
+    Check(Eval("window.__cyc") == "B/A-set", "80: a cycle through a redirect shares one module instance (live binding reads the final value)");
+    Check((redirView.Evaluate("window.__aEvals") as double?) == 1, "80: the cycle's entry module evaluated once");
+    Check(Eval("window.__oneInstance") == "yes", "80: two requested URLs redirecting to one final URL are one module instance");
+    Check((redirView.Evaluate("window.__sharedEvals") as double?) == 1, "80: the shared final module evaluated once across both spellings");
+    Check(Eval("window.__chain") == "deep|https://rdir.test/chain/deep/end.js", "80: a redirect chain keys the module at the chain's final URL");
+    Check(Eval("window.__xoOk") == "xo-ok", "80: a cross-origin redirect with a CORS grant on the final response executes, resolving against the final URL");
+    Check(Eval("window.__xoNo") == "", "80: a cross-origin redirect without a grant on the final response does not execute");
+    Check(Eval("window.__failRan") == "", "80: a module whose dependency redirects to a non-JavaScript response does not execute");
+    Check(redirView.ScriptDiagnostics.Any(d => d.Contains("cdnno.test")), "80: the refused cross-origin redirect leaves a diagnostic");
+    Check(redirView.ScriptDiagnostics.Any(d => d.Contains("gone")), "80: the failed dependency redirect leaves a diagnostic");
+    Check(!redirFetcher.Requests.Any(u => u.AbsolutePath is "/app/helper.js" or "/app/v2/util.js"), "80: the wrong-directory poison modules were never fetched");
+}
+else Console.WriteLine("80: skipped (native module aliases unavailable)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4280,6 +4315,94 @@ sealed class MutationFetcher : PageFetcher
 /// two cross-origin module hosts — one CORS-granted, one not.
 /// Same-origin module fetches ride the checked path, cross-origin
 /// ones the script transport; both are served here by path.</summary>
+
+sealed class RedirectModuleFetcher : PageFetcher
+{
+    private const string Html = "<html><body>"
+        + "<script type=\"module\" src=\"https://rdir.test/app/main.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/cyc/a.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/x.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/chain/start.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/xo/entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/xo/entry2.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/fail/entry.js\"></script>"
+        + "</body></html>";
+
+    public List<Uri> Requests { get; } = [];
+
+    private static FetchedPage Page(Uri final, string source, string mime = "text/javascript", bool cors = false) =>
+        new(final, 200, mime, "utf-8", Encoding.UTF8.GetBytes(source))
+        { Headers = cors ? [new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*")] : [] };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Serve(uri);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (Requests) Requests.Add(uri);
+        return Serve(uri);
+    }
+
+    private static Task<FetchedPage> Serve(Uri uri)
+    {
+        const string aSrc = "window.__aEvals = (window.__aEvals || 0) + 1; import { bval, readA } from './b.js'; export let aval = 'unset'; aval = 'A-set'; window.__cyc = bval + '/' + readA();";
+        const string sharedSrc = "window.__sharedEvals = (window.__sharedEvals || 0) + 1; export const token = { id: 7 };";
+        FetchedPage result;
+        if (uri.Host == "cdnok.test")
+        {
+            result = uri.AbsolutePath switch
+            {
+                "/go.js" => Page(new Uri("https://cdnok.test/lib/final.js"), "import { w } from './w.js'; export const v = w;", cors: true),
+                "/lib/final.js" => Page(uri, "import { w } from './w.js'; export const v = w;", cors: true),
+                "/lib/w.js" => Page(uri, "export const w = 'xo-ok';", cors: true),
+                _ => Page(uri, "", cors: true),
+            };
+            return Task.FromResult(result);
+        }
+        if (uri.Host == "cdnno.test")
+        {
+            result = uri.AbsolutePath switch
+            {
+                "/go.js" => Page(new Uri("https://cdnno.test/final.js"), "window.__xoNoSide = true;"),
+                _ => Page(uri, ""),
+            };
+            return Task.FromResult(result);
+        }
+        result = uri.AbsolutePath switch
+        {
+            "/app/main.js" => Page(new Uri("https://rdir.test/app/v2/main.js"), "import { h } from './helper.js'; import { l } from './lib.js'; import { m } from './meta.js'; window.__helper = h; window.__lib = l; window.__depMeta = m; window.__mainMeta = import.meta.url;"),
+            "/app/v2/helper.js" => Page(uri, "export const h = 'right-dir';"),
+            "/app/helper.js" => Page(uri, "export const h = 'wrong-dir';"),
+            "/app/v2/lib.js" => Page(new Uri("https://rdir.test/app/v3/lib.js"), "import { u } from './util.js'; export const l = u;"),
+            "/app/v3/util.js" => Page(uri, "export const u = 'v3-util';"),
+            "/app/v2/util.js" => Page(uri, "export const u = 'v2-util';"),
+            "/app/v2/meta.js" => Page(uri, "export const m = import.meta.url;"),
+            "/cyc/a.js" => Page(new Uri("https://rdir.test/cyc/final/a.js"), aSrc),
+            "/cyc/final/a.js" => Page(uri, aSrc),
+            "/cyc/final/b.js" => Page(uri, "import { aval } from './a.js'; export const bval = 'B'; export function readA() { return aval; }"),
+            "/x.js" => Page(uri, "import { token } from './alias-one.js'; import { token as token2 } from './alias-two.js'; window.__oneInstance = token === token2 ? 'yes' : 'no';"),
+            "/alias-one.js" => Page(new Uri("https://rdir.test/shared/final.js"), sharedSrc),
+            "/alias-two.js" => Page(new Uri("https://rdir.test/shared/final.js"), sharedSrc),
+            "/shared/final.js" => Page(uri, sharedSrc),
+            "/chain/start.js" => Page(new Uri("https://rdir.test/chain/deep/end.js"), "import { c } from './sib.js'; window.__chain = c + '|' + import.meta.url;"),
+            "/chain/deep/sib.js" => Page(uri, "export const c = 'deep';"),
+            "/xo/entry.js" => Page(uri, "import { v } from 'https://cdnok.test/go.js'; window.__xoOk = v;"),
+            "/xo/entry2.js" => Page(uri, "import 'https://cdnno.test/go.js'; window.__xoNo = 'ran';"),
+            "/fail/entry.js" => Page(uri, "import './gone.js'; window.__failRan = 'ran';"),
+            "/fail/gone.js" => Page(new Uri("https://rdir.test/fail/gone.html"), "<html>nope</html>", "text/html"),
+            _ => new FetchedPage(uri, 404, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("")),
+        };
+        return Task.FromResult(result);
+    }
+}
+
 sealed class ModuleFetcher : PageFetcher
 {
     private const string Html = "<html><body>"

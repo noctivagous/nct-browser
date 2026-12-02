@@ -2188,16 +2188,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // import.meta are the engine's real semantics. A module the
         // discovery did not reach (a runtime dynamic import outside
         // the graph) fails its fetch in the engine and rejects.
+        //
+        // Module identity is the FINAL response URL (the HTML rule:
+        // a module script's base URL is its response URL): sources
+        // are registered under FetchedPage.FinalUri, dependencies
+        // resolve against it, and every requested URL that a
+        // redirect moved is recorded in moduleAliases, which the
+        // engine's resolve step canonicalizes through — so two
+        // requested URLs landing on one final URL are one module,
+        // and import.meta.url reports the final URL.
         var moduleSources = new Dictionary<string, string>(StringComparer.Ordinal);
         var moduleFailures = new Dictionary<string, string>(StringComparer.Ordinal);
         var moduleDiscovered = new HashSet<string>(StringComparer.Ordinal);
+        var moduleAliases = new Dictionary<string, string>(StringComparer.Ordinal);
 
         async Task<bool> DiscoverModuleAsync(string key, Uri baseUri, string? inlineSource, Uri? fetchUri)
         {
             // Returns false only when the page was replaced mid-walk.
-            if (moduleSources.ContainsKey(key) || moduleFailures.ContainsKey(key)) return true;
+            // `key` is the REQUESTED URL; a fetched module registers
+            // under its final URL (finalKey below).
+            if (moduleFailures.ContainsKey(key)) return true;
             if (!moduleDiscovered.Add(key)) return true; // a cycle back-edge: the ancestor's walk owns it
             string source;
+            var finalKey = key;
+            var moduleBase = baseUri;
             if (inlineSource is not null) source = inlineSource;
             else
             {
@@ -2211,8 +2225,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     return true;
                 }
                 source = Decode(fetched);
+                finalKey = fetched.FinalUri.AbsoluteUri;
+                moduleBase = fetched.FinalUri;
+                if (!string.Equals(finalKey, key, StringComparison.Ordinal)) moduleAliases[key] = finalKey;
+                if (moduleSources.ContainsKey(finalKey)) return true; // another request already brought this module in
             }
-            moduleSources[key] = source;
+            moduleSources[finalKey] = source;
             foreach (var specifier in Nct.Browser.Core.JavaScript.ModuleGraphScanner.Specifiers(source))
             {
                 // Without an import map (not supported), a bare
@@ -2221,17 +2239,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (!Uri.TryCreate(specifier, UriKind.Absolute, out _) && !specifier.StartsWith('/') && !specifier.StartsWith("./", StringComparison.Ordinal) && !specifier.StartsWith("../", StringComparison.Ordinal))
                 {
                     moduleFailures[key] = $"the bare specifier '{specifier}' needs an import map, which is not supported; the module was not executed";
-                    moduleSources.Remove(key);
+                    moduleSources.Remove(finalKey);
                     return true;
                 }
                 Uri depUri;
-                try { depUri = new Uri(baseUri, specifier); }
-                catch (Exception ex) { moduleFailures[key] = $"the specifier '{specifier}' does not resolve: {ex.Message}"; moduleSources.Remove(key); return true; }
+                try { depUri = new Uri(moduleBase, specifier); }
+                catch (Exception ex) { moduleFailures[key] = $"the specifier '{specifier}' does not resolve: {ex.Message}"; moduleSources.Remove(finalKey); return true; }
                 if (!await DiscoverModuleAsync(depUri.AbsoluteUri, depUri, null, depUri)) return false;
                 if (moduleFailures.TryGetValue(depUri.AbsoluteUri, out var depFailure))
                 {
                     moduleFailures[key] = $"dependency {depUri.AbsoluteUri} failed ({depFailure}); the module was not executed";
-                    moduleSources.Remove(key);
+                    moduleSources.Remove(finalKey);
                     return true;
                 }
             }
@@ -2266,6 +2284,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 return true;
             }
             engine.SetModuleSources(moduleSources);
+            engine.SetModuleAliases(moduleAliases);
             var moduleTrace = context.Trace.Start($"Module {key}", context.TraceRoot);
             string? error;
             using var moduleTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -2368,7 +2387,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var script in scripts)
         {
             index++;
-            BrowserDebugLog.Log("script", $"script {index}/{scripts.Length} starting (type={script.GetAttribute("type") ?? "classic"}, src={script.GetAttribute("src") ?? "inline"})");
             ReportProgress(context, "Running scripts", $"script {index} of {scripts.Length}");
             if (!IsExecutableScriptType(script, out var isModule))
             {

@@ -158,3 +158,36 @@ shape:
   rejections).
 - Gates at landing: Checks §§1–79 (783 assertions), ParityChecks,
   comparison suite 24/25 (metrics-fixture residual), staircase 7/7.
+
+## Redirect identity (2026-12-02)
+
+Modules now key on the final response URL, per the HTML rule that a
+module script's base URL is its response URL:
+
+- Discovery registers sources under `FetchedPage.FinalUri` and
+  resolves each module's dependencies against it; requested →
+  final aliases are recorded per fetch and handed to the engine
+  (`JavaScriptCoreEngine.SetModuleAliases`).
+- The shim gained a host resolve callback
+  (`NCTJSCSetModuleResolveCallback`, shim v2): resolution computes
+  the request URL against the referrer, then canonicalizes through
+  the alias map before the engine keys or fetches anything — the
+  same request-to-response map WebCore's loader keeps. Two
+  requested URLs landing on one final URL are one module instance;
+  chains key at the chain's end; `import.meta.url` reports the
+  final URL. The contract is written up in
+  `tools/javascriptcore/README.md`.
+- Checks section 80 covers it: entry and dependency redirecting to
+  different directories, relative imports, import.meta (redirected
+  and not), a cycle through a redirect (single evaluation, live
+  binding), repeated imports and two spellings of one final URL,
+  a chain, a cross-origin redirect with and without a CORS grant
+  on the final response, and a dependency redirecting to a
+  non-JavaScript response. 798 assertions, 0 failed at landing.
+- Also in this landing: the per-script `BrowserDebugLog` line
+  added in 71e9ea2 was removed from the script loop — bisected as
+  the cause of a deterministic Checks section-54 failure (the log
+  appends to a file synchronously under a global lock, in the
+  script-execution path; with the line out, section 54's order
+  holds again). The module-evaluation log line from the same
+  commit stays.
