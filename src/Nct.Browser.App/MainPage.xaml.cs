@@ -24,6 +24,7 @@ public partial class MainPage : ContentPage
     private int historyIndex = -1;
     private double appliedContentHeight = -1;
     private bool autoLoaded;
+    private bool paintFailed;
     private double lastPaintWidth, lastPaintHeight;
     private string? imeHostNodeId;
     private bool imeSyncing;
@@ -300,6 +301,7 @@ public partial class MainPage : ContentPage
 
     private async Task NavigateToAsync(Uri uri, bool push)
     {
+        paintFailed = false;
         HideImeHost();
         SetStatus($"Loading {uri}…");
         try
@@ -342,6 +344,7 @@ public partial class MainPage : ContentPage
 
     private void OnPaintSurface(object? sender, SKPaintSurfaceEventArgs e)
     {
+        if (paintFailed) { e.Surface.Canvas.Clear(SkiaSharp.SKColors.White); return; }
         try
         {
             lastPaintWidth = e.Info.Width;
@@ -368,8 +371,9 @@ public partial class MainPage : ContentPage
         }
         catch (Exception ex)
         {
+            paintFailed = true;
             BrowserDebugLog.LogException("paint", ex);
-            SetStatus($"Paint failed: {ex.Message}");
+            SetStatus($"Page rendering stopped: {ex.Message}. Navigate or reload to retry.");
         }
     }
 
