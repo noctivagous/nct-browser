@@ -71,8 +71,8 @@ Cookies ride both transports through one in-memory `CookieJar`
 (standard domain/path rules via `CookieContainer`; nothing persists
 across runs). TLS uses platform validation and fails hard — there is
 no certificate-error bypass. The debug server is unrelated to this
-grant: it starts only when `NCT_DEBUG_TOKEN` is set, and stays opt-in
-under this proposal.
+grant: it starts only under `NCT_BROWSER_DEBUG_SERVER=1`, with a
+per-launch random token (docs/PRIVILEGE-BOUNDARY.md).
 
 ## What the grant is not: a security boundary
 

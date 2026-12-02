@@ -5,8 +5,9 @@
 # and the testpages server on 8793 (serve-testpages.ps1).
 # Usage: powershell -File run-suite.ps1 [-Manifest suite.txt] [-Tag name]
 param([string]$Manifest = "$PSScriptRoot\suite.txt", [string]$Tag = "suite")
-$line = Get-Content C:\dev\launch-app.ps1 | Where-Object { $_ -match 'NCT_DEBUG_TOKEN\s*=' } | Select-Object -First 1
-if ($line -match "'([^']+)'") { $env:NCT_DEBUG_TOKEN = $Matches[1] }
+$debugLogPath = Join-Path $env:LOCALAPPDATA 'NctBrowser\debug.log'
+$tokenMatches = [regex]::Matches((Get-Content $debugLogPath -Raw), 'debug token \(this launch\): ([0-9a-f]{64})')
+$env:NCT_DEBUG_TOKEN = $tokenMatches[$tokenMatches.Count - 1].Groups[1].Value
 $py = "C:\Users\jprat\AppData\Local\Programs\Python\Python310\python.exe"
 $results = @()
 foreach ($row in Get-Content $Manifest) {

@@ -8,7 +8,7 @@
 # The debug server stays opt-in: this harness sets its own token.
 # Exit 0 only when both arms match the intended end state.
 $ErrorActionPreference = 'Stop'
-$env:NCT_DEBUG_TOKEN = 'net-default-regression-token-0123456789'
+$env:NCT_BROWSER_DEBUG_SERVER = '1'
 $exe = 'C:\dev\nct-browser\src\Nct.Browser.App\bin\Debug\net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe'
 $python = 'C:\Users\jprat\AppData\Local\Programs\Python\Python310\python.exe'
 $page = 'http://127.0.0.1:8793/net-script.html'
@@ -24,6 +24,9 @@ function Run-Arm([string]$name, [string]$grant, [string]$expect) {
     Start-Sleep -Milliseconds 600
     Start-Process $exe
     Start-Sleep -Seconds 4
+    $debugLogPath = Join-Path $env:LOCALAPPDATA 'NctBrowser\debug.log'
+    $tokenMatches = [regex]::Matches((Get-Content $debugLogPath -Raw), 'debug token \(this launch\): ([0-9a-f]{64})')
+    $env:NCT_DEBUG_TOKEN = $tokenMatches[$tokenMatches.Count - 1].Groups[1].Value
     & $python C:\dev\net-probe.py $page $expect
     if ($LASTEXITCODE -eq 0) { "$name arm: PASS" } else { "$name arm: FAIL"; $script:failures++ }
 }

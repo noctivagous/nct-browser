@@ -39,11 +39,12 @@ an executable without launching it.
 | **NCT Browser (Debug)** | `C:\dev\nct-browser\src\Nct.Browser.App\bin\Debug\net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe` | **The last Debug build output — not automatically the latest source.** It contains whatever was built most recently; if nobody has built since a commit landed, it is stale by exactly that much. Its About panel says which commit it was built from. |
 
 **Debug server:** NEITHER shortcut enables it. The debug server
-is opt-in per launch via the `NCT_DEBUG_TOKEN` environment
-variable (token-protected, loopback-only — see
-docs/page-network-access.md and the privilege-boundary notes);
-a shortcut carries no token and no secret. Launch scripts that
-need the server set the variable for that process only.
+is opt-in per launch via the `NCT_BROWSER_DEBUG_SERVER=1`
+environment variable, with a random token generated at each
+launch (loopback-only — see docs/PRIVILEGE-BOUNDARY.md);
+a shortcut sets neither. Launch scripts that need the server
+set the variable for that process only and read the launch's
+token from the debug log.
 
 ## Publishing (Release)
 

@@ -2,8 +2,9 @@
 # Usage: run-gated.ps1 [blocked|early]
 param([string]$Mode = "early")
 $ErrorActionPreference = 'Stop'
-$line = Get-Content C:\dev\launch-app.ps1 | Where-Object { $_ -match 'NCT_DEBUG_TOKEN\s*=' } | Select-Object -First 1
-if ($line -match "'([^']+)'") { $env:NCT_DEBUG_TOKEN = $Matches[1] }
+$debugLogPath = Join-Path $env:LOCALAPPDATA 'NctBrowser\debug.log'
+$tokenMatches = [regex]::Matches((Get-Content $debugLogPath -Raw), 'debug token \(this launch\): ([0-9a-f]{64})')
+$env:NCT_DEBUG_TOKEN = $tokenMatches[$tokenMatches.Count - 1].Groups[1].Value
 $python = 'C:\Users\jprat\AppData\Local\Programs\Python\Python310\python.exe'
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -like '*gated-server*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 for ($i = 0; $i -lt 20; $i++) {

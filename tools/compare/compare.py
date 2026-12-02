@@ -30,9 +30,10 @@ NCT_HTTP = "http://127.0.0.1:8797"
 
 
 def _nct_request(url, method="GET"):
-    # The debug server is opt-in and token-guarded: the shell is
-    # launched with NCT_DEBUG_TOKEN set, and the tooling reads the
-    # same variable from its own environment. Never hard-code it.
+    # The debug server is opt-in (NCT_BROWSER_DEBUG_SERVER=1) with a
+    # per-launch random token: the wrappers read the token from the
+    # app's debug log and put it in NCT_DEBUG_TOKEN for this process.
+    # Never hard-code it.
     request = urllib.request.Request(url, method=method)
     token = os.environ.get("NCT_DEBUG_TOKEN")
     if token and url.startswith(NCT_HTTP):

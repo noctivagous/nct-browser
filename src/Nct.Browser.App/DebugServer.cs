@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Nct.Browser.Core.Debug;
@@ -34,15 +35,25 @@ public static class DebugServer
     public const string Prefix = "http://127.0.0.1:8797/";
     private static bool started;
 
+    /// <summary>
+    /// This launch's debug token, or null when the server is off. The
+    /// server is opt-in (NCT_BROWSER_DEBUG_SERVER=1) and the token is
+    /// generated fresh at every launch — it is never configured, never
+    /// stored, and dies with the process. It is shown only where the
+    /// user already looks: the debug window's state text and the debug
+    /// log (the harness read path). See docs/PRIVILEGE-BOUNDARY.md.
+    /// </summary>
+    public static string? CurrentToken { get; private set; }
+
     public static void Start()
     {
         if (started) return;
-        var secret = Environment.GetEnvironmentVariable("NCT_DEBUG_TOKEN");
-        if (string.IsNullOrWhiteSpace(secret)) return;
-        DebugAccessPolicy policy;
-        try { policy = new DebugAccessPolicy(secret); }
-        catch (ArgumentException) { BrowserDebugLog.Log("debug-server", "not started: debug token is too short"); return; }
+        if (Environment.GetEnvironmentVariable("NCT_BROWSER_DEBUG_SERVER") != "1") return;
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var policy = new DebugAccessPolicy(token);
+        CurrentToken = token;
         started = true;
+        BrowserDebugLog.Log("debug-server", $"debug token (this launch): {token}");
         _ = Task.Run(() => RunAsync(policy));
     }
 

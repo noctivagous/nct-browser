@@ -44,7 +44,7 @@ public static class DebugInfo
         b.AppendLine($"javascriptcore available: {JavaScriptCoreEngine.IsAvailable}");
         b.AppendLine($"bidi (ICU ubidi): {Nct.Browser.Core.Bidi.IcuBidiResolver.IsAvailable}");
         b.AppendLine($"debug log file: {BrowserDebugLog.FilePath}");
-        b.AppendLine($"debug server: {(Environment.GetEnvironmentVariable("NCT_DEBUG_TOKEN") is { Length: > 0 } ? "http://127.0.0.1:8797/ (token-protected, enabled for this launch)" : "off (opt-in: launches with NCT_DEBUG_TOKEN set enable it; desktop shortcuts do not)")}");
+        b.AppendLine($"debug server: {(DebugServer.CurrentToken is { } debugToken ? $"http://127.0.0.1:8797/ (per-launch token: {debugToken})" : "off (opt-in: launch with NCT_BROWSER_DEBUG_SERVER=1; desktop shortcuts do not)")}");
         if (DebugBridge.Current.SurfaceSize is { } surface) b.AppendLine($"paint surface (device px): {surface()}");
         if (view is null) { b.AppendLine("no page view yet"); return b.ToString(); }
         var document = view.Document;

@@ -36,12 +36,14 @@ sandbox: today everything below runs in the shell's process.
 
 ### 1. The debug server (highest privilege, weakest control)
 
-`src/Nct.Browser.App/DebugServer.cs` starts only if `NCT_DEBUG_TOKEN` is set
-to a secret of at least 32 UTF-8 bytes. Use a fresh random secret for each
-launch and provide it in the `X-Nct-Debug-Token` request header. The server
-binds `http://127.0.0.1:8797/`, requires the exact Host header and rejects
-requests carrying an Origin header. Existing comparison clients must be
-updated to supply this header. The token is not a sandbox. Endpoints:
+`src/Nct.Browser.App/DebugServer.cs` starts only under an explicit
+opt-in (`NCT_BROWSER_DEBUG_SERVER=1`). At start it generates a fresh
+random token for that launch only — never configured, never stored —
+and writes it to the debug log and the debug window's state text,
+which are the harness read paths; clients send it in the
+`X-Nct-Debug-Token` request header. The server binds
+`http://127.0.0.1:8797/`, requires the exact Host header and rejects
+requests carrying an Origin header. The token is not a sandbox. Endpoints:
 
 | Endpoint | Privilege |
 | --- | --- |
@@ -116,14 +118,18 @@ power without any gate at all.
    under an explicit development configuration — an environment variable
    or a shell toggle the user turns on — and is off in any build meant to
    load untrusted pages. The debug *window* stays available: it is the
-   user's own UI.
+   user's own UI. **Implemented** (2026-12-01): the opt-in is
+   `NCT_BROWSER_DEBUG_SERVER=1`; neither desktop shortcut sets it.
 2. **When the server is on, it authenticates.** A per-launch random token
    (sent as a header) is generated at start and shown only where the user
    already looks: the debug window and the debug log's first line. The
    listener also requires the Host header to be `127.0.0.1` (kills DNS
    rebinding) and keeps its loopback-only prefix. Loopback + token + Host
    check is a development-grade boundary; it is still not a product
-   security feature.
+   security feature. **Implemented** (2026-12-01): the token is 32
+   random bytes per launch, written to the debug log at server start
+   and shown in the debug window's state text; rig harnesses read it
+   from the log — there is no configured secret and no bypass.
 3. **Capabilities attach to the PageContext, scoped by origin.** The
    context's origin is its final URI's origin. Every future Web API
    declares the capability it needs in the coverage catalog (per the Web
