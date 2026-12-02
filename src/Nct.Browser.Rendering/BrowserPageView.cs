@@ -4,6 +4,7 @@ using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.Bidi;
 using Nct.Browser.Core.JavaScript;
+using Nct.Browser.Core.Scheduling;
 using Nct.Layout.Browser;
 using SkiaSharp;
 
@@ -38,6 +39,40 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private PageContext? building;
     private int latestGeneration;
 
+    /// <summary>The view's work scheduler (page work programme,
+    /// pilot: image fetch and decode). One per view, so its total
+    /// budgets span the displayed page and a building one. The
+    /// per-page queue bound is sized for image passes, which
+    /// enqueue one fetch per unique URI: 512 covers image-heavy
+    /// pages, and a rejection surfaces as an image diagnostic
+    /// rather than dropping the image silently. Everything else
+    /// takes the contracts doc's defaults.</summary>
+    private readonly BrowserWorkScheduler workScheduler;
+    private readonly Dictionary<int, PageContext> traceContexts = new();
+    private readonly Dictionary<int, PipelineTraceWorkSink> traceSinks = new();
+
+    /// <summary>Routes scheduler trace events to the pipeline
+    /// trace of the context whose generation they carry; events
+    /// for a context that has been disposed are dropped (its
+    /// trace is gone with it).</summary>
+    private sealed class GenerationRoutingSink(BrowserPageView view) : IWorkTraceSink
+    {
+        public void OnWorkEvent(WorkTraceEvent e)
+        {
+            PipelineTraceWorkSink? sink;
+            lock (view.traceContexts)
+            {
+                if (!view.traceContexts.TryGetValue(e.Generation, out var context)) return;
+                if (!view.traceSinks.TryGetValue(e.Generation, out sink))
+                {
+                    sink = new PipelineTraceWorkSink(context);
+                    view.traceSinks[e.Generation] = sink;
+                }
+            }
+            sink.OnWorkEvent(e);
+        }
+    }
+
     private static readonly List<string> EmptyDiagnostics = [];
 
     public BrowserPageView(BrowserSession session, Nct.Browser.Core.Resources.IResourceFetcher? fetcher = null, PageCapabilities? pageCapabilities = null)
@@ -45,6 +80,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         this.session = session;
         this.fetcher = fetcher ?? session.ResourceFetcher;
         this.pageCapabilities = pageCapabilities ?? PageCapabilities.None;
+        workScheduler = new BrowserWorkScheduler(
+            new WorkBudget(MaxQueuedPerPage: 512),
+            trace: new GenerationRoutingSink(this));
     }
 
     /// <summary>The viewport of the most recent layout (0 until the first).</summary>
@@ -284,7 +322,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (ReferenceEquals(building, context)) building = null;
         }
+        UnregisterTraceContext(context);
         context.Dispose();
+    }
+
+    private void UnregisterTraceContext(PageContext context)
+    {
+        lock (traceContexts)
+        {
+            traceContexts.Remove(context.Generation);
+            traceSinks.Remove(context.Generation);
+        }
     }
 
     /// <summary>Starts a navigation: a fresh context with the next
@@ -300,6 +348,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             latestTrace = context.Trace;
             previous = building;
             building = context;
+            lock (traceContexts) traceContexts[context.Generation] = context;
         }
         previous?.Cancel();
         return context;
@@ -332,7 +381,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         BrowserDebugLog.Log("nav", $"published page context gen={context.Generation} uri={context.Uri}");
         Stage(context, "published");
-        old?.Dispose();
+        if (old is not null) { UnregisterTraceContext(old); old.Dispose(); }
         PagePublished?.Invoke();
     }
 
@@ -394,39 +443,75 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src)> targets, Uri? baseUri, CancellationToken cancellationToken)
     {
-        // Fetches run concurrently with bounded parallelism (4) and
-        // are shared per absolute URI within the pass — two elements
-        // naming the same resource fetch it once and decode their own
-        // copies. Acceptance stays serialized per image under the
-        // resource gate, so completion order never matters.
-        var fetchGate = new SemaphoreSlim(4);
-        var byUri = new Dictionary<string, Task<FetchedPage>>(StringComparer.Ordinal);
+        // Pilot integration for the page work scheduler (task list
+        // section 4): fetches and decodes are scheduler work items
+        // — fetches as AsyncIo (bounded 4 per page / 8 total,
+        // replacing this pass's hand-rolled semaphore), decodes as
+        // IsolatedCpu (bounded 2 per page / 4 total; previously
+        // unbounded). Everything else about the path is unchanged:
+        // fetches are shared per absolute URI within the pass (two
+        // elements naming the same resource fetch it once and
+        // decode their own copies), network policy is still
+        // checked per request inside the fetch, and acceptance
+        // stays serialized per image under the resource gate on
+        // this owner flow, so completion order never matters.
+        var byUri = new Dictionary<string, WorkHandle<FetchedPage>>(StringComparer.Ordinal);
         var pending = new List<Task>();
 
-        async Task<FetchedPage> FetchSharedAsync(Uri target)
-        {
-            var trace = context.Trace.Start($"Image request: {target}", context.TraceRoot);
-            try
+        WorkHandle<FetchedPage> FetchShared(Uri target) =>
+            workScheduler.Enqueue(new WorkRequest<FetchedPage>
             {
-                await fetchGate.WaitAsync(cancellationToken);
-                try { var result = await FetchCheckedForContextAsync(context, target, cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
-                finally { fetchGate.Release(); }
-            }
-            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
-        }
+                Name = $"Image request: {target}",
+                PageKey = context,
+                Generation = context.Generation,
+                Execution = WorkExecution.AsyncIo,
+                Cancellation = cancellationToken,
+                Run = async token =>
+                {
+                    var trace = context.Trace.Start($"Image request: {target}", context.TraceRoot);
+                    try { var result = await FetchCheckedForContextAsync(context, target, token); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
+                    catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
+                },
+            });
 
-        async Task AcceptAsync(string nodeId, string src, Task<FetchedPage> fetchTask)
+        async Task AcceptAsync(string nodeId, string src, WorkHandle<FetchedPage> fetchHandle)
         {
             try
             {
-                var fetched = await fetchTask;
+                var fetched = await fetchHandle.Result;
                 if (context.Token.IsCancellationRequested) return;
-                var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
+                var decode = workScheduler.Enqueue(new WorkRequest<SKImage?>
+                {
+                    Name = $"Decode image: {src}",
+                    PageKey = context,
+                    Generation = context.Generation,
+                    Execution = WorkExecution.IsolatedCpu,
+                    Cancellation = cancellationToken,
+                    Run = token =>
+                    {
+                        var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
+                        SKImage? image;
+                        try { image = SKImage.FromEncodedData(fetched.Bytes); }
+                        catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
+                        if (image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); return Task.FromResult<SKImage?>(null); }
+                        // A decode that finishes after cancellation
+                        // disposes its own result: the scheduler
+                        // drops a cancelled item's result, and an
+                        // SKImage is a native resource.
+                        if (token.IsCancellationRequested) { image.Dispose(); throw new OperationCanceledException(token); }
+                        context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}");
+                        return Task.FromResult<SKImage?>(image);
+                    },
+                });
                 SKImage? image;
-                try { image = SKImage.FromEncodedData(fetched.Bytes); }
-                catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
-                if (image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
-                context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}");
+                try { image = await decode.Result; }
+                catch (OperationCanceledException)
+                {
+                    if (decode.CancelReason == "queue full")
+                        AddImageDiagnostic(context, $"image decode not scheduled (queue full): {src}");
+                    throw;
+                }
+                if (image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
                 bool accepted;
                 lock (context.ResourceGate)
                 {
@@ -451,12 +536,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             lock (context.ResourceGate) { if (context.Images.ContainsKey(nodeId)) continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
-            if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchTask))
+            if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchHandle))
             {
-                fetchTask = FetchSharedAsync(target);
-                byUri[target.AbsoluteUri] = fetchTask;
+                fetchHandle = FetchShared(target);
+                byUri[target.AbsoluteUri] = fetchHandle;
             }
-            pending.Add(AcceptAsync(nodeId, src, fetchTask));
+            pending.Add(AcceptAsync(nodeId, src, fetchHandle));
         }
         await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
@@ -2855,6 +2940,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             building?.Dispose();
             building = null;
         }
+        workScheduler.Dispose();
         measurer.Dispose();
     }
 }

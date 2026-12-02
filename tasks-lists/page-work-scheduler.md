@@ -42,10 +42,10 @@ This is a target boundary, not a claim that the layers exist today. Build on `Pa
 
 ## 4. Integrate one existing path
 
-- [ ] Inspect the existing image fetch/decode and acceptance paths and select the smallest portion suitable as a pilot. Preserve deduplication, bounded concurrency, progressive publication, network policy, resource ordering where applicable and current disposal behavior.
-- [ ] Route the selected work through the scheduler rather than adding a second image implementation. Provide immutable or isolated worker inputs and return results to the page owner; recheck generation and revisions before accepting them.
-- [ ] Test delayed images, reversed completion, cancellation before and during execution, failure, navigation replacement, disposal and stale decoded-result cleanup. Verify shared limits when multiple pages compete.
-- [ ] Verify that paint, hit testing and snapshot identity remain coherent and that the existing gated-image and relayout-race regressions pass. Do not move live DOM, JavaScript, style or layout to workers until a separate safe ownership contract and tests justify it.
+- [x] Inspect the existing image fetch/decode and acceptance paths and select the smallest portion suitable as a pilot. Preserve deduplication, bounded concurrency, progressive publication, network policy, resource ordering where applicable and current disposal behavior.
+- [x] Route the selected work through the scheduler rather than adding a second image implementation. Provide immutable or isolated worker inputs and return results to the page owner; recheck generation and revisions before accepting them.
+- [x] Test delayed images, reversed completion, cancellation before and during execution, failure, navigation replacement, disposal and stale decoded-result cleanup. Verify shared limits when multiple pages compete.
+- [x] Verify that paint, hit testing and snapshot identity remain coherent and that the existing gated-image and relayout-race regressions pass. Do not move live DOM, JavaScript, style or layout to workers until a separate safe ownership contract and tests justify it.
 
 ## 5. Observe and evaluate
 

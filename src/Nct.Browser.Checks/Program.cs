@@ -2262,6 +2262,28 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     Console.WriteLine("Browser work-scheduler checks passed");
 }
 
+// ---- 44. The pilot's shared limits: two pages' image passes
+// compete for one scheduler. Page A's pass parks four fetches on
+// a gate; page B replaces A (A's context is disposed, its queued
+// work cancels, its in-flight fetches settle as cancelled and
+// their results never land anywhere); B's pass may only use the
+// remaining total budget, and exactly B's images land.
+{
+    var limitFetch = new SharedLimitFetcher();
+    using var lView = new BrowserPageView(new BrowserSession(new FakeParser(), limitFetch), limitFetch, networkGrant);
+    await lView.NavigateAsync(new Uri("https://a.test/"));
+    for (int i = 0; i < 100 && limitFetch.Started < 4; i++) await Task.Delay(50);
+    Check(limitFetch.Started == 4, $"pilot: page A's pass runs four fetches at once (started {limitFetch.Started})");
+    await lView.NavigateAsync(new Uri("https://b.test/"));
+    for (int i = 0; i < 100 && limitFetch.Started < 8; i++) await Task.Delay(50);
+    Check(limitFetch.Started == 8, $"pilot: page B's pass admits four more — the shared total is eight (started {limitFetch.Started})");
+    Check(limitFetch.Peak <= 8, $"pilot: fetch concurrency never exceeds the shared budget (peak {limitFetch.Peak})");
+    limitFetch.Release();
+    for (int i = 0; i < 100 && lView.ImageCount < 6; i++) await Task.Delay(50);
+    Check(lView.ImageCount == 6, $"pilot: exactly page B's six images land after the gate releases (count {lView.ImageCount})");
+    Console.WriteLine("Browser pilot shared-limit checks passed");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -2864,6 +2886,39 @@ sealed class GatedImageFetcher : PageFetcher
         // has no SkiaSharp reference of its own to generate one.
         var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
         return new FetchedPage(uri, 200, "image/png", null, png);
+    }
+}
+
+/// <summary>Serves two six-image pages; image fetches park on a
+/// gate and track how many run at once (section 44's shared-limit
+/// evidence). The document path answers immediately.</summary>
+sealed class SharedLimitFetcher : PageFetcher
+{
+    private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object sync = new();
+    public int Started;
+    public int Peak;
+    private int running;
+    public void Release() => gate.TrySetResult();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var page = uri.Host.StartsWith("a.") ? "a" : "b";
+        var lines = string.Join("\n", Enumerable.Range(1, 6).Select(i => $"img:{page}{i}.png"));
+        return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes(lines)));
+    }
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (sync) { Started++; running++; Peak = Math.Max(Peak, running); }
+        try
+        {
+            await gate.Task;
+            var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
+            return new FetchedPage(uri, 200, "image/png", null, png);
+        }
+        finally { lock (sync) running--; }
     }
 }
 
