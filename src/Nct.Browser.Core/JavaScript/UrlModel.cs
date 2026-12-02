@@ -1,0 +1,285 @@
+using System.Globalization;
+using System.Text;
+
+namespace Nct.Browser.Core.JavaScript;
+
+/// <summary>The pair list behind URLSearchParams, and behind a URL's
+/// query (a URL owns one of these; mutations through either surface
+/// are the same list). Parsing and serialization follow the
+/// application/x-www-form-urlencoded rules: '+' is a space when
+/// parsing; serialization percent-encodes everything outside
+/// [A-Za-z0-9*-._] with space as '+'. (DomBindings hosts the
+/// JavaScript classes; this file is the pure model.)</summary>
+internal sealed class UrlSearchParamsState
+{
+    public List<(string Name, string Value)> Pairs { get; } = [];
+
+    /// <summary>The owning URL when this list is a URL's query;
+    /// mutations mark the owner's query present.</summary>
+    public UrlState? Owner { get; set; }
+
+    /// <summary>The lazily created JS wrapper (DomBindings),
+    /// protected for the page context's lifetime.</summary>
+    public IntPtr Wrapper;
+
+    public static UrlSearchParamsState Parse(string query)
+    {
+        var state = new UrlSearchParamsState();
+        state.ReplaceWith(query);
+        return state;
+    }
+
+    public void ReplaceWith(string query)
+    {
+        Pairs.Clear();
+        if (query.Length == 0) return;
+        foreach (var piece in query.Split('&'))
+        {
+            if (piece.Length == 0) continue;
+            var eq = piece.IndexOf('=');
+            var name = eq < 0 ? piece : piece[..eq];
+            var value = eq < 0 ? "" : piece[(eq + 1)..];
+            Pairs.Add((Decode(name), Decode(value)));
+        }
+    }
+
+    public string Serialize()
+    {
+        var sb = new StringBuilder();
+        foreach (var (name, value) in Pairs)
+        {
+            if (sb.Length > 0) sb.Append('&');
+            sb.Append(Encode(name)).Append('=').Append(Encode(value));
+        }
+        return sb.ToString();
+    }
+
+    private void Touch() { if (Owner is not null) Owner.QueryPresent = true; }
+
+    public void Append(string name, string value) { Pairs.Add((name, value)); Touch(); }
+
+    public void Set(string name, string value)
+    {
+        var first = Pairs.FindIndex(p => p.Name == name);
+        if (first < 0) { Append(name, value); return; }
+        Pairs[first] = (name, value);
+        for (var i = Pairs.Count - 1; i > first; i--)
+            if (Pairs[i].Name == name) Pairs.RemoveAt(i);
+        Touch();
+    }
+
+    public void Delete(string name, string? value = null)
+    {
+        Pairs.RemoveAll(p => p.Name == name && (value is null || p.Value == value));
+        Touch();
+    }
+
+    public string? Get(string name)
+    {
+        var i = Pairs.FindIndex(p => p.Name == name);
+        return i < 0 ? null : Pairs[i].Value;
+    }
+
+    public List<string> GetAll(string name) => Pairs.Where(p => p.Name == name).Select(p => p.Value).ToList();
+
+    public bool Has(string name, string? value = null) => Pairs.Any(p => p.Name == name && (value is null || p.Value == value));
+
+    public void Sort()
+    {
+        // Stable sort by name (List.Sort is not stable; OrderBy is).
+        var sorted = Pairs.OrderBy(p => p.Name, StringComparer.Ordinal).ToList();
+        Pairs.Clear();
+        Pairs.AddRange(sorted);
+        Touch();
+    }
+
+    internal static string Decode(string text)
+    {
+        if (!text.Contains('+') && !text.Contains('%')) return text;
+        var bytes = new List<byte>();
+        var sb = new StringBuilder();
+        void FlushBytes()
+        {
+            if (bytes.Count == 0) return;
+            sb.Append(Encoding.UTF8.GetString(bytes.ToArray()));
+            bytes.Clear();
+        }
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == '+') { FlushBytes(); sb.Append(' '); }
+            else if (c == '%' && i + 2 < text.Length && IsHex(text[i + 1]) && IsHex(text[i + 2]))
+            {
+                bytes.Add((byte)(Hex(text[i + 1]) * 16 + Hex(text[i + 2])));
+                i += 2;
+            }
+            else { FlushBytes(); sb.Append(c); }
+        }
+        FlushBytes();
+        return sb.ToString();
+    }
+
+    internal static string Encode(string text)
+    {
+        var sb = new StringBuilder();
+        foreach (var b in Encoding.UTF8.GetBytes(text))
+        {
+            var c = (char)b;
+            if (c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '*' or '-' or '.' or '_')
+                sb.Append(c);
+            else if (c == ' ') sb.Append('+');
+            else sb.Append('%').Append(b.ToString("X2", CultureInfo.InvariantCulture));
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsHex(char c) => c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
+    private static int Hex(char c) => c switch { >= '0' and <= '9' => c - '0', >= 'a' and <= 'f' => c - 'a' + 10, _ => c - 'A' + 10 };
+}
+
+/// <summary>A parsed URL as mutable components. Parsing leans on
+/// System.Uri for absolute and base-relative resolution (the web's
+/// common cases); serialization follows the WHATWG shape — default
+/// ports elided, an authority with an empty path serializes with
+/// "/", the query derives from the owned UrlSearchParamsState.
+/// Known limits against the full WHATWG parser: exotic scheme forms
+/// Uri rejects or reshapes, IDN handling is Uri's, and opaque-path
+/// schemes are carried as Uri decomposes them.</summary>
+internal sealed class UrlState
+{
+    public string Scheme = "";
+    public string Username = "";
+    public string Password = "";
+    public string? Host;              // null: no authority (opaque path)
+    public int? Port;                 // explicit, non-default only
+    public string Path = "";
+    public bool QueryPresent;
+    public UrlSearchParamsState Params = new();
+    public string? Fragment;          // null: no '#'; "": trailing '#'
+
+    /// <summary>The bindings that created this URL (the searchParams
+    /// getter needs them to build the wrapper).</summary>
+    public DomBindings? Bindings;
+
+    public UrlState() { Params.Owner = this; }
+
+    public static int? DefaultPort(string scheme) => scheme switch
+    {
+        "http" or "ws" => 80,
+        "https" or "wss" => 443,
+        "ftp" => 21,
+        _ => null,
+    };
+
+    public string Href
+    {
+        get
+        {
+            var sb = new StringBuilder();
+            sb.Append(Scheme).Append(':');
+            if (Host is not null)
+            {
+                sb.Append("//");
+                if (Username.Length > 0 || Password.Length > 0)
+                {
+                    sb.Append(Username);
+                    if (Password.Length > 0) sb.Append(':').Append(Password);
+                    sb.Append('@');
+                }
+                sb.Append(Host);
+                if (Port is { } port && port != DefaultPort(Scheme)) sb.Append(':').Append(port);
+                sb.Append(Path.Length == 0 ? "/" : Path);
+            }
+            else sb.Append(Path);
+            if (QueryPresent || Params.Pairs.Count > 0) sb.Append('?').Append(Params.Serialize());
+            if (Fragment is not null) sb.Append('#').Append(Fragment);
+            return sb.ToString();
+        }
+    }
+
+    // Serialized origin: the tuple form for the special schemes
+    // (those with a default port); an opaque origin ("null") for
+    // everything else, file included.
+    public string Origin => Host is not null && DefaultPort(Scheme) is not null
+        ? $"{Scheme}://{Host}{(Port is { } p && p != DefaultPort(Scheme) ? ":" + p : "")}"
+        : "null";
+
+    public static UrlState? TryParse(string input, string? baseHref)
+    {
+        input = input.Trim().Replace("\t", "").Replace("\n", "").Replace("\r", "");
+        Uri? uri;
+        if (Uri.TryCreate(input, UriKind.Absolute, out var absolute)) uri = absolute;
+        else if (baseHref is not null && Uri.TryCreate(baseHref, UriKind.Absolute, out var baseUri)
+                 && Uri.TryCreate(baseUri, input, out var resolved)) uri = resolved;
+        else return null;
+        return FromUri(uri, input);
+    }
+
+    public static UrlState FromUri(Uri uri, string originalInput)
+    {
+        var state = new UrlState { Scheme = uri.Scheme.ToLowerInvariant() };
+        if (uri.IsUnc || uri.Authority.Length > 0 || uri.Scheme == "file")
+        {
+            state.Host = uri.Host.ToLowerInvariant();
+            // Explicit port: Uri reports the scheme default even when
+            // the text carried none, so read the authority text.
+            var authority = ExtractAuthority(originalInput, uri);
+            var colon = authority.LastIndexOf(':');
+            if (colon > authority.LastIndexOf(']') && colon + 1 < authority.Length
+                && int.TryParse(authority[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var explicitPort))
+                state.Port = explicitPort == DefaultPort(state.Scheme) ? null : explicitPort;
+            if (uri.UserInfo.Length > 0)
+            {
+                var at = uri.UserInfo;
+                var split = at.IndexOf(':');
+                state.Username = split < 0 ? at : at[..split];
+                state.Password = split < 0 ? "" : at[(split + 1)..];
+            }
+            state.Path = uri.AbsolutePath;
+        }
+        else
+        {
+            // Opaque path (data:, mailto:, ...): AbsolutePath is
+            // the path text as Uri decomposes it.
+            state.Host = null;
+            state.Path = uri.AbsolutePath;
+        }
+        var query = uri.Query;
+        if (query.Length > 0)
+        {
+            state.QueryPresent = true;
+            state.Params.ReplaceWith(query[1..]);
+        }
+        if (uri.Fragment.Length > 0) state.Fragment = uri.Fragment[1..];
+        else if (originalInput.Contains('#')) state.Fragment = "";
+        return state;
+    }
+
+    private static string ExtractAuthority(string input, Uri uri)
+    {
+        // Prefer the text after "://" in the caller's input; fall
+        // back to Uri's authority for base-resolved relative input.
+        var schemeEnd = input.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd < 0) return uri.Authority;
+        var rest = input[(schemeEnd + 3)..];
+        var end = rest.IndexOfAny(['/', '?', '#']);
+        var authority = end < 0 ? rest : rest[..end];
+        var at = authority.LastIndexOf('@');
+        return at < 0 ? authority : authority[(at + 1)..];
+    }
+
+    /// <summary>Replaces the components from a fresh parse of
+    /// <paramref name="href"/> (the href setter); false leaves the
+    /// state untouched.</summary>
+    public bool TrySetHref(string href)
+    {
+        if (TryParse(href, null) is not { } parsed) return false;
+        Scheme = parsed.Scheme; Username = parsed.Username; Password = parsed.Password;
+        Host = parsed.Host; Port = parsed.Port; Path = parsed.Path;
+        QueryPresent = parsed.QueryPresent;
+        Params.Pairs.Clear();
+        Params.Pairs.AddRange(parsed.Params.Pairs);
+        Fragment = parsed.Fragment;
+        return true;
+    }
+}

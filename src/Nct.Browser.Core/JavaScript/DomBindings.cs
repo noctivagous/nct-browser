@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Nct.Layout.Browser;
@@ -58,6 +59,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getTagName = GetTagName;
     private static readonly GetPropertyCallback getId = GetId;
     private static readonly SetPropertyCallback setId = SetId;
+    private static readonly GetPropertyCallback getSrc = GetSrc;
+    private static readonly SetPropertyCallback setSrc = SetSrc;
     private static readonly GetPropertyCallback getTextContent = GetTextContent;
     private static readonly SetPropertyCallback setTextContent = SetTextContent;
     private static readonly GetPropertyCallback getInnerHTML = GetInnerHTML;
@@ -221,6 +224,12 @@ internal sealed class DomBindings : IDisposable
     private IntPtr navigatorClass;
     private IntPtr abortControllerClass;
     private IntPtr abortSignalClass;
+    private IntPtr urlClass;
+    private IntPtr urlSearchParamsClass;
+    private IntPtr urlCtorObject;
+    private IntPtr urlParamsCtorObject;
+    private IntPtr imageCtorObject;
+    private readonly List<UrlSearchParamsState> urlParamsStates = [];
     private readonly IPageNetworkBridge? network;
     private readonly INavigationBridge? navigation;
     private readonly CookieJar? cookies;
@@ -301,6 +310,7 @@ internal sealed class DomBindings : IDisposable
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
         InstallPerformanceAndLocation();
+        InstallUrlAndImage();
         InstallStorage();
     }
 
@@ -493,6 +503,23 @@ internal sealed class DomBindings : IDisposable
 
     private static readonly CallAsConstructorCallback constructAbortController = ConstructAbortController;
     private static readonly CallAsConstructorCallback constructAbortSignal = ConstructAbortSignal;
+    private static readonly CallAsConstructorCallback constructUrl = ConstructUrl;
+    private static readonly CallAsConstructorCallback constructUrlSearchParams = ConstructUrlSearchParams;
+    private static readonly CallAsConstructorCallback constructImage = ConstructImage;
+    private static readonly GetPropertyCallback getUrlProperty = GetUrlProperty;
+    private static readonly SetPropertyCallback setUrlProperty = SetUrlProperty;
+    private static readonly GetPropertyCallback getUrlSearchParams = GetUrlSearchParams;
+    private static readonly GetPropertyCallback getParamsSize = GetParamsSize;
+    private static readonly CallAsFunctionCallback callUrlToString = CallUrlToString;
+    private static readonly CallAsFunctionCallback callParamsAppend = CallParamsAppend;
+    private static readonly CallAsFunctionCallback callParamsSet = CallParamsSet;
+    private static readonly CallAsFunctionCallback callParamsGet = CallParamsGet;
+    private static readonly CallAsFunctionCallback callParamsGetAll = CallParamsGetAll;
+    private static readonly CallAsFunctionCallback callParamsHas = CallParamsHas;
+    private static readonly CallAsFunctionCallback callParamsDelete = CallParamsDelete;
+    private static readonly CallAsFunctionCallback callParamsSort = CallParamsSort;
+    private static readonly CallAsFunctionCallback callParamsToString = CallParamsToString;
+    private static readonly CallAsFunctionCallback callParamsForEach = CallParamsForEach;
     private static readonly GetPropertyCallback getSignal = GetSignal;
     private static readonly CallAsFunctionCallback callControllerAbort = CallControllerAbort;
     private static readonly GetPropertyCallback getAborted = GetAborted;
@@ -763,6 +790,405 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         return ControllerOf(obj)?.Signal.Wrapper ?? JSValueMakeUndefined(ctx);
+    }
+
+    // ---- URL / URLSearchParams / Image (Slashdot follow-on) --------------
+    //
+    // The model lives in UrlModel.cs; these are the JSC classes.
+    // URL and URLSearchParams are constructible classes in the
+    // AbortController pattern. Image is a constructor whose result
+    // is an ordinary element wrapper for a detached <img> node —
+    // the beacon pattern (new Image(); img.src = ...; appendChild)
+    // then works through the existing element and image machinery,
+    // including discovery once the node joins the document.
+
+    private void InstallUrlAndImage()
+    {
+        urlSearchParamsClass = CreateConstructibleClass("URLSearchParams",
+            [("size", getParamsSize, null, 2)],
+            [
+                ("append", callParamsAppend, 0), ("set", callParamsSet, 0),
+                ("get", callParamsGet, 0), ("getAll", callParamsGetAll, 0),
+                ("has", callParamsHas, 0), ("delete", callParamsDelete, 0),
+                ("sort", callParamsSort, 0), ("toString", callParamsToString, 0),
+                ("forEach", callParamsForEach, 0)
+            ],
+            constructUrlSearchParams);
+        urlParamsCtorObject = JSObjectMakeConstructor(context, urlSearchParamsClass, constructUrlSearchParams);
+        constructorBindings[urlParamsCtorObject] = this;
+        SetGlobal("URLSearchParams", urlParamsCtorObject);
+
+        urlClass = CreateConstructibleClass("URL",
+            [
+                ("href", getUrlProperty, setUrlProperty, 0),
+                ("protocol", getUrlProperty, setUrlProperty, 0),
+                ("username", getUrlProperty, setUrlProperty, 0),
+                ("password", getUrlProperty, setUrlProperty, 0),
+                ("host", getUrlProperty, setUrlProperty, 0),
+                ("hostname", getUrlProperty, setUrlProperty, 0),
+                ("port", getUrlProperty, setUrlProperty, 0),
+                ("pathname", getUrlProperty, setUrlProperty, 0),
+                ("search", getUrlProperty, setUrlProperty, 0),
+                ("hash", getUrlProperty, setUrlProperty, 0),
+                ("origin", getUrlProperty, null, 2),
+                ("searchParams", getUrlSearchParams, null, 2)
+            ],
+            [("toString", callUrlToString, 0), ("toJSON", callUrlToString, 0)],
+            constructUrl);
+        urlCtorObject = JSObjectMakeConstructor(context, urlClass, constructUrl);
+        constructorBindings[urlCtorObject] = this;
+        SetGlobal("URL", urlCtorObject);
+
+        // Image's instances are element-class objects, so its
+        // constructor is built over the element class: Image.prototype
+        // is the element prototype, and a constructed image satisfies
+        // instanceof Image (every element shares that prototype in
+        // the one-element-class design — the recorded trade-off).
+        imageCtorObject = JSObjectMakeConstructor(context, elementClass, constructImage);
+        constructorBindings[imageCtorObject] = this;
+        SetGlobal("Image", imageCtorObject);
+    }
+
+    // The constructor globals above are real constructor functions
+    // (JSObjectMakeConstructor), not class objects: instanceof only
+    // honours the prototype walk for them — a JSObjectMake class
+    // object used as a constructor reports false even when
+    // getPrototypeOf(instance) === ctor.prototype (measured,
+    // Checks section 64). A constructor function carries no private
+    // data, so the callbacks recover their bindings from this
+    // registry, keyed by the constructor object and cleared on
+    // Dispose. (AbortController/AbortSignal still use class objects
+    // as constructors; their instanceof is false for the same
+    // reason — a recorded follow-on, not changed here.)
+    private static readonly Dictionary<IntPtr, DomBindings> constructorBindings = [];
+
+    private static DomBindings? BindingsOfRegisteredConstructor(IntPtr constructor) =>
+        constructorBindings.TryGetValue(constructor, out var bindings) ? bindings : null;
+
+    private static UrlState? UrlOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as UrlState;
+    }
+
+    private static UrlSearchParamsState? ParamsOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as UrlSearchParamsState;
+    }
+
+    private static IntPtr GetNamedProp(IntPtr ctx, IntPtr obj, string name)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        var value = JSObjectGetProperty(ctx, obj, jsName, out _);
+        JSStringRelease(jsName);
+        return value;
+    }
+
+    private static List<string> CallObjectKeys(IntPtr ctx, IntPtr obj)
+    {
+        var keys = new List<string>();
+        var objectCtor = GetGlobalPropStatic(ctx, "Object");
+        var keysFn = objectCtor == IntPtr.Zero ? IntPtr.Zero : GetNamedProp(ctx, objectCtor, "keys");
+        if (keysFn == IntPtr.Zero) return keys;
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, obj);
+            var result = JSObjectCallAsFunction(ctx, keysFn, objectCtor, 1, args, out _);
+            if (result == IntPtr.Zero || !JSValueIsObject(ctx, result)) return keys;
+            var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, result, "length"), out _);
+            for (var i = 0; i < length; i++)
+                keys.Add(ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, result, (uint)i, out _)));
+            return keys;
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private static IntPtr GetGlobalPropStatic(IntPtr ctx, string name)
+    {
+        var global = JSContextGetGlobalObject(ctx);
+        var jsName = JSStringCreateWithUTF8CString(name);
+        var value = JSObjectGetProperty(ctx, global, jsName, out _);
+        JSStringRelease(jsName);
+        return value;
+    }
+
+    private static IntPtr ConstructUrl(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        if (count < 1) { exception = bindings.MakeNamedError("TypeError", "URL requires a url argument."); return JSValueMakeUndefined(ctx); }
+        var input = ToManagedString(ctx, ReadArg(arguments, 0));
+        string? baseHref = null;
+        if (count >= 2 && !JSValueIsUndefined(ctx, ReadArg(arguments, 1)) && !JSValueIsNull(ctx, ReadArg(arguments, 1)))
+        {
+            var baseArg = ReadArg(arguments, 1);
+            baseHref = UrlOf(baseArg)?.Href ?? ToManagedString(ctx, baseArg);
+        }
+        else if (bindings.navigation?.CurrentUrl is { } current) baseHref = current;
+        // The base defaults to the document's URL only when the
+        // caller passed none; an explicit unresolvable pair throws.
+        var parsed = UrlState.TryParse(input, baseHref);
+        if (parsed is null)
+        {
+            exception = bindings.MakeNamedError("TypeError", $"Invalid URL: {input}");
+            return JSValueMakeUndefined(ctx);
+        }
+        parsed.Bindings = bindings;
+        return JSObjectMake(ctx, bindings.urlClass, GCHandle.ToIntPtr(GCHandle.Alloc(parsed)));
+    }
+
+    private static IntPtr ConstructUrlSearchParams(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        var state = new UrlSearchParamsState();
+        if (count >= 1 && !JSValueIsUndefined(ctx, ReadArg(arguments, 0)))
+        {
+            var init = ReadArg(arguments, 0);
+            if (JSValueIsString(ctx, init))
+            {
+                var text = ToManagedString(ctx, init);
+                state.ReplaceWith(text.StartsWith('?') ? text[1..] : text);
+            }
+            else if (ParamsOf(init) is { } other)
+            {
+                state.Pairs.AddRange(other.Pairs);
+            }
+            else if (JSValueIsObject(ctx, init))
+            {
+                // Array of pairs, or a record of string values.
+                var lengthProp = GetNamedProp(ctx, init, "length");
+                if (JSValueIsNumber(ctx, lengthProp))
+                {
+                    var length = (int)JSValueToNumber(ctx, lengthProp, out _);
+                    for (var i = 0; i < length; i++)
+                    {
+                        var pair = JSObjectGetPropertyAtIndex(ctx, init, (uint)i, out _);
+                        var pairLength = JSValueIsObject(ctx, pair) ? GetNamedProp(ctx, pair, "length") : JSValueMakeUndefined(ctx);
+                        if (!JSValueIsNumber(ctx, pairLength) || (int)JSValueToNumber(ctx, pairLength, out _) != 2)
+                        {
+                            exception = bindings.MakeNamedError("TypeError", "URLSearchParams sequence items must be pairs.");
+                            return JSValueMakeUndefined(ctx);
+                        }
+                        state.Append(
+                            ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 0, out _)),
+                            ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 1, out _)));
+                    }
+                }
+                else
+                {
+                    // Record init: own enumerable string keys, in
+                    // order — Object.keys is exactly that set, so
+                    // enumeration goes through the engine's own
+                    // function rather than the C API's property-name
+                    // array.
+                    var keys = CallObjectKeys(ctx, init);
+                    for (var i = 0; i < keys.Count; i++)
+                        state.Append(keys[i], ToManagedString(ctx, GetNamedProp(ctx, init, keys[i])));
+                }
+            }
+        }
+        return JSObjectMake(ctx, bindings.urlSearchParamsClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+    }
+
+    private static IntPtr ConstructImage(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        BrowserDocument.Node? created = null;
+        Guard(ctx, ref exception, () => created = bindings.document.CreateElement("img"));
+        if (created is null) return JSValueMakeUndefined(ctx);
+        if (count >= 1 && JSValueIsNumber(ctx, ReadArg(arguments, 0)))
+            bindings.document.SetAttribute(created, "width", ((uint)JSValueToNumber(ctx, ReadArg(arguments, 0), out _)).ToString(CultureInfo.InvariantCulture));
+        if (count >= 2 && JSValueIsNumber(ctx, ReadArg(arguments, 1)))
+            bindings.document.SetAttribute(created, "height", ((uint)JSValueToNumber(ctx, ReadArg(arguments, 1), out _)).ToString(CultureInfo.InvariantCulture));
+        return bindings.WrapElement(created);
+    }
+
+    private static IntPtr GetUrlProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (UrlOf(obj) is not { } url) return JSValueMakeUndefined(ctx);
+        return FromName(propertyName) switch
+        {
+            "href" => MakeString(ctx, url.Href),
+            "protocol" => MakeString(ctx, url.Scheme + ":"),
+            "username" => MakeString(ctx, url.Username),
+            "password" => MakeString(ctx, url.Password),
+            "host" => MakeString(ctx, url.Host is null ? "" : url.Host + (url.Port is { } p && p != UrlState.DefaultPort(url.Scheme) ? ":" + p : "")),
+            "hostname" => MakeString(ctx, url.Host ?? ""),
+            "port" => MakeString(ctx, url.Port is { } p && p != UrlState.DefaultPort(url.Scheme) ? p.ToString(CultureInfo.InvariantCulture) : ""),
+            "pathname" => MakeString(ctx, url.Host is not null && url.Path.Length == 0 ? "/" : url.Path),
+            "search" => MakeString(ctx, url.QueryPresent || url.Params.Pairs.Count > 0 ? "?" + url.Params.Serialize() : ""),
+            "hash" => MakeString(ctx, url.Fragment is null ? "" : "#" + url.Fragment),
+            "origin" => MakeString(ctx, url.Origin),
+            _ => JSValueMakeUndefined(ctx),
+        };
+    }
+
+    private static bool SetUrlProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (UrlOf(obj) is not { } url) return false;
+        var text = ToManagedString(ctx, value);
+        switch (FromName(propertyName))
+        {
+            case "href":
+                if (!url.TrySetHref(text))
+                {
+                    if (url.Bindings is { } b) exception = b.MakeNamedError("TypeError", $"Invalid URL: {text}");
+                    return false;
+                }
+                return true;
+            case "protocol":
+                var scheme = text.TrimEnd(':').ToLowerInvariant();
+                if (scheme.Length > 0 && char.IsLetter(scheme[0]) && scheme.All(c => char.IsLetterOrDigit(c) || c is '+' or '-' or '.')) url.Scheme = scheme;
+                return true;
+            case "username": url.Username = text; return true;
+            case "password": url.Password = text; return true;
+            case "host":
+                if (url.Host is not null && UrlState.TryParse(url.Scheme + "://" + text + "/", null) is { } hostParsed)
+                { url.Host = hostParsed.Host; url.Port = hostParsed.Port; }
+                return true;
+            case "hostname":
+                if (url.Host is not null && UrlState.TryParse(url.Scheme + "://" + text + "/", null) is { } nameParsed) url.Host = nameParsed.Host;
+                return true;
+            case "port":
+                if (text.Length == 0) url.Port = null;
+                else if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port <= 65535)
+                    url.Port = port == UrlState.DefaultPort(url.Scheme) ? null : port;
+                return true;
+            case "pathname":
+                if (url.Host is not null) url.Path = text.StartsWith('/') ? text : "/" + text;
+                return true;
+            case "search":
+                url.Params.ReplaceWith(text.StartsWith('?') ? text[1..] : text);
+                url.QueryPresent = true;
+                return true;
+            case "hash":
+                url.Fragment = text.StartsWith('#') ? text[1..] : text;
+                return true;
+            default: return false;
+        }
+    }
+
+    private static IntPtr GetUrlSearchParams(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (UrlOf(obj) is not { } url) return JSValueMakeUndefined(ctx);
+        var bindings = url.Bindings;
+        if (bindings is null) return JSValueMakeUndefined(ctx);
+        if (url.Params.Wrapper == IntPtr.Zero)
+        {
+            var wrapper = JSObjectMake(ctx, bindings.urlSearchParamsClass, GCHandle.ToIntPtr(GCHandle.Alloc(url.Params)));
+            JSValueProtect(ctx, wrapper);
+            bindings.urlParamsStates.Add(url.Params);
+            url.Params.Wrapper = wrapper;
+        }
+        return url.Params.Wrapper;
+    }
+
+    private static IntPtr CallUrlToString(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return UrlOf(thisObject) is { } url ? MakeString(ctx, url.Href) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetParamsSize(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return ParamsOf(obj) is { } state ? JSValueMakeNumber(ctx, state.Pairs.Count) : JSValueMakeUndefined(ctx);
+    }
+
+    private static string? ArgString(IntPtr ctx, IntPtr arguments, nuint count, int index) =>
+        count > (nuint)index ? ToManagedString(ctx, ReadArg(arguments, index)) : null;
+
+    private static IntPtr CallParamsAppend(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ParamsOf(thisObject) is { } state && ArgString(ctx, arguments, count, 0) is { } n && ArgString(ctx, arguments, count, 1) is { } v) state.Append(n, v);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallParamsSet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ParamsOf(thisObject) is { } state && ArgString(ctx, arguments, count, 0) is { } n && ArgString(ctx, arguments, count, 1) is { } v) state.Set(n, v);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallParamsGet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ParamsOf(thisObject) is { } state && ArgString(ctx, arguments, count, 0) is { } n)
+            return state.Get(n) is { } v ? MakeString(ctx, v) : JSValueMakeNull(ctx);
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr CallParamsGetAll(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var values = ParamsOf(thisObject) is { } state && ArgString(ctx, arguments, count, 0) is { } n
+            ? state.GetAll(n).Select(v => MakeString(ctx, v)).ToArray()
+            : [];
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * Math.Max(1, values.Length));
+        try
+        {
+            Marshal.Copy(values, 0, buffer, values.Length);
+            return JSObjectMakeArray(ctx, (nuint)values.Length, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static IntPtr CallParamsHas(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var result = ParamsOf(thisObject) is { } state && ArgString(ctx, arguments, count, 0) is { } n
+            && state.Has(n, ArgString(ctx, arguments, count, 1));
+        return JSValueMakeBoolean(ctx, result);
+    }
+
+    private static IntPtr CallParamsDelete(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ParamsOf(thisObject) is { } state && ArgString(ctx, arguments, count, 0) is { } n)
+            state.Delete(n, ArgString(ctx, arguments, count, 1));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallParamsSort(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        ParamsOf(thisObject)?.Sort();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallParamsToString(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return ParamsOf(thisObject) is { } state ? MakeString(ctx, state.Serialize()) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallParamsForEach(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ParamsOf(thisObject) is not { } state || count < 1 || !JSValueIsObject(ctx, ReadArg(arguments, 0))) return JSValueMakeUndefined(ctx);
+        var callback = ReadArg(arguments, 0);
+        var thisArg = count >= 2 ? ReadArg(arguments, 1) : JSValueMakeUndefined(ctx);
+        foreach (var (name, value) in state.Pairs.ToArray())
+        {
+            var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+            try
+            {
+                Marshal.Copy([MakeString(ctx, value), MakeString(ctx, name), thisObject], 0, args, 3);
+                JSObjectCallAsFunction(ctx, callback, thisArg, 3, args, out var callException);
+                if (callException != IntPtr.Zero) { exception = callException; break; }
+            }
+            finally { Marshal.FreeHGlobal(args); }
+        }
+        return JSValueMakeUndefined(ctx);
     }
 
     private static IntPtr CallControllerAbort(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -1207,6 +1633,7 @@ internal sealed class DomBindings : IDisposable
     [
         ("tagName", getTagName, null, 2),
         ("id", getId, setId, 0),
+        ("src", getSrc, setSrc, 0),
         ("textContent", getTextContent, setTextContent, 0),
         ("innerHTML", getInnerHTML, setInnerHTML, 0),
         ("parentElement", getParentElement, null, 2),
@@ -1298,6 +1725,36 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null) return false;
         return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "id", ToManagedString(ctx, value)));
+    }
+
+    // The src IDL reflection for the elements whose content
+    // attribute is src: the getter resolves the attribute against
+    // the document URL (a browser returns the absolute URL), the
+    // setter writes the attribute verbatim. Other elements have no
+    // src property in this table's terms (undefined / no-op).
+    private static bool IsSrcElement(BrowserDocument.Node node) =>
+        node.Name is "img" or "script" or "iframe" or "input" or "audio" or "video" or "source" or "track" or "embed";
+
+    private static IntPtr GetSrc(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsSrcElement(target.Node)) return JSValueMakeUndefined(ctx);
+        var attribute = target.Node.GetAttribute("src");
+        if (attribute is null) return MakeString(ctx, "");
+        if (target.Bindings.navigation?.CurrentUrl is { } baseUrl
+            && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
+            && Uri.TryCreate(baseUri, attribute, out var resolved))
+            return MakeString(ctx, resolved.AbsoluteUri);
+        return MakeString(ctx, attribute);
+    }
+
+    private static bool SetSrc(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsSrcElement(target.Node)) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "src", ToManagedString(ctx, value)));
     }
 
     // ---- form controls: value / focus / activation through the bridge ----
@@ -3298,6 +3755,11 @@ internal sealed class DomBindings : IDisposable
         liveCollections.Clear();
         foreach (var obj in datasets.Values) JSValueUnprotect(context, obj);
         datasets.Clear();
+        foreach (var state in urlParamsStates) if (state.Wrapper != IntPtr.Zero) JSValueUnprotect(context, state.Wrapper);
+        urlParamsStates.Clear();
+        constructorBindings.Remove(urlCtorObject);
+        constructorBindings.Remove(urlParamsCtorObject);
+        constructorBindings.Remove(imageCtorObject);
         foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var fn in list) JSValueUnprotect(context, fn);
         listeners.Clear();
         foreach (var id in timerCallbacks.Keys.ToArray()) { scheduler.Cancel(id); ReleaseTimerCallback(id); }
@@ -3392,6 +3854,10 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsFunction(IntPtr ctx, IntPtr obj, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsConstructor(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPropertyAtIndex(IntPtr ctx, IntPtr obj, uint index, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeConstructor(IntPtr ctx, IntPtr jsClass, CallAsConstructorCallback constructor);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsNumber(IntPtr ctx, IntPtr value);
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsObject(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsString(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsUndefined(IntPtr ctx, IntPtr value);
