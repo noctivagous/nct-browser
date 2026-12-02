@@ -1,5 +1,7 @@
 # Browser responsiveness investigation and task list
 
+For the Slashdot scroll delay and paint-performance investigation, see [scrolling and paint performance](scrolling-and-paint-performance.md).
+
 ## Observed case: NVIDIA homepage
 
 On 2026-12-02 the user reported that loading `nvidia.com` takes a long time and Windows reports the application as not responding. The UI symptom is user-reported; the headless probe below does not measure UI message processing.

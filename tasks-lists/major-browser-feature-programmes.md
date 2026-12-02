@@ -2,7 +2,7 @@
 
 This list collects major browser capabilities beyond the separately scoped [JavaScript module-scripts programme](javascript-module-scripts.md). It is a set of work programmes and verification targets, not a claim that every item is absent. Check the current source, pinned engine, rig results and concurrent work before starting. The broader order, code placement and architecture decisions are in [browser-priority-backlog.md](browser-priority-backlog.md).
 
-Use independently testable slices and controlled local fixtures. For every observed site failure, trace the first causal blocker, verify the applicable standard, add a regression and relevant WPT when practical, and implement reusable behavior. Preserve security boundaries and the guideline-based layout kernel. Record unsupported behavior, commands, revisions, artifacts and blocked tests; a screenshot is not evidence of complete support.
+Use independently testable slices and controlled local fixtures. For every observed site failure, trace the first causal blocker, verify the applicable standard, add a regression and relevant WPT when practical, and implement reusable behavior. Preserve security boundaries and the guideline-based layout kernel. Record unsupported behavior, commands, revisions, artifacts and blocked tests; a screenshot is not evidence of complete support. The [web platform API programme](web-platform-api-programme.md) tracks the API inventory, site evidence and implementation slices across these programmes.
 
 ## 1. MutationObserver and dynamic updates
 
