@@ -195,6 +195,7 @@ public sealed class BrowserWorkScheduler : IDisposable
 
     private readonly object gate = new();
     private readonly WorkBudget budget;
+    private readonly WorkBudgetCoordinator coordinator;
     private readonly IWorkExecutor ioExecutor;
     private readonly IWorkExecutor cpuExecutor;
     private readonly Action<Action>? ownerDispatch;
@@ -238,14 +239,30 @@ public sealed class BrowserWorkScheduler : IDisposable
         IWorkExecutor? cpuExecutor = null,
         Action<Action>? ownerDispatch = null,
         IWorkTraceSink? trace = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        WorkBudgetCoordinator? coordinator = null)
     {
         this.budget = budget ?? new WorkBudget();
+        this.coordinator = coordinator ?? WorkBudgetCoordinator.Shared;
         this.ioExecutor = ioExecutor ?? new ThreadPoolWorkExecutor();
         this.cpuExecutor = cpuExecutor ?? new ThreadPoolWorkExecutor();
         this.ownerDispatch = ownerDispatch;
         this.trace = trace;
         this.clock = clock ?? TimeProvider.System;
+        this.coordinator.Released += OnCoordinatorReleased;
+    }
+
+    private void OnCoordinatorReleased()
+    {
+        // A slot freed anywhere in the process may make queued
+        // work here eligible. Called with no coordinator lock
+        // held; takes only this scheduler's gate.
+        lock (gate)
+        {
+            if (disposed) return;
+            Pump();
+            FlushCompletions();
+        }
     }
 
     public WorkHandle Enqueue(WorkRequest request)
@@ -489,11 +506,14 @@ public sealed class BrowserWorkScheduler : IDisposable
 
     private bool WithinBudget(Item item)
     {
+        // Per-page limits only. The TOTAL limits are the shared
+        // coordinator's, acquired at dispatch (see Pump): they
+        // are properties of the process, not of this scheduler.
         var perPage = runningByPage.TryGetValue(item.PageKey, out var counts) ? counts : (Io: 0, Cpu: 0);
         return item.Execution switch
         {
-            WorkExecution.AsyncIo => perPage.Io < budget.MaxConcurrentIoPerPage && runningIo < budget.MaxConcurrentIoTotal,
-            WorkExecution.IsolatedCpu => perPage.Cpu < budget.MaxConcurrentCpuPerPage && runningCpu < budget.MaxConcurrentCpuTotal,
+            WorkExecution.AsyncIo => perPage.Io < budget.MaxConcurrentIoPerPage,
+            WorkExecution.IsolatedCpu => perPage.Cpu < budget.MaxConcurrentCpuPerPage,
             // Page-owner work is serialized by the owner's own
             // dispatcher; the scheduler does not add a bound.
             WorkExecution.PageOwner => true,
@@ -505,11 +525,16 @@ public sealed class BrowserWorkScheduler : IDisposable
     {
         // Dispatch every currently-eligible item, best first.
         // Called with the gate held after every state change.
+        // A class whose process-wide coordinator slot is
+        // unavailable is skipped for the rest of this pass; the
+        // coordinator's Released event re-pumps when a slot frees.
+        var blocked = new HashSet<WorkExecution>();
         while (true)
         {
             Item? best = null;
             foreach (var item in queue)
             {
+                if (blocked.Contains(item.Execution)) continue;
                 if (item.DependsOn.Any(d => d.State != WorkState.Completed)) continue;
                 if (!WithinBudget(item)) continue;
                 if (best is null
@@ -519,6 +544,12 @@ public sealed class BrowserWorkScheduler : IDisposable
             }
             if (best is null) return;
             queue.Remove(best);
+            if (!coordinator.TryAcquire(best.Execution, budget))
+            {
+                queue.Add(best);
+                blocked.Add(best.Execution);
+                continue;
+            }
             Dispatch(best);
         }
     }
@@ -628,6 +659,12 @@ public sealed class BrowserWorkScheduler : IDisposable
             try { item.Discard!(discardPayload); }
             catch { /* disposal is best-effort by contract */ }
         }
+        // Release the process-wide slot AFTER the discard (so a
+        // completion observer never sees the item settled before
+        // its undelivered result changed hands) and OUTSIDE this
+        // scheduler's gate: the release raises Released, whose
+        // subscribers take their own schedulers' gates.
+        coordinator.Release(item.Execution);
         lock (gate) FlushCompletions();
     }
 
@@ -647,6 +684,7 @@ public sealed class BrowserWorkScheduler : IDisposable
     /// shutdown path or settles it Cancelled itself.</summary>
     public void Dispose()
     {
+        coordinator.Released -= OnCoordinatorReleased;
         lock (gate)
         {
             if (disposed) return;

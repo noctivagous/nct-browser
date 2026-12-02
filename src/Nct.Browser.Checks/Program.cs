@@ -2105,7 +2105,7 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     var pageB = new object();
     using var sched = new BrowserWorkScheduler(
         new WorkBudget(MaxConcurrentIoPerPage: 1, MaxConcurrentIoTotal: 2, MaxConcurrentCpuPerPage: 1, MaxConcurrentCpuTotal: 2, MaxQueuedPerPage: 2, MaxQueuedTotal: 8),
-        ioExecutor: exec, cpuExecutor: exec, trace: sink, clock: fakeClock);
+        ioExecutor: exec, cpuExecutor: exec, trace: sink, clock: fakeClock, coordinator: new WorkBudgetCoordinator());
     var started = new List<string>();
     WorkRequest Gated(string name, object page, TaskCompletionSource gate, WorkUrgency urgency = WorkUrgency.Normal,
         IReadOnlyList<WorkHandle>? deps = null, CancellationToken ct = default) =>
@@ -2234,7 +2234,7 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     // trace as spans the drawer already knows how to draw.
     using var traceContext = new PageContext(99, new Uri("https://example.test/"));
     var traceSink = new PipelineTraceWorkSink(traceContext);
-    using var sched3 = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec, trace: traceSink);
+    using var sched3 = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec, trace: traceSink, coordinator: new WorkBudgetCoordinator());
     var gT = new TaskCompletionSource();
     var hT = sched3.Enqueue(Gated("traced", pageA, gT));
     exec.RunAll();
@@ -2246,7 +2246,7 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
 
     // J. Shutdown: queued work cancels; new work is refused;
     // running work is signalled and settles Cancelled.
-    using var sched2 = new BrowserWorkScheduler(new WorkBudget(MaxConcurrentIoTotal: 1), ioExecutor: exec, cpuExecutor: exec);
+    using var sched2 = new BrowserWorkScheduler(new WorkBudget(MaxConcurrentIoTotal: 1), ioExecutor: exec, cpuExecutor: exec, coordinator: new WorkBudgetCoordinator());
     var gS = new TaskCompletionSource();
     var hs1 = sched2.Enqueue(Gated("s1", pageA, gS));
     var hs2 = sched2.Enqueue(Gated("s2", pageA, new TaskCompletionSource()));
@@ -2267,7 +2267,7 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     // cancelled work RAN. The seam hook lands the cancellation
     // in exactly that window, deterministically.
     {
-        using var raceSched = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec);
+        using var raceSched = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec, coordinator: new WorkBudgetCoordinator());
         using var raceCts = new CancellationTokenSource();
         raceSched.BeforeRegisterHook = () => raceCts.Cancel();
         var raceRan = false;
@@ -2294,7 +2294,7 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     // request's DiscardResult exactly once. A delivered result
     // is never discarded.
     {
-        using var discardSched = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec);
+        using var discardSched = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec, coordinator: new WorkBudgetCoordinator());
         var discarded = new List<string>();
         var gate = new TaskCompletionSource<string>();
         using var cts = new CancellationTokenSource();
@@ -2329,7 +2329,7 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     // failure. Every handle must settle exactly once.
     {
         using var stressSched = new BrowserWorkScheduler(
-            new WorkBudget(MaxConcurrentIoPerPage: 4, MaxConcurrentIoTotal: 8, MaxQueuedPerPage: 64, MaxQueuedTotal: 256));
+            new WorkBudget(MaxConcurrentIoPerPage: 4, MaxConcurrentIoTotal: 8, MaxQueuedPerPage: 64, MaxQueuedTotal: 256), coordinator: new WorkBudgetCoordinator());
         var handles = new System.Collections.Concurrent.ConcurrentBag<WorkHandle>();
         var workers = new List<Task>();
         for (var w = 0; w < 6; w++)
@@ -2414,6 +2414,35 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     try { await GatedLands("priority experiment (NCT_WORK_SCHEDULER_PRIORITY=1)"); }
     finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", null); }
     Console.WriteLine("Browser section-5 switch checks passed");
+}
+
+// ---- 46. The budget's TOTAL is process-wide (lifecycle fix 3):
+// three VIEWS sharing one coordinator. Each view's page runs a
+// six-image pass with per-page fetch concurrency 4, so three
+// uncoordinated views would run 12 fetches at once; the shared
+// coordinator must hold the combined peak at the total of 8 —
+// the claim section 44 (two contexts, one view) could not make.
+{
+    var coordinator = new WorkBudgetCoordinator();
+    var sharedFetch = new SharedLimitFetcher();
+    var views = new List<BrowserPageView>();
+    foreach (var host in new[] { "a.test", "b.test", "c.test" })
+    {
+        var cView = new BrowserPageView(new BrowserSession(new FakeParser(), sharedFetch), sharedFetch, networkGrant, coordinator);
+        views.Add(cView);
+        await cView.NavigateAsync(new Uri($"https://{host}/"));
+    }
+    for (int i = 0; i < 100 && sharedFetch.Started < 8; i++) await Task.Delay(50);
+    Check(sharedFetch.Started == 8, $"coordinator: three views together admit eight fetches, not twelve (started {sharedFetch.Started})");
+    Check(sharedFetch.Peak <= 8, $"coordinator: combined fetch concurrency never exceeds the process-wide total (peak {sharedFetch.Peak})");
+    sharedFetch.Release();
+    foreach (var cView in views)
+    {
+        for (int i = 0; i < 100 && cView.ImageCount < 6; i++) await Task.Delay(50);
+        Check(cView.ImageCount == 6, $"coordinator: every view's six images land (count {cView.ImageCount})");
+    }
+    Check(coordinator.Snapshot() == (0, 0), "coordinator: all slots are released when the work settles");
+    Console.WriteLine("Browser coordinator scope checks passed");
 }
 
 Console.WriteLine("Browser page-context checks passed");

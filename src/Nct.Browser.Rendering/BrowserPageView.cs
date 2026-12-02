@@ -75,14 +75,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private static readonly List<string> EmptyDiagnostics = [];
 
-    public BrowserPageView(BrowserSession session, Nct.Browser.Core.Resources.IResourceFetcher? fetcher = null, PageCapabilities? pageCapabilities = null)
+    public BrowserPageView(BrowserSession session, Nct.Browser.Core.Resources.IResourceFetcher? fetcher = null, PageCapabilities? pageCapabilities = null, WorkBudgetCoordinator? workCoordinator = null)
     {
         this.session = session;
         this.fetcher = fetcher ?? session.ResourceFetcher;
         this.pageCapabilities = pageCapabilities ?? PageCapabilities.None;
+        // The scheduler's TOTAL limits are process-wide: the
+        // coordinator is shared across views (the static default),
+        // so two views cannot each consume the full budget. The
+        // per-page limits stay with this view's scheduler.
         workScheduler = new BrowserWorkScheduler(
             new WorkBudget(MaxQueuedPerPage: 512),
-            trace: new GenerationRoutingSink(this));
+            trace: new GenerationRoutingSink(this),
+            coordinator: workCoordinator);
     }
 
     /// <summary>The viewport of the most recent layout (0 until the first).</summary>
