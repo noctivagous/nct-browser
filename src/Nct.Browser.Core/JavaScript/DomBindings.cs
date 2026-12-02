@@ -35,6 +35,11 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> wrappers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BrowserDocument.Node> seenNodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> classLists = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IntPtr> liveCollections = new(StringComparer.Ordinal);
+    private IntPtr liveCollectionClass;
+    private readonly Dictionary<string, IntPtr> datasets = new(StringComparer.Ordinal);
+    private IntPtr datasetClass;
+    private readonly HashSet<string> fragmentIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, List<IntPtr>>> listeners = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
@@ -73,6 +78,26 @@ internal sealed class DomBindings : IDisposable
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
     private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
     private static readonly CallAsFunctionCallback callQuerySelectorAll = CallQuerySelectorAll;
+    private static readonly CallAsFunctionCallback callGetElementsByTagName = CallGetElementsByTagName;
+    private static readonly CallAsFunctionCallback callGetElementsByClassName = CallGetElementsByClassName;
+    private static readonly GetPropertyCallback getCollectionProperty = CollectionGetProperty;
+    private static readonly HasPropertyCallback hasCollectionProperty = CollectionHasProperty;
+    private static readonly GetPropertyCallback getNodeType = GetNodeType;
+    private static readonly GetPropertyCallback getFirstChild = GetFirstChild;
+    private static readonly GetPropertyCallback getLastChild = GetLastChild;
+    private static readonly GetPropertyCallback getChildNodes = GetChildNodes;
+    private static readonly GetPropertyCallback getParentNode = GetParentNode;
+    private static readonly GetPropertyCallback getNextSibling = GetNextSibling;
+    private static readonly GetPropertyCallback getPreviousSibling = GetPreviousSibling;
+    private static readonly GetPropertyCallback getDataset = GetDataset;
+    private static readonly CallAsFunctionCallback callCloneNode = CallCloneNode;
+    private static readonly CallAsFunctionCallback callCreateDocumentFragment = CallCreateDocumentFragment;
+    private static readonly CallAsFunctionCallback callInsertBefore = CallInsertBefore;
+    private static readonly CallAsFunctionCallback callRemoveChild = CallRemoveChild;
+    private static readonly GetPropertyCallback getDatasetProperty = DatasetGetProperty;
+    private static readonly SetPropertyCallback setDatasetProperty = DatasetSetProperty;
+    private static readonly HasPropertyCallback hasDatasetProperty = DatasetHasProperty;
+    private static readonly DeletePropertyCallback deleteDatasetProperty = DatasetDeleteProperty;
     private static readonly GetPropertyCallback getParentElement = GetParentElement;
     private static readonly GetPropertyCallback getChildren = GetChildren;
     private static readonly GetPropertyCallback getLabelControl = GetLabelControl;
@@ -229,6 +254,8 @@ internal sealed class DomBindings : IDisposable
             ("removeAllRanges", callSelectionRemoveAllRanges, 0),
         ]);
         classListClass = CreateClass("NctClassList", [], ClassListFunctions());
+        liveCollectionClass = CreateLiveCollectionClass();
+        datasetClass = CreateDatasetClass();
         eventClass = CreateClass("NctEvent", EventValues(), EventFunctions());
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
         var global = JSContextGetGlobalObject(context);
@@ -335,6 +362,8 @@ internal sealed class DomBindings : IDisposable
             "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
             "responseText" => bindings.ResponseText(ctx, host),
             "headersGet" => bindings.HeadersGet(ctx, host, args),
+            "collectionItem" => bindings.CollectionItemCall(ctx, host, args),
+            "collectionNamedItem" => bindings.CollectionNamedItemCall(ctx, host, args),
             _ => JSValueMakeUndefined(ctx),
         };
     }
@@ -1123,6 +1152,14 @@ internal sealed class DomBindings : IDisposable
         ("innerHTML", getInnerHTML, setInnerHTML, 0),
         ("parentElement", getParentElement, null, 2),
         ("children", getChildren, null, 2),
+        ("nodeType", getNodeType, null, 2),
+        ("firstChild", getFirstChild, null, 2),
+        ("lastChild", getLastChild, null, 2),
+        ("childNodes", getChildNodes, null, 2),
+        ("parentNode", getParentNode, null, 2),
+        ("nextSibling", getNextSibling, null, 2),
+        ("previousSibling", getPreviousSibling, null, 2),
+        ("dataset", getDataset, null, 2),
         ("control", getLabelControl, null, 2),
         ("labels", getLabels, null, 2),
         ("classList", getClassList, null, 2),
@@ -1157,8 +1194,13 @@ internal sealed class DomBindings : IDisposable
         ("hasAttribute", callHasAttribute, 0),
         ("appendChild", callAppendChild, 0),
         ("remove", callRemove, 0),
+        ("cloneNode", callCloneNode, 0),
+        ("insertBefore", callInsertBefore, 0),
+        ("removeChild", callRemoveChild, 0),
         ("querySelector", callQuerySelector, 0),
         ("querySelectorAll", callQuerySelectorAll, 0),
+        ("getElementsByTagName", callGetElementsByTagName, 0),
+        ("getElementsByClassName", callGetElementsByClassName, 0),
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
@@ -2019,6 +2061,27 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeBoolean(ctx, target.Node.GetAttribute(ToManagedString(ctx, ReadArg(arguments, 0))) is not null);
     }
 
+    /// <summary>Inserts a node into a parent at an optional index,
+    /// splicing a document fragment's children in its place (the
+    /// fragment is left empty), as the DOM insertion algorithm
+    /// requires. Fragments are facade elements named
+    /// #document-fragment whose ids the bindings track.</summary>
+    private static void InsertChild(BrowserDocument document, BrowserDocument.Node parent, BrowserDocument.Node child, int? index, DomBindings bindings)
+    {
+        if (bindings.fragmentIds.Contains(child.Id))
+        {
+            int at = index ?? parent.Children.Count;
+            foreach (var grand in child.Children.ToArray())
+            {
+                document.Insert(parent, grand, at < parent.Children.Count ? at : null);
+                at++;
+            }
+            return;
+        }
+        if (index is { } i && i < parent.Children.Count) document.Insert(parent, child, i);
+        else document.Insert(parent, child);
+    }
+
     private static IntPtr CallAppendChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -2027,8 +2090,63 @@ internal sealed class DomBindings : IDisposable
         var childObject = ReadArg(arguments, 0);
         var child = TargetOf(childObject);
         if (child is null) return JSValueMakeNull(ctx);
-        Guard(ctx, ref exception, () => target.Bindings.document.Insert(target.Node, child.Node));
+        Guard(ctx, ref exception, () => InsertChild(target.Bindings.document, target.Node, child.Node, null, target.Bindings));
         return childObject;
+    }
+
+    private static IntPtr CallInsertBefore(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var childObject = ReadArg(arguments, 0);
+        var child = TargetOf(childObject);
+        if (child is null) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? reference = null;
+        if (count >= 2 && !JSValueIsNull(ctx, ReadArg(arguments, 1)) && !JSValueIsUndefined(ctx, ReadArg(arguments, 1)))
+            reference = TargetOf(ReadArg(arguments, 1))?.Node;
+        Guard(ctx, ref exception, () =>
+        {
+            int? index = null;
+            if (reference is not null)
+            {
+                int at = IndexOfChild(target.Node, reference);
+                if (at < 0) throw new InvalidOperationException("insertBefore: the reference node is not a child of this node.");
+                index = at;
+            }
+            InsertChild(target.Bindings.document, target.Node, child.Node, index, target.Bindings);
+        });
+        return childObject;
+    }
+
+    private static IntPtr CallRemoveChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var childObject = ReadArg(arguments, 0);
+        var child = TargetOf(childObject);
+        if (child is null) return JSValueMakeNull(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            if (child.Node.Parent?.Id != target.Node.Id) throw new InvalidOperationException("removeChild: the node is not a child of this node.");
+            target.Bindings.document.Remove(target.Node, child.Node);
+        });
+        return childObject;
+    }
+
+    private static IntPtr CallCreateDocumentFragment(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? fragment = null;
+        Guard(ctx, ref exception, () =>
+        {
+            fragment = target.Bindings.document.CreateElement("#document-fragment");
+            target.Bindings.fragmentIds.Add(fragment.Id);
+        });
+        return fragment is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(fragment);
     }
 
     private static IntPtr CallRemove(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -2038,6 +2156,37 @@ internal sealed class DomBindings : IDisposable
         if (target?.Node.Parent is { } parent)
             Guard(ctx, ref exception, () => target.Bindings.document.Remove(parent, target.Node));
         return JSValueMakeUndefined(ctx);
+    }
+
+    private static BrowserDocument.Node CloneNodeTree(BrowserDocument document, BrowserDocument.Node node, bool deep)
+    {
+        var clone = node.Kind switch
+        {
+            BrowserNodeKind.Element => document.CreateElement(node.Name!, node.Namespace),
+            BrowserNodeKind.Text => document.CreateText(node.Text),
+            BrowserNodeKind.Comment => document.CreateComment(node.Text),
+            _ => document.CreateText(""),
+        };
+        if (node.Kind == BrowserNodeKind.Element)
+            foreach (var (name, value) in node.Attributes) document.SetAttribute(clone, name, value);
+        if (deep)
+            foreach (var child in node.Children) document.Insert(clone, CloneNodeTree(document, child, true));
+        return clone;
+    }
+
+    private static IntPtr CallCloneNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        bool deep = count >= 1 && JSValueToBoolean(ctx, ReadArg(arguments, 0));
+        BrowserDocument.Node? clone = null;
+        Guard(ctx, ref exception, () =>
+        {
+            clone = CloneNodeTree(target.Bindings.document, target.Node, deep);
+            if (target.Bindings.fragmentIds.Contains(target.Node.Id)) target.Bindings.fragmentIds.Add(clone.Id);
+        });
+        return clone is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(clone);
     }
 
     private static IntPtr GetLang(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -2143,9 +2292,9 @@ internal sealed class DomBindings : IDisposable
             {
                 var arg = ReadArg(arguments, i);
                 var child = TargetOf(arg)?.Node ?? document.CreateText(ToManagedString(ctx, arg));
-                if (at >= target.Node.Children.Count) document.Insert(target.Node, child);
-                else document.Insert(target.Node, child, at);
-                at++;
+                int inserted = target.Bindings.fragmentIds.Contains(child.Id) ? child.Children.Count : 1;
+                InsertChild(document, target.Node, child, at, target.Bindings);
+                at += inserted;
             }
         });
         return JSValueMakeUndefined(ctx);
@@ -2155,6 +2304,7 @@ internal sealed class DomBindings : IDisposable
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DocumentValues() =>
     [
+        ("nodeType", getNodeType, null, 2),
         ("documentElement", getDocumentElement, null, 2),
         ("body", getBody, null, 2),
         ("activeElement", getActiveElement, null, 2),
@@ -2165,10 +2315,13 @@ internal sealed class DomBindings : IDisposable
     [
         ("getElementById", callGetElementById, 0),
         ("createElement", callCreateElement, 0),
+        ("createDocumentFragment", callCreateDocumentFragment, 0),
         ("createElementNS", callCreateElementNS, 0),
         ("createTextNode", callCreateTextNode, 0),
         ("querySelector", callQuerySelector, 0),
         ("querySelectorAll", callQuerySelectorAll, 0),
+        ("getElementsByTagName", callGetElementsByTagName, 0),
+        ("getElementsByClassName", callGetElementsByClassName, 0),
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("getSelection", callDocumentGetSelection, 0)
@@ -2286,6 +2439,158 @@ internal sealed class DomBindings : IDisposable
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
+    // ---- live collections (getElementsByTagName / getElementsByClassName) --
+    // An HTMLCollection that re-runs its query on EVERY access: the
+    // same wrapper object reflects later insertions, removals and
+    // class changes. That liveness is the behaviour libraries rely on
+    // — Slashdot's bundle died calling document.getElementsByTagName
+    // ("*") during its own initialization, before jQuery existed.
+    // length and indexed access are dynamic properties; item() and
+    // namedItem() are host functions handed out by the same dynamic
+    // getter. Wrapper identity is stable per (scope, kind, query)
+    // for the life of these bindings.
+
+    private sealed class LiveCollectionTarget(DomBindings bindings, BrowserDocument.Node scope, string kind, string query)
+    {
+        public DomBindings Bindings = bindings;
+        public BrowserDocument.Node Scope = scope;
+        public string Kind = kind;
+        public string Query = query;
+        public IntPtr ItemFn;
+        public IntPtr NamedItemFn;
+
+        public IReadOnlyList<BrowserDocument.Node> Current()
+        {
+            var all = Bindings.document.Descendants(Scope).Where(n => n.Kind == BrowserNodeKind.Element);
+            if (Kind == "tag")
+            {
+                if (Query == "*") return all.ToArray();
+                return all.Where(n => string.Equals(n.Name, Query,
+                    n.Namespace is null or "http://www.w3.org/1999/xhtml" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)).ToArray();
+            }
+            var wanted = Query.Split([' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries);
+            if (wanted.Length == 0) return [];
+            return all.Where(n =>
+            {
+                var have = (n.GetAttribute("class") ?? "").Split([' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries);
+                return wanted.All(w => have.Contains(w, StringComparer.Ordinal));
+            }).ToArray();
+        }
+    }
+
+    private IntPtr CreateLiveCollectionClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctHTMLCollection"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(hasCollectionProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(getCollectionProperty),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr MakeLiveCollection(BrowserDocument.Node scope, string kind, string query)
+    {
+        var key = scope.Id + "|" + kind + "|" + query;
+        if (liveCollections.TryGetValue(key, out var cached)) return cached;
+        var handle = GCHandle.Alloc(new LiveCollectionTarget(this, scope, kind, query));
+        var obj = JSObjectMake(context, liveCollectionClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        liveCollections[key] = obj;
+        return obj;
+    }
+
+    private static LiveCollectionTarget? LiveTargetOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as LiveCollectionTarget;
+    }
+
+    private static IntPtr CallGetElementsByTagName(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeUndefined(ctx);
+        return target.Bindings.MakeLiveCollection(target.Node, "tag", ToManagedString(ctx, ReadArg(arguments, 0)));
+    }
+
+    private static IntPtr CallGetElementsByClassName(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeUndefined(ctx);
+        return target.Bindings.MakeLiveCollection(target.Node, "class", ToManagedString(ctx, ReadArg(arguments, 0)));
+    }
+
+    private static bool IsCanonicalIndex(string name, out uint index)
+    {
+        index = 0;
+        if (name.Length == 0 || name.Length > 10) return false;
+        foreach (var c in name) if (c is < '0' or > '9') return false;
+        if (name.Length > 1 && name[0] == '0') return false;
+        return uint.TryParse(name, out index) && index != 4294967295u;
+    }
+
+    private static bool CollectionHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName)
+    {
+        var target = LiveTargetOf(obj);
+        if (target is null) return false;
+        var name = FromName(propertyName);
+        if (name is "length" or "item" or "namedItem") return true;
+        return IsCanonicalIndex(name, out var index) && index < (uint)target.Current().Count;
+    }
+
+    private static IntPtr CollectionGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = LiveTargetOf(obj);
+        if (target is null) return IntPtr.Zero;
+        var name = FromName(propertyName);
+        if (name == "length") return JSValueMakeNumber(ctx, target.Current().Count);
+        // item / namedItem are host functions bound to this collection.
+        // (They cannot ride the class's static function table: once
+        // hasProperty claims them, JSC requires getProperty to produce
+        // them and errors when it returns nothing.)
+        if (name == "item")
+        {
+            target.ItemFn = target.ItemFn != IntPtr.Zero ? target.ItemFn : target.Bindings.MakeHostFunction("collectionItem", target);
+            return target.ItemFn;
+        }
+        if (name == "namedItem")
+        {
+            target.NamedItemFn = target.NamedItemFn != IntPtr.Zero ? target.NamedItemFn : target.Bindings.MakeHostFunction("collectionNamedItem", target);
+            return target.NamedItemFn;
+        }
+        if (IsCanonicalIndex(name, out var index))
+        {
+            var items = target.Current();
+            return index < (uint)items.Count ? target.Bindings.WrapNode(items[(int)index]) : JSValueMakeUndefined(ctx);
+        }
+        return IntPtr.Zero;
+    }
+
+    private IntPtr CollectionItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not LiveCollectionTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        var index = JSValueToNumber(ctx, args[0], out _);
+        var items = target.Current();
+        return double.IsNaN(index) || index < 0 || index >= items.Count
+            ? JSValueMakeNull(ctx)
+            : WrapNode(items[(int)index]);
+    }
+
+    private IntPtr CollectionNamedItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not LiveCollectionTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        var wanted = ToManagedString(ctx, args[0]);
+        foreach (var node in target.Current())
+            if (node.GetAttribute("id") == wanted || node.GetAttribute("name") == wanted)
+                return WrapNode(node);
+        return JSValueMakeNull(ctx);
+    }
+
     private static IntPtr GetParentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -2301,6 +2606,148 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
         var elements = target.Node.Children.Where(c => c.Kind == BrowserNodeKind.Element).Select(c => target.Bindings.WrapNode(c)).ToArray();
         return target.Bindings.MakeArray(elements);
+    }
+
+    // ---- core Node surface: nodeType, child/sibling navigation, dataset ---
+    // The traversal properties every DOM library assumes. childNodes
+    // re-snapshots on each read (the same shape as children above);
+    // the getElementsBy* collections are the live surface.
+
+    private static IntPtr GetNodeType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNumber(ctx, 0);
+        if (target.Bindings.fragmentIds.Contains(target.Node.Id)) return JSValueMakeNumber(ctx, 11);
+        return JSValueMakeNumber(ctx, target.Node.Kind switch
+        {
+            BrowserNodeKind.Element => 1,
+            BrowserNodeKind.Text => 3,
+            BrowserNodeKind.Comment => 8,
+            _ => 9,
+        });
+    }
+
+    private static IntPtr GetFirstChild(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var first = target?.Node.Children.FirstOrDefault();
+        return first is null || target is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(first);
+    }
+
+    private static IntPtr GetLastChild(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var last = target?.Node.Children.LastOrDefault();
+        return last is null || target is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(last);
+    }
+
+    private static IntPtr GetChildNodes(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        return target.Bindings.MakeArray(target.Node.Children.Select(c => target.Bindings.WrapNode(c)).ToArray());
+    }
+
+    private static IntPtr GetParentNode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return target?.Node.Parent is { } parent ? target.Bindings.WrapNode(parent) : JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr SiblingOf(IntPtr ctx, IntPtr obj, int delta)
+    {
+        var target = TargetOf(obj);
+        if (target?.Node.Parent is not { } parent) return JSValueMakeNull(ctx);
+        var siblings = parent.Children;
+        for (int i = 0; i < siblings.Count; i++)
+            if (siblings[i].Id == target.Node.Id)
+            {
+                int at = i + delta;
+                return at >= 0 && at < siblings.Count ? target.Bindings.WrapNode(siblings[at]) : JSValueMakeNull(ctx);
+            }
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetNextSibling(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return SiblingOf(ctx, obj, +1);
+    }
+
+    private static IntPtr GetPreviousSibling(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return SiblingOf(ctx, obj, -1);
+    }
+
+    // dataset: a DOMStringMap over the element's data-* attributes,
+    // dynamic like the style object — camelCase names map to
+    // kebab-case attributes, so reads, writes and deletes are
+    // attribute operations the cascade and getAttribute both see.
+
+    private IntPtr CreateDatasetClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctDataset"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(hasDatasetProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(getDatasetProperty),
+            setProperty = Marshal.GetFunctionPointerForDelegate(setDatasetProperty),
+            deleteProperty = Marshal.GetFunctionPointerForDelegate(deleteDatasetProperty),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private static IntPtr GetDataset(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var bindings = target.Bindings;
+        if (bindings.datasets.TryGetValue(target.Node.Id, out var cached)) return cached;
+        var handle = GCHandle.Alloc(new Target(bindings, target.Node));
+        var map = JSObjectMake(ctx, bindings.datasetClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(ctx, map);
+        bindings.datasets[target.Node.Id] = map;
+        return map;
+    }
+
+    private static string DatasetKey(IntPtr propertyName) => "data-" + CamelToKebab(FromName(propertyName));
+
+    private static bool DatasetHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName) =>
+        TargetOf(obj)?.Node.GetAttribute(DatasetKey(propertyName)) is not null;
+
+    private static IntPtr DatasetGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var value = target?.Node.GetAttribute(DatasetKey(propertyName));
+        return value is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, value);
+    }
+
+    private static bool DatasetSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        target.Bindings.document.SetAttribute(target.Node, DatasetKey(propertyName), ToManagedString(ctx, value));
+        return true;
+    }
+
+    private static bool DatasetDeleteProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        target.Bindings.document.RemoveAttribute(target.Node, DatasetKey(propertyName));
+        return true;
     }
 
     // label.control: the label's labeled control (null on non-label
@@ -2638,6 +3085,10 @@ internal sealed class DomBindings : IDisposable
         wrappers.Clear();
         foreach (var obj in classLists.Values) JSValueUnprotect(context, obj);
         classLists.Clear();
+        foreach (var obj in liveCollections.Values) JSValueUnprotect(context, obj);
+        liveCollections.Clear();
+        foreach (var obj in datasets.Values) JSValueUnprotect(context, obj);
+        datasets.Clear();
         foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var fn in list) JSValueUnprotect(context, fn);
         listeners.Clear();
         foreach (var id in timerCallbacks.Keys.ToArray()) { scheduler.Cancel(id); ReleaseTimerCallback(id); }
@@ -2699,6 +3150,8 @@ internal sealed class DomBindings : IDisposable
     private delegate IntPtr GetPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate bool SetPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate bool DeletePropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr CallAsFunctionCallback(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception);
     private delegate IntPtr CallAsConstructorCallback(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);

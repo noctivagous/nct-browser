@@ -2659,6 +2659,69 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - attribute-selector checks not run");
 
+// ---- 52. Live collections (Slashdot task): getElementsByTagName /
+// getElementsByClassName on document and elements return LIVE
+// collections — the same wrapper reflects insertions, removals and
+// class changes, with stable identity per (scope, kind, query).
+// This is the API whose absence killed Slashdot's all-minified.js
+// bundle (script 10) before jQuery was ever assigned.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var collFetch = new LiveCollectionFetcher();
+    using var c52View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), collFetch), collFetch, networkGrant);
+    await c52View.NavigateAsync(new Uri("https://livecoll.test/"));
+    Check((double?)c52View.Evaluate("document.getElementsByTagName('*').length") == 7, "live-collections: tag '*' counts every element");
+    Check((double?)c52View.Evaluate("document.getElementsByTagName('p').length") == 2, "live-collections: tag name filters");
+    Check((double?)c52View.Evaluate("document.getElementsByClassName('a').length") == 3, "live-collections: class name filters");
+    Check((double?)c52View.Evaluate("document.getElementsByClassName('a b').length") == 1, "live-collections: multiple classes must all be present");
+    Check((double?)c52View.Evaluate("document.getElementsByClassName('').length") == 0, "live-collections: an empty class query matches nothing");
+    Check((double?)c52View.Evaluate("document.getElementById('host').getElementsByTagName('span').length") == 1, "live-collections: element scope searches descendants");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('p') === document.getElementsByTagName('p')") == true, "live-collections: wrapper identity is stable");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('div').namedItem('host') === document.getElementById('host')") == true, "live-collections: namedItem resolves by id");
+    c52View.Evaluate("window.__c = document.getElementsByClassName('a')");
+    c52View.Evaluate("window.__n = document.createElement('p'); __n.setAttribute('class', 'a'); document.getElementById('host').appendChild(__n)");
+    Check((double?)c52View.Evaluate("__c.length") == 4, "live-collections: an insertion is visible through the same wrapper");
+    Check((bool?)c52View.Evaluate("__c[3] === __n") == true, "live-collections: indexed access returns the inserted node");
+    Check((bool?)c52View.Evaluate("__c.item(99) === null") == true, "live-collections: item() out of range is null");
+    c52View.Evaluate("__n.setAttribute('class', 'x')");
+    Check((double?)c52View.Evaluate("__c.length") == 3, "live-collections: a class change is visible through the same wrapper");
+    // The core Node surface the bundle chain hit next: nodeType,
+    // child/sibling navigation, parentNode, dataset.
+    Check((double?)c52View.Evaluate("document.nodeType") == 9, "node-surface: document nodeType is 9");
+    Check((double?)c52View.Evaluate("document.getElementById('host').nodeType") == 1, "node-surface: element nodeType is 1");
+    Check((double?)c52View.Evaluate("document.getElementById('host').firstChild.firstChild.nodeType") == 3, "node-surface: text nodeType is 3");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').firstChild === document.getElementsByTagName('p')[0]") == true, "node-surface: firstChild is the first element child here");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('p')[0].nextSibling === document.getElementsByTagName('p')[1]") == true, "node-surface: nextSibling walks children");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('p')[1].previousSibling === document.getElementsByTagName('p')[0]") == true, "node-surface: previousSibling walks back");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').lastChild === __n") == true, "node-surface: lastChild is the appended node");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('p')[0].parentNode === document.getElementById('host')") == true, "node-surface: parentNode reaches the host");
+    Check((bool?)c52View.Evaluate("document.documentElement.parentNode === document") == true, "node-surface: the root element's parentNode is the document");
+    Check((double?)c52View.Evaluate("document.getElementById('host').childNodes.length") == 4, "node-surface: childNodes counts all child kinds (incl. the appended node)");
+    Check((string?)c52View.Evaluate("document.getElementById('host').dataset.source") == "wire", "node-surface: dataset reads data-* attributes");
+    Check((string?)c52View.Evaluate("document.getElementById('host').dataset.longName") == "x", "node-surface: dataset maps kebab-case to camelCase");
+    c52View.Evaluate("document.getElementById('host').dataset.newKey = 'v'");
+    Check((string?)c52View.Evaluate("document.getElementById('host').getAttribute('data-new-key')") == "v", "node-surface: dataset writes become attributes");
+    c52View.Evaluate("delete document.getElementById('host').dataset.source");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').getAttribute('data-source') === null") == true, "node-surface: dataset delete removes the attribute");
+    Check((double?)c52View.Evaluate("document.getElementById('host').cloneNode(false).childNodes.length") == 0, "node-surface: a shallow clone has no children");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').cloneNode(false).getAttribute('id') === 'host'") == true, "node-surface: a shallow clone copies attributes");
+    Check((double?)c52View.Evaluate("document.getElementById('host').cloneNode(true).childNodes.length") == 4, "node-surface: a deep clone copies the subtree");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').cloneNode(true).parentNode === null") == true, "node-surface: a clone is detached");
+    c52View.Evaluate("window.__clone = document.getElementById('host').cloneNode(true); __clone.setAttribute('id', 'clone')");
+    Check((bool?)c52View.Evaluate("document.getElementById('host') !== null && __clone.getAttribute('id') === 'clone'") == true, "node-surface: mutating a clone leaves the original alone");
+    c52View.Evaluate("window.__frag = document.createDocumentFragment(); window.__fp = document.createElement('em'); __frag.appendChild(__fp); __frag.appendChild(document.createElement('em'))");
+    Check((double?)c52View.Evaluate("__frag.nodeType") == 11, "node-surface: a fragment's nodeType is 11");
+    Check((double?)c52View.Evaluate("__frag.childNodes.length") == 2, "node-surface: a fragment holds children before insertion");
+    c52View.Evaluate("window.__hostCount = document.getElementById('host').childNodes.length; document.getElementById('host').appendChild(__frag)");
+    Check((bool?)c52View.Evaluate("__frag.childNodes.length === 0 && document.getElementById('host').childNodes.length === __hostCount + 2") == true, "node-surface: inserting a fragment splices its children and empties it");
+    c52View.Evaluate("window.__marker = document.createElement('b'); document.getElementById('host').insertBefore(__marker, document.getElementById('host').firstChild)");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').firstChild === __marker") == true, "node-surface: insertBefore places the node at the reference");
+    c52View.Evaluate("document.getElementById('host').removeChild(__marker)");
+    Check((bool?)c52View.Evaluate("__marker.parentNode === null") == true, "node-surface: removeChild detaches the node");
+    Console.WriteLine("Browser live-collection checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - live-collection checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -2806,6 +2869,18 @@ sealed class AttrSelectorFetcher : PageFetcher
         + "</style></head><body>"
         + "<p data-kind=\"alpha beta\">one</p>"
         + "<p data-kind=\"alphabet\">two</p>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section-52 fixture: a host div with two
+/// paragraphs and a span sharing classes.</summary>
+sealed class LiveCollectionFetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"host\" data-source=\"wire\" data-long-name=\"x\"><p class=\"a\">1</p><p class=\"a b\">2</p><span class=\"a\">3</span></div>"
         + "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
