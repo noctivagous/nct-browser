@@ -194,9 +194,11 @@ public partial class MainPage : ContentPage
     private long progressElapsedMs;
     private DateTimeOffset progressLastReport = DateTimeOffset.MinValue;
     private bool progressActive;
+    private int minimumProgressGeneration;
 
     private void BeginProgress()
     {
+        minimumProgressGeneration = view.LatestNavigationGeneration + 1;
         progressActive = true;
         progressStage = "Connecting";
         progressDetail = "";
@@ -215,7 +217,7 @@ public partial class MainPage : ContentPage
 
     private void OnNavigationProgress(NavigationProgressInfo info)
     {
-        if (!progressActive) return;
+        if (!progressActive || info.Generation < minimumProgressGeneration || info.Generation != view.LatestNavigationGeneration) return;
         progressStage = info.Stage;
         progressDetail = info.Detail;
         progressElapsedMs = info.ElapsedMs;
@@ -395,6 +397,7 @@ public partial class MainPage : ContentPage
             var diagnostics = uri.IsFile
                 ? await Task.Run(async () => await view.LoadBytesAsync(await File.ReadAllBytesAsync(uri.LocalPath)))
                 : await Task.Run(async () => await view.NavigateAsync(uri, cts.Token));
+            if (!ReferenceEquals(navigationCts, cts)) return;
             var scriptDiagnostics = view.ScriptDiagnostics;
             var notes = diagnostics.Count + view.StyleDiagnostics.Count + view.ImageDiagnostics.Count + scriptDiagnostics.Count;
             SetStatus(notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}");
@@ -411,11 +414,13 @@ public partial class MainPage : ContentPage
         }
         catch (OperationCanceledException)
         {
+            if (!ReferenceEquals(navigationCts, cts)) return;
             SetStatus("Navigation stopped. The previous page is still shown.");
             BrowserDebugLog.Log("shell", "navigation cancelled by user or superseded");
         }
         catch (Exception ex)
         {
+            if (!ReferenceEquals(navigationCts, cts)) return;
             SetStatus($"Failed: {ex.Message}");
             BrowserDebugLog.LogException("shell", ex);
         }

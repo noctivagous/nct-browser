@@ -158,6 +158,21 @@ public static class ModuleGraphScanner
             if (c == '\\' && i + 1 < src.Length)
             {
                 var escaped = src[i + 1];
+                if (escaped is 'u' or 'x')
+                {
+                    var count = escaped == 'u' ? 4 : 2;
+                    var start = i + 2;
+                    if (escaped == 'u' && start < src.Length && src[start] == '{')
+                    {
+                        var end = src.IndexOf('}', start + 1);
+                        if (end > start + 1 && int.TryParse(src.AsSpan(start + 1, end - start - 1), System.Globalization.NumberStyles.HexNumber, null, out var codePoint) && codePoint <= 0x10ffff)
+                        { sb.Append(char.ConvertFromUtf32(codePoint)); i = end + 1; continue; }
+                    }
+                    else if (start + count <= src.Length && int.TryParse(src.AsSpan(start, count), System.Globalization.NumberStyles.HexNumber, null, out var code))
+                    { sb.Append((char)code); i = start + count; continue; }
+                }
+                if (escaped is '\n' or '\r')
+                { i += escaped == '\r' && i + 2 < src.Length && src[i + 2] == '\n' ? 3 : 2; continue; }
                 sb.Append(escaped switch
                 {
                     'n' => '\n',

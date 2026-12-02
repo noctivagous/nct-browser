@@ -4338,6 +4338,7 @@ sealed class ModuleFetcher : PageFetcher
     public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
     {
         check(uri);
+        if (!isCrossOrigin(uri)) return FetchCheckedAsync(uri, check, cancellationToken);
         if (uri.Host == "cdn.test")
             return Task.FromResult(new FetchedPage(uri, 200, "text/javascript", "utf-8",
                 Encoding.UTF8.GetBytes("window.__cors = 'cdn-lib'; export const v = 1;"))

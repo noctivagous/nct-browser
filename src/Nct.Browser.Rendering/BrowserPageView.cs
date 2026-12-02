@@ -159,6 +159,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     /// <summary>The published page context's generation (0 before any page).</summary>
     public int CurrentGeneration => current?.Generation ?? 0;
+    public int LatestNavigationGeneration { get { lock (gate) return latestGeneration; } }
 
     /// <summary>Identifies the published layout snapshot (debug surface).</summary>
     public string LayoutSnapshotInfo => current?.LayoutSnapshotInfo ?? "no page";
@@ -321,8 +322,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// composed with the private-network address gate.</summary>
     private async Task<FetchedPage> FetchModuleAsync(PageContext context, Uri target, CancellationToken cancellationToken)
     {
-        if (PageOrigin.SameOrigin(context.Uri, target))
-            return await FetchCheckedForContextAsync(context, target, cancellationToken);
         if (PageOrigin.Of(context.Uri) is null)
             throw new InvalidOperationException("Module fetch is unavailable: the page has no establishable origin.");
         var serializedOrigin = PageOrigin.Serialize(context.Uri)!;
@@ -2269,7 +2268,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             engine.SetModuleSources(moduleSources);
             var moduleTrace = context.Trace.Start($"Module {key}", context.TraceRoot);
             string? error;
-            try { error = await engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, cancellationToken); }
+            using var moduleTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            moduleTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+            BrowserDebugLog.Log("script", $"module {idx} evaluation started: {key}");
+            try { error = await engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, moduleTimeout.Token); }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                var message = $"module {key}: evaluation did not settle within 15 seconds; remaining scripts stopped";
+                diagnostics.Add(message);
+                if (ReferenceEquals(current, context)) ScriptDiagnostics = diagnostics.ToArray();
+                BrowserDebugLog.Log("script", message);
+                context.Trace.End(moduleTrace, TraceState.Failed, message);
+                return false;
+            }
             catch (OperationCanceledException) { context.Trace.End(moduleTrace, TraceState.Cancelled, "navigation stopped"); return false; }
             catch (ObjectDisposedException) { context.Trace.End(moduleTrace, TraceState.Cancelled, "Page disposed"); return false; }
             if (error is not null)
@@ -2357,6 +2368,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var script in scripts)
         {
             index++;
+            BrowserDebugLog.Log("script", $"script {index}/{scripts.Length} starting (type={script.GetAttribute("type") ?? "classic"}, src={script.GetAttribute("src") ?? "inline"})");
             ReportProgress(context, "Running scripts", $"script {index} of {scripts.Length}");
             if (!IsExecutableScriptType(script, out var isModule))
             {

@@ -264,8 +264,8 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         try { EvaluateCore(script, baseSourceUrl); }
         catch (JavaScriptException ex) { lock (gate) moduleCompletions.Remove(id); return ex.Message; }
         catch (ObjectDisposedException) { lock (gate) moduleCompletions.Remove(id); return "the page's script context was disposed"; }
-        using (cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken)))
-            return await completion.Task.ConfigureAwait(false);
+        try { return await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        finally { lock (gate) moduleCompletions.Remove(id); }
     }
 
     public object? Evaluate(string script)
