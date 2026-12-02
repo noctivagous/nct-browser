@@ -8,6 +8,8 @@ Related detailed lists: [major feature programmes](major-browser-feature-program
 
 Actionable checklists for each level are in [priority task lists](priority-task-lists.md).
 
+For the NVIDIA loading and Windows responsiveness investigation, see [responsiveness tasks](responsiveness.md).
+
 ## Architecture rules
 
 - Preserve `Nct.Layout`'s guideline geometry and existing browser formatting layer. Generic geometry and reusable scaffolding belong in the engine; web-specific behavior belongs in its browser formatting layer or the browser, according to existing dependencies. Do not introduce a render tree, compositor or new process architecture merely to match a textbook pipeline.
