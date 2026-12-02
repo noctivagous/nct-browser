@@ -3120,6 +3120,47 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - navigator checks not run");
 
+// ---- 64. URL / URLSearchParams / Image (Slashdot follow-on):
+// scripts 4 and 27 threw ReferenceError for the missing URL and
+// URLSearchParams globals, script 32 for Image. The URL model
+// (UrlModel.cs) parses on System.Uri and serializes in the WHATWG
+// shape; searchParams is the URL's own pair list, so the two
+// surfaces reflect each other. Image constructs a detached <img>
+// element (the beacon pattern), and img.src IDL reflection — set
+// writes the attribute, get resolves it against the document URL —
+// comes with it.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var urlFetch = new UrlTestFetcher();
+    using var urlView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), urlFetch), urlFetch, networkGrant);
+    await urlView.NavigateAsync(new Uri("https://url.test/dir/page.html?init=1"));
+    object? UEv(string script) => urlView.Evaluate(script);
+    Check((string?)UEv("new URL('https://EXAMPLE.com:443/a/b?x=1&x=2#frag').href") == "https://example.com/a/b?x=1&x=2#frag", "url: href normalizes case and elides the default port");
+    Check((string?)UEv("var u = new URL('https://user:pw@example.com:8443/p'); u.protocol + '|' + u.username + '|' + u.password + '|' + u.host + '|' + u.hostname + '|' + u.port + '|' + u.pathname + '|' + u.origin") == "https:|user|pw|example.com:8443|example.com|8443|/p|https://example.com:8443", "url: components parse (userinfo, host, port, origin)");
+    Check((string?)UEv("new URL('https://example.com').pathname + '|' + new URL('https://example.com').href") == "/|https://example.com/", "url: an authority with an empty path serializes with /");
+    Check((string?)UEv("new URL('../up?q=1', 'https://base.test/a/b/c.html').href") == "https://base.test/a/up?q=1", "url: relative input resolves against an explicit base");
+    Check((string?)UEv("new URL('/abs').href") == "https://url.test/abs", "url: the document URL is the implicit base");
+    Check((string?)UEv("try { new URL('http://'); 'no-throw' } catch (e) { e.name }") == "TypeError", "url: an invalid URL throws TypeError");
+    Check((bool?)UEv("new URL('https://x.test/') instanceof URL && new URLSearchParams() instanceof URLSearchParams") == true, "url: instances satisfy instanceof");
+    Check((string?)UEv("var u2 = new URL('https://x.test/p'); u2.search = 'a=1&b=2'; u2.hash = 'sec'; u2.pathname = 'q/r'; u2.port = '8080'; u2.href") == "https://x.test:8080/q/r?a=1&b=2#sec", "url: setters rewrite the href");
+    Check((string?)UEv("var u3 = new URL('https://x.test/?a=1'); u3.searchParams.append('b', '2'); u3.search + '|' + (u3.searchParams === u3.searchParams) + '|' + u3.href") == "?a=1&b=2|true|https://x.test/?a=1&b=2", "url: searchParams is the URL's own list (identity, reflection into href)");
+    Check((string?)UEv("var u4 = new URL('https://x.test/'); u4.search = 'k=v'; u4.searchParams.get('k')") == "v", "url: setting search re-parses into searchParams");
+    Check((string?)UEv("var p = new URLSearchParams('a=1&a=2&b=hello+world&c=%7E'); p.get('a') + '|' + p.getAll('a').join(',') + '|' + p.get('b') + '|' + p.get('c') + '|' + p.size") == "1|1,2|hello world|~|4", "params: string init decodes + and %, get/getAll/size");
+    Check((string?)UEv("var p2 = new URLSearchParams(); p2.append('sp', 'a b'); p2.append('tilde', '~'); p2.toString()") == "sp=a+b&tilde=%7E", "params: serialization is the urlencoded form");
+    Check((string?)UEv("var p3 = new URLSearchParams('b=1&a=2&b=3'); p3.set('b', '9'); p3.delete('a'); p3.toString() + '|' + p3.has('a') + '|' + p3.has('b', '9')") == "b=9|false|true", "params: set collapses duplicates, delete and has(value)");
+    Check((string?)UEv("new URLSearchParams([['x', '1'], ['y', '2']]).toString()") == "x=1&y=2", "params: sequence init");
+    Check((string?)UEv("new URLSearchParams({m: '3'}).get('m')") == "3", "params: record init");
+    Check((string?)UEv("new URLSearchParams(new URLSearchParams('q=9')).toString()") == "q=9", "params: copy init");
+    Check((string?)UEv("var seen = []; new URLSearchParams('a=1&b=2').forEach(function(v, k) { seen.push(k + '=' + v); }); seen.join('&')") == "a=1&b=2", "params: forEach visits pairs in order");
+    Check((string?)UEv("try { new URLSearchParams([['only-one']]); 'no-throw' } catch (e) { e.name }") == "TypeError", "params: a non-pair sequence item throws TypeError");
+    Check((string?)UEv("var im = new Image(); im.tagName.toUpperCase() + '|' + im.nodeType") == "IMG|1", "image: the constructor returns an img element");
+    Check((string?)UEv("var im2 = new Image(10, 20); im2.getAttribute('width') + '|' + im2.getAttribute('height')") == "10|20", "image: width/height arguments set the attributes");
+    Check((string?)UEv("var im3 = new Image(); im3.src = 'pix/a.png'; im3.getAttribute('src') + '|' + im3.src") == "pix/a.png|https://url.test/dir/pix/a.png", "image: src set writes the attribute; get resolves it against the document");
+    Check((bool?)UEv("var im4 = new Image(); document.body.appendChild(im4); im4.parentNode === document.body") == true, "image: a constructed image joins the document");
+    Console.WriteLine("Browser URL/Image checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - URL/Image checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3426,7 +3467,13 @@ sealed class SrcsetFetcher : PageFetcher
         + "<img src=\"img7.png\">"
         + "</body></html>";
 
-    public List<string> ImageRequests { get; } = [];
+    // Image fetches run in parallel on scheduler threads; a plain
+    // List.Add race here lost entries intermittently and made this
+    // section flaky (a fetch landed but its record vanished — the
+    // 2026-12-02 §58 flake, a harness bug, not a pipeline bug).
+    private readonly object requestsGate = new();
+    private readonly List<string> imageRequests = [];
+    public List<string> ImageRequests { get { lock (requestsGate) return [.. imageRequests]; } }
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
@@ -3434,7 +3481,7 @@ sealed class SrcsetFetcher : PageFetcher
     public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
     {
         check(uri);
-        ImageRequests.Add(uri.OriginalString);
+        lock (requestsGate) imageRequests.Add(uri.OriginalString);
         return Task.FromResult(new FetchedPage(uri, 200, "image/png", null, Png));
     }
 }
@@ -3446,6 +3493,14 @@ sealed class StorageFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<html><body>storage</body></html>")));
+}
+
+/// <summary>Serves a minimal real-HTML page for any URL, so the
+/// URL checks navigate (the document URL is the implicit base).</summary>
+sealed class UrlTestFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<html><body>url</body></html>")));
 }
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
