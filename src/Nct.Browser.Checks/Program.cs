@@ -172,6 +172,24 @@ fetcher.Release("https://e.test/e.png");
 await Task.Delay(200);
 Check(PageText(view) == "page F" && view.ImageCount == 0, "E's late image never reached the published page");
 
+// A new image added after the initial collection is discovered at the next
+// page task checkpoint, even when no JavaScript engine is installed.
+{
+    var lateFetcher = new FakeFetcher();
+    using var lateView = new BrowserPageView(new BrowserSession(new FakeParser(), lateFetcher), lateFetcher, networkGrant);
+    await lateView.NavigateAsync(new Uri("https://b.test/"));
+    var added = lateView.Document!.CreateElement("img");
+    lateView.Document.SetAttribute(added, "src", "https://e.test/e.png");
+    lateView.Document.Insert(lateView.Document.DocumentNode.Children[0], added);
+    var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    lateView.ContentChanged += () => { if (lateView.GetIntrinsicSize(added.Id) is not null) arrived.TrySetResult(); };
+    lateView.PumpScriptTasks();
+    await lateFetcher.Arrived("https://e.test/e.png").WaitAsync(TimeSpan.FromSeconds(10));
+    lateFetcher.Release("https://e.test/e.png");
+    await arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    Check(lateView.GetIntrinsicSize(added.Id) is not null, "late inserted image is discovered and decoded after a task checkpoint");
+}
+
 // ---- 4. Failure policy: a failed navigation keeps the last displayed page.
 var generationBefore = view.CurrentGeneration;
 Check(await ThrowsAsync<HttpRequestException>(view.NavigateAsync(new Uri("https://g.test/"))), "failed navigation surfaces its exception");
