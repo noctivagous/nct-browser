@@ -61,6 +61,61 @@ Create a row for each observed feature: **ID; captured evidence and artifact; ap
 - [ ] Run browser and engine checks, the reduced comparison suite, relevant first/second-flight and progressive-loading regressions, and selected WPT cases. Record exact commands, revisions, pass/fail/skip and artifacts. Verify the published rig build and reference Chrome match the recorded revisions.
 - [ ] Summarize implemented reusable capabilities, evidence-backed NCT/Chrome differences, unverified features, external blockers and next tasks. Repeat the live comparison after fixes, but do not call the site fully compatible based on one changing response or a screenshot.
 
+## Verified feature matrix — capture of 2026-12-02
+
+Capture record (section 1): 2026-12-02 ~02:46 CST, Windows rig.
+Browser `cca51b6`, layout engine `cc402c3`, Debug build, clean
+tree. Chrome for Testing 158.0.8127.88. Matched conditions:
+Chrome ran with NCT's user agent (`NctBrowser/0.1`) and a fresh
+signed-out profile; layout width 1084 in both (NCT viewport
+1084×768, Chrome emulated to 1084×900); both signed out, no
+consent interaction. Artifacts on the rig in
+`C:\dev\flight-evidence\slashdot\` (chrome-dom.html,
+chrome-capture.json, screenshots, nct-state.txt, nct-dom.txt,
+nct-fragments.txt) plus the app debug log for the same window.
+
+What each browser received: Chrome — final URL
+`https://slashdot.org/`, 1,275 elements, serialized DOM 223,601
+bytes, scroll height 9,203. NCT — same final URL, 1,241 elements
+in its DOM, 6,321 layout fragments, content height 10,334. All
+sampled story headlines from Chrome's DOM are present as text in
+NCT's layout (the one absent headline is an ad-network item).
+The +12% content height is an observed difference; the matrix
+rows below name candidate blockers, and no single cause is
+claimed. Raw served HTML (fetched separately, same UA): 34
+scripts, 3 style blocks, 3 external stylesheets, 21 imgs, 3
+forms, 23 articles, 2 tables, 4 svgs, 2 handlebars templates.
+
+| ID | Feature | Evidence (this capture) | NCT result | First causal blocker | Status |
+| --- | --- | --- | --- | --- | --- |
+| S01 | Navigation, redirects, base URL | Both browsers reached the canonical URL and rendered the story feed | Works | — | supported for tested case |
+| S02 | Article/list structure, headings, links | 23 articles, 24 h2 in raw HTML; headlines match in NCT text | Works | — | supported for tested case |
+| S03 | Attribute selectors `~= \|= ^= $= *=` | app.css + inline CSS use them ~20× (`[class^="icon-"]`, `[class*=" wide"]`, `[id^="div-gpt-ad-"]`, `[class$="tile-date"]`); NCT debug log records each rule skipped; a page script's querySelector threw the same error | Rules dropped in CSS and JS | Engine selector parser (`Selectors.cs`) implements only `[name]` and `[name=value]`; ParityChecks asserts `[class~=x]` is rejected | **missing** |
+| S03 | `@font-face` | app.css declares family `sdicon` ×2; NCT log: "at-rule skipped (not evaluated): @font-face" | Webfonts never load; icon-font glyphs (in ::before content, which NCT does generate) cannot render as designed | Engine stylesheet parser skips the at-rule; no font loading follows | **missing** |
+| S03 | `calc()` | app.css uses `calc(` ×10; no `calc(` occurrence anywhere in engine or browser C# | Declarations using it cannot resolve | No calc implementation in CSS value resolution | **missing** |
+| S03 | `@media` (width queries) | app.css ×44, all width-based (`min/max-width`) plus one `-webkit-min-device-pixel-ratio` | Width queries evaluate; the vendor DPR query does not match | — (vendor query is a Chrome-ism; at DSF 1 it would match there) | supported for tested case |
+| S03 | Linked sheets, order, `var(--…)`, `:first-child`, `:nth-child`, `:hover` rules | 3 external sheets fetched; NCT reports 6 author sheets; cascade includes custom properties and structural pseudo-classes | Works for the static reading state; `:hover` rules parse but no live interaction state is supplied (documented) | — | supported for tested case |
+| S04 | Floats, `position: fixed/absolute`, flex | classic.css floats ×86, fixed ×19; engine treats absolute/fixed as out-of-flow; flex used ×2 | Works | — | supported for tested case |
+| S04 | `::before`/`::after` generated content | app.css :before ×372, :after ×37; engine BoxGeneration creates pseudo boxes | Generated (glyph rendering limited by the `@font-face` row above) | — | supported for tested case |
+| S04 | CSS `transform` | Page CSS uses it ×129; no transform implementation in engine/browser C# (SVG transform attributes are handled, separately) | Declarations have no effect | No transform support in layout/paint | **missing** |
+| S04 | `linear-gradient`, `box-shadow` painting | Page CSS: gradients ×53, shadows ×122; no matching code in engine or painter | Backgrounds/shadows not painted | No gradient or shadow painting | **missing** |
+| S04 | Table non-row children | NCT layout log ×2: "A non-row child of a table is skipped in this slice." (`DocumentLayout.cs`: only row/row-group/column/column-group children are laid out) | That child is dropped from the table's layout (the poll's form-in-table construct is the likely candidate; exact child not isolated) | Engine table layout skips other child kinds | **missing** for that construct |
+| S05 | Scripts execute; DOM mutates | NCT ran the page's scripts (DOM version advanced through thousands of mutations); 33 script elements in NCT's DOM | Works, with the API exceptions below | — | supported for tested case |
+| S05 | `Element.getElementsByTagName` / `getElementsByClassName` | Page script 10 threw `n.getElementsByTagName is not a function`; no occurrence of either name in the bindings source | API absent on document and elements | Not implemented in DomBindings | **missing** |
+| S05 | `document.URL`, `document.location` | Scripts 22/24/25 threw on `document.URL`; script 29 on `document.location.href`. `window.location` exists (DomBindings) | Both document properties absent | Not implemented in DomBindings | **missing** |
+| S05 | Web Storage (`localStorage`) | Script 32 threw `ReferenceError: Can't find variable: localStorage`; no implementation | Absent | Not implemented | **missing** |
+| S05 | `async` / `defer` script semantics | Served page carries async (×5 in Chrome's post-JS DOM) and defer (×2); no defer/async handling in the script runner | Scripts run without those semantics | Not implemented in the browser's script execution | **missing** |
+| S05 | ES2022 private-name brand check (`#x in obj`) | Scripts 13 and 15 failed to parse in the bundled JavaScriptCore: "Bare private name can only be used as the left-hand side of an `in` expression" | Those scripts never run | JavaScriptCore build's grammar level (external dependency) | **missing** |
+| S05 | jQuery-dependent scripts | Scripts 11/12/16/20/31 threw `ReferenceError: Can't find variable: $` | Those scripts fail; which defining script failed first is not established — the parse and API rows above are the demonstrated defects in that chain | Not attributed | partial |
+| S05 | Images, incl. late insertion | NCT collected 17/17 imgs in its DOM, 0 diagnostics; raw-HTML delta vs Chrome's 24 is inert content (noscript, templates) and script-inserted ad images | Works | — | supported for tested case |
+| S02/S05 | Iframe subframes | 1 iframe in both DOMs (script-inserted ad); no subframe loading/rendering code in the browser | Element parsed; content not loaded | No browsing-context implementation | **missing** — not required for chosen scenario |
+| S03 | `@keyframes` / animations; transitions | NCT log: `@keyframes spin`, `@keyframes load8` and vendor forms skipped; page CSS has animation ×4, transition ×65 | No animation; transitions have no static effect | Parser skips keyframes; no animation engine | **missing** (motion only) |
+| S06 | Reading interaction (hit testing, scroll, back/forward) | Not exercised in this capture | — | — | unverified |
+| S07 | Poll controls and accessibility | Poll form, radios and labels are present in both DOMs (3 forms, 32 inputs); interaction tested only against local fixtures by design | — | — | unverified |
+| S08 | Discussion reading | Not captured in this run | — | — | unverified |
+| S09 | Security/third parties | Same-origin fetch rule, private-network and CORS state are as documented in `docs/page-network-access.md`; the ad/analytics scripts' failures above are API gaps, not policy blocks | — | — | supported for tested case |
+| S10 | Long-page work | Publication at document+styles, then images in ~250ms; scripts stage completed at ~7.8s elapsed (third-party latency, recorded not attributed) | Works | — | supported for tested case |
+
 ## References
 
 - [Slashdot homepage](https://slashdot.org/) — live content changes.

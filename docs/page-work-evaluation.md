@@ -112,12 +112,21 @@ further integration work:
    bound of 8 with no rejections.
 
 The performance conclusions above are unchanged. One point
-from the same review stands as open work, not a measurement
-gap: **content inserted after the post-script pass (e.g. from
-a `DOMContentLoaded` handler) is never collected** — there is
-no collection trigger for late insertions. That is unfinished
-product behavior, recorded in the fixture notes below and
-still open after this addendum.
+from the same review stood as open work, not a measurement
+gap: content inserted after the post-script pass was never
+collected, because no collection trigger existed for late
+insertions. **Reconciled 2026-12-02 at `cca51b6`:** a parallel
+change (see the follow-up note at the top of this document)
+added checkpoint-based discovery — after lifecycle events and
+after each script-task pump, a changed document version
+starts a new image pass. Verified on the rig at that
+revision: a `DOMContentLoaded`-inserted image is fetched and
+decoded, a non-JS insertion is discovered at the next task
+checkpoint, and a replaced page never receives the old page's
+late image (full Checks green). What remains open, per that
+follow-up: changing the `src` of an already-collected image
+is not yet handled, and insertion coverage is checkpoint-based
+rather than mutation-driven.
 
 **Contended multi-view benchmark** (Checks §49, added with
 the fixes; two runs, rig, 2026-12-02). One view collecting 12
