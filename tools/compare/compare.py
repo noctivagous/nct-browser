@@ -105,10 +105,21 @@ WALK_JS = r"""
   const elements = [];
   for (const el of document.querySelectorAll('*')) {
     const r = el.getBoundingClientRect();
+    // Content of a closed <details> beyond its first summary:
+    // Chrome retains layout for it (the rect API still reports
+    // positions) but does not render it; our engine generates no
+    // box at all (GEOMETRY-CONTRACT class 3, expected absent).
+    let detailsHidden = false;
+    for (let a = el.parentElement; a; a = a.parentElement) {
+      if (a.tagName === 'DETAILS' && !a.hasAttribute('open')) {
+        const summary = a.querySelector(':scope > summary');
+        if (!summary || !summary.contains(el)) { detailsHidden = true; break; }
+      }
+    }
     elements.push({
       path: pathOf(el), tag: el.tagName.toLowerCase(),
       x: r.x + window.scrollX, y: r.y + window.scrollY, w: r.width, h: r.height,
-      display: getComputedStyle(el).display
+      display: getComputedStyle(el).display, detailsHidden
     });
   }
   return { url: location.href, title: document.title,
@@ -254,7 +265,7 @@ def main():
             (matched if max(abs(d) for d in delta) <= args.tolerance else mismatched).append(row)
         elif c is not None:
             row = {"path": path, "chrome": [c["x"], c["y"], c["w"], c["h"]]}
-            (expected_absent if is_svg_internal(path) else chrome_only).append(row)
+            (expected_absent if is_svg_internal(path) or c.get("detailsHidden") else chrome_only).append(row)
         else:
             nct_only.append({"path": path, "nct": [n["x"], n["y"], n["w"], n["h"]]})
 
@@ -266,7 +277,7 @@ def main():
     print(f"in chrome, no NCT box: {len(chrome_only)}")
     for row in chrome_only:
         print(f"  {row['path']}  chrome {row['chrome']}")
-    print(f"expected absent (SVG internals, geometry contract class 2): {len(expected_absent)}")
+    print(f"expected absent (no box by design: SVG internals class 2, closed-details content class 3): {len(expected_absent)}")
     for row in expected_absent:
         print(f"  {row['path']}  chrome {row['chrome']}")
     print(f"NCT box, not in chrome: {len(nct_only)}")

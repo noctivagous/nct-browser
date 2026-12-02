@@ -125,11 +125,26 @@ Required behaviour:
   service names them; a screen reader gains nothing from raw path
   nodes.
 
+## Class 3 — not-rendered content: no box, by design
+
+The content of a closed `<details>` beyond its first `<summary>`
+generates no box: box generation skips it, exactly as it skips a
+`display: none` subtree. Chrome differs in mechanism — it retains
+a layout for the hidden content (its rect APIs report positions
+for it, below the collapsed details box) while not rendering it.
+We do not retain that layout: the elements have no fragment, and
+script geometry queries for them answer as for any boxless
+element. The comparison harness classifies Chrome's retained
+rects for such content as expected-absent. If find-in-page or a
+similar surface ever needs positions for hidden details content,
+that is a named future slice, not a silent behaviour change.
+
 ## The general rule
 
 Every element a page can observe falls in exactly one class:
 emitted (a layout fragment exists), Class 1 (a CSS box the engine
-must emit — absence is a bug with a named slice), or Class 2
+must emit — absence is a bug with a named slice), Class 2
 (geometry owned by a non-layout layer, with a defined interim
-answer). A surface that meets an element it cannot classify raises
-a diagnostic rather than improvising a zero.
+answer), or Class 3 (not rendered: no box, by design). A surface
+that meets an element it cannot classify raises a diagnostic
+rather than improvising a zero.

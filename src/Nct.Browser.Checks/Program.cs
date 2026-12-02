@@ -1915,6 +1915,92 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("Browser gauge checks skipped (JavaScriptCore or lexbor unavailable)");
 
+// ---- 41. Details/summary, dialog, datalist: disclosure state and
+// activation, the scoped dialog, and the suggestion popup.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    const string ddPage = """
+        <details id="d1"><summary id="s1">More</summary><p id="d1body">Hidden text</p></details>
+        <details id="d2" open><summary id="s2">Shown</summary><p id="d2body">Visible text</p></details>
+        <dialog id="dlg"><p>Dialog body</p></dialog>
+        <input id="inp" list="dl">
+        <datalist id="dl"><option value="apple"></option><option value="apricot"></option><option value="banana"></option></datalist>
+        """;
+    using var dView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await dView.LoadBytesAsync(Encoding.UTF8.GetBytes(ddPage));
+    await dView.RunScriptsAsync();
+    dView.Relayout(800, 600);
+    BrowserDocument.Node DNode(string id) => dView.Document!.Descendants(dView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+    bool HasFragment(string id) => dView.Layout!.Fragments.Any(f => f.SourceNodeId == DNode(id).Id);
+    Check(!HasFragment("d1body") && HasFragment("s1"), "disclosure: a closed details renders only its summary");
+    Check(HasFragment("d2body"), "disclosure: an open details renders its content");
+    Check(!HasFragment("dlg"), "dialog: a closed dialog renders nothing");
+    Check(!HasFragment("dl"), "datalist: the datalist itself renders nothing");
+    // Pointer activation: click the summary, the details opens, a
+    // toggle event fires, and the summary holds the focus.
+    dView.Evaluate("window.__toggles = 0; document.getElementById('d1').addEventListener('toggle', () => window.__toggles++)");
+    var s1Box = dView.Layout!.Fragments.First(f => f.SourceNodeId == DNode("s1").Id).BorderBox;
+    dView.DispatchClick(s1Box.X + s1Box.Width / 2, s1Box.Y + s1Box.Height / 2);
+    Check(dView.Evaluate("document.getElementById('d1').hasAttribute('open')") as bool? == true
+        && Convert.ToInt32(dView.Evaluate("window.__toggles")) == 1,
+        "disclosure: clicking the summary opens the details and fires toggle");
+    Check(dView.Evaluate("document.activeElement.id") as string == "s1", "disclosure: the summary takes focus on activation");
+    dView.Relayout(800, 600);
+    Check(HasFragment("d1body"), "disclosure: the opened content lays out");
+    // Keyboard activation closes it again.
+    Check(dView.SendKey("Enter"), "disclosure: Enter activates the focused summary");
+    Check(dView.Evaluate("document.getElementById('d1').hasAttribute('open')") as bool? == false
+        && Convert.ToInt32(dView.Evaluate("window.__toggles")) == 2,
+        "disclosure: the keyboard toggle closed the details and fired toggle again");
+    // A prevented click does not toggle.
+    dView.Evaluate("document.getElementById('s2').addEventListener('click', e => e.preventDefault())");
+    var s2Box = dView.Layout!.Fragments.First(f => f.SourceNodeId == DNode("s2").Id).BorderBox;
+    dView.DispatchClick(s2Box.X + s2Box.Width / 2, s2Box.Y + s2Box.Height / 2);
+    Check(dView.Evaluate("document.getElementById('d2').hasAttribute('open')") as bool? == true,
+        "disclosure: a prevented summary click leaves the state alone");
+    // The open IDL property reflects the attribute both ways.
+    dView.Evaluate("document.getElementById('d1').open = true");
+    Check(dView.Evaluate("document.getElementById('d1').hasAttribute('open')") as bool? == true
+        && dView.Evaluate("document.getElementById('d1').open") as bool? == true,
+        "disclosure: the open property sets and reads the state");
+    // Dialog: show renders, close fires close and keeps returnValue.
+    dView.Evaluate("window.__closed = 0; document.getElementById('dlg').addEventListener('close', () => window.__closed++)");
+    dView.Evaluate("document.getElementById('dlg').show()");
+    dView.Relayout(800, 600);
+    Check(HasFragment("dlg"), "dialog: show() renders the dialog");
+    dView.Evaluate("document.getElementById('dlg').close('yes')");
+    Check(Convert.ToInt32(dView.Evaluate("window.__closed")) == 1
+        && dView.Evaluate("document.getElementById('dlg').returnValue") as string == "yes"
+        && dView.Evaluate("document.getElementById('dlg').open") as bool? == false,
+        "dialog: close(result) fires close and stores the return value");
+    dView.Relayout(800, 600);
+    Check(!HasFragment("dlg"), "dialog: a closed dialog vanishes again");
+    dView.Evaluate("document.getElementById('dlg').showModal()");
+    Check(dView.Evaluate("document.getElementById('dlg').open") as bool? == true,
+        "dialog: showModal opens the dialog (modality itself is not implemented in this slice)");
+    dView.Evaluate("document.getElementById('dlg').close()");
+    // Datalist: click opens the suggestions, keys choose, typing
+    // filters.
+    var inpBox = dView.GetControls().First(c => c.NodeId == DNode("inp").Id).Box!.Value;
+    dView.DispatchClick(inpBox.X + inpBox.Width / 2, inpBox.Y + inpBox.Height / 2);
+    var popup = dView.GetPopup();
+    Check(popup is not null && popup.Form == "suggestions" && string.Join(",", popup.Options) == "apple,apricot,banana",
+        $"datalist: clicking the input opens all suggestions (got: {(popup is null ? "none" : string.Join(",", popup.Options))})");
+    dView.Evaluate("window.__changes = 0; document.getElementById('inp').addEventListener('change', () => window.__changes++)");
+    dView.SendKey("ArrowDown");
+    dView.SendKey("Enter");
+    Check(dView.Evaluate("document.getElementById('inp').value") as string == "apricot"
+        && Convert.ToInt32(dView.Evaluate("window.__changes")) == 1,
+        "datalist: choosing a suggestion sets the value and fires change");
+    dView.Evaluate("document.getElementById('inp').value = ''");
+    dView.InsertText("ban");
+    var filtered = dView.GetPopup();
+    Check(filtered is not null && string.Join(",", filtered.Options) == "banana",
+        $"datalist: typing filters the suggestions (got: {(filtered is null ? "none" : string.Join(",", filtered.Options))})");
+    Console.WriteLine("Browser disclosure/dialog/datalist checks passed");
+}
+else Console.WriteLine("Browser disclosure/dialog/datalist checks skipped (JavaScriptCore or lexbor unavailable)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

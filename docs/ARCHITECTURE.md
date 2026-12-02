@@ -369,6 +369,35 @@ Controls are built on one host contract, not per-widget paths:
   a mixed container is a real collapsible space (box generation
   used to drop every such node when any block sibling existed,
   joining the elements), and the gauges' baseline rule above.
+- **Details, dialog, datalist.** A closed `<details>` generates
+  boxes only for its first `<summary>` element child (box
+  generation, re-run per layout, so the `open` attribute is the
+  whole state); geometry for the hidden content is class 3 in the
+  geometry contract — Chrome retains layout rects for it, we
+  generate no box. Activating the summary (pointer, or Enter /
+  Space while it holds focus) focuses it, fires its click, and
+  unless the click was prevented flips `open` and fires `toggle`
+  on the details; a summary holds keyboard focus through a
+  non-control focus slot beside the control one, and
+  `document.activeElement` sees it. `details.open` reflects the
+  attribute. Two things Chrome does are not done: the synthetic
+  "Details" summary for a summary-less details (a closed one
+  renders empty here), and `toggle` for script-driven `open`
+  changes (it fires on activation; the property setter and
+  `setAttribute` do not fire it). The disclosure marker is not
+  painted. A `<dialog>` is hidden unless `open` (UA rule) and then
+  renders as an ordinary in-flow block; `show()`, `showModal()`,
+  `close(result)`, `open` and `returnValue` work, and `close`
+  fires `close`. **Modality is not implemented**: `showModal`
+  behaves exactly like `show` — no top layer, no inert
+  background, no `::backdrop`, no Esc-to-cancel, no focus
+  trapping, and Chrome's out-of-flow centred placement of an open
+  dialog is not modelled. A `<datalist>` never renders (UA
+  `display: none`); an input naming one with its `list` attribute
+  gets the suggestion popup on the existing popup infrastructure
+  — options filtered live against the input's text
+  (case-insensitive substring), opening on click or on typing,
+  choosing one sets the value and fires input/change.
 - **Labels.** `<label>` association lives in `LabelAssociation`
   (Core, shared by the host and the script bindings): the labeled
   control is the `for` target when present (an unresolvable `for`

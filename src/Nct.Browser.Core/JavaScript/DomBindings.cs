@@ -36,6 +36,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, BrowserDocument.Node> seenNodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> classLists = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, List<IntPtr>>> listeners = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
     private IntPtr eventClass;
     private readonly List<IntPtr> allocations = [];
@@ -137,6 +138,13 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callReportValidity = CallReportValidity;
     private static readonly CallAsFunctionCallback callSetCustomValidity = CallSetCustomValidity;
     private static readonly CallAsFunctionCallback callRequestSubmit = CallRequestSubmit;
+    private static readonly GetPropertyCallback getOpen = GetOpen;
+    private static readonly SetPropertyCallback setOpen = SetOpen;
+    private static readonly GetPropertyCallback getReturnValue = GetReturnValue;
+    private static readonly SetPropertyCallback setReturnValue = SetReturnValue;
+    private static readonly CallAsFunctionCallback callDialogShow = CallDialogShow;
+    private static readonly CallAsFunctionCallback callDialogShowModal = CallDialogShowModal;
+    private static readonly CallAsFunctionCallback callDialogClose = CallDialogClose;
     private static readonly GetPropertyCallback getSelectedIndex = GetSelectedIndex;
     private static readonly GetPropertyCallback getGaugeMax = GetGaugeMax;
     private static readonly SetPropertyCallback setGaugeMax = SetGaugeMax;
@@ -1106,6 +1114,8 @@ internal sealed class DomBindings : IDisposable
         ("high", getGaugeHigh, setGaugeHigh, 0),
         ("optimum", getGaugeOptimum, setGaugeOptimum, 0),
         ("position", getGaugePosition, null, 0),
+        ("open", getOpen, setOpen, 0),
+        ("returnValue", getReturnValue, setReturnValue, 0),
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
         ("style", getStyle, null, 2)
@@ -1132,6 +1142,9 @@ internal sealed class DomBindings : IDisposable
         ("reportValidity", callReportValidity, 0),
         ("setCustomValidity", callSetCustomValidity, 0),
         ("requestSubmit", callRequestSubmit, 0),
+        ("show", callDialogShow, 0),
+        ("showModal", callDialogShowModal, 0),
+        ("close", callDialogClose, 0),
         ("setSelectionRange", callSetSelectionRange, 0),
         ("submit", callSubmitFormElement, 0),
         ("select", callSelect, 0)
@@ -1441,6 +1454,89 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target is not null && target.Node.Kind == BrowserNodeKind.Element && target.Node.Name.Equals("form", StringComparison.OrdinalIgnoreCase))
             target.Bindings.controls?.RequestSubmit(target.Node.Id);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    // ---- details and dialog: the open attribute as an IDL
+    // property, and the dialog's show/showModal/close ----
+
+    private static bool IsDetailsOrDialog(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } name
+        && (name.Equals("details", StringComparison.OrdinalIgnoreCase) || name.Equals("dialog", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsDialog(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } name && name.Equals("dialog", StringComparison.OrdinalIgnoreCase);
+
+    private static IntPtr GetOpen(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsDetailsOrDialog(target.Node)) return JSValueMakeUndefined(ctx);
+        return JSValueMakeBoolean(ctx, target.Node.GetAttribute("open") is not null);
+    }
+
+    private static bool SetOpen(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsDetailsOrDialog(target.Node)) return false;
+        var on = JSValueToBoolean(ctx, value);
+        return Guard(ctx, ref exception, () =>
+        {
+            if (on) target.Bindings.document.SetAttribute(target.Node, "open", "");
+            else target.Bindings.document.RemoveAttribute(target.Node, "open");
+        });
+    }
+
+    private static IntPtr GetReturnValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsDialog(target.Node)) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, target.Bindings.dialogReturnValues.TryGetValue(target.Node.Id, out var value) ? value : "");
+    }
+
+    private static bool SetReturnValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsDialog(target.Node)) return false;
+        var text = ToManagedString(ctx, value);
+        return Guard(ctx, ref exception, () => target.Bindings.dialogReturnValues[target.Node.Id] = text);
+    }
+
+    private static IntPtr CallDialogShow(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && IsDialog(target.Node) && target.Node.GetAttribute("open") is null)
+            target.Bindings.document.SetAttribute(target.Node, "open", "");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallDialogShowModal(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        // Modality is NOT implemented in this slice: showModal
+        // renders the dialog open, exactly like show() — no top
+        // layer, no inert background, no backdrop, no Esc cancel.
+        // The gap is recorded in the architecture doc.
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && IsDialog(target.Node) && target.Node.GetAttribute("open") is null)
+            target.Bindings.document.SetAttribute(target.Node, "open", "");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallDialogClose(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && IsDialog(target.Node) && target.Node.GetAttribute("open") is not null)
+        {
+            if (count >= 1) target.Bindings.dialogReturnValues[target.Node.Id] = ToManagedString(ctx, ReadArg(arguments, 0));
+            target.Bindings.document.RemoveAttribute(target.Node, "open");
+            target.Bindings.DispatchEvent(target.Node, "close");
+        }
         return JSValueMakeUndefined(ctx);
     }
 

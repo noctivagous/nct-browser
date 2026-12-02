@@ -54,12 +54,15 @@ refuses to compare (exit 2). Only then does it diff the boxes.
 - **in chrome, no NCT box** — an element Chrome renders that we do not:
   a missing feature (script not run, element not laid out), not a
   mis-measurement.
-- **expected absent** — elements inside an `<svg>` subtree. Per
-  `docs/GEOMETRY-CONTRACT.md` (class 2) SVG internals have no layout
-  box by design; they are reported in their own bucket and do not
-  fail the run. Table rows and row groups are NOT in this class:
-  they are class 1 (real CSS boxes the engine must emit), so they
-  keep failing as chrome-only until the emission slice lands.
+- **expected absent** — elements with no layout box by design, per
+  `docs/GEOMETRY-CONTRACT.md`: class 2 (elements inside an `<svg>`
+  subtree) and class 3 (content of a closed `<details>` beyond its
+  first summary — Chrome retains layout rects for it but does not
+  render it; we generate no box). They are reported in their own
+  bucket and do not fail the run. Table rows and row groups are NOT
+  in this class: they are class 1 (real CSS boxes the engine must
+  emit), so they keep failing as chrome-only until the emission
+  slice lands.
 - **NCT box, not in chrome** — we produced a box Chrome does not have.
 
 ## Conformance suite

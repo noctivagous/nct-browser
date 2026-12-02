@@ -99,6 +99,12 @@ public sealed class PageContext : IDisposable
     /// per-page state: navigation replaces it with the new page's (none).</summary>
     internal string? FocusedControlId { get; set; }
 
+    /// <summary>Keyboard focus held by a non-control element — in
+    /// this slice, a &lt;summary&gt;. Control focus
+    /// (FocusedControlId) wins wherever both could apply; the two
+    /// are kept mutually exclusive by the focus setters.</summary>
+    internal string? FocusedElementId { get; set; }
+
     /// <summary>The element under the pointer and the element being
     /// pressed, if any: the hover/active halves of the interaction
     /// state dynamic pseudo-classes match against. Set by the view's

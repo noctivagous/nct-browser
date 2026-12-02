@@ -966,6 +966,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         state.Value = state.Value[..lo] + text + state.Value[hi..];
         state.Caret = state.SelectionAnchor = lo + text.Length;
         DispatchControlEvent(context, id, "input");
+        // Typing in a datalist-bound input opens its suggestions
+        // (or leaves the open popup to re-filter itself, which it
+        // does — its options are computed live).
+        if (state.Kind == ControlKind.TextInput && context.Popup is null && PopupFormOf(context, state) == "suggestions")
+            OpenPopup(context, state);
         return true;
     }
 
@@ -976,6 +981,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public bool SendKey(string key)
     {
         var context = current;
+        // A focused summary activates by keyboard like a button.
+        if (context?.FocusedElementId is { } elementId && context.Document is { } keyDocument
+            && keyDocument.Descendants(keyDocument.DocumentNode).FirstOrDefault(n => n.Id == elementId) is { } focusedElement
+            && IsSummary(focusedElement))
+        {
+            if (key is "Enter" or " ") return ActivateSummary(context, focusedElement);
+            return false;
+        }
         if (context?.FocusedControlId is not { } id || !context.Controls.TryGetValue(id, out var state)) return false;
         if (state.ComposingText is not null)
         {
@@ -1990,13 +2003,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             state.Caret = Math.Clamp(caret, 0, state.Value.Length);
         }
 
-        public string? FocusedControlId => context.FocusedControlId;
+        public string? FocusedControlId => context.FocusedControlId ?? context.FocusedElementId;
 
         public void FocusControl(string nodeId)
         {
             if (context.Controls.TryGetValue(nodeId, out var state) && !state.Disabled && state.Kind != ControlKind.Hidden
                 && state.Kind is not (ControlKind.Progress or ControlKind.Meter))
+            {
                 context.FocusedControlId = nodeId;
+                context.FocusedElementId = null;
+            }
+            else if (NodeOf(context, nodeId) is { } node && IsSummary(node))
+            {
+                // A summary is focusable without being a control.
+                context.FocusedElementId = nodeId;
+                context.FocusedControlId = null;
+            }
         }
     }
 
@@ -2151,7 +2173,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (state.Kind == ControlKind.Color) return "palette";
         if (state.Kind == ControlKind.TextInput && NodeOf(context, state.NodeId) is { } node)
         {
-            return (node.GetAttribute("type") ?? "text").ToLowerInvariant() switch
+            string form = (node.GetAttribute("type") ?? "text").ToLowerInvariant() switch
             {
                 "date" or "datetime-local" => "calendar",
                 "week" => "week",
@@ -2159,8 +2181,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 "time" => "time",
                 _ => "",
             };
+            // A text input bound to a datalist gets the suggestion
+            // popup on the same infrastructure.
+            if (form.Length == 0 && DatalistOptions(context, node).Count > 0) return "suggestions";
+            return form;
         }
         return "";
+    }
+
+    /// <summary>The effective values of the options of the datalist
+    /// an input names with its list attribute (empty when the
+    /// attribute is absent or names no datalist).</summary>
+    private static IReadOnlyList<string> DatalistOptions(PageContext context, BrowserDocument.Node input)
+    {
+        if (input.GetAttribute("list") is not { } listId || context.Document is not { } document) return [];
+        var datalist = document.Descendants(document.DocumentNode).FirstOrDefault(n =>
+            n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "datalist", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(n.GetAttribute("id"), listId, StringComparison.Ordinal));
+        if (datalist is null) return [];
+        return SelectOptions(document, datalist).Select(o => o.Value).ToArray();
     }
 
     private void OpenPopup(PageContext context, ControlState state)
@@ -2211,6 +2250,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         if (popup.Form == "palette") return ColorPalette.Basic16;
         if (popup.Form == "time") return TimeOptions;
+        if (popup.Form == "suggestions" && NodeOf(context, popup.NodeId) is { } inputNode)
+        {
+            // Chrome filters the suggestions against the input's
+            // current text (a case-insensitive substring match);
+            // the list is computed live, so typing re-filters it.
+            string typed = context.Controls.TryGetValue(popup.NodeId, out var inputState) ? inputState.Value : "";
+            return DatalistOptions(context, inputNode)
+                .Where(v => typed.Length == 0 || v.Contains(typed, StringComparison.OrdinalIgnoreCase)).ToArray();
+        }
         if (popup.Form == "list" && NodeOf(context, popup.NodeId) is { } node && context.Document is { } document)
             return SelectOptions(document, node).Select(o => o.Label).ToArray();
         return [];
@@ -2257,6 +2305,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             state.Value = TimeOptions[index];
             DispatchControlEvent(context, popup.NodeId, "input");
             DispatchControlEvent(context, popup.NodeId, "change");
+        }
+        else if (popup.Form == "suggestions")
+        {
+            var options = PopupOptions(context, popup);
+            if (index >= 0 && index < options.Count && options[index] != state.Value)
+            {
+                state.Value = options[index];
+                state.Caret = state.SelectionAnchor = state.Value.Length;
+                DispatchControlEvent(context, popup.NodeId, "input");
+                DispatchControlEvent(context, popup.NodeId, "change");
+            }
         }
     }
 
@@ -2437,6 +2496,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // a click of its own (the HTML label activation behaviour).
         // Clicking the control itself never comes through here, so
         // activation is never duplicated.
+        if (EnclosingSummary(node) is { } summary && !InteractiveBetween(node, summary))
+            return ActivateSummary(context, summary);
         if (LabelAssociation.EnclosingLabel(node) is { } label
             && !InteractiveBetween(node, label)
             && LabelAssociation.LabeledControl(document, label) is { } target
@@ -2449,7 +2510,42 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return false;
         }
         context.FocusedControlId = null;
+        context.FocusedElementId = null;
         return context.JsEngine is { } engine && engine.DispatchClick(node);
+    }
+
+    private static bool IsSummary(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && string.Equals(node.Name, "summary", StringComparison.OrdinalIgnoreCase)
+        && node.Parent is { } parent && string.Equals(parent.Name, "details", StringComparison.OrdinalIgnoreCase);
+
+    private static BrowserDocument.Node? EnclosingSummary(BrowserDocument.Node node)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+            if (IsSummary(current)) return current;
+        return null;
+    }
+
+    /// <summary>A summary's activation, shared by the pointer and
+    /// the keyboard: the summary takes focus, its click fires, and
+    /// unless the click was prevented the details' open attribute
+    /// flips and a toggle event fires on the details. The attribute
+    /// is the whole state — box generation re-runs per layout, so
+    /// the content appears or vanishes on the next relayout.
+    /// (Chrome additionally queues toggle for script-driven open
+    /// changes; here it fires on activation only.)</summary>
+    private bool ActivateSummary(PageContext context, BrowserDocument.Node summary)
+    {
+        var details = summary.Parent!;
+        context.FocusedControlId = null;
+        context.FocusedElementId = summary.Id;
+        bool prevented = context.JsEngine is { } engine && engine.DispatchClick(summary);
+        if (!prevented && context.Document is { } document)
+        {
+            if (details.GetAttribute("open") is not null) document.RemoveAttribute(details, "open");
+            else document.SetAttribute(details, "open", "");
+            DispatchControlEvent(context, details.Id, "toggle");
+        }
+        return true;
     }
 
     /// <summary>Interactive content between the click target and its
@@ -2478,7 +2574,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         // The gauge elements take the click but never the focus.
         if (state.Kind is not (ControlKind.Progress or ControlKind.Meter))
+        {
             context.FocusedControlId = node.Id;
+            context.FocusedElementId = null;
+        }
         bool activated = false;
         switch (state.Kind)
         {
