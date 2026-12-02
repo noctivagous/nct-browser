@@ -148,6 +148,12 @@ launched with no grant variable set loads the external script
 
 ## Script fetch: the same-origin subset (applied 2026-12-01)
 
+*This section records the subset as first applied. It was replaced
+the same day by the CORS slice — see "Update (2026-12-01): CORS
+for script fetch" at the end of this document. The origin-check
+and cookie-audit findings below describe the subset's behaviour,
+not the current one.*
+
 Script-facing `fetch()` is now restricted to the page's own origin.
 `PageOrigin` establishes an explicit origin — scheme, normalized
 host, effective port — from the page's final URL, and the fetch
@@ -203,6 +209,11 @@ What remains incomplete about cookies, unchanged by this slice:
   own matching.
 
 ## Remaining gaps (unchanged by this slice)
+
+*The sending gap described in this section was closed for the
+checked transport by the private-network gate — see "Update
+(2026-12-01): the private-network gate" at the end of this
+document. Top-level navigation remains exempt, as recorded there.*
 
 The fetch subset protects response READING across origins. It does
 not stop a page from SENDING requests elsewhere: cross-origin
