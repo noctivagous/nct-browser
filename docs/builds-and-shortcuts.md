@@ -15,6 +15,20 @@ The shortcut is unchanged if a build or verification fails. Already-open
 windows keep running their existing binaries; reopen the shortcut to use the
 new version. Existing snapshots are retained.
 
+## All-in-one: rebuild if stale, then launch
+
+`powershell -File tools\launch-debug.ps1` (from the checkout) is the
+one command for "run the current Debug build": if both trees are
+clean it fast-forward pulls the checkout and its engine submodule
+first (a dirty tree is never pulled or discarded — the pull is
+skipped and the build carries `dirty=true`; `-NoPull` skips the pull
+entirely), rebuilds via `refresh-shortcuts.ps1` only when the Debug
+shortcut's embedded provenance does not name the checkout's browser
+and engine HEADs with `dirty=false`, then launches the shortcut —
+stopping a running older binary, and leaving an already-running
+current build alone. The running process's path is verified against
+the shortcut target. Release is never touched.
+
 The script builds the checkout it lives in, including uncommitted changes; it
 does not commit or copy changes to `C:\dev\nct-browser`. It checks that the
 source revisions and git status did not change during the build. A `dirty=true`
