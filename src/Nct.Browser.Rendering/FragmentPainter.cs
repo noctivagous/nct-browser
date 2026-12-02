@@ -52,6 +52,10 @@ public static class FragmentPainter
             var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
             if (fragment.Text is null)
             {
+                // Outer shadows paint below the element's own
+                // background; inset shadows above it (both below the
+                // border and content).
+                BoxShadow.PaintOuter(canvas, skRect, style);
                 if (ParseColor(style?.Get("background-color")) is { } bg && bg.Alpha > 0)
                 {
                     fill.Color = bg;
@@ -61,6 +65,7 @@ public static class FragmentPainter
                 // the border and content (CSS 2.1 painting order);
                 // only linear gradients are supported in this slice.
                 GradientBackground.TryPaint(canvas, skRect, style?.Get("background-image"));
+                BoxShadow.PaintInset(canvas, skRect, style);
                 double borderWidth = BorderWidth(style);
                 if (fragment.SourceNodeId is { } imageNodeId && images?.Invoke(imageNodeId) is { } image)
                 {

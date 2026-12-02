@@ -2997,6 +2997,50 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - gradient checks not run");
 
+// ---- 61. box-shadow painting (Slashdot task): outer shadows below
+// the background and masked out of the border box, spread, blur,
+// inset shadows above the background, and `none`. Verified by
+// sampling painted pixels around known boxes.
+if (LexborHtmlParser.IsAvailable)
+{
+    var shadowPage = """
+        <html><head><style>
+        div { width: 100px; height: 100px; margin-bottom: 40px; background-color: rgb(255,255,255); }
+        #s1 { box-shadow: 10px 10px 0 0 rgb(0,0,0); }
+        #s2 { box-shadow: 0 0 0 10px rgb(0,0,255); }
+        #s3 { box-shadow: inset 0 0 0 10px rgb(255,0,0); }
+        #s4 { box-shadow: 0 0 12px 0 rgb(0,0,0); }
+        #s5 { box-shadow: none; }
+        </style></head><body>
+        <div id="s1"></div><div id="s2"></div><div id="s3"></div><div id="s4"></div><div id="s5"></div>
+        </body></html>
+        """;
+    var shadowFetch = new StorageFetcher();
+    using var shView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), shadowFetch), shadowFetch, networkGrant);
+    await shView.LoadBytesAsync(Encoding.UTF8.GetBytes(shadowPage));
+    shView.Relayout(800, 800);
+    using var shSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 800));
+    shView.Paint(shSurface.Canvas, 800);
+    shSurface.Canvas.Flush();
+    using var shSnapshot = shSurface.Snapshot();
+    using var shBitmap = SkiaSharp.SKBitmap.FromImage(shSnapshot);
+    SkiaSharp.SKColor SPx(string id, double dx, double dy)
+    {
+        var node = shView.Document!.Descendants(shView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = shView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return shBitmap.GetPixel((int)(box.X + dx), (int)(box.Y + dy));
+    }
+    bool SNear(SkiaSharp.SKColor px, int r, int g, int b) => Math.Abs(px.Red - r) <= 10 && Math.Abs(px.Green - g) <= 10 && Math.Abs(px.Blue - b) <= 10;
+    Check(SNear(SPx("s1", 105, 105), 0, 0, 0) && SNear(SPx("s1", 50, 50), 255, 255, 255) && SNear(SPx("s1", 116, 116), 255, 255, 255), "shadow: an offset outer shadow paints outside the box, is masked inside it, and ends at its shape");
+    Check(SNear(SPx("s2", -5, 50), 0, 0, 255) && SNear(SPx("s2", 105, 50), 0, 0, 255), "shadow: spread expands the shadow shape on every side");
+    Check(SNear(SPx("s3", 5, 50), 255, 0, 0) && SNear(SPx("s3", 50, 50), 255, 255, 255), "shadow: an inset shadow bands the inside edge and leaves the center");
+    var blurred = SPx("s4", -6, 50);
+    Check(Math.Abs(blurred.Red - blurred.Green) <= 12 && Math.Abs(blurred.Green - blurred.Blue) <= 12 && blurred.Red is > 40 and < 215 && SNear(SPx("s4", 50, 50), 255, 255, 255), "shadow: blur softens the shadow's edge (gray outside, masked inside)");
+    Check(SNear(SPx("s5", 105, 50), 255, 255, 255) && SNear(SPx("s5", 50, 105), 255, 255, 255), "shadow: box-shadow none paints nothing");
+    Console.WriteLine("Browser box-shadow checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - box-shadow checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
