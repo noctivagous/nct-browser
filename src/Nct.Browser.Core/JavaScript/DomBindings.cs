@@ -59,6 +59,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callGetAttribute = CallGetAttribute;
     private static readonly CallAsFunctionCallback callGetBBox = CallGetBBox;
     private static readonly CallAsFunctionCallback callSetAttribute = CallSetAttribute;
+    private static readonly CallAsFunctionCallback callRemoveAttribute = CallRemoveAttribute;
+    private static readonly CallAsFunctionCallback callHasAttribute = CallHasAttribute;
     private static readonly CallAsFunctionCallback callAppendChild = CallAppendChild;
     private static readonly CallAsFunctionCallback callRemove = CallRemove;
     private static readonly GetPropertyCallback getDocumentElement = GetDocumentElement;
@@ -1097,6 +1099,8 @@ internal sealed class DomBindings : IDisposable
         ("getAttribute", callGetAttribute, 0),
         ("getBBox", callGetBBox, 0),
         ("setAttribute", callSetAttribute, 0),
+        ("removeAttribute", callRemoveAttribute, 0),
+        ("hasAttribute", callHasAttribute, 0),
         ("appendChild", callAppendChild, 0),
         ("remove", callRemove, 0),
         ("querySelector", callQuerySelector, 0),
@@ -1692,6 +1696,24 @@ internal sealed class DomBindings : IDisposable
             Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node,
                 ToManagedString(ctx, ReadArg(arguments, 0)), ToManagedString(ctx, ReadArg(arguments, 1))));
         return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRemoveAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && count >= 1)
+            Guard(ctx, ref exception, () => target.Bindings.document.RemoveAttribute(target.Node,
+                ToManagedString(ctx, ReadArg(arguments, 0))));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallHasAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, target.Node.GetAttribute(ToManagedString(ctx, ReadArg(arguments, 0))) is not null);
     }
 
     private static IntPtr CallAppendChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)

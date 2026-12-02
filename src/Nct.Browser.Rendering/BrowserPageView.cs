@@ -646,7 +646,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         state.Placeholder = node.GetAttribute("placeholder");
         state.Label = LabelOf(node);
         state.Checked = node.GetAttribute("checked") is not null;
-        state.Disabled = node.GetAttribute("disabled") is not null;
+        state.Disabled = ControlDisablement.IsDisabled(node);
         state.FileName = "";
         state.FileBytes = null;
         if (kind == ControlKind.Range)
@@ -790,6 +790,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Document is not { } document) return [];
+        RefreshDisabledStates(context, document);
         var result = new List<ControlInfo>();
         foreach (var state in context.Controls.Values)
         {
@@ -2009,10 +2010,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     /// <summary>Runs the pipeline if the document, width or height changed since
     /// the last layout. Returns the current layout, or null when no page is loaded.</summary>
+    /// <summary>Disablement is resolved against the live document at
+    /// every read point: a control's own disabled attribute, or the
+    /// fieldset rule (an ancestor fieldset's disabled attribute, with
+    /// the first-legend exception — ControlDisablement). Toggling a
+    /// fieldset's attribute or moving a legend therefore takes
+    /// effect everywhere state is consumed (focus, activation,
+    /// validation, submission, painting) with no bookkeeping at the
+    /// mutation sites.</summary>
+    private static void RefreshDisabledStates(PageContext context, BrowserDocument document)
+    {
+        if (context.Controls.Count == 0) return;
+        var byId = new Dictionary<string, BrowserDocument.Node>();
+        foreach (var node in document.Descendants(document.DocumentNode)) byId[node.Id] = node;
+        foreach (var state in context.Controls.Values)
+            if (byId.TryGetValue(state.NodeId, out var node))
+                state.Disabled = ControlDisablement.IsDisabled(node);
+    }
+
     public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
     {
         var context = current;
         if (context?.Document is not { } document) return null;
+        RefreshDisabledStates(context, document);
         // Dynamic pseudo-classes answer from the live interaction
         // snapshot; a change to it (hover moved, press started or
         // ended, focus moved, fragment changed) re-runs the cascade

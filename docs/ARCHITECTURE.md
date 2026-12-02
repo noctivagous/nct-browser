@@ -322,6 +322,29 @@ Controls are built on one host contract, not per-widget paths:
   metrics fixture compare box-for-box clean against Chrome; Checks
   §37 pins the sizes. Date/time controls have no field editor yet —
   only their intrinsic size is calibrated.
+- **Fieldset and legend.** The UA sheet carries Chrome's fieldset
+  chrome (2px groove border, 0.35em/0.75em/0.625em padding, 2px
+  inline margins; legend padding 0 2px). Box generation flags a
+  fieldset's first legend element child — wherever it sits among
+  the children — and layout seats it on the top border: its border
+  box tops at the fieldset's border-box top at the content-left
+  edge, shrink-to-fit wide; the remaining children stack from the
+  legend's bottom plus the top padding, and the top border's
+  thickness never enters the height. A second legend is an ordinary
+  block. The painter draws the fieldset's top border in segments
+  around the legend. Disablement follows the HTML rule, resolved
+  against the live document wherever control state is read
+  (`ControlDisablement`): a control is disabled by its own
+  attribute or by any ancestor fieldset's, except descendants of
+  that fieldset's first legend child — so focus, activation,
+  validation, submission and painting all agree, dynamically; the
+  engine's selector matching applies the same rule to `:disabled`,
+  `:enabled`, `:read-only`/`:read-write` and its validity
+  approximation. (The slice's dynamic tests also exposed two
+  missing element bindings — `removeAttribute` and `hasAttribute`
+  — now implemented.) The fieldset's group role and the legend as
+  its accessible name belong to the platform accessibility audit
+  (slice 4); the internal control snapshot lists controls only.
 - **Labels.** `<label>` association lives in `LabelAssociation`
   (Core, shared by the host and the script bindings): the labeled
   control is the `for` target when present (an unresolvable `for`

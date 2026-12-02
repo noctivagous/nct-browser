@@ -1733,6 +1733,80 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("Browser control-metrics checks skipped (JavaScriptCore or lexbor unavailable)");
 
+// ---- 38. Fieldset and legend: the legend straddles the fieldset's
+// top border (geometry lives in the engine; ParityChecks pins the
+// numbers, the geometry suite compares against Chrome), and a
+// disabled fieldset disables its descendant controls except those
+// inside its first legend element child — for focus, activation,
+// validation and submission alike, dynamically.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    const string fsPage = """
+        <form id="f" action="https://fs.test/submit" method="get">
+        <fieldset id="fs" disabled>
+          <legend><input type="text" id="inLegend" name="inLegend" value="L"></legend>
+          <input type="text" id="plain" name="plain" value="P">
+          <input type="text" id="req" name="req" required>
+          <fieldset id="inner"><legend><input type="text" id="innerLegendIn" name="innerLegendIn" value="X"></legend><input type="text" id="innerIn" name="innerIn" value="I"></fieldset>
+        </fieldset>
+        <input type="text" id="outside" name="outside" value="O">
+        </form>
+        """;
+    using var fView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await fView.LoadBytesAsync(Encoding.UTF8.GetBytes(fsPage));
+    await fView.RunScriptsAsync();
+    fView.Relayout(800, 600);
+    var fDoc = fView.Document!;
+    BrowserDocument.Node FById(string id) => fDoc.Descendants(fDoc.DocumentNode).First(n => n.GetAttribute("id") == id);
+    bool FDisabled(string id) => fView.GetControls().Single(c => c.NodeId == FById(id).Id).Disabled;
+    Check(FDisabled("plain"), "fieldset: a control inside a disabled fieldset is disabled");
+    Check(!FDisabled("inLegend"), "fieldset: a control inside the first legend stays enabled");
+    Check(FDisabled("innerIn"), "fieldset: a nested fieldset's control is disabled by the outer fieldset");
+    Check(FDisabled("innerLegendIn"), "fieldset: the inner fieldset's legend exception does not exempt it from the outer fieldset");
+    Check(!FDisabled("outside"), "fieldset: a control outside the fieldset is unaffected");
+    // Focus follows the same rule.
+    (double X, double Y) FCenter(string id)
+    {
+        var lay = fView.Relayout(800, 600)!;
+        var box = lay.Fragments.First(fr => fr.SourceNodeId == FById(id).Id).BorderBox;
+        return (box.X + box.Width / 2, box.Y + box.Height / 2);
+    }
+    var (px, py) = FCenter("plain");
+    fView.DispatchClick(px, py);
+    Check(fView.Evaluate("document.activeElement.id") as string != "plain", "fieldset: clicking a fieldset-disabled control does not focus it");
+    var (lx, ly) = FCenter("inLegend");
+    fView.DispatchClick(lx, ly);
+    Check(fView.Evaluate("document.activeElement.id") as string == "inLegend", "fieldset: clicking the legend's control focuses it");
+    // Validation: the required empty control inside is barred (valid).
+    Check(fView.Evaluate("document.getElementById('req').validity.valid") as bool? == true,
+        "fieldset: a fieldset-disabled control is barred from constraint validation");
+    // Submission: the data set carries the legend's and the outside
+    // control, none of the disabled ones. A separate view, because a
+    // submission navigates.
+    var fsFetcher = new RecordingFetcher();
+    using var sView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fsFetcher), fsFetcher, networkGrant);
+    await sView.LoadBytesAsync(Encoding.UTF8.GetBytes(fsPage));
+    await sView.RunScriptsAsync();
+    sView.Relayout(800, 600);
+    sView.Evaluate("document.querySelector('form').requestSubmit()");
+    if (sView.LastSubmissionTask is { } fSub) await fSub;
+    var fUrl = fsFetcher.Requests.LastOrDefault().Url ?? "";
+    Check(fUrl.Contains("inLegend=L") && fUrl.Contains("outside=O") && !fUrl.Contains("plain=") && !fUrl.Contains("innerIn=") && !fUrl.Contains("req="),
+        $"fieldset: submission skips fieldset-disabled controls (url: {fUrl})");
+    // Dynamic: removing the attribute enables the whole subtree.
+    fView.Evaluate("document.getElementById('fs').removeAttribute('disabled')");
+    fView.Relayout(800, 600);
+    Check(!FDisabled("plain") && !FDisabled("innerIn"), "fieldset: removing disabled re-enables the subtree");
+    Check(fView.Evaluate("document.getElementById('req').validity.valid") as bool? == false,
+        "fieldset: the required control validates again once enabled");
+    // Dynamic: moving a control into the first legend exempts it.
+    fView.Evaluate("document.getElementById('fs').setAttribute('disabled',''); document.querySelector('legend').appendChild(document.getElementById('plain'))");
+    fView.Relayout(800, 600);
+    Check(!FDisabled("plain") && FDisabled("innerIn"), "fieldset: moving a control into the first legend exempts it; siblings stay disabled");
+    Console.WriteLine("Browser fieldset checks passed");
+}
+else Console.WriteLine("Browser fieldset checks skipped (JavaScriptCore or lexbor unavailable)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

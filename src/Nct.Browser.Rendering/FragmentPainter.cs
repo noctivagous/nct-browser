@@ -73,7 +73,20 @@ public static class FragmentPainter
                 if (borderWidth > 0 && ParseColor(style?.Get("border-color")) is { } bc && bc.Alpha > 0)
                 {
                     using var borderPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = (float)borderWidth, Color = bc };
-                    canvas.DrawRect(skRect, borderPaint);
+                    if (FieldsetLegendGap(layout, document, fragment) is { } gap)
+                    {
+                        // A fieldset's legend sits ON its top border:
+                        // the border is painted in segments around the
+                        // legend's box, never through it.
+                        float top = (float)rect.Y, left = (float)rect.X, right = (float)(rect.X + rect.Width), bottom = (float)(rect.Y + rect.Height);
+                        canvas.DrawLine(left, top, (float)gap.X, top, borderPaint);
+                        canvas.DrawLine((float)(gap.X + gap.Width), top, right, top, borderPaint);
+                        canvas.DrawLine(right, top, right, bottom, borderPaint);
+                        canvas.DrawLine(right, bottom, left, bottom, borderPaint);
+                        canvas.DrawLine(left, bottom, left, top, borderPaint);
+                    }
+                    else
+                        canvas.DrawRect(skRect, borderPaint);
                 }
                 // Form controls: the background and border above are the
                 // control's chrome (from the UA sheet); the host's
@@ -629,6 +642,24 @@ public static class FragmentPainter
                 (byte)Math.Round(Math.Clamp(color.A, 0, 1) * 255));
         }
         catch (FormatException) { return null; }
+    }
+
+    /// <summary>For a fieldset fragment, the box of its straddled
+    /// legend (the first legend element child, seated on the top
+    /// border by layout) — the span the top border must skip. Null
+    /// for any other fragment, or when the document is unavailable
+    /// to resolve the relationship.</summary>
+    private static Rect? FieldsetLegendGap(LayoutResult layout, BrowserDocument? document, Fragment fragment)
+    {
+        if (document is null || fragment.SourceNodeId is not { } id) return null;
+        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == id);
+        if (node is null || !string.Equals(node.Name, "fieldset", StringComparison.OrdinalIgnoreCase)) return null;
+        var legend = node.Children.FirstOrDefault(c => c.Kind == BrowserNodeKind.Element
+            && string.Equals(c.Name, "legend", StringComparison.OrdinalIgnoreCase));
+        if (legend is null) return null;
+        var legendFragment = layout.Fragments.FirstOrDefault(f => f.SourceNodeId == legend.Id && f.Text is null);
+        if (legendFragment is null || Math.Abs(legendFragment.BorderBox.Y - fragment.BorderBox.Y) > 0.6) return null;
+        return legendFragment.BorderBox;
     }
 
     private static double BorderWidth(ComputedStyle? style)
