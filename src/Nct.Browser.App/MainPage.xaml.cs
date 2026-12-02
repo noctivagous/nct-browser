@@ -52,7 +52,16 @@ public partial class MainPage : ContentPage
         // and debug log shows it (docs/private-network-access-plan.md).
         if (PrivateNetworkGate.OverrideActive)
             BrowserDebugLog.Log("network", "NCT_ALLOW_PRIVATE_NETWORK=1: the private-network gate's denial is DISABLED for this session (development override)");
-        view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: pageCapabilities);
+        // localStorage persists next to the debug log; the store is
+        // the fetcher's, replaced here with the file-backed instance
+        // (docs/page-network-access.md, Web Storage section).
+        var appFetcher = new PageFetcher
+        {
+            Storage = new WebStorage(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "NctBrowser", "storage.json"))
+        };
+        view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), appFetcher), pageCapabilities: pageCapabilities);
         // Progressive presentation: the surface repaints when a page
         // publishes and again as its images arrive, rather than only
         // when the whole navigation task settles. The events fire on

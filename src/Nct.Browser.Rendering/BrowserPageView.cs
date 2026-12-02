@@ -1893,7 +1893,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies);
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage);
         return context.JsEngine;
     }
 

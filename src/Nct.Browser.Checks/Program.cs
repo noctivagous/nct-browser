@@ -2891,6 +2891,68 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - srcset checks not run");
 
+// ---- 59. localStorage (Slashdot task; design in
+// docs/page-network-access.md): origin-scoped areas, the Storage
+// surface (methods, length, key order, named properties), string
+// coercion, persistence across navigations, views and — through a
+// file-backed store — browser restarts; isolation between origins
+// and between http/https; the quota error; and the opaque-origin
+// error. Slashdot's script 32 threw ReferenceError for the missing
+// global before this slice.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var storageFetch = new StorageFetcher();
+    using var s59View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), storageFetch), storageFetch, networkGrant);
+    await s59View.NavigateAsync(new Uri("https://storage.test/"));
+    object? Ev(string script) => s59View.Evaluate(script);
+    Check((string?)Ev("localStorage.setItem('a', '1'); localStorage.getItem('a')") == "1", "storage: set/get roundtrip");
+    Check((double?)Ev("localStorage.length") == 1, "storage: length counts the area's keys");
+    Check((string?)Ev("localStorage.setItem('n', 42); localStorage.getItem('n')") == "42", "storage: values are coerced to strings");
+    Check((string?)Ev("localStorage.key(0) + '|' + localStorage.key(1)") == "a|n", "storage: key(n) reports insertion order");
+    Check((bool?)Ev("localStorage.key(9) === null && localStorage.getItem('absent') === null") == true, "storage: absent keys and indexes read as null");
+    Check((string?)Ev("localStorage.named = 'via-prop'; localStorage.getItem('named') + '|' + localStorage.named") == "via-prop|via-prop", "storage: named properties are the keys, both ways");
+    Check((string?)Ev("Object.keys(localStorage).join(',')") == "a,n,named", "storage: enumeration reports the keys in order");
+    Check((bool?)Ev("localStorage.getItem === localStorage.getItem") == true, "storage: method identity is stable");
+    Check((string?)Ev("localStorage.removeItem('a'); localStorage.length + '|' + (localStorage.getItem('a') === null)") == "2|true", "storage: removeItem shrinks the area");
+    await s59View.NavigateAsync(new Uri("https://storage.test/other"));
+    Check((string?)Ev("localStorage.getItem('n')") == "42", "storage: the area survives navigation within the origin");
+    using var s59Second = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), storageFetch), storageFetch, networkGrant);
+    await s59Second.NavigateAsync(new Uri("https://storage.test/elsewhere"));
+    Check((string?)s59Second.Evaluate("localStorage.getItem('named')") == "via-prop", "storage: a second view of the session shares the origin's area");
+    using var s59Other = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), storageFetch), storageFetch, networkGrant);
+    await s59Other.NavigateAsync(new Uri("https://other.test/"));
+    Check((bool?)s59Other.Evaluate("localStorage.getItem('n') === null && localStorage.length === 0") == true, "storage: another origin's area is empty (isolation)");
+    await s59Other.NavigateAsync(new Uri("http://storage.test/"));
+    Check((bool?)s59Other.Evaluate("localStorage.getItem('n') === null") == true, "storage: http and https areas of one host are distinct");
+    Check((double?)Ev("localStorage.setItem('long', 'y'.repeat(100000)); localStorage.getItem('long').length") == 100000, "storage: a 100k value round-trips at full length (the JS-to-managed string path does not truncate)");
+    Check((string?)Ev("localStorage.removeItem('long'); var fill = 'x'.repeat(1000000); for (var i = 0; i < 5; i++) localStorage.setItem('fill' + i, fill); 'filled'") == "filled", "storage: five 1M values fit under the quota");
+    Check((string?)Ev("try { localStorage.setItem('one-more', 'x'.repeat(300000)); 'no-throw' } catch (e) { e.name }") == "QuotaExceededError", "storage: a setItem past the quota throws QuotaExceededError");
+    Check((bool?)Ev("localStorage.getItem('one-more') === null") == true, "storage: the failed setItem stored nothing");
+    Check((string?)Ev("localStorage.clear(); localStorage.length + '|' + (localStorage.getItem('n') === null)") == "0|true", "storage: clear empties the area");
+    // Persistence across a restart: a fresh store instance over the
+    // same file sees what a previous instance wrote.
+    var storageDir = Path.Combine(Path.GetTempPath(), "nct-checks-storage-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(storageDir);
+    var storagePath = Path.Combine(storageDir, "storage.json");
+    var fileFetch1 = new StorageFetcher { Storage = new WebStorage(storagePath) };
+    using (var fileView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fileFetch1), fileFetch1, networkGrant))
+    {
+        await fileView.NavigateAsync(new Uri("https://persist.test/"));
+        fileView.Evaluate("localStorage.setItem('kept', 'across-restarts')");
+    }
+    var fileFetch2 = new StorageFetcher { Storage = new WebStorage(storagePath) };
+    using var fileView2 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fileFetch2), fileFetch2, networkGrant);
+    await fileView2.NavigateAsync(new Uri("https://persist.test/"));
+    Check((string?)fileView2.Evaluate("localStorage.getItem('kept')") == "across-restarts", "storage: a file-backed store survives a new store instance (restart)");
+    Directory.Delete(storageDir, recursive: true);
+    // An opaque origin has no area: operations throw SecurityError.
+    using var s59Opaque = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), storageFetch), storageFetch, networkGrant);
+    await s59Opaque.NavigateAsync(new Uri("about:blank"));
+    Check((string?)s59Opaque.Evaluate("try { localStorage.getItem('x'); 'no-throw' } catch (e) { e.name }") == "SecurityError", "storage: an opaque origin's operations throw SecurityError");
+    Console.WriteLine("Browser storage checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - storage checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3208,6 +3270,15 @@ sealed class SrcsetFetcher : PageFetcher
         ImageRequests.Add(uri.OriginalString);
         return Task.FromResult(new FetchedPage(uri, 200, "image/png", null, Png));
     }
+}
+
+/// <summary>Serves a minimal page for any URL (including
+/// about:blank, whose returned page keeps the opaque URL as its
+/// final address) for the section-59 storage checks.</summary>
+sealed class StorageFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<html><body>storage</body></html>")));
 }
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs

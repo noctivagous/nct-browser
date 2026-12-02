@@ -32,6 +32,13 @@ public class PageFetcher : IResourceFetcher
     /// clients' own handlers decide the wire behaviour.</summary>
     public CookieJar Cookies { get; } = new();
 
+    /// <summary>The session's Web Storage (localStorage) store,
+    /// in-memory unless the host replaces it with a file-backed
+    /// instance (the app does, at %LOCALAPPDATA%\NctBrowser\
+    /// storage.json). It backs the localStorage binding only; no
+    /// transport reads it.</summary>
+    public WebStorage Storage { get; set; } = new();
+
     public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateCheckedClient(Cookies); checkedNoCookiesClient = CreateCheckedClient(null); }
     public PageFetcher(HttpClient client) => this.client = client;
     /// <summary>The checked client must use a handler with automatic redirects disabled.</summary>

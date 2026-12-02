@@ -42,7 +42,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     /// silently dropping the page's event listeners and pending timers.
     /// Binding a different document replaces the bindings and everything
     /// they registered.</summary>
-    public void BindDocument(BrowserDocument document, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null)
+    public void BindDocument(BrowserDocument document, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null)
     {
         ArgumentNullException.ThrowIfNull(document);
         lock (gate)
@@ -51,7 +51,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             if (dom is not null && ReferenceEquals(boundDocument, document)) return;
             dom?.Dispose();
             boundDocument = document;
-            dom = new DomBindings(context, document, scheduler, controls, layout, network, navigation, cookies);
+            dom = new DomBindings(context, document, scheduler, controls, layout, network, navigation, cookies, storage);
         }
     }
 
@@ -201,14 +201,12 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         if (copy == IntPtr.Zero) return "";
         try
         {
-            var buffer = new byte[8192];
+            // Sized from the maximum UTF-8 size up front:
+            // JSStringGetUTF8CString truncates into a small buffer
+            // without reporting the needed size (see DomBindings).
+            var buffer = new byte[JSStringGetMaximumUTF8CStringSize(copy)];
             var length = JSStringGetUTF8CString(copy, buffer, (nuint)buffer.Length);
-            if (length > (nuint)buffer.Length)
-            {
-                buffer = new byte[length];
-                length = JSStringGetUTF8CString(copy, buffer, (nuint)buffer.Length);
-            }
-            return Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
+            return length == 0 ? "" : Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
         }
         finally { JSStringRelease(copy); }
     }
@@ -235,6 +233,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithUTF8CString([MarshalAs(UnmanagedType.LPUTF8Str)] string str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSStringRelease(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetMaximumUTF8CStringSize(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSEvaluateScript(IntPtr ctx, IntPtr script, IntPtr thisObject, IntPtr sourceURL, int startingLineNumber, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern uint JSValueGetType(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueToBoolean(IntPtr ctx, IntPtr value);

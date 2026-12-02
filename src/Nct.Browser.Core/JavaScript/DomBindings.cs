@@ -98,6 +98,11 @@ internal sealed class DomBindings : IDisposable
     private static readonly SetPropertyCallback setDatasetProperty = DatasetSetProperty;
     private static readonly HasPropertyCallback hasDatasetProperty = DatasetHasProperty;
     private static readonly DeletePropertyCallback deleteDatasetProperty = DatasetDeleteProperty;
+    private static readonly GetPropertyCallback getStorageProperty = StorageGetProperty;
+    private static readonly SetPropertyCallback setStorageProperty = StorageSetProperty;
+    private static readonly HasPropertyCallback hasStorageProperty = StorageHasProperty;
+    private static readonly DeletePropertyCallback deleteStorageProperty = StorageDeleteProperty;
+    private static readonly GetPropertyNamesCallback getStoragePropertyNames = StorageGetPropertyNames;
     private static readonly GetPropertyCallback getParentElement = GetParentElement;
     private static readonly GetPropertyCallback getChildren = GetChildren;
     private static readonly GetPropertyCallback getLabelControl = GetLabelControl;
@@ -218,6 +223,9 @@ internal sealed class DomBindings : IDisposable
     private readonly IPageNetworkBridge? network;
     private readonly INavigationBridge? navigation;
     private readonly CookieJar? cookies;
+    private readonly WebStorage? storage;
+    private IntPtr storageClass;
+    private readonly Dictionary<string, IntPtr> storageMethods = new(StringComparer.Ordinal);
     private IntPtr locationClass;
     private IntPtr performanceClass;
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
@@ -226,7 +234,7 @@ internal sealed class DomBindings : IDisposable
     private readonly List<FetchCall> fetchCalls = [];
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null)
     {
         this.context = context;
         this.document = document;
@@ -236,6 +244,7 @@ internal sealed class DomBindings : IDisposable
         this.network = network;
         this.navigation = navigation;
         this.cookies = cookies;
+        this.storage = storage;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
@@ -289,6 +298,7 @@ internal sealed class DomBindings : IDisposable
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
         InstallPerformanceAndLocation();
+        InstallStorage();
     }
 
     private void SetGlobal(string name, IntPtr value)
@@ -347,6 +357,7 @@ internal sealed class DomBindings : IDisposable
         if (bindings.disposed) return JSValueMakeUndefined(ctx);
         var args = new IntPtr[count];
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
+        if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, args, out exception);
         return host.Name switch
         {
             "windowAddEventListener" => bindings.WindowAddListener(ctx, args),
@@ -1899,17 +1910,7 @@ internal sealed class DomBindings : IDisposable
         return builder.ToString();
     }
 
-    private static string FromName(IntPtr jsString)
-    {
-        var buffer = new byte[512];
-        var length = JSStringGetUTF8CString(jsString, buffer, (nuint)buffer.Length);
-        if (length > (nuint)buffer.Length)
-        {
-            buffer = new byte[length];
-            length = JSStringGetUTF8CString(jsString, buffer, (nuint)buffer.Length);
-        }
-        return length == 0 ? "" : Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
-    }
+    private static string FromName(IntPtr jsString) => Utf8FromJsString(jsString);
 
     private static IntPtr CallFocus(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
@@ -2784,6 +2785,158 @@ internal sealed class DomBindings : IDisposable
         return true;
     }
 
+    // ---- Web Storage (localStorage) -------------------------------------
+    //
+    // One Storage object per document, backed by the session's
+    // WebStorage store. The area is chosen by the document's CURRENT
+    // origin at each access (the document.cookie pattern), serialized
+    // the way location.origin serializes it. A document with no
+    // http(s) origin has no area: every operation throws a
+    // SecurityError-named error (the design record in
+    // docs/page-network-access.md explains the operation-level
+    // throw). Named properties are the stored keys, dataset-style;
+    // the API members (length, getItem, setItem, removeItem, clear,
+    // key) win over a key of the same name on reads, as in browsers,
+    // and the method functions are cached so their identity is
+    // stable across reads.
+
+    private void InstallStorage()
+    {
+        if (storage is null) return;
+        storageClass = CreateStorageClass();
+        var obj = JSObjectMake(context, storageClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        SetGlobal("localStorage", obj);
+    }
+
+    private IntPtr CreateStorageClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctStorage"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(hasStorageProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(getStorageProperty),
+            setProperty = Marshal.GetFunctionPointerForDelegate(setStorageProperty),
+            deleteProperty = Marshal.GetFunctionPointerForDelegate(deleteStorageProperty),
+            getPropertyNames = Marshal.GetFunctionPointerForDelegate(getStoragePropertyNames),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private static string? StorageOrigin(DomBindings bindings)
+    {
+        if (bindings.navigation?.CurrentUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && uri.Scheme is "http" or "https")
+            return $"{uri.Scheme}://{uri.Authority}";
+        return null;
+    }
+
+    private static bool IsStorageMethod(string name) => name is "getItem" or "setItem" or "removeItem" or "clear" or "key";
+
+    private IntPtr StorageMethod(string name)
+    {
+        if (!storageMethods.TryGetValue(name, out var fn))
+        {
+            fn = MakeHostFunction("storage." + name);
+            storageMethods[name] = fn;
+        }
+        return fn;
+    }
+
+    private static IntPtr StorageGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = BindingsOfObject(obj);
+        if (bindings?.storage is null) return JSValueMakeUndefined(ctx);
+        var name = FromName(propertyName);
+        if (name == "length")
+        {
+            if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeNamedError("SecurityError", "localStorage is not available for this document's origin."); return JSValueMakeUndefined(ctx); }
+            return JSValueMakeNumber(ctx, bindings.storage.Count(origin));
+        }
+        if (IsStorageMethod(name)) return bindings.StorageMethod(name);
+        if (StorageOrigin(bindings) is { } o && bindings.storage.GetItem(o, name) is { } value) return MakeString(ctx, value);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static bool StorageHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName)
+    {
+        var bindings = BindingsOfObject(obj);
+        if (bindings?.storage is null) return false;
+        var name = FromName(propertyName);
+        if (name == "length" || IsStorageMethod(name)) return true;
+        return StorageOrigin(bindings) is { } o && bindings.storage.GetItem(o, name) is not null;
+    }
+
+    private static bool StorageSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = BindingsOfObject(obj);
+        if (bindings?.storage is null) return false;
+        if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeNamedError("SecurityError", "localStorage is not available for this document's origin."); return true; }
+        try { bindings.storage.SetItem(origin, FromName(propertyName), ToManagedString(ctx, value) ?? ""); }
+        catch (WebStorageQuotaException) { exception = bindings.MakeNamedError("QuotaExceededError", "The storage quota for this origin has been exceeded."); }
+        return true;
+    }
+
+    private static bool StorageDeleteProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = BindingsOfObject(obj);
+        if (bindings?.storage is null) return false;
+        var name = FromName(propertyName);
+        if (name == "length" || IsStorageMethod(name)) return false;
+        if (StorageOrigin(bindings) is { } origin) bindings.storage.RemoveItem(origin, name);
+        return true;
+    }
+
+    private static void StorageGetPropertyNames(IntPtr ctx, IntPtr obj, IntPtr propertyNames)
+    {
+        var bindings = BindingsOfObject(obj);
+        if (bindings?.storage is null || StorageOrigin(bindings) is not { } origin) return;
+        foreach (var key in bindings.storage.Keys(origin))
+        {
+            var jsKey = JSStringCreateWithUTF8CString(key);
+            JSPropertyNameAccumulatorAddName(propertyNames, jsKey);
+            JSStringRelease(jsKey);
+        }
+    }
+
+    private IntPtr StorageDispatch(IntPtr ctx, string name, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (storage is null) return JSValueMakeUndefined(ctx);
+        if (StorageOrigin(this) is not { } origin)
+        {
+            exception = MakeNamedError("SecurityError", "localStorage is not available for this document's origin.");
+            return JSValueMakeUndefined(ctx);
+        }
+        string? Key(int index) => args.Length > index ? ToManagedString(ctx, args[index]) : null;
+        switch (name)
+        {
+            case "storage.getItem":
+                if (Key(0) is not { } getKey) { exception = MakeNamedError("TypeError", "getItem requires a key argument."); return JSValueMakeUndefined(ctx); }
+                return storage.GetItem(origin, getKey) is { } value ? MakeString(ctx, value) : JSValueMakeNull(ctx);
+            case "storage.setItem":
+                if (Key(0) is not { } setKey || Key(1) is not { } setValue) { exception = MakeNamedError("TypeError", "setItem requires key and value arguments."); return JSValueMakeUndefined(ctx); }
+                try { storage.SetItem(origin, setKey, setValue); }
+                catch (WebStorageQuotaException) { exception = MakeNamedError("QuotaExceededError", "The storage quota for this origin has been exceeded."); }
+                return JSValueMakeUndefined(ctx);
+            case "storage.removeItem":
+                if (Key(0) is { } removeKey) storage.RemoveItem(origin, removeKey);
+                return JSValueMakeUndefined(ctx);
+            case "storage.clear":
+                storage.Clear(origin);
+                return JSValueMakeUndefined(ctx);
+            case "storage.key":
+                if (args.Length == 0) { exception = MakeNamedError("TypeError", "key requires an index argument."); return JSValueMakeUndefined(ctx); }
+                var index = (int)JSValueToNumber(ctx, args[0], out _);
+                return storage.Key(origin, index) is { } keyName ? MakeString(ctx, keyName) : JSValueMakeNull(ctx);
+            default: return JSValueMakeUndefined(ctx);
+        }
+    }
+
     // label.control: the label's labeled control (null on non-label
     // elements and when the association does not resolve).
     private static IntPtr GetLabelControl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -3097,18 +3250,24 @@ internal sealed class DomBindings : IDisposable
     {
         var copy = JSValueToStringCopy(ctx, value, out _);
         if (copy == IntPtr.Zero) return "";
-        try
-        {
-            var buffer = new byte[8192];
-            var length = JSStringGetUTF8CString(copy, buffer, (nuint)buffer.Length);
-            if (length > (nuint)buffer.Length)
-            {
-                buffer = new byte[length];
-                length = JSStringGetUTF8CString(copy, buffer, (nuint)buffer.Length);
-            }
-            return Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
-        }
+        try { return Utf8FromJsString(copy); }
         finally { JSStringRelease(copy); }
+    }
+
+    /// <summary>Converts a JSString to a managed string at its full
+    /// length. The buffer is sized from JSStringGetMaximumUTF8CStringSize:
+    /// JSStringGetUTF8CString silently truncates into a too-small
+    /// buffer and reports only the bytes written, so a grow-on-demand
+    /// loop over its return value never grows (every string past
+    /// 8191 chars arrived truncated until this was sized up front —
+    /// found by the section-59 storage quota checks).</summary>
+    private static string Utf8FromJsString(IntPtr jsString)
+    {
+        var size = JSStringGetMaximumUTF8CStringSize(jsString);
+        if (size == 0) return "";
+        var buffer = new byte[size];
+        var length = JSStringGetUTF8CString(jsString, buffer, (nuint)buffer.Length);
+        return length == 0 ? "" : Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
     }
 
     public void Dispose()
@@ -3154,6 +3313,8 @@ internal sealed class DomBindings : IDisposable
         if (abortSignalClass != IntPtr.Zero) JSClassRelease(abortSignalClass);
         if (locationClass != IntPtr.Zero) JSClassRelease(locationClass);
         if (performanceClass != IntPtr.Zero) JSClassRelease(performanceClass);
+        if (storageClass != IntPtr.Zero) JSClassRelease(storageClass);
+        storageMethods.Clear();
         // GCHandles are freed by OnFinalize as wrappers are collected after
         // the unprotect above; freeing them here too would double-free.
         foreach (var ptr in allocations) Marshal.FreeHGlobal(ptr);
@@ -3187,11 +3348,14 @@ internal sealed class DomBindings : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate bool DeletePropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void GetPropertyNamesCallback(IntPtr ctx, IntPtr obj, IntPtr propertyNames);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr CallAsFunctionCallback(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception);
     private delegate IntPtr CallAsConstructorCallback(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void FinalizeCallback(IntPtr obj);
 
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSPropertyNameAccumulatorAddName(IntPtr accumulator, IntPtr propertyName);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSClassCreate(ref JSClassDefinition definition);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSClassRelease(IntPtr jsClass);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMake(IntPtr ctx, IntPtr jsClass, IntPtr data);
@@ -3201,6 +3365,7 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithUTF8CString([MarshalAs(UnmanagedType.LPUTF8Str)] string str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSStringRelease(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetMaximumUTF8CStringSize(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueToStringCopy(IntPtr ctx, IntPtr value, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeString(IntPtr ctx, IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeBoolean(IntPtr ctx, [MarshalAs(UnmanagedType.I1)] bool value);
