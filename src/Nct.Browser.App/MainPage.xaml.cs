@@ -70,6 +70,7 @@ public partial class MainPage : ContentPage
         // pipeline/collector threads; marshal to the UI thread.
         view.PagePublished += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
         view.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
+        view.NavigationProgress += info => MainThread.BeginInvokeOnMainThread(() => OnNavigationProgress(info));
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
         Surface.GestureRecognizers.Add(tap);
@@ -176,6 +177,77 @@ public partial class MainPage : ContentPage
     {
         StatusLabel.Text = text;
         DebugBridge.Current.StatusText = text;
+    }
+
+    // ---- Navigation progress (responsiveness programme) ----
+    // The progress row under the address bar is driven by the
+    // view's NavigationProgress reports: the stage in flight, its
+    // counted detail, and elapsed time from the navigation's own
+    // clock. A 250 ms ticker keeps the elapsed reading current
+    // while a stage runs long, and marks the stage stalled when
+    // no report has arrived for five seconds — the honest state
+    // for work that is still running but not reporting.
+
+    private CancellationTokenSource? navigationCts;
+    private string progressStage = "";
+    private string progressDetail = "";
+    private long progressElapsedMs;
+    private DateTimeOffset progressLastReport = DateTimeOffset.MinValue;
+    private bool progressActive;
+
+    private void BeginProgress()
+    {
+        progressActive = true;
+        progressStage = "Connecting";
+        progressDetail = "";
+        progressElapsedMs = 0;
+        progressLastReport = DateTimeOffset.Now;
+        ProgressRow.IsVisible = true;
+        ProgressSpinner.IsRunning = true;
+        UpdateProgressLabel();
+        Dispatcher.StartTimer(TimeSpan.FromMilliseconds(250), () =>
+        {
+            if (!progressActive) return false;
+            UpdateProgressLabel();
+            return true;
+        });
+    }
+
+    private void OnNavigationProgress(NavigationProgressInfo info)
+    {
+        if (!progressActive) return;
+        progressStage = info.Stage;
+        progressDetail = info.Detail;
+        progressElapsedMs = info.ElapsedMs;
+        progressLastReport = DateTimeOffset.Now;
+        if (info.Stage == "Complete") { EndProgress(); return; }
+        UpdateProgressLabel();
+    }
+
+    private void UpdateProgressLabel()
+    {
+        var seconds = progressElapsedMs / 1000.0 + (DateTimeOffset.Now - progressLastReport).TotalSeconds;
+        var stalled = progressActive && (DateTimeOffset.Now - progressLastReport).TotalSeconds >= 5;
+        var detail = string.IsNullOrEmpty(progressDetail) ? "" : $" — {progressDetail}";
+        ProgressLabel.Text = stalled
+            ? $"{progressStage}{detail} — still working ({seconds:F0}s, no recent progress report)"
+            : $"{progressStage}{detail} ({seconds:F0}s)";
+    }
+
+    private void EndProgress()
+    {
+        progressActive = false;
+        ProgressSpinner.IsRunning = false;
+        ProgressRow.IsVisible = false;
+    }
+
+    private void OnStop(object? sender, EventArgs e)
+    {
+        // The escape path: cancelling the navigation token aborts
+        // the in-flight fetch and every stage that observes it;
+        // beginning a new navigation supersedes it the same way.
+        // The displayed page is untouched either way.
+        navigationCts?.Cancel();
     }
 
     private void RefreshActivity()
@@ -304,13 +376,25 @@ public partial class MainPage : ContentPage
         paintFailed = false;
         HideImeHost();
         SetStatus($"Loading {uri}…");
+        navigationCts?.Cancel();
+        using var cts = new CancellationTokenSource();
+        navigationCts = cts;
+        BeginProgress();
         try
         {
             if (uri.IsFile && uri != LaunchOptions.Current.Url)
                 throw new InvalidOperationException("Local files can only be opened when specified at launch.");
+            // The pipeline runs OFF the UI thread: fetch, parse,
+            // cascade, layout and script evaluation are CPU- and
+            // I/O-heavy, and every continuation that resumed here
+            // blocked window messages for their duration — the
+            // "not responding" freeze on heavy pages. The view is
+            // built for cross-thread use (its events marshal back
+            // here; painting reads published snapshots), so the
+            // shell's job is only to start the work and report it.
             var diagnostics = uri.IsFile
-                ? await view.LoadBytesAsync(await File.ReadAllBytesAsync(uri.LocalPath))
-                : await view.NavigateAsync(uri);
+                ? await Task.Run(async () => await view.LoadBytesAsync(await File.ReadAllBytesAsync(uri.LocalPath)))
+                : await Task.Run(async () => await view.NavigateAsync(uri, cts.Token));
             var scriptDiagnostics = view.ScriptDiagnostics;
             var notes = diagnostics.Count + view.StyleDiagnostics.Count + view.ImageDiagnostics.Count + scriptDiagnostics.Count;
             SetStatus(notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}");
@@ -325,10 +409,22 @@ public partial class MainPage : ContentPage
                 }
             }
         }
+        catch (OperationCanceledException)
+        {
+            SetStatus("Navigation stopped. The previous page is still shown.");
+            BrowserDebugLog.Log("shell", "navigation cancelled by user or superseded");
+        }
         catch (Exception ex)
         {
             SetStatus($"Failed: {ex.Message}");
             BrowserDebugLog.LogException("shell", ex);
+        }
+        finally
+        {
+            // Only the latest navigation owns the progress row: a
+            // superseded navigation settling late must not hide the
+            // row its replacement is reporting into.
+            if (ReferenceEquals(navigationCts, cts)) { navigationCts = null; EndProgress(); }
         }
         BackButton.IsEnabled = historyIndex > 0;
         ForwardButton.IsEnabled = historyIndex < history.Count - 1;

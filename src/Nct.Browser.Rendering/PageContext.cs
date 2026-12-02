@@ -166,6 +166,11 @@ public sealed class PageContext : IDisposable
     internal Task? ImagesTask { get; set; }
     internal long ImageDiscoveryVersion { get; set; } = -1;
 
+    /// <summary>The latest background font collection started for
+    /// this context (publication does not wait for fonts; see
+    /// BrowserPageView.StartFontCollection).</summary>
+    internal Task? FontsTask { get; set; }
+
     /// <summary>Resource collection revisions: bumped each time the
     /// stylesheet or image collection for this context completes, so
     /// a layout snapshot can name the resource state it was built

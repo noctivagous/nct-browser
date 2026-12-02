@@ -58,3 +58,8 @@ This is a target boundary, not a claim that the layers exist today. Build on `Pa
 - [x] Run relevant browser and engine checks, deterministic scheduler tests, progressive-presentation and navigation regressions, and supported Windows rig comparisons. Record exact commands, revisions, results and unavailable checks.
 - [x] Update the page work model and architecture documentation to describe the actual ownership, scheduling, limits, instrumentation and remaining gaps. Distinguish scaffolding from proven performance improvements and avoid claims of full event-loop conformance.
 - [x] Recommend the next measured integration. Do not introduce full parallel layout, persistent cross-navigation caching, streaming HTML or a general-purpose `Nct.Platform` scheduler without a separately justified task.
+
+## Note from the responsiveness programme (2026-12-02)
+
+- No scheduler behavior changed. The one work item that moved was @font-face collection: out of the blocking styles stage into a background, context-owned task (see the page-work-model note). Image collection still runs through the scheduler as before; data: URL images now decode locally inside collection with a payload cap.
+- The priority experiment (NCT_WORK_SCHEDULER_PRIORITY=1) remains not retained (P5 bench verdict stands).

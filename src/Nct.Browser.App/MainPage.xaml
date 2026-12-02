@@ -4,7 +4,7 @@
              xmlns:skia="clr-namespace:SkiaSharp.Views.Maui.Controls;assembly=SkiaSharp.Views.Maui.Controls"
              x:Class="Nct.Browser.App.MainPage"
              Title="NCT Browser">
-    <Grid RowDefinitions="Auto,*,Auto">
+    <Grid RowDefinitions="Auto,Auto,*,Auto">
         <Grid Grid.Row="0" ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto,Auto" Padding="8" ColumnSpacing="8">
             <Button x:Name="BackButton" Grid.Column="0" Text="&#x2190;" Clicked="OnBack" IsEnabled="False" SemanticProperties.Description="Back" />
             <Button x:Name="ForwardButton" Grid.Column="1" Text="&#x2192;" Clicked="OnForward" IsEnabled="False" SemanticProperties.Description="Forward" />
@@ -15,7 +15,17 @@
             <Button Grid.Column="5" Text="Activity" Clicked="OnActivity" />
             <Button Grid.Column="6" Text="About" Clicked="OnAbout" />
         </Grid>
-        <Grid Grid.Row="1" ColumnDefinitions="*,Auto">
+        <!-- Navigation progress, directly below the address bar:
+             the stage the pipeline is in, its counted sub-progress,
+             elapsed time, and a stalled marker when no report has
+             arrived for a while. Driven by the view's measured
+             lifecycle reports, never by guessed percentages. -->
+        <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" Padding="8,2" ColumnSpacing="8" IsVisible="False" x:Name="ProgressRow">
+            <ActivityIndicator x:Name="ProgressSpinner" Grid.Column="0" IsRunning="False" HeightRequest="16" WidthRequest="16" VerticalOptions="Center" />
+            <Label x:Name="ProgressLabel" Grid.Column="1" FontSize="12" VerticalOptions="Center" Text="Loading…" />
+            <Button x:Name="StopButton" Grid.Column="2" Text="Stop" Clicked="OnStop" Padding="8,2" FontSize="12" />
+        </Grid>
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto">
           <Grid Grid.Column="0">
             <ScrollView x:Name="Scroller" HorizontalScrollBarVisibility="Never">
                 <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" HeightRequest="600" VerticalOptions="Start" />
@@ -47,6 +57,6 @@
               <Label x:Name="AboutText" Grid.Row="1" TextColor="#E7EDF5" FontSize="12" />
           </Grid>
         </Grid>
-        <Label x:Name="StatusLabel" Grid.Row="2" Padding="8,4" FontSize="12" Text="Ready" />
+        <Label x:Name="StatusLabel" Grid.Row="3" Padding="8,4" FontSize="12" Text="Ready" />
     </Grid>
 </ContentPage>

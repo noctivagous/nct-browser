@@ -60,3 +60,12 @@ Start by inspecting current code, tests, working tree and repository instruction
 - [ ] Summarize the next justified slice. Do not expand into full streaming HTML, Web Streams, persistent cross-navigation caches or a general-purpose platform package without a separate supported task.
 
 The first milestone is an **observe-only model with deterministic lifecycle tests**. Use the resulting evidence before changing scheduling decisions.
+
+## Note from the responsiveness programme (2026-12-02)
+
+Recorded in tasks-lists/responsiveness.md (programme record section). Facts this model must build on, all landed and gated (Checks §§1–79, ParityChecks, suite 24/25):
+
+- The view exposes a measured lifecycle event stream (`BrowserPageView.NavigationProgress`: stage, counted detail, elapsed) — the model's observation feed should consume this rather than invent a parallel one.
+- Font collection is now background work owned by the page context (`PageContext.FontsTask`, generation-checked, bumps StyleRevision + ContentChanged on landing). It is the first landed instance of the model's "work that completes after publication" shape.
+- The cascade exposes phase timings (match / element loop / offer / resolve) and the shell navigation pipeline runs off the UI thread; a paint-triggered relayout still runs on the UI thread — the named residual this model should address.
+- Nothing in the responsiveness programme changed scheduling behavior; the observe-only boundary above stands.
