@@ -75,7 +75,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private static readonly List<string> EmptyDiagnostics = [];
 
-    public BrowserPageView(BrowserSession session, Nct.Browser.Core.Resources.IResourceFetcher? fetcher = null, PageCapabilities? pageCapabilities = null, WorkBudgetCoordinator? workCoordinator = null)
+    private readonly WorkBudget schedulerBudget;
+
+    public BrowserPageView(BrowserSession session, Nct.Browser.Core.Resources.IResourceFetcher? fetcher = null, PageCapabilities? pageCapabilities = null, WorkBudgetCoordinator? workCoordinator = null, WorkBudget? workBudget = null)
     {
         this.session = session;
         this.fetcher = fetcher ?? session.ResourceFetcher;
@@ -84,11 +86,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // coordinator is shared across views (the static default),
         // so two views cannot each consume the full budget. The
         // per-page limits stay with this view's scheduler.
+        schedulerBudget = workBudget ?? new WorkBudget(MaxQueuedPerPage: 512);
         workScheduler = new BrowserWorkScheduler(
-            new WorkBudget(MaxQueuedPerPage: 512),
+            schedulerBudget,
             trace: new GenerationRoutingSink(this),
             coordinator: workCoordinator);
     }
+
+    /// <summary>How many fetch handles one image pass may have
+    /// outstanding (queued or running) at once. Incremental
+    /// admission (lifecycle fix 5): a pass admits more fetches as
+    /// earlier ones settle, so a page of any size is collected —
+    /// the scheduler's queue bound is a safety valve, not a page
+    /// size limit. Sized off the queue bound with margin for the
+    /// decodes the admitted fetches produce (queued fetches plus
+    /// queued decodes stay well under the bound).</summary>
+    private int AdmissionWindow => Math.Clamp(schedulerBudget.MaxQueuedPerPage / 4, 2, 32);
 
     /// <summary>The viewport of the most recent layout (0 until the first).</summary>
     public double LastViewportWidth { get; private set; }
@@ -483,6 +496,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // this owner flow, so completion order never matters.
         var byUri = new Dictionary<string, WorkHandle<FetchedPage>>(StringComparer.Ordinal);
         var pending = new List<Task>();
+        // Decodes are the pass's second queue consumer: an accept
+        // enqueues one per completed fetch. They take the same
+        // admission discipline (a pass-local gate sized like the
+        // fetch window), so queued fetches + queued decodes stay
+        // well under the scheduler's queue bound together.
+        var decodeGate = new SemaphoreSlim(AdmissionWindow);
 
         WorkHandle<FetchedPage> FetchShared(Uri target) =>
             workScheduler.Enqueue(new WorkRequest<FetchedPage>
@@ -509,6 +528,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var fetched = await fetchHandle.Result;
                 if (context.Token.IsCancellationRequested) return;
+                await decodeGate.WaitAsync(cancellationToken);
                 var decode = workScheduler.Enqueue(new WorkRequest<SKImage?>
                 {
                     Name = $"Decode image: {src}",
@@ -548,6 +568,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         AddImageDiagnostic(context, $"image decode not scheduled (queue full): {src}");
                     throw;
                 }
+                finally { decodeGate.Release(); }
                 if (image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
                 bool accepted;
                 lock (context.ResourceGate)
@@ -567,6 +588,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); }
         }
 
+        var outstanding = new List<WorkHandle<FetchedPage>>();
         foreach (var (nodeId, src) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
@@ -575,8 +597,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var target = new Uri(baseUri, src);
             if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchHandle))
             {
+                // Incremental admission: wait until an earlier
+                // fetch settles before enqueueing the next one, so
+                // the pass's queue footprint stays within the
+                // admission window no matter how many images the
+                // page has. (Enqueueing the whole pass at once
+                // made the queue bound a page-size limit: images
+                // past it were rejected and lost.)
+                while (!context.Token.IsCancellationRequested)
+                {
+                    outstanding.RemoveAll(h => h.Completion.IsCompleted);
+                    if (outstanding.Count < AdmissionWindow) break;
+                    await Task.WhenAny(outstanding.Select(h => h.Completion));
+                }
+                if (context.Token.IsCancellationRequested) break;
                 fetchHandle = FetchShared(target);
                 byUri[target.AbsoluteUri] = fetchHandle;
+                outstanding.Add(fetchHandle);
             }
             pending.Add(AcceptAsync(nodeId, src, fetchHandle));
         }

@@ -2445,6 +2445,26 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     Console.WriteLine("Browser coordinator scope checks passed");
 }
 
+// ---- 47. Incremental admission (lifecycle fix 5): a page with
+// more images than the scheduler's queue bound must still be
+// collected in full. The view's queue bound is 8 and its page
+// has 24 images; enqueueing the whole pass at once (the old
+// behavior) rejected everything past the bound and lost it.
+{
+    var manyFetch = new ManyImageFetcher(24);
+    using var mView = new BrowserPageView(
+        new BrowserSession(new FakeParser(), manyFetch), manyFetch, networkGrant,
+        workBudget: new WorkBudget(MaxQueuedPerPage: 8));
+    await mView.NavigateAsync(new Uri("https://many.test/"));
+    for (int i = 0; i < 100 && mView.ImageCount < 24; i++) await Task.Delay(50);
+    Check(mView.ImageCount == 24, $"admission: all 24 images land although the queue bound is 8 (count {mView.ImageCount})");
+    mView.Relayout(1024);
+    var snapshot = mView.GetSnapshot();
+    Check(snapshot is not null && !snapshot.Diagnostics.Any(d => d.Contains("queue full")),
+        "admission: no image was rejected by the queue bound");
+    Console.WriteLine("Browser incremental-admission checks passed");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3088,6 +3108,32 @@ internal sealed class NavStubFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+}
+
+/// <summary>Serves one page naming N distinct images, and the
+/// image bytes for every other URL (section 47's oversized
+/// pass).</summary>
+sealed class ManyImageFetcher : PageFetcher
+{
+    private readonly int count;
+    public ManyImageFetcher(int count) => this.count = count;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        if (uri.AbsolutePath == "/")
+        {
+            var lines = string.Join("\n", Enumerable.Range(0, count).Select(i => $"img:m{i}.png"));
+            return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes(lines)));
+        }
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
+        return Task.FromResult(new FetchedPage(uri, 200, "image/png", null, png));
+    }
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
 }
 
 /// <summary>All text under a document, space-joined (check helper).</summary>
