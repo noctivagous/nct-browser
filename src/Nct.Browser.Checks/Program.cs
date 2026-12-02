@@ -3977,6 +3977,63 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("82: skipped (no Lexbor/JSC)");
 
+
+// 83: window platform surface, slice 1 (web-platform API
+// programme): self/globalThis identity, atob/btoa, crypto
+// randomness + SHA digests, performance marks/measures, and the
+// interface constructors with wrapper prototype chains — the
+// observed Tom's Hardware / NVIDIA first failures.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var apiFetcher = new ApiFetcher();
+    var apiView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), apiFetcher), apiFetcher, pageCapabilities: networkGrant);
+    await apiView.NavigateAsync(new Uri("https://api.test/"));
+    string AEv(string script) => apiView.Evaluate(script) as string ?? "";
+    bool AB(string script) => AEv(script) == "yes";
+    string Probe(string expr) => AEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    Check(AB("self === window && globalThis === window && self === globalThis ? 'yes' : 'no'"), "83: self, window and globalThis are the same object");
+    Check(Probe("atob('aGVsbG8=')") == "hello", "83: atob decodes padded base64");
+    Check(Probe("atob('aGVs bG8')") == "hello", "83: atob strips whitespace and supplies missing padding");
+    Check(Probe("btoa('hello')") == "aGVsbG8=", "83: btoa encodes with padding");
+    Check(Probe("atob('aGVsbG8!')") == "ERR:InvalidCharacterError", "83: atob rejects characters outside the alphabet by name");
+    Check(Probe("btoa('\\u0100')") == "ERR:InvalidCharacterError", "83: btoa rejects code points above 255 by name");
+    Check(Probe("atob('')") == "", "83: atob of the empty string");
+
+    Check(AB("(function(){ const a = new Uint8Array(64); const r = crypto.getRandomValues(a); return (r === a && a.some(v => v !== 0)) ? 'yes' : 'no'; })()"), "83: getRandomValues fills the array in place and returns it");
+    Check(Probe("(function(){ try { crypto.getRandomValues(new Float64Array(4)); return 'no-throw'; } catch (e) { return e.name; } })()") == "TypeError", "83: getRandomValues rejects float arrays");
+    Check(Probe("(function(){ try { crypto.getRandomValues(new Uint8Array(65537)); return 'no-throw'; } catch (e) { return e.name; } })()") == "QuotaExceededError", "83: getRandomValues enforces the 64KiB quota");
+    Check(Probe("crypto.randomUUID()") is { Length: 36 } uuid && uuid[8] == '-' && uuid[13] == '-' && uuid[14] == '4' && "89ab".Contains(uuid[19]), "83: randomUUID has the v4 shape");
+    Check(AB("crypto.randomUUID() !== crypto.randomUUID() ? 'yes' : 'no'"), "83: randomUUID values differ");
+
+    apiView.Evaluate("crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then(ab => { window.__digest = Array.from(new Uint8Array(ab)).map(b => b.toString(16).padStart(2, '0')).join(''); }, e => { window.__digest = 'ERR:' + e.name; });");
+    for (int i = 0; i < 50 && AEv("window.__digest || ''") == ""; i++) { apiView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(AEv("window.__digest || ''") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "83: subtle.digest SHA-256 of 'abc' matches the known vector");
+
+    apiView.Evaluate("performance.mark('a'); performance.mark('b'); window.__m = performance.measure('m1', 'a', 'b');");
+    Check(AB("performance.getEntriesByType('mark').length === 2 ? 'yes' : 'no'"), "83: marks are recorded");
+    Check(AB("performance.getEntriesByName('m1', 'measure').length === 1 && performance.getEntriesByName('m1', 'measure')[0].duration >= 0 ? 'yes' : 'no'"), "83: a measure between two marks is recorded with a duration");
+    Check(AB("typeof performance.mark('c').startTime === 'number' ? 'yes' : 'no'"), "83: mark returns its entry");
+    Check(Probe("performance.measure('x', 'missing-mark')") == "ERR:SyntaxError", "83: measuring from an unknown mark throws SyntaxError");
+    apiView.Evaluate("performance.clearMarks();");
+    Check(AB("performance.getEntriesByType('mark').length === 0 && performance.getEntriesByType('measure').length === 1 ? 'yes' : 'no'"), "83: clearMarks clears marks only");
+
+    Check(AB("typeof Element === 'function' && typeof Node === 'function' && typeof HTMLElement === 'function' && typeof Document === 'function' && typeof EventTarget === 'function' && typeof Event === 'function' && typeof CustomEvent === 'function' ? 'yes' : 'no'"), "83: the interface constructors exist");
+    Check(AB("document.getElementById('x') instanceof Element && document.getElementById('x') instanceof HTMLElement && document.getElementById('x') instanceof Node ? 'yes' : 'no'"), "83: element wrappers are instanceof Element, HTMLElement and Node");
+    Check(AB("document.querySelector('circle') instanceof Element && !(document.querySelector('circle') instanceof HTMLElement) ? 'yes' : 'no'"), "83: svg-subtree elements are Element but not HTMLElement");
+    Check(AB("document instanceof Document && document instanceof Node ? 'yes' : 'no'"), "83: the document wrapper joins the Document chain");
+    Check(Probe("new Node()") == "ERR:TypeError", "83: Node is an illegal constructor");
+    Check(AB("new Event('click') instanceof Event && new CustomEvent('x') instanceof CustomEvent && new CustomEvent('x') instanceof Event && !(new Event('x') instanceof CustomEvent) ? 'yes' : 'no'"), "83: constructed events are instanceof Event/CustomEvent as constructed");
+
+    apiView.Evaluate("window.__order = []; document.getElementById('x').addEventListener('ping', e => { window.__order.push('child:' + e.detail); e.preventDefault(); }); document.body.addEventListener('ping', e => window.__order.push('body:' + (e.target.id || '?'))); window.__ret = document.getElementById('x').dispatchEvent(new CustomEvent('ping', { bubbles: true, cancelable: true, detail: 7 }));");
+    Check(AEv("window.__order.join(',')") == "child:7,body:x", "83: a constructed CustomEvent bubbles with its detail");
+    Check(AB("window.__ret === false ? 'yes' : 'no'"), "83: dispatchEvent returns false when a cancelable event was prevented");
+    apiView.Evaluate("window.__nb = 0; document.body.addEventListener('nb', () => window.__nb++); document.getElementById('x').dispatchEvent(new Event('nb'));");
+    Check(AB("window.__nb === 0 ? 'yes' : 'no'"), "83: a non-bubbling constructed event stays at its target");
+    apiView.Dispose();
+}
+else Console.WriteLine("83: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4401,6 +4458,23 @@ sealed class MutationFetcher : PageFetcher
 
 /// <summary>Section 82's page: an interval mutates the DOM on
 /// every tick (append + remove), counting its own runs.</summary>
+
+/// <summary>Section 83's page: a div with a child, an svg subtree
+/// and a paragraph.</summary>
+sealed class ApiFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><body>
+        <div id="x"><span id="y">text</span></div>
+        <svg><circle id="c" r="5"></circle></svg>
+        <p id="z">para</p>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
 sealed class StressFetcher : PageFetcher
 {
     private const string Html = """

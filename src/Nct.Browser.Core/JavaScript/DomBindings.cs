@@ -216,6 +216,10 @@ internal sealed class DomBindings : IDisposable
     private static readonly SetPropertyCallback styleSetProperty = StyleSetProperty;
     private static readonly GetPropertyCallback getEventType = GetEventType;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
+    private static readonly GetPropertyCallback getEventDetail = GetEventDetail;
+    private static readonly GetPropertyCallback getEventBubbles = GetEventBubbles;
+    private static readonly GetPropertyCallback getEventCancelable = GetEventCancelable;
+    private static readonly GetPropertyCallback getEventDefaultPrevented = GetEventDefaultPrevented;
     private static readonly GetPropertyCallback getEventCurrentTarget = GetEventCurrentTarget;
     private static readonly CallAsFunctionCallback callPreventDefault = CallPreventDefault;
     private static readonly CallAsFunctionCallback callStopPropagation = CallStopPropagation;
@@ -249,6 +253,13 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> storageMethods = new(StringComparer.Ordinal);
     private IntPtr locationClass;
     private IntPtr performanceClass;
+    private readonly Dictionary<IntPtr, string> interfaceNames = [];
+    private IntPtr hasInstanceFunction;
+    private IntPtr nodePrototype;
+    private IntPtr elementPrototype;
+    private IntPtr htmlElementPrototype;
+    private IntPtr documentPrototype;
+    private readonly List<(string Name, string EntryType, double StartTime, double Duration)> performanceEntries = [];
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
     private readonly double timeOriginMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private readonly List<AbortSignalState> abortSignals = [];
@@ -329,6 +340,7 @@ internal sealed class DomBindings : IDisposable
         InstallMutationObserver();
         InstallUrlAndImage();
         InstallStorage();
+        InstallWindowPlatform();
     }
 
     private void SetGlobal(string name, IntPtr value)
@@ -388,6 +400,8 @@ internal sealed class DomBindings : IDisposable
         var args = new IntPtr[count];
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
         if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
+        if (host.Name.StartsWith("base64.", StringComparison.Ordinal) || host.Name.StartsWith("perf.", StringComparison.Ordinal) || host.Name.StartsWith("crypto.", StringComparison.Ordinal))
+            return bindings.PlatformDispatch(ctx, host.Name, args, out exception);
         return host.Name switch
         {
             "windowAddEventListener" => bindings.WindowAddListener(ctx, args),
@@ -401,6 +415,8 @@ internal sealed class DomBindings : IDisposable
             "locationAccessorGet" => bindings.LocationAccessorGet(),
             "locationAccessorSet" => bindings.LocationAccessorSet(ctx, args),
             "mutationDeliver" => bindings.DeliverMutations(ctx, host),
+            "interfaceHasInstance" => bindings.InterfaceHasInstance(ctx, thisObject, args),
+            "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
             "fetch" => bindings.StartFetch(ctx, args),
             "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
@@ -637,6 +653,13 @@ internal sealed class DomBindings : IDisposable
         var performance = JSObjectMake(context, performanceClass, IntPtr.Zero);
         SetProp(performance, "now", MakeHostFunction("performanceNow"));
         SetProp(performance, "timeOrigin", JSValueMakeNumber(context, timeOriginMs));
+        SetProp(performance, "mark", MakeHostFunction("perf.mark"));
+        SetProp(performance, "measure", MakeHostFunction("perf.measure"));
+        SetProp(performance, "clearMarks", MakeHostFunction("perf.clearMarks"));
+        SetProp(performance, "clearMeasures", MakeHostFunction("perf.clearMeasures"));
+        SetProp(performance, "getEntries", MakeHostFunction("perf.getEntries"));
+        SetProp(performance, "getEntriesByType", MakeHostFunction("perf.getEntriesByType"));
+        SetProp(performance, "getEntriesByName", MakeHostFunction("perf.getEntriesByName"));
         SetGlobal("performance", performance);
 
         if (navigation is null) return;
@@ -2020,6 +2043,16 @@ internal sealed class DomBindings : IDisposable
         var handle = GCHandle.Alloc(new Target(this, node));
         var obj = JSObjectMake(context, jsClass, GCHandle.ToIntPtr(handle));
         JSValueProtect(context, obj);
+        // The wrapper deliberately keeps the prototype JavaScriptCore
+        // gave it. Setting one of the interface prototypes here was
+        // tried and measured (Checks probe, 2026-12-02): on this
+        // build, JSObjectSetPrototype on a class object drops the
+        // class's static function table - document.createElement and
+        // document.addEventListener read as undefined afterwards,
+        // while callback-backed values (document.body) survive.
+        // instanceof for the interfaces is therefore provided by
+        // Symbol.hasInstance on the constructors (see MakeInterface),
+        // not by the prototype chain.
         wrappers[node.Id] = obj;
         return obj;
     }
@@ -2169,6 +2202,7 @@ internal sealed class DomBindings : IDisposable
         ("getElementsByClassName", callGetElementsByClassName, 0),
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
+        ("dispatchEvent", callDispatchEvent, 0),
         ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
         ("prepend", callPrepend, 0),
         ("focus", callFocus, 0),
@@ -3326,6 +3360,7 @@ internal sealed class DomBindings : IDisposable
         ("getElementsByClassName", callGetElementsByClassName, 0),
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
+        ("dispatchEvent", callDispatchEvent, 0),
         ("getSelection", callDocumentGetSelection, 0)
     ];
 
@@ -3395,6 +3430,13 @@ internal sealed class DomBindings : IDisposable
 
 
     // ---- selectors, relatives, classList --------------------------------------
+
+    private static bool InSvgSubtree(BrowserDocument.Node node)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+            if (string.Equals(current.Name, "svg", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
 
     private IntPtr WrapNode(BrowserDocument.Node node) =>
         ReferenceEquals(node, document.DocumentNode) && wrappers.TryGetValue(node.Id, out var doc) ? doc : WrapElement(node);
@@ -4352,6 +4394,11 @@ internal sealed class DomBindings : IDisposable
         public BrowserDocument.Node? CurrentNode;
         public bool Prevented;
         public bool Stopped;
+        public bool Bubbles;
+        public bool Cancelable;
+        public bool Composed;
+        public bool IsCustom;
+        public IntPtr Detail;
     }
 
     private static EventState? EventStateOf(IntPtr obj)
@@ -4364,7 +4411,11 @@ internal sealed class DomBindings : IDisposable
     [
         ("type", getEventType, null, 2),
         ("target", getEventTarget, null, 2),
-        ("currentTarget", getEventCurrentTarget, null, 2)
+        ("currentTarget", getEventCurrentTarget, null, 2),
+        ("detail", getEventDetail, null, 2),
+        ("bubbles", getEventBubbles, null, 2),
+        ("cancelable", getEventCancelable, null, 2),
+        ("defaultPrevented", getEventDefaultPrevented, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] EventFunctions() =>
@@ -4496,9 +4547,22 @@ internal sealed class DomBindings : IDisposable
 
     internal bool DispatchEvent(BrowserDocument.Node target, string type)
     {
-        var state = new EventState { Type = type, TargetNode = target, Bindings = this };
+        var state = new EventState { Type = type, TargetNode = target, Bindings = this, Bubbles = true, Cancelable = true };
         var handle = GCHandle.Alloc(state);
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        return DispatchEventObject(state, eventObject, honorBubbles: false);
+    }
+
+    /// <summary>Delivers an event object to listeners along the
+    /// target's ancestor chain. Internal dispatches always bubble
+    /// (the historical behavior the page pipeline relies on);
+    /// page-constructed events dispatched through dispatchEvent
+    /// honor their bubbles flag. Returns whether the default was
+    /// prevented.</summary>
+    private bool DispatchEventObject(EventState state, IntPtr eventObject, bool honorBubbles)
+    {
+        var target = state.TargetNode;
+        if (target is null) return state.Prevented;
         var args = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
@@ -4506,7 +4570,7 @@ internal sealed class DomBindings : IDisposable
             for (var current = target; current is not null; current = current.Parent)
             {
                 state.CurrentNode = current;
-                if (listeners.TryGetValue(current.Id, out var byType) && byType.TryGetValue(type, out var list))
+                if (listeners.TryGetValue(current.Id, out var byType) && byType.TryGetValue(state.Type, out var list))
                 {
                     foreach (var function in list.ToArray())
                     {
@@ -4516,11 +4580,480 @@ internal sealed class DomBindings : IDisposable
                     }
                 }
                 if (state.Stopped) break;
+                if (honorBubbles && !state.Bubbles) break;
             }
         }
         finally { Marshal.FreeHGlobal(args); }
         return state.Prevented;
     }
+
+    private static readonly CallAsFunctionCallback callDispatchEvent = CallDispatchEvent;
+
+    private static IntPtr CallDispatchEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1 || EventStateOf(ReadArg(arguments, 0)) is not { } state)
+        {
+            if (target is not null) exception = target.Bindings.MakeNamedError("TypeError", "dispatchEvent requires an Event argument.");
+            return JSValueMakeBoolean(ctx, true);
+        }
+        state.Bindings ??= target.Bindings;
+        state.TargetNode = target.Node;
+        target.Bindings.DispatchEventObject(state, ReadArg(arguments, 0), honorBubbles: true);
+        return JSValueMakeBoolean(ctx, !(state.Cancelable && state.Prevented));
+    }
+
+
+    // ---- window platform surface (web-platform API programme, slice 1) ------
+    //
+    // self, atob/btoa, crypto (OS randomness + SHA digests),
+    // performance entries (mark/measure), and the interface
+    // constructors (EventTarget, Node, Element, HTMLElement,
+    // Document, Event, CustomEvent) whose absence was the first
+    // causal failure on Tom's Hardware and NVIDIA's scripts.
+
+    private void InstallWindowPlatform()
+    {
+        var global = JSContextGetGlobalObject(context);
+        SetGlobal("self", global);
+        SetGlobal("atob", MakeHostFunction("base64.atob"));
+        SetGlobal("btoa", MakeHostFunction("base64.btoa"));
+
+        var cryptoClass = CreateClass("NctCrypto", [], []);
+        var crypto = JSObjectMake(context, cryptoClass, IntPtr.Zero);
+        SetProp(crypto, "getRandomValues", MakeHostFunction("crypto.getRandomValues"));
+        SetProp(crypto, "randomUUID", MakeHostFunction("crypto.randomUUID"));
+        var subtleClass = CreateClass("NctSubtleCrypto", [], []);
+        var subtle = JSObjectMake(context, subtleClass, IntPtr.Zero);
+        SetProp(subtle, "digest", MakeHostFunction("crypto.digest"));
+        SetProp(crypto, "subtle", subtle);
+        SetGlobal("crypto", crypto);
+
+        InstallInterfaces();
+    }
+
+    private void InstallInterfaces()
+    {
+        SetGlobal("__nctConstructEvent", MakeHostFunction("constructEventHost"));
+        var eventTargetPrototype = MakeInterface("EventTarget", IntPtr.Zero, InterfaceKind.Illegal);
+        nodePrototype = MakeInterface("Node", eventTargetPrototype, InterfaceKind.Illegal);
+        elementPrototype = MakeInterface("Element", nodePrototype, InterfaceKind.Illegal);
+        htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.Illegal);
+        documentPrototype = MakeInterface("Document", nodePrototype, InterfaceKind.Illegal);
+        var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
+        MakeInterface("CustomEvent", eventPrototype, InterfaceKind.CustomEvent);
+    }
+
+    /// <summary>Creates an interface constructor whose prototype is a
+    /// fresh object chained to the parent interface's prototype, and
+    /// registers the global. Returns the prototype object.</summary>
+    private enum InterfaceKind { Illegal, Event, CustomEvent }
+
+    /// <summary>Creates an interface constructor and its prototype.
+    /// The constructor is a real JavaScript function, evaluated from
+    /// a one-line source: JSObjectMakeConstructor objects report
+    /// typeof "object" on this JavaScriptCore build (measured,
+    /// Checks section 83), which fails the feature checks pages run
+    /// first. Illegal interfaces throw from the function body; the
+    /// event interfaces return the object a host bridge builds with
+    /// the event class, which a constructor may do in place of
+    /// its implicit this. Returns the prototype object.</summary>
+    private IntPtr MakeInterface(string name, IntPtr parentPrototype, InterfaceKind kind)
+    {
+        var proto = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        if (parentPrototype != IntPtr.Zero) JSObjectSetPrototype(context, proto, parentPrototype);
+        var ctor = EvaluateFunction(kind switch
+        {
+            InterfaceKind.Event => "(function Event(type, init) { return __nctConstructEvent(type, init, false); })",
+            InterfaceKind.CustomEvent => "(function CustomEvent(type, init) { return __nctConstructEvent(type, init, true); })",
+            _ => $"(function {name}() {{ throw new TypeError('Illegal constructor'); }})",
+        });
+        interfaceNames[ctor] = name;
+        SetProp(ctor, "prototype", proto);
+        SetProp(proto, "constructor", ctor);
+        SetGlobal(name, ctor);
+        InstallHasInstance(name);
+        return proto;
+    }
+
+    private IntPtr EvaluateFunction(string sourceText)
+    {
+        var source = JSStringCreateWithUTF8CString(sourceText);
+        try
+        {
+            var fn = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out _);
+            if (fn != IntPtr.Zero) JSValueProtect(context, fn);
+            return fn;
+        }
+        finally { JSStringRelease(source); }
+    }
+
+    /// <summary>The host half of the Event/CustomEvent constructors:
+    /// builds the event object with the event class from the
+    /// (type, init, custom) arguments the JS constructor forwards.</summary>
+    private IntPtr ConstructEventFromHost(IntPtr ctx, IntPtr[] args)
+    {
+        var custom = args.Length >= 3 && JSValueToBoolean(ctx, args[2]);
+        var state = new EventState { Type = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "", Bindings = this, IsCustom = custom };
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            var init = args[1];
+            state.Bubbles = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "bubbles"));
+            state.Cancelable = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "cancelable"));
+            state.Composed = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "composed"));
+            if (custom)
+            {
+                state.Detail = GetNamedProp(ctx, init, "detail");
+                if (state.Detail != IntPtr.Zero) JSValueProtect(ctx, state.Detail);
+            }
+        }
+        var obj = JSObjectMake(ctx, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        return obj;
+    }
+
+    /// <summary>Gives an interface constructor a working instanceof
+    /// through Symbol.hasInstance: the wrappers are class objects
+    /// whose prototype chain cannot be extended (see MakeWrapper),
+    /// so the constructor itself answers the question from the
+    /// object's private data. The shared host function is reached
+    /// through a helper global the defineProperty snippet reads.</summary>
+    private void InstallHasInstance(string name)
+    {
+        if (hasInstanceFunction == IntPtr.Zero)
+        {
+            hasInstanceFunction = MakeHostFunction("interfaceHasInstance");
+            SetGlobal("__nctHasInstance", hasInstanceFunction);
+        }
+        // The bare name, not window.<name>: the interfaces are
+        // installed before the constructor sets the window global.
+        var source = JSStringCreateWithUTF8CString($"Object.defineProperty({name}, Symbol.hasInstance, {{ value: __nctHasInstance, configurable: true }})");
+        try { JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out _); }
+        finally { JSStringRelease(source); }
+    }
+
+    private IntPtr InterfaceHasInstance(IntPtr ctx, IntPtr thisObject, IntPtr[] args)
+    {
+        if (args.Length < 1 || !interfaceNames.TryGetValue(thisObject, out var name) || !JSValueIsObject(ctx, args[0]))
+            return JSValueMakeBoolean(ctx, false);
+        var obj = args[0];
+        if (obj == JSContextGetGlobalObject(ctx))
+            return JSValueMakeBoolean(ctx, name == "EventTarget");
+        // Node wrappers carry a Target in their private data and
+        // event objects an EventState; both casts are blind, so each
+        // is attempted under a guard and the other is tried on a miss.
+        Target? target = null;
+        try { target = TargetOf(obj); } catch (InvalidCastException) { }
+        if (target is not null)
+        {
+            var node = target.Node;
+            return JSValueMakeBoolean(ctx, name switch
+            {
+                "EventTarget" or "Node" => true,
+                "Document" => node.Kind == BrowserNodeKind.Document,
+                "Element" => node.Kind == BrowserNodeKind.Element,
+                "HTMLElement" => node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node),
+                _ => false,
+            });
+        }
+        EventState? state = null;
+        try { state = EventStateOf(obj); } catch (InvalidCastException) { }
+        if (state is not null)
+            return JSValueMakeBoolean(ctx, name switch { "Event" => true, "CustomEvent" => state.IsCustom, _ => false });
+        return JSValueMakeBoolean(ctx, false);
+    }
+
+    private static IntPtr GetEventDetail(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        return state is null || state.Detail == IntPtr.Zero ? JSValueMakeUndefined(ctx) : state.Detail;
+    }
+
+    private static IntPtr GetEventBubbles(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, EventStateOf(obj)?.Bubbles ?? false);
+    }
+
+    private static IntPtr GetEventCancelable(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, EventStateOf(obj)?.Cancelable ?? false);
+    }
+
+    private static IntPtr GetEventDefaultPrevented(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, EventStateOf(obj)?.Prevented ?? false);
+    }
+
+    private IntPtr PlatformDispatch(IntPtr ctx, string name, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        switch (name)
+        {
+            case "base64.atob": return Base64(ctx, args, decode: true, ref exception);
+            case "base64.btoa": return Base64(ctx, args, decode: false, ref exception);
+            case "perf.mark": return PerformanceMark(ctx, args, ref exception);
+            case "perf.measure": return PerformanceMeasure(ctx, args, ref exception);
+            case "perf.clearMarks": PerformanceClear(args, "mark"); return JSValueMakeUndefined(ctx);
+            case "perf.clearMeasures": PerformanceClear(args, "measure"); return JSValueMakeUndefined(ctx);
+            case "perf.getEntries": return PerformanceEntries(ctx, null, null);
+            case "perf.getEntriesByType": return PerformanceEntries(ctx, args.Length > 0 ? ToManagedString(ctx, args[0]) : null, null);
+            case "perf.getEntriesByName": return PerformanceEntries(ctx, args.Length > 1 ? ToManagedString(ctx, args[1]) : null, args.Length > 0 ? ToManagedString(ctx, args[0]) : null);
+            case "crypto.getRandomValues": return CryptoGetRandomValues(ctx, args, ref exception);
+            case "crypto.randomUUID": return CryptoRandomUuid(ctx);
+            case "crypto.digest": return CryptoDigest(ctx, args, ref exception);
+            default: return JSValueMakeUndefined(ctx);
+        }
+    }
+
+    // atob/btoa follow the HTML forgiving-base64 rules: whitespace is
+    // stripped, missing padding is supplied, and anything outside the
+    // alphabet (or a code point above 255 for btoa) is an
+    // InvalidCharacterError. Strings are byte strings: code point =
+    // byte value.
+    private IntPtr Base64(IntPtr ctx, IntPtr[] args, bool decode, ref IntPtr exception)
+    {
+        if (args.Length < 1) { exception = MakeNamedError("TypeError", (decode ? "atob" : "btoa") + " requires an argument."); return JSValueMakeUndefined(ctx); }
+        var input = ToManagedString(ctx, args[0]);
+        if (!decode)
+        {
+            var bytes = new byte[input.Length];
+            for (int i = 0; i < input.Length; i++)
+            {
+                if (input[i] > 255) { exception = MakeNamedError("InvalidCharacterError", "The string to be encoded contains characters outside of the Latin1 range."); return JSValueMakeUndefined(ctx); }
+                bytes[i] = (byte)input[i];
+            }
+            return MakeString(ctx, Convert.ToBase64String(bytes));
+        }
+        var stripped = new string(input.Where(c => c is not (' ' or '\t' or '\n' or '\f' or '\r')).ToArray());
+        if (stripped.Length % 4 == 1) { exception = MakeNamedError("InvalidCharacterError", "The string to be decoded is not correctly encoded."); return JSValueMakeUndefined(ctx); }
+        var body = stripped.TrimEnd('=');
+        if (stripped.Length - body.Length > 2 || body.Contains('='))
+        { exception = MakeNamedError("InvalidCharacterError", "The string to be decoded is not correctly encoded."); return JSValueMakeUndefined(ctx); }
+        var padded = body + new string('=', (4 - body.Length % 4) % 4);
+        byte[] decoded;
+        try { decoded = Convert.FromBase64String(padded); }
+        catch (FormatException) { exception = MakeNamedError("InvalidCharacterError", "The string to be decoded is not correctly encoded."); return JSValueMakeUndefined(ctx); }
+        var chars = new ushort[decoded.Length];
+        for (int i = 0; i < decoded.Length; i++) chars[i] = decoded[i];
+        var jsString = JSStringCreateWithCharacters(chars, (nuint)chars.Length);
+        var result = JSValueMakeString(ctx, jsString);
+        JSStringRelease(jsString);
+        return result;
+    }
+
+    private void PerformanceAdd(string name, string entryType, double startTime, double duration)
+    {
+        while (performanceEntries.Count >= 1000) performanceEntries.RemoveAt(0);
+        performanceEntries.Add((name, entryType, startTime, duration));
+    }
+
+    private IntPtr PerformanceEntryObject((string Name, string EntryType, double StartTime, double Duration) entry)
+    {
+        var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(obj, "name", MakeString(context, entry.Name));
+        SetProp(obj, "entryType", MakeString(context, entry.EntryType));
+        SetProp(obj, "startTime", JSValueMakeNumber(context, entry.StartTime));
+        SetProp(obj, "duration", JSValueMakeNumber(context, entry.Duration));
+        return obj;
+    }
+
+    private IntPtr PerformanceMark(IntPtr ctx, IntPtr[] args, ref IntPtr exception)
+    {
+        if (args.Length < 1) { exception = MakeNamedError("TypeError", "performance.mark requires a name."); return JSValueMakeUndefined(ctx); }
+        var name = ToManagedString(ctx, args[0]);
+        double start = clock.Elapsed.TotalMilliseconds;
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            var startTime = GetNamedProp(ctx, args[1], "startTime");
+            if (!JSValueIsUndefined(ctx, startTime)) start = JSValueToNumber(ctx, startTime, out _);
+        }
+        if (start < 0) { exception = MakeNamedError("SyntaxError", "The startTime of a mark cannot be negative."); return JSValueMakeUndefined(ctx); }
+        PerformanceAdd(name, "mark", start, 0);
+        return PerformanceEntryObject((name, "mark", start, 0));
+    }
+
+    private double? PerformanceMarkTime(string name) =>
+        performanceEntries.LastOrDefault(e => e.EntryType == "mark" && e.Name == name) is { } found && found.Name == name ? found.StartTime : null;
+
+    private IntPtr PerformanceMeasure(IntPtr ctx, IntPtr[] args, ref IntPtr exception)
+    {
+        if (args.Length < 1) { exception = MakeNamedError("TypeError", "performance.measure requires a name."); return JSValueMakeUndefined(ctx); }
+        var name = ToManagedString(ctx, args[0]);
+        double? start = null, end = null, duration = null;
+
+        double ResolveTime(IntPtr value, string what)
+        {
+            if (JSValueIsNumber(ctx, value)) return JSValueToNumber(ctx, value, out _);
+            var markName = ToManagedString(ctx, value);
+            if (PerformanceMarkTime(markName) is { } t) return t;
+            throw new PlatformMeasureException($"The mark '{markName}' does not exist (measuring {what}).");
+        }
+
+        try
+        {
+            if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+            {
+                var options = args[1];
+                var durationValue = GetNamedProp(ctx, options, "duration");
+                if (!JSValueIsUndefined(ctx, durationValue)) duration = JSValueToNumber(ctx, durationValue, out _);
+                var startValue = GetNamedProp(ctx, options, "start");
+                if (!JSValueIsUndefined(ctx, startValue)) start = ResolveTime(startValue, "start");
+                var endValue = GetNamedProp(ctx, options, "end");
+                if (!JSValueIsUndefined(ctx, endValue)) end = ResolveTime(endValue, "end");
+            }
+            else
+            {
+                if (args.Length >= 2 && !JSValueIsUndefined(ctx, args[1])) start = ResolveTime(args[1], "start");
+                if (args.Length >= 3 && !JSValueIsUndefined(ctx, args[2])) end = ResolveTime(args[2], "end");
+            }
+        }
+        catch (PlatformMeasureException ex) { exception = MakeNamedError("SyntaxError", ex.Message); return JSValueMakeUndefined(ctx); }
+
+        double finalStart, finalDuration;
+        if (duration is { } d)
+        {
+            if (d < 0) { exception = MakeNamedError("TypeError", "The duration of a measure cannot be negative."); return JSValueMakeUndefined(ctx); }
+            finalDuration = d;
+            finalStart = start ?? (end is { } e ? e - d : 0);
+        }
+        else
+        {
+            finalStart = start ?? 0;
+            finalDuration = (end ?? clock.Elapsed.TotalMilliseconds) - finalStart;
+        }
+        PerformanceAdd(name, "measure", finalStart, finalDuration);
+        return PerformanceEntryObject((name, "measure", finalStart, finalDuration));
+    }
+
+    private sealed class PlatformMeasureException(string message) : Exception(message);
+
+    private void PerformanceClear(IntPtr[] args, string entryType)
+    {
+        string? name = args.Length > 0 ? ToManagedString(context, args[0]) : null;
+        performanceEntries.RemoveAll(e => e.EntryType == entryType && (name is null || e.Name == name));
+    }
+
+    private IntPtr PerformanceEntries(IntPtr ctx, string? type, string? name)
+    {
+        var matches = performanceEntries.Where(e => (type is null || e.EntryType == type) && (name is null || e.Name == name)).ToArray();
+        return MakeArray(matches.Select(PerformanceEntryObject).ToArray());
+    }
+
+    // crypto.getRandomValues fills an integer typed array from the
+    // operating system's random source (never Math.random); the
+    // 64KiB quota and the float/BigInt exclusions follow the spec.
+    // Typed-array type ordinals are pinned from the bundled
+    // JavaScriptCore headers (JSValueRef.h): integer views are
+    // 0-6, Float32/Float64 are 7-8, BigInt views are 11-12.
+    private IntPtr CryptoGetRandomValues(IntPtr ctx, IntPtr[] args, ref IntPtr exception)
+    {
+        var arrayType = args.Length >= 1 ? JSValueGetTypedArrayType(ctx, args[0]) : 10;
+        if (args.Length < 1 || arrayType < 0 || arrayType > 6)
+        {
+            exception = MakeNamedError("TypeError", "getRandomValues requires an integer typed array.");
+            return JSValueMakeUndefined(ctx);
+        }
+        // The byte length comes from JSObjectGetTypedArrayByteLength:
+        // the BytesPtr out-parameter reads 0 on this JavaScriptCore
+        // build (measured, Checks section 83), while the pointer
+        // itself is the live backing store.
+        var ptr = JSObjectGetTypedArrayBytesPtr(ctx, args[0], out _);
+        var byteLength = JSObjectGetTypedArrayByteLength(ctx, args[0]);
+        if (ptr == IntPtr.Zero) { exception = MakeNamedError("TypeError", "getRandomValues requires an integer typed array."); return JSValueMakeUndefined(ctx); }
+        if (byteLength > 65536) { exception = MakeNamedError("QuotaExceededError", "getRandomValues is limited to 65536 bytes per call."); return JSValueMakeUndefined(ctx); }
+        var bytes = new byte[(int)byteLength];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(bytes);
+        Marshal.Copy(bytes, 0, ptr, bytes.Length);
+        return args[0];
+    }
+
+    private IntPtr CryptoRandomUuid(IntPtr ctx)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(bytes);
+        bytes[6] = (byte)((bytes[6] & 0x0f) | 0x40);
+        bytes[8] = (byte)((bytes[8] & 0x3f) | 0x80);
+        var hex = Convert.ToHexString(bytes).ToLowerInvariant();
+        var uuid = $"{hex[..8]}-{hex[8..12]}-{hex[12..16]}-{hex[16..20]}-{hex[20..]}";
+        return MakeString(ctx, uuid);
+    }
+
+    // subtle.digest for the SHA family, resolved with a real
+    // ArrayBuffer over a CRT-owned copy (the engine frees it
+    // through the deallocator when the buffer is collected).
+    private IntPtr CryptoDigest(IntPtr ctx, IntPtr[] args, ref IntPtr exception)
+    {
+        string algorithm = "";
+        if (args.Length >= 1)
+            algorithm = JSValueIsObject(ctx, args[0]) ? ToManagedString(ctx, GetNamedProp(ctx, args[0], "name")) : ToManagedString(ctx, args[0]);
+        byte[] data = [];
+        if (args.Length >= 2)
+        {
+            // Same measured quirk as getRandomValues: lengths come
+            // from the dedicated ByteLength functions, not the
+            // BytesPtr out-parameters. The kind decides which pair.
+            var kind = JSValueGetTypedArrayType(ctx, args[1]);
+            var (ptr, length) = kind == 9
+                ? (JSObjectGetArrayBufferBytesPtr(ctx, args[1], out _), JSObjectGetArrayBufferByteLength(ctx, args[1]))
+                : (JSObjectGetTypedArrayBytesPtr(ctx, args[1], out _), JSObjectGetTypedArrayByteLength(ctx, args[1]));
+            if (ptr != IntPtr.Zero && length <= 64 * 1024 * 1024)
+            {
+                data = new byte[(int)length];
+                Marshal.Copy(ptr, data, 0, data.Length);
+            }
+        }
+        byte[] hash;
+        try
+        {
+            hash = algorithm.ToUpperInvariant() switch
+            {
+                "SHA-1" => System.Security.Cryptography.SHA1.HashData(data),
+                "SHA-256" => System.Security.Cryptography.SHA256.HashData(data),
+                "SHA-384" => System.Security.Cryptography.SHA384.HashData(data),
+                "SHA-512" => System.Security.Cryptography.SHA512.HashData(data),
+                _ => throw new PlatformMeasureException($"Unsupported digest algorithm '{algorithm}'."),
+            };
+        }
+        catch (PlatformMeasureException ex)
+        {
+            var promiseCtor0 = GetGlobalProp("Promise");
+            var rejectName = JSStringCreateWithUTF8CString("reject");
+            var reject = JSObjectGetProperty(ctx, promiseCtor0, rejectName, out _);
+            JSStringRelease(rejectName);
+            var errBuffer = Marshal.AllocHGlobal(IntPtr.Size);
+            try
+            {
+                Marshal.WriteIntPtr(errBuffer, MakeNamedError("NotSupportedError", ex.Message));
+                return JSObjectCallAsFunction(ctx, reject, promiseCtor0, 1, errBuffer, out _);
+            }
+            finally { Marshal.FreeHGlobal(errBuffer); }
+        }
+        var buffer = CryptoMalloc((nuint)hash.Length);
+        Marshal.Copy(hash, 0, buffer, hash.Length);
+        var arrayBuffer = JSObjectMakeArrayBufferWithBytesNoCopy(ctx, buffer, (nuint)hash.Length, arrayBufferDeallocator, IntPtr.Zero);
+        var promiseCtor = GetGlobalProp("Promise");
+        var resolveName = JSStringCreateWithUTF8CString("resolve");
+        var resolve = JSObjectGetProperty(ctx, promiseCtor, resolveName, out _);
+        JSStringRelease(resolveName);
+        var argBuffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(argBuffer, arrayBuffer);
+            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, argBuffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(argBuffer); }
+    }
+
+    private delegate void ArrayBufferDeallocator(IntPtr bytes, IntPtr deallocatorContext);
+    private static readonly ArrayBufferDeallocator arrayBufferDeallocator = (bytes, _) => CryptoFree(bytes);
+
+    [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "malloc")] private static extern IntPtr CryptoMalloc(nuint size);
+    [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "free")] private static extern void CryptoFree(IntPtr ptr);
 
     // ---- helpers ----------------------------------------------------------------
 
@@ -4676,6 +5209,14 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSClassCreate(ref JSClassDefinition definition);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSClassRelease(IntPtr jsClass);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMake(IntPtr ctx, IntPtr jsClass, IntPtr data);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetPrototype(IntPtr ctx, IntPtr obj, IntPtr prototype);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithCharacters([MarshalAs(UnmanagedType.LPArray)] ushort[] chars, nuint numChars);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int JSValueGetTypedArrayType(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetTypedArrayBytesPtr(IntPtr ctx, IntPtr obj, out nuint byteLength);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetArrayBufferBytesPtr(IntPtr ctx, IntPtr obj, out nuint byteLength);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSObjectGetTypedArrayByteLength(IntPtr ctx, IntPtr obj);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSObjectGetArrayBufferByteLength(IntPtr ctx, IntPtr obj);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArrayBufferWithBytesNoCopy(IntPtr ctx, IntPtr bytes, nuint byteLength, ArrayBufferDeallocator deallocator, IntPtr deallocatorContext);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPrivate(IntPtr obj);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSContextGetGlobalObject(IntPtr ctx);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, uint attributes, out IntPtr exception);

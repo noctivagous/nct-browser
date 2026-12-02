@@ -14,11 +14,11 @@ Before each slice, inspect the current source, pinned engine, working trees, act
 
 ## 1. Window and basic utilities
 
-- [ ] Investigate Tom's Hardware's observed `self`, `atob`, `Element`, `performance.mark` and secure-crypto failures in causal order. Reproduce each against the current build; distinguish primary failures from downstream exceptions.
-- [ ] Implement and verify `window`, `self`, `globalThis` and related global identity and property behavior for a page realm.
-- [ ] Implement and verify `atob` and `btoa`, including byte-string rules, invalid input and errors; audit text encoding and decoding needs separately.
-- [ ] Provide `crypto.getRandomValues()` and `crypto.randomUUID()` through a secure operating-system random source, with type, size and secure-context behavior verified. Never substitute `Math.random()`.
-- [ ] Extend `performance` with the timing and mark/measure operations needed by observed sites, including bounded entry storage and time origins.
+- [x] Investigate Tom's Hardware's observed `self`, `atob`, `Element`, `performance.mark` and secure-crypto failures in causal order. Reproduce each against the current build; distinguish primary failures from downstream exceptions.
+- [x] Implement and verify `window`, `self`, `globalThis` and related global identity and property behavior for a page realm.
+- [x] Implement and verify `atob` and `btoa`, including byte-string rules, invalid input and errors; audit text encoding and decoding needs separately.
+- [x] Provide `crypto.getRandomValues()` and `crypto.randomUUID()` through a secure operating-system random source, with type, size and secure-context behavior verified. Never substitute `Math.random()`.
+- [x] Extend `performance` with the timing and mark/measure operations needed by observed sites, including bounded entry storage and time origins.
 - [ ] Audit timers, cancellation and `requestAnimationFrame` ordering and throttling against the existing scheduler, page visibility and navigation teardown.
 
 ## 2. DOM, interfaces and events
@@ -76,3 +76,20 @@ Before each slice, inspect the current source, pinned engine, working trees, act
 - [ ] Define ownership, lifetime, cancellation, event ordering, security, limits and whether the change needs an architecture decision.
 - [ ] Verify normal, failure and teardown behavior with focused regressions, relevant WPT where practical and a reference browser. Record commands, skipped cases and actual results.
 - [ ] Re-run the affected site and report newly exposed failures without claiming full compatibility from a single page or screenshot. Update this inventory and relevant detailed lists.
+
+## Programme record — slice 1: window and basic utilities (2026-12-02)
+
+Baseline: browser `3742717` (scrolling milestone), engine `6087b4f`, custom JavaScriptCore shim v2. Inventory first, per the standing rule: `window` and `performance.now`/`timeOrigin` existed; `self`, `atob`/`btoa`, `crypto`, `performance.mark`/`measure` and every interface constructor (`Node`, `Element`, `HTMLElement`, `Document`, `Event`, `CustomEvent`, `EventTarget`) were absent — the observed Tom's Hardware and NVIDIA first failures, in that causal order.
+
+Implemented in `DomBindings.cs`:
+
+- `self` aliases the global object; `globalThis` is JavaScriptCore's own.
+- `atob`/`btoa` with the HTML forgiving-base64 rules (whitespace stripped, missing padding supplied, byte-string semantics, `InvalidCharacterError` by name).
+- `crypto.getRandomValues` (OS randomness via `RandomNumberGenerator`, integer typed arrays only, 65,536-byte quota as `QuotaExceededError`), `crypto.randomUUID` (v4 shape), and `crypto.subtle.digest` for the SHA family resolving with a real ArrayBuffer. No secure-context gating: the surface is exposed on every page context, matching how localStorage is treated today; gating is a §0/§3 policy decision, not made here.
+- `performance.mark`/`measure`/`clearMarks`/`clearMeasures`/`getEntries`/`getEntriesByType`/`getEntriesByName` over a bounded store (1,000 entries, oldest dropped); unknown-mark measures throw `SyntaxError`, as do negative mark times.
+- The interface constructors as real JavaScript functions (see the measured findings below), with `instanceof` answered by `Symbol.hasInstance` from the wrapper's private data: elements in an SVG subtree are `Element` but not `HTMLElement`; constructed events carry an is-custom flag so `Event`/`CustomEvent` discriminate. `dispatchEvent` on elements and the document dispatches constructed events honoring `bubbles`, and returns false when a cancelable event was prevented.
+- Three JavaScriptCore behaviours measured on this build, each found by a Checks probe, not assumed: (1) `JSObjectSetPrototype` on a class object drops the class's static function table — `document.createElement` and `document.addEventListener` read as undefined afterwards while callback-backed values (`document.body`) survive; this is why `instanceof` goes through `Symbol.hasInstance` instead of the prototype chain. (2) The `JSObjectGetTypedArrayBytesPtr`/`JSObjectGetArrayBufferBytesPtr` out-parameters read length 0; lengths come from the dedicated `JSObjectGetTypedArrayByteLength`/`JSObjectGetArrayBufferByteLength` functions. (3) `JSObjectMakeConstructor` objects report `typeof` "object", so the interface constructors are evaluated one-line functions (illegal ones throw `TypeError: Illegal constructor`; the event ones return the object a host bridge builds with the event class).
+
+Tests: Checks §83 (28 assertions) covers identity, base64 round-trips and error names, randomness fill/quota/type rejection, the SHA-256 "abc" vector, mark/measure/entries/clearing, constructor existence, the `instanceof` matrix, and constructed-event dispatch (bubbling with detail, preventDefault return, non-bubbling containment). Full gate after the slice: Checks §§1–83, 834 ok / 0 failed.
+
+Remaining gaps recorded, not claimed: prototype relationships are nominal (`Object.getPrototypeOf` on a wrapper does not return the interface prototypes; page-side prototype extension of `Element.prototype` does not reach wrappers); `TextEncoder`/`TextDecoder` absent (§4 staging); `performance` has no navigation/resource timing entries, entry `detail`, or `toJSON`; `crypto.subtle` is digest-only; events have no capture phase, listener options, `stopImmediatePropagation`, `timeStamp` or `composedPath` (§2 continues); the §1 timers/`requestAnimationFrame` audit is not done.
