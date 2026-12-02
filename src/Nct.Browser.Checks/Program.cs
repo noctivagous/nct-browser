@@ -1571,6 +1571,120 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
     Console.WriteLine("Browser URL/origin audit checks passed");
 }
 
+// ---- 36. Labels: association (explicit for / implicit nesting),
+// activation forwarding through the click path, and the accessible
+// name. Association reads the live document, so dynamic for/id
+// changes resolve on demand. Event order follows the HTML
+// activation behaviour: the label's click, then the control's
+// click, then input/change.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var lView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await lView.LoadBytesAsync(Encoding.UTF8.GetBytes("""
+        <label id="lab1" for="cb1">Agree</label><input type="checkbox" id="cb1">
+        <label>Subscribe <input type="checkbox" id="cb2"></label>
+        <label for="missing">Missing</label><input type="checkbox" id="cb3">
+        <label for="dv">Not labelable</label><div id="dv">x</div>
+        <label for="cb5">First</label><label for="cb5">Second</label><input type="checkbox" id="cb5">
+        <label>Name <input type="text" id="tx1" value="v"></label>
+        <input type="checkbox" id="dcb" disabled><label for="dcb">Disabled</label>
+        <label for="dup">Dup</label><input type="checkbox" id="dup" data-x="first"><input type="checkbox" id="dup" data-x="second">
+        <input type="text" id="al" aria-label="Aria Name"><label for="al">Label Name</label>
+        <span id="ref1">Ref</span> <span id="ref2">Name</span><input type="text" id="lb" aria-labelledby="ref1 ref2"><label for="lb">Other</label>
+        <label id="pdl" for="cb6">Prevent</label><input type="checkbox" id="cb6">
+        <script>
+          window.__log = [];
+          document.getElementById('lab1').addEventListener('click', () => window.__log.push('click@lab1'));
+          for (const t of ['click', 'input', 'change']) document.getElementById('cb1').addEventListener(t, () => window.__log.push(t + '@cb1'));
+          document.getElementById('pdl').addEventListener('click', e => e.preventDefault());
+        </script>
+        """));
+    await lView.RunScriptsAsync();
+    var lDoc = lView.Document!;
+    BrowserDocument.Node ById(string id) => lDoc.Descendants(lDoc.DocumentNode).First(n => n.GetAttribute("id") == id);
+    BrowserDocument.Node LabelAt(int i) => lDoc.Descendants(lDoc.DocumentNode).Where(n => n.Name == "label").ElementAt(i);
+    void ClickInside(BrowserDocument.Node node)
+    {
+        var lay = lView.Relayout(800, 600)!;
+        var ids = new HashSet<string>(lDoc.Descendants(node).Select(d => d.Id)) { node.Id };
+        var f = lay.Fragments.First(fr => fr.SourceNodeId is not null && ids.Contains(fr.SourceNodeId));
+        lView.DispatchClick(f.BorderBox.X + f.BorderBox.Width / 2, f.BorderBox.Y + f.BorderBox.Height / 2);
+    }
+    void ClickNode(BrowserDocument.Node node)
+    {
+        var lay = lView.Relayout(800, 600)!;
+        var f = lay.Fragments.First(fr => fr.SourceNodeId == node.Id);
+        lView.DispatchClick(f.BorderBox.X + f.BorderBox.Width / 2, f.BorderBox.Y + f.BorderBox.Height / 2);
+    }
+    string NameOf(string id) => lView.GetControls().Single(c => c.NodeId == ById(id).Id).Name;
+    bool CheckedOf(string id) => lView.Evaluate($"document.getElementById('{id}').checked") as bool? == true;
+
+    // Association through the script surface.
+    Check(lView.Evaluate("document.getElementById('lab1').control === document.getElementById('cb1')") as bool? == true,
+        "labels: an explicit for resolves to its control");
+    Check(lView.Evaluate("document.querySelectorAll('label')[1].control === document.getElementById('cb2')") as bool? == true,
+        "labels: implicit association takes the nested control");
+    Check(lView.Evaluate("document.querySelectorAll('label')[2].control === null") as bool? == true,
+        "labels: an unresolvable for has no labeled control (no implicit fallback)");
+    Check(lView.Evaluate("document.querySelectorAll('label')[3].control === null") as bool? == true,
+        "labels: a for pointing at a non-labelable element resolves to null");
+    Check(lView.Evaluate("document.querySelectorAll('label')[8].control.getAttribute('data-x')") as string == "first",
+        "labels: duplicate ids resolve to the first in tree order");
+    Check(lView.Evaluate("document.getElementById('cb5').labels.length") as double? == 2,
+        "labels: a control with two labels reports both");
+    Check(lView.Evaluate("document.getElementById('cb3').labels.length") as double? == 0,
+        "labels: an unlabeled control reports none");
+
+    // Accessible names (the internal snapshot behind /controls).
+    Check(NameOf("cb1") == "Agree", "labels: the label text names its control");
+    Check(NameOf("cb5") == "First Second", "labels: multiple labels concatenate in tree order");
+    Check(NameOf("tx1") == "Name", "labels: an implicit label names its control, its own subtree excluded");
+    Check(NameOf("al") == "Aria Name", "labels: aria-label beats the label element");
+    Check(NameOf("lb") == "Ref Name", "labels: aria-labelledby beats the label element");
+
+    // Activation forwarding: click the label, the control activates.
+    ClickInside(ById("lab1"));
+    Check(CheckedOf("cb1"), "labels: clicking the label toggles the checkbox");
+    Check(lView.FocusedControlId == ById("cb1").Id, "labels: clicking the label focuses the control");
+    Check(lView.Evaluate("window.__log.join(',')") as string == "click@lab1,click@cb1,input@cb1,change@cb1",
+        "labels: event order is the label's click, the control's click, then input/change");
+    ClickInside(ById("lab1"));
+    Check(!CheckedOf("cb1"), "labels: a second label click toggles back");
+
+    // Implicit forwarding, and no duplication on a direct click.
+    ClickInside(LabelAt(1));
+    Check(CheckedOf("cb2"), "labels: clicking an implicit label's text toggles its checkbox");
+    ClickNode(ById("cb2"));
+    Check(!CheckedOf("cb2"), "labels: clicking the control itself activates exactly once");
+
+    // Implicit label focuses a text control.
+    ClickInside(LabelAt(6));
+    Check(lView.FocusedControlId == ById("tx1").Id, "labels: clicking a text control's label focuses it");
+
+    // preventDefault on the label's click stops the forwarding.
+    ClickInside(ById("pdl"));
+    Check(!CheckedOf("cb6"), "labels: a prevented label click does not forward");
+
+    // A disabled control takes no forwarding and no focus (the
+    // click itself still lands on the label and clears control
+    // focus, as a click on non-focusable content does).
+    ClickInside(LabelAt(7));
+    Check(lView.FocusedControlId != ById("dcb").Id && !CheckedOf("dcb"),
+        "labels: a disabled control's label click activates and focuses nothing");
+
+    // Dynamic association: retarget for, then break it.
+    lView.Evaluate("document.getElementById('lab1').setAttribute('for', 'cb3')");
+    Check(lView.Evaluate("document.getElementById('lab1').control === document.getElementById('cb3')") as bool? == true,
+        "labels: a changed for retargets the association");
+    ClickInside(ById("lab1"));
+    Check(CheckedOf("cb3"), "labels: activation follows the retargeted for");
+    lView.Evaluate("document.getElementById('cb3').setAttribute('id', 'cb3x')");
+    Check(lView.Evaluate("document.getElementById('lab1').control === null") as bool? == true,
+        "labels: renaming the target's id dissolves the association");
+    Console.WriteLine("Browser label checks passed");
+}
+else Console.WriteLine("Browser label checks skipped (JavaScriptCore or lexbor unavailable)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

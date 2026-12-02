@@ -72,6 +72,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callQuerySelectorAll = CallQuerySelectorAll;
     private static readonly GetPropertyCallback getParentElement = GetParentElement;
     private static readonly GetPropertyCallback getChildren = GetChildren;
+    private static readonly GetPropertyCallback getLabelControl = GetLabelControl;
+    private static readonly GetPropertyCallback getLabels = GetLabels;
     private static readonly GetPropertyCallback getClassList = GetClassList;
     private static readonly CallAsFunctionCallback callAddEventListener = CallAddEventListener;
     private static readonly CallAsFunctionCallback callRemoveEventListener = CallRemoveEventListener;
@@ -1073,6 +1075,8 @@ internal sealed class DomBindings : IDisposable
         ("innerHTML", getInnerHTML, setInnerHTML, 0),
         ("parentElement", getParentElement, null, 2),
         ("children", getChildren, null, 2),
+        ("control", getLabelControl, null, 2),
+        ("labels", getLabels, null, 2),
         ("classList", getClassList, null, 2),
         ("lang", getLang, setLang, 0),
         ("value", getValue, setValue, 0),
@@ -1971,6 +1975,28 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
         var elements = target.Node.Children.Where(c => c.Kind == BrowserNodeKind.Element).Select(c => target.Bindings.WrapNode(c)).ToArray();
         return target.Bindings.MakeArray(elements);
+    }
+
+    // label.control: the label's labeled control (null on non-label
+    // elements and when the association does not resolve).
+    private static IntPtr GetLabelControl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !LabelAssociation.IsLabel(target.Node)) return JSValueMakeNull(ctx);
+        var control = LabelAssociation.LabeledControl(target.Bindings.document, target.Node);
+        return control is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(control);
+    }
+
+    // control.labels: the labels whose labeled control is this
+    // element, in tree order (empty on other elements).
+    private static IntPtr GetLabels(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var labels = LabelAssociation.LabelsFor(target.Bindings.document, target.Node).Select(n => target.Bindings.WrapNode(n)).ToArray();
+        return target.Bindings.MakeArray(labels);
     }
 
     private sealed class ClassListTarget(Target element) { public Target Element = element; }

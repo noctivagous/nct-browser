@@ -299,6 +299,23 @@ Controls are built on one host contract, not per-widget paths:
   content from the control state — value or grayed placeholder
   clipped to the content box, caret when focused, centred label,
   accent focus ring.
+- **Labels.** `<label>` association lives in `LabelAssociation`
+  (Core, shared by the host and the script bindings): the labeled
+  control is the `for` target when present (an unresolvable `for`
+  means none — no implicit fallback), else the first labelable
+  descendant, skipping nested labels; resolution reads the live
+  document, so dynamic `for`/`id` changes apply without
+  bookkeeping. A click on a label's content fires there first,
+  then — unless prevented or landed on interactive content inside
+  the label — forwards focus and activation to the labeled control
+  through the same default-action path as a direct click (never
+  duplicated; a select popup does not open and a range does not
+  reposition on a forwarded click). Script surface: `label.control`,
+  `control.labels`. The accessible name in `GetControls()` follows
+  the accName precedence: aria-labelledby, aria-label, the
+  associated labels' text, then button content / `name` /
+  placeholder. That snapshot is internal — platform accessibility
+  is a separate layer (see the accessibility audit).
 - **Interaction.** Shell taps and script share the one state:
   `DispatchClick` focuses the hit control (activation is the click
   event itself); the shell routes physical keys (WinUI `KeyDown` /

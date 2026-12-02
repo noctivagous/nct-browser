@@ -745,8 +745,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == state.NodeId);
             var box = context.Layout?.Fragments.FirstOrDefault(f => f.SourceNodeId == state.NodeId)?.BorderBox;
-            string name = node?.GetAttribute("aria-label")
-                ?? (state.Kind == ControlKind.Button ? state.Label : node?.GetAttribute("name") ?? node?.GetAttribute("placeholder") ?? "");
+            string name = AccessibleNameOf(document, node, state);
             string role = state.Kind switch
             {
                 ControlKind.TextInput or ControlKind.TextArea => "textbox",
@@ -771,6 +770,45 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 state.Kind is ControlKind.TextInput or ControlKind.TextArea ? state.Caret : -1));
         }
         return result;
+    }
+
+    /// <summary>
+    /// The control's accessibility-facing name — the internal snapshot
+    /// behind /controls; platform accessibility is a separate layer.
+    /// Precedence, following the accessible-name computation:
+    /// aria-labelledby (the referenced elements' text, in order),
+    /// then aria-label, then the text of the control's associated
+    /// &lt;label&gt; elements (the control's own subtree excluded),
+    /// then the historical fallbacks: a button's content, the name
+    /// attribute, the placeholder.
+    /// </summary>
+    private static string AccessibleNameOf(BrowserDocument document, BrowserDocument.Node? node, ControlState state)
+    {
+        if (node is not null)
+        {
+            if (node.GetAttribute("aria-labelledby") is { } refs)
+            {
+                var parts = new List<string>();
+                foreach (var id in refs.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var referenced = document.Descendants(document.DocumentNode)
+                        .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == id);
+                    if (referenced is not null) parts.Add(LabelAssociation.Normalize(LabelAssociation.TextOf(referenced, exclude: null)));
+                }
+                var joined = string.Join(" ", parts.Where(part => part.Length > 0));
+                if (joined.Length > 0) return joined;
+            }
+            if (node.GetAttribute("aria-label") is { } ariaLabel) return ariaLabel;
+            var labels = LabelAssociation.LabelsFor(document, node);
+            if (labels.Count > 0)
+            {
+                var joined = string.Join(" ", labels
+                    .Select(label => LabelAssociation.Normalize(LabelAssociation.TextOf(label, node)))
+                    .Where(text => text.Length > 0));
+                if (joined.Length > 0) return joined;
+            }
+        }
+        return state.Kind == ControlKind.Button ? state.Label : node?.GetAttribute("name") ?? node?.GetAttribute("placeholder") ?? "";
     }
 
     /// <summary>Inserts text at the focused text input's caret and fires
@@ -2270,69 +2308,112 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (fragment?.SourceNodeId is not { } nodeId) return false;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
         if (node is null) return false;
+        // A text hit resolves to its parent element, as event
+        // targeting does in a browser.
+        if (node.Kind == BrowserNodeKind.Text && node.Parent is { } parentElement) node = parentElement;
         // Control host: clicking a control focuses it (a text input's
         // caret goes to the end of its value); clicking anywhere else
         // moves focus off the controls. Activation state changes land
         // before the click event below, and form behaviour (submit,
         // reset) follows it.
-        bool activated = false;
         if (context.Controls.TryGetValue(nodeId, out var state) && (state.Disabled || state.Kind == ControlKind.Hidden))
             return false; // a disabled control takes no focus and no activation
         if (context.Controls.TryGetValue(nodeId, out state))
+            return ActivateAndDispatch(context, node, state, fragment, x, y, forwarded: false);
+        // Label activation: a click on a label's content fires the
+        // click there first; unless it was prevented or landed on
+        // interactive content inside the label, the label forwards
+        // focus and activation to its labeled control, which receives
+        // a click of its own (the HTML label activation behaviour).
+        // Clicking the control itself never comes through here, so
+        // activation is never duplicated.
+        if (LabelAssociation.EnclosingLabel(node) is { } label
+            && !InteractiveBetween(node, label)
+            && LabelAssociation.LabeledControl(document, label) is { } target
+            && context.Controls.TryGetValue(target.Id, out var targetState)
+            && !targetState.Disabled && targetState.Kind != ControlKind.Hidden)
         {
-            context.FocusedControlId = nodeId;
-            // Activation state changes land BEFORE the click event is
-            // dispatched, so handlers observe the new state, as in a
-            // browser: a checkbox toggles, a radio checks (and unchecks
-            // its group), a select opens its drop-down popup.
-            switch (state.Kind)
-            {
-                case ControlKind.TextInput:
-                case ControlKind.TextArea:
-                    state.Caret = state.SelectionAnchor = state.Value.Length;
-                    if (state.Kind == ControlKind.TextInput && PopupFormOf(context, state).Length > 0) OpenPopup(context, state);
-                    break;
-                case ControlKind.Checkbox:
-                    state.Checked = !state.Checked;
-                    activated = true;
-                    break;
-                case ControlKind.Radio:
-                    if (!state.Checked) { CheckRadio(context, state); activated = true; }
-                    break;
-                case ControlKind.Range:
+            bool labelPrevented = context.JsEngine is { } labelEngine && labelEngine.DispatchClick(node);
+            if (labelPrevented) return true;
+            ActivateAndDispatch(context, target, targetState, fragment: null, 0, 0, forwarded: true);
+            return false;
+        }
+        context.FocusedControlId = null;
+        return context.JsEngine is { } engine && engine.DispatchClick(node);
+    }
+
+    /// <summary>Interactive content between the click target and its
+    /// label (a link) takes the click itself; the label does not
+    /// forward. Controls never reach this test — they are handled by
+    /// the direct path first.</summary>
+    private static bool InteractiveBetween(BrowserDocument.Node node, BrowserDocument.Node label)
+    {
+        for (var current = node; current is not null && current.Id != label.Id; current = current.Parent)
+            if (current.Kind == BrowserNodeKind.Element && string.Equals(current.Name, "a", StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Focus + activation state for a control, then its click event,
+    /// input/change when the activation changed state, and form
+    /// behaviour (reset / submit) when the click was not prevented.
+    /// Activation state changes land BEFORE the click event is
+    /// dispatched, so handlers observe the new state, as in a browser.
+    /// A forwarded (label) activation focuses and fires like a direct
+    /// click but never opens a select popup and never repositions a
+    /// range from the label's coordinates.
+    /// </summary>
+    private bool ActivateAndDispatch(PageContext context, BrowserDocument.Node node, ControlState state, Fragment? fragment, double x, double y, bool forwarded)
+    {
+        context.FocusedControlId = node.Id;
+        bool activated = false;
+        switch (state.Kind)
+        {
+            case ControlKind.TextInput:
+            case ControlKind.TextArea:
+                state.Caret = state.SelectionAnchor = state.Value.Length;
+                if (!forwarded && state.Kind == ControlKind.TextInput && PopupFormOf(context, state).Length > 0) OpenPopup(context, state);
+                break;
+            case ControlKind.Checkbox:
+                state.Checked = !state.Checked;
+                activated = true;
+                break;
+            case ControlKind.Radio:
+                if (!state.Checked) { CheckRadio(context, state); activated = true; }
+                break;
+            case ControlKind.Range:
+                if (!forwarded && fragment is not null)
                 {
-                    var node2 = node;
-                    double min = AttrDouble(node2, "min", 0), max = AttrDouble(node2, "max", 100);
+                    double min = AttrDouble(node, "min", 0), max = AttrDouble(node, "max", 100);
                     double travel = Math.Max(1, fragment.ContentBox.Width - 14);
                     double fraction = Math.Clamp((x - (fragment.ContentBox.X + 7)) / travel, 0, 1);
                     SetRangeValue(context, state, min + fraction * (max - min));
                     activated = true;
-                    break;
                 }
-                case ControlKind.Select:
-                    OpenPopup(context, state);
-                    break;
-                case ControlKind.Color:
-                    OpenPopup(context, state);
-                    break;
-            }
+                break;
+            case ControlKind.Select:
+                if (!forwarded) OpenPopup(context, state);
+                break;
+            case ControlKind.Color:
+                OpenPopup(context, state);
+                break;
         }
-        else context.FocusedControlId = null;
         bool prevented = context.JsEngine is { } engine && engine.DispatchClick(node);
         if (activated)
         {
-            DispatchControlEvent(context, nodeId, "input");
-            DispatchControlEvent(context, nodeId, "change");
+            DispatchControlEvent(context, node.Id, "input");
+            DispatchControlEvent(context, node.Id, "change");
         }
         // Form behaviour follows activation: a reset button restores
         // the form's defaults; a submit button (or image button) runs
         // submission with itself as the submitter.
-        if (!prevented && context.Controls.TryGetValue(nodeId, out var clickedState) && FormOf(context, node) is { } form)
+        if (!prevented && FormOf(context, node) is { } form)
         {
-            if (IsResetButton(node, clickedState)) ResetForm(context, form);
-            else if (IsSubmitButton(node, clickedState))
+            if (IsResetButton(node, state)) ResetForm(context, form);
+            else if (IsSubmitButton(node, state))
             {
-                (int X, int Y)? imageClick = clickedState.Kind == ControlKind.ImageButton
+                (int X, int Y)? imageClick = !forwarded && fragment is not null && state.Kind == ControlKind.ImageButton
                     ? ((int)(x - fragment.BorderBox.X), (int)(y - fragment.BorderBox.Y)) : null;
                 SubmitForm(context, form, node, imageClick);
             }
