@@ -511,6 +511,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     Generation = context.Generation,
                     Execution = WorkExecution.IsolatedCpu,
                     Cancellation = cancellationToken,
+                    // The token check inside Run covers a decode
+                    // that notices cancellation itself; a cancel
+                    // landing AFTER that check, before the
+                    // scheduler accepts the result, settles the
+                    // item Cancelled and the result is not
+                    // delivered — the discard path owns the native
+                    // image then, so it is disposed, never dropped.
+                    DiscardResult = decodedImage => decodedImage?.Dispose(),
                     Run = token =>
                     {
                         var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);

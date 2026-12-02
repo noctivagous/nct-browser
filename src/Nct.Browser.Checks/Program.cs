@@ -2259,6 +2259,115 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     gS.SetResult();
     await Swallow(hs1.Completion);
     Check(hs1.State == WorkState.Cancelled, "scheduler: shutdown signals running work, which settles Cancelled");
+
+    // K. REGRESSION (lifecycle fix 1): a cancellation landing in
+    // the window between the old code's IsCancellationRequested
+    // check and its Register call settled the item inline — and
+    // the old code then queued and pumped the settled item, so
+    // cancelled work RAN. The seam hook lands the cancellation
+    // in exactly that window, deterministically.
+    {
+        using var raceSched = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec);
+        using var raceCts = new CancellationTokenSource();
+        raceSched.BeforeRegisterHook = () => raceCts.Cancel();
+        var raceRan = false;
+        var hRace = raceSched.Enqueue(new WorkRequest
+        {
+            Name = "race", PageKey = pageA, Cancellation = raceCts.Token,
+            Run = token => { raceRan = true; return Task.CompletedTask; },
+        });
+        raceSched.BeforeRegisterHook = null;
+        Check(hRace.State == WorkState.Cancelled && hRace.CancelReason == "caller",
+            "scheduler race: a cancellation in the register window settles the item at enqueue");
+        exec.RunAll();
+        // Force another pump cycle; a settled item must never dispatch.
+        var hAfter = raceSched.Enqueue(new WorkRequest { Name = "after", PageKey = pageA, Run = token => Task.CompletedTask });
+        exec.RunAll();
+        await Swallow(hAfter.Completion);
+        Check(!raceRan && raceSched.Snapshot.Queued == 0,
+            "scheduler race: the settled item is never queued, pumped or run");
+        raceSched.DrainDisposalsSync();
+    }
+
+    // L. Result ownership (lifecycle fix 4): a result produced
+    // just before cancellation is not delivered — it goes to the
+    // request's DiscardResult exactly once. A delivered result
+    // is never discarded.
+    {
+        using var discardSched = new BrowserWorkScheduler(ioExecutor: exec, cpuExecutor: exec);
+        var discarded = new List<string>();
+        var gate = new TaskCompletionSource<string>();
+        using var cts = new CancellationTokenSource();
+        var hDrop = discardSched.Enqueue(new WorkRequest<string>
+        {
+            Name = "drop", PageKey = pageA, Cancellation = cts.Token,
+            Run = async token => await gate.Task,
+            DiscardResult = value => { lock (discarded) discarded.Add(value); },
+        });
+        exec.RunAll();
+        cts.Cancel();                    // lands while the delegate is still gated
+        gate.SetResult("payload");       // the delegate then produces its result
+        await Swallow(hDrop.Completion);
+        Check(hDrop.State == WorkState.Cancelled && discarded.SequenceEqual(new[] { "payload" }),
+            "scheduler discard: an undelivered result reaches DiscardResult exactly once");
+        var hKeep = discardSched.Enqueue(new WorkRequest<string>
+        {
+            Name = "keep", PageKey = pageA,
+            Run = token => Task.FromResult("kept"),
+            DiscardResult = value => { lock (discarded) discarded.Add(value); },
+        });
+        exec.RunAll();
+        Check(await hKeep.Result == "kept" && discarded.Count == 1,
+            "scheduler discard: a delivered result is never discarded");
+        discardSched.DrainDisposalsSync();
+    }
+
+    // M. Stress (lifecycle fix 2): concurrent caller cancels,
+    // dependency cascades and enqueue churn across threads, with
+    // a watchdog — the registration-disposal deadlock this guards
+    // shows up as a hang, which the watchdog turns into a
+    // failure. Every handle must settle exactly once.
+    {
+        using var stressSched = new BrowserWorkScheduler(
+            new WorkBudget(MaxConcurrentIoPerPage: 4, MaxConcurrentIoTotal: 8, MaxQueuedPerPage: 64, MaxQueuedTotal: 256));
+        var handles = new System.Collections.Concurrent.ConcurrentBag<WorkHandle>();
+        var workers = new List<Task>();
+        for (var w = 0; w < 6; w++)
+        {
+            var workerId = w;
+            workers.Add(Task.Run(async () =>
+            {
+                for (var i = 0; i < 60; i++)
+                {
+                    using var cts = new CancellationTokenSource();
+                    var parent = stressSched.Enqueue(new WorkRequest
+                    {
+                        Name = $"s{workerId}-{i}-p", PageKey = pageA, Cancellation = cts.Token,
+                        Run = async token => { await Task.Delay(1); if (i % 5 == 0) throw new InvalidOperationException("boom"); },
+                    });
+                    var child = stressSched.Enqueue(new WorkRequest
+                    {
+                        Name = $"s{workerId}-{i}-c", PageKey = pageA, Cancellation = cts.Token, DependsOn = new[] { parent },
+                        Run = token => Task.CompletedTask,
+                    });
+                    handles.Add(parent); handles.Add(child);
+                    if (i % 3 == 0) cts.Cancel();
+                    if (i % 7 == 0) child.Cancel();
+                }
+            }));
+        }
+        var allWorkers = Task.WhenAll(workers);
+        Check(await Task.WhenAny(allWorkers, Task.Delay(TimeSpan.FromSeconds(60))) == allWorkers,
+            "scheduler stress: concurrent cancel/cascade/churn completes (no deadlock)");
+        await allWorkers;
+        var settled = Task.WhenAll(handles.Select(h => Swallow(h.Completion)));
+        Check(await Task.WhenAny(settled, Task.Delay(TimeSpan.FromSeconds(60))) == settled,
+            "scheduler stress: every handle settles");
+        var snap = stressSched.Snapshot;
+        Check(snap.Queued == 0 && snap.RunningIo == 0 && snap.Completed + snap.Failed + snap.Cancelled == handles.Count,
+            "scheduler stress: settled counts account for every item exactly once");
+        stressSched.DrainDisposalsSync();
+    }
     Console.WriteLine("Browser work-scheduler checks passed");
 }
 

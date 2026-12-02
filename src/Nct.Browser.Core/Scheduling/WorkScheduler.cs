@@ -54,6 +54,16 @@ public sealed class WorkRequest<T>
     public required Func<CancellationToken, Task<T>> Run { get; init; }
     public IReadOnlyList<WorkHandle>? DependsOn { get; init; }
     public CancellationToken Cancellation { get; init; }
+    /// <summary>Ownership path for a result the delegate produced
+    /// but the scheduler will not deliver because the item settled
+    /// Cancelled (a cancellation that landed after the delegate's
+    /// last token check, before the result was accepted). Called
+    /// exactly once with the produced value; never called for a
+    /// delivered result, a failure, or work that never ran.
+    /// Producers of results holding native resources (a decoded
+    /// image) must set this — without it a discarded result has
+    /// no owner and leaks.</summary>
+    public Action<T>? DiscardResult { get; init; }
 }
 
 /// <summary>A live view of one enqueued item: its identity,
@@ -178,6 +188,7 @@ public sealed class BrowserWorkScheduler : IDisposable
         public required Action<object?> CompleteWith;
         public required Action<Exception> FailWith;
         public required Action CancelCompletion;
+        public Action<object?>? Discard;
         public CancellationTokenRegistration CallerRegistration;
         public bool Settled;
     }
@@ -204,6 +215,22 @@ public sealed class BrowserWorkScheduler : IDisposable
     private int runningIo, runningCpu, runningOwner;
     private readonly Dictionary<object, (int Io, int Cpu)> runningByPage = new(ReferenceEqualityComparer.Instance);
     private long settledCompleted, settledFailed, settledCancelled;
+    // Registrations and linked sources of settled items, disposed
+    // ONLY by DrainDisposals, which never runs under the gate:
+    // CancellationTokenRegistration.Dispose waits for an in-flight
+    // callback, and the callback (CancelItem) waits for the gate —
+    // disposing a registration while holding the gate deadlocks
+    // against a cancellation executing on another thread (the
+    // concrete case: a dependency cascade settling an item whose
+    // caller token is being cancelled concurrently).
+    private readonly List<CancellationTokenRegistration> deferredRegistrations = [];
+    private readonly List<CancellationTokenSource> deferredSources = [];
+    private bool disposalDrainPosted;
+    /// <summary>Test seam (Checks only): invoked inside the
+    /// enqueue lock immediately before the caller-token
+    /// registration, so a test can land a cancellation in the
+    /// historical check-then-register window deterministically.</summary>
+    internal Action? BeforeRegisterHook;
 
     public BrowserWorkScheduler(
         WorkBudget? budget = null,
@@ -232,7 +259,8 @@ public sealed class BrowserWorkScheduler : IDisposable
             request.DependsOn, request.Cancellation,
             result => tcs.TrySetResult(result),
             failure => tcs.TrySetException(failure),
-            () => tcs.TrySetCanceled());
+            () => tcs.TrySetCanceled(),
+            discard: null);
         return handle;
     }
 
@@ -240,6 +268,7 @@ public sealed class BrowserWorkScheduler : IDisposable
     {
         ArgumentNullException.ThrowIfNull(request);
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var discard = request.DiscardResult;
         var handle = (WorkHandle<T>)EnqueueCore(
             id => new WorkHandle<T>(id, request.Name, request.Generation) { Completion = tcs.Task, Result = tcs.Task },
             request.Name, request.PageKey, request.Generation, request.Urgency, request.Execution,
@@ -247,7 +276,8 @@ public sealed class BrowserWorkScheduler : IDisposable
             request.DependsOn, request.Cancellation,
             result => tcs.TrySetResult((T)result!),
             failure => tcs.TrySetException(failure),
-            () => tcs.TrySetCanceled());
+            () => tcs.TrySetCanceled(),
+            discard is null ? null : value => discard((T)value!));
         return handle;
     }
 
@@ -255,7 +285,8 @@ public sealed class BrowserWorkScheduler : IDisposable
         Func<long, WorkHandle> handleFactory,
         string name, object pageKey, int generation, WorkUrgency urgency, WorkExecution execution,
         Func<CancellationToken, Task<object?>> run, IReadOnlyList<WorkHandle>? dependsOn, CancellationToken callerToken,
-        Action<object?> completeWith, Action<Exception> failWith, Action cancelCompletion)
+        Action<object?> completeWith, Action<Exception> failWith, Action cancelCompletion,
+        Action<object?>? discard)
     {
         lock (gate)
         {
@@ -276,20 +307,34 @@ public sealed class BrowserWorkScheduler : IDisposable
                 CompleteWith = completeWith,
                 FailWith = failWith,
                 CancelCompletion = cancelCompletion,
+                Discard = discard,
             };
             handle.CancelAction = () => CancelItem(item, "caller");
 
-            // A dependency already settled badly, or a caller
-            // already cancelled, settles the item before it queues.
+            // A dependency already settled badly settles the item
+            // before it queues.
             if (item.DependsOn.Any(d => d.State is WorkState.Failed or WorkState.Cancelled))
             {
                 SettleCancelled(item, "dependency");
                 FlushCompletions();
                 return handle;
             }
-            if (callerToken.IsCancellationRequested)
+            // ATOMIC REGISTRATION PROTOCOL: the caller-token
+            // registration happens BEFORE the item can enter the
+            // queue, and the settled check follows it under the
+            // same lock. Register on an already-cancelled token —
+            // including one cancelled in the window the previous
+            // check-then-register order left open — runs the
+            // callback inline, which settles the item here; the
+            // settled check then keeps it out of the queue, so a
+            // cancelled item is never queued, pumped or run. A
+            // cancellation landing after Register blocks on the
+            // gate until the item is queued, then settles it
+            // through the normal queued path.
+            BeforeRegisterHook?.Invoke();
+            item.CallerRegistration = callerToken.Register(() => CancelItem(item, "caller"));
+            if (item.Settled)
             {
-                SettleCancelled(item, "caller");
                 FlushCompletions();
                 return handle;
             }
@@ -301,7 +346,6 @@ public sealed class BrowserWorkScheduler : IDisposable
                 FlushCompletions();
                 return handle;
             }
-            item.CallerRegistration = callerToken.Register(() => CancelItem(item, "caller"));
             queue.Add(item);
             trace?.OnWorkEvent(new WorkTraceEvent(handle.Id, name, generation, WorkTraceKind.Queued, null));
             Pump();
@@ -367,10 +411,52 @@ public sealed class BrowserWorkScheduler : IDisposable
         settledCancelled++;
         trace?.OnWorkEvent(new WorkTraceEvent(item.Handle.Id, item.Handle.Name, item.Handle.Generation, WorkTraceKind.Cancelled, reason));
         pendingCompletions.Add(item.CancelCompletion);
-        item.CallerRegistration.Dispose();
+        QueueDeferredDisposal(item);
         CascadeDependents(item);
         CheckSettled();
     }
+
+    private void QueueDeferredDisposal(Item item)
+    {
+        // Gate held. The registration and the item's linked source
+        // are disposed later, off the gate (see the field comment):
+        // disposing a registration here could wait for a callback
+        // that is itself waiting for this gate.
+        deferredRegistrations.Add(item.CallerRegistration);
+        deferredSources.Add(item.Cts);
+        if (!disposalDrainPosted)
+        {
+            disposalDrainPosted = true;
+            ThreadPool.QueueUserWorkItem(static s => ((BrowserWorkScheduler)s!).DrainDisposals(), this);
+        }
+    }
+
+    private void DrainDisposals()
+    {
+        CancellationTokenRegistration[] regs;
+        CancellationTokenSource[] srcs;
+        lock (gate)
+        {
+            regs = deferredRegistrations.ToArray();
+            deferredRegistrations.Clear();
+            srcs = deferredSources.ToArray();
+            deferredSources.Clear();
+            disposalDrainPosted = false;
+        }
+        // Outside the gate: a Dispose may wait for a callback that
+        // is entering CancelItem; that callback can now take the
+        // gate freely and finish.
+        foreach (var r in regs) r.Dispose();
+        foreach (var s in srcs)
+        {
+            try { s.Dispose(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    /// <summary>Test/teardown seam: synchronously dispose every
+    /// deferred registration and source. Safe to call when no
+    /// scheduler lock is held by the calling thread.</summary>
+    internal void DrainDisposalsSync() => DrainDisposals();
 
     private void CascadeDependents(Item cause)
     {
@@ -478,6 +564,8 @@ public sealed class BrowserWorkScheduler : IDisposable
         // discard a late result from cancelled work anyway).
         if (item.Cts.IsCancellationRequested) cancelled = true;
 
+        object? discardPayload = null;
+        var hasDiscard = false;
         lock (gate)
         {
             if (item.Settled) return; // cannot happen today; settle is single-path
@@ -490,7 +578,16 @@ public sealed class BrowserWorkScheduler : IDisposable
             }
             if (item.Execution != WorkExecution.PageOwner) runningByPage[item.PageKey] = perPage;
             item.Settled = true;
-            item.CallerRegistration.Dispose();
+            QueueDeferredDisposal(item);
+            // A result produced but not delivered (the item
+            // settled Cancelled) goes to the request's discard
+            // path — invoked after the lock, below — so a native
+            // payload is never dropped ownerless.
+            if (cancelled && result is not null && item.Discard is not null)
+            {
+                discardPayload = result;
+                hasDiscard = true;
+            }
             if (cancelled)
             {
                 item.Handle.State = WorkState.Cancelled;
@@ -518,8 +615,20 @@ public sealed class BrowserWorkScheduler : IDisposable
             }
             Pump();
             CheckSettled();
-            FlushCompletions();
+            // Completions flush AFTER the discard, below: a
+            // consumer awaiting this handle must observe the
+            // undelivered result as already handed to its owner.
         }
+        if (hasDiscard)
+        {
+            // Off the gate, on the runner's own flow: the discard
+            // is the producer's disposal code (e.g. SKImage.Dispose)
+            // — it never waits on scheduler callbacks, and a faulty
+            // discard must not fault this fire-and-forget runner.
+            try { item.Discard!(discardPayload); }
+            catch { /* disposal is best-effort by contract */ }
+        }
+        lock (gate) FlushCompletions();
     }
 
     private void FlushCompletions()
@@ -551,5 +660,10 @@ public sealed class BrowserWorkScheduler : IDisposable
             CheckSettled();
             FlushCompletions();
         }
+        // Teardown flushes deferred disposals synchronously (the
+        // caller holds no scheduler lock here); running items'
+        // registrations drain via the posted drain when their
+        // runners settle.
+        DrainDisposals();
     }
 }
