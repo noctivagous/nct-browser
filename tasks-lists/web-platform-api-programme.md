@@ -37,9 +37,9 @@ Before each slice, inspect the current source, pinned engine, working trees, act
 ## 4. Networking and data
 
 - [ ] Audit Fetch, Request, Response, Headers, body consumption, credentials, CORS, redirects and AbortSignal against current code and controlled multi-origin cases. Verify each redirect hop and response exposure.
-- [ ] Add demonstrated XMLHttpRequest behavior with event ordering, abort, response types, credentials and the same network policy boundaries.
+- [x] Add demonstrated XMLHttpRequest behavior with event ordering, abort, response types, credentials and the same network policy boundaries.
 - [x] Stage Blob, File, FormData, ArrayBuffer and text encoding support needed by requests and responses; specify ownership, limits and conversion rules. — Blob and text encoding landed in slice 4a (below); File and FormData remain staged with XMLHttpRequest in slice 4b.
-- [ ] Preserve private-network checks, origin isolation, cookie policy, resource limits and cancellation across all transports. Test allowed and denied cases without weakening existing gates.
+- [x] Preserve private-network checks, origin isolation, cookie policy, resource limits and cancellation across all transports. Test allowed and denied cases without weakening existing gates.
 
 ## 5. Script lifecycle and scheduling
 
@@ -130,3 +130,14 @@ Implemented in `DomBindings.cs` (constructors are evaluated functions, per the s
 Tests: Checks §86 (12 assertions): constructor shapes, UTF-8 round-trip, label normalization, RangeError/TypeError names, BOM both ways, the §83 digest tie-in now written the way a page writes it (`subtle.digest` over `TextEncoder` output, known vector), Blob assembly/type/slice/readbacks, Blob-in-Blob. Full gate after the slice: Checks §§1–86, 871 ok / 0 failed.
 
 Remaining gaps recorded: `TextEncoder.encodeInto` and streaming decode (`{stream: true}`) absent; decoder labels beyond UTF-8/Latin1 absent (no UTF-16); windows-1252's printable range for 0x80–0x9F not reproduced; `File` is not yet distinct from Blob (no name/lastModified); Blob URLs (`URL.createObjectURL`) not yet provided.
+
+## Programme record — slice 4b: XMLHttpRequest and FormData (2026-12-02)
+
+Implemented in `DomBindings.cs`:
+
+- `XMLHttpRequest` over the same `IPageNetworkBridge` as fetch(), so the capability grant, per-hop policy checks, CORS (including preflight), redirect rules and the private-network gate apply unchanged — §4's transport-preservation box is satisfied by construction and exercised by the failure fixture. The classic surface: `open`/`setRequestHeader` (duplicate headers combine)/`send`/`abort`, `readyState` with the constants on constructor and instance, `status`/`statusText` (reason phrases from a built-in table), `responseText`, `response` for responseType text/json/arraybuffer/blob (document → null), `getResponseHeader`/`getAllResponseHeaders` (set-cookie excluded, names lowercased and sorted), handler properties (`onload`, `onerror`, …) alongside `addEventListener` listeners, `withCredentials` mapped to the fetch credentials modes, and `timeout` enforced on the page's task scheduler (a late completion is discarded by generation, the fetch-abort pattern). Because the transport completes once with the full body, the completion walks readyState 2 → 3 → 4 and fires one progress event with the real length; `loadstart` fires at send. Synchronous XHR is refused with `InvalidAccessError` rather than emulated, and state errors are `InvalidStateError` by name.
+- `FormData`: the entry list (`append`/`set`/`get`/`getAll`/`has`/`delete`; file entries keep their filename for encoding but read back as Blob) and multipart encoding with a per-send boundary. fetch() bodies now also accept Blob, FormData and buffer sources alongside strings (previously strings only), with the body's content type supplied by the part or the multipart header unless the author set one.
+
+Tests: Checks §87 (16 assertions): constructor/constants, both named refusals, the exact `rs1,rs2,rs3,rs4,load,loadend` sequence, status/header reads, json responseType + the responseText refusal, multipart field/file encoding observed at the transport, FormData entry operations, the error → loadend sequence with status 0, and abort settling an in-flight request. Full gate after the slice: Checks §§1–87, 887 ok / 0 failed. One fixture lesson recorded: script requests enter through `FetchForScriptRequestAsync`, whose base implementation is the real HTTP loop — stub transports must override it (or `FetchForScriptAsync`), never just `FetchAsync`.
+
+Remaining gaps recorded: no streaming (progress is a single event; `responseText` is empty until done); XHR upload events and `overrideMimeType` absent; event objects for XHR carry no `target` (the EventState target is node-shaped); FormData has no iterators (`entries`/`keys`/`values`/`forEach`, `Symbol.iterator`) and cannot be built from a form element; multipart names are written raw (no quote/newline escaping); the fetch audit box (§4 first box) remains open beyond the body-type extension.

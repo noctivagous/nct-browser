@@ -4176,6 +4176,62 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("86: skipped (no Lexbor/JSC)");
 
+
+// 87: XMLHttpRequest and FormData (web-platform API programme,
+// slice 4b): XHR rides the fetch bridge — same transport, same
+// policy — with the classic readyState/event sequence; FormData
+// entries encode as multipart for both XHR and fetch sends.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var xhrFetcher = new XhrFetcher();
+    var xhrView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), xhrFetcher), xhrFetcher, pageCapabilities: networkGrant);
+    await xhrView.NavigateAsync(new Uri("https://xhr.test/"));
+    string XEv(string script) => xhrView.Evaluate(script) as string ?? "";
+    bool XB(string script) => XEv(script) == "yes";
+    string XProbe(string expr) => XEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+    async Task<bool> Until(string expr)
+    {
+        for (int i = 0; i < 100 && XEv(expr) != "yes"; i++) { xhrView.PumpScriptTasks(); await Task.Delay(15); }
+        return XEv(expr) == "yes";
+    }
+
+    Check(XB("typeof XMLHttpRequest === 'function' && typeof FormData === 'function' && XMLHttpRequest.DONE === 4 ? 'yes' : 'no'"), "87: the constructors and state constants exist");
+    Check(XProbe("(function(){ var x = new XMLHttpRequest(); x.send(); })()") == "ERR:InvalidStateError", "87: send before open is an InvalidStateError");
+    Check(XProbe("(function(){ var x = new XMLHttpRequest(); x.open('GET', '/data', false); })()") == "ERR:InvalidAccessError", "87: synchronous XHR is refused by name");
+
+    xhrView.Evaluate("window.__seq = []; var x = new XMLHttpRequest(); x.addEventListener('readystatechange', () => window.__seq.push('rs' + x.readyState)); x.addEventListener('load', () => window.__seq.push('load')); x.addEventListener('loadend', () => window.__seq.push('loadend')); x.open('GET', '/data'); x.send(); window.__x = x;");
+    Check(await Until("window.__x.readyState === 4 ? 'yes' : 'no'"), "87: a GET completes");
+    Check(XEv("window.__seq.join(',')") == "rs1,rs2,rs3,rs4,load,loadend", "87: the readyState/event sequence is the classic one");
+    Check(XB("window.__x.status === 200 && window.__x.statusText === 'OK' && window.__x.responseText === '{\"a\":1}' && window.__x.response === window.__x.responseText ? 'yes' : 'no'"), "87: status, statusText and responseText read back");
+    Check(XB("window.__x.getResponseHeader('x-mark') === 'yes' && window.__x.getAllResponseHeaders().includes('x-mark: yes') ? 'yes' : 'no'"), "87: response headers are readable");
+
+    xhrView.Evaluate("var j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', '/data'); j.send(); window.__j = j;");
+    Check(await Until("window.__j.readyState === 4 ? 'yes' : 'no'") && XB("window.__j.response.a === 1 ? 'yes' : 'no'"), "87: responseType json parses the body");
+    Check(XProbe("window.__j.responseText") == "ERR:InvalidStateError", "87: responseText refuses a non-text responseType");
+
+    xhrView.Evaluate("var p = new XMLHttpRequest(); p.open('POST', '/echo'); p.setRequestHeader('X-Test', 'v1'); p.send(new FormData()); window.__p = p;");
+    Check(await Until("window.__p.readyState === 4 ? 'yes' : 'no'"), "87: a POST with an empty FormData completes");
+
+    xhrFetcher.Requests.Clear();
+    xhrView.Evaluate("var f = new FormData(); f.append('name', 'value'); f.append('file', new Blob(['abc'], { type: 'text/plain' }), 'a.txt'); var s = new XMLHttpRequest(); s.open('POST', '/echo'); s.send(f); window.__s = s;");
+    Check(await Until("window.__s.readyState === 4 ? 'yes' : 'no'"), "87: a FormData POST completes");
+    var formRequest = xhrFetcher.Requests.FirstOrDefault(r => r.Url.EndsWith("/echo"));
+    Check(formRequest.ContentType?.StartsWith("multipart/form-data; boundary=") == true && formRequest.BodyText.Contains("name=\"name\"") && formRequest.BodyText.Contains("value") && formRequest.BodyText.Contains("filename=\"a.txt\"") && formRequest.BodyText.Contains("abc"), "87: the multipart body carries fields and the file part");
+
+    xhrView.Evaluate("var fd = new FormData(); fd.append('a', '1'); fd.append('a', '2'); fd.append('b', 'x'); window.__fd = fd;");
+    Check(XB("window.__fd.get('a') === '1' && window.__fd.getAll('a').length === 2 && window.__fd.has('b') && !window.__fd.has('c') ? 'yes' : 'no'"), "87: FormData get/getAll/has read the entries");
+    xhrView.Evaluate("window.__fd.set('a', '9'); window.__fd.delete('b');");
+    Check(XB("window.__fd.getAll('a').length === 1 && window.__fd.get('a') === '9' && !window.__fd.has('b') ? 'yes' : 'no'"), "87: FormData set replaces and delete removes");
+
+    xhrView.Evaluate("window.__err = ''; var e = new XMLHttpRequest(); e.addEventListener('error', () => window.__err = 'error'); e.addEventListener('loadend', () => window.__err += '+loadend'); e.open('GET', '/boom'); e.send(); window.__e = e;");
+    Check(await Until("window.__e.readyState === 4 ? 'yes' : 'no'") && XEv("window.__err") == "error+loadend" && XB("window.__e.status === 0 ? 'yes' : 'no'"), "87: a network failure fires error then loadend with status 0");
+
+    xhrView.Evaluate("window.__ab = ''; var a = new XMLHttpRequest(); a.addEventListener('abort', () => window.__ab = 'abort'); a.open('GET', '/slow'); a.send(); a.abort(); window.__a = a;");
+    Check(XB("window.__ab === 'abort' && window.__a.readyState === 4 && window.__a.status === 0 ? 'yes' : 'no'"), "87: abort() settles the request with an abort event");
+    xhrView.Dispose();
+}
+else Console.WriteLine("87: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4608,6 +4664,47 @@ sealed class MutationFetcher : PageFetcher
 /// whose script records popstate state and hashchange URLs into
 /// localStorage — the store outlives document replacement in the
 /// view, so the checks can observe events in a reloaded document.</summary>
+
+/// <summary>Section 87's transport: serves the page, a JSON
+/// document with a marker header, an echo endpoint, a failing
+/// URL, and a slow URL whose gate never opens (abort fixture).
+/// Records every request for body/content-type assertions.</summary>
+sealed class XhrFetcher : PageFetcher
+{
+    public List<(string Url, string Method, string BodyText, string? ContentType)> Requests { get; } = [];
+
+    private const string Html = "<!DOCTYPE html><html><body><h1>xhr</h1></body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+
+    // Script requests take the full-request transport entry point:
+    // the base PageFetcher implementation is the real HTTP loop
+    // and never delegates to FetchAsync.
+    public override async Task<FetchedPage> FetchForScriptRequestAsync(ScriptFetchRequest request, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        var uri = request.Uri;
+        var method = request.Method;
+        var body = request.Body;
+        var contentType = request.ContentType;
+        check(uri);
+        Requests.Add((uri.ToString(), method, body is null ? "" : System.Text.Encoding.UTF8.GetString(body), contentType));
+        switch (uri.AbsolutePath)
+        {
+            case "/data":
+                return new FetchedPage(uri, 200, "application/json", "utf-8", System.Text.Encoding.UTF8.GetBytes("{\"a\":1}"))
+                { Headers = [new KeyValuePair<string, string>("X-Mark", "yes"), new KeyValuePair<string, string>("Content-Length", "7")] };
+            case "/boom":
+                throw new HttpRequestException("boom");
+            case "/slow":
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+                throw new OperationCanceledException();
+            default:
+                return new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html));
+        }
+    }
+}
+
 sealed class HistFetcher : PageFetcher
 {
     private const string Html = """

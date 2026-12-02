@@ -236,6 +236,33 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callBlobText = CallBlobText;
     private static readonly CallAsFunctionCallback callBlobArrayBuffer = CallBlobArrayBuffer;
     private static readonly CallAsFunctionCallback callBlobSlice = CallBlobSlice;
+    private static readonly GetPropertyCallback getXhrReadyState = GetXhrReadyState;
+    private static readonly GetPropertyCallback getXhrStatus = GetXhrStatus;
+    private static readonly GetPropertyCallback getXhrStatusText = GetXhrStatusText;
+    private static readonly GetPropertyCallback getXhrResponseText = GetXhrResponseText;
+    private static readonly GetPropertyCallback getXhrResponse = GetXhrResponse;
+    private static readonly GetPropertyCallback getXhrResponseType = GetXhrResponseType;
+    private static readonly SetPropertyCallback setXhrResponseType = SetXhrResponseType;
+    private static readonly GetPropertyCallback getXhrWithCredentials = GetXhrWithCredentials;
+    private static readonly SetPropertyCallback setXhrWithCredentials = SetXhrWithCredentials;
+    private static readonly GetPropertyCallback getXhrTimeout = GetXhrTimeout;
+    private static readonly SetPropertyCallback setXhrTimeout = SetXhrTimeout;
+    private static readonly GetPropertyCallback getXhrHandler = GetXhrHandler;
+    private static readonly SetPropertyCallback setXhrHandler = SetXhrHandler;
+    private static readonly CallAsFunctionCallback callXhrOpen = CallXhrOpen;
+    private static readonly CallAsFunctionCallback callXhrSetRequestHeader = CallXhrSetRequestHeader;
+    private static readonly CallAsFunctionCallback callXhrSend = CallXhrSend;
+    private static readonly CallAsFunctionCallback callXhrAbort = CallXhrAbort;
+    private static readonly CallAsFunctionCallback callXhrGetResponseHeader = CallXhrGetResponseHeader;
+    private static readonly CallAsFunctionCallback callXhrGetAllResponseHeaders = CallXhrGetAllResponseHeaders;
+    private static readonly CallAsFunctionCallback callXhrAddEventListener = CallXhrAddEventListener;
+    private static readonly CallAsFunctionCallback callXhrRemoveEventListener = CallXhrRemoveEventListener;
+    private static readonly CallAsFunctionCallback callFormDataAppend = CallFormDataAppend;
+    private static readonly CallAsFunctionCallback callFormDataSet = CallFormDataSet;
+    private static readonly CallAsFunctionCallback callFormDataGet = CallFormDataGet;
+    private static readonly CallAsFunctionCallback callFormDataGetAll = CallFormDataGetAll;
+    private static readonly CallAsFunctionCallback callFormDataHas = CallFormDataHas;
+    private static readonly CallAsFunctionCallback callFormDataDelete = CallFormDataDelete;
     private static readonly GetPropertyCallback getEventPhase = GetEventPhase;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventDetail = GetEventDetail;
@@ -281,6 +308,37 @@ internal sealed class DomBindings : IDisposable
     private IntPtr textEncoderClass;
     private IntPtr textDecoderClass;
     private IntPtr blobClass;
+    private IntPtr xhrClass;
+    private IntPtr formDataClass;
+
+    private sealed class XhrState
+    {
+        public required DomBindings Bindings;
+        public required IntPtr Self;
+        public string Method = "GET";
+        public string Url = "";
+        public bool Opened;
+        public bool Sent;
+        public bool Done;
+        public int Generation;
+        public int ReadyState;
+        public List<KeyValuePair<string, string>> RequestHeaders = [];
+        public string ResponseType = "";
+        public bool WithCredentials;
+        public double TimeoutMs;
+        public int Status;
+        public byte[] ResponseBytes = [];
+        public string ResponseCharset = "utf-8";
+        public IReadOnlyList<KeyValuePair<string, string>> ResponseHeaders = [];
+        public Dictionary<string, List<IntPtr>> Listeners = new(StringComparer.Ordinal);
+        public Dictionary<string, IntPtr> Handlers = new(StringComparer.Ordinal);
+    }
+
+    private sealed class XhrHolder(XhrState state) { public XhrState State = state; }
+
+    private sealed class FormDataEntry { public required string Name; public string? Text; public BlobState? Blob; public string? FileName; }
+    private sealed class FormDataState { public List<FormDataEntry> Entries = []; }
+    private sealed class FormDataHolder(FormDataState state, DomBindings bindings) { public FormDataState State = state; public DomBindings Bindings = bindings; }
 
     private sealed class TextDecoderState { public required System.Text.Encoding Encoding; public bool Fatal; public bool IgnoreBom; }
     private sealed class TextDecoderHolder(TextDecoderState state, DomBindings bindings) { public TextDecoderState State = state; public DomBindings Bindings = bindings; }
@@ -452,6 +510,8 @@ internal sealed class DomBindings : IDisposable
             "interfaceHasInstance" => bindings.InterfaceHasInstance(ctx, thisObject, args),
             "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
             "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
+            "makeXhr" => bindings.MakeXhrObject(ctx),
+            "makeFormData" => bindings.MakeFormDataObject(ctx),
             "makeBlob" => bindings.MakeBlobObject(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
             "fetch" => bindings.StartFetch(ctx, args),
@@ -1968,14 +2028,18 @@ internal sealed class DomBindings : IDisposable
             if (read.Error is not null) unsupported = read.Error;
             else headers = read.Headers;
             var bodyValue = GetNamedProp(ctx, init, "body");
+            string? bodyContentType = null;
             if (bodyValue != IntPtr.Zero && !JSValueIsUndefined(ctx, bodyValue) && !JSValueIsNull(ctx, bodyValue))
             {
                 if (JSValueIsString(ctx, bodyValue)) body = Encoding.UTF8.GetBytes(ToManagedString(ctx, bodyValue));
-                else unsupported ??= "body (only string bodies are supported)";
+                else if (BlobOf(ctx, bodyValue) is { } blobBody) { body = blobBody.Data; if (blobBody.Type.Length > 0) bodyContentType = blobBody.Type; }
+                else if (FormDataHolderOf(bodyValue) is { } formBody) (body, bodyContentType) = EncodeMultipart(formBody.State);
+                else if (BytesFromBufferSource(ctx, bodyValue) is { } bufferBody) body = bufferBody;
+                else unsupported ??= "body (unsupported body type)";
             }
             contentType = headers.FirstOrDefault(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).Value;
             headers = headers.Where(h => !h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).ToList();
-            if (body is not null && contentType is null) contentType = "text/plain;charset=UTF-8";
+            if (body is not null && contentType is null) contentType = bodyContentType ?? "text/plain;charset=UTF-8";
             if (GetStringProp(ctx, init, "credentials") is { } rawCredentials)
             {
                 if (rawCredentials is "omit" or "same-origin" or "include") credentials = rawCredentials;
@@ -4924,6 +4988,7 @@ internal sealed class DomBindings : IDisposable
 
         InstallInterfaces();
         InstallTextAndBlob();
+        InstallXhrAndFormData();
     }
 
     private void InstallInterfaces()
@@ -5635,6 +5700,569 @@ internal sealed class DomBindings : IDisposable
         var obj = JSObjectMake(ctx, bindings.blobClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BlobHolder(new BlobState { Data = state.Data.AsSpan(start, span).ToArray(), Type = type }, bindings))));
         JSValueProtect(ctx, obj);
         return obj;
+    }
+
+    // ---- XMLHttpRequest and FormData (API programme, slice 4b) -------
+    //
+    // XHR rides the same IPageNetworkBridge as fetch(), so the
+    // capability grant, CORS (with preflight), redirect policy and
+    // the private-network gate apply unchanged — the transport
+    // completes once with the full body, so readyState walks
+    // 2 -> 3 -> 4 in the completion and progress fires once.
+    // Synchronous XHR is refused with InvalidAccessError rather
+    // than emulated. FormData covers the entry list and multipart
+    // encoding; its iterators are not yet provided.
+
+    private void InstallXhrAndFormData()
+    {
+        xhrClass = CreateClass("NctXMLHttpRequest",
+        [
+            ("readyState", getXhrReadyState, null, 2),
+            ("status", getXhrStatus, null, 2),
+            ("statusText", getXhrStatusText, null, 2),
+            ("responseText", getXhrResponseText, null, 2),
+            ("response", getXhrResponse, null, 2),
+            ("responseType", getXhrResponseType, setXhrResponseType, 0),
+            ("withCredentials", getXhrWithCredentials, setXhrWithCredentials, 0),
+            ("timeout", getXhrTimeout, setXhrTimeout, 0),
+            ("onreadystatechange", getXhrHandler, setXhrHandler, 0),
+            ("onload", getXhrHandler, setXhrHandler, 0),
+            ("onerror", getXhrHandler, setXhrHandler, 0),
+            ("onloadend", getXhrHandler, setXhrHandler, 0),
+            ("onloadstart", getXhrHandler, setXhrHandler, 0),
+            ("onprogress", getXhrHandler, setXhrHandler, 0),
+            ("onabort", getXhrHandler, setXhrHandler, 0),
+            ("ontimeout", getXhrHandler, setXhrHandler, 0)
+        ],
+        [
+            ("open", callXhrOpen, 0),
+            ("setRequestHeader", callXhrSetRequestHeader, 0),
+            ("send", callXhrSend, 0),
+            ("abort", callXhrAbort, 0),
+            ("getResponseHeader", callXhrGetResponseHeader, 0),
+            ("getAllResponseHeaders", callXhrGetAllResponseHeaders, 0),
+            ("addEventListener", callXhrAddEventListener, 0),
+            ("removeEventListener", callXhrRemoveEventListener, 0)
+        ]);
+        formDataClass = CreateClass("NctFormData", [],
+        [
+            ("append", callFormDataAppend, 0),
+            ("set", callFormDataSet, 0),
+            ("get", callFormDataGet, 0),
+            ("getAll", callFormDataGetAll, 0),
+            ("has", callFormDataHas, 0),
+            ("delete", callFormDataDelete, 0)
+        ]);
+        SetGlobal("__nctMakeXhr", MakeHostFunction("makeXhr"));
+        SetGlobal("__nctMakeFormData", MakeHostFunction("makeFormData"));
+        var xhrCtor = EvaluateFunction("(function XMLHttpRequest() { return __nctMakeXhr(); })");
+        SetXhrConstants(xhrCtor);
+        SetGlobal("XMLHttpRequest", xhrCtor);
+        SetGlobal("FormData", EvaluateFunction("(function FormData() { return __nctMakeFormData(); })"));
+    }
+
+    private void SetXhrConstants(IntPtr target)
+    {
+        SetProp(target, "UNSENT", JSValueMakeNumber(context, 0));
+        SetProp(target, "OPENED", JSValueMakeNumber(context, 1));
+        SetProp(target, "HEADERS_RECEIVED", JSValueMakeNumber(context, 2));
+        SetProp(target, "LOADING", JSValueMakeNumber(context, 3));
+        SetProp(target, "DONE", JSValueMakeNumber(context, 4));
+    }
+
+    private IntPtr MakeXhrObject(IntPtr ctx)
+    {
+        var state = new XhrState { Bindings = this, Self = IntPtr.Zero };
+        var obj = JSObjectMake(ctx, xhrClass, GCHandle.ToIntPtr(GCHandle.Alloc(new XhrHolder(state))));
+        state.Self = obj;
+        JSValueProtect(ctx, obj);
+        SetXhrConstants(obj);
+        return obj;
+    }
+
+    private IntPtr MakeFormDataObject(IntPtr ctx)
+    {
+        var obj = JSObjectMake(ctx, formDataClass, GCHandle.ToIntPtr(GCHandle.Alloc(new FormDataHolder(new FormDataState(), this))));
+        JSValueProtect(ctx, obj);
+        return obj;
+    }
+
+    private static XhrState? XhrOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as XhrHolder)?.State;
+    }
+
+    private static FormDataHolder? FormDataHolderOf(IntPtr obj)
+    {
+        if (obj == IntPtr.Zero) return null;
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as FormDataHolder;
+    }
+
+    private static IntPtr GetXhrReadyState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, XhrOf(obj)?.ReadyState ?? 0);
+    }
+
+    private static IntPtr GetXhrStatus(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, XhrOf(obj)?.Status ?? 0);
+    }
+
+    private static readonly Dictionary<int, string> StatusTexts = new()
+    {
+        [200] = "OK", [201] = "Created", [202] = "Accepted", [204] = "No Content",
+        [301] = "Moved Permanently", [302] = "Found", [304] = "Not Modified", [307] = "Temporary Redirect", [308] = "Permanent Redirect",
+        [400] = "Bad Request", [401] = "Unauthorized", [403] = "Forbidden", [404] = "Not Found", [405] = "Method Not Allowed",
+        [500] = "Internal Server Error", [502] = "Bad Gateway", [503] = "Service Unavailable",
+    };
+
+    private static IntPtr GetXhrStatusText(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var status = XhrOf(obj)?.Status ?? 0;
+        return MakeString(ctx, StatusTexts.TryGetValue(status, out var text) ? text : "");
+    }
+
+    private static string XhrResponseText(XhrState state)
+    {
+        try { return System.Text.Encoding.GetEncoding(state.ResponseCharset).GetString(state.ResponseBytes); }
+        catch { return System.Text.Encoding.UTF8.GetString(state.ResponseBytes); }
+    }
+
+    private static IntPtr GetXhrResponseText(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(obj);
+        if (state is null) return MakeString(ctx, "");
+        if (state.ResponseType is not ("" or "text"))
+        {
+            exception = state.Bindings.MakeNamedError("InvalidStateError", "responseText is only available when responseType is '' or 'text'.");
+            return JSValueMakeUndefined(ctx);
+        }
+        return MakeString(ctx, XhrResponseText(state));
+    }
+
+    private static IntPtr GetXhrResponse(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(obj);
+        if (state is null) return JSValueMakeNull(ctx);
+        var bindings = state.Bindings;
+        switch (state.ResponseType)
+        {
+            case "" or "text":
+                return MakeString(ctx, XhrResponseText(state));
+            case "json":
+                if (!state.Done) return JSValueMakeNull(ctx);
+                try { return bindings.JsonParse(ctx, XhrResponseText(state)); }
+                catch { return JSValueMakeNull(ctx); }
+            case "arraybuffer":
+                return state.Done ? bindings.MakeArrayBufferFromBytes(ctx, state.ResponseBytes) : JSValueMakeNull(ctx);
+            case "blob":
+                return state.Done ? bindings.MakeBlobJsObject(state.ResponseBytes, state.ResponseHeaders.FirstOrDefault(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).Value ?? "") : JSValueMakeNull(ctx);
+            default:
+                return JSValueMakeNull(ctx);
+        }
+    }
+
+    private static IntPtr GetXhrResponseType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, XhrOf(obj)?.ResponseType ?? "");
+    }
+
+    private static bool SetXhrResponseType(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(obj);
+        if (state is null) return true;
+        var text = ToManagedString(ctx, value);
+        if (text is "" or "text" or "json" or "arraybuffer" or "blob" or "document") state.ResponseType = text;
+        return true;
+    }
+
+    private static IntPtr GetXhrWithCredentials(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, XhrOf(obj)?.WithCredentials ?? false);
+    }
+
+    private static bool SetXhrWithCredentials(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (XhrOf(obj) is { } state) state.WithCredentials = JSValueToBoolean(ctx, value);
+        return true;
+    }
+
+    private static IntPtr GetXhrTimeout(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, XhrOf(obj)?.TimeoutMs ?? 0);
+    }
+
+    private static bool SetXhrTimeout(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (XhrOf(obj) is { } state) state.TimeoutMs = Math.Max(0, JSValueToNumber(ctx, value, out _));
+        return true;
+    }
+
+    private static IntPtr GetXhrHandler(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(obj);
+        var name = Utf8FromJsString(propertyName);
+        if (state is not null && name.StartsWith("on", StringComparison.Ordinal) && state.Handlers.TryGetValue(name[2..], out var fn)) return fn;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static bool SetXhrHandler(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(obj);
+        var name = Utf8FromJsString(propertyName);
+        if (state is null || !name.StartsWith("on", StringComparison.Ordinal)) return true;
+        var key = name[2..];
+        if (state.Handlers.TryGetValue(key, out var old)) JSValueUnprotect(ctx, old);
+        if (JSObjectIsFunction(ctx, value)) { JSValueProtect(ctx, value); state.Handlers[key] = value; }
+        else state.Handlers.Remove(key);
+        return true;
+    }
+
+    private static IntPtr CallXhrAddEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeUndefined(ctx);
+        var type = ToManagedString(ctx, ReadArg(arguments, 0));
+        var fn = ReadArg(arguments, 1);
+        if (!state.Listeners.TryGetValue(type, out var list)) state.Listeners[type] = list = [];
+        if (!list.Contains(fn)) { JSValueProtect(ctx, fn); list.Add(fn); }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallXhrRemoveEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeUndefined(ctx);
+        var type = ToManagedString(ctx, ReadArg(arguments, 0));
+        var fn = ReadArg(arguments, 1);
+        if (state.Listeners.TryGetValue(type, out var list) && list.Remove(fn)) JSValueUnprotect(ctx, fn);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallXhrOpen(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeUndefined(ctx);
+        var isAsync = count < 3 || JSValueToBoolean(ctx, ReadArg(arguments, 2));
+        if (!isAsync)
+        {
+            exception = state.Bindings.MakeNamedError("InvalidAccessError", "Synchronous XMLHttpRequest is not supported in this browser subset.");
+            return JSValueMakeUndefined(ctx);
+        }
+        state.Method = NormalizeFetchMethod(ToManagedString(ctx, ReadArg(arguments, 0)));
+        state.Url = ToManagedString(ctx, ReadArg(arguments, 1));
+        state.Opened = true;
+        state.Sent = false;
+        state.Done = false;
+        state.Generation++;
+        state.Status = 0;
+        state.ResponseBytes = [];
+        state.ResponseHeaders = [];
+        state.RequestHeaders.Clear();
+        state.Bindings.SetXhrReadyState(state, 1);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallXhrSetRequestHeader(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeUndefined(ctx);
+        if (!state.Opened || state.Sent)
+        {
+            exception = state.Bindings.MakeNamedError("InvalidStateError", "setRequestHeader requires an opened, unsent request.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        var value = ToManagedString(ctx, ReadArg(arguments, 1));
+        var existing = state.RequestHeaders.FindIndex(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (existing >= 0) state.RequestHeaders[existing] = new(name, state.RequestHeaders[existing].Value + ", " + value);
+        else state.RequestHeaders.Add(new(name, value));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallXhrSend(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(thisObject);
+        if (state is null) return JSValueMakeUndefined(ctx);
+        if (!state.Opened || state.Sent)
+        {
+            exception = state.Bindings.MakeNamedError("InvalidStateError", "send requires an opened request that has not been sent.");
+            return JSValueMakeUndefined(ctx);
+        }
+        state.Bindings.XhrSend(state, count >= 1 ? ReadArg(arguments, 0) : IntPtr.Zero);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallXhrAbort(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (XhrOf(thisObject) is { } state) state.Bindings.XhrAbort(state);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallXhrGetResponseHeader(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(thisObject);
+        if (state is null || count < 1 || state.ReadyState < 2) return JSValueMakeNull(ctx);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        var values = state.ResponseHeaders.Where(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(h => h.Value).ToList();
+        return values.Count == 0 ? JSValueMakeNull(ctx) : MakeString(ctx, string.Join(", ", values));
+    }
+
+    private static IntPtr CallXhrGetAllResponseHeaders(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(thisObject);
+        if (state is null || state.ReadyState < 2) return MakeString(ctx, "");
+        var text = string.Concat(state.ResponseHeaders
+            .Where(h => !h.Key.Equals("set-cookie", StringComparison.OrdinalIgnoreCase) && !h.Key.Equals("set-cookie2", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(h => h.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(h => $"{h.Key.ToLowerInvariant()}: {h.Value}\r\n"));
+        return MakeString(ctx, text);
+    }
+
+    private void SetXhrReadyState(XhrState state, int value)
+    {
+        state.ReadyState = value;
+        FireXhrEvent(state, "readystatechange");
+    }
+
+    private void FireXhrEvent(XhrState state, string type, (long Loaded, long Total, bool Computable)? progress = null)
+    {
+        var evState = new EventState { Type = type, Bindings = this, Phase = 2 };
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(evState)));
+        if (progress is { } p)
+        {
+            SetProp(eventObject, "lengthComputable", JSValueMakeBoolean(context, p.Computable));
+            SetProp(eventObject, "loaded", JSValueMakeNumber(context, p.Loaded));
+            SetProp(eventObject, "total", JSValueMakeNumber(context, p.Total));
+        }
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, eventObject);
+            if (state.Listeners.TryGetValue(type, out var list))
+                foreach (var fn in list.ToArray())
+                {
+                    JSObjectCallAsFunction(context, fn, state.Self, 1, args, out var ex);
+                    if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                }
+            if (state.Handlers.TryGetValue(type, out var handler))
+            {
+                JSObjectCallAsFunction(context, handler, state.Self, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private void XhrSend(XhrState state, IntPtr bodyValue)
+    {
+        byte[]? body = null;
+        string? contentType = null;
+        if (bodyValue != IntPtr.Zero && !JSValueIsUndefined(context, bodyValue) && !JSValueIsNull(context, bodyValue) && state.Method is not ("GET" or "HEAD"))
+        {
+            if (JSValueIsString(context, bodyValue)) body = System.Text.Encoding.UTF8.GetBytes(ToManagedString(context, bodyValue));
+            else if (BlobOf(context, bodyValue) is { } blobBody) { body = blobBody.Data; if (blobBody.Type.Length > 0) contentType = blobBody.Type; }
+            else if (FormDataHolderOf(bodyValue) is { } formBody) (body, contentType) = EncodeMultipart(formBody.State);
+            else if (BytesFromBufferSource(context, bodyValue) is { } bufferBody) body = bufferBody;
+            else if (JSValueIsObject(context, bodyValue))
+            {
+                var toString = GetNamedProp(context, bodyValue, "toString");
+                if (toString != IntPtr.Zero && JSObjectIsFunction(context, toString))
+                {
+                    var text = JSObjectCallAsFunction(context, toString, bodyValue, 0, IntPtr.Zero, out var ex);
+                    if (ex == IntPtr.Zero && text != IntPtr.Zero) { body = System.Text.Encoding.UTF8.GetBytes(ToManagedString(context, text)); contentType = "application/x-www-form-urlencoded;charset=UTF-8"; }
+                }
+            }
+        }
+        var headers = state.RequestHeaders.ToList();
+        if (contentType is not null && !headers.Any(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)))
+            headers.Add(new("Content-Type", contentType));
+        state.Sent = true;
+        var generation = ++state.Generation;
+        FireXhrEvent(state, "loadstart", (0, 0, false));
+        if (network is null)
+        {
+            CompleteXhr(state, generation, null, new PageFetchFailure("XMLHttpRequest has no network bridge in this context."));
+            return;
+        }
+        if (state.TimeoutMs > 0)
+        {
+            var ms = state.TimeoutMs;
+            scheduler.Schedule(() => { if (!state.Done && state.Generation == generation) FinishXhrWithErrorEvent(state, "timeout"); }, TimeSpan.FromMilliseconds(ms), null);
+        }
+        var request = new PageFetchRequest(state.Url, state.Method, headers, body,
+            headers.FirstOrDefault(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).Value,
+            state.WithCredentials ? "include" : "same-origin", "cors");
+        network.Fetch(request, (result, failure) => CompleteXhr(state, generation, result, failure));
+    }
+
+    private void XhrAbort(XhrState state)
+    {
+        if (!state.Sent || state.Done) { state.ReadyState = 0; return; }
+        state.Generation++;
+        FinishXhrWithErrorEvent(state, "abort");
+    }
+
+    private void FinishXhrWithErrorEvent(XhrState state, string kind)
+    {
+        state.Done = true;
+        state.Status = 0;
+        SetXhrReadyState(state, 4);
+        FireXhrEvent(state, kind);
+        FireXhrEvent(state, "loadend");
+    }
+
+    private void CompleteXhr(XhrState state, int generation, PageFetchResult? result, PageFetchFailure? failure)
+    {
+        if (state.Done || state.Generation != generation) return;
+        if (result is null)
+        {
+            FinishXhrWithErrorEvent(state, "error");
+            return;
+        }
+        state.Status = result.Status;
+        state.ResponseBytes = result.Bytes;
+        state.ResponseHeaders = result.Headers ?? [];
+        state.ResponseCharset = result.CharacterSet ?? "utf-8";
+        SetXhrReadyState(state, 2);
+        if (result.Bytes.Length > 0)
+        {
+            SetXhrReadyState(state, 3);
+            var lengthHeader = state.ResponseHeaders.FirstOrDefault(h => h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)).Value;
+            var computable = long.TryParse(lengthHeader, out var total);
+            FireXhrEvent(state, "progress", (result.Bytes.Length, computable ? total : result.Bytes.Length, computable));
+        }
+        state.Done = true;
+        SetXhrReadyState(state, 4);
+        FireXhrEvent(state, "load");
+        FireXhrEvent(state, "loadend");
+    }
+
+    private IntPtr MakeBlobJsObject(byte[] data, string type)
+    {
+        var obj = JSObjectMake(context, blobClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BlobHolder(new BlobState { Data = data, Type = type }, this))));
+        JSValueProtect(context, obj);
+        return obj;
+    }
+
+    // ---- FormData ----
+
+    private static void FormDataAdd(FormDataState state, IntPtr ctx, IntPtr nameValue, IntPtr valueValue, IntPtr fileNameValue, bool replace)
+    {
+        var name = ToManagedString(ctx, nameValue);
+        if (replace) state.Entries.RemoveAll(e => e.Name == name);
+        var entry = new FormDataEntry { Name = name };
+        if (BlobOf(ctx, valueValue) is { } blob)
+        {
+            entry.Blob = blob;
+            entry.FileName = fileNameValue != IntPtr.Zero && !JSValueIsUndefined(ctx, fileNameValue) ? ToManagedString(ctx, fileNameValue) : "blob";
+        }
+        else entry.Text = ToManagedString(ctx, valueValue);
+        state.Entries.Add(entry);
+    }
+
+    private static IntPtr CallFormDataAppend(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (FormDataHolderOf(thisObject) is { } holder && count >= 2)
+            FormDataAdd(holder.State, ctx, ReadArg(arguments, 0), ReadArg(arguments, 1), count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero, replace: false);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallFormDataSet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (FormDataHolderOf(thisObject) is { } holder && count >= 2)
+            FormDataAdd(holder.State, ctx, ReadArg(arguments, 0), ReadArg(arguments, 1), count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero, replace: true);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallFormDataGet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (FormDataHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeNull(ctx);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        var entry = holder.State.Entries.FirstOrDefault(e => e.Name == name);
+        if (entry is null) return JSValueMakeNull(ctx);
+        return entry.Blob is { } blob ? holder.Bindings.MakeBlobJsObject(blob.Data, blob.Type) : MakeString(ctx, entry.Text ?? "");
+    }
+
+    private static IntPtr CallFormDataGetAll(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (FormDataHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeUndefined(ctx);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        var values = holder.State.Entries.Where(e => e.Name == name)
+            .Select(e => e.Blob is { } blob ? holder.Bindings.MakeBlobJsObject(blob.Data, blob.Type) : MakeString(ctx, e.Text ?? ""))
+            .ToList();
+        return holder.Bindings.MakeArray(values.ToArray());
+    }
+
+    private static IntPtr CallFormDataHas(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (FormDataHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeBoolean(ctx, false);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        return JSValueMakeBoolean(ctx, holder.State.Entries.Any(e => e.Name == name));
+    }
+
+    private static IntPtr CallFormDataDelete(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (FormDataHolderOf(thisObject) is { } holder && count >= 1)
+            holder.State.Entries.RemoveAll(e => e.Name == ToManagedString(ctx, ReadArg(arguments, 0)));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Multipart encoding for fetch/XHR sends: string
+    /// parts as form fields, Blob parts as file fields. Names are
+    /// written raw in this subset (no percent-escaping of quotes
+    /// or newlines in names).</summary>
+    private static (byte[] Body, string ContentType) EncodeMultipart(FormDataState state)
+    {
+        var boundary = "----NctBrowserFormBoundary" + Guid.NewGuid().ToString("N")[..16];
+        using var ms = new System.IO.MemoryStream();
+        void Write(string text) { var b = System.Text.Encoding.UTF8.GetBytes(text); ms.Write(b, 0, b.Length); }
+        foreach (var entry in state.Entries)
+        {
+            Write($"--{boundary}\r\n");
+            if (entry.Blob is { } blob)
+            {
+                Write($"Content-Disposition: form-data; name=\"{entry.Name}\"; filename=\"{entry.FileName ?? "blob"}\"\r\n");
+                Write($"Content-Type: {(blob.Type.Length > 0 ? blob.Type : "application/octet-stream")}\r\n\r\n");
+                ms.Write(blob.Data, 0, blob.Data.Length);
+                Write("\r\n");
+            }
+            else
+            {
+                Write($"Content-Disposition: form-data; name=\"{entry.Name}\"\r\n\r\n{entry.Text ?? ""}\r\n");
+            }
+        }
+        Write($"--{boundary}--\r\n");
+        return (ms.ToArray(), $"multipart/form-data; boundary={boundary}");
     }
 
     // ---- helpers ----------------------------------------------------------------
