@@ -3041,6 +3041,64 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - box-shadow checks not run");
 
+// ---- 62. CSS transforms (Slashdot task): layout boxes stay put;
+// painting applies each element's transform about its origin,
+// composed through ancestors, and hit testing inverse-maps the
+// point through the same matrices. Verified by painted pixels and
+// by link hit testing at transformed positions.
+if (LexborHtmlParser.IsAvailable)
+{
+    var transformPage = """
+        <html><head><style>
+        .box { width: 100px; height: 100px; margin-bottom: 60px; }
+        #t1 { transform: translate(50px, 20px); background-color: rgb(255,0,0); }
+        #t2 { transform: rotate(45deg); background-color: rgb(0,0,255); }
+        #t3 { width: 50px; height: 50px; transform: scale(2); background-color: rgb(0,200,0); }
+        #p { transform: translate(100px, 0px); width: 200px; height: 100px; }
+        #c { width: 50px; height: 50px; background-color: rgb(255,0,0); }
+        </style></head><body>
+        <div id="t1" class="box"></div><div id="t2" class="box"></div><div id="t3" class="box"></div>
+        <div id="p"><div id="c"></div></div>
+        </body></html>
+        """;
+    var transformFetch = new StorageFetcher();
+    using var tView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), transformFetch), transformFetch, networkGrant);
+    await tView.LoadBytesAsync(Encoding.UTF8.GetBytes(transformPage));
+    tView.Relayout(800, 900);
+    using var tSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 900));
+    tView.Paint(tSurface.Canvas, 800);
+    tSurface.Canvas.Flush();
+    using var tSnapshot = tSurface.Snapshot();
+    using var tBitmap = SkiaSharp.SKBitmap.FromImage(tSnapshot);
+    (Nct.Layout.Rect Box, SkiaSharp.SKColor At) Probe(string id, double dx, double dy)
+    {
+        var node = tView.Document!.Descendants(tView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = tView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return (box, tBitmap.GetPixel((int)(box.X + dx), (int)(box.Y + dy)));
+    }
+    bool TNear(SkiaSharp.SKColor px, int r, int g, int b) => Math.Abs(px.Red - r) <= 10 && Math.Abs(px.Green - g) <= 10 && Math.Abs(px.Blue - b) <= 10;
+    Check(TNear(Probe("t1", 100, 70).At, 255, 0, 0) && TNear(Probe("t1", 25, 10).At, 255, 255, 255), "transform: translate moves the painted box by the offset (and vacates the origin corner)");
+    var t2Box = Probe("t2", 50, -15);
+    Check(TNear(t2Box.At, 0, 0, 255) && TNear(Probe("t2", 3, 3).At, 255, 255, 255) && TNear(Probe("t2", 50, 50).At, 0, 0, 255), "transform: rotate(45deg) paints the diamond (vertex above the box, corner vacated, center covered)");
+    Check(TNear(Probe("t3", 65, 25).At, 0, 200, 0) && TNear(Probe("t3", 85, 25).At, 255, 255, 255), "transform: scale(2) about the center doubles the painted extent");
+    Check(TNear(Probe("c", 125, 25).At, 255, 0, 0) && TNear(Probe("c", 25, 25).At, 255, 255, 255), "transform: an ancestor's transform composes onto descendants");
+    // Hit testing follows the painted geometry.
+    var linkPage = """
+        <html><body>
+        <a id="lnk" href="https://example.com/target" style="display: block; width: 100px; height: 50px; transform: translate(200px, 30px)">go</a>
+        </body></html>
+        """;
+    using var hView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), transformFetch), transformFetch, networkGrant);
+    await hView.LoadBytesAsync(Encoding.UTF8.GetBytes(linkPage));
+    hView.Relayout(800, 600);
+    var linkNode = hView.Document!.Descendants(hView.Document.DocumentNode).First(n => n.GetAttribute("id") == "lnk");
+    var linkBox = hView.Layout!.Fragments.First(f => f.SourceNodeId == linkNode.Id && f.Text is null).BorderBox;
+    Check(hView.HitTestLink(linkBox.X + 250, linkBox.Y + 55) == "https://example.com/target", "transform: hit testing finds the link at its translated position");
+    Check(hView.HitTestLink(linkBox.X + 50, linkBox.Y + 25) is null, "transform: hit testing misses the link at its untransformed position");
+    Console.WriteLine("Browser transform checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - transform checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

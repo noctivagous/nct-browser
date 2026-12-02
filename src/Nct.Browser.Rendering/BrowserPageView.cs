@@ -2902,6 +2902,42 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     // ---- Pointer state for dynamic pseudo-classes ----
 
+    /// <summary>The fragment a page point hits. When the page uses
+    /// CSS transforms, the point is inverse-mapped through each
+    /// candidate fragment's composed transform before the box test —
+    /// the painted geometry is the hit geometry. Falls back to the
+    /// layout's own hit test when nothing is transformed.</summary>
+    private Fragment? HitFragment(LayoutResult layout, double x, double y)
+    {
+        var context = current;
+        if (context?.Document is not { } document || context.Styles is not { } styles) return layout.HitTest(x, y);
+        IReadOnlyDictionary<string, SKMatrix> map;
+        if (transformHitCache is { } cache && ReferenceEquals(cache.Layout, layout)) map = cache.Map;
+        else
+        {
+            map = CssTransform.ComposeMap(document, styles, layout);
+            transformHitCache = (layout, map);
+        }
+        if (map.Count == 0) return layout.HitTest(x, y);
+        for (int i = layout.Fragments.Count - 1; i >= 0; i--)
+        {
+            var fragment = layout.Fragments[i];
+            if (fragment.HitTestTransparent) continue;
+            double px = x, py = y;
+            if (fragment.SourceNodeId is { } id && map.TryGetValue(id, out var matrix))
+            {
+                if (!matrix.TryInvert(out var inverse)) continue;
+                var point = inverse.MapPoint(new SKPoint((float)x, (float)y));
+                px = point.X; py = point.Y;
+            }
+            var r = fragment.BorderBox;
+            if (px >= r.X && px < r.X + r.Width && py >= r.Y && py < r.Y + r.Height) return fragment;
+        }
+        return null;
+    }
+
+    private (LayoutResult Layout, IReadOnlyDictionary<string, SKMatrix> Map)? transformHitCache;
+
     /// <summary>The node a page point hits, by the same fragment
     /// hit-test clicks use (structure boxes and SVG internals resolve
     /// to the elements that own fragments at the point).</summary>
@@ -2909,7 +2945,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Layout is not { } layout) return null;
-        return layout.HitTest(x, y)?.SourceNodeId;
+        return HitFragment(layout, x, y)?.SourceNodeId;
     }
 
     private bool SetHovered(string? nodeId)
@@ -3032,7 +3068,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var context = current;
         if (context?.Layout is not { } layout || context.Document is not { } document) return false;
         if (context.Popup is { } openPopup) return PopupClick(context, openPopup, x, y);
-        var fragment = layout.HitTest(x, y);
+        var fragment = HitFragment(layout, x, y);
         if (fragment?.SourceNodeId is not { } nodeId) return false;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
         if (node is null) return false;
@@ -3258,7 +3294,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Layout is not { } layout || context.Document is not { } document) return null;
-        var fragment = layout.HitTest(x, y);
+        var fragment = HitFragment(layout, x, y);
         if (fragment is null) return null;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == fragment.SourceNodeId)
                    ?? (document.DocumentNode.Id == fragment.SourceNodeId ? document.DocumentNode : null);

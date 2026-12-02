@@ -44,12 +44,25 @@ public static class FragmentPainter
         using var fill = new SKPaint { IsAntialias = true };
         using var textPaint = new SKPaint { IsAntialias = true };
 
+        // CSS transforms: layout is unaffected; each fragment in a
+        // transformed subtree paints under its node's composed
+        // matrix (CssTransform). Null when the document uses none.
+        var transforms = document is not null ? CssTransform.ComposeMap(document, styles, layout) : null;
+        if (transforms is { Count: 0 }) transforms = null;
+
         foreach (var fragment in layout.Fragments)
         {
             var style = fragment.SourceNodeId is { } id && styles.TryGetValue(id, out var s) ? s : null;
             var rect = fragment.BorderBox;
             if (rect.Width <= 0 || rect.Height <= 0) continue;
             var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
+            bool transformed = false;
+            if (transforms is not null && fragment.SourceNodeId is { } transformId && transforms.TryGetValue(transformId, out var matrix))
+            {
+                canvas.Save();
+                canvas.Concat(matrix);
+                transformed = true;
+            }
             if (fragment.Text is null)
             {
                 // Outer shadows paint below the element's own
@@ -148,6 +161,7 @@ public static class FragmentPainter
                     advance += shaped.Width;
                 }
             }
+            if (transformed) canvas.Restore();
         }
         // An open control popup paints last, above the page.
         if (popup is not null) PaintPopup(canvas, popup);
