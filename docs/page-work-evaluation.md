@@ -1,5 +1,7 @@
 # Page work scheduler — evaluation (section 5)
 
+**Late image discovery follow-up:** lifecycle handlers and page task checkpoints now schedule an image pass when the document version changes. A deterministic non-JavaScript check verifies insertion after publication and a gated image arrival. This is a checkpoint-based first slice, not complete dynamic image support: changing the `src` of an already-collected image and real JavaScript lifecycle/late-callback coverage remain to be verified and implemented as needed. On the local macOS sandbox the project built and the new check passed, but the full checks stopped at a denied loopback listener; run the full suite and native JavaScript checks on the rig.
+
 Measured on the Windows rig (browser build from `e271a1b` +
 the scheduler programme's commits, Debug configuration, DSF 1)
 on 2026-12-02, with the bench fixtures in

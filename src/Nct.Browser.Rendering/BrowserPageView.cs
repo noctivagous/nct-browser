@@ -466,6 +466,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private void StartImageCollection(PageContext context, Uri? baseUri, bool postScript = false)
     {
         var targets = SnapshotImageTargets(context);
+        if (context.Document is { } document) context.ImageDiscoveryVersion = document.Version;
         context.ImagesTask = Task.Run(async () =>
         {
             await context.ImageGate.WaitAsync();
@@ -1708,6 +1709,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             engine.DispatchWindowEvent("load");
         }
         catch (ObjectDisposedException) { diagnostics.Add("the page's script context was disposed during lifecycle events (page replaced)"); return diagnostics; }
+        if (ReferenceEquals(current, context) && document.Version != context.ImageDiscoveryVersion)
+            StartImageCollection(context, context.Uri, postScript: true);
         ScriptDiagnostics = diagnostics;
         return diagnostics;
     }
@@ -1715,7 +1718,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>Pumps the current page's script task queue (due timers and
     /// posted tasks, a microtask checkpoint after each) — the shell calls
     /// this on its own timer. Returns how many tasks ran.</summary>
-    public int PumpScriptTasks(int maxTasks = 64) => current?.JsEngine?.RunTasks(maxTasks) ?? 0;
+    public int PumpScriptTasks(int maxTasks = 64)
+    {
+        var context = current;
+        if (context is null) return 0;
+        var count = context.JsEngine?.RunTasks(maxTasks) ?? 0;
+        if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } document && document.Version != context.ImageDiscoveryVersion)
+            StartImageCollection(context, context.Uri, postScript: true);
+        return count;
+    }
 
     /// <summary>Measures text with the view's measurer — the same numbers
     /// layout used. Exposed for the debug/comparison tooling.</summary>

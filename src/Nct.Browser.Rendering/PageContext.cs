@@ -135,6 +135,7 @@ public sealed class PageContext : IDisposable
     /// context (diagnostics/tests may observe it; the pipeline never
     /// awaits it — publication does not wait for images).</summary>
     internal Task? ImagesTask { get; set; }
+    internal long ImageDiscoveryVersion { get; set; } = -1;
 
     /// <summary>Resource collection revisions: bumped each time the
     /// stylesheet or image collection for this context completes, so
