@@ -75,6 +75,48 @@ the Checks (§§30/32/44) and the gated probes rather than the
 bench. Section 5's third checkbox therefore stays open on
 the growing-document point specifically.
 
+## Addendum — lifecycle review and fixes (2026-12-02)
+
+A review of the shipped implementation found five correctness
+risks the gates above did not cover. All five were verified
+against the code, fixed, and given regressions before any
+further integration work:
+
+1. **Enqueue/cancellation race.** A cancellation landing
+   between the enqueue path's token check and its registration
+   settled the item inline — which the old code then queued and
+   pumped anyway, so cancelled work could run. Fixed with an
+   atomic register-then-check protocol under the lock;
+   deterministic regression via a test seam that lands the
+   cancellation in exactly that window (Checks §43K).
+2. **Registration disposal under the scheduler lock** could
+   deadlock against a callback waiting for the same lock
+   (dependency-cascade case), and per-item token sources were
+   never disposed. Disposal is now deferred and drained off
+   the lock; a 720-item concurrent cancel/cascade/churn stress
+   with a watchdog guards it (§43M).
+3. **The "total" budget was per view, not process-wide** —
+   the two-page evidence (§44) exercised two contexts in one
+   view and could not support the wider claim. Totals now
+   live in a shared coordinator; §46 proves three views admit
+   8 fetches combined, not 12.
+4. **A decoded image could leak** when cancellation landed
+   after the decode's token check but before the scheduler
+   accepted the result: the result was dropped with no owner.
+   `DiscardResult` is now the explicit ownership path (§43L).
+5. **Queue rejection lost page content**: a pass larger than
+   the queue bound lost its tail. The image pass now admits
+   incrementally; §47 collects a 24-image page under a queue
+   bound of 8 with no rejections.
+
+The performance conclusions above are unchanged. One point
+from the same review stands as open work, not a measurement
+gap: **content inserted after the post-script pass (e.g. from
+a `DOMContentLoaded` handler) is never collected** — there is
+no collection trigger for late insertions. That is unfinished
+product behavior, recorded in the fixture notes below and
+still open after this addendum.
+
 ## Fixture notes (found while building the bench)
 
 - The bench server must speak HTTP/1.1: with an HTTP/1.0

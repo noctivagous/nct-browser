@@ -128,16 +128,26 @@ accept-under-gate) — the scheduler applies nothing and holds
 no browser semantics; the JS task queue is untouched by it.
 
 The pilot routes **image fetch and decode** through it (fetch:
-4 per page / 8 total, replacing the per-pass semaphore; decode:
-2 per page / 4 total, previously unbounded), one scheduler per
-view so the totals span the displayed and building pages.
-Scheduler transitions are forwarded into each context's
-pipeline trace, so the Activity drawer shows queued and running
-work beside the fetch/decode spans. The pre-pilot image path is
-retained behind `NCT_WORK_SCHEDULER=0` as the A/B baseline and
-fallback, and one priority experiment (post-script fetches at
-Background urgency) sits behind
-`NCT_WORK_SCHEDULER_PRIORITY=1`, default off.
+4 per page, replacing the per-pass semaphore; decode: 2 per
+page, previously unbounded). There is one scheduler per view,
+but the TOTAL limits (8 I/O, 4 CPU) are process-wide: they
+live in a shared `WorkBudgetCoordinator` that every view's
+scheduler acquires from at dispatch and releases at settle, so
+several views cannot each consume the full budget (Checks §46
+proves this with three views; §44 covers two contexts in one
+view). The image pass admits work incrementally — a window
+sized off the queue bound — so the queue bound is a safety
+valve, never a page-size limit (§47). A result produced but
+not delivered (its item settled Cancelled) goes to the
+request's `DiscardResult`; the decode wires it to
+`SKImage.Dispose`. Scheduler transitions are forwarded into
+each context's pipeline trace, so the Activity drawer shows
+queued and running work beside the fetch/decode spans. The
+pre-pilot image path is retained behind
+`NCT_WORK_SCHEDULER=0` as the A/B baseline and fallback, and
+one priority experiment (post-script fetches at Background
+urgency) sits behind `NCT_WORK_SCHEDULER_PRIORITY=1`, default
+off.
 
 Evaluation (`docs/page-work-evaluation.md`, rig bench, 2026-12-02):
 correctness identical to the legacy path on every fixture;

@@ -105,10 +105,25 @@ trace:
   deterministic.
 - **Backpressure:** enqueueing beyond a queue bound does not
   block the caller; the item is rejected (its handle settles
-  `Cancelled` with a "queue full" trace event) — callers that
-  cannot tolerate rejection check the handle state, and the
-  pilot path (images) treats rejection as a diagnostic, matching
-  how fetch failures surface today.
+  `Cancelled` with a "queue full" trace event). Rejection is a
+  **safety valve, not a flow-control mechanism**: a producer
+  that enqueues a batch must pace itself with incremental
+  admission (admit more as earlier items settle), so the bound
+  never decides how much of a page gets processed. The image
+  pass does this — a fetch window sized off the queue bound,
+  and the same discipline for its decodes. (Lifecycle review,
+  2026-12-02: the original enqueue-the-whole-pass behavior made
+  the queue bound a page-size limit and lost images past it.)
+- **Scope of the totals:** the per-page limits live in each
+  scheduler; the TOTAL limits are properties of the process
+  and live in a shared `WorkBudgetCoordinator` — one instance
+  for all views (a static default; tests inject their own).
+  A scheduler acquires a coordinator slot at dispatch and
+  releases it at settle; a release re-pumps every scheduler.
+  (Also from the lifecycle review: per-view "totals" let N
+  views each consume the full limit. Checks §46 proves the
+  process-wide claim with three views; §44's two contexts in
+  one view never could.)
 - Budgets are constructor parameters, not constants: section 5
   measures before anyone argues for different numbers.
 
@@ -134,9 +149,27 @@ trace:
   failure affects only its dependents.
 - **Ownership of results:** the delegate's result belongs to the
   caller via the handle's completion task. The scheduler holds
-  no result after settling. Disposal of result payloads (e.g. a
-  decoded image nobody accepted) is the owner's — the existing
-  accept-under-gate pattern already disposes rejected images.
+  no result after settling. A result that was produced but is
+  NOT delivered — the item settled `Cancelled` because a
+  cancellation landed after the delegate's last token check —
+  goes to the request's `DiscardResult`, invoked exactly once
+  before the handle's completion is observable, so a payload
+  holding native resources (a decoded `SKImage`) always has an
+  owner. A delivered result is never discarded. (Lifecycle
+  review: the original wording assigned disposal to "the
+  owner", but the cancelled path gave the owner no way to
+  receive the payload — it was dropped, and a native image
+  leaked.)
+- **Registration discipline:** enqueueing registers the
+  caller-token callback BEFORE the item can enter the queue and
+  re-checks settled state under the same lock — a cancellation
+  landing in that window settles the item inline and it is
+  never queued or run. Cancellation registrations and per-item
+  token sources are disposed OFF the scheduler's lock (deferred
+  drain): `CancellationTokenRegistration.Dispose` waits for an
+  in-flight callback, and the callback waits for the lock, so
+  disposing under the lock can deadlock against a concurrent
+  cancel (the concrete case is a dependency cascade).
 - **Shutdown:** disposing the scheduler cancels every queued
   item, signals every running item, and rejects new enqueues
   (`ObjectDisposedException`). Nothing runs after teardown: an
