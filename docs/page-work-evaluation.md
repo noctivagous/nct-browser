@@ -117,6 +117,22 @@ no collection trigger for late insertions. That is unfinished
 product behavior, recorded in the fixture notes below and
 still open after this addendum.
 
+**Contended multi-view benchmark** (Checks §49, added with
+the fixes; two runs, rig, 2026-12-02). One view collecting 12
+images at 50 ms each, per-page concurrency 4: **~200 ms**
+solo (three waves ≈ 150 ms of fetch time plus decode/accept).
+Three views collecting the same page simultaneously through
+the shared coordinator: finish times **196–382 ms** and
+**203–384 ms**, combined fetch peak **8** in both runs — the
+process-wide bound holds under real contention, all 36 images
+land, and the last view finishes at roughly 1.9× the solo
+time, which is the expected shape for 36 fetches through 8
+slots (a five-wave floor of ~250 ms, plus spread). The
+coordinator is a shared pool with per-page caps, not a
+fairness mechanism: earlier navigations tend to finish
+earlier, and no per-view finish-time guarantee is made or
+measured beyond "nobody starved in these runs".
+
 ## Fixture notes (found while building the bench)
 
 - The bench server must speak HTTP/1.1: with an HTTP/1.0

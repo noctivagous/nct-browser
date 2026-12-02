@@ -2492,6 +2492,40 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     Console.WriteLine("Browser stylesheet-scheduler checks passed");
 }
 
+// ---- 49. Contended multi-view BENCH (timed; prints its numbers
+// for docs/page-work-evaluation.md rather than asserting them):
+// one view alone collects 12 images at 50 ms each; then three
+// views sharing one coordinator collect the same page at once.
+// Assertions cover only the structural facts — the process-wide
+// peak bound and every image landing; the printed times are the
+// measurement (contention cost and finish-time spread).
+{
+    static async Task<long> TimeViewAsync(BrowserPageView view, string host)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await view.NavigateAsync(new Uri($"https://{host}/"));
+        for (int i = 0; i < 400 && view.ImageCount < 12; i++) await Task.Delay(5);
+        sw.Stop();
+        return sw.ElapsedMilliseconds;
+    }
+
+    var soloFetch = new DelayedImageFetcher(12, 50);
+    using var soloView = new BrowserPageView(new BrowserSession(new FakeParser(), soloFetch), soloFetch, networkGrant, new WorkBudgetCoordinator());
+    var soloMs = await TimeViewAsync(soloView, "solo.test");
+    Check(soloView.ImageCount == 12, $"bench: the solo view collects its twelve images (count {soloView.ImageCount})");
+
+    var benchCoordinator = new WorkBudgetCoordinator();
+    var contendedFetch = new DelayedImageFetcher(12, 50);
+    var benchViews = new List<BrowserPageView>();
+    foreach (var host in new[] { "v1.test", "v2.test", "v3.test" })
+        benchViews.Add(new BrowserPageView(new BrowserSession(new FakeParser(), contendedFetch), contendedFetch, networkGrant, benchCoordinator));
+    var times = await Task.WhenAll(benchViews.Select((v, i) => TimeViewAsync(v, $"v{i + 1}.test")));
+    Check(benchViews.All(v => v.ImageCount == 12), "bench: every contended view collects its twelve images");
+    Check(contendedFetch.Peak <= 8, $"bench: the shared peak stays within the process-wide total (peak {contendedFetch.Peak})");
+    Console.WriteLine($"BENCH multi-view: solo={soloMs}ms contended=[{string.Join(", ", times)}]ms peak={contendedFetch.Peak} (12 images x 50ms per view; per-page 4, process-wide 8)");
+    Console.WriteLine("Browser multi-view bench recorded");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3135,6 +3169,38 @@ internal sealed class NavStubFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+}
+
+/// <summary>Serves one page naming N distinct images; every
+/// checked fetch delays by the given milliseconds and tracks
+/// the combined concurrency peak (section 49's bench).</summary>
+sealed class DelayedImageFetcher : PageFetcher
+{
+    private readonly int count;
+    private readonly int delayMs;
+    private readonly object sync = new();
+    private int running;
+    public int Peak;
+    public DelayedImageFetcher(int count, int delayMs) { this.count = count; this.delayMs = delayMs; }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var lines = string.Join("\n", Enumerable.Range(0, count).Select(i => $"img:d{i}.png"));
+        return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes(lines)));
+    }
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (sync) { running++; Peak = Math.Max(Peak, running); }
+        try
+        {
+            await Task.Delay(delayMs, cancellationToken);
+            var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
+            return new FetchedPage(uri, 200, "image/png", null, png);
+        }
+        finally { lock (sync) running--; }
+    }
 }
 
 /// <summary>Serves one page naming N linked stylesheets over a
