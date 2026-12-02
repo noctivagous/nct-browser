@@ -2722,6 +2722,30 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - live-collection checks not run");
 
+// ---- 53. document.URL / document.location (Slashdot task): the
+// document reads the same navigation bridge as window.location —
+// the final URL after redirects, refreshed on page replacement,
+// one shared Location object. Slashdot scripts 4/22/24/25 died on
+// document.URL.indexOf; script 29 on document.location.href.
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var u53View = new BrowserPageView(new BrowserSession(new FakeParser(), new RedirectStubFetcher()), pageCapabilities: networkGrant);
+    await u53View.NavigateAsync(new Uri("https://docurl.test/start"));
+    Check(u53View.CurrentUri?.ToString() == "https://docurl.test/landing?from=start", "document-url: the stub redirect lands on the final URL");
+    Check(u53View.Evaluate("document.URL") as string == "https://docurl.test/landing?from=start", "document-url: document.URL reads the final (post-redirect) URL");
+    Check((double?)u53View.Evaluate("document.URL.indexOf('landing')") == 20, "document-url: the Slashdot script-4 pattern (document.URL.indexOf) works");
+    Check(u53View.Evaluate("document.location.href") as string == "https://docurl.test/landing?from=start", "document-url: document.location.href agrees");
+    Check((bool?)u53View.Evaluate("document.location === location") == true, "document-url: document.location is the window's Location object");
+    Check(u53View.Evaluate("document.location.pathname + document.location.search") as string == "/landing?from=start", "document-url: document.location parts come from the final URL");
+    await u53View.NavigateAsync(new Uri("https://docurl.test/other"));
+    Check(u53View.Evaluate("document.URL") as string == "https://docurl.test/other", "document-url: page replacement refreshes document.URL");
+    u53View.Evaluate("document.location.assign('https://docurl.test/start')");
+    for (int i = 0; i < 40 && u53View.CurrentUri?.ToString() != "https://docurl.test/landing?from=start"; i++) await Task.Delay(10);
+    Check(u53View.CurrentUri?.ToString() == "https://docurl.test/landing?from=start", "document-url: document.location.assign navigates (through the redirect)");
+    Console.WriteLine("Browser document-url checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - document-url checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -2885,6 +2909,18 @@ sealed class LiveCollectionFetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Simulates a redirect: /start answers with a different
+/// final URI, the way a redirect-following fetcher reports it.</summary>
+sealed class RedirectStubFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        if (uri.AbsolutePath == "/start")
+            return Task.FromResult(new FetchedPage(new Uri("https://docurl.test/landing?from=start"), 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+        return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:other")));
+    }
 }
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs

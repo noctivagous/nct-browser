@@ -513,6 +513,10 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callLocationReplace = CallLocationReplace;
     private static readonly CallAsFunctionCallback callLocationReload = CallLocationReload;
     private static readonly CallAsFunctionCallback callLocationToString = CallLocationToString;
+    private static readonly GetPropertyCallback getDocumentURL = GetDocumentURL;
+    private static readonly GetPropertyCallback getDocumentLocation = GetDocumentLocation;
+    private static readonly SetPropertyCallback setDocumentLocation = SetDocumentLocation;
+    private IntPtr locationObject;
 
     private void InstallPerformanceAndLocation()
     {
@@ -542,7 +546,35 @@ internal sealed class DomBindings : IDisposable
             ("toString", callLocationToString, 0)
         ]);
         var location = JSObjectMake(context, locationClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        locationObject = location;
         SetGlobal("location", location);
+    }
+
+    // document.URL / document.location: the same navigation bridge
+    // (and the same Location object) as window.location, read through
+    // the document. Slashdot scripts 4/22/24/25 died on
+    // document.URL.indexOf and script 29 on document.location.href.
+    private static IntPtr GetDocumentURL(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Bindings.navigation?.CurrentUrl ?? "about:blank");
+    }
+
+    private static IntPtr GetDocumentLocation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var location = target?.Bindings.locationObject ?? IntPtr.Zero;
+        return location != IntPtr.Zero ? location : JSValueMakeNull(ctx);
+    }
+
+    private static bool SetDocumentLocation(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target?.Bindings.navigation is { } nav && ToManagedString(ctx, value) is { } url) nav.Navigate(url);
+        return true;
     }
 
     private static DomBindings? BindingsOfObject(IntPtr obj)
@@ -2305,6 +2337,8 @@ internal sealed class DomBindings : IDisposable
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DocumentValues() =>
     [
         ("nodeType", getNodeType, null, 2),
+        ("URL", getDocumentURL, null, 2),
+        ("location", getDocumentLocation, setDocumentLocation, 0),
         ("documentElement", getDocumentElement, null, 2),
         ("body", getBody, null, 2),
         ("activeElement", getActiveElement, null, 2),
