@@ -209,6 +209,19 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    /// <summary>Delivers layout-observer callbacks (ResizeObserver,
+    /// IntersectionObserver) against the newest snapshot. Called
+    /// on the engine's task queue after a relayout or a scroll
+    /// change; the bindings recompute and deliver only changes.</summary>
+    public void NotifyLayoutChanged()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.NotifyLayoutChanged();
+        }
+    }
+
     /// <summary>Fires popstate at the window with the traversed
     /// entry's serialized state (see the session-history model in
     /// the view). Returns true when a listener called preventDefault.</summary>

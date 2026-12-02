@@ -163,6 +163,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private int AdmissionWindow => Math.Clamp(schedulerBudget.MaxQueuedPerPage / 4, 2, 32);
 
     /// <summary>The viewport of the most recent layout (0 until the first).</summary>
+    private double scrollX;
+    private double scrollY;
+
+    /// <summary>The shell's scroll offset, in CSS pixels. The view
+    /// does not own scrolling (the shell's ScrollViewer does), but
+    /// script-visible geometry (getBoundingClientRect, the layout
+    /// observers, window.scrollX/Y) is defined against it, so the
+    /// shell reports it here. A change queues a layout-observer
+    /// notification on the page's task queue.</summary>
+    public void SetScrollOffset(double x, double y)
+    {
+        if (Math.Abs(scrollX - x) < 0.5 && Math.Abs(scrollY - y) < 0.5) return;
+        scrollX = x;
+        scrollY = y;
+        QueueLayoutNotification();
+    }
+
+    public (double X, double Y) ScrollOffset => (scrollX, scrollY);
+
+    private void QueueLayoutNotification()
+    {
+        if (current?.JsEngine is { } engine)
+            engine.QueueTask(() => engine.NotifyLayoutChanged());
+    }
+
     public double LastViewportWidth { get; private set; }
     public double LastViewportHeight { get; private set; }
 
@@ -2674,7 +2699,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context));
         return context.JsEngine;
     }
 
@@ -3364,9 +3389,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>The layout bridge script reads offset sizes through:
     /// the union of the element's fragments in this context's current
     /// layout snapshot.</summary>
-    private sealed class LayoutBridge(PageContext context) : IElementLayoutBridge
+    private sealed class LayoutBridge(BrowserPageView view, PageContext context) : IElementLayoutBridge
     {
-        public (double Width, double Height)? GetOffsetSize(string nodeId)
+        public (double Width, double Height)? GetOffsetSize(string nodeId) =>
+            GetBorderBoxRect(nodeId) is { } rect ? (rect.Width, rect.Height) : null;
+
+        public (double X, double Y, double Width, double Height)? GetBorderBoxRect(string nodeId)
         {
             if (context.Layout is not { } layout) return null;
             double left = double.PositiveInfinity, top = double.PositiveInfinity;
@@ -3378,7 +3406,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 left = Math.Min(left, box.X); top = Math.Min(top, box.Y);
                 right = Math.Max(right, box.X + box.Width); bottom = Math.Max(bottom, box.Y + box.Height);
             }
-            return double.IsFinite(left) ? (right - left, bottom - top) : null;
+            return double.IsFinite(left) ? (left, top, right - left, bottom - top) : null;
+        }
+
+        public (double X, double Y, double Width, double Height) GetViewportRect()
+        {
+            var (x, y) = view.ScrollOffset;
+            return (x, y,
+                view.LastViewportWidth > 0 ? view.LastViewportWidth : 1024,
+                view.LastViewportHeight > 0 ? view.LastViewportHeight : 768);
         }
 
         /// <summary>SVG-internal geometry comes from the paint layer's
@@ -3505,6 +3541,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         LastViewportWidth = viewportWidth;
         LastViewportHeight = viewportHeight;
         BrowserDebugLog.Log("layout", $"viewport {viewportWidth}x{viewportHeight} gen={context.Generation} docVersion={document.Version} fragments={context.Layout.Fragments.Count} contentHeight={context.Layout.ContentHeight:F1}");
+        QueueLayoutNotification();
         foreach (var diagnostic in boxes.Diagnostics) BrowserDebugLog.Log("layout", $"box: {diagnostic}");
         foreach (var diagnostic in context.Layout.Diagnostics) BrowserDebugLog.Log("layout", diagnostic);
         return context.Layout;

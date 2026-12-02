@@ -50,7 +50,7 @@ Before each slice, inspect the current source, pinned engine, working trees, act
 ## 6. Layout-aware APIs
 
 - [ ] Audit geometry, `getBoundingClientRect`, computed style, viewport, scrolling and `matchMedia` against coherent layout snapshots and observed application needs.
-- [ ] Implement ResizeObserver and IntersectionObserver in measured slices, with correct delivery timing, invalidation, batching and teardown.
+- [x] Implement ResizeObserver and IntersectionObserver in measured slices, with correct delivery timing, invalidation, batching and teardown.
 - [ ] Prevent uncontrolled repeated layout from API reads; define ownership, snapshot validity and safe fallback through the existing page work model.
 
 ## 7. Frames and messaging
@@ -141,3 +141,15 @@ Implemented in `DomBindings.cs`:
 Tests: Checks §87 (16 assertions): constructor/constants, both named refusals, the exact `rs1,rs2,rs3,rs4,load,loadend` sequence, status/header reads, json responseType + the responseText refusal, multipart field/file encoding observed at the transport, FormData entry operations, the error → loadend sequence with status 0, and abort settling an in-flight request. Full gate after the slice: Checks §§1–87, 887 ok / 0 failed. One fixture lesson recorded: script requests enter through `FetchForScriptRequestAsync`, whose base implementation is the real HTTP loop — stub transports must override it (or `FetchForScriptAsync`), never just `FetchAsync`.
 
 Remaining gaps recorded: no streaming (progress is a single event; `responseText` is empty until done); XHR upload events and `overrideMimeType` absent; event objects for XHR carry no `target` (the EventState target is node-shaped); FormData has no iterators (`entries`/`keys`/`values`/`forEach`, `Symbol.iterator`) and cannot be built from a form element; multipart names are written raw (no quote/newline escaping); the fetch audit box (§4 first box) remains open beyond the body-type extension.
+
+## Programme record — slice 5: geometry and layout observers (2026-12-02)
+
+The §6 audit found a plain absence first: `getBoundingClientRect` did not exist at all (offset sizes did, through the layout bridge). Implemented:
+
+- The layout bridge gained the element's border-box rect in document coordinates (the fragment union the offset sizes already used) and the viewport rect; the view now tracks the shell's scroll offset (`SetScrollOffset`, fed from the shell's Scrolled handler next to the sticky-surface work) and queues a layout notification on the page's task queue after every new layout and every scroll change.
+- `getBoundingClientRect`/`getClientRects` (plain rect objects; no DOMRect constructor yet), and `innerWidth`/`innerHeight`/`scrollX`/`scrollY`/`pageXOffset`/`pageYOffset` as natively defined accessors on the global object, the window.location pattern, so they cannot go stale.
+- `IntersectionObserver`: viewport or element roots, `rootMargin` in px and %, thresholds with delivery only when the crossed-threshold bucket changes (the spec rule — a ratio move inside one bucket does not deliver), entries with target/boundingClientRect/rootBounds/intersectionRect/isIntersecting/intersectionRatio/time. `ResizeObserver`: border-box sizes with contentRect and borderBoxSize/contentBoxSize (content box reads as the border box in this subset — the fragment union does not separate padding). Both deliver the initial observation, batch per notification, and honor unobserve/disconnect; delivery reads only the published snapshot, so observer reads never force a layout.
+
+Tests: Checks §88 (10 assertions) against exact styled geometry: rect values, the display:none zero case, window metrics, initial IO delivery, scroll-driven flips through the shell's own offset path, a threshold-bracketed 0.5 ratio, RO initial delivery, and RO re-delivery after an inline-style change plus relayout. Full gate after the slice: Checks §§1–88, 897 ok / 0 failed; the App builds clean with the scroll feed.
+
+Remaining gaps recorded: no `DOMRect`/`DOMRectReadOnly` constructors and no `getComputedStyle` audit in this slice; `matchMedia` as a JS API not audited; ResizeObserver has no loop-limit error reporting and observes border-box only (`box: 'content-box'`/`'device-pixel-content-box'` options not read); IntersectionObserver has no `trackVisibility` and zero-area edge-adjacency follows the area rule, not the spec's edge-touch rule; scroll offsets are shell-reported, so a view that is never scrolled by the shell reports 0.

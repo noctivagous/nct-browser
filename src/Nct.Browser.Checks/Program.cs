@@ -4232,6 +4232,47 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("87: skipped (no Lexbor/JSC)");
 
+
+// 88: geometry and layout observers (web-platform API
+// programme, slice 5): getBoundingClientRect and the window
+// metrics from the layout bridge; IntersectionObserver and
+// ResizeObserver delivered on layout/scroll notifications.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var geoFetcher = new GeometryFetcher();
+    var geoView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), geoFetcher), geoFetcher, pageCapabilities: networkGrant);
+    await geoView.NavigateAsync(new Uri("https://geo.test/"));
+    geoView.Relayout(1024, 768);
+    string GEv(string script) => geoView.Evaluate(script) as string ?? "";
+    bool GB(string script) => GEv(script) == "yes";
+
+    Check(GB("(function(){ var r = document.getElementById('vis').getBoundingClientRect(); return (r.x === 0 && r.y === 0 && r.width === 120 && r.height === 40 && r.right === 120 && r.bottom === 40) ? 'yes' : 'no'; })()"), "88: getBoundingClientRect reads the laid-out border box");
+    Check(GB("document.getElementById('far').getBoundingClientRect().y === 2040 ? 'yes' : 'no'"), "88: a below-fold element reports its document position");
+    Check(GB("(function(){ var h = document.getElementById('hidden'); var r = h.getBoundingClientRect(); return (r.width === 0 && r.height === 0 && h.getClientRects().length === 0 && document.getElementById('vis').getClientRects().length === 1) ? 'yes' : 'no'; })()"), "88: a display:none element has no client rects");
+    Check(GB("innerWidth === 1024 && innerHeight === 768 && scrollX === 0 && scrollY === 0 && pageYOffset === 0 ? 'yes' : 'no'"), "88: the window metrics read the viewport");
+
+    geoView.Evaluate("window.__io = {}; var io = new IntersectionObserver(es => { for (var e of es) window.__io[e.target.id] = e.isIntersecting + '/' + e.intersectionRatio; }, { threshold: [0, 0.5, 1] }); io.observe(document.getElementById('vis')); io.observe(document.getElementById('far'));");
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__io.vis + '|' + window.__io.far") == "true/1|false/0", "88: initial IntersectionObserver delivery separates visible from below-fold");
+    geoView.SetScrollOffset(0, 2000);
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__io.vis + '|' + window.__io.far") == "false/0|true/1", "88: scrolling re-delivers with flipped intersections");
+    Check(GB("scrollY === 2000 && document.getElementById('far').getBoundingClientRect().y === 40 ? 'yes' : 'no'"), "88: client rects and scrollY follow the shell-reported offset");
+    geoView.SetScrollOffset(0, 2090);
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__io.far") == "true/0.5", "88: a half-visible target reports ratio 0.5");
+
+    geoView.Evaluate("window.__ro = []; var ro = new ResizeObserver(es => { for (var e of es) window.__ro.push(e.contentRect.width + 'x' + e.contentRect.height); }); ro.observe(document.getElementById('vis'));");
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__ro.join(',')") == "120x40", "88: ResizeObserver delivers the initial size");
+    geoView.Evaluate("document.getElementById('vis').style.width = '200px';");
+    geoView.Relayout(1024, 768);
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__ro.join(',')") == "120x40,200x40", "88: a relayout after a size change delivers the new size");
+    geoView.Dispose();
+}
+else Console.WriteLine("88: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4669,6 +4710,27 @@ sealed class MutationFetcher : PageFetcher
 /// document with a marker header, an echo endpoint, a failing
 /// URL, and a slow URL whose gate never opens (abort fixture).
 /// Records every request for body/content-type assertions.</summary>
+
+/// <summary>Section 88's page: a visible box, a tall spacer, a
+/// below-fold box and a display:none box, all with exact sizes.</summary>
+sealed class GeometryFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        #vis { width: 120px; height: 40px; }
+        #spacer { height: 2000px; }
+        #far { width: 100px; height: 100px; }
+        #hidden { display: none; width: 50px; height: 50px; }
+        </style></head><body>
+        <div id="vis"></div><div id="spacer"></div><div id="far"></div><div id="hidden"></div>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
 sealed class XhrFetcher : PageFetcher
 {
     public List<(string Url, string Method, string BodyText, string? ContentType)> Requests { get; } = [];

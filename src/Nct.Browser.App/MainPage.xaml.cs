@@ -108,7 +108,7 @@ public partial class MainPage : ContentPage
         ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
-        Scroller.Scrolled += (_, e) => { HideImeHost(); Surface.TranslationY = e.ScrollY; Surface.InvalidateSurface(); };
+        Scroller.Scrolled += (_, e) => { HideImeHost(); Surface.TranslationY = e.ScrollY; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
         Scroller.SizeChanged += (_, _) => { if (ApplySurfaceHeight()) Surface.InvalidateSurface(); };
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");

@@ -23,4 +23,15 @@ public interface IElementLayoutBridge
     /// not evaluate); script reads that as the contract's defined
     /// zero rect.</summary>
     (double X, double Y, double Width, double Height)? GetSvgBBox(string nodeId) => null;
+
+    /// <summary>The element's border-box rect in document
+    /// coordinates (the union of its fragments), or null when it
+    /// has no laid-out fragments. Backs getBoundingClientRect and
+    /// the layout observers.</summary>
+    (double X, double Y, double Width, double Height)? GetBorderBoxRect(string nodeId) => null;
+
+    /// <summary>The viewport in document coordinates: the scroll
+    /// offset and the last laid-out viewport size. The default is
+    /// the unscrolled 1024x768 fallback the view itself uses.</summary>
+    (double X, double Y, double Width, double Height) GetViewportRect() => (0, 0, 1024, 768);
 }

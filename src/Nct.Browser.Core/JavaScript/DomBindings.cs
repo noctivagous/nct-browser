@@ -263,6 +263,16 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callFormDataGetAll = CallFormDataGetAll;
     private static readonly CallAsFunctionCallback callFormDataHas = CallFormDataHas;
     private static readonly CallAsFunctionCallback callFormDataDelete = CallFormDataDelete;
+    private static readonly CallAsFunctionCallback callGetBoundingClientRect = CallGetBoundingClientRect;
+    private static readonly CallAsFunctionCallback callGetClientRects = CallGetClientRects;
+    private static readonly CallAsFunctionCallback callIoObserve = CallIoObserve;
+    private static readonly CallAsFunctionCallback callIoUnobserve = CallIoUnobserve;
+    private static readonly CallAsFunctionCallback callIoDisconnect = CallIoDisconnect;
+    private static readonly CallAsFunctionCallback callIoTakeRecords = CallIoTakeRecords;
+    private static readonly CallAsFunctionCallback callRoObserve = CallRoObserve;
+    private static readonly CallAsFunctionCallback callRoUnobserve = CallRoUnobserve;
+    private static readonly CallAsFunctionCallback callRoDisconnect = CallRoDisconnect;
+    private static readonly CallAsFunctionCallback callRoTakeRecords = CallRoTakeRecords;
     private static readonly GetPropertyCallback getEventPhase = GetEventPhase;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventDetail = GetEventDetail;
@@ -339,6 +349,50 @@ internal sealed class DomBindings : IDisposable
     private sealed class FormDataEntry { public required string Name; public string? Text; public BlobState? Blob; public string? FileName; }
     private sealed class FormDataState { public List<FormDataEntry> Entries = []; }
     private sealed class FormDataHolder(FormDataState state, DomBindings bindings) { public FormDataState State = state; public DomBindings Bindings = bindings; }
+
+    private readonly record struct RectD(double X, double Y, double Width, double Height)
+    {
+        public double Right => X + Width;
+        public double Bottom => Y + Height;
+    }
+
+    private sealed class ObservedTarget
+    {
+        public required BrowserDocument.Node Node;
+        public required IntPtr Wrapper;
+        public string Signature = "";
+        public bool Delivered;
+        public double Width;
+        public double Height;
+    }
+
+    private sealed class IntersectionObserverState
+    {
+        public required DomBindings Bindings;
+        public required IntPtr Callback;
+        public required IntPtr Self;
+        public BrowserDocument.Node? Root;
+        public double[] Thresholds = [0];
+        public (double Value, bool Percent)[] Margins = [(0, false), (0, false), (0, false), (0, false)];
+        public Dictionary<string, ObservedTarget> Targets = [];
+    }
+
+    private sealed class IntersectionObserverHolder(IntersectionObserverState state) { public IntersectionObserverState State = state; }
+
+    private sealed class ResizeObserverState
+    {
+        public required DomBindings Bindings;
+        public required IntPtr Callback;
+        public required IntPtr Self;
+        public Dictionary<string, ObservedTarget> Targets = [];
+    }
+
+    private sealed class ResizeObserverHolder(ResizeObserverState state) { public ResizeObserverState State = state; }
+
+    private readonly List<IntersectionObserverState> intersectionObservers = [];
+    private readonly List<ResizeObserverState> resizeObservers = [];
+    private IntPtr intersectionObserverClass;
+    private IntPtr resizeObserverClass;
 
     private sealed class TextDecoderState { public required System.Text.Encoding Encoding; public bool Fatal; public bool IgnoreBom; }
     private sealed class TextDecoderHolder(TextDecoderState state, DomBindings bindings) { public TextDecoderState State = state; public DomBindings Bindings = bindings; }
@@ -492,6 +546,8 @@ internal sealed class DomBindings : IDisposable
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
         if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
         if (host.Name == "makeTextDecoder") return bindings.MakeTextDecoderObject(ctx, args, out exception);
+        if (host.Name == "makeIntersectionObserver") return bindings.MakeIntersectionObserverObject(ctx, args, out exception);
+        if (host.Name.StartsWith("metric.", StringComparison.Ordinal)) return JSValueMakeNumber(ctx, bindings.ViewportMetric(host.Name[7..]));
         if (host.Name.StartsWith("base64.", StringComparison.Ordinal) || host.Name.StartsWith("perf.", StringComparison.Ordinal) || host.Name.StartsWith("crypto.", StringComparison.Ordinal))
             return bindings.PlatformDispatch(ctx, host.Name, args, out exception);
         return host.Name switch
@@ -511,6 +567,7 @@ internal sealed class DomBindings : IDisposable
             "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
             "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
             "makeXhr" => bindings.MakeXhrObject(ctx),
+            "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
             "makeFormData" => bindings.MakeFormDataObject(ctx),
             "makeBlob" => bindings.MakeBlobObject(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
@@ -2487,6 +2544,8 @@ internal sealed class DomBindings : IDisposable
         ("querySelectorAll", callQuerySelectorAll, 0),
         ("getElementsByTagName", callGetElementsByTagName, 0),
         ("getElementsByClassName", callGetElementsByClassName, 0),
+        ("getBoundingClientRect", callGetBoundingClientRect, 0),
+        ("getClientRects", callGetClientRects, 0),
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("dispatchEvent", callDispatchEvent, 0),
@@ -4989,6 +5048,7 @@ internal sealed class DomBindings : IDisposable
         InstallInterfaces();
         InstallTextAndBlob();
         InstallXhrAndFormData();
+        InstallGeometryAndObservers();
     }
 
     private void InstallInterfaces()
@@ -6263,6 +6323,382 @@ internal sealed class DomBindings : IDisposable
         }
         Write($"--{boundary}--\r\n");
         return (ms.ToArray(), $"multipart/form-data; boundary={boundary}");
+    }
+
+    // ---- geometry and layout observers (API programme, slice 5) ------
+    //
+    // getBoundingClientRect and the window metrics read the layout
+    // bridge (the current snapshot plus the shell-reported scroll
+    // offset). ResizeObserver and IntersectionObserver recompute
+    // on layout notifications — the view queues one after every
+    // new layout and every scroll change — and deliver only
+    // changes, plus the initial observation. Roots are the
+    // viewport or an element; rootMargin accepts px and %.
+
+    private void InstallGeometryAndObservers()
+    {
+        InstallWindowMetrics();
+        intersectionObserverClass = CreateClass("NctIntersectionObserver", [],
+        [
+            ("observe", callIoObserve, 0),
+            ("unobserve", callIoUnobserve, 0),
+            ("disconnect", callIoDisconnect, 0),
+            ("takeRecords", callIoTakeRecords, 0)
+        ]);
+        resizeObserverClass = CreateClass("NctResizeObserver", [],
+        [
+            ("observe", callRoObserve, 0),
+            ("unobserve", callRoUnobserve, 0),
+            ("disconnect", callRoDisconnect, 0),
+            ("takeRecords", callRoTakeRecords, 0)
+        ]);
+        SetGlobal("__nctMakeIntersectionObserver", MakeHostFunction("makeIntersectionObserver"));
+        SetGlobal("__nctMakeResizeObserver", MakeHostFunction("makeResizeObserver"));
+        SetGlobal("IntersectionObserver", EvaluateFunction("(function IntersectionObserver(callback, options) { return __nctMakeIntersectionObserver(callback, options); })"));
+        SetGlobal("ResizeObserver", EvaluateFunction("(function ResizeObserver(callback) { return __nctMakeResizeObserver(callback); })"));
+    }
+
+    /// <summary>innerWidth/innerHeight/scrollX/scrollY (and the
+    /// pageXOffset/pageYOffset aliases) as accessor properties on
+    /// the global object, defined natively like window.location:
+    /// their values move with the viewport, so plain values would
+    /// go stale.</summary>
+    private void InstallWindowMetrics()
+    {
+        foreach (var name in new[] { "innerWidth", "innerHeight", "scrollX", "scrollY", "pageXOffset", "pageYOffset" })
+        {
+            var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(descriptor, "get", MakeHostFunction("metric." + name));
+            SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+            SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
+            var objectCtor = GetGlobalProp("Object");
+            var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
+            var global = JSContextGetGlobalObject(context);
+            var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+            try
+            {
+                Marshal.WriteIntPtr(args, 0, global);
+                Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, name));
+                Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+                JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
+            }
+            finally { Marshal.FreeHGlobal(args); }
+        }
+    }
+
+    private double ViewportMetric(string name)
+    {
+        var viewport = layout?.GetViewportRect() ?? (0, 0, 1024, 768);
+        return name switch
+        {
+            "innerWidth" => viewport.Item3,
+            "innerHeight" => viewport.Item4,
+            "scrollX" or "pageXOffset" => viewport.Item1,
+            "scrollY" or "pageYOffset" => viewport.Item2,
+            _ => 0,
+        };
+    }
+
+    private RectD ViewportRectD() =>
+        layout?.GetViewportRect() is { } v ? new RectD(v.X, v.Y, v.Width, v.Height) : new RectD(0, 0, 1024, 768);
+
+    private IntPtr MakeRectObject(RectD rect)
+    {
+        var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(obj, "x", JSValueMakeNumber(context, rect.X));
+        SetProp(obj, "y", JSValueMakeNumber(context, rect.Y));
+        SetProp(obj, "width", JSValueMakeNumber(context, rect.Width));
+        SetProp(obj, "height", JSValueMakeNumber(context, rect.Height));
+        SetProp(obj, "top", JSValueMakeNumber(context, rect.Y));
+        SetProp(obj, "left", JSValueMakeNumber(context, rect.X));
+        SetProp(obj, "right", JSValueMakeNumber(context, rect.Right));
+        SetProp(obj, "bottom", JSValueMakeNumber(context, rect.Bottom));
+        return obj;
+    }
+
+    /// <summary>The element's client rect: its document-space
+    /// border box shifted into viewport coordinates.</summary>
+    private RectD ClientRectOf(BrowserDocument.Node node)
+    {
+        var viewport = ViewportRectD();
+        return layout?.GetBorderBoxRect(node.Id) is { } r
+            ? new RectD(r.X - viewport.X, r.Y - viewport.Y, r.Width, r.Height)
+            : new RectD(0, 0, 0, 0);
+    }
+
+    private static IntPtr CallGetBoundingClientRect(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        return target is null ? JSValueMakeUndefined(ctx) : target.Bindings.MakeRectObject(target.Bindings.ClientRectOf(target.Node));
+    }
+
+    private static IntPtr CallGetClientRects(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var bindings = target.Bindings;
+        return bindings.layout?.GetBorderBoxRect(target.Node.Id) is null
+            ? bindings.MakeArray([])
+            : bindings.MakeArray([bindings.MakeRectObject(bindings.ClientRectOf(target.Node))]);
+    }
+
+    // ---- observers ----
+
+    private IntPtr MakeIntersectionObserverObject(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (args.Length < 1 || !JSObjectIsFunction(ctx, args[0]))
+        {
+            exception = MakeNamedError("TypeError", "IntersectionObserver requires a callback.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var state = new IntersectionObserverState { Bindings = this, Callback = args[0], Self = IntPtr.Zero };
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            var options = args[1];
+            var root = GetNamedProp(ctx, options, "root");
+            if (root != IntPtr.Zero && !JSValueIsUndefined(ctx, root) && !JSValueIsNull(ctx, root))
+                state.Root = TargetOf(root)?.Node;
+            var threshold = GetNamedProp(ctx, options, "threshold");
+            if (threshold != IntPtr.Zero && !JSValueIsUndefined(ctx, threshold))
+            {
+                var values = new List<double>();
+                if (JSValueIsNumber(ctx, threshold)) values.Add(JSValueToNumber(ctx, threshold, out _));
+                else if (JSValueIsObject(ctx, threshold))
+                {
+                    var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, threshold, "length"), out _);
+                    for (int i = 0; i < length; i++) values.Add(JSValueToNumber(ctx, JSObjectGetPropertyAtIndex(ctx, threshold, (uint)i, out _), out _));
+                }
+                if (values.Count > 0)
+                {
+                    if (values.Any(v => v < 0 || v > 1))
+                    {
+                        exception = MakeNamedError("RangeError", "IntersectionObserver thresholds must be between 0 and 1.");
+                        return JSValueMakeUndefined(ctx);
+                    }
+                    state.Thresholds = values.OrderBy(v => v).ToArray();
+                }
+            }
+            var margin = GetNamedProp(ctx, options, "rootMargin");
+            if (margin != IntPtr.Zero && JSValueIsString(ctx, margin))
+                state.Margins = ParseRootMargin(ToManagedString(ctx, margin));
+        }
+        JSValueProtect(ctx, state.Callback);
+        var obj = JSObjectMake(ctx, intersectionObserverClass, GCHandle.ToIntPtr(GCHandle.Alloc(new IntersectionObserverHolder(state))));
+        state.Self = obj;
+        JSValueProtect(ctx, obj);
+        intersectionObservers.Add(state);
+        return obj;
+    }
+
+    private static (double Value, bool Percent)[] ParseRootMargin(string text)
+    {
+        var parts = text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        (double, bool) One(string part) =>
+            part.EndsWith('%') && double.TryParse(part[..^1], out var pct) ? (pct, true)
+            : part.EndsWith("px", StringComparison.OrdinalIgnoreCase) && double.TryParse(part[..^2], out var px) ? (px, false)
+            : (0, false);
+        var values = parts.Select(One).ToArray();
+        return values.Length switch
+        {
+            1 => [values[0], values[0], values[0], values[0]],
+            2 => [values[0], values[1], values[0], values[1]],
+            3 => [values[0], values[1], values[2], values[1]],
+            >= 4 => values[..4],
+            _ => [(0, false), (0, false), (0, false), (0, false)],
+        };
+    }
+
+    private IntPtr MakeResizeObserverObject(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 1 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var state = new ResizeObserverState { Bindings = this, Callback = args[0], Self = IntPtr.Zero };
+        JSValueProtect(ctx, state.Callback);
+        var obj = JSObjectMake(ctx, resizeObserverClass, GCHandle.ToIntPtr(GCHandle.Alloc(new ResizeObserverHolder(state))));
+        state.Self = obj;
+        JSValueProtect(ctx, obj);
+        resizeObservers.Add(state);
+        return obj;
+    }
+
+    private static IntersectionObserverState? IoOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as IntersectionObserverHolder)?.State;
+    }
+
+    private static ResizeObserverState? RoOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as ResizeObserverHolder)?.State;
+    }
+
+    private static IntPtr CallIoObserve(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (IoOf(thisObject) is { } state && count >= 1 && TargetOf(ReadArg(arguments, 0)) is { } target)
+        {
+            state.Targets[target.Node.Id] = new ObservedTarget { Node = target.Node, Wrapper = ReadArg(arguments, 0) };
+            state.Bindings.scheduler.Post(() => state.Bindings.NotifyLayoutChanged());
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallIoUnobserve(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (IoOf(thisObject) is { } state && count >= 1 && TargetOf(ReadArg(arguments, 0)) is { } target)
+            state.Targets.Remove(target.Node.Id);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallIoDisconnect(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        IoOf(thisObject)?.Targets.Clear();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallIoTakeRecords(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return IoOf(thisObject) is { } state ? state.Bindings.MakeArray([]) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRoObserve(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RoOf(thisObject) is { } state && count >= 1 && TargetOf(ReadArg(arguments, 0)) is { } target)
+        {
+            state.Targets[target.Node.Id] = new ObservedTarget { Node = target.Node, Wrapper = ReadArg(arguments, 0) };
+            state.Bindings.scheduler.Post(() => state.Bindings.NotifyLayoutChanged());
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRoUnobserve(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RoOf(thisObject) is { } state && count >= 1 && TargetOf(ReadArg(arguments, 0)) is { } target)
+            state.Targets.Remove(target.Node.Id);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRoDisconnect(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        RoOf(thisObject)?.Targets.Clear();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRoTakeRecords(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return RoOf(thisObject) is { } state ? state.Bindings.MakeArray([]) : JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Recomputes every live observer against the current
+    /// snapshot and delivers the changes. Runs on the engine's
+    /// task queue (observe posts one; the view queues one after
+    /// each new layout and each scroll change).</summary>
+    internal void NotifyLayoutChanged()
+    {
+        if (disposed) return;
+        foreach (var state in intersectionObservers.ToArray()) DeliverIntersection(state);
+        foreach (var state in resizeObservers.ToArray()) DeliverResize(state);
+    }
+
+    private void InvokeObserverCallback(IntPtr callback, IntPtr observerSelf, List<IntPtr> entries)
+    {
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(args, MakeArray(entries.ToArray()));
+            Marshal.WriteIntPtr(args, IntPtr.Size, observerSelf);
+            JSObjectCallAsFunction(context, callback, JSContextGetGlobalObject(context), 2, args, out var ex);
+            if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private void DeliverIntersection(IntersectionObserverState state)
+    {
+        if (state.Targets.Count == 0) return;
+        var root = state.Root is { } rootNode
+            ? (layout?.GetBorderBoxRect(rootNode.Id) is { } rr ? new RectD(rr.X, rr.Y, rr.Width, rr.Height) : new RectD(0, 0, 0, 0))
+            : ViewportRectD();
+        double Margin((double Value, bool Percent) margin, double basis) => margin.Percent ? margin.Value * basis / 100.0 : margin.Value;
+        var expanded = new RectD(
+            root.X - Margin(state.Margins[3], root.Width),
+            root.Y - Margin(state.Margins[0], root.Height),
+            root.Width + Margin(state.Margins[3], root.Width) + Margin(state.Margins[1], root.Width),
+            root.Height + Margin(state.Margins[0], root.Height) + Margin(state.Margins[2], root.Height));
+        var viewport = ViewportRectD();
+        var entries = new List<IntPtr>();
+        foreach (var target in state.Targets.Values)
+        {
+            var doc = layout?.GetBorderBoxRect(target.Node.Id) is { } r ? new RectD(r.X, r.Y, r.Width, r.Height) : new RectD(0, 0, 0, 0);
+            var ix = Math.Max(doc.X, expanded.X);
+            var iy = Math.Max(doc.Y, expanded.Y);
+            var iw = Math.Min(doc.Right, expanded.Right) - ix;
+            var ih = Math.Min(doc.Bottom, expanded.Bottom) - iy;
+            var isIntersecting = iw >= 0 && ih >= 0 && (iw > 0 && ih > 0 || doc.Width * doc.Height == 0);
+            if (!isIntersecting) { iw = 0; ih = 0; }
+            var area = doc.Width * doc.Height;
+            var ratio = area > 0 ? Math.Clamp(iw * ih / area, 0, 1) : isIntersecting ? 1 : 0;
+            var bucket = isIntersecting ? state.Thresholds.Count(t => ratio >= t) : -1;
+            var signature = bucket.ToString();
+            if (target.Delivered && target.Signature == signature) continue;
+            target.Delivered = true;
+            target.Signature = signature;
+            var entry = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(entry, "target", target.Wrapper);
+            SetProp(entry, "boundingClientRect", MakeRectObject(new RectD(doc.X - viewport.X, doc.Y - viewport.Y, doc.Width, doc.Height)));
+            SetProp(entry, "rootBounds", MakeRectObject(new RectD(expanded.X - viewport.X, expanded.Y - viewport.Y, expanded.Width, expanded.Height)));
+            SetProp(entry, "intersectionRect", MakeRectObject(isIntersecting ? new RectD(ix - viewport.X, iy - viewport.Y, iw, ih) : new RectD(0, 0, 0, 0)));
+            SetProp(entry, "isIntersecting", JSValueMakeBoolean(context, isIntersecting));
+            SetProp(entry, "intersectionRatio", JSValueMakeNumber(context, ratio));
+            SetProp(entry, "time", JSValueMakeNumber(context, clock.Elapsed.TotalMilliseconds));
+            entries.Add(entry);
+        }
+        if (entries.Count > 0) InvokeObserverCallback(state.Callback, state.Self, entries);
+    }
+
+    private void DeliverResize(ResizeObserverState state)
+    {
+        if (state.Targets.Count == 0) return;
+        var entries = new List<IntPtr>();
+        foreach (var target in state.Targets.Values)
+        {
+            var size = layout?.GetBorderBoxRect(target.Node.Id);
+            var width = size?.Width ?? 0;
+            var height = size?.Height ?? 0;
+            if (target.Delivered && target.Width == width && target.Height == height) continue;
+            target.Delivered = true;
+            target.Width = width;
+            target.Height = height;
+            var entry = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(entry, "target", target.Wrapper);
+            var contentRect = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(contentRect, "x", JSValueMakeNumber(context, 0));
+            SetProp(contentRect, "y", JSValueMakeNumber(context, 0));
+            SetProp(contentRect, "width", JSValueMakeNumber(context, width));
+            SetProp(contentRect, "height", JSValueMakeNumber(context, height));
+            SetProp(contentRect, "top", JSValueMakeNumber(context, 0));
+            SetProp(contentRect, "left", JSValueMakeNumber(context, 0));
+            SetProp(contentRect, "right", JSValueMakeNumber(context, width));
+            SetProp(contentRect, "bottom", JSValueMakeNumber(context, height));
+            SetProp(entry, "contentRect", contentRect);
+            var boxSize = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(boxSize, "inlineSize", JSValueMakeNumber(context, width));
+            SetProp(boxSize, "blockSize", JSValueMakeNumber(context, height));
+            SetProp(entry, "borderBoxSize", MakeArray([boxSize]));
+            SetProp(entry, "contentBoxSize", MakeArray([boxSize]));
+            entries.Add(entry);
+        }
+        if (entries.Count > 0) InvokeObserverCallback(state.Callback, state.Self, entries);
     }
 
     // ---- helpers ----------------------------------------------------------------
