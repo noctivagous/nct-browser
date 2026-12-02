@@ -20,10 +20,10 @@ This is a target boundary, not a claim that the layers exist today. Build on `Pa
 
 ## 1. Inventory ownership and scheduling
 
-- [ ] Record how the current JS task/timer scheduler, microtask checkpoints, task pumping, `Task.Run`, resource semaphores, image decoding, navigation cancellation and publication operate. Confirm actual thread affinity on the target host.
-- [ ] Map current page lifetime, input revisions, stale-result checks and disposal for document, image and stylesheet work. Distinguish the page owner from the UI thread even if they coincide today.
-- [ ] Identify limits that are per operation, per page or process-wide, and document the behavior when several pages compete. Record measured needs rather than inventing performance requirements.
-- [ ] Explain how the new boundary composes with existing mechanisms and which contracts are not yet implemented. The JS task queue retains its script ordering and microtask responsibilities; the browser scheduler must not bypass them.
+- [x] Record how the current JS task/timer scheduler, microtask checkpoints, task pumping, `Task.Run`, resource semaphores, image decoding, navigation cancellation and publication operate. Confirm actual thread affinity on the target host.
+- [x] Map current page lifetime, input revisions, stale-result checks and disposal for document, image and stylesheet work. Distinguish the page owner from the UI thread even if they coincide today.
+- [x] Identify limits that are per operation, per page or process-wide, and document the behavior when several pages compete. Record measured needs rather than inventing performance requirements.
+- [x] Explain how the new boundary composes with existing mechanisms and which contracts are not yet implemented. The JS task queue retains its script ordering and microtask responsibilities; the browser scheduler must not bypass them.
 
 ## 2. Define concurrency-aware contracts
 
