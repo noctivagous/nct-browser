@@ -150,6 +150,7 @@ internal sealed class DomBindings : IDisposable
 
     private static readonly GetPropertyCallback getNavigatorLanguage = GetNavigatorLanguage;
     private static readonly GetPropertyCallback getNavigatorLanguages = GetNavigatorLanguages;
+    private static readonly GetPropertyCallback getNavigatorUserAgent = GetNavigatorUserAgent;
     private static readonly GetPropertyCallback getValue = GetValue;
     private static readonly SetPropertyCallback setValue = SetValue;
     private static readonly GetPropertyCallback getChecked = GetChecked;
@@ -276,7 +277,9 @@ internal sealed class DomBindings : IDisposable
         [
             ("language", getNavigatorLanguage, null, 2),
             ("languages", getNavigatorLanguages, null, 2),
-            ("cookieEnabled", getNavigatorCookieEnabled, null, 2)
+            ("cookieEnabled", getNavigatorCookieEnabled, null, 2),
+            ("userAgent", getNavigatorUserAgent, null, 2),
+            ("appVersion", getNavigatorUserAgent, null, 2)
         ], []);
         var navigatorObject = JSObjectMake(context, navigatorClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
         var navName = JSStringCreateWithUTF8CString("navigator");
@@ -1072,6 +1075,19 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         return MakeString(ctx, "en-US");
+    }
+
+    // userAgent and appVersion share the wire identity: appVersion
+    // is defined as the user-agent string without a leading
+    // "Mozilla/" prefix, and this browser's UA carries none, so
+    // both properties return the fetcher's UA string. (Slashdot's
+    // bundle died at load because userAgent was absent: its
+    // uaMatch(navigator.userAgent) received undefined and threw on
+    // a.toLowerCase() — Checks section 63.)
+    private static IntPtr GetNavigatorUserAgent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, PageFetcher.UserAgentString);
     }
 
     private static IntPtr GetNavigatorLanguages(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)

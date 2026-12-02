@@ -39,6 +39,12 @@ public class PageFetcher : IResourceFetcher
     /// transport reads it.</summary>
     public WebStorage Storage { get; set; } = new();
 
+    /// <summary>The user-agent string every client of this fetcher
+    /// sends. The script-visible navigator.userAgent returns the same
+    /// string (DomBindings), so a page sees the identity the wire
+    /// already presents.</summary>
+    public const string UserAgentString = "NctBrowser/0.1";
+
     public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateCheckedClient(Cookies); checkedNoCookiesClient = CreateCheckedClient(null); }
     public PageFetcher(HttpClient client) => this.client = client;
     /// <summary>The checked client must use a handler with automatic redirects disabled.</summary>
@@ -46,7 +52,7 @@ public class PageFetcher : IResourceFetcher
     private static HttpClient CreateClient(bool allowRedirect, CookieJar cookies)
     {
         var client = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, AllowAutoRedirect = allowRedirect, CookieContainer = cookies.Container, UseCookies = true });
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("NctBrowser/0.1");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgentString);
         return client;
     }
 
@@ -96,7 +102,7 @@ public class PageFetcher : IResourceFetcher
         };
         if (cookies is not null) handler.CookieContainer = cookies.Container;
         var client = new HttpClient(handler);
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("NctBrowser/0.1");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgentString);
         return client;
     }
 

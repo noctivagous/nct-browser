@@ -3101,6 +3101,25 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - transform checks not run");
 
+// ---- 63. navigator.userAgent (Slashdot bundle trace): the bundle
+// carrying the page's jQuery died at load on
+// uaMatch(navigator.userAgent) — userAgent was absent, so the call
+// received undefined and threw on a.toLowerCase(). The property now
+// returns the fetcher's wire UA; appVersion shares it (the UA has
+// no "Mozilla/" prefix to strip). The uaMatch-shaped probe below
+// is the bundle's own call shape, reduced.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var navFetch = new FakeFetcher();
+    using var navView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), navFetch), navFetch, networkGrant);
+    await navView.LoadBytesAsync(Encoding.UTF8.GetBytes("<html><body><p>nav</p></body></html>"));
+    Check((string?)navView.Evaluate("navigator.userAgent") == PageFetcher.UserAgentString, "navigator: userAgent returns the wire UA string");
+    Check((string?)navView.Evaluate("navigator.appVersion") == PageFetcher.UserAgentString, "navigator: appVersion returns the same string (no Mozilla/ prefix to strip)");
+    Check((string?)navView.Evaluate("function uaMatch(a){ a = a.toLowerCase(); var b = /(chrome)[ \\/]([\\w.]+)/.exec(a) || /(webkit)[ \\/]([\\w.]+)/.exec(a) || []; return b[1] || ''; } uaMatch(navigator.userAgent)") == "", "navigator: the bundle's uaMatch call shape runs without throwing");
+    Console.WriteLine("Browser navigator checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - navigator checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
