@@ -213,6 +213,49 @@ isolation — page script runs in-process — so this browser is not
 safe for arbitrary untrusted content, and nothing in this document
 should be read as claiming otherwise.
 
+## Update (2026-12-02): Web Storage (localStorage) — design
+
+Storage is not network access, but it is page-visible persistent
+state, so its policy is recorded here in the same terms.
+
+- **Isolation.** The store is keyed by origin, serialized the way
+  `location.origin` serializes it (`scheme://authority` for http
+  and https). A page sees exactly its own origin's area: no
+  cross-origin reads or writes, no subdomain widening, and the
+  http and https areas of one host are different areas. The origin
+  is resolved from the document's current URL at each access, the
+  way `document.cookie` resolves it.
+- **Opaque origins.** A document with no http(s) origin
+  (about:blank, data:, file:, a byte-loaded page) has no storage
+  area. The `localStorage` object exists, but every operation on
+  it throws a `SecurityError`-named error. (The HTML standard
+  throws at property access instead; the operation-level throw is
+  a deliberate deviation, chosen so feature-detection code that
+  touches the object and calls inside try/catch behaves the same.)
+- **Quota and error surface.** Each origin may hold at most
+  5 MiB of text, counted in UTF-16 code units over keys and values
+  together. A `setItem` that would exceed the quota stores nothing
+  and throws a `QuotaExceededError`-named error. Keys and values
+  are strings; both are coerced with the usual JS ToString.
+- **Persistence.** The store is written through to
+  `%LOCALAPPDATA%\NctBrowser\storage.json` on every mutation
+  (atomic replace; a failed write leaves the in-memory store
+  working and is logged). A corrupt or unreadable file starts the
+  store empty and is logged. Hosts that construct the fetcher
+  without a storage path (tests, the CLI) get an in-memory store.
+  There is no per-origin clearing UI and no expiry; deleting the
+  file clears everything. `sessionStorage` is not implemented.
+- **Capability policy.** Storage is not gated by the page network
+  capability: it moves no data off the machine, and gating it
+  would break the ordinary pages the capability exists to let
+  work. It is likewise independent of the cookie jar (which stays
+  in-memory; see its own note) — the two share only the fetcher
+  that carries them to the bindings.
+- **Not implemented.** `storage` events (a write does not notify
+  other documents of the origin), named-property enumeration
+  order guarantees beyond insertion order, and any partitioning
+  (no third-party contexts exist here to partition against).
+
 ## Update (2026-12-01): the private-network gate
 
 The gap above is now closed for the checked transport. A public
