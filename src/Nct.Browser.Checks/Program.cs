@@ -4034,6 +4034,57 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("83: skipped (no Lexbor/JSC)");
 
+
+// 84: event phases and listener options (web-platform API
+// programme, slice 2): capture/target/bubble ordering with
+// eventPhase, stopPropagation vs stopImmediatePropagation, once,
+// capture-aware removal and dedup — plus MutationObserver
+// reentrancy (a callback that mutates again) and disconnect.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var evFetcher = new ApiFetcher();
+    var evView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), evFetcher), evFetcher, pageCapabilities: networkGrant);
+    await evView.NavigateAsync(new Uri("https://api.test/"));
+    string EEv(string script) => evView.Evaluate(script) as string ?? "";
+    bool EB(string script) => EEv(script) == "yes";
+
+    evView.Evaluate("window.__log = []; document.body.addEventListener('ev', e => window.__log.push('cap:' + e.eventPhase), true); document.getElementById('x').addEventListener('ev', e => window.__log.push('bub:' + e.eventPhase)); document.getElementById('y').addEventListener('ev', e => window.__log.push('tgt:' + e.eventPhase));");
+    evView.Evaluate("document.getElementById('y').dispatchEvent(new Event('ev', { bubbles: true }));");
+    Check(EEv("window.__log.join(',')") == "cap:1,tgt:2,bub:3", "84: a bubbling event runs capture, target, bubble with eventPhase 1/2/3");
+    evView.Evaluate("window.__log = []; document.getElementById('y').dispatchEvent(new Event('ev'));");
+    Check(EEv("window.__log.join(',')") == "cap:1,tgt:2", "84: a non-bubbling event still captures but does not bubble");
+
+    evView.Evaluate("window.__hit = []; document.body.addEventListener('ev2', e => { window.__hit.push('cap'); e.stopPropagation(); }, true); document.getElementById('y').addEventListener('ev2', () => window.__hit.push('tgt')); document.getElementById('y').dispatchEvent(new Event('ev2', { bubbles: true }));");
+    Check(EEv("window.__hit.join(',')") == "cap", "84: stopPropagation in capture keeps the event from the target");
+
+    evView.Evaluate("window.__hit2 = []; var x = document.getElementById('x'); x.addEventListener('ev3', e => { window.__hit2.push('first'); e.stopImmediatePropagation(); }); x.addEventListener('ev3', () => window.__hit2.push('second')); document.body.addEventListener('ev3', () => window.__hit2.push('body')); document.getElementById('y').dispatchEvent(new Event('ev3', { bubbles: true }));");
+    Check(EEv("window.__hit2.join(',')") == "first", "84: stopImmediatePropagation ends delivery at once");
+
+    evView.Evaluate("window.__hit3 = []; x.addEventListener('ev4', e => { window.__hit3.push('first'); e.stopPropagation(); }); x.addEventListener('ev4', () => window.__hit3.push('second')); document.body.addEventListener('ev4', () => window.__hit3.push('body')); document.getElementById('y').dispatchEvent(new Event('ev4', { bubbles: true }));");
+    Check(EEv("window.__hit3.join(',')") == "first,second", "84: stopPropagation leaves same-node listeners alone but stops the bubble");
+
+    evView.Evaluate("window.__once = 0; document.getElementById('y').addEventListener('ev5', () => window.__once++, { once: true }); document.getElementById('y').dispatchEvent(new Event('ev5')); document.getElementById('y').dispatchEvent(new Event('ev5'));");
+    Check(EB("window.__once === 1 ? 'yes' : 'no'"), "84: a once listener fires exactly once");
+
+    evView.Evaluate("window.__rm = 0; var rmFn = () => window.__rm++; document.body.addEventListener('ev6', rmFn, true); document.body.removeEventListener('ev6', rmFn, false); document.getElementById('y').dispatchEvent(new Event('ev6', { bubbles: true }));");
+    Check(EB("window.__rm === 1 ? 'yes' : 'no'"), "84: removal with the wrong capture flag does not remove the listener");
+    evView.Evaluate("document.body.removeEventListener('ev6', rmFn, true); document.getElementById('y').dispatchEvent(new Event('ev6', { bubbles: true }));");
+    Check(EB("window.__rm === 1 ? 'yes' : 'no'"), "84: removal with the matching capture flag removes the listener");
+
+    evView.Evaluate("window.__dup = 0; var dupFn = () => window.__dup++; var y = document.getElementById('y'); y.addEventListener('ev7', dupFn); y.addEventListener('ev7', dupFn); y.dispatchEvent(new Event('ev7'));");
+    Check(EB("window.__dup === 1 ? 'yes' : 'no'"), "84: registering the same listener twice is a no-op");
+
+    evView.Evaluate("window.__moLog = []; window.__moCount = 0; var mo = new MutationObserver(recs => { window.__moLog.push(recs.length); if (window.__moCount++ === 0) document.getElementById('y').setAttribute('data-a', '1'); }); mo.observe(document.getElementById('x'), { childList: true, subtree: true, attributes: true }); document.getElementById('x').appendChild(document.createElement('i'));");
+    evView.Evaluate("0");
+    evView.Evaluate("0");
+    Check(EEv("window.__moLog.join(',')") == "1,1", "84: a MutationObserver callback that mutates is delivered again, in order");
+    evView.Evaluate("mo.disconnect(); document.getElementById('x').appendChild(document.createElement('b'));");
+    evView.Evaluate("0");
+    Check(EEv("window.__moLog.join(',')") == "1,1", "84: a disconnected MutationObserver stays silent");
+    evView.Dispose();
+}
+else Console.WriteLine("84: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

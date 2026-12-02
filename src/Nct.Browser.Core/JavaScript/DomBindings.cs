@@ -41,7 +41,8 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> datasets = new(StringComparer.Ordinal);
     private IntPtr datasetClass;
     private readonly HashSet<string> fragmentIds = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Dictionary<string, List<IntPtr>>> listeners = new(StringComparer.Ordinal);
+    private readonly record struct ListenerEntry(IntPtr Function, bool Capture, bool Once);
+    private readonly Dictionary<string, Dictionary<string, List<ListenerEntry>>> listeners = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
     private IntPtr eventClass;
@@ -215,6 +216,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback styleGetProperty = StyleGetProperty;
     private static readonly SetPropertyCallback styleSetProperty = StyleSetProperty;
     private static readonly GetPropertyCallback getEventType = GetEventType;
+    private static readonly GetPropertyCallback getEventPhase = GetEventPhase;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventDetail = GetEventDetail;
     private static readonly GetPropertyCallback getEventBubbles = GetEventBubbles;
@@ -223,6 +225,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getEventCurrentTarget = GetEventCurrentTarget;
     private static readonly CallAsFunctionCallback callPreventDefault = CallPreventDefault;
     private static readonly CallAsFunctionCallback callStopPropagation = CallStopPropagation;
+    private static readonly CallAsFunctionCallback callStopImmediatePropagation = CallStopImmediatePropagation;
     private IntPtr elementClass;
     private IntPtr styleClass;
     private readonly Dictionary<string, IntPtr> styleWrappers = new(StringComparer.Ordinal);
@@ -3886,11 +3889,12 @@ internal sealed class DomBindings : IDisposable
         {
             Marshal.WriteIntPtr(args, eventObject);
             var global = JSContextGetGlobalObject(context);
-            foreach (var function in list.ToArray())
+            foreach (var entry in list.ToArray())
             {
-                JSObjectCallAsFunction(context, function, global, 1, args, out var ex);
+                if (entry.Once) RemoveListener(WindowListenerKey, "storage", entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, global, 1, args, out var ex);
                 if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
-                if (state.Stopped) break;
+                if (state.StoppedImmediate) break;
             }
         }
         finally { Marshal.FreeHGlobal(args); }
@@ -4394,6 +4398,8 @@ internal sealed class DomBindings : IDisposable
         public BrowserDocument.Node? CurrentNode;
         public bool Prevented;
         public bool Stopped;
+        public bool StoppedImmediate;
+        public int Phase;
         public bool Bubbles;
         public bool Cancelable;
         public bool Composed;
@@ -4413,6 +4419,7 @@ internal sealed class DomBindings : IDisposable
         ("target", getEventTarget, null, 2),
         ("currentTarget", getEventCurrentTarget, null, 2),
         ("detail", getEventDetail, null, 2),
+        ("eventPhase", getEventPhase, null, 2),
         ("bubbles", getEventBubbles, null, 2),
         ("cancelable", getEventCancelable, null, 2),
         ("defaultPrevented", getEventDefaultPrevented, null, 2)
@@ -4421,13 +4428,27 @@ internal sealed class DomBindings : IDisposable
     private (string, CallAsFunctionCallback, uint)[] EventFunctions() =>
     [
         ("preventDefault", callPreventDefault, 0),
-        ("stopPropagation", callStopPropagation, 0)
+        ("stopPropagation", callStopPropagation, 0),
+        ("stopImmediatePropagation", callStopImmediatePropagation, 0)
     ];
 
     private static IntPtr GetEventType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         return MakeString(ctx, EventStateOf(obj)?.Type ?? "");
+    }
+
+    private static IntPtr GetEventPhase(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, EventStateOf(obj)?.Phase ?? 0);
+    }
+
+    private static IntPtr CallStopImmediatePropagation(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (EventStateOf(thisObject) is { } state) { state.Stopped = true; state.StoppedImmediate = true; }
+        return JSValueMakeUndefined(ctx);
     }
 
     private static IntPtr GetEventTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -4467,7 +4488,10 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && count >= 2)
-            target.Bindings.AddListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1));
+        {
+            var (capture, once) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            target.Bindings.AddListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture, once);
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -4476,8 +4500,23 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && count >= 2)
-            target.Bindings.RemoveListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1));
+        {
+            var (capture, _) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            target.Bindings.RemoveListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture);
+        }
         return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>The addEventListener options argument: a boolean is
+    /// the capture flag; an object carries capture/once/passive.
+    /// passive is accepted and ignored — no default action in this
+    /// subset is cancelable by a passive-sensitive path.</summary>
+    private static (bool Capture, bool Once) ParseListenerOptions(IntPtr ctx, IntPtr options)
+    {
+        if (options == IntPtr.Zero || JSValueIsUndefined(ctx, options) || JSValueIsNull(ctx, options)) return (false, false);
+        if (!JSValueIsObject(ctx, options)) return (JSValueToBoolean(ctx, options), false);
+        return (JSValueToBoolean(ctx, GetNamedProp(ctx, options, "capture")),
+                JSValueToBoolean(ctx, GetNamedProp(ctx, options, "once")));
     }
 
     // Window listeners live in their own bucket: the window is the
@@ -4490,13 +4529,21 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr WindowAddListener(IntPtr ctx, IntPtr[] args)
     {
-        if (args.Length >= 2) AddListener(WindowListenerKey, ToManagedString(ctx, args[0]), args[1]);
+        if (args.Length >= 2)
+        {
+            var (capture, once) = ParseListenerOptions(ctx, args.Length >= 3 ? args[2] : IntPtr.Zero);
+            AddListener(WindowListenerKey, ToManagedString(ctx, args[0]), args[1], capture, once);
+        }
         return JSValueMakeUndefined(ctx);
     }
 
     private IntPtr WindowRemoveListener(IntPtr ctx, IntPtr[] args)
     {
-        if (args.Length >= 2) RemoveListener(WindowListenerKey, ToManagedString(ctx, args[0]), args[1]);
+        if (args.Length >= 2)
+        {
+            var (capture, _) = ParseListenerOptions(ctx, args.Length >= 3 ? args[2] : IntPtr.Zero);
+            RemoveListener(WindowListenerKey, ToManagedString(ctx, args[0]), args[1], capture);
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -4514,30 +4561,34 @@ internal sealed class DomBindings : IDisposable
         {
             Marshal.WriteIntPtr(args, eventObject);
             var global = JSContextGetGlobalObject(context);
-            foreach (var function in list.ToArray())
+            foreach (var entry in list.ToArray())
             {
-                JSObjectCallAsFunction(context, function, global, 1, args, out var ex);
+                if (entry.Once) RemoveListener(WindowListenerKey, type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, global, 1, args, out var ex);
                 if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
-                if (state.Stopped) break;
+                if (state.StoppedImmediate) break;
             }
         }
         finally { Marshal.FreeHGlobal(args); }
         return state.Prevented;
     }
 
-    private void AddListener(string nodeId, string type, IntPtr function)
+    private void AddListener(string nodeId, string type, IntPtr function, bool capture = false, bool once = false)
     {
         if (!listeners.TryGetValue(nodeId, out var byType)) listeners[nodeId] = byType = new(StringComparer.Ordinal);
         if (!byType.TryGetValue(type, out var list)) byType[type] = list = [];
-        if (list.Contains(function)) return;
+        if (list.Any(e => e.Function == function && e.Capture == capture)) return;
         JSValueProtect(context, function);
-        list.Add(function);
+        list.Add(new ListenerEntry(function, capture, once));
     }
 
-    private void RemoveListener(string nodeId, string type, IntPtr function)
+    private void RemoveListener(string nodeId, string type, IntPtr function, bool capture = false)
     {
-        if (listeners.TryGetValue(nodeId, out var byType) && byType.TryGetValue(type, out var list) && list.Remove(function))
-            JSValueUnprotect(context, function);
+        if (!listeners.TryGetValue(nodeId, out var byType) || !byType.TryGetValue(type, out var list)) return;
+        var index = list.FindIndex(e => e.Function == function && e.Capture == capture);
+        if (index < 0) return;
+        list.RemoveAt(index);
+        JSValueUnprotect(context, function);
     }
 
     /// <summary>Dispatches a bubbling event from the target up through its
@@ -4563,28 +4614,49 @@ internal sealed class DomBindings : IDisposable
     {
         var target = state.TargetNode;
         if (target is null) return state.Prevented;
+        var path = new List<BrowserDocument.Node>();
+        for (var node = target; node is not null; node = node.Parent) path.Add(node);
         var args = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
             Marshal.WriteIntPtr(args, eventObject);
-            for (var current = target; current is not null; current = current.Parent)
-            {
-                state.CurrentNode = current;
-                if (listeners.TryGetValue(current.Id, out var byType) && byType.TryGetValue(state.Type, out var list))
-                {
-                    foreach (var function in list.ToArray())
-                    {
-                        JSObjectCallAsFunction(context, function, WrapNode(current), 1, args, out var ex);
-                        if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
-                        if (state.Stopped) break;
-                    }
-                }
-                if (state.Stopped) break;
-                if (honorBubbles && !state.Bubbles) break;
-            }
+            // Capture: root down to the target's parent. Runs even
+            // for non-bubbling events, as in browsers; only the
+            // bubble phase honors the bubbles flag.
+            state.Phase = 1;
+            for (int i = path.Count - 1; i >= 1 && !state.Stopped; i--)
+                DeliverTo(path[i], state, args, capture: true);
+            // Target: every listener in registration order,
+            // capture and bubble alike.
+            state.Phase = 2;
+            if (!state.Stopped) DeliverTo(target, state, args, capture: null);
+            // Bubble: parent up to the root.
+            state.Phase = 3;
+            if (!state.Stopped && (!honorBubbles || state.Bubbles))
+                for (int i = 1; i < path.Count && !state.Stopped; i++)
+                    DeliverTo(path[i], state, args, capture: false);
         }
-        finally { Marshal.FreeHGlobal(args); }
+        finally { Marshal.FreeHGlobal(args); state.Phase = 0; state.CurrentNode = null; }
         return state.Prevented;
+    }
+
+    /// <summary>Invokes one node's listeners for the event.
+    /// stopPropagation leaves the node's remaining listeners alone
+    /// (it only stops later phases and nodes); stopImmediatePropagation
+    /// ends delivery at once. once listeners are removed before
+    /// they run, so a re-entrant dispatch cannot re-enter them.</summary>
+    private void DeliverTo(BrowserDocument.Node node, EventState state, IntPtr args, bool? capture)
+    {
+        state.CurrentNode = node;
+        if (!listeners.TryGetValue(node.Id, out var byType) || !byType.TryGetValue(state.Type, out var list)) return;
+        foreach (var entry in list.ToArray())
+        {
+            if (capture is { } wanted && entry.Capture != wanted) continue;
+            if (entry.Once) RemoveListener(node.Id, state.Type, entry.Function, entry.Capture);
+            JSObjectCallAsFunction(context, entry.Function, WrapNode(node), 1, args, out var ex);
+            if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+            if (state.StoppedImmediate) break;
+        }
     }
 
     private static readonly CallAsFunctionCallback callDispatchEvent = CallDispatchEvent;
@@ -5124,7 +5196,7 @@ internal sealed class DomBindings : IDisposable
         constructorBindings.Remove(mutationObserverCtorObject);
         constructorBindings.Remove(abortControllerCtorObject);
         constructorBindings.Remove(abortSignalCtorObject);
-        foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var fn in list) JSValueUnprotect(context, fn);
+        foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var entry in list) JSValueUnprotect(context, entry.Function);
         listeners.Clear();
         foreach (var id in timerCallbacks.Keys.ToArray()) { scheduler.Cancel(id); ReleaseTimerCallback(id); }
         timerCallbacks.Clear();

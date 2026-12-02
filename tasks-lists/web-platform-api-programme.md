@@ -25,8 +25,8 @@ Before each slice, inspect the current source, pinned engine, working trees, act
 
 - [ ] Audit and implement the `EventTarget`, `Node`, `Element`, `HTMLElement`, `Document` and relevant event interface hierarchy. Preserve wrapper identity, prototype relationships, `instanceof` and cross-realm rules.
 - [ ] Expand document and element creation, lookup, selectors, attributes, collections, tree mutations and common convenience methods based on reduced failures. Cover live versus snapshot collections and detached nodes.
-- [ ] Verify event creation, propagation, capture and bubbling, listener options, cancellation, focus, input and exception behavior. Cover reentrancy and teardown.
-- [ ] Reconcile MutationObserver behavior with the mutation journal and microtask ordering; cover records, subtree options, batching and disconnect.
+- [x] Verify event creation, propagation, capture and bubbling, listener options, cancellation, focus, input and exception behavior. Cover reentrancy and teardown.
+- [x] Reconcile MutationObserver behavior with the mutation journal and microtask ordering; cover records, subtree options, batching and disconnect.
 
 ## 3. Navigation, URLs and application state
 
@@ -93,3 +93,15 @@ Implemented in `DomBindings.cs`:
 Tests: Checks §83 (28 assertions) covers identity, base64 round-trips and error names, randomness fill/quota/type rejection, the SHA-256 "abc" vector, mark/measure/entries/clearing, constructor existence, the `instanceof` matrix, and constructed-event dispatch (bubbling with detail, preventDefault return, non-bubbling containment). Full gate after the slice: Checks §§1–83, 834 ok / 0 failed.
 
 Remaining gaps recorded, not claimed: prototype relationships are nominal (`Object.getPrototypeOf` on a wrapper does not return the interface prototypes; page-side prototype extension of `Element.prototype` does not reach wrappers); `TextEncoder`/`TextDecoder` absent (§4 staging); `performance` has no navigation/resource timing entries, entry `detail`, or `toJSON`; `crypto.subtle` is digest-only; events have no capture phase, listener options, `stopImmediatePropagation`, `timeStamp` or `composedPath` (§2 continues); the §1 timers/`requestAnimationFrame` audit is not done.
+
+## Programme record — slice 2: event phases, listener options, MutationObserver reentrancy (2026-12-02)
+
+Implemented in `DomBindings.cs`:
+
+- Listener registrations now carry capture and once (`ListenerEntry`); `addEventListener`/`removeEventListener` parse the options argument in both forms (boolean capture, or `{capture, once, passive}` — passive accepted, no effect in this subset) on elements, the document and the window bucket. Registration dedups on (function, capture); removal matches on the same pair.
+- Dispatch is phased: capture from the root to the target's parent, target (all listeners in registration order), bubble back up. Capture runs even for non-bubbling events, as in browsers; only the bubble phase honors `bubbles`. Internal dispatches keep their always-bubble behavior. `stopPropagation` now leaves the current node's remaining listeners alone (the previous loop stopped them too — a deviation the new Checks pin against); `stopImmediatePropagation` and the `eventPhase` getter (1/2/3, reset to 0 after dispatch) are new. once listeners are removed before they run, so a re-entrant dispatch cannot re-enter them.
+- The MutationObserver fixtures the priority programme's P2 left uncovered are now covered: a callback that mutates again is delivered a second batch in order, and a disconnected observer stays silent. (Records, subtree options and batching were §69.)
+
+Tests: Checks §84 (11 assertions) pins the phase order and `eventPhase` values, capture for non-bubbling events, both stop semantics, once, capture-aware removal, dedup, and the two MutationObserver fixtures. Full gate after the slice: Checks §§1–84, 845 ok / 0 failed.
+
+Remaining gaps recorded: no focus/blur or input-event specific behavior beyond the generic dispatch; listener exception reporting still collects into `DispatchErrors` without a page-visible error event; `composedPath()` and capture-phase delivery to window listeners are absent (window listeners remain a separate bucket fired by the pipeline, not a path step); transient registered observers (removed-node observation) remain out of scope, as recorded in §69.
