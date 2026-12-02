@@ -38,6 +38,19 @@ public sealed class WebStorage
     private readonly object gate = new();
     private readonly string? filePath;
 
+    /// <summary>A completed mutation: the origin area, the key
+    /// (null for a clear), the values before and after (null when
+    /// absent), and the source the mutator passed — the bindings
+    /// instance that made the change, so it can skip its own echo;
+    /// null from non-bindings callers, which every subscriber
+    /// hears about.</summary>
+    public sealed record StorageMutation(string Origin, string? Key, string? OldValue, string? NewValue, object? Source);
+
+    /// <summary>Raised after a mutation lands (never under the
+    /// store's lock). The bindings turn this into storage events
+    /// for the OTHER documents sharing the store.</summary>
+    public event Action<StorageMutation>? Mutated;
+
     public WebStorage(string? filePath = null)
     {
         this.filePath = filePath;
@@ -71,40 +84,49 @@ public sealed class WebStorage
         lock (gate) return areas.TryGetValue(origin, out var area) && area.Map.TryGetValue(key, out var value) ? value : null;
     }
 
-    public void SetItem(string origin, string key, string value)
+    public void SetItem(string origin, string key, string value, object? source = null)
     {
+        string? old;
         lock (gate)
         {
             if (!areas.TryGetValue(origin, out var area)) areas[origin] = area = new Area();
             long delta = key.Length + value.Length;
             if (area.Map.TryGetValue(key, out var existing)) delta -= key.Length + existing.Length;
             if (area.Chars + delta > QuotaChars) throw new WebStorageQuotaException(origin);
+            old = existing;
             if (existing is null) area.Order.Add(key);
             area.Map[key] = value;
             area.Chars += delta;
             Save();
         }
+        Mutated?.Invoke(new(origin, key, old, value, source));
     }
 
-    public bool RemoveItem(string origin, string key)
+    public bool RemoveItem(string origin, string key, object? source = null)
     {
+        string old;
         lock (gate)
         {
             if (!areas.TryGetValue(origin, out var area) || !area.Map.TryGetValue(key, out var existing)) return false;
+            old = existing;
             area.Map.Remove(key);
             area.Order.Remove(key);
             area.Chars -= key.Length + existing.Length;
             Save();
-            return true;
         }
+        Mutated?.Invoke(new(origin, key, old, null, source));
+        return true;
     }
 
-    public void Clear(string origin)
+    public void Clear(string origin, object? source = null)
     {
+        bool existed;
         lock (gate)
         {
-            if (areas.Remove(origin)) Save();
+            existed = areas.Remove(origin);
+            if (existed) Save();
         }
+        if (existed) Mutated?.Invoke(new(origin, null, null, null, source));
     }
 
     public int Count(string origin)

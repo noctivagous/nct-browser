@@ -17,11 +17,15 @@ namespace Nct.Browser.Rendering;
 ///   page with no establishable origin: treated as public (fail
 ///     closed — its requests get no private access).
 ///
-/// Top-level navigation is NOT gated: it rides the navigation
-/// transport, and the plan exempts user-typed navigation. That
-/// leaves script-initiated navigation (the location bridge) as a
-/// recorded gap — it shares the navigation transport and the shell
-/// does not yet thread the user/script distinction into it.
+/// Top-level navigation: USER-initiated navigation is NOT gated —
+/// it rides the navigation transport, and the plan exempts
+/// user-typed navigation. SCRIPT-initiated navigation (the
+/// location bridge) is gated since the P1 slice: it runs the one
+/// navigation pipeline over the checked transport, with this gate
+/// keyed on the navigating page and the navigation policy check
+/// (PageNetworkPolicy.CheckNavigation — capability and scheme, no
+/// mixed-content rule), so a public page's script cannot navigate
+/// the browser to a non-public target.
 ///
 /// The gate is a delegate for PageFetcher.BeginAddressGate: it
 /// resolves the target host once, classifies the answer set (any

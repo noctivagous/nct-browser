@@ -31,10 +31,28 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 {
     private readonly BrowserSession session;
     private readonly Nct.Browser.Core.Resources.IResourceFetcher fetcher;
+    /// <summary>The view's sessionStorage store: one per view (the
+    /// tab equivalent), in-memory only, shared by every page
+    /// context the view creates and gone when the view is. The
+    /// localStorage store, by contrast, belongs to the fetcher and
+    /// outlives any one view.</summary>
+    private readonly WebStorage sessionStorageStore = new();
     private readonly PageCapabilities pageCapabilities;
     private readonly HarfBuzzTextMeasurer measurer = new();
     private readonly IcuBidiResolver? bidiResolver = IcuBidiResolver.IsAvailable ? new IcuBidiResolver() : null;
     private readonly object gate = new();
+
+    /// <summary>Test seam (Checks): replaces the system DNS resolver
+    /// in every private-network gate this view builds, so gate
+    /// behaviour is deterministic without real DNS. Null in
+    /// production — gates resolve through the host resolver.</summary>
+    private Func<string, CancellationToken, Task<System.Net.IPAddress[]>>? addressResolverOverride;
+
+    internal void SetAddressResolverOverride(Func<string, CancellationToken, Task<System.Net.IPAddress[]>>? resolver)
+        => addressResolverOverride = resolver;
+
+    private Func<Uri, CancellationToken, Task<System.Net.IPAddress[]>> AddressGateFor(Uri? pageUri)
+        => PrivateNetworkGate.ForPage(pageUri, addressResolverOverride);
     private PageContext? current;
     private PageContext? building;
     private int latestGeneration;
@@ -190,6 +208,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
         => NavigateCoreAsync(uri, token => fetcher.FetchAsync(uri, token), cancellationToken);
 
+    /// <summary>Script-initiated navigation (the location bridge):
+    /// the one navigation pipeline, but its fetch rides the CHECKED
+    /// transport — per-hop PageNetworkPolicy.CheckNavigation
+    /// (capability + scheme; no mixed-content rule, so an https page
+    /// may still navigate to an http target) composed with the
+    /// private-network address gate keyed on the NAVIGATING page.
+    /// A public page's script therefore cannot navigate the browser
+    /// to a private/loopback/link-local target: the gate denies the
+    /// hop before any request is sent, the navigation fails, and the
+    /// current page stays. User-initiated navigation (NavigateAsync)
+    /// keeps the plain transport and its exemption by design.</summary>
+    internal Task<IReadOnlyList<string>> NavigateScriptInitiatedAsync(PageContext fromContext, Uri target)
+        => NavigateCoreAsync(target, token => FetchScriptNavigationAsync(fromContext, target, token));
+
+    private async Task<FetchedPage> FetchScriptNavigationAsync(PageContext fromContext, Uri target, CancellationToken cancellationToken)
+    {
+        using var gateScope = Nct.Browser.Core.PageFetcher.BeginAddressGate(AddressGateFor(fromContext.Uri));
+        return await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.CheckNavigation(fromContext, uri), cancellationToken,
+            cookieInitiator: fromContext.Uri, cookieKind: CookieJar.RequestKind.TopLevel);
+    }
+
     /// <summary>One navigation stage boundary in the debug log, timed
     /// from the context's clock (see PageContext.Clock).</summary>
     private static void Stage(PageContext context, string stage)
@@ -216,14 +255,107 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// so no resource type bypasses the address policy.</summary>
     private async Task<FetchedPage> FetchCheckedForContextAsync(PageContext context, Uri target, CancellationToken cancellationToken)
     {
-        using var gateScope = Nct.Browser.Core.PageFetcher.BeginAddressGate(PrivateNetworkGate.ForPage(context.Uri));
-        return await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+        using var gateScope = Nct.Browser.Core.PageFetcher.BeginAddressGate(AddressGateFor(context.Uri));
+        return await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.Check(context, uri), cancellationToken,
+            cookieInitiator: context.Uri, cookieKind: CookieJar.RequestKind.Subresource);
     }
 
     private async Task<FetchedPage> FetchCheckedForContextAsync(PageContext context, Uri target, string method, byte[]? body, string? contentType, CancellationToken cancellationToken)
     {
-        using var gateScope = Nct.Browser.Core.PageFetcher.BeginAddressGate(PrivateNetworkGate.ForPage(context.Uri));
-        return await fetcher.FetchCheckedAsync(target, method, body, contentType, uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+        using var gateScope = Nct.Browser.Core.PageFetcher.BeginAddressGate(AddressGateFor(context.Uri));
+        // A form submission is a top-level request for cookie
+        // purposes: SameSite's Lax exception can apply to its GET
+        // form, and its POST form gets no Lax cookies cross-site.
+        return await fetcher.FetchCheckedAsync(target, method, body, contentType, uri => PageNetworkPolicy.Check(context, uri), cancellationToken,
+            cookieInitiator: context.Uri, cookieKind: CookieJar.RequestKind.TopLevel);
+    }
+
+    /// <summary>A module-script fetch: module scripts load in CORS
+    /// mode. A same-origin module takes the ordinary checked
+    /// transport (the jar's cookies apply — same-origin module
+    /// fetches are credentialed); a cross-origin module takes the
+    /// script transport (Origin header, no credentials) and its
+    /// response must carry a CORS grant for the page origin before
+    /// the source is used. Both paths run the per-hop policy check
+    /// composed with the private-network address gate.</summary>
+    private async Task<FetchedPage> FetchModuleAsync(PageContext context, Uri target, CancellationToken cancellationToken)
+    {
+        if (PageOrigin.SameOrigin(context.Uri, target))
+            return await FetchCheckedForContextAsync(context, target, cancellationToken);
+        if (PageOrigin.Of(context.Uri) is null)
+            throw new InvalidOperationException("Module fetch is unavailable: the page has no establishable origin.");
+        var serializedOrigin = PageOrigin.Serialize(context.Uri)!;
+        FetchedPage fetched;
+        using (Nct.Browser.Core.PageFetcher.BeginAddressGate(AddressGateFor(context.Uri)))
+        {
+            fetched = await fetcher.FetchForScriptAsync(target,
+                hop => !PageOrigin.SameOrigin(context.Uri, hop),
+                serializedOrigin,
+                uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+        }
+        if (!PageOrigin.SameOrigin(context.Uri, fetched.FinalUri) && !CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentials: false))
+            throw new InvalidOperationException("CORS: the cross-origin module response carries no Access-Control-Allow-Origin grant for this origin; the source is not used.");
+        return fetched;
+    }
+
+    private enum ModuleStep { Evaluated, Failed, Stopped }
+
+    private static bool IsJavaScriptMime(string contentType) =>
+        contentType.Trim().ToLowerInvariant() is
+            "text/javascript" or "application/javascript" or
+            "text/ecmascript" or "application/ecmascript" or
+            "text/jscript" or "application/x-javascript" or
+            "text/x-javascript" or "application/x-ecmascript" or
+            "text/x-ecmascript";
+
+    /// <summary>Composes the classic script a transformed module
+    /// runs as (see ModuleTransform): the module registers its
+    /// exports object in the realm registry under its absolute URL,
+    /// binds its dependencies' export objects (already evaluated —
+    /// the runner walks the graph depth-first), then runs its
+    /// prologue, body and epilogue inside a strict IIFE so its
+    /// top-level names stay module-scoped.</summary>
+    private static string ComposeModuleScript(string key, Nct.Browser.Core.JavaScript.TransformedModule transformed, IReadOnlyList<string> resolvedDependencies)
+    {
+        string Substitute(string text)
+        {
+            for (var i = 0; i < resolvedDependencies.Count; i++)
+                text = text.Replace("{dep:" + i + "}", "__dep" + i);
+            return text;
+        }
+        var sb = new System.Text.StringBuilder();
+        sb.Append("(function () {\n\"use strict\";\nvar __exports = {};\n__nctModules[")
+          .Append(JsStringLiteral(key)).Append("] = __exports;\n");
+        for (var i = 0; i < resolvedDependencies.Count; i++)
+            sb.Append("var __dep").Append(i).Append(" = __nctModules[").Append(JsStringLiteral(resolvedDependencies[i])).Append("];\n");
+        sb.Append(Substitute(transformed.Prologue));
+        sb.Append(transformed.Body);
+        sb.Append(Substitute(transformed.Epilogue));
+        sb.Append("})();\n");
+        return sb.ToString();
+    }
+
+    private static string JsStringLiteral(string value)
+    {
+        var sb = new System.Text.StringBuilder(value.Length + 2);
+        sb.Append('"');
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4"));
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        sb.Append('"');
+        return sb.ToString();
     }
 
     /// <summary>The navigation pipeline with the fetch supplied by the
@@ -262,6 +394,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             Publish(context);
             Stage(context, "images-start");
             StartImageCollection(context, page.FinalUri);
+            StartFrameCollection(context);
             LastNavigationError = null;
             // The published page's scripts run here, in the pipeline,
             // so EVERY navigation (shell, form submission, location)
@@ -471,6 +604,146 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal static bool WorkSchedulerPriorityExperiment =>
         Environment.GetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY") == "1";
 
+    /// <summary>Child frames loaded for the current page (debug surface).</summary>
+    public int ChildFrameCount => current?.ChildFrames.Count ?? 0;
+
+    /// <summary>Diagnostics from child-frame loading (debug surface).</summary>
+    public IReadOnlyList<string> FrameDiagnostics => current?.FrameDiagnostics ?? [];
+
+    /// <summary>Starts the iframe pilot's collection pass: each
+    /// iframe with a src is fetched through the parent context's
+    /// checked transport — SAME-ORIGIN children only in this pilot
+    /// (a cross-origin child is diagnosed and left empty) — parsed
+    /// and styled, ready for Relayout to size and paint. Child
+    /// scripts do not run in the pilot, and the child's realm is
+    /// not exposed to the parent (each engine owns a separate
+    /// JavaScript context group, so no live object can cross;
+    /// contentDocument/contentWindow read as null).</summary>
+    private void StartFrameCollection(PageContext context)
+    {
+        if (context.Uri is not { } baseUri || context.Document is not { } document) return;
+        var targets = document.Descendants(document.DocumentNode)
+            .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "iframe", StringComparison.OrdinalIgnoreCase)
+                && n.GetAttribute("src") is { Length: > 0 })
+            .Select(n => (NodeId: n.Id, Src: n.GetAttribute("src")!))
+            .ToArray();
+        if (targets.Length == 0) return;
+        context.FramesTask = Task.Run(async () =>
+        {
+            foreach (var (nodeId, src) in targets)
+            {
+                if (context.Token.IsCancellationRequested) return;
+                try
+                {
+                    var target = new Uri(baseUri, src);
+                    if (!PageOrigin.SameOrigin(baseUri, target))
+                    {
+                        lock (context.ResourceGate) context.FrameDiagnostics.Add($"iframe not loaded (cross-origin frames are outside the pilot): {target}");
+                        continue;
+                    }
+                    var fetched = await FetchCheckedForContextAsync(context, target, context.Token);
+                    var child = new BrowserDocumentSlot().Load(session.Parser, fetched.Bytes, fetched.CharacterSet);
+                    var sheets = await CollectChildSheetsAsync(context, child.Document, fetched.FinalUri);
+                    if (context.Token.IsCancellationRequested) return;
+                    lock (context.ResourceGate)
+                    {
+                        context.ChildFrames[nodeId] = new ChildFrame { Uri = fetched.FinalUri, Document = child.Document, Sheets = sheets };
+                        context.FrameRevision++;
+                    }
+                    if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    lock (context.ResourceGate) context.FrameDiagnostics.Add($"iframe load failed ({src}): {ex.Message}");
+                }
+            }
+        });
+    }
+
+    /// <summary>A child frame's author sheets: its style elements
+    /// and linked stylesheets (fetched through the parent's checked
+    /// transport against the child's URL), in document order.</summary>
+    private async Task<List<CssStylesheet>> CollectChildSheetsAsync(PageContext context, BrowserDocument childDocument, Uri childUri)
+    {
+        var sheets = new List<CssStylesheet>();
+        foreach (var node in childDocument.Descendants(childDocument.DocumentNode))
+        {
+            if (node.Kind != BrowserNodeKind.Element) continue;
+            if (string.Equals(node.Name, "style", StringComparison.OrdinalIgnoreCase))
+                sheets.Add(CssStylesheetParser.Parse(TextOf(node)));
+            else if (string.Equals(node.Name, "link", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(node.GetAttribute("rel"), "stylesheet", StringComparison.OrdinalIgnoreCase)
+                && node.GetAttribute("href") is { Length: > 0 } href)
+            {
+                try
+                {
+                    var fetched = await FetchCheckedForContextAsync(context, new Uri(childUri, href), context.Token);
+                    sheets.Add(CssStylesheetParser.Parse(Decode(fetched)));
+                }
+                catch (Exception ex)
+                {
+                    lock (context.ResourceGate) context.FrameDiagnostics.Add($"iframe stylesheet failed ({href}): {ex.Message}");
+                }
+            }
+        }
+        return sheets;
+    }
+
+    /// <summary>Sizes every loaded child frame into its iframe's
+    /// content box: the child's cascade runs against a media
+    /// context of the content box (a frame's viewport is its own
+    /// box), then its layout is computed at that size. Called from
+    /// Relayout with the parent's fresh layout in place.</summary>
+    private void LayoutChildFrames(PageContext context)
+    {
+        if (context.Layout is null) return;
+        List<KeyValuePair<string, ChildFrame>> frames;
+        lock (context.ResourceGate) frames = context.ChildFrames.ToList();
+        foreach (var (nodeId, frame) in frames)
+        {
+            var fragment = context.Layout.Fragments.FirstOrDefault(f => f.SourceNodeId == nodeId && f.Text is null);
+            if (fragment is null) { frame.Layout = null; continue; }
+            var rect = fragment.ContentBox;
+            frame.ContentRect = rect;
+            try
+            {
+                var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
+                sheets.AddRange(frame.Sheets);
+                var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(frame.Document, sheets, new CssMediaContext(rect.Width, rect.Height));
+                var styles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
+                foreach (var (key, value) in pseudoStyles) styles[key] = value;
+                frame.Styles = styles;
+                var boxes = BoxGeneration.Generate(frame.Document, elementStyles, null, null, pseudoStyles);
+                frame.Layout = DocumentLayout.Layout(boxes, styles, rect.Width, rect.Height, measurer, bidiResolver);
+            }
+            catch (Exception ex)
+            {
+                frame.Layout = null;
+                lock (context.ResourceGate) context.FrameDiagnostics.Add($"iframe layout failed ({frame.Uri}): {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>Paints the loaded child frames into the parent's
+    /// canvas, each clipped to and translated into its iframe's
+    /// content box. Child images and child canvases are not
+    /// collected in the pilot, so their lookups come back empty.</summary>
+    private void PaintChildFrames(SKCanvas canvas, PageContext context)
+    {
+        List<ChildFrame> frames;
+        lock (context.ResourceGate) frames = context.ChildFrames.Values.ToList();
+        foreach (var frame in frames)
+        {
+            if (frame.Layout is null || frame.Styles is null) continue;
+            var rect = frame.ContentRect;
+            canvas.Save();
+            canvas.ClipRect(new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height)));
+            canvas.Translate((float)rect.X, (float)rect.Y);
+            FragmentPainter.Paint(canvas, frame.Layout, frame.Styles, images: _ => null, document: frame.Document);
+            canvas.Restore();
+        }
+    }
+
     private void StartImageCollection(PageContext context, Uri? baseUri, bool postScript = false)
     {
         var targets = SnapshotImageTargets(context);
@@ -582,13 +855,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 bool accepted;
                 lock (context.ResourceGate)
                 {
-                    accepted = !context.IsDisposed && !context.Images.ContainsKey(nodeId);
-                    if (accepted)
-                    {
-                        context.Images[nodeId] = image;
-                        context.ImageSizes[nodeId] = (image.Width, image.Height);
-                        context.ImageRevision++;
-                    }
+                    accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
+                    if (accepted) AcceptImage(context, nodeId, src, image);
                 }
                 if (!accepted) { image.Dispose(); return; }
                 if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
@@ -601,7 +869,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var (nodeId, src) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
-            lock (context.ResourceGate) { if (context.Images.ContainsKey(nodeId)) continue; }
+            lock (context.ResourceGate) { if (ImageSourceMatches(context, nodeId, src)) continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
             if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchHandle))
@@ -672,13 +940,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 bool accepted;
                 lock (context.ResourceGate)
                 {
-                    accepted = !context.IsDisposed && !context.Images.ContainsKey(nodeId);
-                    if (accepted)
-                    {
-                        context.Images[nodeId] = image;
-                        context.ImageSizes[nodeId] = (image.Width, image.Height);
-                        context.ImageRevision++;
-                    }
+                    accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
+                    if (accepted) AcceptImage(context, nodeId, src, image);
                 }
                 if (!accepted) { image.Dispose(); return; }
                 if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
@@ -690,7 +953,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var (nodeId, src) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
-            lock (context.ResourceGate) { if (context.Images.ContainsKey(nodeId)) continue; }
+            lock (context.ResourceGate) { if (ImageSourceMatches(context, nodeId, src)) continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
             if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchTask))
@@ -710,6 +973,34 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private static void AddImageDiagnostic(PageContext context, string diagnostic)
     {
         lock (context.ResourceGate) context.ImageDiagnostics.Add(diagnostic);
+    }
+
+    /// <summary>Whether the node's collected image already comes
+    /// from this source. Callers hold the resource gate.</summary>
+    private static bool ImageSourceMatches(PageContext context, string nodeId, string src) =>
+        context.ImageSources.TryGetValue(nodeId, out var have) && string.Equals(have, src, StringComparison.Ordinal);
+
+    /// <summary>The painter's image lookup for a context: the
+    /// collected resource images first, then the page's canvas
+    /// backing stores (a canvas paints its bitmap through the
+    /// same replaced-element path as an img).</summary>
+    private static Func<string, SKImage?> ImageLookupFor(PageContext context) => nodeId =>
+    {
+        lock (context.ResourceGate) { if (context.Images.TryGetValue(nodeId, out var image)) return image; }
+        return context.CanvasStore.Snapshot(nodeId);
+    };
+
+    /// <summary>Publishes a decoded image for a node, retiring any
+    /// image it replaces (disposed with the context, since a paint
+    /// may still hold the reference) and recording the source it
+    /// came from. Callers hold the resource gate.</summary>
+    private static void AcceptImage(PageContext context, string nodeId, string src, SKImage image)
+    {
+        if (context.Images.TryGetValue(nodeId, out var replaced)) context.RetiredImages.Add(replaced);
+        context.Images[nodeId] = image;
+        context.ImageSources[nodeId] = src;
+        context.ImageSizes[nodeId] = (image.Width, image.Height);
+        context.ImageRevision++;
     }
 
     public (double Width, double Height)? GetIntrinsicSize(string sourceNodeId)
@@ -1676,8 +1967,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// inline script text, and src scripts fetched relative to the
     /// page URI. Eligibility follows the HTML rules: only classic
     /// JavaScript types execute — a non-JS type (a template, JSON, an
-    /// import map) is data and is never fed to the parser, and module
-    /// scripts wait for the module slice. Ordering in this
+    /// import map) is data and is never fed to the parser. Module
+    /// scripts execute through the experimental transform (see
+    /// ModuleTransform): their graph is fetched in CORS mode,
+    /// cycles are rejected, and each module runs once, after its
+    /// dependencies, at its document position. Ordering in this
     /// architecture: everything runs after parsing; in-order scripts
     /// (classic and defer alike, which is exactly defer's contract)
     /// execute in document order, while async scripts execute as
@@ -1705,6 +1999,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context?.Document is not { } document) return diagnostics;
         if (context.ScriptsRun) return ScriptDiagnostics;
         context.ScriptsRun = true;
+        // A published page holds a layout snapshot even when no
+        // script will ever read one: for a scriptless page the
+        // paint path used to be the only layout trigger, so a
+        // window that never presented (an unattended session, a
+        // debug-driven run) left the page unlaid-out indefinitely —
+        // the mechanism behind the follow-on programme's 0/25
+        // suite run. The guarantee is unconditional and sits ahead
+        // of the script machinery (and of the JSC-availability
+        // branch: a scriptless page on a JSC-less build deserves
+        // its layout too).
+        if (context.Layout is null && ReferenceEquals(current, context))
+            Relayout(LastViewportWidth > 0 ? LastViewportWidth : 1024);
         if (!JavaScriptCoreEngine.IsAvailable)
         {
             diagnostics.Add("JavaScriptCore is not present in this build; scripts skipped.");
@@ -1719,12 +2025,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             .ToArray();
         if (scripts.Length == 0) { ScriptDiagnostics = diagnostics; return diagnostics; }
         var engine = EnsureEngine(context, document);
-        // Scripts may read layout (offsetWidth and friends): make sure
-        // a snapshot exists at the shell's width before the first one
-        // runs. Script mutations bump the document version, so the
+        // Scripts may read layout (offsetWidth and friends): the
+        // snapshot guarantee at the head of this method has already
+        // run. Script mutations bump the document version, so the
         // next paint relayouts from the mutated document as usual.
-        if (context.Layout is null && ReferenceEquals(current, context))
-            Relayout(LastViewportWidth > 0 ? LastViewportWidth : 1024);
         BrowserDebugLog.Log("script", $"running {scripts.Length} script(s) in page context gen={context.Generation}");
 
         // Executes one fetched/inline source. Returns false when the
@@ -1737,6 +2041,95 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); return true; }
             catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
             catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {idx}: the page's script context was disposed (page replaced)"); return false; }
+        }
+
+        // Module scripts (experimental transform — see
+        // ModuleTransform): the graph is walked depth-first,
+        // dependencies evaluate before their importers, cycles are
+        // rejected with a diagnostic, and each module executes once
+        // per page. State lives for this scripts pass only; dynamic
+        // import is rejected by the transform, so nothing loads
+        // modules after the pass.
+        var moduleStates = new Dictionary<string, ModuleStep>();
+        async Task<ModuleStep> EvaluateModuleAsync(string key, Uri baseUri, string? inlineSource, Uri? fetchUri, HashSet<string> inProgress)
+        {
+            if (moduleStates.TryGetValue(key, out var prior)) return prior;
+            if (!inProgress.Add(key))
+            {
+                diagnostics.Add($"module {key}: cyclic module imports are not supported by the experimental module transform; the module was not executed");
+                return ModuleStep.Failed;
+            }
+            try
+            {
+                string source;
+                if (inlineSource is not null) source = inlineSource;
+                else
+                {
+                    FetchedPage fetched;
+                    try { fetched = await FetchModuleAsync(context, fetchUri!, cancellationToken); }
+                    catch (Exception ex) { diagnostics.Add($"module {key}: fetch failed: {ex.Message}"); moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed; }
+                    if (!ReferenceEquals(current, context)) return ModuleStep.Stopped;
+                    if (fetched.ContentType is { } contentType && !IsJavaScriptMime(contentType))
+                    {
+                        diagnostics.Add($"module {key}: the response MIME type '{contentType}' is not a JavaScript MIME type; the module was not executed");
+                        moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed;
+                    }
+                    source = Decode(fetched);
+                }
+                Nct.Browser.Core.JavaScript.TransformedModule transformed;
+                try { transformed = Nct.Browser.Core.JavaScript.ModuleTransform.Transform(source); }
+                catch (Nct.Browser.Core.JavaScript.ModuleTransformException ex)
+                {
+                    diagnostics.Add($"module {key}: {ex.Message}");
+                    moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed;
+                }
+                var resolved = new List<string>(transformed.Dependencies.Count);
+                foreach (var specifier in transformed.Dependencies)
+                {
+                    // Without an import map (not supported), a bare
+                    // specifier cannot resolve — it must fail, not
+                    // silently resolve as a relative path.
+                    if (!Uri.TryCreate(specifier, UriKind.Absolute, out _) && !specifier.StartsWith('/') && !specifier.StartsWith("./", StringComparison.Ordinal) && !specifier.StartsWith("../", StringComparison.Ordinal))
+                    {
+                        diagnostics.Add($"module {key}: the bare specifier '{specifier}' needs an import map, which is not supported; the module was not executed");
+                        moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed;
+                    }
+                    Uri depUri;
+                    try { depUri = new Uri(baseUri, specifier); }
+                    catch (Exception ex) { diagnostics.Add($"module {key}: the specifier '{specifier}' does not resolve: {ex.Message}"); moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed; }
+                    resolved.Add(depUri.AbsoluteUri);
+                    var depStep = await EvaluateModuleAsync(depUri.AbsoluteUri, depUri, null, depUri, inProgress);
+                    if (depStep == ModuleStep.Stopped) return ModuleStep.Stopped;
+                    if (depStep == ModuleStep.Failed)
+                    {
+                        diagnostics.Add($"module {key}: dependency {depUri.AbsoluteUri} failed; the module was not executed");
+                        moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed;
+                    }
+                }
+                var composed = ComposeModuleScript(key, transformed, resolved);
+                var moduleTrace = context.Trace.Start($"Module {key}", context.TraceRoot);
+                try { engine.Evaluate(composed); context.Trace.End(moduleTrace); }
+                catch (JavaScriptException ex) { context.Trace.End(moduleTrace, TraceState.Failed, ex.Message); diagnostics.Add($"module {key}: {ex.Message}"); BrowserDebugLog.Log("script", $"module {key} threw: {ex.Message}"); moduleStates[key] = ModuleStep.Failed; return ModuleStep.Failed; }
+                catch (ObjectDisposedException) { context.Trace.End(moduleTrace, TraceState.Cancelled, "Page disposed"); return ModuleStep.Stopped; }
+                moduleStates[key] = ModuleStep.Evaluated;
+                return ModuleStep.Evaluated;
+            }
+            finally { inProgress.Remove(key); }
+        }
+
+        async Task<bool> ExecuteModuleElementAsync(BrowserDocument.Node script, int idx)
+        {
+            if (script.GetAttribute("src") is { Length: > 0 } src)
+            {
+                if (context.Uri is null) { diagnostics.Add($"script {idx}: module src not fetched (no base URI): {src}"); return true; }
+                var entryUri = new Uri(context.Uri, src);
+                var step = await EvaluateModuleAsync(entryUri.AbsoluteUri, entryUri, null, entryUri, new HashSet<string>());
+                return step != ModuleStep.Stopped;
+            }
+            if (context.Uri is null) { diagnostics.Add($"script {idx}: inline module has no base URI"); return true; }
+            var key = context.Uri.AbsoluteUri + "#module-" + idx;
+            var inlineStep = await EvaluateModuleAsync(key, context.Uri, TextOf(script), null, new HashSet<string>());
+            return inlineStep != ModuleStep.Stopped;
         }
 
         // async scripts: fetches start when the element is reached and
@@ -1815,13 +2208,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             index++;
             if (!IsExecutableScriptType(script, out var isModule))
             {
+                if (isModule)
+                {
+                    // Modules are deferred in HTML; in this
+                    // architecture everything runs post-parse in
+                    // document order, so the module's graph executes
+                    // when its element is reached, after any async
+                    // scripts that have already arrived.
+                    if (!await DrainAsync(waitForAll: false)) return diagnostics;
+                    if (!await ExecuteModuleElementAsync(script, index)) return diagnostics;
+                    continue;
+                }
                 // Non-JavaScript script elements (templates, JSON,
                 // import maps) are data, never code — browsers do not
                 // execute them, and feeding one to the JS parser
                 // produces phantom syntax errors (Slashdot's two
                 // handlebars templates read as private-name errors).
                 var skipTrace = context.Trace.Start($"Script {index}", context.TraceRoot);
-                context.Trace.End(skipTrace, TraceState.Skipped, isModule ? "module scripts are not executed yet" : $"script type '{script.GetAttribute("type")}' is not JavaScript");
+                context.Trace.End(skipTrace, TraceState.Skipped, $"script type '{script.GetAttribute("type")}' is not JavaScript");
                 continue;
             }
             if (script.GetAttribute("src") is { Length: > 0 } asyncSrc && script.GetAttribute("async") is not null)
@@ -1895,7 +2299,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage);
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context));
         return context.JsEngine;
     }
 
@@ -2286,7 +2690,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (!ReferenceEquals(view.current, context) && !ReferenceEquals(view.building, context)) return;
             if (context.Uri is null || !Uri.TryCreate(context.Uri, url, out var target)) return;
-            var navigation = view.NavigateAsync(target);
+            var navigation = view.NavigateScriptInitiatedAsync(context, target);
             _ = navigation.ContinueWith(t =>
             {
                 if (t.Exception is { } ex) BrowserDebugLog.Log("location", $"navigation to {target} failed: {ex.GetBaseException().Message}");
@@ -2296,10 +2700,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private sealed class PageNetworkBridge(BrowserPageView view, PageContext context) : IPageNetworkBridge
     {
-        public void Fetch(string url, Action<PageFetchResult?, PageFetchFailure?> completion)
+        public void Fetch(PageFetchRequest request, Action<PageFetchResult?, PageFetchFailure?> completion)
         {
             if (context.Token.IsCancellationRequested) return;
-            if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, url, out var target))
+            if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, request.Url, out var target))
             {
                 view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
                 return;
@@ -2316,39 +2720,92 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 try
                 {
-                    // Script fetch (docs/cors-design.md): the
+                    // Script fetch (docs/cors-design.md; P3 extends
+                    // the surface to methods, author headers, string
+                    // bodies and credentials modes): the
                     // capability/mixed-content check and the
                     // private-network gate run per hop BEFORE each
-                    // request is sent. Cross-origin hops go without
-                    // credentials and carry the Origin header; the
-                    // final response is then CORS-evaluated —
-                    // same-origin results expose all headers, a
-                    // cross-origin result only its CORS-exposed set,
-                    // and a result with no valid grant is discarded
-                    // here (it was received; it is never exposed).
-                    // Subresources and navigation do not use this
-                    // path; they take PageNetworkPolicy and the
-                    // address gate alone.
+                    // request is sent. A cross-origin request that is
+                    // not CORS-safelisted is preceded by a preflight
+                    // whose response must grant the method and the
+                    // non-safelisted headers; the final response is
+                    // then CORS-evaluated in the credentials mode it
+                    // was fetched under — same-origin results expose
+                    // all headers, a cross-origin result only its
+                    // CORS-exposed set, and a result with no valid
+                    // grant is discarded here (it was received; it is
+                    // never exposed). Subresources and navigation do
+                    // not use this path; they take PageNetworkPolicy
+                    // and the address gate alone.
                     var serializedOrigin = PageOrigin.Serialize(context.Uri)!;
-                    FetchedPage fetched;
-                    using (Nct.Browser.Core.PageFetcher.BeginAddressGate(PrivateNetworkGate.ForPage(context.Uri)))
+                    var credentials = request.Credentials switch
                     {
-                        fetched = await view.fetcher.FetchForScriptAsync(target,
-                            hop => !PageOrigin.SameOrigin(context.Uri, hop),
-                            serializedOrigin,
-                            uri => PageNetworkPolicy.Check(context, uri), context.Token);
+                        "omit" => ScriptCredentials.Omit,
+                        "include" => ScriptCredentials.Include,
+                        _ => ScriptCredentials.SameOrigin,
+                    };
+                    var crossOrigin = !PageOrigin.SameOrigin(context.Uri, target);
+                    if (request.Mode == "same-origin" && crossOrigin)
+                    {
+                        view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("fetch mode 'same-origin' forbids a cross-origin request; no request was sent."));
+                        return;
+                    }
+                    // The effective header set for the simple /
+                    // preflight computation: the author headers plus
+                    // the body's content type.
+                    var effectiveHeaders = request.ContentType is { } ct
+                        ? [.. request.Headers, new KeyValuePair<string, string>("Content-Type", ct)]
+                        : request.Headers;
+                    FetchedPage fetched;
+                    using (Nct.Browser.Core.PageFetcher.BeginAddressGate(view.AddressGateFor(context.Uri)))
+                    {
+                        if (crossOrigin && !CorsPolicy.IsSimpleRequest(request.Method, effectiveHeaders))
+                        {
+                            var nonSafelisted = CorsPolicy.NonSafelistedHeaderNames(effectiveHeaders);
+                            var preflight = await view.fetcher.FetchPreflightAsync(target, request.Method, nonSafelisted,
+                                serializedOrigin, uri => PageNetworkPolicy.Check(context, uri), context.Token);
+                            if (preflight.StatusCode is < 200 or > 299)
+                            {
+                                view.QueueFetchCompletion(context, completion, null, new PageFetchFailure($"CORS preflight failed: the preflight response status was {preflight.StatusCode}; the actual request was not sent."));
+                                return;
+                            }
+                            var (ok, reason) = CorsPolicy.EvaluatePreflight(preflight.Headers, serializedOrigin, request.Method, nonSafelisted, credentials: credentials == ScriptCredentials.Include);
+                            if (!ok)
+                            {
+                                view.QueueFetchCompletion(context, completion, null, new PageFetchFailure($"CORS preflight failed: {reason}; the actual request was not sent."));
+                                return;
+                            }
+                        }
+                        // The legacy entry point serves exactly the
+                        // original subset (plain GET, no author
+                        // headers, no body, same-origin credentials);
+                        // stub transports override only it. Everything
+                        // richer takes the full request transport.
+                        var legacySubset = request.Method == "GET" && request.Headers.Count == 0 && request.Body is null
+                            && credentials == ScriptCredentials.SameOrigin;
+                        fetched = legacySubset
+                            ? await view.fetcher.FetchForScriptAsync(target,
+                                hop => !PageOrigin.SameOrigin(context.Uri, hop),
+                                serializedOrigin,
+                                uri => PageNetworkPolicy.Check(context, uri), context.Token)
+                            : await view.fetcher.FetchForScriptRequestAsync(
+                                new ScriptFetchRequest(target, request.Method, request.Headers, request.Body, request.ContentType, credentials, context.Uri),
+                                hop => !PageOrigin.SameOrigin(context.Uri, hop),
+                                serializedOrigin,
+                                uri => PageNetworkPolicy.Check(context, uri), context.Token);
                     }
                     if (PageOrigin.SameOrigin(context.Uri, fetched.FinalUri))
                     {
                         view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, fetched.Headers), null);
                         return;
                     }
-                    if (!CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentials: false))
+                    var credentialed = credentials == ScriptCredentials.Include;
+                    if (!CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentialed))
                     {
                         view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("CORS: the cross-origin response carries no Access-Control-Allow-Origin grant for this origin; the body is not exposed."));
                         return;
                     }
-                    view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ExposedHeaders(fetched.Headers, credentials: false)), null);
+                    view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ExposedHeaders(fetched.Headers, credentialed)), null);
                 }
                 catch (Exception ex)
                 {
@@ -2584,7 +3041,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // even though the document itself is untouched.
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
-        if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
+        if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
         // Capture the revisions this layout actually builds from,
         // BEFORE the work: an image accepted (or a style landing)
         // while this layout runs must not be recorded as laid out —
@@ -2593,6 +3050,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var laidVersion = document.Version;
         var laidStyleRevision = context.StyleRevision;
         var laidImageRevision = context.ImageRevision;
+        var laidFrameRevision = context.FrameRevision;
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
         var layoutTrace = context.Trace.Start("Layout", context.TraceRoot);
@@ -2614,10 +3072,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
         context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
         context.Trace.End(geometryTrace, detail: $"{context.Layout.Fragments.Count} fragments; {context.Layout.Diagnostics.Count} diagnostics");
+        LayoutChildFrames(context);
         context.Trace.End(layoutTrace);
         context.LaidOutVersion = laidVersion;
         context.LaidOutStyleRevision = laidStyleRevision;
         context.LaidOutImageRevision = laidImageRevision;
+        context.LaidOutFrameRevision = laidFrameRevision;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;
         LastViewportWidth = viewportWidth;
@@ -3265,8 +3725,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var selectionRects = context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
                     ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
-                FragmentPainter.Paint(canvas, laidOut, context.Styles, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; }, background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context),
+                FragmentPainter.Paint(canvas, laidOut, context.Styles, images: ImageLookupFor(context), background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context),
                     selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null);
+                PaintChildFrames(canvas, context);
                 context.Trace.End(paintTrace);
             }
             catch (Exception ex) { context.Trace.End(paintTrace, TraceState.Failed, ex.Message); throw; }
@@ -3286,7 +3747,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var currentLayout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
-        return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; },
+        return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: ImageLookupFor(context),
             background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
     }
 
@@ -3298,9 +3759,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var height = Math.Max(1, Math.Ceiling(Math.Max(layout.ContentHeight, LastViewportHeight)));
         using var recorder = new SKPictureRecorder();
         var canvas = recorder.BeginRecording(new SKRect(0, 0, (float)viewportWidth, (float)height));
-        FragmentPainter.Paint(canvas, layout, context.Styles!, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; },
+        FragmentPainter.Paint(canvas, layout, context.Styles!, images: ImageLookupFor(context),
             background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document,
             controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+        PaintChildFrames(canvas, context);
         return recorder.EndRecording();
     }
 

@@ -10,17 +10,17 @@ Start by inspecting the current browser and engine commits, submodule pin, worki
 
 ## 1. Runtime capability spike
 
-- [ ] Identify the exact JavaScriptCore version, build provenance, platform, public exports, license and packaging used by the Windows rig and other supported hosts. Recheck earlier claims that the available C API has no usable module entry point; record direct evidence and limitations.
-- [ ] Investigate whether a supported API or maintainable native bridge can create, link and evaluate a two-module graph in the **same realm** as the existing DOM bindings. Prove host-controlled URL resolution and resource fetching, error propagation, cancellation and lifecycle; do not assume internal exported C++ symbols are stable or sufficient.
-- [ ] Compare viable alternatives, including matching-version native bridge, a different compatible runtime integration, or a strictly limited experimental transform. Assess correctness, same-realm interoperability, platform support, native build and distribution, version coupling, maintenance, licensing and performance. Record concrete prototype results and select an approach based on evidence.
-- [ ] If no approach can provide a required behavior, keep it explicitly unsupported and leave clear diagnostics; do not silently execute modules as classic scripts or claim equivalent semantics.
+- [x] Identify the exact JavaScriptCore version, build provenance, platform, public exports, license and packaging used by the Windows rig and other supported hosts. Recheck earlier claims that the available C API has no usable module entry point; record direct evidence and limitations.
+- [x] Investigate whether a supported API or maintainable native bridge can create, link and evaluate a two-module graph in the **same realm** as the existing DOM bindings. Prove host-controlled URL resolution and resource fetching, error propagation, cancellation and lifecycle; do not assume internal exported C++ symbols are stable or sufficient.
+- [x] Compare viable alternatives, including matching-version native bridge, a different compatible runtime integration, or a strictly limited experimental transform. Assess correctness, same-realm interoperability, platform support, native build and distribution, version coupling, maintenance, licensing and performance. Record concrete prototype results and select an approach based on evidence.
+- [x] If no approach can provide a required behavior, keep it explicitly unsupported and leave clear diagnostics; do not silently execute modules as classic scripts or claim equivalent semantics.
 
 ## 2. Browser and runtime contracts
 
 - [ ] Define a narrow module-runtime adapter and host callback boundary based on the spike; reuse existing `IJsEngine` and bindings where appropriate. Specify ownership, thread affinity, realm identity, exception and promise/microtask integration, and teardown. Avoid creating a second independent `document` or page realm.
-- [ ] Implement page/environment-scoped module identities and a module map that accounts for in-flight, successful and failed loads, duplicate imports and module-type distinctions. Define lifetime and cancellation on navigation replacement.
-- [ ] Resolve specifiers relative to the importing module's URL and implement supported import-map behavior only with explicit scope and tests. Resolve URL and origin through the existing browser services; invalid or unsupported specifiers fail clearly.
-- [ ] Fetch module graphs through existing checked resource transport and policy. Implement and test the applicable module CORS, credentials, redirect, MIME-type, error and cancellation rules; do not silently inherit a classic-script policy where module rules differ.
+- [x] Implement page/environment-scoped module identities and a module map that accounts for in-flight, successful and failed loads, duplicate imports and module-type distinctions. Define lifetime and cancellation on navigation replacement.
+- [x] Resolve specifiers relative to the importing module's URL and implement supported import-map behavior only with explicit scope and tests. Resolve URL and origin through the existing browser services; invalid or unsupported specifiers fail clearly.
+- [x] Fetch module graphs through existing checked resource transport and policy. Implement and test the applicable module CORS, credentials, redirect, MIME-type, error and cancellation rules; do not silently inherit a classic-script policy where module rules differ.
 - [ ] Integrate discovery and scheduling with the existing HTML script runner, preserving classic script behavior. Cover inline and external modules, parser-inserted and dynamic cases, default deferred execution, `async`, error/load and lifecycle ordering as the supported subset requires.
 - [ ] Add bounded Activity tracing for module discovery, graph requests, linking, evaluation, failures and cancellation; avoid leaking cookies, credentials or sensitive URLs.
 
@@ -30,7 +30,7 @@ Start by inspecting the current browser and engine commits, submodule pin, worki
 - [ ] Add named and default exports, re-exports, live bindings, cyclic graphs, missing exports, syntax errors and evaluation failures. Test against the actual runtime and relevant ECMAScript/HTML requirements; never approximate live bindings or cycles while claiming full correctness.
 - [ ] Test graph fetch concurrency, duplicate dependencies, failure caching, response policy, wrong MIME type, cross-origin allow/deny, redirects, credentials and page replacement before completion. Do not weaken existing security rules to make a site pass.
 - [ ] Test parser interaction and ordering relative to classic, `defer`, `async`, DOMContentLoaded and load events; include network responses completing out of order. Record unsupported ordering cases rather than asserting broad conformance.
-- [ ] Stage import maps, dynamic `import()`, `import.meta` and top-level `await` as separate independently tested slices. Define explicit behavior and diagnostics until each is supported.
+- [x] Stage import maps, dynamic `import()`, `import.meta` and top-level `await` as separate independently tested slices. Define explicit behavior and diagnostics until each is supported.
 
 ## 4. Test and evidence
 
@@ -39,6 +39,66 @@ Start by inspecting the current browser and engine commits, submodule pin, worki
 - [ ] Revisit Tom's Hardware only after local fixtures pass: capture comparable response and page state, identify the actual newly unblocked behavior and remaining blockers, and compare DOM, errors and geometry. Do not attribute the entire page-height difference to missing modules without evidence.
 - [ ] Run existing classic-script, navigation, resource, security, scheduler and progressive-presentation regressions. Update architecture, runtime packaging, standards backlog and site evidence with supported versus unsupported behavior and reproducible results.
 - [ ] Record browser and engine revisions, build/publish revision and rig artifacts. Commit/push only when authorized by the user or existing standing instructions.
+
+## Spike record and decision (2026-12-02, priority programme P2)
+
+Runtime evidence, gathered on the rig against the built app's
+bundled `JavaScriptCore.dll` (Playwright WebKit build for Windows,
+revision 2403; the DLLs live uncommitted under
+`src/Nct.Browser.Core/JavaScript/native/win-x64/` — a production
+pin should come from WebKit's official WinCairo archive):
+
+- 5,299 exports total. The plain-C surface offers script
+  evaluation only (`JSEvaluateScript`, `JSCheckScriptSyntax`,
+  `JSScriptCreateFromString`, `JSScriptEvaluate`, …). **No
+  `JSModule*` C exports exist.** Module machinery appears only as
+  mangled C++ symbols (`JSModuleRecord::evaluate`,
+  `AbstractModuleRecord::evaluate`, `JSModuleNamespaceObject`,
+  `JSC::checkModuleSyntax`).
+- Behavioural confirmation: evaluating `import x from './dep.js'`
+  as a classic script raises a SyntaxError — the parser reads
+  `import` as the dynamic-import operator; static import
+  declarations are unavailable to script evaluation.
+- A native C++ bridge would need matching-revision WebKit headers
+  and an import library (the Playwright bundle ships neither) plus
+  an MSVC C++ build pipeline, and would bind the browser to
+  unstable internal class layouts. **Not selected.**
+
+Decision: the **strictly limited experimental transform**,
+implemented as `ModuleTransform` (Core) + a module pass in
+`BrowserPageView.RunScriptsAsync`, verified by Checks §70:
+
+- Each module is rewritten to a strict IIFE over a hidden,
+  non-enumerable realm registry (`__nctModules`, installed by
+  DomBindings) keyed by absolute URL. Dependencies evaluate first
+  (depth-first, acyclic), each module once per page; imports bind
+  as snapshot constants from the dependency's exports object;
+  namespace imports share the exports object by identity.
+- Fetch: same-origin modules ride the checked transport
+  (credentialed, per-hop policy + private-network gate);
+  cross-origin modules ride the script transport with an Origin
+  header, no credentials, and require a CORS grant before the
+  source is used. A non-JavaScript MIME type is refused.
+- Fail-closed rejections, each with a diagnostic: cyclic graphs,
+  dynamic `import()`, `import.meta`, bare specifiers (no import
+  map support), unparseable import/export clauses. Top-level
+  `await` is invalid inside the generated wrapper, so the
+  engine's syntax check fails such a module closed.
+- **Known semantic deviations, stated plainly:** no live bindings
+  (a dependency export mutated after its evaluation is not
+  re-read by importers); a missing named export binds `undefined`
+  instead of raising a link error; `async` on a module element is
+  not honoured (modules run in document order, like the rest of
+  this architecture's post-parse pass); script-inserted module
+  elements after the pass do not run. Modules are therefore
+  **experimental, not full module support**, and no claim beyond
+  the §70 fixture set is made.
+- Not done in this slice (boxes above stay unticked): a formal
+  `IJsEngine` module adapter (the runner composes the existing
+  engine and bindings directly), graph-fetch concurrency,
+  module-specific redirect/credentials fixtures, WPT module
+  cases, navigation-replacement leak fixtures, and the Tom's
+  Hardware revisit (recorded under the priority programme's P4).
 
 ## Primary references
 

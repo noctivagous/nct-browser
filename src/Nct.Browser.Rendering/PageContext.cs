@@ -22,6 +22,18 @@ namespace Nct.Browser.Rendering;
 /// JavaScript → asynchronous work (callbacks and future event-loop tasks
 /// belong to a context and die with its cancellation token).
 /// </summary>
+public sealed class ChildFrame
+{
+    public required Uri Uri;
+    public required BrowserDocument Document;
+    public required List<CssStylesheet> Sheets;
+    public IReadOnlyDictionary<string, ComputedStyle>? Styles;
+    public LayoutResult? Layout;
+    /// <summary>The iframe's content box in parent coordinates —
+    /// the child's viewport and paint placement.</summary>
+    public Nct.Layout.Rect ContentRect;
+}
+
 public sealed class PageContext : IDisposable
 {
     public PageContext(int generation, Uri? requestedUri, PageCapabilities? capabilities = null)
@@ -84,7 +96,20 @@ public sealed class PageContext : IDisposable
     /// (identity: family + sources + weight range + style), so the
     /// post-script style re-collection does not refetch them.</summary>
     internal HashSet<string> FontFacesFetched { get; } = new(StringComparer.Ordinal);
+    /// <summary>The page's canvas backing stores (Canvas 2D
+    /// pilot), drawn through the canvas bridge and painted
+    /// through the image lookup; disposed with the context.</summary>
+    internal CanvasStore CanvasStore { get; } = new();
     internal Dictionary<string, SKImage> Images { get; } = new(StringComparer.Ordinal);
+    /// <summary>The source each node's current image was collected
+    /// from (the snapshot's src string). A later collection pass
+    /// re-fetches a node whose source has changed — an img whose
+    /// src a script rewrote — and skips one whose has not.</summary>
+    internal Dictionary<string, string> ImageSources { get; } = new(StringComparer.Ordinal);
+    /// <summary>Images replaced by a source change: retired from
+    /// the dictionaries (a paint may still hold a reference taken
+    /// under the gate) and disposed with the context.</summary>
+    internal List<SKImage> RetiredImages { get; } = [];
     internal Dictionary<string, (double Width, double Height)> ImageSizes { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, BrowserDocument.Node> SvgRoots { get; } = new(StringComparer.Ordinal);
 
@@ -159,6 +184,18 @@ public sealed class PageContext : IDisposable
     internal int LaidOutStyleRevision { get; set; } = -1;
     internal int LaidOutImageRevision { get; set; } = -1;
 
+    // ---- Child frames (iframe pilot) ----
+
+    /// <summary>Loaded same-origin child frames by iframe node id.
+    /// A child's styles and layout are computed during the parent's
+    /// Relayout (its viewport is the iframe's content box) and it
+    /// paints composited into the parent's paint.</summary>
+    internal Dictionary<string, ChildFrame> ChildFrames { get; } = new(StringComparer.Ordinal);
+    internal List<string> FrameDiagnostics { get; } = [];
+    internal Task? FramesTask { get; set; }
+    internal int FrameRevision { get; set; }
+    internal int LaidOutFrameRevision { get; set; } = -1;
+
     // ---- Script state ----
 
     internal JavaScriptCoreEngine? JsEngine { get; set; }
@@ -202,11 +239,16 @@ public sealed class PageContext : IDisposable
         Cancellation.Cancel();
         JsEngine?.Dispose();
         JsEngine = null;
+        CanvasStore.Dispose();
+        ChildFrames.Clear();
         FontResolver.UnregisterWebFonts(this);
         lock (ResourceGate)
         {
             foreach (var image in Images.Values) image.Dispose();
             Images.Clear();
+            foreach (var image in RetiredImages) image.Dispose();
+            RetiredImages.Clear();
+            ImageSources.Clear();
         }
         Cancellation.Dispose();
     }

@@ -160,3 +160,37 @@ the request WAS sent but the body never reached script — the
 inverse of today's pre-send assertion), wildcard-with-credentials
 denial, exposed-header filtering, and a cross-origin redirect chain
 whose final response carries the grant.
+
+## Implementation update (2026-12-02, priority programme P3)
+
+Sections 1–5 were implemented in the 2026-12-01 CORS slice
+(Checks §34). Section 6 (preflight) and the rest of the binding
+surface landed with P3 (Checks §71, over the real transport
+against two loopback origins):
+
+- The binding accepts any method, author headers (plain object or
+  array of pairs; a Headers-like object is rejected), string
+  bodies, credentials omit / same-origin / include, mode cors /
+  same-origin, and an AbortSignal that settles the promise with
+  its reason (the wire request is not cancelled; its late
+  completion is discarded). Response.json() was added alongside.
+- A cross-origin request that is not CORS-safelisted is preceded
+  by a preflight (FetchPreflightAsync: one uncredentialed OPTIONS,
+  no redirects) evaluated by CorsPolicy.EvaluatePreflight —
+  allow-origin (+ allow-credentials under include), allow-methods,
+  allow-headers; a failed preflight names its stage in the
+  rejection and the actual request is never sent.
+- Credentials are applied per hop by the transport
+  (FetchForScriptRequestAsync): include sends and stores cookies
+  on every hop (SameSite-filtered against the page initiator
+  cross-origin); the final response is CORS-evaluated in the mode
+  it was fetched under. Author headers are dropped when a redirect
+  crosses a scheme/authority boundary.
+- Deliberate subset boundaries, recorded rather than silent: the
+  Range header is not given the Fetch Standard's simple-range
+  carve-out (it preflights); only string bodies; no no-cors mode;
+  preflight results are not cached; a preflight response must be
+  2xx.
+- Two section-34 assertions that pinned the old fail-closed
+  rejection of POST and author-header fetches were updated to the
+  new supported behavior in the same change.

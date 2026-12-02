@@ -2,16 +2,16 @@ namespace Nct.Browser.Rendering;
 
 /// <summary>CORS evaluation for script fetch, per docs/cors-design.md
 /// and the Fetch Standard's CORS check
-/// (https://fetch.spec.whatwg.org/#cors-check). This slice covers
-/// the binding's actual surface: GET only, no author headers, so
-/// every request it can issue is a CORS-safelisted ("simple")
-/// request and no preflight exists. Cross-origin requests are sent
-/// WITHOUT credentials (the binding has no credentials option; the
-/// transport's cross-origin hops use the cookieless client), so
-/// evaluation runs in the no-credentials mode unless a caller
-/// explicitly passes credentials: true — which no current caller
-/// does, and which then fails closed without
-/// Access-Control-Allow-Credentials.
+/// (https://fetch.spec.whatwg.org/#cors-check). The binding's
+/// surface (P3): any method, author headers and string bodies, with
+/// credentials modes omit / same-origin / include. A cross-origin
+/// request that is not CORS-safelisted ("simple") is preceded by a
+/// preflight whose response is evaluated here before the actual
+/// request is sent; the actual response is then evaluated with
+/// Allows in the mode it was actually fetched under — credentials
+/// only when the mode is include, since same-origin/omit requests
+/// reach a cross-origin response (directly or by redirect) without
+/// credentials.
 ///
 /// CORS protects READING, not sending: a blocked response was
 /// received in full and is discarded here, never exposed to
@@ -82,4 +82,89 @@ public static class CorsPolicy
 
     private static IEnumerable<string> HeaderValues(IReadOnlyList<KeyValuePair<string, string>> headers, string name) =>
         headers.Where(h => string.Equals(h.Key, name, StringComparison.OrdinalIgnoreCase)).Select(h => h.Value);
+
+    // ---- Preflight (the CORS-preflight check) --------------------
+
+    /// <summary>The content types a request may carry and stay
+    /// CORS-safelisted.</summary>
+    private static readonly HashSet<string> SafelistedContentTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "application/x-www-form-urlencoded", "multipart/form-data", "text/plain",
+    };
+
+    /// <summary>Whether one author header is CORS-safelisted:
+    /// Accept, Accept-Language and Content-Language always;
+    /// Content-Type only with a safelisted media type. Range is
+    /// NOT treated as safelisted in this slice (the Fetch
+    /// Standard's simple-range carve-out is not implemented), so a
+    /// Range header makes the request preflight — the safe side.</summary>
+    public static bool IsSafelistedHeader(string name, string value)
+    {
+        if (name.Equals("Accept", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Content-Language", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+        {
+            var mediaType = value.Split(';')[0].Trim();
+            return SafelistedContentTypes.Contains(mediaType);
+        }
+        return false;
+    }
+
+    /// <summary>A request is CORS-safelisted ("simple") — and so
+    /// needs no preflight — when its method is GET, HEAD or POST
+    /// and every author header is safelisted. The header list
+    /// includes the effective Content-Type (an author-set one, or
+    /// the string-body default).</summary>
+    public static bool IsSimpleRequest(string method, IReadOnlyList<KeyValuePair<string, string>> headers)
+    {
+        if (!method.Equals("GET", StringComparison.OrdinalIgnoreCase)
+            && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
+            && !method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return headers.All(h => IsSafelistedHeader(h.Key, h.Value));
+    }
+
+    /// <summary>The lowercased names of the author headers that are
+    /// not CORS-safelisted — the set a preflight must ask about in
+    /// Access-Control-Request-Headers.</summary>
+    public static IReadOnlyList<string> NonSafelistedHeaderNames(IReadOnlyList<KeyValuePair<string, string>> headers) =>
+        headers.Where(h => !IsSafelistedHeader(h.Key, h.Value))
+            .Select(h => h.Key.ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+    /// <summary>Evaluates a preflight response: the CORS check on
+    /// Access-Control-Allow-Origin (and Allow-Credentials under
+    /// credentials), plus Access-Control-Allow-Methods covering the
+    /// request method and Access-Control-Allow-Headers covering
+    /// every non-safelisted author header. A "*" in the allow lists
+    /// counts only without credentials. Returns a page-shaped
+    /// reason when the preflight fails.</summary>
+    public static (bool Ok, string Reason) EvaluatePreflight(
+        IReadOnlyList<KeyValuePair<string, string>> headers, string serializedOrigin,
+        string method, IReadOnlyList<string> nonSafelistedHeaderNames, bool credentials)
+    {
+        if (!Allows(headers, serializedOrigin, credentials))
+            return (false, "the preflight response carries no Access-Control-Allow-Origin grant for this origin");
+        var methods = HeaderValues(headers, "Access-Control-Allow-Methods")
+            .SelectMany(v => v.Split(','), (_, v) => v.Trim())
+            .Where(v => v.Length > 0)
+            .ToList();
+        if (!methods.Any(m => m.Equals(method, StringComparison.OrdinalIgnoreCase))
+            && !(methods.Contains("*") && !credentials))
+            return (false, $"the preflight response does not allow the method {method}");
+        var allowedHeaders = HeaderValues(headers, "Access-Control-Allow-Headers")
+            .SelectMany(v => v.Split(','), (_, v) => v.Trim())
+            .Where(v => v.Length > 0)
+            .ToList();
+        var wildcardHeaders = allowedHeaders.Contains("*") && !credentials;
+        foreach (var name in nonSafelistedHeaderNames)
+        {
+            if (!wildcardHeaders && !allowedHeaders.Any(h => h.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                return (false, $"the preflight response does not allow the header {name}");
+        }
+        return (true, "");
+    }
 }

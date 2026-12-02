@@ -57,6 +57,7 @@ internal sealed class DomBindings : IDisposable
     // Native callback delegates, rooted for the process lifetime: JSC calls
     // through these function pointers whenever script touches a wrapper.
     private static readonly GetPropertyCallback getTagName = GetTagName;
+    private static readonly GetPropertyCallback getIframeRealm = GetIframeRealm;
     private static readonly GetPropertyCallback getId = GetId;
     private static readonly SetPropertyCallback setId = SetId;
     private static readonly GetPropertyCallback getSrc = GetSrc;
@@ -65,6 +66,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly SetPropertyCallback setTextContent = SetTextContent;
     private static readonly GetPropertyCallback getInnerHTML = GetInnerHTML;
     private static readonly SetPropertyCallback setInnerHTML = SetInnerHTML;
+    private static readonly CallAsFunctionCallback callCanvasGetContext = CallCanvasGetContext;
+    private static readonly CallAsFunctionCallback callCanvasToDataUrl = CallCanvasToDataUrl;
     private static readonly CallAsFunctionCallback callGetAttribute = CallGetAttribute;
     private static readonly CallAsFunctionCallback callGetBBox = CallGetBBox;
     private static readonly CallAsFunctionCallback callSetAttribute = CallSetAttribute;
@@ -229,22 +232,33 @@ internal sealed class DomBindings : IDisposable
     private IntPtr urlCtorObject;
     private IntPtr urlParamsCtorObject;
     private IntPtr imageCtorObject;
+    private IntPtr abortSignalCtorObject;
+    private IntPtr abortControllerCtorObject;
     private readonly List<UrlSearchParamsState> urlParamsStates = [];
     private readonly IPageNetworkBridge? network;
     private readonly INavigationBridge? navigation;
     private readonly CookieJar? cookies;
     private readonly WebStorage? storage;
+    private readonly WebStorage? sessionStorage;
+    private readonly ICanvasBridge? canvas;
     private IntPtr storageClass;
+    private IntPtr localStorageObject;
+    private IntPtr sessionStorageObject;
+    private Action<WebStorage.StorageMutation>? localStorageMutationHandler;
+    private Action<WebStorage.StorageMutation>? sessionStorageMutationHandler;
     private readonly Dictionary<string, IntPtr> storageMethods = new(StringComparer.Ordinal);
     private IntPtr locationClass;
     private IntPtr performanceClass;
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
     private readonly double timeOriginMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private readonly List<AbortSignalState> abortSignals = [];
+    private IntPtr mutationObserverClass;
+    private readonly List<MutationObserverState> mutationObservers = [];
     private readonly List<FetchCall> fetchCalls = [];
+    private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null)
     {
         this.context = context;
         this.document = document;
@@ -255,6 +269,8 @@ internal sealed class DomBindings : IDisposable
         this.navigation = navigation;
         this.cookies = cookies;
         this.storage = storage;
+        this.sessionStorage = sessionStorage;
+        this.canvas = canvas;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
@@ -310,8 +326,40 @@ internal sealed class DomBindings : IDisposable
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
         InstallPerformanceAndLocation();
+        InstallMutationObserver();
         InstallUrlAndImage();
         InstallStorage();
+        InstallModuleRegistry();
+    }
+
+    /// <summary>The module registry for the experimental module
+    /// transform (see ModuleTransform): a hidden, non-enumerable,
+    /// non-writable plain object mapping absolute module URLs to
+    /// their exports objects. Transformed module code registers
+    /// its own entry before its body runs and reads its
+    /// dependencies' entries (the runner evaluates dependencies
+    /// first). It is an implementation detail, not a web API: it
+    /// cannot be enumerated, reassigned or deleted from page code.</summary>
+    private void InstallModuleRegistry()
+    {
+        var registry = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "value", registry);
+        SetProp(descriptor, "writable", JSValueMakeBoolean(context, false));
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, false));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, false));
+        var objectCtor = GetGlobalProp("Object");
+        var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
+        var global = JSContextGetGlobalObject(context);
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(args, 0, global);
+            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, "__nctModules"));
+            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+            JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
     }
 
     private void SetGlobal(string name, IntPtr value)
@@ -370,7 +418,7 @@ internal sealed class DomBindings : IDisposable
         if (bindings.disposed) return JSValueMakeUndefined(ctx);
         var args = new IntPtr[count];
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
-        if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, args, out exception);
+        if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
         return host.Name switch
         {
             "windowAddEventListener" => bindings.WindowAddListener(ctx, args),
@@ -381,10 +429,26 @@ internal sealed class DomBindings : IDisposable
             "AbortSignal.abort" => bindings.AbortSignalStatic(ctx, args),
             "AbortSignal.timeout" => bindings.AbortSignalTimeout(ctx, args),
             "performanceNow" => JSValueMakeNumber(ctx, bindings.clock.Elapsed.TotalMilliseconds),
+            "locationAccessorGet" => bindings.LocationAccessorGet(),
+            "locationAccessorSet" => bindings.LocationAccessorSet(ctx, args),
+            "mutationDeliver" => bindings.DeliverMutations(ctx, host),
             "getSelection" => bindings.MakeSelectionObject(),
             "fetch" => bindings.StartFetch(ctx, args),
             "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
+            "fetchAbort" => bindings.FetchAbort(ctx, host),
             "responseText" => bindings.ResponseText(ctx, host),
+            "responseJson" => bindings.ResponseJson(ctx, host),
+            "canvasFillRect" => bindings.CanvasRect(ctx, host, args, stroke: false),
+            "canvasStrokeRect" => bindings.CanvasRect(ctx, host, args, stroke: true),
+            "canvasClearRect" => bindings.CanvasClearRect(ctx, host, args),
+            "canvasBeginPath" => bindings.CanvasBeginPath(ctx, host),
+            "canvasMoveTo" => bindings.CanvasPathTo(ctx, host, args, move: true),
+            "canvasLineTo" => bindings.CanvasPathTo(ctx, host, args, move: false),
+            "canvasClosePath" => bindings.CanvasClosePath(ctx, host),
+            "canvasFill" => bindings.CanvasPathPaint(ctx, host, stroke: false),
+            "canvasStroke" => bindings.CanvasPathPaint(ctx, host, stroke: true),
+            "canvasStyleGet" => bindings.CanvasStyleGet(ctx, host),
+            "canvasStyleSet" => bindings.CanvasStyleSet(ctx, host, args),
             "headersGet" => bindings.HeadersGet(ctx, host, args),
             "collectionItem" => bindings.CollectionItemCall(ctx, host, args),
             "collectionNamedItem" => bindings.CollectionNamedItemCall(ctx, host, args),
@@ -455,16 +519,17 @@ internal sealed class DomBindings : IDisposable
     // statics (AbortSignal.abort / .timeout), an event-handler attribute
     // (onabort) and addEventListener/removeEventListener for one event
     // type. DOMException is not modelled: the default reasons are Error
-    // objects renamed AbortError / TimeoutError. fetch() is a
-    // GET-only slice: a URL (or an object with a url property) plus
-    // an init object whose supported members are mode: "cors" and
-    // credentials: "same-origin" (the defaults). Anything beyond
-    // that — a non-GET method, author headers, a body, another
-    // mode or credentials value, a signal — REJECTS with a
-    // TypeError rather than being silently ignored (cors-design.md
-    // §6: unsupported options fail closed). Cross-origin responses
-    // are CORS-evaluated by the host bridge; no AbortSignal
-    // integration.
+    // objects renamed AbortError / TimeoutError. fetch() (P3
+    // surface): a URL (or an object with a url property) plus an
+    // init object supporting any method, author headers (plain
+    // object or array of pairs), string bodies, credentials omit /
+    // same-origin / include, mode cors / same-origin, and an
+    // AbortSignal that settles the promise with its reason.
+    // Anything beyond that REJECTS with a TypeError rather than
+    // being silently ignored (cors-design.md §6: unsupported
+    // options fail closed). Cross-origin responses are
+    // CORS-evaluated (with preflight for non-simple requests) by
+    // the host bridge.
 
     private sealed class AbortSignalState(DomBindings bindings)
     {
@@ -481,6 +546,40 @@ internal sealed class DomBindings : IDisposable
         public DomBindings Bindings = bindings;
         public AbortSignalState Signal = signal;
     }
+
+    // ---- MutationObserver state -------------------------------------------
+    // Records are captured from the document facade's mutation hook
+    // (BrowserDocument.Mutated) at mutation time — siblings and old
+    // values are exact then — and delivered as one callback per
+    // observer at the microtask checkpoint (JSC drains its job
+    // queue when the stack empties, so a promise-queued delivery
+    // lands exactly at the checkpoint). Scoped slice: childList /
+    // attributes / characterData with subtree, attributeFilter and
+    // oldValue options; takeRecords and disconnect. NOT in scope:
+    // transient registered observers (a removed node's observers
+    // keep no special lifetime), attributeNamespace (always null).
+
+    private sealed class MutationObserverState(DomBindings bindings, IntPtr callback)
+    {
+        public DomBindings Bindings = bindings;
+        public IntPtr Callback = callback;
+        public IntPtr Wrapper = IntPtr.Zero;
+        public List<MutationRegistration> Registrations = [];
+        public List<PendingMutation> Pending = [];
+        public bool DeliveryQueued;
+    }
+
+    private sealed class MutationRegistration
+    {
+        public required BrowserDocument.Node Target;
+        public bool ChildList, Attributes, CharacterData, Subtree, AttributeOldValue, CharacterDataOldValue;
+        public HashSet<string>? AttributeFilter;
+    }
+
+    private sealed record PendingMutation(string Type, BrowserDocument.Node Target,
+        List<BrowserDocument.Node> Added, List<BrowserDocument.Node> Removed,
+        BrowserDocument.Node? PreviousSibling, BrowserDocument.Node? NextSibling,
+        string? AttributeName, string? OldValue);
 
     /// <summary>The global constructor objects are instances of their
     /// own class whose private data is this holder, so the constructor
@@ -502,6 +601,10 @@ internal sealed class DomBindings : IDisposable
     }
 
     private static readonly CallAsConstructorCallback constructAbortController = ConstructAbortController;
+    private static readonly CallAsConstructorCallback constructMutationObserver = ConstructMutationObserver;
+    private static readonly CallAsFunctionCallback callObserverObserve = CallObserverObserve;
+    private static readonly CallAsFunctionCallback callObserverDisconnect = CallObserverDisconnect;
+    private static readonly CallAsFunctionCallback callObserverTakeRecords = CallObserverTakeRecords;
     private static readonly CallAsConstructorCallback constructAbortSignal = ConstructAbortSignal;
     private static readonly CallAsConstructorCallback constructUrl = ConstructUrl;
     private static readonly CallAsConstructorCallback constructUrlSearchParams = ConstructUrlSearchParams;
@@ -588,7 +691,45 @@ internal sealed class DomBindings : IDisposable
         ]);
         var location = JSObjectMake(context, locationClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
         locationObject = location;
-        SetGlobal("location", location);
+        InstallLocationAccessor();
+    }
+
+    /// <summary>window.location is an ACCESSOR on the global object,
+    /// not a plain value (the HTML [LegacyUnforgeable] shape):
+    /// reading it returns the Location object, and ASSIGNING to it
+    /// (location = url) navigates — the form real pages use and a
+    /// plain SetGlobal value silently swallowed (the assignment
+    /// just rebound the global variable). The descriptor is built
+    /// natively and applied through Object.defineProperty; its
+    /// get/set are host functions, so no setup script or helper
+    /// globals pollute the realm.</summary>
+    private void InstallLocationAccessor()
+    {
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "get", MakeHostFunction("locationAccessorGet"));
+        SetProp(descriptor, "set", MakeHostFunction("locationAccessorSet"));
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, false));
+        var objectCtor = GetGlobalProp("Object");
+        var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
+        var global = JSContextGetGlobalObject(context);
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(args, 0, global);
+            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, "location"));
+            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+            JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private IntPtr LocationAccessorGet() => locationObject;
+
+    private IntPtr LocationAccessorSet(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length > 0 && navigation is { } nav && ToManagedString(ctx, args[0]) is { } url) nav.Navigate(url);
+        return JSValueMakeUndefined(ctx);
     }
 
     // document.URL / document.location: the same navigation bridge
@@ -704,12 +845,19 @@ internal sealed class DomBindings : IDisposable
             [("signal", getSignal, null, 2)],
             [("abort", callControllerAbort, 0)],
             constructAbortController);
-        var signalCtor = JSObjectMake(context, abortSignalClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
-        SetProp(signalCtor, "abort", MakeHostFunction("AbortSignal.abort"));
-        SetProp(signalCtor, "timeout", MakeHostFunction("AbortSignal.timeout"));
-        SetGlobal("AbortSignal", signalCtor);
-        var controllerCtor = JSObjectMake(context, abortControllerClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
-        SetGlobal("AbortController", controllerCtor);
+        // Real constructor functions, like URL and MutationObserver:
+        // instanceof only honours the prototype walk for those
+        // (class objects used as constructors report false — the
+        // section-64 measurement; AbortController/AbortSignal were
+        // the recorded follow-on and are converted here too).
+        abortSignalCtorObject = JSObjectMakeConstructor(context, abortSignalClass, constructAbortSignal);
+        constructorBindings[abortSignalCtorObject] = this;
+        SetProp(abortSignalCtorObject, "abort", MakeHostFunction("AbortSignal.abort"));
+        SetProp(abortSignalCtorObject, "timeout", MakeHostFunction("AbortSignal.timeout"));
+        SetGlobal("AbortSignal", abortSignalCtorObject);
+        abortControllerCtorObject = JSObjectMakeConstructor(context, abortControllerClass, constructAbortController);
+        constructorBindings[abortControllerCtorObject] = this;
+        SetGlobal("AbortController", abortControllerCtorObject);
         if (network is not null) SetGlobal("fetch", MakeHostFunction("fetch"));
     }
 
@@ -752,7 +900,7 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr ConstructAbortController(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BindingsOfConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
         var state = new AbortControllerState(bindings, bindings.NewAbortSignal());
         return JSObjectMake(ctx, bindings.abortControllerClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
     }
@@ -760,9 +908,243 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr ConstructAbortSignal(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BindingsOfConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
         return bindings.NewAbortSignal().Wrapper;
     }
+
+    // ---- MutationObserver ---------------------------------------------------
+
+    private IntPtr mutationObserverCtorObject;
+
+    private void InstallMutationObserver()
+    {
+        mutationObserverClass = CreateConstructibleClass("MutationObserver",
+            [],
+            [("observe", callObserverObserve, 0), ("disconnect", callObserverDisconnect, 0), ("takeRecords", callObserverTakeRecords, 0)],
+            constructMutationObserver);
+        // A real constructor function (JSObjectMakeConstructor),
+        // like URL: instanceof only honours the prototype walk for
+        // those (see InstallUrlAndImage's note).
+        mutationObserverCtorObject = JSObjectMakeConstructor(context, mutationObserverClass, constructMutationObserver);
+        constructorBindings[mutationObserverCtorObject] = this;
+        SetGlobal("MutationObserver", mutationObserverCtorObject);
+        document.Mutated += OnDocumentMutated;
+    }
+
+    private static MutationObserverState? ObserverOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as MutationObserverState;
+    }
+
+    private static IntPtr ConstructMutationObserver(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        var callback = count > 0 ? ReadArg(arguments, 0) : IntPtr.Zero;
+        if (callback == IntPtr.Zero || !JSObjectIsFunction(ctx, callback)) return JSValueMakeUndefined(ctx);
+        var state = new MutationObserverState(bindings, callback);
+        var obj = JSObjectMake(ctx, bindings.mutationObserverClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, callback);
+        JSValueProtect(ctx, obj);
+        state.Wrapper = obj;
+        bindings.mutationObservers.Add(state);
+        return obj;
+    }
+
+    private static IntPtr CallObserverObserve(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ObserverOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeUndefined(ctx);
+        if (TargetOf(ReadArg(arguments, 0)) is not { } target) return JSValueMakeUndefined(ctx);
+        var options = count > 1 ? ReadArg(arguments, 1) : IntPtr.Zero;
+        state.Bindings.AddRegistration(state, target.Node, options, ctx, ref exception);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallObserverDisconnect(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ObserverOf(thisObject);
+        if (state is null) return JSValueMakeUndefined(ctx);
+        state.Registrations.Clear();
+        state.Pending.Clear();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallObserverTakeRecords(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ObserverOf(thisObject);
+        if (state is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var records = state.Pending.Select(state.Bindings.MakeMutationRecord).ToArray();
+        state.Pending.Clear();
+        return state.Bindings.MakeArray(records);
+    }
+
+    private void AddRegistration(MutationObserverState state, BrowserDocument.Node target, IntPtr options, IntPtr ctx, ref IntPtr exception)
+    {
+        var reg = new MutationRegistration { Target = target };
+        if (options != IntPtr.Zero && JSValueIsObject(ctx, options))
+        {
+            bool Bool(string name) => JSValueToBoolean(ctx, GetNamedProp(ctx, options, name));
+            reg.ChildList = Bool("childList");
+            reg.Attributes = Bool("attributes");
+            reg.CharacterData = Bool("characterData");
+            reg.Subtree = Bool("subtree");
+            reg.AttributeOldValue = Bool("attributeOldValue");
+            reg.CharacterDataOldValue = Bool("characterDataOldValue");
+            var filter = GetNamedProp(ctx, options, "attributeFilter");
+            if (filter != IntPtr.Zero && JSValueIsObject(ctx, filter))
+            {
+                var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, filter, "length"), out _);
+                if (length > 0)
+                {
+                    reg.AttributeFilter = new HashSet<string>(StringComparer.Ordinal);
+                    for (var i = 0; i < length; i++)
+                        if (ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, filter, (uint)i, out _)) is { } name) reg.AttributeFilter.Add(name);
+                }
+            }
+            // The spec's implications: oldValue/filter options imply
+            // their observation type.
+            if (reg.AttributeOldValue || reg.AttributeFilter is not null) reg.Attributes = true;
+            if (reg.CharacterDataOldValue) reg.CharacterData = true;
+        }
+        if (!reg.ChildList && !reg.Attributes && !reg.CharacterData)
+        {
+            exception = MakeNamedError("TypeError", "observe requires at least one of childList, attributes, characterData");
+            return;
+        }
+        state.Registrations.RemoveAll(r => ReferenceEquals(r.Target, target));
+        state.Registrations.Add(reg);
+    }
+
+    private void OnDocumentMutated(BrowserMutation mutation)
+    {
+        if (disposed || mutationObservers.Count == 0) return;
+        List<PendingMutation>? candidates = null;
+        switch (mutation.Kind)
+        {
+            case "move":
+            case "detach":
+                if (mutation.OldParentId is { } oldId && document.GetById(oldId) is { } oldParent && document.GetById(mutation.NodeId) is { } moved)
+                {
+                    var siblings = oldParent.Children;
+                    BrowserDocument.Node? prev = mutation.OldIndex is { } oi && oi > 0 && oi - 1 < siblings.Count ? siblings[oi - 1] : null;
+                    BrowserDocument.Node? next = mutation.OldIndex is { } oj && oj >= 0 && oj < siblings.Count ? siblings[oj] : null;
+                    (candidates ??= []).Add(new("childList", oldParent, [], [moved], prev, next, null, null));
+                }
+                if (mutation.Kind == "move" && mutation.NewParentId is { } newId && document.GetById(newId) is { } newParent && document.GetById(mutation.NodeId) is { } added)
+                {
+                    var siblings = newParent.Children;
+                    BrowserDocument.Node? prev = mutation.NewIndex is { } ni && ni > 0 && ni - 1 < siblings.Count ? siblings[ni - 1] : null;
+                    BrowserDocument.Node? next = mutation.NewIndex is { } nj && nj >= 0 && nj + 1 < siblings.Count ? siblings[nj + 1] : null;
+                    (candidates ??= []).Add(new("childList", newParent, [added], [], prev, next, null, null));
+                }
+                break;
+            case "attribute":
+                if (document.GetById(mutation.NodeId) is { } el)
+                    (candidates ??= []).Add(new("attributes", el, [], [], null, null, mutation.Attribute, mutation.OldValue));
+                break;
+            case "text":
+                if (document.GetById(mutation.NodeId) is { } text)
+                    (candidates ??= []).Add(new("characterData", text, [], [], null, null, null, mutation.OldValue));
+                break;
+        }
+        if (candidates is null) return;
+        foreach (var state in mutationObservers.ToArray())
+        {
+            if (state.Registrations.Count == 0) continue;
+            foreach (var candidate in candidates)
+            {
+                var matched = false;
+                var wantsOld = false;
+                foreach (var reg in state.Registrations)
+                {
+                    if (!RegistrationMatches(reg, candidate)) continue;
+                    matched = true;
+                    if (candidate.Type == "attributes" && reg.AttributeOldValue) wantsOld = true;
+                    if (candidate.Type == "characterData" && reg.CharacterDataOldValue) wantsOld = true;
+                }
+                if (!matched) continue;
+                if (state.Pending.Count == 0) QueueMutationDelivery(state);
+                state.Pending.Add(wantsOld ? candidate : candidate with { OldValue = null });
+            }
+        }
+    }
+
+    private static bool RegistrationMatches(MutationRegistration reg, PendingMutation candidate)
+    {
+        var typeOk = candidate.Type switch
+        {
+            "childList" => reg.ChildList,
+            "attributes" => reg.Attributes && (reg.AttributeFilter is null || (candidate.AttributeName is not null && reg.AttributeFilter.Contains(candidate.AttributeName))),
+            "characterData" => reg.CharacterData,
+            _ => false,
+        };
+        if (!typeOk) return false;
+        if (ReferenceEquals(reg.Target, candidate.Target)) return true;
+        if (!reg.Subtree) return false;
+        for (var node = candidate.Target.Parent; node is not null; node = node.Parent)
+            if (ReferenceEquals(node, reg.Target)) return true;
+        return false;
+    }
+
+    private void QueueMutationDelivery(MutationObserverState state)
+    {
+        if (state.DeliveryQueued || queueMicrotaskFunction == IntPtr.Zero) return;
+        state.DeliveryQueued = true;
+        var deliver = MakeHostFunction("mutationDeliver", state);
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, deliver);
+            JSObjectCallAsFunction(context, queueMicrotaskFunction, JSContextGetGlobalObject(context), 1, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private IntPtr DeliverMutations(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is not MutationObserverState state || state.Pending.Count == 0) return JSValueMakeUndefined(ctx);
+        var pending = state.Pending.ToArray();
+        state.Pending.Clear();
+        state.DeliveryQueued = false;
+        var records = MakeArray(pending.Select(MakeMutationRecord).ToArray());
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, records);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, state.Wrapper);
+            JSObjectCallAsFunction(ctx, state.Callback, state.Wrapper, 2, buffer, out var ex);
+            if (ex != IntPtr.Zero) scheduler.Errors.Add($"MutationObserver callback: {ToManagedString(ctx, ex)}");
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr MakeMutationRecord(PendingMutation pending)
+    {
+        var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(obj, "type", MakeString(context, pending.Type));
+        SetProp(obj, "target", WrapObservedNode(pending.Target));
+        SetProp(obj, "addedNodes", MakeArray(pending.Added.Select(WrapObservedNode).ToArray()));
+        SetProp(obj, "removedNodes", MakeArray(pending.Removed.Select(WrapObservedNode).ToArray()));
+        SetProp(obj, "previousSibling", pending.PreviousSibling is null ? JSValueMakeNull(context) : WrapObservedNode(pending.PreviousSibling));
+        SetProp(obj, "nextSibling", pending.NextSibling is null ? JSValueMakeNull(context) : WrapObservedNode(pending.NextSibling));
+        SetProp(obj, "attributeName", pending.AttributeName is null ? JSValueMakeNull(context) : MakeString(context, pending.AttributeName));
+        SetProp(obj, "attributeNamespace", JSValueMakeNull(context));
+        SetProp(obj, "oldValue", pending.OldValue is null ? JSValueMakeNull(context) : MakeString(context, pending.OldValue));
+        return obj;
+    }
+
+    /// <summary>A record's node reference: the live wrapper, or null
+    /// when the node's branch has been released since the mutation
+    /// (ordinary detaches keep their wrappers and stay referenceable,
+    /// as the spec requires).</summary>
+    private IntPtr WrapObservedNode(BrowserDocument.Node node) =>
+        document.GetById(node.Id) is null ? JSValueMakeNull(context) : WrapNode(node);
 
     private AbortSignalState NewAbortSignal()
     {
@@ -857,9 +1239,9 @@ internal sealed class DomBindings : IDisposable
     // Checks section 64). A constructor function carries no private
     // data, so the callbacks recover their bindings from this
     // registry, keyed by the constructor object and cleared on
-    // Dispose. (AbortController/AbortSignal still use class objects
-    // as constructors; their instanceof is false for the same
-    // reason — a recorded follow-on, not changed here.)
+    // Dispose. (AbortController/AbortSignal and MutationObserver
+    // use the same route; the abort pair's conversion closed the
+    // follow-on this note originally recorded.)
     private static readonly Dictionary<IntPtr, DomBindings> constructorBindings = [];
 
     private static DomBindings? BindingsOfRegisteredConstructor(IntPtr constructor) =>
@@ -1343,15 +1725,63 @@ internal sealed class DomBindings : IDisposable
     {
         if (network is null || args.Length == 0) return JSValueMakeUndefined(ctx);
         string url;
-        string? unsupported = null;
+        var init = IntPtr.Zero;
         if (JSValueIsObject(ctx, args[0]))
         {
             url = GetStringProp(ctx, args[0], "url") ?? "";
-            unsupported = UnsupportedFetchOption(ctx, args[0]);
+            init = args[0];
         }
         else url = ToManagedString(ctx, args[0]);
-        if (unsupported is null && args.Length >= 2 && JSValueIsObject(ctx, args[1]))
-            unsupported = UnsupportedFetchOption(ctx, args[1]);
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1])) init = args[1];
+
+        // Parse the init dictionary (cors-design.md §6, extended by
+        // the P3 slice): any method; author headers as a plain
+        // object or an array of pairs; string bodies; credentials
+        // omit / same-origin / include; mode cors / same-origin; an
+        // AbortSignal. Anything beyond that REJECTS with a
+        // TypeError rather than being silently ignored — unsupported
+        // options fail closed.
+        string? unsupported = null;
+        var method = "GET";
+        var headers = new List<KeyValuePair<string, string>>();
+        byte[]? body = null;
+        string? contentType = null;
+        var credentials = "same-origin";
+        var mode = "cors";
+        AbortSignalState? signal = null;
+        if (init != IntPtr.Zero)
+        {
+            if (GetStringProp(ctx, init, "method") is { } rawMethod) method = NormalizeFetchMethod(rawMethod);
+            var read = ReadFetchHeaders(ctx, init);
+            if (read.Error is not null) unsupported = read.Error;
+            else headers = read.Headers;
+            var bodyValue = GetNamedProp(ctx, init, "body");
+            if (bodyValue != IntPtr.Zero && !JSValueIsUndefined(ctx, bodyValue) && !JSValueIsNull(ctx, bodyValue))
+            {
+                if (JSValueIsString(ctx, bodyValue)) body = Encoding.UTF8.GetBytes(ToManagedString(ctx, bodyValue));
+                else unsupported ??= "body (only string bodies are supported)";
+            }
+            contentType = headers.FirstOrDefault(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).Value;
+            headers = headers.Where(h => !h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (body is not null && contentType is null) contentType = "text/plain;charset=UTF-8";
+            if (GetStringProp(ctx, init, "credentials") is { } rawCredentials)
+            {
+                if (rawCredentials is "omit" or "same-origin" or "include") credentials = rawCredentials;
+                else unsupported ??= $"credentials '{rawCredentials}'";
+            }
+            if (GetStringProp(ctx, init, "mode") is { } rawMode)
+            {
+                if (rawMode is "cors" or "same-origin") mode = rawMode;
+                else unsupported ??= $"mode '{rawMode}'";
+            }
+            var signalValue = GetNamedProp(ctx, init, "signal");
+            if (signalValue != IntPtr.Zero && !JSValueIsUndefined(ctx, signalValue) && !JSValueIsNull(ctx, signalValue))
+            {
+                signal = JSValueIsObject(ctx, signalValue) ? SignalOf(signalValue) : null;
+                if (signal is null) unsupported ??= "signal (not an AbortSignal)";
+            }
+        }
+
         var call = new FetchCall(this);
         fetchCalls.Add(call);
         var executor = MakeHostFunction("fetchExecutor", call);
@@ -1369,8 +1799,79 @@ internal sealed class DomBindings : IDisposable
             CompleteFetch(call, null, new PageFetchFailure($"fetch option not supported in this subset: {unsupported}"));
             return promise;
         }
-        network.Fetch(url, (result, failure) => CompleteFetch(call, result, failure));
+        if (signal is not null)
+        {
+            if (signal.Aborted) { CompleteFetchAborted(call, signal); return promise; }
+            signal.Listeners.Add((MakeHostFunction("fetchAbort", new FetchAbortHook(call, signal)), false));
+        }
+        network.Fetch(new PageFetchRequest(url, method, headers, body, contentType, credentials, mode),
+            (result, failure) => CompleteFetch(call, result, failure));
         return promise;
+    }
+
+    /// <summary>The Fetch Standard's normalized methods are
+    /// uppercased; any other method keeps its case.</summary>
+    private static string NormalizeFetchMethod(string method) =>
+        method.ToUpperInvariant() is { } upper && upper is "DELETE" or "GET" or "HEAD" or "OPTIONS" or "POST" or "PUT" or "PATCH"
+            ? upper : method;
+
+    /// <summary>Reads the init dictionary's headers member: a plain
+    /// object (own enumerable keys) or an array of [name, value]
+    /// pairs. A Headers-like object (a callable get that is not a
+    /// record) is outside the subset and reported as an error.</summary>
+    private (List<KeyValuePair<string, string>> Headers, string? Error) ReadFetchHeaders(IntPtr ctx, IntPtr init)
+    {
+        var list = new List<KeyValuePair<string, string>>();
+        var value = GetNamedProp(ctx, init, "headers");
+        if (value == IntPtr.Zero || JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value)) return (list, null);
+        if (!JSValueIsObject(ctx, value)) return (list, "headers (expected an object or an array of pairs)");
+        var lengthProp = GetNamedProp(ctx, value, "length");
+        if (JSValueIsNumber(ctx, lengthProp))
+        {
+            var length = (int)JSValueToNumber(ctx, lengthProp, out _);
+            for (var i = 0; i < length; i++)
+            {
+                var pair = JSObjectGetPropertyAtIndex(ctx, value, (uint)i, out _);
+                if (!JSValueIsObject(ctx, pair)) return (list, "headers (array items must be [name, value] pairs)");
+                list.Add(new(
+                    ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 0, out _)),
+                    ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 1, out _))));
+            }
+            return (list, null);
+        }
+        var getProp = GetNamedProp(ctx, value, "get");
+        if (getProp != IntPtr.Zero && JSValueIsObject(ctx, getProp) && JSObjectIsFunction(ctx, getProp))
+            return (list, "headers (a Headers-like object is not supported; use a plain object or an array of pairs)");
+        foreach (var key in CallObjectKeys(ctx, value))
+            list.Add(new(key, ToManagedString(ctx, GetNamedProp(ctx, value, key))));
+        return (list, null);
+    }
+
+    private IntPtr FetchAbort(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is FetchAbortHook hook) CompleteFetchAborted(hook.Call, hook.Signal);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private sealed class FetchAbortHook(FetchCall call, AbortSignalState signal)
+    {
+        public FetchCall Call = call;
+        public AbortSignalState Signal = signal;
+    }
+
+    /// <summary>Settles a fetch with its signal's reason, as the
+    /// Fetch Standard prescribes. The bridge request is not
+    /// cancelled on the wire in this subset; its completion arrives
+    /// later and is discarded by the Settled guard.</summary>
+    private void CompleteFetchAborted(FetchCall call, AbortSignalState signal)
+    {
+        if (call.Settled || disposed) return;
+        call.Settled = true;
+        fetchCalls.Remove(call);
+        var reason = signal.Reason != IntPtr.Zero ? signal.Reason : MakeNamedError("AbortError", "The operation was aborted");
+        CallWithOneArg(call.Reject, reason);
+        if (call.Resolve != IntPtr.Zero) JSValueUnprotect(context, call.Resolve);
+        if (call.Reject != IntPtr.Zero) JSValueUnprotect(context, call.Reject);
     }
 
     /// <summary>Reads a string property of a JS object, or null when
@@ -1389,21 +1890,6 @@ internal sealed class DomBindings : IDisposable
         var value = JSObjectGetProperty(ctx, obj, jsName, out _);
         JSStringRelease(jsName);
         return value != IntPtr.Zero && !JSValueIsUndefined(ctx, value) && !JSValueIsNull(ctx, value);
-    }
-
-    /// <summary>Names the first fetch option outside the supported
-    /// subset (cors-design.md §6), or null when the object — a
-    /// Request or an init dictionary — stays within it.</summary>
-    private string? UnsupportedFetchOption(IntPtr ctx, IntPtr options)
-    {
-        if (GetStringProp(ctx, options, "method") is { } method && !method.Equals("GET", StringComparison.OrdinalIgnoreCase))
-            return $"method '{method}' (GET only)";
-        if (HasFetchProp(ctx, options, "headers")) return "headers (no author headers)";
-        if (HasFetchProp(ctx, options, "body")) return "body (no request body)";
-        if (GetStringProp(ctx, options, "mode") is { } mode && mode != "cors") return $"mode '{mode}'";
-        if (GetStringProp(ctx, options, "credentials") is { } credentials && credentials != "same-origin") return $"credentials '{credentials}'";
-        if (HasFetchProp(ctx, options, "signal")) return "signal (AbortSignal is not wired to fetch)";
-        return null;
     }
 
     private IntPtr FetchExecutor(IntPtr ctx, HostFunction host, IntPtr[] args)
@@ -1455,7 +1941,31 @@ internal sealed class DomBindings : IDisposable
         SetProp(headers, "get", MakeHostFunction("headersGet", state));
         SetProp(response, "headers", headers);
         SetProp(response, "text", MakeHostFunction("responseText", state));
+        SetProp(response, "json", MakeHostFunction("responseJson", state));
         return response;
+    }
+
+    /// <summary>Response.json(): the body decoded as text, parsed
+    /// with the realm's own JSON.parse; a parse failure rejects the
+    /// returned promise with the parser's error.</summary>
+    private IntPtr ResponseJson(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is not ResponseState state) return JSValueMakeUndefined(ctx);
+        var text = TextDecoding.DecodeBytes(state.Result.Bytes, state.Result.CharacterSet);
+        var promiseCtor = GetGlobalProp("Promise");
+        var json = GetGlobalProp("JSON");
+        var parse = GetNamedProp(ctx, json, "parse");
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, MakeString(ctx, text));
+            var parsed = JSObjectCallAsFunction(ctx, parse, json, 1, buffer, out var ex);
+            var member = ex != IntPtr.Zero ? "reject" : "resolve";
+            var fn = GetNamedProp(ctx, promiseCtor, member);
+            Marshal.WriteIntPtr(buffer, ex != IntPtr.Zero ? ex : parsed);
+            return JSObjectCallAsFunction(ctx, fn, promiseCtor, 1, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
 
     private IntPtr ResponseText(IntPtr ctx, HostFunction host)
@@ -1632,6 +2142,8 @@ internal sealed class DomBindings : IDisposable
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ElementValues() =>
     [
         ("tagName", getTagName, null, 2),
+        ("contentDocument", getIframeRealm, null, 2),
+        ("contentWindow", getIframeRealm, null, 2),
         ("id", getId, setId, 0),
         ("src", getSrc, setSrc, 0),
         ("textContent", getTextContent, setTextContent, 0),
@@ -1673,6 +2185,8 @@ internal sealed class DomBindings : IDisposable
 
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
     [
+        ("getContext", callCanvasGetContext, 0),
+        ("toDataURL", callCanvasToDataUrl, 0),
         ("getAttribute", callGetAttribute, 0),
         ("getBBox", callGetBBox, 0),
         ("setAttribute", callSetAttribute, 0),
@@ -1710,6 +2224,20 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         return MakeString(ctx, target?.Node.Name ?? "");
+    }
+
+    /// <summary>iframe.contentDocument / contentWindow in the
+    /// pilot: the child document renders (the host loads, styles,
+    /// lays out and paints it), but its realm is not exposed —
+    /// every engine owns a separate JavaScript context group, so
+    /// no live object can cross into the parent's realm. Both
+    /// properties read as null on an iframe, undefined elsewhere.</summary>
+    private static IntPtr GetIframeRealm(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return target is not null && string.Equals(target.Node.Name, "iframe", StringComparison.OrdinalIgnoreCase)
+            ? JSValueMakeNull(ctx) : JSValueMakeUndefined(ctx);
     }
 
     private static IntPtr GetId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -3258,27 +3786,106 @@ internal sealed class DomBindings : IDisposable
         return true;
     }
 
-    // ---- Web Storage (localStorage) -------------------------------------
+    // ---- Web Storage (localStorage / sessionStorage) --------------------
     //
-    // One Storage object per document, backed by the session's
-    // WebStorage store. The area is chosen by the document's CURRENT
-    // origin at each access (the document.cookie pattern), serialized
-    // the way location.origin serializes it. A document with no
-    // http(s) origin has no area: every operation throws a
+    // One Storage object per document per store, both fronted by
+    // the same class: the object itself carries which store it
+    // belongs to (a StorageHolder), and every callback and method
+    // dispatch resolves the store from the object. localStorage's
+    // store belongs to the fetcher (shared across views, persisted
+    // by the app); sessionStorage's belongs to the view (one tab),
+    // in-memory only. The area is chosen by the document's CURRENT
+    // origin at each access (the document.cookie pattern),
+    // serialized the way location.origin serializes it. A document
+    // with no http(s) origin has no area: every operation throws a
     // SecurityError-named error (the design record in
     // docs/page-network-access.md explains the operation-level
     // throw). Named properties are the stored keys, dataset-style;
     // the API members (length, getItem, setItem, removeItem, clear,
     // key) win over a key of the same name on reads, as in browsers,
     // and the method functions are cached so their identity is
-    // stable across reads.
+    // stable across reads. Mutations raise storage events in the
+    // OTHER documents sharing the store (OnStorageMutated).
+
+    /// <summary>Which store a storage object fronts, and whether
+    /// it is the session store (for the event's storageArea and
+    /// the SecurityError wording).</summary>
+    private sealed class StorageHolder(DomBindings bindings, WebStorage store, bool isSession)
+    {
+        public DomBindings Bindings = bindings;
+        public WebStorage Store = store;
+        public bool IsSession = isSession;
+    }
+
+    private static StorageHolder? StorageHolderOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as StorageHolder;
+    }
 
     private void InstallStorage()
     {
-        if (storage is null) return;
+        if (storage is null && sessionStorage is null) return;
         storageClass = CreateStorageClass();
-        var obj = JSObjectMake(context, storageClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
-        SetGlobal("localStorage", obj);
+        if (storage is not null)
+        {
+            localStorageObject = JSObjectMake(context, storageClass, GCHandle.ToIntPtr(GCHandle.Alloc(new StorageHolder(this, storage, false))));
+            SetGlobal("localStorage", localStorageObject);
+            localStorageMutationHandler = mutation => OnStorageMutated(mutation, isSession: false);
+            storage.Mutated += localStorageMutationHandler;
+        }
+        if (sessionStorage is not null)
+        {
+            sessionStorageObject = JSObjectMake(context, storageClass, GCHandle.ToIntPtr(GCHandle.Alloc(new StorageHolder(this, sessionStorage, true))));
+            SetGlobal("sessionStorage", sessionStorageObject);
+            sessionStorageMutationHandler = mutation => OnStorageMutated(mutation, isSession: true);
+            sessionStorage.Mutated += sessionStorageMutationHandler;
+        }
+    }
+
+    /// <summary>Turns another document's storage mutation into
+    /// this window's storage event. Skipped for the document that
+    /// made the change (browsers never echo it) and for other
+    /// origins. Dispatch is synchronous with the mutation: script
+    /// execution here is pumped on one thread per view, so the
+    /// receiving context is entered on that same thread; browsers
+    /// queue the event as a task instead — the recorded
+    /// difference.</summary>
+    private void OnStorageMutated(WebStorage.StorageMutation mutation, bool isSession)
+    {
+        if (disposed || mutation.Source == this) return;
+        if (StorageOrigin(this) is not { } origin || origin != mutation.Origin) return;
+        // The event's url is the MUTATING document's, per spec —
+        // read from the source bindings when the mutator was one.
+        var url = (mutation.Source as DomBindings)?.navigation?.CurrentUrl ?? navigation?.CurrentUrl ?? "";
+        try { DispatchStorageEvent(mutation, isSession, url); }
+        catch (Exception ex) { DispatchErrors.Add($"storage event: {ex.Message}"); }
+    }
+
+    private void DispatchStorageEvent(WebStorage.StorageMutation mutation, bool isSession, string url)
+    {
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("storage", out var list) || list.Count == 0) return;
+        var state = new EventState { Type = "storage", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this };
+        var handle = GCHandle.Alloc(state);
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        SetProp(eventObject, "key", mutation.Key is { } k ? MakeString(context, k) : JSValueMakeNull(context));
+        SetProp(eventObject, "oldValue", mutation.OldValue is { } ov ? MakeString(context, ov) : JSValueMakeNull(context));
+        SetProp(eventObject, "newValue", mutation.NewValue is { } nv ? MakeString(context, nv) : JSValueMakeNull(context));
+        SetProp(eventObject, "url", MakeString(context, url));
+        SetProp(eventObject, "storageArea", isSession ? sessionStorageObject : localStorageObject);
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, eventObject);
+            var global = JSContextGetGlobalObject(context);
+            foreach (var function in list.ToArray())
+            {
+                JSObjectCallAsFunction(context, function, global, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (state.Stopped) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
     }
 
     private IntPtr CreateStorageClass()
@@ -3320,35 +3927,37 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr StorageGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var bindings = BindingsOfObject(obj);
-        if (bindings?.storage is null) return JSValueMakeUndefined(ctx);
+        var holder = StorageHolderOf(obj);
+        if (holder is null) return JSValueMakeUndefined(ctx);
+        var bindings = holder.Bindings;
         var name = FromName(propertyName);
         if (name == "length")
         {
-            if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeNamedError("SecurityError", "localStorage is not available for this document's origin."); return JSValueMakeUndefined(ctx); }
-            return JSValueMakeNumber(ctx, bindings.storage.Count(origin));
+            if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeNamedError("SecurityError", "storage is not available for this document's origin."); return JSValueMakeUndefined(ctx); }
+            return JSValueMakeNumber(ctx, holder.Store.Count(origin));
         }
         if (IsStorageMethod(name)) return bindings.StorageMethod(name);
-        if (StorageOrigin(bindings) is { } o && bindings.storage.GetItem(o, name) is { } value) return MakeString(ctx, value);
+        if (StorageOrigin(bindings) is { } o && holder.Store.GetItem(o, name) is { } value) return MakeString(ctx, value);
         return JSValueMakeUndefined(ctx);
     }
 
     private static bool StorageHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName)
     {
-        var bindings = BindingsOfObject(obj);
-        if (bindings?.storage is null) return false;
+        var holder = StorageHolderOf(obj);
+        if (holder is null) return false;
         var name = FromName(propertyName);
         if (name == "length" || IsStorageMethod(name)) return true;
-        return StorageOrigin(bindings) is { } o && bindings.storage.GetItem(o, name) is not null;
+        return StorageOrigin(holder.Bindings) is { } o && holder.Store.GetItem(o, name) is not null;
     }
 
     private static bool StorageSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var bindings = BindingsOfObject(obj);
-        if (bindings?.storage is null) return false;
-        if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeNamedError("SecurityError", "localStorage is not available for this document's origin."); return true; }
-        try { bindings.storage.SetItem(origin, FromName(propertyName), ToManagedString(ctx, value) ?? ""); }
+        var holder = StorageHolderOf(obj);
+        if (holder is null) return false;
+        var bindings = holder.Bindings;
+        if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeNamedError("SecurityError", "storage is not available for this document's origin."); return true; }
+        try { holder.Store.SetItem(origin, FromName(propertyName), ToManagedString(ctx, value) ?? "", bindings); }
         catch (WebStorageQuotaException) { exception = bindings.MakeNamedError("QuotaExceededError", "The storage quota for this origin has been exceeded."); }
         return true;
     }
@@ -3356,19 +3965,19 @@ internal sealed class DomBindings : IDisposable
     private static bool StorageDeleteProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var bindings = BindingsOfObject(obj);
-        if (bindings?.storage is null) return false;
+        var holder = StorageHolderOf(obj);
+        if (holder is null) return false;
         var name = FromName(propertyName);
         if (name == "length" || IsStorageMethod(name)) return false;
-        if (StorageOrigin(bindings) is { } origin) bindings.storage.RemoveItem(origin, name);
+        if (StorageOrigin(holder.Bindings) is { } origin) holder.Store.RemoveItem(origin, name, holder.Bindings);
         return true;
     }
 
     private static void StorageGetPropertyNames(IntPtr ctx, IntPtr obj, IntPtr propertyNames)
     {
-        var bindings = BindingsOfObject(obj);
-        if (bindings?.storage is null || StorageOrigin(bindings) is not { } origin) return;
-        foreach (var key in bindings.storage.Keys(origin))
+        var holder = StorageHolderOf(obj);
+        if (holder is null || StorageOrigin(holder.Bindings) is not { } origin) return;
+        foreach (var key in holder.Store.Keys(origin))
         {
             var jsKey = JSStringCreateWithUTF8CString(key);
             JSPropertyNameAccumulatorAddName(propertyNames, jsKey);
@@ -3376,13 +3985,17 @@ internal sealed class DomBindings : IDisposable
         }
     }
 
-    private IntPtr StorageDispatch(IntPtr ctx, string name, IntPtr[] args, out IntPtr exception)
+    private IntPtr StorageDispatch(IntPtr ctx, string name, IntPtr thisObject, IntPtr[] args, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (storage is null) return JSValueMakeUndefined(ctx);
+        // The method functions are shared between the two storage
+        // objects; the store is the one the method was called ON
+        // (an unbound call falls back to the local store).
+        var store = StorageHolderOf(thisObject)?.Store ?? storage;
+        if (store is null) return JSValueMakeUndefined(ctx);
         if (StorageOrigin(this) is not { } origin)
         {
-            exception = MakeNamedError("SecurityError", "localStorage is not available for this document's origin.");
+            exception = MakeNamedError("SecurityError", "storage is not available for this document's origin.");
             return JSValueMakeUndefined(ctx);
         }
         string? Key(int index) => args.Length > index ? ToManagedString(ctx, args[index]) : null;
@@ -3390,24 +4003,266 @@ internal sealed class DomBindings : IDisposable
         {
             case "storage.getItem":
                 if (Key(0) is not { } getKey) { exception = MakeNamedError("TypeError", "getItem requires a key argument."); return JSValueMakeUndefined(ctx); }
-                return storage.GetItem(origin, getKey) is { } value ? MakeString(ctx, value) : JSValueMakeNull(ctx);
+                return store.GetItem(origin, getKey) is { } value ? MakeString(ctx, value) : JSValueMakeNull(ctx);
             case "storage.setItem":
                 if (Key(0) is not { } setKey || Key(1) is not { } setValue) { exception = MakeNamedError("TypeError", "setItem requires key and value arguments."); return JSValueMakeUndefined(ctx); }
-                try { storage.SetItem(origin, setKey, setValue); }
+                try { store.SetItem(origin, setKey, setValue, this); }
                 catch (WebStorageQuotaException) { exception = MakeNamedError("QuotaExceededError", "The storage quota for this origin has been exceeded."); }
                 return JSValueMakeUndefined(ctx);
             case "storage.removeItem":
-                if (Key(0) is { } removeKey) storage.RemoveItem(origin, removeKey);
+                if (Key(0) is { } removeKey) store.RemoveItem(origin, removeKey, this);
                 return JSValueMakeUndefined(ctx);
             case "storage.clear":
-                storage.Clear(origin);
+                store.Clear(origin, this);
                 return JSValueMakeUndefined(ctx);
             case "storage.key":
                 if (args.Length == 0) { exception = MakeNamedError("TypeError", "key requires an index argument."); return JSValueMakeUndefined(ctx); }
                 var index = (int)JSValueToNumber(ctx, args[0], out _);
-                return storage.Key(origin, index) is { } keyName ? MakeString(ctx, keyName) : JSValueMakeNull(ctx);
+                return store.Key(origin, index) is { } keyName ? MakeString(ctx, keyName) : JSValueMakeNull(ctx);
             default: return JSValueMakeUndefined(ctx);
         }
+    }
+
+    // ---- Canvas 2D (pilot slice, P7) --------------------------------
+    //
+    // The bindings own the 2D context's state (current path, parsed
+    // styles) and forward drawing commands to the host's canvas
+    // bridge, which owns the backing bitmap in the rendering layer
+    // (the scripting core names no raster types). A store is
+    // created at the first getContext or toDataURL, sized from the
+    // element's width/height attributes — the size is fixed at
+    // creation in this slice; later attribute changes do not
+    // resize it. The host caps backing stores (4096px per side);
+    // past the cap the bridge refuses and getContext returns null.
+    // The 2D surface: fillRect, strokeRect, clearRect,
+    // beginPath/moveTo/lineTo/closePath, fill, stroke, and the
+    // fillStyle/strokeStyle/lineWidth properties (host accessors
+    // over the state's parsed values; an unparseable color
+    // assignment is ignored, as in browsers).
+
+    private sealed class CanvasState
+    {
+        public required BrowserDocument.Node Node;
+        public List<CanvasPathOp> PathOps = [];
+        public CanvasColor FillColor = new(0, 0, 0, 255);
+        public CanvasColor StrokeColor = new(0, 0, 0, 255);
+        public string FillStyleText = "#000000";
+        public string StrokeStyleText = "#000000";
+        public double LineWidth = 1;
+        public IntPtr ContextObject;
+    }
+
+    private sealed class CanvasStyleHook(CanvasState state, string property)
+    {
+        public CanvasState State = state;
+        public string Property = property;
+    }
+
+    private CanvasState? GetOrCreateCanvasState(BrowserDocument.Node node)
+    {
+        if (canvas is null) return null;
+        if (canvasStates.TryGetValue(node.Id, out var existing)) return existing;
+        var width = 300;
+        var height = 150;
+        if (node.GetAttribute("width") is { } w && int.TryParse(w, out var wv) && wv > 0) width = wv;
+        if (node.GetAttribute("height") is { } h && int.TryParse(h, out var hv) && hv > 0) height = hv;
+        if (!canvas.EnsureStore(node.Id, width, height)) return null;
+        var state = new CanvasState { Node = node };
+        canvasStates[node.Id] = state;
+        return state;
+    }
+
+    private static IntPtr CallCanvasGetContext(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !string.Equals(target.Node.Name, "canvas", StringComparison.OrdinalIgnoreCase)) return JSValueMakeUndefined(ctx);
+        var kind = count >= 1 ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
+        if (!string.Equals(kind, "2d", StringComparison.Ordinal)) return JSValueMakeNull(ctx);
+        var state = target.Bindings.GetOrCreateCanvasState(target.Node);
+        if (state is null) return JSValueMakeNull(ctx);
+        return state.ContextObject != IntPtr.Zero ? state.ContextObject : state.ContextObject = target.Bindings.BuildCanvasContext(state);
+    }
+
+    private static IntPtr CallCanvasToDataUrl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !string.Equals(target.Node.Name, "canvas", StringComparison.OrdinalIgnoreCase)) return JSValueMakeUndefined(ctx);
+        var state = target.Bindings.GetOrCreateCanvasState(target.Node);
+        if (state is null || target.Bindings.canvas is not { } bridge) return JSValueMakeUndefined(ctx);
+        return bridge.ToPng(target.Node.Id) is { } png
+            ? MakeString(ctx, "data:image/png;base64," + Convert.ToBase64String(png))
+            : JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr BuildCanvasContext(CanvasState state)
+    {
+        var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        JSValueProtect(context, obj);
+        SetProp(obj, "canvas", WrapNode(state.Node));
+        SetProp(obj, "fillRect", MakeHostFunction("canvasFillRect", state));
+        SetProp(obj, "strokeRect", MakeHostFunction("canvasStrokeRect", state));
+        SetProp(obj, "clearRect", MakeHostFunction("canvasClearRect", state));
+        SetProp(obj, "beginPath", MakeHostFunction("canvasBeginPath", state));
+        SetProp(obj, "moveTo", MakeHostFunction("canvasMoveTo", state));
+        SetProp(obj, "lineTo", MakeHostFunction("canvasLineTo", state));
+        SetProp(obj, "closePath", MakeHostFunction("canvasClosePath", state));
+        SetProp(obj, "fill", MakeHostFunction("canvasFill", state));
+        SetProp(obj, "stroke", MakeHostFunction("canvasStroke", state));
+        InstallCanvasStyleAccessor(obj, state, "fillStyle");
+        InstallCanvasStyleAccessor(obj, state, "strokeStyle");
+        InstallCanvasStyleAccessor(obj, state, "lineWidth");
+        return obj;
+    }
+
+    private void InstallCanvasStyleAccessor(IntPtr obj, CanvasState state, string property)
+    {
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "get", MakeHostFunction("canvasStyleGet", new CanvasStyleHook(state, property)));
+        SetProp(descriptor, "set", MakeHostFunction("canvasStyleSet", new CanvasStyleHook(state, property)));
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
+        var objectCtor = GetGlobalProp("Object");
+        var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(args, 0, obj);
+            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, property));
+            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+            JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private static double CanvasNum(IntPtr ctx, IntPtr[] args, int index) =>
+        args.Length > index ? JSValueToNumber(ctx, args[index], out _) : 0;
+
+    private IntPtr CanvasRect(IntPtr ctx, HostFunction host, IntPtr[] args, bool stroke)
+    {
+        if (host.State is not CanvasState s || canvas is null) return JSValueMakeUndefined(ctx);
+        var x = CanvasNum(ctx, args, 0); var y = CanvasNum(ctx, args, 1);
+        var w = CanvasNum(ctx, args, 2); var h = CanvasNum(ctx, args, 3);
+        if (stroke) canvas.StrokeRect(s.Node.Id, x, y, w, h, s.StrokeColor, s.LineWidth);
+        else canvas.FillRect(s.Node.Id, x, y, w, h, s.FillColor);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CanvasClearRect(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not CanvasState s || canvas is null) return JSValueMakeUndefined(ctx);
+        canvas.ClearRect(s.Node.Id, CanvasNum(ctx, args, 0), CanvasNum(ctx, args, 1), CanvasNum(ctx, args, 2), CanvasNum(ctx, args, 3));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CanvasBeginPath(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is CanvasState s) s.PathOps.Clear();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CanvasPathTo(IntPtr ctx, HostFunction host, IntPtr[] args, bool move)
+    {
+        if (host.State is not CanvasState s) return JSValueMakeUndefined(ctx);
+        s.PathOps.Add(new(move ? 'M' : 'L', CanvasNum(ctx, args, 0), CanvasNum(ctx, args, 1)));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CanvasClosePath(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is CanvasState s) s.PathOps.Add(new('Z', 0, 0));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CanvasPathPaint(IntPtr ctx, HostFunction host, bool stroke)
+    {
+        if (host.State is not CanvasState s || canvas is null) return JSValueMakeUndefined(ctx);
+        if (stroke) canvas.StrokePath(s.Node.Id, s.PathOps, s.StrokeColor, s.LineWidth);
+        else canvas.FillPath(s.Node.Id, s.PathOps, s.FillColor);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CanvasStyleGet(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is not CanvasStyleHook hook) return JSValueMakeUndefined(ctx);
+        return hook.Property switch
+        {
+            "lineWidth" => JSValueMakeNumber(ctx, hook.State.LineWidth),
+            "strokeStyle" => MakeString(ctx, hook.State.StrokeStyleText),
+            _ => MakeString(ctx, hook.State.FillStyleText),
+        };
+    }
+
+    private IntPtr CanvasStyleSet(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not CanvasStyleHook hook || args.Length == 0) return JSValueMakeUndefined(ctx);
+        switch (hook.Property)
+        {
+            case "lineWidth":
+                var w = JSValueToNumber(ctx, args[0], out _);
+                if (w > 0 && double.IsFinite(w)) hook.State.LineWidth = w;
+                break;
+            case "strokeStyle":
+                if (ToManagedString(ctx, args[0]) is { } ss && ParseCanvasColor(ss) is { } sc) { hook.State.StrokeColor = sc; hook.State.StrokeStyleText = ss; }
+                break;
+            default:
+                if (ToManagedString(ctx, args[0]) is { } fs && ParseCanvasColor(fs) is { } fc) { hook.State.FillColor = fc; hook.State.FillStyleText = fs; }
+                break;
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>The pilot's color grammar: #rgb / #rrggbb /
+    /// #rrggbbaa, rgb()/rgba() with integer channels, and the
+    /// common named colors. Anything else returns null and the
+    /// assignment is ignored.</summary>
+    private static CanvasColor? ParseCanvasColor(string text)
+    {
+        var t = text.Trim().ToLowerInvariant();
+        if (t.StartsWith('#'))
+        {
+            var hex = t[1..];
+            static int Pair(string s, int i) => Convert.ToInt32(s.Substring(i, 2), 16);
+            try
+            {
+                return hex.Length switch
+                {
+                    3 => new CanvasColor((byte)(Convert.ToInt32(hex[0].ToString(), 16) * 17), (byte)(Convert.ToInt32(hex[1].ToString(), 16) * 17), (byte)(Convert.ToInt32(hex[2].ToString(), 16) * 17), 255),
+                    6 => new CanvasColor((byte)Pair(hex, 0), (byte)Pair(hex, 2), (byte)Pair(hex, 4), 255),
+                    8 => new CanvasColor((byte)Pair(hex, 0), (byte)Pair(hex, 2), (byte)Pair(hex, 4), (byte)Pair(hex, 6)),
+                    _ => null,
+                };
+            }
+            catch { return null; }
+        }
+        if (t.StartsWith("rgb"))
+        {
+            var inner = t[(t.IndexOf('(') + 1)..t.LastIndexOf(')')];
+            var parts = inner.Split([',', '/'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 3 && int.TryParse(parts[0], out var r) && int.TryParse(parts[1], out var g) && int.TryParse(parts[2], out var b))
+            {
+                byte Clamp(int v) => (byte)Math.Clamp(v, 0, 255);
+                var a = parts.Length >= 4 && double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var av) ? (byte)Math.Clamp(av * 255, 0, 255) : (byte)255;
+                return new CanvasColor(Clamp(r), Clamp(g), Clamp(b), a);
+            }
+            return null;
+        }
+        return t switch
+        {
+            "black" => new CanvasColor(0, 0, 0, 255), "white" => new CanvasColor(255, 255, 255, 255),
+            "red" => new CanvasColor(255, 0, 0, 255), "green" => new CanvasColor(0, 128, 0, 255),
+            "blue" => new CanvasColor(0, 0, 255, 255), "yellow" => new CanvasColor(255, 255, 0, 255),
+            "gray" or "grey" => new CanvasColor(128, 128, 128, 255), "silver" => new CanvasColor(192, 192, 192, 255),
+            "maroon" => new CanvasColor(128, 0, 0, 255), "olive" => new CanvasColor(128, 128, 0, 255),
+            "lime" => new CanvasColor(0, 255, 0, 255), "aqua" => new CanvasColor(0, 255, 255, 255),
+            "teal" => new CanvasColor(0, 128, 128, 255), "navy" => new CanvasColor(0, 0, 128, 255),
+            "fuchsia" => new CanvasColor(255, 0, 255, 255), "purple" => new CanvasColor(128, 0, 128, 255),
+            "orange" => new CanvasColor(255, 165, 0, 255), "pink" => new CanvasColor(255, 192, 203, 255),
+            "brown" => new CanvasColor(165, 42, 42, 255), "cyan" => new CanvasColor(0, 255, 255, 255),
+            "magenta" => new CanvasColor(255, 0, 255, 255), "transparent" => new CanvasColor(0, 0, 0, 0),
+            _ => null,
+        };
     }
 
     // label.control: the label's labeled control (null on non-label
@@ -3747,6 +4602,13 @@ internal sealed class DomBindings : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        if (storage is not null && localStorageMutationHandler is not null) storage.Mutated -= localStorageMutationHandler;
+        if (sessionStorage is not null && sessionStorageMutationHandler is not null) sessionStorage.Mutated -= sessionStorageMutationHandler;
+        foreach (var state in canvasStates.Values)
+        {
+            if (state.ContextObject != IntPtr.Zero) JSValueUnprotect(context, state.ContextObject);
+        }
+        canvasStates.Clear();
         foreach (var obj in wrappers.Values) JSValueUnprotect(context, obj);
         wrappers.Clear();
         foreach (var obj in classLists.Values) JSValueUnprotect(context, obj);
@@ -3760,6 +4622,9 @@ internal sealed class DomBindings : IDisposable
         constructorBindings.Remove(urlCtorObject);
         constructorBindings.Remove(urlParamsCtorObject);
         constructorBindings.Remove(imageCtorObject);
+        constructorBindings.Remove(mutationObserverCtorObject);
+        constructorBindings.Remove(abortControllerCtorObject);
+        constructorBindings.Remove(abortSignalCtorObject);
         foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var fn in list) JSValueUnprotect(context, fn);
         listeners.Clear();
         foreach (var id in timerCallbacks.Keys.ToArray()) { scheduler.Cancel(id); ReleaseTimerCallback(id); }
@@ -3774,6 +4639,13 @@ internal sealed class DomBindings : IDisposable
             foreach (var (callback, _) in state.Listeners) JSValueUnprotect(context, callback);
         }
         abortSignals.Clear();
+        document.Mutated -= OnDocumentMutated;
+        foreach (var state in mutationObservers)
+        {
+            if (state.Wrapper != IntPtr.Zero) JSValueUnprotect(context, state.Wrapper);
+            if (state.Callback != IntPtr.Zero) JSValueUnprotect(context, state.Callback);
+        }
+        mutationObservers.Clear();
         foreach (var call in fetchCalls)
         {
             if (call.Resolve != IntPtr.Zero) JSValueUnprotect(context, call.Resolve);
@@ -3787,6 +4659,7 @@ internal sealed class DomBindings : IDisposable
         if (navigatorClass != IntPtr.Zero) JSClassRelease(navigatorClass);
         if (classListClass != IntPtr.Zero) JSClassRelease(classListClass);
         if (eventClass != IntPtr.Zero) JSClassRelease(eventClass);
+        if (mutationObserverClass != IntPtr.Zero) JSClassRelease(mutationObserverClass);
         if (abortControllerClass != IntPtr.Zero) JSClassRelease(abortControllerClass);
         if (abortSignalClass != IntPtr.Zero) JSClassRelease(abortSignalClass);
         if (locationClass != IntPtr.Zero) JSClassRelease(locationClass);

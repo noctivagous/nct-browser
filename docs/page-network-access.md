@@ -297,3 +297,48 @@ all. Unsupported fetch options reject rather than being ignored.
 Not claimed: preflight (the binding can only issue simple
 requests), credentials modes beyond the conservative default, or
 Fetch conformance generally.
+
+## Update (2026-12-02): script-initiated navigation is gated; SameSite enforced; proxy audit
+
+Three P1 closures. (1) SCRIPT-INITIATED NAVIGATION: the location
+bridge no longer rides the exempt navigation transport. It runs
+the one navigation pipeline over the checked transport, with a
+navigation policy check (capability + scheme; deliberately no
+mixed-content rule — an https page may navigate to an http
+target even though it may not load one) composed with the
+private-network gate keyed on the NAVIGATING page. A public
+page's script cannot navigate the browser to a non-public
+target: the hop is denied before any request is sent and the
+page stays (Checks section 66). User-initiated navigation keeps
+the plain transport and its exemption by design.
+
+(2) COOKIES / SAMESITE: the checked handlers now run with
+handler-managed cookies OFF. The fetch loops compose the Cookie
+header and store Set-Cookie values manually through CookieJar,
+per hop, with the initiator and request kind known (subresource
+vs top-level; form submissions count as top-level). SameSite is
+enforced on the schemeful site (scheme + registrable domain;
+last-two-labels heuristic, no public-suffix list): Strict never
+crosses sites; Lax — and the Lax default for cookies without a
+SameSite attribute — crosses only on top-level GET/HEAD;
+SameSite=None requires Secure and is rejected at storage
+without it (Checks section 67). Residuals: the navigation
+client still stores cookies through its handler (not
+storage-screened, SameSite attribute unrecorded → such cookies
+read as Lax-default when later sent checked); no cookie
+persistence; script fetch's cross-origin hops remain
+credentials-omitted regardless of SameSite (the CORS
+credentials slice is P3).
+
+(3) PROXY / DNS AUDIT: neither handler configures a proxy
+explicitly, so the platform default proxy applies when the
+environment provides one. For gated traffic the gate classifies
+by LOCAL resolution; when a proxy is configured the connection
+goes to the proxy (which resolves the origin itself), the
+pinned-address connect does not apply (the ConnectCallback's
+host guard falls through), and the local classification can
+differ from the proxy's resolution. The denial direction fails
+closed (a locally-private classification is denied even behind
+a proxy); the allowance direction cannot be verified locally
+and is recorded here as the proxy residual. Without a proxy,
+pinning closes DNS rebinding by construction (section 33).

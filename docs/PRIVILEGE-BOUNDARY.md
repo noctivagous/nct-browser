@@ -17,14 +17,17 @@ Stylesheet, image, external-script and form URLs must be HTTP(S), and HTTPS page
 reject HTTP URLs at every redirect hop. The checked transport disables automatic
 redirects and limits the chain to 20; custom transports must implement the
 checked contract or fail closed. The grant itself does not restrict
-destinations. Script-facing fetch() is additionally restricted to the
-page's origin (the same-origin subset of 2026-12-01); other resource
-types have no origin restriction. Checked-transport request types
-(subresources, forms, script fetch) DO now have a private-network
-restriction — a public page may not address local/private targets
-(docs/private-network-access-plan.md, implemented); top-level
-navigation is exempt, which leaves script-initiated navigation as
-a recorded gap in that plan.
+destinations. Script-facing fetch() follows the CORS slice of
+docs/cors-design.md (implemented 2026-12-01, replacing that day's
+same-origin-only subset): cross-origin reads need the response's
+grant, and cross-origin hops carry no credentials. Checked-transport
+request types (subresources, forms, script fetch) have a
+private-network restriction — a public page may not address
+local/private targets (docs/private-network-access-plan.md,
+implemented). Top-level navigation: USER-initiated navigation is
+exempt by design; SCRIPT-initiated navigation is gated since
+2026-12-02 (the location bridge rides the checked transport with
+the gate keyed on the navigating page; Checks section 66).
 A final URI is not itself a complete web origin (opaque and inherited
 origins require explicit rules). Policy must check the context's lifetime,
 derive the correct origin, and apply permissions and request-specific web
@@ -69,12 +72,17 @@ power without any gate at all.
 
 ### 3. What web content can already do
 
-- **With the page network grant, request anything the process can reach.** Page
-  subresources and form submissions have no origin policy and no
-  intranet/SSRF restriction; they do pass the per-hop scheme,
-  mixed-content and redirect-limit checks in the checked transport.
-  Script fetch() is same-origin only (docs/page-network-access.md).
-  Shell navigations are separate.
+- **With the page network grant, request anything the process can reach
+  on the public network.** Page subresources and form submissions have
+  no origin policy, but they DO have the private-network restriction
+  (a public page may not address local/private targets, per hop,
+  pinned) and pass the per-hop scheme, mixed-content and
+  redirect-limit checks in the checked transport. Script fetch()
+  follows CORS (docs/page-network-access.md). Shell (user-initiated)
+  navigations are separate and exempt from the address gate by
+  design; script-initiated navigations are gated (section 66).
+  Cookies on the checked transport are SameSite-enforced since
+  2026-12-02 (Checks section 67).
 - **Run native code paths in-process.** JavaScriptCore executes page
   scripts inside the shell process; lexbor parses page HTML in-process;
   SkiaSharp/HarfBuzz decode page images, fonts and text in-process. A bug
@@ -147,7 +155,10 @@ power without any gate at all.
    reported as diagnostics when hit. Script run time needs an engine
    interrupt (JavaScriptCore's watchdog/terminated-execution hooks) —
    noted as the one limit that needs native work, not just bookkeeping.
-6. **Isolation later, shaped now.** A future content process would own
+6. **Isolation later, shaped now.** (The full design now lives in
+   docs/process-isolation-design.md, 2026-12-02: shell/renderer
+   split, IPC authority, lifetime, crash behavior and limits —
+   design only, nothing implemented.) A future content process would own
    exactly a PageContext's contents — document, resources, JS engine,
    snapshot — and the shell would keep navigation UI, history and the
    debug surfaces. No current API crosses that line except through the

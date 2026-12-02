@@ -1559,8 +1559,8 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
             "cors: cross-origin requests never carry cookies — the cross-origin Set-Cookie was not stored either");
         Check(starRequests.All(r => r.Origin == aOrigin), "cors: cross-origin requests carry the serialized Origin header");
         Check(corsA.Requests.Any(r => r.Path == "/data" && r.Origin is null), "cors: same-origin requests carry no Origin header in this slice");
-        Check(await CResult("post") == "err:TypeError", "cors: a non-GET fetch option rejects instead of being silently ignored (fail closed)");
-        Check(await CResult("hdr") == "err:TypeError", "cors: author headers in fetch options reject (fail closed)");
+        Check(await CResult("post") == "resolved", "cors: a same-origin POST fetch now executes (P3 — the earlier fail-closed rejection is superseded)");
+        Check(await CResult("hdr") == "resolved", "cors: a same-origin fetch with author headers now executes (P3)");
         Console.WriteLine("Browser CORS checks passed");
     }
     else Console.WriteLine("Browser CORS integration skipped (JavaScriptCore unavailable)");
@@ -3197,6 +3197,581 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - SVG-image checks not run");
 
+// ---- 66. Script-initiated navigation and the private-network
+// gate (P1). The location bridge now runs the navigation pipeline
+// over the checked transport with the gate keyed on the navigating
+// page: a public page's script cannot navigate the browser to a
+// non-public target (denied before any request is sent; the page
+// stays), while a loopback page's script navigates to a loopback
+// target normally. User-initiated navigation keeps the plain
+// transport and its exemption. The gate's resolver is the view's
+// test seam, so no real DNS is consulted.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var navServer = new MiniHttpServer(path => path switch
+    {
+        "/start" => (200, "Content-Type: text/html", "<html><body><script>location.href = \"/landed\";</script>start</body></html>"),
+        "/landed" => (200, "Content-Type: text/html", "<html><body>landed</body></html>"),
+        _ => (200, "Content-Type: text/html", "<html><body>other</body></html>"),
+    });
+    Task<IPAddress[]> NavResolve(string host, CancellationToken ct) =>
+        Task.FromResult<IPAddress[]>(IPAddress.TryParse(host, out var literal) ? [literal]
+            : [IPAddress.Parse("93.184.216.34")]);
+
+    // Denied: public page, script aims at a loopback target.
+    var deniedFetcher = new ScriptNavFetcher($"http://127.0.0.1:{navServer.Port}/secret");
+    using var deniedNavView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), deniedFetcher), deniedFetcher, networkGrant);
+    deniedNavView.SetAddressResolverOverride(NavResolve);
+    await deniedNavView.NavigateAsync(new Uri("http://pub.test/"));
+    await deniedNavView.RunScriptsAsync();
+    var deniedDeadline = DateTime.UtcNow.AddSeconds(3);
+    while (DateTime.UtcNow < deniedDeadline) await Task.Delay(100);
+    Check(navServer.Requests.Count == 0,
+        "script-nav gate: a public page's script navigation to a loopback target sent no request");
+    Check(deniedNavView.CurrentUri?.Host == "pub.test",
+        "script-nav gate: the denied navigation leaves the public page in place");
+
+    // Allowed: loopback page, script navigates within the loopback origin.
+    var realFetcher = new PageFetcher();
+    using var allowedNavView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), realFetcher), realFetcher, networkGrant);
+    allowedNavView.SetAddressResolverOverride(NavResolve);
+    await allowedNavView.NavigateAsync(new Uri($"http://127.0.0.1:{navServer.Port}/start"));
+    await allowedNavView.RunScriptsAsync();
+    var landedDeadline = DateTime.UtcNow.AddSeconds(5);
+    while (DateTime.UtcNow < landedDeadline && allowedNavView.CurrentUri?.AbsolutePath != "/landed")
+        await Task.Delay(100);
+    Check(allowedNavView.CurrentUri?.AbsolutePath == "/landed",
+        "script-nav gate: a loopback page's script navigation to a loopback target completes");
+    Check(navServer.Requests.Any(r => r.Path == "/landed"),
+        "script-nav gate: the allowed navigation's request reached the server");
+    Console.WriteLine("Browser script-navigation gate checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - script-navigation gate checks not run");
+
+// ---- 67. Cookie SameSite on the checked transport (P1). The
+// checked handlers now run with handler cookies OFF; the fetch
+// loops compose the Cookie header and store Set-Cookie manually
+// through CookieJar, which enforces SameSite against the
+// initiator's schemeful site: Strict never crosses sites, Lax
+// (and the Lax default for attribute-less cookies) crosses only
+// on top-level safe-method requests, None requires Secure and is
+// storage-rejected without it. Jar level first (including the
+// read-back that the container preserves the parsed SameSite
+// value the filter relies on), then the real transport between
+// two loopback sites (127.0.0.1 vs localhost: different sites).
+{
+    var jar = new CookieJar();
+    var shop = new Uri("https://shop.example.com/");
+    jar.SetCheckedCookies(shop, "strict=1; SameSite=Strict; Domain=example.com");
+    jar.SetCheckedCookies(shop, "lax=1; SameSite=Lax; Domain=example.com");
+    jar.SetCheckedCookies(shop, "plain=1; Domain=example.com");
+    jar.SetCheckedCookies(shop, "noneok=1; SameSite=None; Secure; Domain=example.com");
+    jar.SetCheckedCookies(shop, "nonebad=1; SameSite=None; Domain=example.com");
+    var stored = jar.Container.GetCookies(shop).Cast<Cookie>().ToList();
+    Check(stored.Any(c => c.Name == "strict" && jar.SameSiteOf(c) == CookieSameSite.Strict),
+        "samesite: the jar records the SameSite=Strict mode at storage");
+    Check(stored.Any(c => c.Name == "lax" && jar.SameSiteOf(c) == CookieSameSite.Lax),
+        "samesite: the jar records the SameSite=Lax mode at storage");
+    Check(!stored.Any(c => c.Name == "nonebad"),
+        "samesite: SameSite=None without Secure is rejected at storage");
+
+    // SameSite bites on requests TO the cookie's own domain from a
+    // cross-site initiator (the domain match is the container's;
+    // the site match is the filter's).
+    var crossTarget = new Uri("https://shop.example.com/track");
+    var crossInitiator = new Uri("https://news.other.com/article");
+    var sub = jar.GetCheckedCookieHeader(crossTarget, crossInitiator, CookieJar.RequestKind.Subresource, "GET");
+    Check(sub.Contains("noneok=1") && !sub.Contains("strict=1") && !sub.Contains("lax=1") && !sub.Contains("plain=1"),
+        "samesite: a cross-site subresource request carries only the None+Secure cookie");
+    var topGet = jar.GetCheckedCookieHeader(crossTarget, crossInitiator, CookieJar.RequestKind.TopLevel, "GET");
+    Check(topGet.Contains("lax=1") && topGet.Contains("plain=1") && topGet.Contains("noneok=1") && !topGet.Contains("strict=1"),
+        "samesite: a cross-site top-level GET carries Lax, Lax-default and None cookies, not Strict");
+    var topPost = jar.GetCheckedCookieHeader(crossTarget, crossInitiator, CookieJar.RequestKind.TopLevel, "POST");
+    Check(topPost.Contains("noneok=1") && !topPost.Contains("lax=1") && !topPost.Contains("plain=1"),
+        "samesite: a cross-site top-level POST carries no Lax cookies");
+    var sameSite = jar.GetCheckedCookieHeader(new Uri("https://cdn.example.com/x"), new Uri("https://blog.example.com/"), CookieJar.RequestKind.Subresource, "GET");
+    Check(sameSite.Contains("strict=1") && sameSite.Contains("lax=1") && sameSite.Contains("plain=1") && sameSite.Contains("noneok=1"),
+        "samesite: a same-site (cross-origin) subresource request carries every cookie");
+    Check(CookieJar.SiteOf(new Uri("https://a.b.example.com/")) == "https://example.com"
+        && CookieJar.SiteOf(new Uri("http://a.b.example.com/")) != CookieJar.SiteOf(new Uri("https://a.b.example.com/"))
+        && CookieJar.SiteOf(new Uri("http://127.0.0.1:9000/")) == "http://127.0.0.1",
+        "samesite: sites are schemeful, collapse subdomains, and treat an IP literal as its own site");
+
+    using var cookieServer = new MiniHttpServer(path => path switch
+    {
+        "/set-strict" => (200, "Content-Type: text/plain\r\nSet-Cookie: tstrict=1; SameSite=Strict", "ok"),
+        "/set-lax" => (200, "Content-Type: text/plain\r\nSet-Cookie: tlax=1; SameSite=Lax", "ok"),
+        _ => (200, "Content-Type: text/plain", "ok"),
+    });
+    // The cookies live on the localhost domain; the requests go to
+    // that same domain (so the container matches them) from an
+    // initiator on 127.0.0.1 — a different SITE, so SameSite is
+    // what decides, not domain matching.
+    var cookieFetcher = new PageFetcher();
+    var loopPage = new Uri($"http://127.0.0.1:{cookieServer.Port}/page");
+    await cookieFetcher.FetchCheckedAsync(new Uri($"http://localhost:{cookieServer.Port}/set-strict"), _ => { });
+    await cookieFetcher.FetchCheckedAsync(new Uri($"http://localhost:{cookieServer.Port}/set-lax"), _ => { });
+    await cookieFetcher.FetchCheckedAsync(new Uri($"http://localhost:{cookieServer.Port}/echo"), _ => { },
+        cookieInitiator: loopPage, cookieKind: CookieJar.RequestKind.Subresource);
+    var echoSub = cookieServer.Requests[^1].Cookie ?? "";
+    Check(!echoSub.Contains("tstrict=1") && !echoSub.Contains("tlax=1"),
+        "samesite: the real transport sends neither Strict nor Lax cookies on a cross-site subresource request");
+    await cookieFetcher.FetchCheckedAsync(new Uri($"http://localhost:{cookieServer.Port}/echo2"), _ => { },
+        cookieInitiator: loopPage, cookieKind: CookieJar.RequestKind.TopLevel);
+    var echoTop = cookieServer.Requests[^1].Cookie ?? "";
+    Check(echoTop.Contains("tlax=1") && !echoTop.Contains("tstrict=1"),
+        "samesite: the real transport sends the Lax cookie (not Strict) on a cross-site top-level GET");
+    Console.WriteLine("Browser SameSite cookie checks passed");
+}
+
+// ---- 68. window.location assignment (P2's first reduced issue,
+// found by section 66's fixtures): location is an accessor on the
+// global object, not a plain value — assigning to it navigates,
+// reading it returns the one Location object, and the descriptor
+// has the [LegacyUnforgeable] shape (enumerable, not
+// configurable).
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var locView = new BrowserPageView(new BrowserSession(new FakeParser(), new NavStubFetcher()), pageCapabilities: networkGrant);
+    await locView.NavigateAsync(new Uri("https://nav.test/start"));
+    Check((bool?)locView.Evaluate("Object.getOwnPropertyDescriptor(window, 'location').configurable === false && typeof Object.getOwnPropertyDescriptor(window, 'location').set === 'function'") == true,
+        "location-set: window.location is a non-configurable accessor with a setter");
+    Check((bool?)locView.Evaluate("location === window.location && location.href === 'https://nav.test/start'") == true,
+        "location-set: reading location still returns the Location object for the current page");
+    locView.Evaluate("location = 'https://nav.test/two'");
+    for (int i = 0; i < 40 && locView.CurrentUri?.ToString() != "https://nav.test/two"; i++) await Task.Delay(10);
+    Check(locView.CurrentUri?.ToString() == "https://nav.test/two",
+        "location-set: assigning a URL string to window.location navigates");
+    Console.WriteLine("Browser window.location assignment checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - window.location assignment checks not run");
+
+// ---- 69. MutationObserver (P2): records captured from the
+// facade's mutation hook at mutation time, delivered batched at
+// the microtask checkpoint. Each Evaluate is its own script task
+// and JSC drains the job queue when the stack empties, so a
+// delivery queued by one Evaluate has run before the next reads
+// the log — the assertions are deterministic.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var moView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new MutationFetcher()), pageCapabilities: networkGrant);
+    await moView.NavigateAsync(new Uri("https://mo.test/"));
+    Check((bool?)moView.Evaluate("new MutationObserver(() => {}) instanceof MutationObserver") == true,
+        "mutation: the constructor builds real MutationObserver instances");
+    Check((bool?)moView.Evaluate("window.location === location && window.location.pathname === '/' && document.location.href === 'https://mo.test/' && typeof window.location.pathname.indexOf === 'function'") == true,
+        "mutation: window.location and document.location read live values on a real-HTML page (the live Slashdot script-25 shape)");
+    Check((bool?)moView.Evaluate("new AbortController() instanceof AbortController && new AbortSignal() instanceof AbortSignal && AbortSignal.abort() instanceof AbortSignal") == true,
+        "mutation: AbortController/AbortSignal constructors also satisfy instanceof (the section-64 follow-on, closed with the same conversion)");
+    moView.Evaluate("window.__log = []; window.__calls = 0; window.__root = document.getElementById('root');" +
+        "window.__obs = new MutationObserver(rs => { window.__calls++; for (const r of rs) window.__log.push(r); });" +
+        "__obs.observe(__root, { childList: true });" +
+        "var s = document.createElement('span'); s.id = 'c'; __root.appendChild(s);");
+    Check((double?)moView.Evaluate("__calls") == 1 && (double?)moView.Evaluate("__log.length") == 1,
+        "mutation: one append delivers one callback with one record at the checkpoint");
+    Check((bool?)moView.Evaluate("__log[0].type === 'childList' && __log[0].target === __root && __log[0].addedNodes.length === 1 && __log[0].addedNodes[0].id === 'c' && __log[0].removedNodes.length === 0 && __log[0].previousSibling.id === 'b' && __log[0].nextSibling === null") == true,
+        "mutation: the childList record carries target, added node and exact siblings");
+    moView.Evaluate("__log = []; __calls = 0; var d = document.createElement('i'); __root.appendChild(d); var e = document.createElement('i'); __root.appendChild(e);");
+    Check((double?)moView.Evaluate("__calls") == 1 && (double?)moView.Evaluate("__log.length") == 2,
+        "mutation: two mutations in one task batch into one callback with two records");
+    moView.Evaluate("__log = []; __root.removeChild(document.getElementById('a'));");
+    Check((bool?)moView.Evaluate("__log.length === 1 && __log[0].removedNodes.length === 1 && __log[0].removedNodes[0].id === 'a' && __log[0].nextSibling.id === 'b' && __log[0].previousSibling === null") == true,
+        "mutation: a removal record carries the removed node and its former siblings");
+    moView.Evaluate("__obs.disconnect(); __log = []; __calls = 0;" +
+        "window.__aobs = new MutationObserver(rs => { for (const r of rs) __log.push(r); });" +
+        "var b = document.getElementById('b'); __aobs.observe(b, { attributes: true, attributeOldValue: true });" +
+        "b.setAttribute('class', 'x');");
+    Check((bool?)moView.Evaluate("__log.length === 1 && __log[0].type === 'attributes' && __log[0].attributeName === 'class' && __log[0].oldValue === null") == true,
+        "mutation: an attribute record names the attribute, oldValue null for a new attribute");
+    moView.Evaluate("__log = []; document.getElementById('b').setAttribute('class', 'y');");
+    Check((bool?)moView.Evaluate("__log.length === 1 && __log[0].oldValue === 'x'") == true,
+        "mutation: attributeOldValue reports the previous value");
+    moView.Evaluate("__aobs.disconnect(); __log = [];" +
+        "window.__fobs = new MutationObserver(rs => { for (const r of rs) __log.push(r); });" +
+        "var bb = document.getElementById('b'); __fobs.observe(bb, { attributeFilter: ['id'] });" +
+        "bb.setAttribute('class', 'z'); bb.setAttribute('id', 'b2');");
+    Check((bool?)moView.Evaluate("__log.length === 1 && __log[0].attributeName === 'id'") == true,
+        "mutation: attributeFilter suppresses unlisted attributes and passes listed ones");
+    moView.Evaluate("__fobs.disconnect(); __log = [];" +
+        "window.__tobs = new MutationObserver(rs => { for (const r of rs) __log.push(r); });" +
+        "var t = document.getElementById('b2').firstChild; __tobs.observe(t, { characterData: true, characterDataOldValue: true });" +
+        "t.textContent = 'TWO';");
+    Check((bool?)moView.Evaluate("__log.length === 1 && __log[0].type === 'characterData' && __log[0].oldValue === 'two'") == true,
+        "mutation: a characterData record carries the old text");
+    moView.Evaluate("__tobs.disconnect(); __log = [];" +
+        "window.__sobs = new MutationObserver(rs => { for (const r of rs) __log.push(r); });" +
+        "__sobs.observe(__root, { childList: true, subtree: true });" +
+        "document.getElementById('b2').appendChild(document.createElement('u'));");
+    Check((bool?)moView.Evaluate("__log.length === 1 && __log[0].target.id === 'b2'") == true,
+        "mutation: subtree observation reports a descendant mutation with the descendant as target");
+    moView.Evaluate("__sobs.disconnect(); __log = []; __calls = 0;" +
+        "window.__dobs = new MutationObserver(rs => { __calls++; });" +
+        "__dobs.observe(__root, { childList: true });" +
+        "var before = __dobs.takeRecords(); __root.appendChild(document.createElement('s')); var taken = __dobs.takeRecords();" +
+        "window.__taken = taken.length; window.__before = before.length;");
+    Check((double?)moView.Evaluate("__taken") == 1 && (double?)moView.Evaluate("__before") == 0,
+        "mutation: takeRecords returns the pending records and drains them");
+    moView.Evaluate("__dobs.disconnect(); __root.appendChild(document.createElement('s'));");
+    Check((double?)moView.Evaluate("__calls") == 0,
+        "mutation: after disconnect, mutations deliver nothing (and the drained queue stays silent)");
+    Console.WriteLine("Browser MutationObserver checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - MutationObserver checks not run");
+
+// ---- 70. Module scripts (P2, experimental transform): the graph
+// is fetched in CORS mode, transformed to classic scripts over a
+// hidden realm registry, and evaluated dependency-first, each
+// module once. Cycles, dynamic import and non-JS MIME types fail
+// closed with diagnostics; nothing executes as a classic script.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var modView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new ModuleFetcher()), pageCapabilities: networkGrant);
+    await modView.NavigateAsync(new Uri("https://mod.test/"));
+    var modDiagnostics = await modView.RunScriptsAsync();
+    Check((string?)modView.Evaluate("__order.join(',')") == "dep,main",
+        "modules: a dependency evaluates before its importer");
+    Check((string?)modView.Evaluate("__main") == "dep-default:42:hi",
+        "modules: default, named and function exports bind through the transform");
+    Check((string?)modView.Evaluate("__ns") == "42:dep-default",
+        "modules: a namespace import reads the dependency's exports object");
+    Check((double?)modView.Evaluate("__sharedCount") == 1,
+        "modules: a diamond dependency evaluates exactly once");
+    Check((string?)modView.Evaluate("__re") == "42:o",
+        "modules: named and star re-exports forward the dependency's values");
+    Check((string?)modView.Evaluate("__cors") == "cdn-lib",
+        "modules: a cross-origin module with a CORS grant executes");
+    Check((bool?)modView.Evaluate("window.__x === undefined && window.__dyn === undefined && window.__notjs === undefined && window.__nocors === undefined && window.__bare === undefined") == true,
+        "modules: cyclic, dynamic-import, wrong-MIME, ungranted-CORS and bare-specifier modules never execute");
+    Check(modDiagnostics.Any(d => d.Contains("bare specifier")),
+        "modules: a bare specifier without an import map is rejected with a diagnostic");
+    Check(modDiagnostics.Any(d => d.Contains("cyclic module imports")),
+        "modules: a cyclic graph is rejected with a diagnostic");
+    Check(modDiagnostics.Any(d => d.Contains("dynamic import()")),
+        "modules: dynamic import() is rejected by the transform with a diagnostic");
+    Check(modDiagnostics.Any(d => d.Contains("not a JavaScript MIME type")),
+        "modules: a non-JavaScript MIME type is refused with a diagnostic");
+    Check(modDiagnostics.Any(d => d.Contains("CORS")),
+        "modules: a cross-origin module without a CORS grant is refused with a diagnostic");
+    Check((bool?)modView.Evaluate("Object.keys(window).indexOf('__nctModules') === -1 && typeof __nctModules === 'object'") == true,
+        "modules: the registry exists for transformed code but is not an enumerable window key");
+    Console.WriteLine("Browser module-script checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - module script checks not run");
+
+// ---- 71. fetch() P3 surface: methods, author headers, string
+// bodies, preflight, credentials modes, mode: same-origin, abort
+// and Response.json() — over the real transport against two
+// loopback origins, with the servers' request records as evidence.
+Check(CorsPolicy.IsSimpleRequest("POST", [new KeyValuePair<string, string>("Content-Type", "text/plain")]),
+    "fetch p3: a POST with a safelisted content type is a simple request");
+Check(!CorsPolicy.IsSimpleRequest("PUT", []) && !CorsPolicy.IsSimpleRequest("GET", [new KeyValuePair<string, string>("X-Token", "1")]),
+    "fetch p3: a PUT, or a non-safelisted header, makes a request non-simple (preflight)");
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    // B's grant headers name A's origin, whose port exists only
+    // once A is constructed; the responder closures read the
+    // variable per request, by which time it is assigned (the
+    // section-34 pattern).
+    string aOrigin = "";
+    using var fetchB = new MiniHttpServer(path => path switch
+    {
+        "/simple" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *", "simple-ok"),
+        "/cred-set" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin}\r\nAccess-Control-Allow-Credentials: true\r\nSet-Cookie: sess=1; Path=/", "set"),
+        "/cred" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin}\r\nAccess-Control-Allow-Credentials: true", "cred-ok"),
+        "/cred-star" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true", "star-cred"),
+        _ => (200, "Content-Type: text/html", "<title>b</title><p>page b</p>"),
+    });
+    using var fetchA = new MiniHttpServer(path => path switch
+    {
+        "/data" => (200, "Content-Type: text/plain", "a-data"),
+        "/json" => (200, "Content-Type: application/json", "{\"v\":7}"),
+        "/gate" => MiniHttpServer.Gated,
+        _ => (200, "Content-Type: text/html", "<title>a</title><p>page a</p>"),
+    });
+    aOrigin = $"http://127.0.0.1:{fetchA.Port}";
+    fetchB.MethodResponder = (path, method) => (path, method) switch
+    {
+        ("/pf-ok", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin}\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: X-Token", ""),
+        ("/pf-ok", "PUT") => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin}", "put-done"),
+        ("/pf-deny", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin}\r\nAccess-Control-Allow-Methods: GET", ""),
+        _ => null,
+    };
+    var fetchHtml = $$"""
+        <html><head><title>fetch p3</title></head><body><script>
+        window.__r = {};
+        window.__run = (async () => {
+          try { var r = await fetch('http://127.0.0.1:{{fetchB.Port}}/pf-ok', { method: 'PUT', headers: { 'X-Token': 'abc' }, body: 'payload' }); window.__r.putOk = 'ok:' + (await r.text()); } catch (e) { window.__r.putOk = 'err:' + e.name; }
+          try { await fetch('http://127.0.0.1:{{fetchB.Port}}/pf-deny', { method: 'PUT', headers: { 'X-Token': 'abc' } }); window.__r.putDeny = 'resolved'; } catch (e) { window.__r.putDeny = 'err'; }
+          try { var r2 = await fetch('http://127.0.0.1:{{fetchB.Port}}/simple', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'a=b' }); window.__r.simple = 'ok:' + (await r2.text()); } catch (e) { window.__r.simple = 'err'; }
+          try { await fetch('http://127.0.0.1:{{fetchB.Port}}/cred-set', { credentials: 'include' }); window.__r.credSet = 'ok'; } catch (e) { window.__r.credSet = 'err'; }
+          try { var r3 = await fetch('http://127.0.0.1:{{fetchB.Port}}/cred', { credentials: 'include' }); window.__r.cred = 'ok:' + (await r3.text()); } catch (e) { window.__r.cred = 'err'; }
+          try { await fetch('http://127.0.0.1:{{fetchB.Port}}/cred-star', { credentials: 'include' }); window.__r.credStar = 'resolved'; } catch (e) { window.__r.credStar = 'err'; }
+          try { var r4 = await fetch('http://127.0.0.1:{{fetchB.Port}}/cred', { credentials: 'omit' }); window.__r.omit = 'ok:' + (await r4.text()); } catch (e) { window.__r.omit = 'err'; }
+          try { var r5 = await fetch('/json'); var j = await r5.json(); window.__r.json = 'v' + j.v; } catch (e) { window.__r.json = 'err'; }
+          var c = new AbortController(); c.abort();
+          try { await fetch('/data', { signal: c.signal }); window.__r.abortPre = 'resolved'; } catch (e) { window.__r.abortPre = 'err:' + e.name; }
+          var c2 = new AbortController();
+          var pending = fetch('/gate', { signal: c2.signal }).then(() => { window.__r.abortMid = 'resolved'; }, e => { window.__r.abortMid = 'err:' + e.name; });
+          c2.abort();
+          await pending;
+          try { await fetch('http://127.0.0.1:{{fetchB.Port}}/simple', { mode: 'same-origin' }); window.__r.modeSO = 'resolved'; } catch (e) { window.__r.modeSO = 'err'; }
+        })();
+        </script></body></html>
+        """;
+    fetchA.SetRoot(fetchHtml);
+    var fetchFetcher = new PageFetcher();
+    using var fetchView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetchFetcher), fetchFetcher, networkGrant);
+    await fetchView.NavigateAsync(new Uri($"http://127.0.0.1:{fetchA.Port}/"));
+    async Task<string?> FResult(string key)
+    {
+        for (int i = 0; i < 200; i++)
+        {
+            fetchView.PumpScriptTasks();
+            if (fetchView.Evaluate($"window.__r && window.__r.{key}") is string s) return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check(await FResult("putOk") == "ok:put-done", "fetch p3: a preflighted cross-origin PUT with an author header and body resolves");
+    var pfOk = fetchB.Requests.Where(r => r.Path == "/pf-ok").ToList();
+    Check(pfOk.Count == 2 && pfOk[0].Method == "OPTIONS" && pfOk[0].Headers.TryGetValue("Access-Control-Request-Method", out var acrm) && acrm == "PUT"
+        && pfOk[0].Headers.TryGetValue("Access-Control-Request-Headers", out var acrh) && acrh.Contains("x-token"),
+        "fetch p3: the preflight asked about the PUT method and the x-token header before the actual request");
+    Check(pfOk.Count == 2 && pfOk[1].Method == "PUT" && pfOk[1].Headers.TryGetValue("X-Token", out var xt) && xt == "abc"
+        && System.Text.Encoding.UTF8.GetString(pfOk[1].Body ?? []) == "payload",
+        "fetch p3: the actual request carried the author header and the string body");
+    Check(await FResult("putDeny") == "err", "fetch p3: a preflight that does not allow the method rejects the fetch");
+    Check(fetchB.Requests.Count(r => r.Path == "/pf-deny") == 1 && fetchB.Requests.Single(r => r.Path == "/pf-deny").Method == "OPTIONS",
+        "fetch p3: after a failed preflight the actual request was never sent");
+    Check(await FResult("simple") == "ok:simple-ok", "fetch p3: a simple cross-origin POST resolves under its grant");
+    Check(fetchB.Requests.Count(r => r.Path == "/simple") == 1 && fetchB.Requests.Single(r => r.Path == "/simple").Method == "POST",
+        "fetch p3: a simple request sends no preflight — and the mode:'same-origin' fetch sent nothing either");
+    Check(await FResult("modeSO") == "err", "fetch p3: mode 'same-origin' rejects a cross-origin fetch before sending");
+    Check(await FResult("credSet") == "ok" && await FResult("cred") == "ok:cred-ok",
+        "fetch p3: credentials 'include' stores the cross-origin cookie and exposes the credentialed response under its grant");
+    var credRequests = fetchB.Requests.Where(r => r.Path == "/cred").ToList();
+    Check(credRequests.Count == 2 && credRequests[0].Cookie is { } sent && sent.Contains("sess=1"),
+        "fetch p3: the credentialed request carried the stored cookie cross-origin");
+    Check(credRequests.Count == 2 && credRequests[1].Cookie is null && await FResult("omit") == "ok:cred-ok",
+        "fetch p3: credentials 'omit' sends no cookie, and its response is evaluated without credentials");
+    Check(await FResult("credStar") == "err", "fetch p3: a wildcard grant is invalid under credentials 'include', even with Allow-Credentials");
+    Check(await FResult("json") == "v7", "fetch p3: Response.json() parses the body");
+    Check(await FResult("abortPre") == "err:AbortError", "fetch p3: an already-aborted signal rejects with the abort reason");
+    Check(fetchA.Requests.Count(r => r.Path == "/data") == 0,
+        "fetch p3: the pre-aborted fetch sent no request");
+    Check(await FResult("abortMid") == "err:AbortError", "fetch p3: aborting mid-flight settles the promise with the abort reason");
+    fetchA.ReleaseGate();
+    for (int i = 0; i < 40; i++) { fetchView.PumpScriptTasks(); await Task.Delay(25); }
+    Check((string?)fetchView.Evaluate("window.__r.abortMid") == "err:AbortError",
+        "fetch p3: the gated response arriving after the abort does not overwrite the settlement");
+    Console.WriteLine("Browser fetch-P3 checks passed");
+}
+else Console.WriteLine("skip: JSC unavailable - fetch P3 checks not run");
+
+// ---- 72. Image source changes (P3 resource lifecycle): a
+// collection pass used to skip any node that already held an
+// image, so an img whose src a script rewrote kept painting the
+// old resource forever. Acceptance is now keyed on the source the
+// node's image was collected from: a changed source is refetched
+// and replaces the image (the replaced one is retired, disposed
+// with the context); an unchanged source is not refetched.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var swapFetch = new ImageSwapFetcher();
+    using var swapView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), swapFetch), swapFetch, networkGrant);
+    await swapView.NavigateAsync(new Uri("https://swap.test/"));
+    for (int i = 0; i < 100 && swapView.ImageCount < 2; i++) await Task.Delay(50);
+    Check(swapView.ImageCount == 2, "img-swap: both images land initially");
+    (int R, int G, int B) SampleSwap()
+    {
+        swapView.Relayout(800, 600);
+        var node = swapView.Document!.Descendants(swapView.Document.DocumentNode).First(n => n.GetAttribute("id") == "swap");
+        var box = swapView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+        swapView.Paint(surface.Canvas, 800);
+        surface.Canvas.Flush();
+        using var snapshot = surface.Snapshot();
+        using var bitmap = SkiaSharp.SKBitmap.FromImage(snapshot);
+        var px = bitmap.GetPixel((int)(box.X + 10), (int)(box.Y + 10));
+        return (px.Red, px.Green, px.Blue);
+    }
+    var before = SampleSwap();
+    Check(before.R > 200 && before.B < 60, $"img-swap: the first source paints (pixel {before})");
+    swapView.Evaluate("document.getElementById('swap').setAttribute('src', 'two.png')");
+    swapView.PumpScriptTasks();
+    var after = before;
+    for (int i = 0; i < 100; i++)
+    {
+        after = SampleSwap();
+        if (after.B > 200 && after.R < 60) break;
+        await Task.Delay(50);
+    }
+    Check(after.B > 200 && after.R < 60, $"img-swap: after the src change, the replacement image is collected and paints (pixel {after})");
+    Check(swapFetch.Count("/one.png") == 1 && swapFetch.Count("/two.png") == 1 && swapFetch.Count("/still.png") == 1,
+        "img-swap: each source was fetched exactly once — the unchanged image was not refetched");
+    Console.WriteLine("Browser image-swap checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - image-swap checks not run");
+
+// ---- 73. Scriptless pages hold a layout snapshot (P4): the
+// scripts pass used to return before its layout guarantee when a
+// page had no scripts, leaving the paint path as the only layout
+// trigger — a window that never presented left the page
+// unlaid-out (the 0/25 suite run's mechanism). The guarantee now
+// runs unconditionally at the head of the pass.
+{
+    var plainView = new BrowserPageView(new BrowserSession(new FakeParser(), fetcher), fetcher);
+    await plainView.LoadBytesAsync(Encoding.UTF8.GetBytes("text:plain scriptless page"));
+    Check(plainView.Layout is not null, "scriptless: a loaded page with no scripts holds a layout snapshot without any paint (the pass guarantee, not the paint path)");
+    plainView.Dispose();
+    Console.WriteLine("Browser scriptless-layout checks passed");
+}
+
+// ---- 74. Cascade layers (P4 — the Tom's Hardware mechanism):
+// the page's Tailwind stylesheet puts .hidden{display:none} in
+// @layer tw-utilities; with @layer skipped wholesale, the mobile
+// nav's hiding rule never applied and the subtree sat in flow
+// ~30K tall. Layers now parse and cascade (unlayered beats
+// layered; later layers beat earlier; !important reverses), so
+// the layered display:none removes the box.
+if (LexborHtmlParser.IsAvailable)
+{
+    using var layerView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new LayerFetcher()), pageCapabilities: networkGrant);
+    await layerView.NavigateAsync(new Uri("https://layer.test/"));
+    layerView.Relayout(800, 600);
+    var navNode = layerView.Document!.Descendants(layerView.Document.DocumentNode).First(n => n.GetAttribute("id") == "nav");
+    var afterNode = layerView.Document!.Descendants(layerView.Document.DocumentNode).First(n => n.GetAttribute("id") == "after");
+    Check(!layerView.Layout!.Fragments.Any(f => f.SourceNodeId == navNode.Id),
+        "layers: the @layer-hidden element generates no fragment");
+    var afterBox = layerView.Layout!.Fragments.First(f => f.SourceNodeId == afterNode.Id && f.Text is null).BorderBox;
+    Check(afterBox.Y < 50, $"layers: content after the hidden nav sits at the top (y {afterBox.Y:0}, not below a 500px nav)");
+    Console.WriteLine("Browser cascade-layer checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - cascade-layer checks not run");
+
+// ---- 75. Flex min greater than max (P4 — the live Tom's
+// failure once layered utility CSS applied): an item with
+// min-width 595px and max-width 50% inside a 783px container has
+// max 391.5 < min; Math.Clamp threw on every paint and the page
+// never laid out. The min wins (CSS Sizing) and layout completes.
+if (LexborHtmlParser.IsAvailable)
+{
+    using var flexView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new FlexClampFetcher()), pageCapabilities: networkGrant);
+    await flexView.NavigateAsync(new Uri("https://flexclamp.test/"));
+    var laidOut = flexView.Relayout(783, 600);
+    Check(laidOut is not null, "flex-clamp: layout completes for a min>max flex item");
+    var itemNode = flexView.Document!.Descendants(flexView.Document.DocumentNode).First(n => n.GetAttribute("id") == "it");
+    var itemBox = flexView.Layout!.Fragments.First(f => f.SourceNodeId == itemNode.Id && f.Text is null).BorderBox;
+    Check(Math.Abs(itemBox.Width - 595) < 0.6, $"flex-clamp: the item takes its min width (box {itemBox.Width:0.0}, max ignored)");
+    Console.WriteLine("Browser flex-clamp checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - flex-clamp checks not run");
+
+// ---- 76. sessionStorage and storage events (P6): the session
+// store is per-view (per tab) and in-memory; the local store is
+// the fetcher's, shared across views. A mutation in one document
+// raises a storage event in the OTHER documents sharing the
+// store and origin — never in the document that made it.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var sharedStore = new StorageFetcher();
+    using var storeA = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), sharedStore), pageCapabilities: networkGrant);
+    using var storeB = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), sharedStore), pageCapabilities: networkGrant);
+    await storeA.NavigateAsync(new Uri("https://store.test/"));
+    await storeB.NavigateAsync(new Uri("https://store.test/"));
+    await storeA.RunScriptsAsync();
+    await storeB.RunScriptsAsync();
+    const string listen = "window.__ev = []; window.addEventListener('storage', e => __ev.push([e.key, e.oldValue, e.newValue, e.url, e.storageArea === localStorage, e.storageArea === sessionStorage]));";
+    storeA.Evaluate(listen);
+    storeB.Evaluate(listen);
+    storeA.Evaluate("localStorage.setItem('k', 'v1')");
+    Check((double?)storeB.Evaluate("__ev.length") == 1, "storage-events: the other document receives the set event");
+    Check((bool?)storeB.Evaluate("__ev[0][0] === 'k' && __ev[0][1] === null && __ev[0][2] === 'v1' && __ev[0][3] === 'https://store.test/' && __ev[0][4] === true && __ev[0][5] === false") == true,
+        "storage-events: the event carries key, old/new values, the mutating document's URL and the local storageArea");
+    Check((double?)storeA.Evaluate("__ev.length") == 0, "storage-events: the mutating document never receives its own event");
+    storeA.Evaluate("localStorage.setItem('k', 'v2')");
+    Check((bool?)storeB.Evaluate("__ev.length === 2 && __ev[1][1] === 'v1' && __ev[1][2] === 'v2'") == true,
+        "storage-events: an overwrite reports the previous value as oldValue");
+    storeA.Evaluate("localStorage.removeItem('k')");
+    Check((bool?)storeB.Evaluate("__ev.length === 3 && __ev[2][0] === 'k' && __ev[2][2] === null") == true,
+        "storage-events: a removal reports a null newValue");
+    storeA.Evaluate("localStorage.setItem('z', '1'); localStorage.clear()");
+    Check((bool?)storeB.Evaluate("__ev.length === 5 && __ev[4][0] === null && __ev[4][1] === null && __ev[4][2] === null") == true,
+        "storage-events: a clear reports a null key and null values");
+    storeA.Evaluate("sessionStorage.setItem('s', 'x')");
+    Check((string?)storeA.Evaluate("sessionStorage.getItem('s')") == "x" && storeB.Evaluate("sessionStorage.getItem('s')") is null,
+        "session-storage: the session store is per-view — the other view (tab) sees nothing");
+    Check((bool?)storeB.Evaluate("__ev.length === 5") == true,
+        "session-storage: a session mutation in another tab raises no event here (the stores are not shared)");
+    await storeA.NavigateAsync(new Uri("https://store.test/again"));
+    await storeA.RunScriptsAsync();
+    Check((string?)storeA.Evaluate("sessionStorage.getItem('s')") == "x",
+        "session-storage: the session store survives a same-tab navigation (new context, same view)");
+    Console.WriteLine("Browser session-storage checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - session-storage checks not run");
+
+// ---- 77. Canvas 2D pilot (P7): a canvas element's backing store
+// is created at getContext('2d'), drawn through the host, and
+// painted through the replaced-element image path; toDataURL
+// reads it back as PNG.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var canvasView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new CanvasFetcher()), pageCapabilities: networkGrant);
+    await canvasView.NavigateAsync(new Uri("https://canvas.test/"));
+    Check((bool?)canvasView.Evaluate("window.__drawn === true") == true, "canvas: the page's drawing script ran");
+    Check((bool?)canvasView.Evaluate("document.getElementById('cv').getContext('webgl') === null") == true,
+        "canvas: a non-2d context kind returns null in the pilot");
+    Check((bool?)canvasView.Evaluate("document.createElement('div').getContext === undefined || typeof document.getElementById('cv').getContext === 'function'") == true,
+        "canvas: getContext exists on the canvas element");
+    Check((string?)canvasView.Evaluate("window.__fillStyle") == "#ff0000", "canvas: fillStyle round-trips through the host accessor");
+    Check((bool?)canvasView.Evaluate("document.getElementById('cv').toDataURL().startsWith('data:image/png;base64,')") == true,
+        "canvas: toDataURL returns a PNG data URL");
+    canvasView.Relayout(800, 600);
+    var cvNode = canvasView.Document!.Descendants(canvasView.Document.DocumentNode).First(n => n.GetAttribute("id") == "cv");
+    var cvBox = canvasView.Layout!.Fragments.First(f => f.SourceNodeId == cvNode.Id && f.Text is null).BorderBox;
+    Check(Math.Abs(cvBox.Width - 100) < 0.6 && Math.Abs(cvBox.Height - 50) < 0.6, $"canvas: the element lays out at its attribute size (box {cvBox.Width}x{cvBox.Height})");
+    using var cvSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    canvasView.Paint(cvSurface.Canvas, 800);
+    cvSurface.Canvas.Flush();
+    using var cvSnapshot = cvSurface.Snapshot();
+    using var cvBitmap = SkiaSharp.SKBitmap.FromImage(cvSnapshot);
+    var leftPx = cvBitmap.GetPixel((int)(cvBox.X + 25), (int)(cvBox.Y + 25));
+    var rightPx = cvBitmap.GetPixel((int)(cvBox.X + 75), (int)(cvBox.Y + 25));
+    Check(leftPx.Red > 200 && leftPx.Blue < 60, $"canvas: the red fillRect paints (pixel {leftPx})");
+    Check(rightPx.Blue > 200 && rightPx.Red < 60, $"canvas: the blue path fill paints (pixel {rightPx})");
+    Console.WriteLine("Browser canvas checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - canvas checks not run");
+
+// ---- 78. Iframe pilot (P7): a same-origin child document is
+// fetched through the checked transport, styled with its own
+// sheets, laid out in the iframe's content box and painted
+// composited into the parent. A cross-origin child is diagnosed
+// and left empty; the child's realm is not exposed.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var frameView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new FrameFetcher()), pageCapabilities: networkGrant);
+    await frameView.NavigateAsync(new Uri("https://frame.test/"));
+    for (int i = 0; i < 100 && frameView.ChildFrameCount < 1; i++) await Task.Delay(50);
+    Check(frameView.ChildFrameCount == 1, $"iframe: the same-origin child loaded (count {frameView.ChildFrameCount})");
+    Check(frameView.FrameDiagnostics.Any(d => d.Contains("cross-origin")), "iframe: the cross-origin child was refused with a diagnostic");
+    Check(frameView.Evaluate("document.getElementById('fr').contentDocument === null && document.getElementById('fr').contentWindow === null") as bool? == true,
+        "iframe: contentDocument/contentWindow read as null in the pilot (separate context groups)");
+    frameView.Relayout(800, 600);
+    var frNode = frameView.Document!.Descendants(frameView.Document.DocumentNode).First(n => n.GetAttribute("id") == "fr");
+    var frBox = frameView.Layout!.Fragments.First(f => f.SourceNodeId == frNode.Id && f.Text is null).BorderBox;
+    Check(Math.Abs(frBox.Width - 200) < 0.6 && Math.Abs(frBox.Height - 100) < 0.6, $"iframe: the element lays out at its attribute size (box {frBox.Width}x{frBox.Height})");
+    using var frSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    frameView.Paint(frSurface.Canvas, 800);
+    frSurface.Canvas.Flush();
+    using var frSnapshot = frSurface.Snapshot();
+    using var frBitmap = SkiaSharp.SKBitmap.FromImage(frSnapshot);
+    var childPx = frBitmap.GetPixel((int)(frBox.X + 10), (int)(frBox.Y + 10));
+    Check(childPx.Green > 180 && childPx.Red < 80 && childPx.Blue < 80, $"iframe: the child's styled content paints inside the frame (pixel {childPx})");
+    Console.WriteLine("Browser iframe checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - iframe checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -3216,7 +3791,7 @@ sealed class MiniHttpServer : IDisposable
     private readonly Func<string, (int Status, string Headers, string Body)> responder;
     private readonly CancellationTokenSource stop = new();
     private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly List<(string Path, string? Cookie, string? Origin, string? ContentType, byte[]? Body)> requests = new();
+    private readonly List<(string Path, string? Cookie, string? Origin, string? ContentType, byte[]? Body, string Method, IReadOnlyDictionary<string, string> Headers)> requests = new();
     private string? rootHtml;
 
     public MiniHttpServer(Func<string, (int Status, string Headers, string Body)> responder)
@@ -3228,8 +3803,13 @@ sealed class MiniHttpServer : IDisposable
         _ = AcceptLoop();
     }
 
+    /// <summary>An optional method-aware responder (path, method),
+    /// consulted before the path responder; return null to fall
+    /// through. Preflight fixtures answer OPTIONS here.</summary>
+    public Func<string, string, (int Status, string Headers, string Body)?>? MethodResponder { get; set; }
+
     public int Port { get; }
-    public List<(string Path, string? Cookie, string? Origin, string? ContentType, byte[]? Body)> Requests { get { lock (requests) return new(requests); } }
+    public List<(string Path, string? Cookie, string? Origin, string? ContentType, byte[]? Body, string Method, IReadOnlyDictionary<string, string> Headers)> Requests { get { lock (requests) return new(requests); } }
     public void SetRoot(string html) => rootHtml = html;
     public void ReleaseGate() => gate.TrySetResult();
 
@@ -3273,14 +3853,19 @@ sealed class MiniHttpServer : IDisposable
                 // an https-to-http probe looks like this): close, so
                 // the peer's handshake fails fast instead of both
                 // sides waiting on each other forever.
-                if (!lines[0].StartsWith("GET ") && !lines[0].StartsWith("POST ") && !lines[0].StartsWith("HEAD ")) return;
+                if (!lines[0].StartsWith("GET ") && !lines[0].StartsWith("POST ") && !lines[0].StartsWith("HEAD ")
+                    && !lines[0].StartsWith("OPTIONS ") && !lines[0].StartsWith("PUT ") && !lines[0].StartsWith("DELETE ")) return;
+                var method = lines[0].Split(' ')[0];
                 var path = lines[0].Split(' ')[1].Split('?')[0];
                 string? cookie = null;
                 string? origin = null;
                 string? contentType = null;
                 int contentLength = 0;
+                var allHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var line in lines)
                 {
+                    var colon = line.IndexOf(':');
+                    if (colon > 0) allHeaders[line[..colon].Trim()] = line[(colon + 1)..].Trim();
                     if (line.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)) cookie = line[7..].Trim();
                     if (line.StartsWith("Origin:", StringComparison.OrdinalIgnoreCase)) origin = line[7..].Trim();
                     if (line.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase)) contentType = line[13..].Trim();
@@ -3299,8 +3884,9 @@ sealed class MiniHttpServer : IDisposable
                     }
                     if (read < contentLength) requestBody = requestBody[..read];
                 }
-                lock (requests) requests.Add((path, cookie, origin, contentType, requestBody));
-                var (status, headers, body) = path == "/" && rootHtml is not null ? (200, "Content-Type: text/html", rootHtml) : responder(path);
+                lock (requests) requests.Add((path, cookie, origin, contentType, requestBody, method, allHeaders));
+                var (status, headers, body) = MethodResponder?.Invoke(path, method) is { } byMethod ? byMethod
+                    : path == "/" && rootHtml is not null ? (200, "Content-Type: text/html", rootHtml) : responder(path);
                 if (status == Gated.Status) { await gate.Task.WaitAsync(stop.Token); (status, headers, body) = (200, "Content-Type: text/plain", "late"); }
                 var bodyBytes = Encoding.UTF8.GetBytes(body);
                 var head = $"HTTP/1.1 {status} X\r\n{headers}\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
@@ -3372,6 +3958,14 @@ sealed class RedirectStubFetcher : PageFetcher
             return Task.FromResult(new FetchedPage(new Uri("https://docurl.test/landing?from=start"), 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
         return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:other")));
     }
+
+    // Script-initiated navigation rides the checked transport
+    // (section 66): the stub serves it from the same canned web.
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
 }
 
 /// <summary>Serves the section-54 page and its scripts: the classic
@@ -3400,7 +3994,7 @@ sealed class ScriptOrderFetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         switch (uri.AbsolutePath)
@@ -3439,7 +4033,7 @@ sealed class FontFaceFetcher(string fontFile) : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         if (uri.AbsolutePath == "/testface.ttf")
@@ -3514,7 +4108,7 @@ sealed class SrcsetFetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         lock (requestsGate) imageRequests.Add(uri.OriginalString);
@@ -3529,6 +4123,201 @@ sealed class StorageFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<html><body>storage</body></html>")));
+}
+
+/// <summary>Section 69's fetcher: a small structured page for the
+/// MutationObserver checks.</summary>
+sealed class MutationFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes("<html><body><div id=\"root\"><p id=\"a\">one</p><p id=\"b\">two</p></div></body></html>")));
+}
+
+/// <summary>Section 70's fetcher: a page exercising the module
+/// graph shapes (dependency order, namespace import, diamond,
+/// re-exports, a cycle, dynamic import, a wrong-MIME module) plus
+/// two cross-origin module hosts — one CORS-granted, one not.
+/// Same-origin module fetches ride the checked path, cross-origin
+/// ones the script transport; both are served here by path.</summary>
+sealed class ModuleFetcher : PageFetcher
+{
+    private const string Html = "<html><body>"
+        + "<script>window.__order = [];</script>"
+        + "<script type=\"module\" src=\"https://mod.test/main.js\"></script>"
+        + "<script type=\"module\">import * as ns from './dep.js'; window.__ns = ns.answer + ':' + ns.default;</script>"
+        + "<script type=\"module\" src=\"https://mod.test/diamond.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/re-entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/x.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/dyn-entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/notjs.js\"></script>"
+        + "<script type=\"module\" src=\"https://mod.test/bare-entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://cdn.test/lib.js\"></script>"
+        + "<script type=\"module\" src=\"https://nocors.test/lib.js\"></script>"
+        + "</body></html>";
+
+    private static FetchedPage Js(Uri uri, string source) =>
+        new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(source));
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/dep.js" => Js(uri, "window.__order.push('dep'); export const answer = 42; export default 'dep-default'; export function greet() { return 'hi'; }"),
+            "/main.js" => Js(uri, "import def, { answer, greet } from './dep.js'; window.__order.push('main'); window.__main = def + ':' + answer + ':' + greet();"),
+            "/shared.js" => Js(uri, "window.__sharedCount = (window.__sharedCount || 0) + 1; export const s = 's';"),
+            "/a.js" => Js(uri, "import { s } from './shared.js'; export const a = s;"),
+            "/b.js" => Js(uri, "import { s } from './shared.js'; export const b = s;"),
+            "/diamond.js" => Js(uri, "import { a } from './a.js'; import { b } from './b.js'; window.__diamond = a + b;"),
+            "/other.js" => Js(uri, "export const other = 'o';"),
+            "/re.js" => Js(uri, "export { answer } from './dep.js'; export * from './other.js';"),
+            "/re-entry.js" => Js(uri, "import { answer, other } from './re.js'; window.__re = answer + ':' + other;"),
+            "/x.js" => Js(uri, "import { y } from './y.js'; window.__x = y; export const x = 'x';"),
+            "/y.js" => Js(uri, "import { x } from './x.js'; export const y = 'y';"),
+            "/dyn.js" => Js(uri, "export const p = import('./dep.js'); window.__dyn = true;"),
+            "/dyn-entry.js" => Js(uri, "import { p } from './dyn.js'; window.__dynEntry = true;"),
+            "/notjs.js" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("window.__notjs = true;")),
+            "/bare-entry.js" => Js(uri, "import x from 'lodash'; window.__bare = true;"),
+            _ => new FetchedPage(uri, 404, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        if (uri.Host == "cdn.test")
+            return Task.FromResult(new FetchedPage(uri, 200, "text/javascript", "utf-8",
+                Encoding.UTF8.GetBytes("window.__cors = 'cdn-lib'; export const v = 1;"))
+            { Headers = [new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*")] });
+        // nocors.test: a valid module body but no CORS grant — the
+        // caller must refuse it before the source is used.
+        return Task.FromResult(Js(uri, "window.__nocors = true; export const v = 1;"));
+    }
+}
+
+/// <summary>Section 74's fetcher: the Tom's-shaped layer fixture —
+/// a nav carrying a utility class whose display:none lives inside
+/// @layer, plus an unlayered height rule that must not resurrect
+/// it.</summary>
+sealed class LayerFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<html><head><style>"
+            + "@layer reset, tw-utilities;"
+            + "@layer tw-utilities { .hidden { display: none } }"
+            + ".meganav-mobile { height: 500px }"
+            + "</style></head><body>"
+            + "<div class=\"meganav-mobile hidden\" id=\"nav\"><p>menu</p></div>"
+            + "<div id=\"after\">after</div>"
+            + "</body></html>")));
+}
+
+/// <summary>Section 78's fetcher: a parent page with one
+/// same-origin iframe (a styled child document) and one
+/// cross-origin iframe. The child rides the checked path.</summary>
+sealed class FrameFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<html><body>"
+            + "<iframe id=\"fr\" src=\"/child.html\" width=\"200\" height=\"100\"></iframe>"
+            + "<iframe id=\"xo\" src=\"https://other.test/kid.html\" width=\"200\" height=\"100\"></iframe>"
+            + "</body></html>")));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/child.html" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+                "<html><head><style>body { margin: 0 } .box { background-color: rgb(0, 200, 0); height: 40px }</style></head>"
+                + "<body><div class=\"box\"></div><p>child text</p></body></html>")),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+    }
+}
+
+/// <summary>Section 77's fetcher: a canvas whose script fills
+/// the left half with a fillRect and the right half with a path
+/// fill, recording its fillStyle for the round-trip check.</summary>
+sealed class CanvasFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<html><body><canvas id=\"cv\" width=\"100\" height=\"50\"></canvas>"
+            + "<script>"
+            + "var ctx = document.getElementById('cv').getContext('2d');"
+            + "ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 50, 50);"
+            + "window.__fillStyle = ctx.fillStyle;"
+            + "ctx.beginPath(); ctx.moveTo(50, 0); ctx.lineTo(100, 0); ctx.lineTo(100, 50); ctx.lineTo(50, 50); ctx.closePath();"
+            + "ctx.fillStyle = 'rgb(0, 0, 255)'; ctx.fill();"
+            + "window.__drawn = true;"
+            + "</script></body></html>")));
+}
+
+/// <summary>Section 75's fetcher: one flex item whose min-width
+/// exceeds its percentage max-width at the check's viewport.</summary>
+sealed class FlexClampFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<html><body><div style=\"display:flex\"><div id=\"it\" style=\"min-width:595px;max-width:50%;height:10px\"></div></div></body></html>")));
+}
+
+/// <summary>Section 72's fetcher: a page with two images (one
+/// whose src the check rewrites, one left alone) and solid-color
+/// PNGs behind the checked path, counting requests per path.</summary>
+sealed class ImageSwapFetcher : PageFetcher
+{
+    private readonly Dictionary<string, int> counts = new();
+    private static readonly byte[] Red = SolidPng(SkiaSharp.SKColors.Red);
+    private static readonly byte[] Blue = SolidPng(SkiaSharp.SKColors.Blue);
+    private static readonly byte[] Green = SolidPng(SkiaSharp.SKColors.Green);
+
+    private static byte[] SolidPng(SkiaSharp.SKColor color)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(20, 20));
+        surface.Canvas.Clear(color);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    public int Count(string path) { lock (counts) return counts.GetValueOrDefault(path); }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes("<html><body><img id=\"swap\" src=\"one.png\"><img id=\"still\" src=\"still.png\"></body></html>")));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (counts) counts[uri.AbsolutePath] = counts.GetValueOrDefault(uri.AbsolutePath) + 1;
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/one.png" => new FetchedPage(uri, 200, "image/png", null, Red),
+            "/two.png" => new FetchedPage(uri, 200, "image/png", null, Blue),
+            "/still.png" => new FetchedPage(uri, 200, "image/png", null, Green),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+    }
+}
+
+/// <summary>Section 66's fetcher: serves one page (for the public
+/// test origin) whose inline script assigns location to the given
+/// target. Only FetchAsync is faked — the script-initiated
+/// navigation under test rides the REAL checked transport, so the
+/// gate verdict is the product's, not the fixture's.</summary>
+sealed class ScriptNavFetcher(string target) : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes($"<html><body><script>location.href = \"{target}\";</script>pub</body></html>")));
 }
 
 /// <summary>Serves a minimal real-HTML page for any URL, so the
@@ -3555,7 +4344,7 @@ sealed class SvgImgFetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         return Task.FromResult(uri.AbsolutePath switch
@@ -3627,7 +4416,7 @@ sealed class PostRedirectHandler(int status) : HttpMessageHandler
 sealed class FakeFetcher : PageFetcher
 {
     public TaskCompletionSource ImageCancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         return FetchAsync(uri, cancellationToken);
@@ -3689,12 +4478,12 @@ sealed class RecordingFetcher : PageFetcher
 {
     public List<(string Url, string Method, string? Body, string? ContentType)> Requests { get; } = [];
 
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         return FetchAsync(uri, cancellationToken);
     }
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         return FetchAsync(uri, method, body, contentType, cancellationToken);
@@ -3906,7 +4695,7 @@ sealed class FakeParser : IHtmlByteParser
 /// path (FakeParser ignores the bytes).</summary>
 sealed class FetchStubFetcher : PageFetcher
 {
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("hello fetch")));
@@ -3942,7 +4731,7 @@ sealed class GatedStyleFetcher : PageFetcher
         return new(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html));
     }
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         StyleRequested.TrySetResult();
@@ -3959,7 +4748,7 @@ sealed class GatedSubmitFetcher : PageFetcher
     public List<string> Requests { get; } = [];
     public void Release() => gate.TrySetResult();
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         Requests.Add(uri.OriginalString);
@@ -3967,7 +4756,7 @@ sealed class GatedSubmitFetcher : PageFetcher
         return new(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed"));
     }
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         Requests.Add(uri.OriginalString);
@@ -3987,7 +4776,7 @@ sealed class OrderFetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
         => Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("link:a.css\nlink:b.css\ntext:styled")));
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         var url = uri.ToString();
@@ -4015,7 +4804,7 @@ sealed class ConcurrencyFetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
         => Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("img:one.png\nimg:two.png\nimg:one.png\nimg:three.png\nimg:four.png\nimg:five.png\nimg:six.png\ntext:after")));
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         var url = uri.ToString();
@@ -4047,7 +4836,7 @@ sealed class GatedImageFetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
         => Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("img:pic.png\ntext:after image")));
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         await gate.Task;
@@ -4077,7 +4866,7 @@ sealed class SharedLimitFetcher : PageFetcher
         return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes(lines)));
     }
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         lock (sync) { Started++; running++; Peak = Math.Max(Peak, running); }
@@ -4096,6 +4885,14 @@ internal sealed class NavStubFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+
+    // Script-initiated navigation rides the checked transport
+    // (section 66): the stub serves it from the same canned web.
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
 }
 
 /// <summary>Serves one page naming N distinct images; every
@@ -4116,7 +4913,7 @@ sealed class DelayedImageFetcher : PageFetcher
         return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes(lines)));
     }
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         lock (sync) { running++; Peak = Math.Max(Peak, running); }
@@ -4150,7 +4947,7 @@ sealed class ManyStylesFetcher : PageFetcher
         return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes(lines)));
     }
 
-    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         var name = uri.Segments[^1]; // s{i}.css
@@ -4182,7 +4979,7 @@ sealed class ManyImageFetcher : PageFetcher
         return Task.FromResult(new FetchedPage(uri, 200, "image/png", null, png));
     }
 
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         return FetchAsync(uri, cancellationToken);
@@ -4206,7 +5003,7 @@ internal sealed class FormScriptFetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
             Encoding.UTF8.GetBytes("form:https://fs.test/land\nninput:q:v\nnsubmit:go:Go\nendform")));
 
-    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default)
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
         return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",

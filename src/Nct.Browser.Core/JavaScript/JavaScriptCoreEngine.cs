@@ -42,7 +42,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     /// silently dropping the page's event listeners and pending timers.
     /// Binding a different document replaces the bindings and everything
     /// they registered.</summary>
-    public void BindDocument(BrowserDocument document, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null)
+    public void BindDocument(BrowserDocument document, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null)
     {
         ArgumentNullException.ThrowIfNull(document);
         lock (gate)
@@ -51,7 +51,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             if (dom is not null && ReferenceEquals(boundDocument, document)) return;
             dom?.Dispose();
             boundDocument = document;
-            dom = new DomBindings(context, document, scheduler, controls, layout, network, navigation, cookies, storage);
+            dom = new DomBindings(context, document, scheduler, controls, layout, network, navigation, cookies, storage, sessionStorage, canvas);
         }
     }
 
