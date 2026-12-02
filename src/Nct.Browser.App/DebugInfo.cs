@@ -65,6 +65,21 @@ public static class DebugInfo
         return b.ToString();
     }
 
+    /// <summary>Complete node and attribute snapshot for offline diagnostics.</summary>
+    public static string DomJson(BrowserPageView view)
+    {
+        if (view.Document is not { } document) return "{\"nodes\":[]}";
+        var paths = new Dictionary<string, string>(StringComparer.Ordinal);
+        BuildPaths(document.DocumentNode, "", paths);
+        var nodes = new[] { document.DocumentNode }.Concat(document.Descendants(document.DocumentNode)).Select(node => new
+        {
+            id = node.Id, parentId = node.Parent?.Id, path = paths.GetValueOrDefault(node.Id),
+            kind = node.Kind.ToString(), name = node.Name, node.Namespace, node.Text,
+            attributes = node.Attributes.ToDictionary(a => a.Key, a => a.Value, StringComparer.Ordinal)
+        });
+        return JsonSerializer.Serialize(new { nodes }, new JsonSerializerOptions { WriteIndented = true });
+    }
+
     private static void DumpNode(BrowserDocument.Node node, int depth, StringBuilder b)
     {
         var pad = new string(' ', depth * 2);
@@ -135,6 +150,40 @@ public static class DebugInfo
     }
 
     public static string LogText() => string.Join(Environment.NewLine, BrowserDebugLog.Tail(400));
+
+    /// <summary>Machine-readable layout and computed styles for a headless capture.</summary>
+    public static string CaptureJson(BrowserPageView view, Uri input, IReadOnlyList<string> navigationDiagnostics)
+    {
+        var paths = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (view.Document is { } document) BuildPaths(document.DocumentNode, "", paths);
+        var elements = view.Document?.Descendants(view.Document.DocumentNode)
+            .Where(node => node.Kind == BrowserNodeKind.Element)
+            .Select(node => new
+            {
+                id = node.Id,
+                path = paths.GetValueOrDefault(node.Id),
+                tag = node.Name,
+                styles = view.Styles is { } styles && styles.TryGetValue(node.Id, out var style) ? style.Values : null
+            }).ToArray();
+        var fragments = view.Layout?.Fragments.Select(f => new
+        {
+            boxId = f.BoxId, nodeId = f.SourceNodeId,
+            path = f.SourceNodeId is { } id ? paths.GetValueOrDefault(id) : null,
+            border = new { f.BorderBox.X, f.BorderBox.Y, f.BorderBox.Width, f.BorderBox.Height },
+            content = new { f.ContentBox.X, f.ContentBox.Y, f.ContentBox.Width, f.ContentBox.Height },
+            f.Text, f.FontSize, f.FontFamily, f.Color
+        }).ToArray();
+        return JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1,
+            input = input.ToString(), url = view.CurrentUri?.ToString(),
+            build = new { browser = BuildInfo.BrowserCommit, engine = BuildInfo.EngineCommit, configuration = BuildInfo.Configuration, builtUtc = BuildInfo.BuiltUtc, dirty = BuildInfo.SourceDirty },
+            viewport = new { width = view.LastViewportWidth, height = view.LastViewportHeight },
+            contentHeight = view.Layout?.ContentHeight,
+            elements, fragments,
+            diagnostics = new { navigation = navigationDiagnostics, styles = view.StyleDiagnostics, images = view.ImageDiagnostics, scripts = view.ScriptDiagnostics, layout = view.Layout?.Diagnostics }
+        }, new JsonSerializerOptions { WriteIndented = true });
+    }
 
     /// <summary>
     /// Line-level layout data as JSON, for the text-measurement comparison

@@ -269,7 +269,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // Script failures are diagnostics, never navigation failures.
             Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
-            catch (Exception ex) { BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
             Stage(context, "scripts");
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
@@ -317,7 +317,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // Script failures are diagnostics, never navigation failures.
             Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
-            catch (Exception ex) { BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
             Stage(context, "scripts");
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
@@ -1708,6 +1708,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (!JavaScriptCoreEngine.IsAvailable)
         {
             diagnostics.Add("JavaScriptCore is not present in this build; scripts skipped.");
+            ScriptDiagnostics = diagnostics;
+            BrowserDebugLog.Log("script", diagnostics[^1]);
             var unavailable = context.Trace.Start("JavaScriptCore", context.TraceRoot);
             context.Trace.End(unavailable, TraceState.Skipped, diagnostics[^1]);
             return diagnostics;
@@ -3286,6 +3288,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var context = current!;
         return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; },
             background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+    }
+
+    /// <summary>Record the page paint operations for replay or export. The caller owns the picture.</summary>
+    public SKPicture RecordPicture(double viewportWidth)
+    {
+        var layout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
+        var context = current!;
+        var height = Math.Max(1, Math.Ceiling(Math.Max(layout.ContentHeight, LastViewportHeight)));
+        using var recorder = new SKPictureRecorder();
+        var canvas = recorder.BeginRecording(new SKRect(0, 0, (float)viewportWidth, (float)height));
+        FragmentPainter.Paint(canvas, layout, context.Styles!, images: nodeId => { lock (context.ResourceGate) return context.Images.TryGetValue(nodeId, out var image) ? image : null; },
+            background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document,
+            controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+        return recorder.EndRecording();
     }
 
     /// <summary>If the point hits a fragment whose node is inside an anchor with

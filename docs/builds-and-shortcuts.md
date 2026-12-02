@@ -3,6 +3,26 @@
 How to tell exactly what a running NCT Browser contains, and how
 the two desktop shortcuts on the development rig are kept honest.
 
+## Automatic refresh after a change
+
+Run `powershell -File tools\refresh-shortcuts.ps1` from the checkout containing
+the finished change. The standing instruction in `AGENTS.md` tells coding
+agents to run it as part of completing browser work. It builds Debug into a
+new directory under `C:\dev\nct-browser-snapshots`, checks the assembly's
+embedded revisions, configuration and dirty state, then repoints the Debug
+desktop shortcut to the verified snapshot. Release is built only on request.
+The shortcut is unchanged if a build or verification fails. Already-open
+windows keep running their existing binaries; reopen the shortcut to use the
+new version. Existing snapshots are retained.
+
+The script builds the checkout it lives in, including uncommitted changes; it
+does not commit or copy changes to `C:\dev\nct-browser`. It checks that the
+source revisions and git status did not change during the build. A `dirty=true`
+provenance flag indicates uncommitted content but does not fingerprint it.
+The legacy scripts and `check-shortcuts.ps1` below assume fixed shortcut
+targets and will report snapshot shortcuts as wrong targets. Use the new
+script's verification output for snapshots.
+
 ## Build provenance is baked in, not looked up
 
 Every build of the App embeds its provenance at build time
@@ -31,14 +51,17 @@ The constants include a machine-scannable summary line
 publish and check scripts grep out of the built binary to verify
 an executable without launching it.
 
-## The two shortcuts
+## Legacy fixed shortcut targets
+
+The table and older procedures below describe the prior fixed-target setup.
+After a snapshot refresh, the shortcuts point into the snapshot directory.
 
 | Shortcut | Target | What it is |
 |---|---|---|
 | **NCT Browser (Release)** | `C:\dev\nct-browser-stable\Nct.Browser.App.exe` | A published snapshot (`dotnet publish -c Release`), refreshed only by an explicit publish. It changes when someone publishes, never when source changes. |
 | **NCT Browser (Debug)** | `C:\dev\nct-browser\src\Nct.Browser.App\bin\Debug\net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe` | **The last Debug build output — not automatically the latest source.** It contains whatever was built most recently; if nobody has built since a commit landed, it is stale by exactly that much. Its About panel says which commit it was built from. |
 
-## Refresh and launch both configurations
+## Legacy fixed-target refresh
 
 1. Identify the intended browser and engine commits and the source checkout.
    Both scripts below use `C:\dev\nct-browser`, which may be a different
@@ -66,7 +89,7 @@ a shortcut sets neither. Launch scripts that need the server
 set the variable for that process only and read the launch's
 token from the debug log.
 
-## Publishing (Release)
+## Legacy publishing (Release)
 
 `publish-stable.ps1` (in `C:\dev`, source in the workspace's
 `wsl-rig` folder):
@@ -86,7 +109,7 @@ token from the debug log.
    the **Activity** button in its toolbar and report the same
    revision in `/state`.
 
-## Checking for staleness
+## Legacy staleness check
 
 `check-shortcuts.ps1` (same homes as the publish script) is the
 repeatable check, runnable any time:

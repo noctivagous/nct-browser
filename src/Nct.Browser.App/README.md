@@ -14,27 +14,51 @@ when no listener prevents the default.
 
 ## Launch arguments
 
-Pass an absolute HTTP or HTTPS URL to open it in a window. `--url` is
-optional:
+Pass an HTTP or HTTPS URL, a local HTML path, or a `file:` URL to open it
+in a window. `--url` and `--file` are optional for positional inputs:
 
 ```powershell
 .\Nct.Browser.App.exe --url https://slashdot.org/
+.\Nct.Browser.App.exe --file 'C:\pages\sample.html'
 ```
 
-Render a full-page PNG without opening a window:
+Capture one page in several formats without opening a window:
 
 ```powershell
-.\Nct.Browser.App.exe --headless --screenshot page.png --width 1280 https://slashdot.org/
+.\Nct.Browser.App.exe --headless --width 1280 --screenshot page.png --skp page.skp --pdf page.pdf --report page.json --dom dom.json --diagnostics diagnostics.txt --log log.txt https://slashdot.org/
 ```
 
-`--width` defaults to 1024 pixels and accepts 1 through 8192. Headless
+All output flags are optional individually; headless mode requires at least
+one. `--screenshot` accepts PNG, JPEG (`.jpg` or `.jpeg`), or WebP based on
+its extension; JPEG and WebP use quality 90. PNG is lossless. `--skp` records
+Skia drawing commands; replay can depend on compatible Skia and fonts. `--pdf`
+produces a single page sized to the full capture, with one CSS pixel per PDF
+point; it is not paginated for printing. Very tall pages may exceed PDF viewer
+page-size limits. `--report` writes JSON containing build provenance, viewport,
+element paths and computed styles, fragment geometry, and diagnostics. `--dom`
+writes a JSON node snapshot including all text and attributes. `--diagnostics`
+and `--log` write text; the log is limited to the latest 400 entries and
+redacts debug-server tokens. These files can contain page content and URLs.
+
+Local files are loaded as isolated byte documents. Inline styles and scripts
+work; relative linked stylesheets, scripts and images currently have no base
+URL and cannot load. Local files can be opened only when explicitly specified
+at launch; web pages cannot navigate to arbitrary local files.
+
+`--width` defaults to 1024 pixels and accepts 1 through 8192. It sets the
+capture layout width; navigation-time resource selection currently starts at
+the renderer's default viewport. Headless
 mode uses the same page network capability setting as the app. It captures
 after navigation and initial script execution; image loading is progressive,
 so the capture may precede late images or timers. Output and errors go to
 standard output and standard error, and the exit code is zero on success.
+JavaScript requires the optional native JavaScriptCore bundle described in
+`src/Nct.Browser.Core/JavaScript/native/README.md`; if it is unavailable,
+scripts are skipped and the script diagnostics and log report the reason.
 Use `--help` to display usage. In PowerShell, use `Start-Process -Wait` or
 another process runner that waits for Windows GUI applications when a script
-needs to wait for the PNG and check the exit code.
+needs to wait for output files and check the exit code. Output paths must be
+distinct and cannot overwrite the input file.
 
 ## Debug system
 

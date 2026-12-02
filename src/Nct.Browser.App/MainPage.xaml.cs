@@ -304,11 +304,15 @@ public partial class MainPage : ContentPage
         SetStatus($"Loading {uri}…");
         try
         {
-            var diagnostics = await view.NavigateAsync(uri);
-            var scriptDiagnostics = await view.RunScriptsAsync();
+            if (uri.IsFile && uri != LaunchOptions.Current.Url)
+                throw new InvalidOperationException("Local files can only be opened when specified at launch.");
+            var diagnostics = uri.IsFile
+                ? await view.LoadBytesAsync(await File.ReadAllBytesAsync(uri.LocalPath))
+                : await view.NavigateAsync(uri);
+            var scriptDiagnostics = view.ScriptDiagnostics;
             var notes = diagnostics.Count + view.StyleDiagnostics.Count + view.ImageDiagnostics.Count + scriptDiagnostics.Count;
             SetStatus(notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}");
-            if (view.CurrentUri is { } finalUri)
+            if ((view.CurrentUri ?? (uri.IsFile ? uri : null)) is { } finalUri)
             {
                 UrlEntry.Text = finalUri.ToString();
                 if (push)
