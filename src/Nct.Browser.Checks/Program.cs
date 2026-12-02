@@ -4273,6 +4273,57 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("88: skipped (no Lexbor/JSC)");
 
+
+// 89: window.postMessage (web-platform API programme, slice 6):
+// same-realm delivery as a task, with the JSON-clone subset for
+// data and the targetOrigin rules (mismatch drops silently,
+// malformed syntax throws).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var pmFetcher = new ApiFetcher();
+    var pmView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pmFetcher), pmFetcher, pageCapabilities: networkGrant);
+    await pmView.NavigateAsync(new Uri("https://api.test/"));
+    string PEv(string script) => pmView.Evaluate(script) as string ?? "";
+    bool PB(string script) => PEv(script) == "yes";
+    string PProbe(string expr) => PEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    pmView.Evaluate("window.__msg = []; window.addEventListener('message', e => window.__msg.push(e.data && e.data.n + '@' + e.origin + '@' + (e.source === window))); postMessage({ n: 42 }, '*');");
+    Check(PB("window.__msg.length === 0 ? 'yes' : 'no'"), "89: postMessage does not deliver synchronously");
+    pmView.PumpScriptTasks();
+    Check(PEv("window.__msg.join(',')") == "42@https://api.test@true", "89: the message task delivers data, origin and source");
+    pmView.Evaluate("postMessage({ n: 1 }, 'https://other.test'); postMessage({ n: 2 }, '/');");
+    pmView.PumpScriptTasks();
+    Check(PEv("window.__msg.join(',')") == "42@https://api.test@true,2@https://api.test@true", "89: a mismatched targetOrigin drops silently; '/' delivers");
+    Check(PProbe("postMessage({}, 'not a url')") == "ERR:SyntaxError", "89: a malformed targetOrigin is a SyntaxError");
+    Check(PProbe("(function(){ var o = {}; o.self = o; postMessage(o, '*'); })()") == "ERR:DataCloneError", "89: cyclic data is a DataCloneError");
+    pmView.Dispose();
+}
+else Console.WriteLine("89: skipped (no Lexbor/JSC)");
+
+
+// 90: task and microtask ordering (web-platform API programme,
+// slice 7 — the section 5 verification): one script interleaves
+// promise continuations, queueMicrotask, a MutationObserver
+// delivery and a timer, and the observed order is pinned.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ordFetcher = new ApiFetcher();
+    var ordView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ordFetcher), ordFetcher, pageCapabilities: networkGrant);
+    await ordView.NavigateAsync(new Uri("https://api.test/"));
+    string OEv(string script) => ordView.Evaluate(script) as string ?? "";
+
+    ordView.Evaluate("window.__ord = []; Promise.resolve().then(() => window.__ord.push('promise')); queueMicrotask(() => window.__ord.push('micro')); setTimeout(() => window.__ord.push('timer'), 0); new MutationObserver(() => window.__ord.push('mo')).observe(document.body, { childList: true }); document.body.appendChild(document.createElement('i')); window.__ord.push('sync');");
+    Check(OEv("window.__ord.join(',')") == "sync,promise,micro,mo", "90: microtasks (promises, queueMicrotask, observer delivery) drain in order after the task");
+    ordView.PumpScriptTasks();
+    Check(OEv("window.__ord.join(',')") == "sync,promise,micro,mo,timer", "90: the timer runs as a later task, after the microtask checkpoint");
+
+    ordView.Evaluate("window.__ord2 = []; setTimeout(() => { window.__ord2.push('t1'); Promise.resolve().then(() => window.__ord2.push('t1-micro')); }, 0); setTimeout(() => window.__ord2.push('t2'), 0);");
+    ordView.PumpScriptTasks();
+    Check(OEv("window.__ord2.join(',')") == "t1,t1-micro,t2", "90: each task gets its own microtask checkpoint before the next task");
+    ordView.Dispose();
+}
+else Console.WriteLine("90: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

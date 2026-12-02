@@ -568,6 +568,7 @@ internal sealed class DomBindings : IDisposable
             "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
             "makeXhr" => bindings.MakeXhrObject(ctx),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
+            "windowPostMessage" => bindings.PostMessage(ctx, args, out exception),
             "makeFormData" => bindings.MakeFormDataObject(ctx),
             "makeBlob" => bindings.MakeBlobObject(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
@@ -5053,6 +5054,7 @@ internal sealed class DomBindings : IDisposable
 
     private void InstallInterfaces()
     {
+        SetGlobal("postMessage", MakeHostFunction("windowPostMessage"));
         SetGlobal("__nctConstructEvent", MakeHostFunction("constructEventHost"));
         var eventTargetPrototype = MakeInterface("EventTarget", IntPtr.Zero, InterfaceKind.Illegal);
         nodePrototype = MakeInterface("Node", eventTargetPrototype, InterfaceKind.Illegal);
@@ -6699,6 +6701,65 @@ internal sealed class DomBindings : IDisposable
             entries.Add(entry);
         }
         if (entries.Count > 0) InvokeObserverCallback(state.Callback, state.Self, entries);
+    }
+
+    // ---- window.postMessage (API programme, slice 6) ------------------
+    //
+    // Same-realm staging of the §7 messaging work: a window can
+    // post to itself, delivered as a task with a message event
+    // (data through the same JSON serialization as history state,
+    // origin set to this page's serialized origin, source the
+    // window). Cross-frame delivery waits on the frame-realm
+    // design recorded in the iframe pilot: child realms live in
+    // separate JavaScriptCore context groups today, so there is
+    // no shared heap to deliver into.
+
+    private string SerializedOrigin()
+    {
+        if (navigation?.CurrentUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")
+            return $"{uri.Scheme}://{uri.Authority}";
+        return "null";
+    }
+
+    private IntPtr PostMessage(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var dataJson = JsonStringify(ctx, args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), out var serError);
+        if (serError != IntPtr.Zero) { exception = serError; return JSValueMakeUndefined(ctx); }
+        string? targetOrigin = null;
+        if (args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1]))
+        {
+            if (JSValueIsObject(ctx, args[1]))
+            {
+                var prop = GetNamedProp(ctx, args[1], "targetOrigin");
+                if (prop != IntPtr.Zero && !JSValueIsUndefined(ctx, prop)) targetOrigin = ToManagedString(ctx, prop);
+            }
+            else targetOrigin = ToManagedString(ctx, args[1]);
+        }
+        var origin = SerializedOrigin();
+        if (targetOrigin is not (null or "*" or "/"))
+        {
+            if (!Uri.TryCreate(targetOrigin, UriKind.Absolute, out var targetUri) || targetUri.Scheme is not ("http" or "https"))
+            {
+                exception = MakeNamedError("SyntaxError", $"'{targetOrigin}' is not a valid target origin.");
+                return JSValueMakeUndefined(ctx);
+            }
+            if ($"{targetUri.Scheme}://{targetUri.Authority}" != origin) return JSValueMakeUndefined(ctx); // addressed elsewhere: not delivered
+        }
+        scheduler.Post(() => DispatchMessageEvent(dataJson, origin));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void DispatchMessageEvent(string? dataJson, string origin)
+    {
+        if (disposed) return;
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("message", out var list) || list.Count == 0) return;
+        var state = new EventState { Type = "message", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        SetProp(eventObject, "data", dataJson is null ? JSValueMakeNull(context) : JsonParse(context, dataJson));
+        SetProp(eventObject, "origin", MakeString(context, origin));
+        SetProp(eventObject, "source", JSContextGetGlobalObject(context));
+        DeliverToWindowListeners(state, eventObject, list);
     }
 
     // ---- helpers ----------------------------------------------------------------
