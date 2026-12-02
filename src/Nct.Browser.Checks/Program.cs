@@ -2629,6 +2629,36 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - flex-column indefinite-main check not run");
 
+// ---- 51. Attribute selector operators (Slashdot task): ~= |= ^=
+// $= *= and the i flag work in the cascade AND in querySelectorAll
+// (one shared engine parser), escapes are honoured, and matching
+// reacts to attribute mutation in both surfaces. Slashdot's own
+// sheets carry ~20 such rules that were previously skipped whole,
+// and a page script died on the same parser error (script 27).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var attrFetch = new AttrSelectorFetcher();
+    using var a51View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), attrFetch), attrFetch, networkGrant);
+    await a51View.NavigateAsync(new Uri("https://attrsel.test/"));
+    a51View.Relayout(400, 300);
+    var one51 = a51View.Layout!.Fragments.First(f => f.Text == "one");
+    Check(one51.Color == "#222222", $"attr-selectors: the ~= rule wins the cascade for a token match (color {one51.Color})");
+    Check((double?)a51View.Evaluate("document.querySelectorAll('[data-kind~=beta]').length") == 1, "attr-selectors: querySelectorAll ~= counts token members only");
+    Check((double?)a51View.Evaluate("document.querySelectorAll('[data-kind^=alp]').length") == 2, "attr-selectors: querySelectorAll ^= matches prefixes");
+    Check((double?)a51View.Evaluate("document.querySelectorAll('[data-kind$=beta]').length") == 1, "attr-selectors: querySelectorAll $= matches suffixes");
+    Check((double?)a51View.Evaluate("document.querySelectorAll('[data-kind*=pha]').length") == 2, "attr-selectors: querySelectorAll *= matches substrings");
+    Check((double?)a51View.Evaluate("document.querySelectorAll('[data-kind|=alpha]').length") == 0, "attr-selectors: querySelectorAll |= needs exact or hyphenated");
+    Check((double?)a51View.Evaluate("document.querySelectorAll('[data-kind=\"ALPHA BETA\" i]').length") == 1, "attr-selectors: the i flag compares case-insensitively");
+    a51View.Evaluate("document.querySelectorAll('p')[1].setAttribute('data-kind', 'alpha-x')");
+    Check((double?)a51View.Evaluate("document.querySelectorAll('[data-kind|=alpha]').length") == 1, "attr-selectors: |= sees the mutated attribute");
+    a51View.Evaluate("document.querySelectorAll('p')[0].setAttribute('data-kind', 'gamma delta')");
+    a51View.Relayout(400, 300);
+    var one51b = a51View.Layout!.Fragments.First(f => f.Text == "one");
+    Check(one51b.Color == "#333333", $"attr-selectors: the cascade restyles after mutation (color {one51b.Color})");
+    Console.WriteLine("Browser attribute-selector checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - attribute-selector checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -2758,6 +2788,24 @@ sealed class FlexColumnFetcher : PageFetcher
         + "</style></head><body>"
         + "<div class=\"col\"><div class=\"grow\">first</div><div class=\"fixed\">second</div></div>"
         + "<div>after</div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section-51 fixture: two paragraphs whose
+/// data-kind values exercise every attribute operator, styled by
+/// ~= rules.</summary>
+sealed class AttrSelectorFetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "p { color: #111111; }"
+        + "p[data-kind~=beta] { color: #222222; }"
+        + "p[data-kind~=delta] { color: #333333; }"
+        + "</style></head><body>"
+        + "<p data-kind=\"alpha beta\">one</p>"
+        + "<p data-kind=\"alphabet\">two</p>"
         + "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
