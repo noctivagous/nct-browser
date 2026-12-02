@@ -9,25 +9,39 @@ Run `powershell -File tools\refresh-shortcuts.ps1` from the checkout containing
 the finished change. The standing instruction in `AGENTS.md` tells coding
 agents to run it as part of completing browser work. It builds Debug into a
 new directory under `C:\dev\nct-browser-snapshots`, checks the assembly's
-embedded revisions, configuration and dirty state, then repoints the Debug
-desktop shortcut to the verified snapshot. Release is built only on request.
-The shortcut is unchanged if a build or verification fails. Already-open
-windows keep running their existing binaries; reopen the shortcut to use the
-new version. Existing snapshots are retained.
+embedded revisions, configuration and dirty state, then records the verified
+snapshot as the current Debug build in
+`C:\dev\nct-browser-snapshots\current-debug.txt` (line 1: the exe path;
+line 2: its `NCTBUILD` line). Release is built only on request.
+The pointer is unchanged if a build or verification fails. Already-open
+windows keep running their existing binaries; reopen the desktop icon to
+use the new version. Existing snapshots are retained.
 
-## All-in-one: rebuild if stale, then launch
+## The desktop Debug icon runs the launcher script
+
+The **NCT Browser (Debug)** desktop icon does not point at a built
+executable. It runs `tools\launch-debug.ps1` via `powershell.exe`
+(`-ExecutionPolicy Bypass -File …`), with the checkout as its working
+directory and its icon image taken from the recorded snapshot's exe.
+Double-clicking it therefore always gives the same guarantee: pull if
+clean, build the Debug version first if the recorded build is stale,
+then launch — or just launch when the recorded build is current.
 
 `powershell -File tools\launch-debug.ps1` (from the checkout) is the
-one command for "run the current Debug build": if both trees are
-clean it fast-forward pulls the checkout and its engine submodule
-first (a dirty tree is never pulled or discarded — the pull is
-skipped and the build carries `dirty=true`; `-NoPull` skips the pull
-entirely), rebuilds via `refresh-shortcuts.ps1` only when the Debug
-shortcut's embedded provenance does not name the checkout's browser
-and engine HEADs with `dirty=false`, then launches the shortcut —
-stopping a running older binary, and leaving an already-running
-current build alone. The running process's path is verified against
-the shortcut target. Release is never touched.
+same thing from a terminal: if both trees are clean it fast-forward
+pulls the checkout and its engine submodule first (a dirty tree is
+never pulled or discarded — the pull is skipped and the build carries
+`dirty=true`; `-NoPull` skips the pull entirely), rebuilds via
+`refresh-shortcuts.ps1` only when the recorded build's embedded
+provenance does not name the checkout's browser and engine HEADs with
+`dirty=false`, then launches the recorded exe directly — stopping a
+running older binary, and leaving an already-running current build
+alone. The running process's path is verified against the recorded
+target. The script also creates/repairs the desktop icon to point at
+itself, and `refresh-shortcuts.ps1` never touches the icon. Failures
+are appended to `C:\dev\nct-browser-snapshots\launch-debug.log` and,
+for interactive launches, shown in a message box. Release is never
+touched.
 
 The script builds the checkout it lives in, including uncommitted changes; it
 does not commit or copy changes to `C:\dev\nct-browser`. It checks that the

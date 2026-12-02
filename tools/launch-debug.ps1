@@ -1,36 +1,51 @@
 <#
 .SYNOPSIS
-All-in-one: rebuild the Debug snapshot if the desktop shortcut is not
-current, then launch it.
+All-in-one: rebuild the Debug snapshot if it is not current, then launch it.
+This is what the desktop "NCT Browser (Debug)" icon runs.
 
 .DESCRIPTION
-Run from anywhere; the repo is the checkout this script lives in.
+The desktop icon does NOT point at a built executable. It points at
+this script (via powershell.exe), so double-clicking it always gives
+the same guarantee: the current Debug build, built first if needed.
 
-1. If the browser tree is clean, fetch and fast-forward pull the repo
-   (and its layout-engine submodule) first, so "current" is judged
-   against origin/main. A dirty tree is never pulled or discarded:
-   the pull is skipped, the build below carries dirty=true, and the
-   script says so. Pass -NoPull to skip the pull step entirely.
-2. The Debug shortcut is current when its target's embedded NCTBUILD
-   names this checkout's browser HEAD and engine HEAD, config=Debug,
+Which snapshot is current is recorded by tools\refresh-shortcuts.ps1
+in C:\dev\nct-browser-snapshots\current-debug.txt (line 1: the exe
+path; line 2: its NCTBUILD line). The desktop icon is never repointed
+at a build.
+
+Steps:
+1. Self-heal the desktop icon: if "NCT Browser (Debug).lnk" does not
+   point at this script in this checkout, repoint it (icon taken from
+   the current snapshot's exe when one exists).
+2. If the browser tree is clean, fetch and fast-forward pull the repo
+   (and its layout-engine submodule), so "current" is judged against
+   origin/main. A dirty tree is never pulled or discarded: the pull
+   is skipped, the build carries dirty=true, and the script says so.
+   Pass -NoPull to skip the pull step entirely.
+3. The recorded snapshot is current when its embedded NCTBUILD names
+   this checkout's browser HEAD and engine HEAD, config=Debug,
    dirty=false, and both trees are clean. (dirty=true can never prove
    currency: it flags uncommitted content without identifying it.)
-3. If not current, tools\refresh-shortcuts.ps1 builds and verifies a
-   new snapshot and repoints the shortcut.
-4. Any running browser from a different binary is stopped, the
-   shortcut is launched, and the running process's path is verified
-   against the shortcut target. If the current build is already
-   running, it is left alone.
+4. If not current, tools\refresh-shortcuts.ps1 builds and verifies a
+   new snapshot and updates the pointer.
+5. Any running browser from a different binary is stopped, the
+   recorded exe is launched directly, and the running process's path
+   is verified. If the current build is already running, it is left
+   alone.
 
-Release is never touched by this script.
+Failures are appended to C:\dev\nct-browser-snapshots\launch-debug.log
+and, when the script was started interactively (e.g. by double-click),
+also shown in a message box. Release is never touched.
 #>
 param([switch]$NoPull)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $engine = Join-Path $repo 'external\nct-layout-engine'
+$buildRoot = 'C:\dev\nct-browser-snapshots'
+$pointerPath = Join-Path $buildRoot 'current-debug.txt'
+$logPath = Join-Path $buildRoot 'launch-debug.log'
 $desktop = [Environment]::GetFolderPath('Desktop')
 $shortcutPath = Join-Path $desktop 'NCT Browser (Debug).lnk'
-$shell = New-Object -ComObject WScript.Shell
 
 function Get-Revision([string]$path) {
     $value = git -C $path rev-parse HEAD
@@ -42,9 +57,11 @@ function Test-Dirty([string]$path) {
     if ($LASTEXITCODE -ne 0) { throw "Cannot read git status in $path" }
     return $lines.Count -gt 0
 }
-function Get-ShortcutTarget {
-    if (-not (Test-Path -LiteralPath $shortcutPath)) { return $null }
-    return $shell.CreateShortcut($shortcutPath).TargetPath
+function Get-RecordedTarget {
+    if (-not (Test-Path -LiteralPath $pointerPath)) { return $null }
+    $lines = @(Get-Content -LiteralPath $pointerPath)
+    if ($lines.Count -eq 0) { return $null }
+    return $lines[0].Trim()
 }
 function Get-Embedded([string]$exePath) {
     if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) { return $null }
@@ -61,60 +78,96 @@ function Get-Embedded([string]$exePath) {
     }
     return $null
 }
-
-# 1. Pull (clean trees only)
-if (-not $NoPull) {
-    if ((Test-Dirty $repo) -or (Test-Dirty $engine)) {
-        Write-Host 'Working tree is dirty: skipping the pull. The build will be marked dirty=true and cannot be proven identical to any commit.'
-    } else {
-        git -C $repo fetch origin | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
-        git -C $repo merge --ff-only origin/main | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Fast-forward pull failed (local HEAD has diverged from origin/main); nothing was changed.' }
-        git -C $repo submodule update --init external/nct-layout-engine | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Submodule update failed' }
-        Write-Host "Pulled: browser $(Get-Revision $repo), engine $(Get-Revision $engine)"
+function Set-LauncherShortcut {
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $wantArgs = "-ExecutionPolicy Bypass -File `"$PSScriptRoot\launch-debug.ps1`""
+    $shell = New-Object -ComObject WScript.Shell
+    $needsSave = $true
+    if (Test-Path -LiteralPath $shortcutPath) {
+        $existing = $shell.CreateShortcut($shortcutPath)
+        if ($existing.TargetPath -eq $psExe -and $existing.Arguments -eq $wantArgs -and $existing.WorkingDirectory -eq $repo) { $needsSave = $false }
     }
+    if (-not $needsSave) { return }
+    $link = $shell.CreateShortcut($shortcutPath)
+    $link.TargetPath = $psExe
+    $link.Arguments = $wantArgs
+    $link.WorkingDirectory = $repo
+    $link.Description = 'Builds the current Debug NCT Browser first if stale, then launches it (tools\launch-debug.ps1)'
+    $recorded = Get-RecordedTarget
+    if ($recorded -and (Test-Path -LiteralPath $recorded)) { $link.IconLocation = "$recorded,0" }
+    $link.Save()
+    Write-Host "Desktop icon set to run this script: $shortcutPath"
 }
 
-$head = Get-Revision $repo
-$engineHead = Get-Revision $engine
-$dirty = (Test-Dirty $repo) -or (Test-Dirty $engine)
+try {
+    New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
+    Set-LauncherShortcut
 
-# 2/3. Rebuild if the shortcut is not current
-$target = Get-ShortcutTarget
-$info = Get-Embedded $target
-$current = $info -and -not $dirty -and $info.Browser -eq $head -and $info.Engine -eq $engineHead -and $info.Config -eq 'Debug' -and $info.Dirty -eq 'false'
-if ($current) {
-    Write-Host "Shortcut already current: browser=$head engine=$engineHead config=Debug dirty=false"
-} else {
-    if ($info) { Write-Host "Shortcut not current (target build: browser=$($info.Browser) engine=$($info.Engine) dirty=$($info.Dirty); checkout: browser=$head engine=$engineHead dirty=$dirty). Rebuilding..." }
-    else { Write-Host 'Shortcut target has no readable build provenance. Rebuilding...' }
-    & (Join-Path $PSScriptRoot 'refresh-shortcuts.ps1')
-    if ($LASTEXITCODE -ne 0) { throw 'refresh-shortcuts.ps1 failed; the shortcut was not changed and nothing was launched.' }
-    $target = Get-ShortcutTarget
+    # Pull (clean trees only)
+    if (-not $NoPull) {
+        if ((Test-Dirty $repo) -or (Test-Dirty $engine)) {
+            Write-Host 'Working tree is dirty: skipping the pull. The build will be marked dirty=true and cannot be proven identical to any commit.'
+        } else {
+            git -C $repo fetch origin | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
+            git -C $repo merge --ff-only origin/main | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Fast-forward pull failed (local HEAD has diverged from origin/main); nothing was changed.' }
+            git -C $repo submodule update --init external/nct-layout-engine | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Submodule update failed' }
+            Write-Host "Pulled: browser $(Get-Revision $repo), engine $(Get-Revision $engine)"
+        }
+    }
+
+    $head = Get-Revision $repo
+    $engineHead = Get-Revision $engine
+    $dirty = (Test-Dirty $repo) -or (Test-Dirty $engine)
+
+    # Rebuild if the recorded snapshot is not current
+    $target = Get-RecordedTarget
     $info = Get-Embedded $target
-    if (-not $info -or $info.Browser -ne $head -or $info.Engine -ne $engineHead) {
-        throw 'The rebuilt snapshot does not name the checkout revisions; not launching.'
+    $current = $info -and -not $dirty -and $info.Browser -eq $head -and $info.Engine -eq $engineHead -and $info.Config -eq 'Debug' -and $info.Dirty -eq 'false'
+    if ($current) {
+        Write-Host "Recorded Debug build already current: browser=$head engine=$engineHead config=Debug dirty=false"
+    } else {
+        if ($info) { Write-Host "Recorded Debug build not current (build: browser=$($info.Browser) engine=$($info.Engine) dirty=$($info.Dirty); checkout: browser=$head engine=$engineHead dirty=$dirty). Rebuilding..." }
+        else { Write-Host 'No recorded Debug build with readable provenance. Rebuilding...' }
+        & (Join-Path $PSScriptRoot 'refresh-shortcuts.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'refresh-shortcuts.ps1 failed; the recorded build was not changed and nothing was launched.' }
+        $target = Get-RecordedTarget
+        $info = Get-Embedded $target
+        if (-not $info -or $info.Browser -ne $head -or $info.Engine -ne $engineHead) {
+            throw 'The rebuilt snapshot does not name the checkout revisions; not launching.'
+        }
+        Write-Host "Rebuilt: browser=$($info.Browser) engine=$($info.Engine) config=$($info.Config) dirty=$($info.Dirty)"
+        Set-LauncherShortcut
     }
-    Write-Host "Rebuilt: browser=$($info.Browser) engine=$($info.Engine) config=$($info.Config) dirty=$($info.Dirty)"
-}
 
-# 4. Launch (leaving an already-running current build alone)
-$running = @(Get-Process Nct.Browser.App -ErrorAction SilentlyContinue)
-$runningCurrent = @($running | Where-Object { $_.Path -eq $target })
-if ($runningCurrent.Count -gt 0) {
-    Write-Host "Already running the current build (pid $($runningCurrent[0].Id)): $target"
-    return
+    # Launch (leaving an already-running current build alone)
+    $running = @(Get-Process Nct.Browser.App -ErrorAction SilentlyContinue)
+    $runningCurrent = @($running | Where-Object { $_.Path -eq $target })
+    if ($runningCurrent.Count -gt 0) {
+        Write-Host "Already running the current build (pid $($runningCurrent[0].Id)): $target"
+        return
+    }
+    if ($running.Count -gt 0) {
+        Write-Host 'Stopping the running browser (it is an older/different binary)...'
+        $running | Stop-Process -Force
+        Start-Sleep -Seconds 2
+    }
+    Start-Process -FilePath $target -WorkingDirectory (Split-Path $target)
+    Start-Sleep -Seconds 8
+    $now = @(Get-Process Nct.Browser.App -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target })
+    if ($now.Count -eq 0) { throw "The browser did not start from the recorded target: $target" }
+    Write-Host "Launched (pid $($now[0].Id)): $target"
+    Write-Host "NCTBUILD|browser=$($info.Browser)|engine=$($info.Engine)|config=$($info.Config)|built=$($info.Built)|dirty=$($info.Dirty)"
+} catch {
+    $stamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    Add-Content -LiteralPath $logPath -Value "$stamp  FAILED: $($_.Exception.Message)"
+    Write-Host "launch-debug failed: $($_.Exception.Message)"
+    Write-Host "Log: $logPath"
+    if (-not [Console]::IsOutputRedirected) {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show("NCT Browser (Debug) could not build/launch:`n`n$($_.Exception.Message)`n`nLog: $logPath", 'NCT Browser launch failed') | Out-Null
+    }
+    exit 1
 }
-if ($running.Count -gt 0) {
-    Write-Host 'Stopping the running browser (it is an older/different binary)...'
-    $running | Stop-Process -Force
-    Start-Sleep -Seconds 2
-}
-Start-Process -FilePath $shortcutPath
-Start-Sleep -Seconds 8
-$now = @(Get-Process Nct.Browser.App -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target })
-if ($now.Count -eq 0) { throw "The browser did not start from the shortcut target: $target" }
-Write-Host "Launched (pid $($now[0].Id)): $target"
-Write-Host "NCTBUILD|browser=$($info.Browser)|engine=$($info.Engine)|config=$($info.Config)|built=$($info.Built)|dirty=$($info.Dirty)"
