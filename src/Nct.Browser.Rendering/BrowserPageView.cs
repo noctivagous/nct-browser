@@ -429,20 +429,41 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// the context is current — a late result from a replaced page
     /// lands in its own (disposed) context or nowhere, never in the
     /// page now displayed.</summary>
-    private void StartImageCollection(PageContext context, Uri? baseUri)
+    /// <summary>Section 5's A/B switch: NCT_WORK_SCHEDULER=0 runs
+    /// image collection on the pre-pilot path (per-pass semaphore,
+    /// unbounded decode) so the two can be measured against each
+    /// other on identical fixtures; anything else uses the
+    /// scheduler. Read per pass, so a host can flip it live.</summary>
+    internal static bool WorkSchedulerEnabled =>
+        Environment.GetEnvironmentVariable("NCT_WORK_SCHEDULER") != "0";
+
+    /// <summary>Section 5's single priority experiment:
+    /// NCT_WORK_SCHEDULER_PRIORITY=1 fetches the post-script pass's
+    /// images at Background urgency, so script-inserted images
+    /// yield fetch slots to the initial pass and to a newer page.
+    /// Off by default; measured in docs/page-work-evaluation.md.</summary>
+    internal static bool WorkSchedulerPriorityExperiment =>
+        Environment.GetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY") == "1";
+
+    private void StartImageCollection(PageContext context, Uri? baseUri, bool postScript = false)
     {
         var targets = SnapshotImageTargets(context);
         context.ImagesTask = Task.Run(async () =>
         {
             await context.ImageGate.WaitAsync();
-            try { await CollectImagesAsync(context, targets, baseUri, context.Token); }
+            try { await CollectImagesAsync(context, targets, baseUri, context.Token, postScript); }
             catch (Exception ex) { BrowserDebugLog.Log("image", $"image collection failed: {ex.Message}"); }
             finally { context.ImageGate.Release(); }
         });
     }
 
-    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src)> targets, Uri? baseUri, CancellationToken cancellationToken)
+    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src)> targets, Uri? baseUri, CancellationToken cancellationToken, bool postScript = false)
     {
+        if (!WorkSchedulerEnabled)
+        {
+            await CollectImagesLegacyAsync(context, targets, baseUri, cancellationToken);
+            return;
+        }
         // Pilot integration for the page work scheduler (task list
         // section 4): fetches and decodes are scheduler work items
         // — fetches as AsyncIo (bounded 4 per page / 8 total,
@@ -465,6 +486,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 PageKey = context,
                 Generation = context.Generation,
                 Execution = WorkExecution.AsyncIo,
+                // The priority experiment: script-inserted images
+                // (the post-script pass) yield to everything else.
+                Urgency = postScript && WorkSchedulerPriorityExperiment ? WorkUrgency.Background : WorkUrgency.Normal,
                 Cancellation = cancellationToken,
                 Run = async token =>
                 {
@@ -542,6 +566,80 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 byUri[target.AbsoluteUri] = fetchHandle;
             }
             pending.Add(AcceptAsync(nodeId, src, fetchHandle));
+        }
+        await Task.WhenAll(pending);
+        BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
+        foreach (var diagnostic in context.ImageDiagnostics) BrowserDebugLog.Log("image", diagnostic);
+        context.ImageRevision++;
+        Stage(context, "images");
+    }
+
+    /// <summary>The pre-pilot image path, retained as section 5's
+    /// A/B baseline and fallback (NCT_WORK_SCHEDULER=0): fetches
+    /// bounded by a per-pass semaphore (4), shared per URI, decode
+    /// inline on the accept continuation (unbounded). Acceptance,
+    /// diagnostics and the pass tail are identical to the
+    /// scheduler path's.</summary>
+    private async Task CollectImagesLegacyAsync(PageContext context, IReadOnlyList<(string NodeId, string Src)> targets, Uri? baseUri, CancellationToken cancellationToken)
+    {
+        var fetchGate = new SemaphoreSlim(4);
+        var byUri = new Dictionary<string, Task<FetchedPage>>(StringComparer.Ordinal);
+        var pending = new List<Task>();
+
+        async Task<FetchedPage> FetchSharedAsync(Uri target)
+        {
+            var trace = context.Trace.Start($"Image request: {target}", context.TraceRoot);
+            try
+            {
+                await fetchGate.WaitAsync(cancellationToken);
+                try { var result = await FetchCheckedForContextAsync(context, target, cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
+                finally { fetchGate.Release(); }
+            }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
+        }
+
+        async Task AcceptAsync(string nodeId, string src, Task<FetchedPage> fetchTask)
+        {
+            try
+            {
+                var fetched = await fetchTask;
+                if (context.Token.IsCancellationRequested) return;
+                var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
+                SKImage? image;
+                try { image = SKImage.FromEncodedData(fetched.Bytes); }
+                catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
+                if (image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
+                context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}");
+                bool accepted;
+                lock (context.ResourceGate)
+                {
+                    accepted = !context.IsDisposed && !context.Images.ContainsKey(nodeId);
+                    if (accepted)
+                    {
+                        context.Images[nodeId] = image;
+                        context.ImageSizes[nodeId] = (image.Width, image.Height);
+                        context.ImageRevision++;
+                    }
+                }
+                if (!accepted) { image.Dispose(); return; }
+                if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+            }
+            catch (OperationCanceledException) { /* superseded or cancelled: stay silent */ }
+            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); }
+        }
+
+        foreach (var (nodeId, src) in targets)
+        {
+            if (context.Token.IsCancellationRequested) break;
+            lock (context.ResourceGate) { if (context.Images.ContainsKey(nodeId)) continue; }
+            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
+            var target = new Uri(baseUri, src);
+            if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchTask))
+            {
+                fetchTask = FetchSharedAsync(target);
+                byUri[target.AbsoluteUri] = fetchTask;
+            }
+            pending.Add(AcceptAsync(nodeId, src, fetchTask));
         }
         await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
@@ -1505,7 +1603,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // in this subset the lifecycle events below do not wait for
         // images to arrive.
         await CollectAuthorStylesAsync(context, context.Uri, cancellationToken);
-        StartImageCollection(context, context.Uri);
+        StartImageCollection(context, context.Uri, postScript: true);
         CollectSvgRoots(context);
         // Lifecycle events, in the order pages expect them: the document's
         // DOMContentLoaded (which also reaches window listeners as its

@@ -2284,6 +2284,29 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
     Console.WriteLine("Browser pilot shared-limit checks passed");
 }
 
+// ---- 45. Section 5's switches: the legacy image path (the A/B
+// baseline) still collects correctly with the scheduler off, and
+// the priority experiment does not change what lands.
+{
+    async Task GatedLands(string label)
+    {
+        var fetch = new GatedImageFetcher();
+        using var view = new BrowserPageView(new BrowserSession(new FakeParser(), fetch), fetch, networkGrant);
+        await view.NavigateAsync(new Uri("https://img.test/"));
+        Check(view.ImageCount == 0, $"{label}: the page publishes while its image is still gated");
+        fetch.Release();
+        for (int i = 0; i < 100 && view.ImageCount == 0; i++) await Task.Delay(50);
+        Check(view.ImageCount == 1, $"{label}: the gated image lands after release");
+    }
+    Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER", "0");
+    try { await GatedLands("legacy path (NCT_WORK_SCHEDULER=0)"); }
+    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER", null); }
+    Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", "1");
+    try { await GatedLands("priority experiment (NCT_WORK_SCHEDULER_PRIORITY=1)"); }
+    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", null); }
+    Console.WriteLine("Browser section-5 switch checks passed");
+}
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception

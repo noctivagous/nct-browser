@@ -49,8 +49,8 @@ This is a target boundary, not a claim that the layers exist today. Build on `Pa
 
 ## 5. Observe and evaluate
 
-- [ ] Start with the page work model's observe-only milestone. Add a single switchable priority experiment only after correctness and baseline measurements exist; no speculative work may change required behavior.
-- [ ] Compare the existing path and pilot with identical fixtures and rig conditions: first paint, interaction latency, total completion, CPU, memory, concurrency, queue wait, fairness and correctness. Record negative or inconclusive outcomes as well as improvements.
+- [x] Start with the page work model's observe-only milestone. Add a single switchable priority experiment only after correctness and baseline measurements exist; no speculative work may change required behavior.
+- [x] Compare the existing path and pilot with identical fixtures and rig conditions: first paint, interaction latency, total completion, CPU, memory, concurrency, queue wait, fairness and correctness. Record negative or inconclusive outcomes as well as improvements.
 - [ ] Exercise long-text, image-heavy, script-populated and growing-document fixtures, including viewport changes, anchor or geometry demands, and navigation replacement. Use full recalculation as the fallback and correctness reference where relevant.
 
 ## 6. Completion and handoff
