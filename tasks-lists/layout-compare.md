@@ -86,3 +86,84 @@ document order.
   app and a windowed Chrome) is unchanged and remains the
   per-page conformance gate; these flags are the headless,
   self-contained path.
+
+## Follow-through: the Slashdot disjoint investigation (2026-12-02, advisor-directed)
+
+The advisor's order: classify the 575 disjoint before assuming one
+cause; reduce the article-header case first; fix the earliest
+general cause; re-run the same comparison and report
+disjoint-to-intersecting movement; keep the other buckets as
+separate residuals.
+
+Classification of the baseline report (773 compared, 575 disjoint):
+415 (72%) small-offset near misses on narrow boxes, drifting
+cumulatively along rows; 156 (27%) vertical displacements over
+200px in the article stream; 2 far off-canvas; 2 horizontal over
+200px. Three causes were confirmed and fixed, all in the engine:
+
+1. **font-size inheritance compounded per level** (Cascade.cs,
+   ResolveStyle). The cascade stored the raw declared string
+   ("1.1em") in the computed style; font-size is inherited, so each
+   descendant re-resolved the factor against its own parent. The
+   computed px value is now baked into the stored style, the same
+   treatment line-height already had. Slashdot's h2 (1.1em) titles
+   measured 1.21x too wide two levels down.
+2. **Line breaks taken between an inline element's edges and its
+   content** (DocumentLayout.cs LayoutRun; InlineFormatting.cs;
+   Scaffolds/LineBuilder.cs; Scaffolds/DynamicScaffolds.cs). An
+   inline element's margin/border/padding are separate line items
+   (edge items); the breakers broke freely at them, so an element
+   whose edges alone exceed the line width — Slashdot's .extlnk is
+   a 14px inline-block holding a link with 15px side margins —
+   stacked its content a line per piece, and the inline-block's
+   baseline (its last line box) dragged the containing line box
+   down with it. A NoBreakBefore flag now glues each start edge to
+   the element's first content item (through any pure-hang gap
+   item left by a collapsed space) and each end edge to its last
+   item, through all three breakers. ParityChecks gained glue
+   assertions for FlowScaffold and LineBuilder; the compare suite
+   gained testpages/edge-glue.html.
+3. **position:relative offsets were ignored on inline elements**
+   (DocumentLayout.cs LayoutRun). Block boxes shift through
+   BoxLayout.OffsetX/OffsetY; inline elements never applied theirs
+   (Slashdot's .story-title sits 15px left of Chrome). The offset
+   is now recorded per inline element in Collect and folded into
+   the run's per-item shifts over every part the element
+   registered, so nested relative inlines accumulate.
+
+Fixture evidence (headless layout-compare, 1024x768): the reduced
+article header (real markup, subset CSS) went h2 92px to 29px =
+Chrome; the full-stylesheets fixture (real article + classic.css +
+app.css) went h2 93.8 to 29.45 vs Chrome 29.44. Live Slashdot
+re-capture: every sampled article header now has height delta 0.0
+against Chrome (was +73). The live aggregate counts are NOT a
+like-for-like before/after — the front page's story list rotated
+between captures (753 compared vs 773; different stories), so the
+disjoint total is dominated by whichever residuals the current
+page happens to carry.
+
+Gates with all three fixes: Checks sections 1-92 = 939 ok /
+0 failed; ParityChecks exit 0; staircase 7/7; comparison suite
+25/26 — the full run plus a single-page re-run of edge-glue
+through the same suite path after its text was adjusted (see
+the space residual below) — with metrics-fixture (the known
+Times New Roman drift) the only failure.
+
+Still open from the classification (separate residuals, not
+absorbed by these fixes): the poll box containment divergence
+(#poll-content 20px here vs 530 in Chrome; #pollBooth 1108 vs
+447); a body-level iframe at the 150px default replaced height
+vs 1px in Chrome; the two far off-canvas boxes; the remaining
+small-offset near misses; an inline-element box residual — a link
+whose text is " (nerds.xyz) " (spaces inside the element) reports
+~6.7px wider here than in Chrome: the word itself measures
+exactly (59.34 both), the difference is the two collapsible
+spaces, which Chrome trims/hangs at the element's edges while
+this engine counts them into the element's union (the suite
+fixture therefore uses the space-free text; the behavior itself
+is recorded here, unfixed); and a CSS parser recovery
+divergence — a stray } in classic.css
+makes the following rule's selector invalid here while Chrome
+recovers it (that rule is .message.notice, unrelated to the
+headers). The advisor's queue after this: the Tom's fwcdn module
+wait, then the live-only location failures.

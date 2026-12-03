@@ -22,6 +22,7 @@ compare hidden-inputs.html
 compare inner-html.html
 compare strut-ib.html
 compare spaces-boundary.html
+compare edge-glue.html
 compare bare-table.html
 compare metrics-reduced.html
 compare fieldset.html
