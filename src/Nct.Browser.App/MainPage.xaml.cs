@@ -20,9 +20,25 @@ namespace Nct.Browser.App;
 public partial class MainPage : ContentPage
 {
     private readonly BrowserPageView view;
-    private readonly List<Uri> history = [];
-    private int historyIndex = -1;
     private double appliedContentHeight = -1;
+    private double appliedSurfaceHeight = -1;
+
+    /// <summary>The surface is viewport-sized: it covers the visible band
+    /// (or the whole document when the document is shorter). The host grid
+    /// carries the document height so the ScrollView scrolls the full
+    /// extent; the surface sticks to the viewport via TranslationY.</summary>
+    private bool ApplySurfaceHeight()
+    {
+        double viewport = Scroller.Height > 0 ? Scroller.Height : 600;
+        double want = appliedContentHeight > 0 ? Math.Min(viewport, appliedContentHeight) : viewport;
+        if (Math.Abs(want - appliedSurfaceHeight) > 1)
+        {
+            appliedSurfaceHeight = want;
+            Surface.HeightRequest = want;
+            return true;
+        }
+        return false;
+    }
     private bool autoLoaded;
     private bool paintFailed;
     private double lastPaintWidth, lastPaintHeight;
@@ -70,6 +86,7 @@ public partial class MainPage : ContentPage
         // pipeline/collector threads; marshal to the UI thread.
         view.PagePublished += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
         view.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
+        view.HistoryChanged += () => MainThread.BeginInvokeOnMainThread(UpdateHistoryUi);
         view.NavigationProgress += info => MainThread.BeginInvokeOnMainThread(() => OnNavigationProgress(info));
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
@@ -78,20 +95,21 @@ public partial class MainPage : ContentPage
         // :active): the view hit-tests the position and re-runs the
         // cascade when the hovered or pressed element changes.
         var pointer = new PointerGestureRecognizer();
-        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X, p.Y)) Surface.InvalidateSurface(); };
-        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X, p.Y)) Surface.InvalidateSurface(); };
+        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
+        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
         pointer.PointerReleased += (_, _) => { if (view.PointerReleased()) Surface.InvalidateSurface(); };
         pointer.PointerExited += (_, _) => { if (view.PointerExited()) Surface.InvalidateSurface(); };
         Surface.GestureRecognizers.Add(pointer);
         DebugBridge.Current.View = view;
-        DebugBridge.Current.Navigate = uri => NavigateToAsync(uri, push: true);
+        DebugBridge.Current.Navigate = uri => NavigateToAsync(uri);
         DebugBridge.Current.SurfaceSize = () => (lastPaintWidth, lastPaintHeight);
         ImeEntry.TextChanged += OnImeHostTextChanged;
         ImeEditor.TextChanged += OnImeHostTextChanged;
         ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
-        Scroller.Scrolled += (_, _) => HideImeHost();
+        Scroller.Scrolled += (_, e) => { HideImeHost(); Surface.TranslationY = e.ScrollY; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
+        Scroller.SizeChanged += (_, _) => { if (ApplySurfaceHeight()) Surface.InvalidateSurface(); };
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
     }
@@ -169,7 +187,7 @@ public partial class MainPage : ContentPage
         if (!string.IsNullOrEmpty(text) && Uri.TryCreate(text, UriKind.Absolute, out var uri))
         {
             BrowserDebugLog.Log("shell", $"auto-loading start page {uri}");
-            _ = NavigateToAsync(uri, push: true);
+            _ = NavigateToAsync(uri);
         }
     }
 
@@ -356,24 +374,30 @@ public partial class MainPage : ContentPage
         if (string.IsNullOrEmpty(text)) return;
         if (!Uri.TryCreate(text, UriKind.Absolute, out var uri))
             uri = new Uri("https://" + text);
-        _ = NavigateToAsync(uri, push: true);
+        _ = NavigateToAsync(uri);
     }
 
-    private void OnBack(object? sender, EventArgs e)
+    private void OnBack(object? sender, EventArgs e) => _ = TraverseAsync(-1);
+
+    private void OnForward(object? sender, EventArgs e) => _ = TraverseAsync(1);
+
+    private async Task TraverseAsync(int delta)
     {
-        if (historyIndex <= 0) return;
-        historyIndex--;
-        _ = NavigateToAsync(history[historyIndex], push: false);
+        await view.TraverseHistoryAsync(delta);
+        UpdateHistoryUi();
     }
 
-    private void OnForward(object? sender, EventArgs e)
+    /// <summary>Reflects the view's session history: back/forward
+    /// availability and the address bar (pushState changes the URL
+    /// without a navigation, and the bar follows it).</summary>
+    private void UpdateHistoryUi()
     {
-        if (historyIndex >= history.Count - 1) return;
-        historyIndex++;
-        _ = NavigateToAsync(history[historyIndex], push: false);
+        BackButton.IsEnabled = view.SessionHistoryIndex > 0;
+        ForwardButton.IsEnabled = view.SessionHistoryIndex < view.SessionHistoryCount - 1;
+        if (view.CurrentUri is { } uri && UrlEntry.Text != uri.ToString()) UrlEntry.Text = uri.ToString();
     }
 
-    private async Task NavigateToAsync(Uri uri, bool push)
+    private async Task NavigateToAsync(Uri uri)
     {
         paintFailed = false;
         HideImeHost();
@@ -402,15 +426,7 @@ public partial class MainPage : ContentPage
             var notes = diagnostics.Count + view.StyleDiagnostics.Count + view.ImageDiagnostics.Count + scriptDiagnostics.Count;
             SetStatus(notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}");
             if ((view.CurrentUri ?? (uri.IsFile ? uri : null)) is { } finalUri)
-            {
                 UrlEntry.Text = finalUri.ToString();
-                if (push)
-                {
-                    history.RemoveRange(historyIndex + 1, history.Count - historyIndex - 1);
-                    history.Add(finalUri);
-                    historyIndex = history.Count - 1;
-                }
-            }
         }
         catch (OperationCanceledException)
         {
@@ -431,14 +447,14 @@ public partial class MainPage : ContentPage
             // row its replacement is reporting into.
             if (ReferenceEquals(navigationCts, cts)) { navigationCts = null; EndProgress(); }
         }
-        BackButton.IsEnabled = historyIndex > 0;
-        ForwardButton.IsEnabled = historyIndex < history.Count - 1;
+        UpdateHistoryUi();
         appliedContentHeight = -1;
+        appliedSurfaceHeight = -1;
         // Invalidate FIRST and scroll unawaited: ScrollToAsync(0, 0) never
         // completes when the view is already at the origin (observed live —
         // the await parked here, the surface was never invalidated, and
         // navigated pages kept the previous paint / no paint at all).
-        BrowserDebugLog.Log("shell", $"navigation settled; invalidating surface (heightRequest={Surface.HeightRequest})");
+        BrowserDebugLog.Log("shell", $"navigation settled; invalidating surface (hostHeightRequest={SurfaceHost.HeightRequest})");
         Surface.InvalidateSurface();
         _ = Scroller.ScrollToAsync(0, 0, false);
     }
@@ -450,7 +466,19 @@ public partial class MainPage : ContentPage
         {
             lastPaintWidth = e.Info.Width;
             lastPaintHeight = e.Info.Height;
-            view.Paint(e.Surface.Canvas, e.Info.Width);
+            var clipBounds = e.Surface.Canvas.DeviceClipBounds;
+            var paintWatch = System.Diagnostics.Stopwatch.StartNew();
+            // The surface is viewport-sized and stuck to the visible band
+            // (see the Scrolled handler): paint document coordinates by
+            // translating the canvas, and let the painter cull everything
+            // outside the band.
+            float scrollYPx = (float)(Scroller.ScrollY * Density);
+            e.Surface.Canvas.Translate(0, -scrollYPx);
+            var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, e.Info.Width, scrollYPx + e.Info.Height);
+            view.Paint(e.Surface.Canvas, e.Info.Width, visibleRect);
+            paintWatch.Stop();
+            if (paintWatch.ElapsedMilliseconds >= 16)
+                BrowserDebugLog.Log("paint", $"paint took {paintWatch.ElapsedMilliseconds}ms surface {e.Info.Width}x{e.Info.Height} clip {clipBounds.Left:F0},{clipBounds.Top:F0}-{clipBounds.Right:F0},{clipBounds.Bottom:F0}");
             if (view.Layout is { } layout)
             {
                 // The window area around the canvas takes the page's own
@@ -465,7 +493,8 @@ public partial class MainPage : ContentPage
                 if (Math.Abs(heightDips - appliedContentHeight) > 1)
                 {
                     appliedContentHeight = heightDips;
-                    Surface.HeightRequest = heightDips;
+                    SurfaceHost.HeightRequest = heightDips;
+                    ApplySurfaceHeight();
                 }
             }
             else BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} — no layout yet");
@@ -482,7 +511,7 @@ public partial class MainPage : ContentPage
     {
         var position = e.GetPosition(Surface);
         if (position is null) return;
-        double x = position.Value.X * Density, y = position.Value.Y * Density;
+        double x = position.Value.X * Density, y = (position.Value.Y + Scroller.ScrollY) * Density;
         if (view.DispatchClick(x, y))
         {
             Surface.InvalidateSurface();
@@ -518,7 +547,7 @@ public partial class MainPage : ContentPage
         if (view.HitTestLink(x, y) is { } link && Uri.TryCreate(link, UriKind.Absolute, out var uri))
         {
             UrlEntry.Text = link;
-            _ = NavigateToAsync(uri, push: true);
+            _ = NavigateToAsync(uri);
         }
         else Surface.InvalidateSurface();
     }

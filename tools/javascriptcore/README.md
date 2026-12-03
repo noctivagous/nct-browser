@@ -25,15 +25,18 @@ never the file system.
 ## The shim
 
 `module-shim.patch` (one file, `Source/JavaScriptCore/API/JSAPIGlobalObject.cpp`,
-+157/−4):
++200/−4, including the resolve callback):
 
 - Fills the method table's `moduleLoaderImportModule`, `moduleLoaderResolve`,
   `moduleLoaderFetch` and `moduleLoaderCreateImportMetaProperties` slots
   (the class already declared these statics; only the ObjC build
   implemented them). `moduleLoaderEvaluate` stays null.
-- Resolve: absolute URLs are their own key; other specifiers resolve
-  against the referrer with ordinary URL rules; with no usable referrer
-  the specifier itself is the key.
+- Resolve: the host may register a resolve callback
+  (`NCTJSCSetModuleResolveCallback`, same shape as the fetch callback);
+  when it answers, its canonical key wins. Otherwise absolute URLs are
+  their own key, other specifiers resolve against the referrer with
+  ordinary URL rules, and with no usable referrer the specifier itself
+  is the key.
 - Fetch: forwards to a host-registered callback exported from the DLL as
   `NCTJSCSetModuleFetchCallback`. The callback receives the requesting
   `JSGlobalContextRef` (so the host routes per page), the resolved key
@@ -42,10 +45,36 @@ never the file system.
   file-system or network access in the engine.
 - `import.meta` carries `url` (the resolved key).
 
+## Loader contract: module identity is the final URL
+
+Per the HTML rules, a module script's base URL is its **response URL**
+— the URL after redirects (WebCore's own loader keeps the same
+request-to-response map). The browser's side of the contract:
+
+- Graph discovery fetches each module through the checked transport
+  and registers its source under `FetchedPage.FinalUri`; a module's
+  static dependencies resolve against that final URL.
+- Every requested URL a redirect moved is recorded as an alias
+  (requested → final) and handed to the engine; the resolve callback
+  computes the request URL against the referrer's key and then
+  canonicalizes it through the alias map, so the engine only ever
+  keys, fetches and reports final URLs.
+- Consequences: two requested URLs landing on one final URL are one
+  module instance (evaluated once, shared by cycles and repeated
+  imports); a redirect chain keys the module at the chain's final
+  URL; `import.meta.url` reports the final URL. A failed fetch
+  (network, MIME, CORS on the final response) records no alias and
+  fails the importing module with a diagnostic, as before.
+
+Patched DLL: 34,813,440 bytes, SHA-256
+CAB2C1604E47D3D9E054D94A1658EBF5F5CE809877621CCEC4769A1946D5AAFE.
+
 Proven by a standalone harness (cyclic two-module graph sharing a global
 with a classic script, live bindings across the cycle, `import.meta.url`,
-top-level await, and rejections for a missing module, a missing export
-and a syntax error — all expectations met, 2026-12-02).
+top-level await, rejections for a missing module, a missing export
+and a syntax error, and a redirect-alias entry whose `import.meta.url`
+reports the final URL — all expectations met, 2026-12-02) and by
+Checks section 80 in the browser suite.
 
 ## Recipe (Windows rig)
 

@@ -3864,6 +3864,552 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exi
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable or no system font fixture - responsiveness checks not run");
 
+
+// 80. Module redirects: a module's identity is its final
+// response URL. Discovery registers sources under
+// FetchedPage.FinalUri, resolves dependencies against it, and
+// records requested -> final aliases; the engine's resolve step
+// canonicalizes through them, so relative imports,
+// import.meta.url, caching, cycles and repeated imports all key
+// on the final URL. The fake transport models a redirect by
+// returning a FetchedPage whose FinalUri differs from the
+// request (a chain collapses to its final URL, which is all a
+// transport reports). Requires the shim's resolve callback.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.ModuleAliasesAvailable)
+{
+    var redirFetcher = new RedirectModuleFetcher();
+    using var redirView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), redirFetcher), redirFetcher, pageCapabilities: networkGrant);
+    await redirView.NavigateAsync(new Uri("https://rdir.test/"));
+    string Eval(string script) => redirView.Evaluate(script) as string ?? "";
+    Check(Eval("window.__helper") == "right-dir", "80: a redirected entry's relative import resolves against the final URL's directory");
+    Check(Eval("window.__lib") == "v3-util", "80: a dependency redirecting to another directory resolves its own imports there");
+    Check(Eval("window.__mainMeta") == "https://rdir.test/app/v2/main.js", "80: import.meta.url reports the final URL");
+    Check(Eval("window.__depMeta") == "https://rdir.test/app/v2/meta.js", "80: an unredirected module's import.meta.url is its request URL");
+    Check(Eval("window.__cyc") == "B/A-set", "80: a cycle through a redirect shares one module instance (live binding reads the final value)");
+    Check((redirView.Evaluate("window.__aEvals") as double?) == 1, "80: the cycle's entry module evaluated once");
+    Check(Eval("window.__oneInstance") == "yes", "80: two requested URLs redirecting to one final URL are one module instance");
+    Check((redirView.Evaluate("window.__sharedEvals") as double?) == 1, "80: the shared final module evaluated once across both spellings");
+    Check(Eval("window.__chain") == "deep|https://rdir.test/chain/deep/end.js", "80: a redirect chain keys the module at the chain's final URL");
+    Check(Eval("window.__xoOk") == "xo-ok", "80: a cross-origin redirect with a CORS grant on the final response executes, resolving against the final URL");
+    Check(Eval("window.__xoNo") == "", "80: a cross-origin redirect without a grant on the final response does not execute");
+    Check(Eval("window.__failRan") == "", "80: a module whose dependency redirects to a non-JavaScript response does not execute");
+    Check(redirView.ScriptDiagnostics.Any(d => d.Contains("cdnno.test")), "80: the refused cross-origin redirect leaves a diagnostic");
+    Check(redirView.ScriptDiagnostics.Any(d => d.Contains("gone")), "80: the failed dependency redirect leaves a diagnostic");
+    Check(!redirFetcher.Requests.Any(u => u.AbsolutePath is "/app/helper.js" or "/app/v2/util.js"), "80: the wrong-directory poison modules were never fetched");
+}
+else Console.WriteLine("80: skipped (native module aliases unavailable)");
+
+
+// 81: viewport-culled painting must be pixel-identical to a full
+// paint inside the painted band — including a box-shadow cast into
+// the band from a box outside it (shadow casters are never culled)
+// and a transformed fragment whose layout box sits in another band
+// (culled by its mapped bounds). Bands are compared exhaustively.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable)
+{
+    var cullFetcher = new CullFetcher();
+    var cullView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), cullFetcher), cullFetcher, pageCapabilities: networkGrant);
+    await cullView.NavigateAsync(new Uri("https://cull.test/"));
+    const int cullWidth = 400, cullHeight = 2800, bandHeight = 700;
+    using var fullSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(cullWidth, cullHeight));
+    cullView.Paint(fullSurface.Canvas, cullWidth);
+    fullSurface.Canvas.Flush();
+    using var fullSnap = fullSurface.Snapshot();
+    using var fullBitmap = SkiaSharp.SKBitmap.FromImage(fullSnap);
+    int bandsChecked = 0;
+    for (int bandTop = 0; bandTop < cullHeight; bandTop += bandHeight)
+    {
+        using var bandSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(cullWidth, bandHeight));
+        bandSurface.Canvas.Translate(0, -bandTop);
+        cullView.Paint(bandSurface.Canvas, cullWidth, new SkiaSharp.SKRect(0, bandTop, cullWidth, bandTop + bandHeight));
+        bandSurface.Canvas.Flush();
+        using var bandSnap = bandSurface.Snapshot();
+        using var bandBitmap = SkiaSharp.SKBitmap.FromImage(bandSnap);
+        int diffs = 0;
+        for (int y = 0; y < bandHeight; y++)
+            for (int x = 0; x < cullWidth; x++)
+                if (bandBitmap.GetPixel(x, y) != fullBitmap.GetPixel(x, bandTop + y)) diffs++;
+        Check(diffs == 0, $"81: band {bandTop}-{bandTop + bandHeight} of the culled paint matches the full paint pixel for pixel ({diffs} differ)");
+        bandsChecked++;
+    }
+    Check(bandsChecked == 4, "81: all four bands compared");
+    // Spot-check the three effects the culling rules protect.
+    Check(fullBitmap.GetPixel(10, 1350) == new SkiaSharp.SKColor(0, 0, 255), "81: the shadow lands in its band in the full paint");
+    Check(fullBitmap.GetPixel(10, 2580) == new SkiaSharp.SKColor(0, 200, 0), "81: the transformed block paints at its mapped position");
+    cullView.Dispose();
+}
+else Console.WriteLine("81: skipped (no Lexbor)");
+
+
+// 82: painting and relayout are serialized against script
+// execution through the engine gate. A timer mutates the DOM
+// continuously (pumped here) while a second thread paints in a
+// loop; before the gate, this pairing corrupted a child list on
+// slashdot.org and latched the surface (the paint threw, the page
+// never settled). The guard asserts the pairing stays clean and
+// the document keeps growing/shrinking under the painter.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var stressFetcher = new StressFetcher();
+    var stressView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), stressFetcher), stressFetcher, pageCapabilities: networkGrant);
+    await stressView.NavigateAsync(new Uri("https://stress.test/"));
+    using var stressSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 300));
+    Exception? paintError = null;
+    bool stopPainting = false;
+    var painter = Task.Run(() =>
+    {
+        while (!Volatile.Read(ref stopPainting))
+        {
+            try { stressView.Paint(stressSurface.Canvas, 400); }
+            catch (Exception ex) { paintError = ex; break; }
+        }
+    });
+    for (int i = 0; i < 400 && paintError is null; i++)
+    {
+        stressView.PumpScriptTasks();
+        stressView.Relayout(400);
+    }
+    Volatile.Write(ref stopPainting, true);
+    await painter;
+    Check(paintError is null, $"82: concurrent paint + relayout against a mutating document stays clean ({paintError?.GetType().Name}: {paintError?.Message})");
+    Check((stressView.Evaluate("window.__mutations") as double?) is > 50, "82: the mutation timer ran throughout the painting");
+    stressView.Dispose();
+}
+else Console.WriteLine("82: skipped (no Lexbor/JSC)");
+
+
+// 83: window platform surface, slice 1 (web-platform API
+// programme): self/globalThis identity, atob/btoa, crypto
+// randomness + SHA digests, performance marks/measures, and the
+// interface constructors with wrapper prototype chains — the
+// observed Tom's Hardware / NVIDIA first failures.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var apiFetcher = new ApiFetcher();
+    var apiView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), apiFetcher), apiFetcher, pageCapabilities: networkGrant);
+    await apiView.NavigateAsync(new Uri("https://api.test/"));
+    string AEv(string script) => apiView.Evaluate(script) as string ?? "";
+    bool AB(string script) => AEv(script) == "yes";
+    string Probe(string expr) => AEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    Check(AB("self === window && globalThis === window && self === globalThis ? 'yes' : 'no'"), "83: self, window and globalThis are the same object");
+    Check(Probe("atob('aGVsbG8=')") == "hello", "83: atob decodes padded base64");
+    Check(Probe("atob('aGVs bG8')") == "hello", "83: atob strips whitespace and supplies missing padding");
+    Check(Probe("btoa('hello')") == "aGVsbG8=", "83: btoa encodes with padding");
+    Check(Probe("atob('aGVsbG8!')") == "ERR:InvalidCharacterError", "83: atob rejects characters outside the alphabet by name");
+    Check(Probe("btoa('\\u0100')") == "ERR:InvalidCharacterError", "83: btoa rejects code points above 255 by name");
+    Check(Probe("atob('')") == "", "83: atob of the empty string");
+
+    Check(AB("(function(){ const a = new Uint8Array(64); const r = crypto.getRandomValues(a); return (r === a && a.some(v => v !== 0)) ? 'yes' : 'no'; })()"), "83: getRandomValues fills the array in place and returns it");
+    Check(Probe("(function(){ try { crypto.getRandomValues(new Float64Array(4)); return 'no-throw'; } catch (e) { return e.name; } })()") == "TypeError", "83: getRandomValues rejects float arrays");
+    Check(Probe("(function(){ try { crypto.getRandomValues(new Uint8Array(65537)); return 'no-throw'; } catch (e) { return e.name; } })()") == "QuotaExceededError", "83: getRandomValues enforces the 64KiB quota");
+    Check(Probe("crypto.randomUUID()") is { Length: 36 } uuid && uuid[8] == '-' && uuid[13] == '-' && uuid[14] == '4' && "89ab".Contains(uuid[19]), "83: randomUUID has the v4 shape");
+    Check(AB("crypto.randomUUID() !== crypto.randomUUID() ? 'yes' : 'no'"), "83: randomUUID values differ");
+
+    apiView.Evaluate("crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then(ab => { window.__digest = Array.from(new Uint8Array(ab)).map(b => b.toString(16).padStart(2, '0')).join(''); }, e => { window.__digest = 'ERR:' + e.name; });");
+    for (int i = 0; i < 50 && AEv("window.__digest || ''") == ""; i++) { apiView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(AEv("window.__digest || ''") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "83: subtle.digest SHA-256 of 'abc' matches the known vector");
+
+    apiView.Evaluate("performance.mark('a'); performance.mark('b'); window.__m = performance.measure('m1', 'a', 'b');");
+    Check(AB("performance.getEntriesByType('mark').length === 2 ? 'yes' : 'no'"), "83: marks are recorded");
+    Check(AB("performance.getEntriesByName('m1', 'measure').length === 1 && performance.getEntriesByName('m1', 'measure')[0].duration >= 0 ? 'yes' : 'no'"), "83: a measure between two marks is recorded with a duration");
+    Check(AB("typeof performance.mark('c').startTime === 'number' ? 'yes' : 'no'"), "83: mark returns its entry");
+    Check(Probe("performance.measure('x', 'missing-mark')") == "ERR:SyntaxError", "83: measuring from an unknown mark throws SyntaxError");
+    apiView.Evaluate("performance.clearMarks();");
+    Check(AB("performance.getEntriesByType('mark').length === 0 && performance.getEntriesByType('measure').length === 1 ? 'yes' : 'no'"), "83: clearMarks clears marks only");
+
+    Check(AB("typeof Element === 'function' && typeof Node === 'function' && typeof HTMLElement === 'function' && typeof Document === 'function' && typeof EventTarget === 'function' && typeof Event === 'function' && typeof CustomEvent === 'function' ? 'yes' : 'no'"), "83: the interface constructors exist");
+    Check(AB("document.getElementById('x') instanceof Element && document.getElementById('x') instanceof HTMLElement && document.getElementById('x') instanceof Node ? 'yes' : 'no'"), "83: element wrappers are instanceof Element, HTMLElement and Node");
+    Check(AB("document.querySelector('circle') instanceof Element && !(document.querySelector('circle') instanceof HTMLElement) ? 'yes' : 'no'"), "83: svg-subtree elements are Element but not HTMLElement");
+    Check(AB("document instanceof Document && document instanceof Node ? 'yes' : 'no'"), "83: the document wrapper joins the Document chain");
+    Check(Probe("new Node()") == "ERR:TypeError", "83: Node is an illegal constructor");
+    Check(AB("new Event('click') instanceof Event && new CustomEvent('x') instanceof CustomEvent && new CustomEvent('x') instanceof Event && !(new Event('x') instanceof CustomEvent) ? 'yes' : 'no'"), "83: constructed events are instanceof Event/CustomEvent as constructed");
+
+    apiView.Evaluate("window.__order = []; document.getElementById('x').addEventListener('ping', e => { window.__order.push('child:' + e.detail); e.preventDefault(); }); document.body.addEventListener('ping', e => window.__order.push('body:' + (e.target.id || '?'))); window.__ret = document.getElementById('x').dispatchEvent(new CustomEvent('ping', { bubbles: true, cancelable: true, detail: 7 }));");
+    Check(AEv("window.__order.join(',')") == "child:7,body:x", "83: a constructed CustomEvent bubbles with its detail");
+    Check(AB("window.__ret === false ? 'yes' : 'no'"), "83: dispatchEvent returns false when a cancelable event was prevented");
+    apiView.Evaluate("window.__nb = 0; document.body.addEventListener('nb', () => window.__nb++); document.getElementById('x').dispatchEvent(new Event('nb'));");
+    Check(AB("window.__nb === 0 ? 'yes' : 'no'"), "83: a non-bubbling constructed event stays at its target");
+    apiView.Dispose();
+}
+else Console.WriteLine("83: skipped (no Lexbor/JSC)");
+
+
+// 84: event phases and listener options (web-platform API
+// programme, slice 2): capture/target/bubble ordering with
+// eventPhase, stopPropagation vs stopImmediatePropagation, once,
+// capture-aware removal and dedup — plus MutationObserver
+// reentrancy (a callback that mutates again) and disconnect.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var evFetcher = new ApiFetcher();
+    var evView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), evFetcher), evFetcher, pageCapabilities: networkGrant);
+    await evView.NavigateAsync(new Uri("https://api.test/"));
+    string EEv(string script) => evView.Evaluate(script) as string ?? "";
+    bool EB(string script) => EEv(script) == "yes";
+
+    evView.Evaluate("window.__log = []; document.body.addEventListener('ev', e => window.__log.push('cap:' + e.eventPhase), true); document.getElementById('x').addEventListener('ev', e => window.__log.push('bub:' + e.eventPhase)); document.getElementById('y').addEventListener('ev', e => window.__log.push('tgt:' + e.eventPhase));");
+    evView.Evaluate("document.getElementById('y').dispatchEvent(new Event('ev', { bubbles: true }));");
+    Check(EEv("window.__log.join(',')") == "cap:1,tgt:2,bub:3", "84: a bubbling event runs capture, target, bubble with eventPhase 1/2/3");
+    evView.Evaluate("window.__log = []; document.getElementById('y').dispatchEvent(new Event('ev'));");
+    Check(EEv("window.__log.join(',')") == "cap:1,tgt:2", "84: a non-bubbling event still captures but does not bubble");
+
+    evView.Evaluate("window.__hit = []; document.body.addEventListener('ev2', e => { window.__hit.push('cap'); e.stopPropagation(); }, true); document.getElementById('y').addEventListener('ev2', () => window.__hit.push('tgt')); document.getElementById('y').dispatchEvent(new Event('ev2', { bubbles: true }));");
+    Check(EEv("window.__hit.join(',')") == "cap", "84: stopPropagation in capture keeps the event from the target");
+
+    evView.Evaluate("window.__hit2 = []; var x = document.getElementById('x'); x.addEventListener('ev3', e => { window.__hit2.push('first'); e.stopImmediatePropagation(); }); x.addEventListener('ev3', () => window.__hit2.push('second')); document.body.addEventListener('ev3', () => window.__hit2.push('body')); document.getElementById('y').dispatchEvent(new Event('ev3', { bubbles: true }));");
+    Check(EEv("window.__hit2.join(',')") == "first", "84: stopImmediatePropagation ends delivery at once");
+
+    evView.Evaluate("window.__hit3 = []; x.addEventListener('ev4', e => { window.__hit3.push('first'); e.stopPropagation(); }); x.addEventListener('ev4', () => window.__hit3.push('second')); document.body.addEventListener('ev4', () => window.__hit3.push('body')); document.getElementById('y').dispatchEvent(new Event('ev4', { bubbles: true }));");
+    Check(EEv("window.__hit3.join(',')") == "first,second", "84: stopPropagation leaves same-node listeners alone but stops the bubble");
+
+    evView.Evaluate("window.__once = 0; document.getElementById('y').addEventListener('ev5', () => window.__once++, { once: true }); document.getElementById('y').dispatchEvent(new Event('ev5')); document.getElementById('y').dispatchEvent(new Event('ev5'));");
+    Check(EB("window.__once === 1 ? 'yes' : 'no'"), "84: a once listener fires exactly once");
+
+    evView.Evaluate("window.__rm = 0; var rmFn = () => window.__rm++; document.body.addEventListener('ev6', rmFn, true); document.body.removeEventListener('ev6', rmFn, false); document.getElementById('y').dispatchEvent(new Event('ev6', { bubbles: true }));");
+    Check(EB("window.__rm === 1 ? 'yes' : 'no'"), "84: removal with the wrong capture flag does not remove the listener");
+    evView.Evaluate("document.body.removeEventListener('ev6', rmFn, true); document.getElementById('y').dispatchEvent(new Event('ev6', { bubbles: true }));");
+    Check(EB("window.__rm === 1 ? 'yes' : 'no'"), "84: removal with the matching capture flag removes the listener");
+
+    evView.Evaluate("window.__dup = 0; var dupFn = () => window.__dup++; var y = document.getElementById('y'); y.addEventListener('ev7', dupFn); y.addEventListener('ev7', dupFn); y.dispatchEvent(new Event('ev7'));");
+    Check(EB("window.__dup === 1 ? 'yes' : 'no'"), "84: registering the same listener twice is a no-op");
+
+    evView.Evaluate("window.__moLog = []; window.__moCount = 0; var mo = new MutationObserver(recs => { window.__moLog.push(recs.length); if (window.__moCount++ === 0) document.getElementById('y').setAttribute('data-a', '1'); }); mo.observe(document.getElementById('x'), { childList: true, subtree: true, attributes: true }); document.getElementById('x').appendChild(document.createElement('i'));");
+    evView.Evaluate("0");
+    evView.Evaluate("0");
+    Check(EEv("window.__moLog.join(',')") == "1,1", "84: a MutationObserver callback that mutates is delivered again, in order");
+    evView.Evaluate("mo.disconnect(); document.getElementById('x').appendChild(document.createElement('b'));");
+    evView.Evaluate("0");
+    Check(EEv("window.__moLog.join(',')") == "1,1", "84: a disconnected MutationObserver stays silent");
+    evView.Dispose();
+}
+else Console.WriteLine("84: skipped (no Lexbor/JSC)");
+
+
+// 85: session history (web-platform API programme, slice 3): the
+// view owns the entry list; pushState/replaceState add and update
+// same-document entries, traversal settles in place or reloads
+// and restores, and popstate/hashchange fire with the entry's
+// state. State crosses documents as its JSON form.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var histFetcher = new HistFetcher();
+    var histView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), histFetcher), histFetcher, pageCapabilities: networkGrant);
+    await histView.NavigateAsync(new Uri("https://hist.test/a"));
+    string HEv(string script) => histView.Evaluate(script) as string ?? "";
+    bool HB(string script) => HEv(script) == "yes";
+    string HProbe(string expr) => HEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    Check(HB("history.length === 1 && history.state === null ? 'yes' : 'no'"), "85: a fresh document has one entry and null state");
+    histView.Evaluate("history.pushState({ n: 1 }, '', '/a2');");
+    Check(HB("location.pathname === '/a2' && history.length === 2 && history.state.n === 1 ? 'yes' : 'no'"), "85: pushState updates the URL, length and state");
+    Check(HProbe("history.pushState({}, '', 'https://other.test/x')") == "ERR:SecurityError", "85: a cross-origin pushState URL is a SecurityError");
+    Check(HProbe("(function(){ var o = {}; o.self = o; history.pushState(o, ''); })()") == "ERR:DataCloneError", "85: cyclic state is a DataCloneError");
+    histView.Evaluate("history.replaceState({ n: 2 }, '', '/a3');");
+    Check(HB("location.pathname === '/a3' && history.length === 2 && history.state.n === 2 ? 'yes' : 'no'"), "85: replaceState rewrites the current entry in place");
+
+    histView.Evaluate("window.__pop = 'unset'; window.addEventListener('popstate', e => { window.__pop = JSON.stringify(e.state); }); history.back();");
+    histView.PumpScriptTasks();
+    Check(HB("location.pathname === '/a' && window.__pop === 'null' ? 'yes' : 'no'"), "85: back() traverses in place and fires popstate with the entry state");
+    histView.Evaluate("history.forward();");
+    histView.PumpScriptTasks();
+    Check(HB("location.pathname === '/a3' && window.__pop === '{\"n\":2}' ? 'yes' : 'no'"), "85: forward() restores the pushed state");
+    histView.Evaluate("history.go(-1);");
+    histView.PumpScriptTasks();
+    Check(HB("location.pathname === '/a' ? 'yes' : 'no'"), "85: go(-1) traverses by delta");
+    histView.Evaluate("history.go(10);");
+    histView.PumpScriptTasks();
+    Check(HB("location.pathname === '/a' && history.length === 2 ? 'yes' : 'no'"), "85: an out-of-range go() is a no-op");
+
+    histView.Evaluate("history.pushState(null, '', '/a#frag'); history.replaceState({ n: 7 }, '', '/a#frag');");
+    Check(HB("history.length === 2 && location.hash === '#frag' && history.state.n === 7 ? 'yes' : 'no'"), "85: pushState truncates the forward entries");
+    histView.Evaluate("history.back();");
+    histView.PumpScriptTasks();
+    Check(HEv("localStorage.getItem('hist-hash') || ''") == "https://hist.test/a", "85: traversing off a fragment entry fires hashchange with the new URL");
+
+    histView.Evaluate("history.forward();");
+    histView.PumpScriptTasks();
+    await histView.NavigateAsync(new Uri("https://hist.test/b"));
+    Check(HB("history.length === 3 && history.state === null ? 'yes' : 'no'"), "85: a cross-document navigation appends an entry");
+    histView.Evaluate("localStorage.removeItem('hist-pop'); history.back();");
+    for (int i = 0; i < 100 && HEv("localStorage.getItem('hist-pop') || ''") != "{\"n\":7}"; i++) { histView.PumpScriptTasks(); await Task.Delay(20); }
+    Check(HEv("localStorage.getItem('hist-pop') || ''") == "{\"n\":7}", "85: cross-document traversal reloads, restores state and fires popstate in the new document");
+    Check(HB("location.pathname === '/a' && location.hash === '#frag' && history.length === 3 && history.state.n === 7 ? 'yes' : 'no'"), "85: the restored document sees the entry URL and state");
+    histView.Dispose();
+}
+else Console.WriteLine("85: skipped (no Lexbor/JSC)");
+
+
+// 86: text encoding and Blob (web-platform API programme,
+// slice 4a): TextEncoder/TextDecoder (UTF-8 + Latin1 labels,
+// fatal mode, BOM handling) and Blob construction, slicing and
+// the promise readbacks — including the digest tie-in slice 1
+// had to route around.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var tbFetcher = new ApiFetcher();
+    var tbView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), tbFetcher), tbFetcher, pageCapabilities: networkGrant);
+    await tbView.NavigateAsync(new Uri("https://api.test/"));
+    string TEv(string script) => tbView.Evaluate(script) as string ?? "";
+    bool TB(string script) => TEv(script) == "yes";
+    string TProbe(string expr) => TEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    Check(TB("typeof TextEncoder === 'function' && typeof TextDecoder === 'function' && typeof Blob === 'function' ? 'yes' : 'no'"), "86: the constructors exist as functions");
+    Check(TB("(function(){ var b = new TextEncoder().encode('héllo'); return (b instanceof Uint8Array && b.length === 6 && b[1] === 195 && b[2] === 169 && new TextEncoder().encoding === 'utf-8') ? 'yes' : 'no'; })()"), "86: TextEncoder encodes UTF-8");
+    Check(TB("new TextDecoder().decode(new TextEncoder().encode('héllo')) === 'héllo' ? 'yes' : 'no'"), "86: TextDecoder round-trips UTF-8");
+    Check(TB("new TextDecoder().decode() === '' && new TextDecoder('utf8').encoding === 'utf-8' && new TextDecoder('latin1').encoding === 'iso-8859-1' ? 'yes' : 'no'"), "86: decoder labels normalize");
+    Check(TProbe("new TextDecoder('bogus-label')") == "ERR:RangeError", "86: an unknown encoding label is a RangeError");
+    Check(TProbe("new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xff]))") == "ERR:TypeError", "86: a fatal decoder throws TypeError on invalid bytes");
+    Check(TB("new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 65])) === 'A' && new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array([0xef, 0xbb, 0xbf, 65])) === '\\uFEFFA' ? 'yes' : 'no'"), "86: the BOM is stripped unless ignoreBOM");
+
+    tbView.Evaluate("crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then(ab => { window.__d2 = Array.from(new Uint8Array(ab)).map(b => b.toString(16).padStart(2, '0')).join(''); }, e => { window.__d2 = 'ERR:' + e.name; });");
+    for (int i = 0; i < 50 && TEv("window.__d2 || ''") == ""; i++) { tbView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(TEv("window.__d2 || ''") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "86: subtle.digest over TextEncoder output matches the known vector");
+
+    Check(TB("(function(){ var b = new Blob(['hé', new Uint8Array([108, 108]), 'o'], { type: 'TEXT/PLAIN' }); return (b.size === 6 && b.type === 'text/plain') ? 'yes' : 'no'; })()"), "86: a Blob assembles string and buffer parts; its type normalizes");
+    tbView.Evaluate("window.__blob = new Blob(['hé', new Uint8Array([108, 108]), 'o']); window.__bt = 'pending'; window.__blob.text().then(t => window.__bt = t); window.__blob.arrayBuffer().then(ab => window.__ba = ab.byteLength); window.__blob.slice(1, 3).text().then(t => window.__bs = t);");
+    for (int i = 0; i < 50 && TEv("window.__bt || ''") == "pending"; i++) { tbView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(TEv("window.__bt || ''") == "héllo", "86: Blob.text() resolves with the assembled string");
+    Check(TB("window.__ba === 6 && window.__bs === 'é' ? 'yes' : 'no'"), "86: Blob.arrayBuffer() and slice() agree with the parts");
+    Check(TB("(function(){ var b = new Blob(['ab']); return (new Blob([b, 'c']).size === 3) ? 'yes' : 'no'; })()"), "86: a Blob part contributes its bytes");
+    tbView.Dispose();
+}
+else Console.WriteLine("86: skipped (no Lexbor/JSC)");
+
+
+// 87: XMLHttpRequest and FormData (web-platform API programme,
+// slice 4b): XHR rides the fetch bridge — same transport, same
+// policy — with the classic readyState/event sequence; FormData
+// entries encode as multipart for both XHR and fetch sends.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var xhrFetcher = new XhrFetcher();
+    var xhrView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), xhrFetcher), xhrFetcher, pageCapabilities: networkGrant);
+    await xhrView.NavigateAsync(new Uri("https://xhr.test/"));
+    string XEv(string script) => xhrView.Evaluate(script) as string ?? "";
+    bool XB(string script) => XEv(script) == "yes";
+    string XProbe(string expr) => XEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+    async Task<bool> Until(string expr)
+    {
+        for (int i = 0; i < 100 && XEv(expr) != "yes"; i++) { xhrView.PumpScriptTasks(); await Task.Delay(15); }
+        return XEv(expr) == "yes";
+    }
+
+    Check(XB("typeof XMLHttpRequest === 'function' && typeof FormData === 'function' && XMLHttpRequest.DONE === 4 ? 'yes' : 'no'"), "87: the constructors and state constants exist");
+    Check(XProbe("(function(){ var x = new XMLHttpRequest(); x.send(); })()") == "ERR:InvalidStateError", "87: send before open is an InvalidStateError");
+    Check(XProbe("(function(){ var x = new XMLHttpRequest(); x.open('GET', '/data', false); })()") == "ERR:InvalidAccessError", "87: synchronous XHR is refused by name");
+
+    xhrView.Evaluate("window.__seq = []; var x = new XMLHttpRequest(); x.addEventListener('readystatechange', () => window.__seq.push('rs' + x.readyState)); x.addEventListener('load', () => window.__seq.push('load')); x.addEventListener('loadend', () => window.__seq.push('loadend')); x.open('GET', '/data'); x.send(); window.__x = x;");
+    Check(await Until("window.__x.readyState === 4 ? 'yes' : 'no'"), "87: a GET completes");
+    Check(XEv("window.__seq.join(',')") == "rs1,rs2,rs3,rs4,load,loadend", "87: the readyState/event sequence is the classic one");
+    Check(XB("window.__x.status === 200 && window.__x.statusText === 'OK' && window.__x.responseText === '{\"a\":1}' && window.__x.response === window.__x.responseText ? 'yes' : 'no'"), "87: status, statusText and responseText read back");
+    Check(XB("window.__x.getResponseHeader('x-mark') === 'yes' && window.__x.getAllResponseHeaders().includes('x-mark: yes') ? 'yes' : 'no'"), "87: response headers are readable");
+
+    xhrView.Evaluate("var j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', '/data'); j.send(); window.__j = j;");
+    Check(await Until("window.__j.readyState === 4 ? 'yes' : 'no'") && XB("window.__j.response.a === 1 ? 'yes' : 'no'"), "87: responseType json parses the body");
+    Check(XProbe("window.__j.responseText") == "ERR:InvalidStateError", "87: responseText refuses a non-text responseType");
+
+    xhrView.Evaluate("var p = new XMLHttpRequest(); p.open('POST', '/echo'); p.setRequestHeader('X-Test', 'v1'); p.send(new FormData()); window.__p = p;");
+    Check(await Until("window.__p.readyState === 4 ? 'yes' : 'no'"), "87: a POST with an empty FormData completes");
+
+    xhrFetcher.Requests.Clear();
+    xhrView.Evaluate("var f = new FormData(); f.append('name', 'value'); f.append('file', new Blob(['abc'], { type: 'text/plain' }), 'a.txt'); var s = new XMLHttpRequest(); s.open('POST', '/echo'); s.send(f); window.__s = s;");
+    Check(await Until("window.__s.readyState === 4 ? 'yes' : 'no'"), "87: a FormData POST completes");
+    var formRequest = xhrFetcher.Requests.FirstOrDefault(r => r.Url.EndsWith("/echo"));
+    Check(formRequest.ContentType?.StartsWith("multipart/form-data; boundary=") == true && formRequest.BodyText.Contains("name=\"name\"") && formRequest.BodyText.Contains("value") && formRequest.BodyText.Contains("filename=\"a.txt\"") && formRequest.BodyText.Contains("abc"), "87: the multipart body carries fields and the file part");
+
+    xhrView.Evaluate("var fd = new FormData(); fd.append('a', '1'); fd.append('a', '2'); fd.append('b', 'x'); window.__fd = fd;");
+    Check(XB("window.__fd.get('a') === '1' && window.__fd.getAll('a').length === 2 && window.__fd.has('b') && !window.__fd.has('c') ? 'yes' : 'no'"), "87: FormData get/getAll/has read the entries");
+    xhrView.Evaluate("window.__fd.set('a', '9'); window.__fd.delete('b');");
+    Check(XB("window.__fd.getAll('a').length === 1 && window.__fd.get('a') === '9' && !window.__fd.has('b') ? 'yes' : 'no'"), "87: FormData set replaces and delete removes");
+
+    xhrView.Evaluate("window.__err = ''; var e = new XMLHttpRequest(); e.addEventListener('error', () => window.__err = 'error'); e.addEventListener('loadend', () => window.__err += '+loadend'); e.open('GET', '/boom'); e.send(); window.__e = e;");
+    Check(await Until("window.__e.readyState === 4 ? 'yes' : 'no'") && XEv("window.__err") == "error+loadend" && XB("window.__e.status === 0 ? 'yes' : 'no'"), "87: a network failure fires error then loadend with status 0");
+
+    xhrView.Evaluate("window.__ab = ''; var a = new XMLHttpRequest(); a.addEventListener('abort', () => window.__ab = 'abort'); a.open('GET', '/slow'); a.send(); a.abort(); window.__a = a;");
+    Check(XB("window.__ab === 'abort' && window.__a.readyState === 4 && window.__a.status === 0 ? 'yes' : 'no'"), "87: abort() settles the request with an abort event");
+    xhrView.Dispose();
+}
+else Console.WriteLine("87: skipped (no Lexbor/JSC)");
+
+
+// 88: geometry and layout observers (web-platform API
+// programme, slice 5): getBoundingClientRect and the window
+// metrics from the layout bridge; IntersectionObserver and
+// ResizeObserver delivered on layout/scroll notifications.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var geoFetcher = new GeometryFetcher();
+    var geoView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), geoFetcher), geoFetcher, pageCapabilities: networkGrant);
+    await geoView.NavigateAsync(new Uri("https://geo.test/"));
+    geoView.Relayout(1024, 768);
+    string GEv(string script) => geoView.Evaluate(script) as string ?? "";
+    bool GB(string script) => GEv(script) == "yes";
+
+    Check(GB("(function(){ var r = document.getElementById('vis').getBoundingClientRect(); return (r.x === 0 && r.y === 0 && r.width === 120 && r.height === 40 && r.right === 120 && r.bottom === 40) ? 'yes' : 'no'; })()"), "88: getBoundingClientRect reads the laid-out border box");
+    Check(GB("document.getElementById('far').getBoundingClientRect().y === 2040 ? 'yes' : 'no'"), "88: a below-fold element reports its document position");
+    Check(GB("(function(){ var h = document.getElementById('hidden'); var r = h.getBoundingClientRect(); return (r.width === 0 && r.height === 0 && h.getClientRects().length === 0 && document.getElementById('vis').getClientRects().length === 1) ? 'yes' : 'no'; })()"), "88: a display:none element has no client rects");
+    Check(GB("innerWidth === 1024 && innerHeight === 768 && scrollX === 0 && scrollY === 0 && pageYOffset === 0 ? 'yes' : 'no'"), "88: the window metrics read the viewport");
+
+    geoView.Evaluate("window.__io = {}; var io = new IntersectionObserver(es => { for (var e of es) window.__io[e.target.id] = e.isIntersecting + '/' + e.intersectionRatio; }, { threshold: [0, 0.5, 1] }); io.observe(document.getElementById('vis')); io.observe(document.getElementById('far'));");
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__io.vis + '|' + window.__io.far") == "true/1|false/0", "88: initial IntersectionObserver delivery separates visible from below-fold");
+    geoView.SetScrollOffset(0, 2000);
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__io.vis + '|' + window.__io.far") == "false/0|true/1", "88: scrolling re-delivers with flipped intersections");
+    Check(GB("scrollY === 2000 && document.getElementById('far').getBoundingClientRect().y === 40 ? 'yes' : 'no'"), "88: client rects and scrollY follow the shell-reported offset");
+    geoView.SetScrollOffset(0, 2090);
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__io.far") == "true/0.5", "88: a half-visible target reports ratio 0.5");
+
+    geoView.Evaluate("window.__ro = []; var ro = new ResizeObserver(es => { for (var e of es) window.__ro.push(e.contentRect.width + 'x' + e.contentRect.height); }); ro.observe(document.getElementById('vis'));");
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__ro.join(',')") == "120x40", "88: ResizeObserver delivers the initial size");
+    geoView.Evaluate("document.getElementById('vis').style.width = '200px';");
+    geoView.Relayout(1024, 768);
+    geoView.PumpScriptTasks();
+    Check(GEv("window.__ro.join(',')") == "120x40,200x40", "88: a relayout after a size change delivers the new size");
+    geoView.Dispose();
+}
+else Console.WriteLine("88: skipped (no Lexbor/JSC)");
+
+
+// 89: window.postMessage (web-platform API programme, slice 6):
+// same-realm delivery as a task, with the JSON-clone subset for
+// data and the targetOrigin rules (mismatch drops silently,
+// malformed syntax throws).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var pmFetcher = new ApiFetcher();
+    var pmView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pmFetcher), pmFetcher, pageCapabilities: networkGrant);
+    await pmView.NavigateAsync(new Uri("https://api.test/"));
+    string PEv(string script) => pmView.Evaluate(script) as string ?? "";
+    bool PB(string script) => PEv(script) == "yes";
+    string PProbe(string expr) => PEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    pmView.Evaluate("window.__msg = []; window.addEventListener('message', e => window.__msg.push(e.data && e.data.n + '@' + e.origin + '@' + (e.source === window))); postMessage({ n: 42 }, '*');");
+    Check(PB("window.__msg.length === 0 ? 'yes' : 'no'"), "89: postMessage does not deliver synchronously");
+    pmView.PumpScriptTasks();
+    Check(PEv("window.__msg.join(',')") == "42@https://api.test@true", "89: the message task delivers data, origin and source");
+    pmView.Evaluate("postMessage({ n: 1 }, 'https://other.test'); postMessage({ n: 2 }, '/');");
+    pmView.PumpScriptTasks();
+    Check(PEv("window.__msg.join(',')") == "42@https://api.test@true,2@https://api.test@true", "89: a mismatched targetOrigin drops silently; '/' delivers");
+    Check(PProbe("postMessage({}, 'not a url')") == "ERR:SyntaxError", "89: a malformed targetOrigin is a SyntaxError");
+    Check(PProbe("(function(){ var o = {}; o.self = o; postMessage(o, '*'); })()") == "ERR:DataCloneError", "89: cyclic data is a DataCloneError");
+    pmView.Dispose();
+}
+else Console.WriteLine("89: skipped (no Lexbor/JSC)");
+
+
+// 90: task and microtask ordering (web-platform API programme,
+// slice 7 — the section 5 verification): one script interleaves
+// promise continuations, queueMicrotask, a MutationObserver
+// delivery and a timer, and the observed order is pinned.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ordFetcher = new ApiFetcher();
+    var ordView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ordFetcher), ordFetcher, pageCapabilities: networkGrant);
+    await ordView.NavigateAsync(new Uri("https://api.test/"));
+    string OEv(string script) => ordView.Evaluate(script) as string ?? "";
+
+    ordView.Evaluate("window.__ord = []; Promise.resolve().then(() => window.__ord.push('promise')); queueMicrotask(() => window.__ord.push('micro')); setTimeout(() => window.__ord.push('timer'), 0); new MutationObserver(() => window.__ord.push('mo')).observe(document.body, { childList: true }); document.body.appendChild(document.createElement('i')); window.__ord.push('sync');");
+    Check(OEv("window.__ord.join(',')") == "sync,promise,micro,mo", "90: microtasks (promises, queueMicrotask, observer delivery) drain in order after the task");
+    ordView.PumpScriptTasks();
+    Check(OEv("window.__ord.join(',')") == "sync,promise,micro,mo,timer", "90: the timer runs as a later task, after the microtask checkpoint");
+
+    ordView.Evaluate("window.__ord2 = []; setTimeout(() => { window.__ord2.push('t1'); Promise.resolve().then(() => window.__ord2.push('t1-micro')); }, 0); setTimeout(() => window.__ord2.push('t2'), 0);");
+    ordView.PumpScriptTasks();
+    Check(OEv("window.__ord2.join(',')") == "t1,t1-micro,t2", "90: each task gets its own microtask checkpoint before the next task");
+    ordView.Dispose();
+}
+else Console.WriteLine("90: skipped (no Lexbor/JSC)");
+
+
+// 91: live-site API gaps closed against the December 2026 captures
+// (Tom's Hardware and Slashdot at browser cd1803a): the NodeList
+// global, CharacterData and its Text/Comment constructors,
+// document.head, window.dispatchEvent and window.frames, and
+// Function.prototype on host functions (crypto.randomUUID.bind).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var liveFetcher = new LiveFixFetcher();
+    var liveView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), liveFetcher), liveFetcher, pageCapabilities: networkGrant);
+    await liveView.NavigateAsync(new Uri("https://live.test/"));
+    string LEv(string script) => liveView.Evaluate(script) as string ?? "";
+    bool LB(string script) => LEv($"({script}) ? 'yes' : 'no'") == "yes";
+    string LProbe(string script)
+    {
+        try { liveView.Evaluate(script); return "ok"; }
+        catch (JavaScriptException ex) { return "ERR:" + (ex.Message.Contains("IndexSizeError") ? "IndexSizeError" : ex.Message); }
+    }
+
+    Check(LB("typeof NodeList === 'function'"), "91: the NodeList global exists");
+    Check(LB("document.querySelectorAll('div') instanceof NodeList"), "91: querySelectorAll returns a NodeList");
+    Check(LB("document.querySelectorAll('div').item(0) === document.querySelectorAll('div')[0]"), "91: NodeList item(0) is the first element");
+    Check(LB("document.querySelectorAll('div').item(99) === null"), "91: NodeList item() out of range is null");
+    Check(LB("typeof document.querySelectorAll('div').forEach === 'function'"), "91: NodeList forEach is available");
+    Check(LB("document.body.childNodes instanceof NodeList && document.body.childNodes.item(0) === document.body.childNodes[0]"), "91: childNodes is a NodeList with item()");
+    Check(LB("document.getElementsByTagName('div') instanceof HTMLCollection"), "91: getElementsByTagName returns an HTMLCollection");
+    Check(LB("document.getElementsByTagName('div').item(0) === document.querySelector('div')"), "91: HTMLCollection item(0) matches");
+
+    Check(LB("typeof CharacterData === 'function' && typeof Text === 'function' && typeof Comment === 'function'"), "91: CharacterData, Text and Comment globals exist");
+    liveView.Evaluate("window.__t = document.createTextNode('hello');");
+    Check(LB("window.__t instanceof CharacterData && window.__t instanceof Text"), "91: a text node is CharacterData and Text");
+    Check(LEv("window.__t.data") == "hello" && LEv("window.__t.nodeValue") == "hello" && LEv("window.__t.nodeName") == "#text", "91: data, nodeValue and nodeName read the text");
+    Check(LB("window.__t.length === 5"), "91: CharacterData length");
+    Check(LEv("window.__t.substringData(1, 3)") == "ell", "91: substringData");
+    liveView.Evaluate("window.__t.appendData('!'); window.__t.insertData(0, '>'); window.__t.deleteData(0, 1); window.__t.replaceData(5, 1, '?');");
+    Check(LEv("window.__t.data") == "hello?", "91: appendData/insertData/deleteData/replaceData compose");
+    liveView.Evaluate("window.__t2 = window.__t.splitText(2); document.body.appendChild(window.__t);");
+    Check(LEv("window.__t.data + '|' + window.__t2.data") == "he|llo?", "91: splitText splits and returns the new node");
+    Check(LB("new Text('made').data === 'made' && new Text('made') instanceof Text"), "91: the Text constructor builds a text node");
+    Check(LB("new Comment('note') instanceof CharacterData && new Comment('note').data === 'note'"), "91: the Comment constructor builds a comment node");
+    Check(LB("document.querySelector('div').nodeValue === null && document.querySelector('div').data === undefined"), "91: elements have null nodeValue and no data");
+    Check(LProbe("window.__t.substringData(99, 1)") == "ERR:IndexSizeError", "91: substringData out of range is an IndexSizeError");
+
+    Check(LB("document.head !== null && document.head.tagName === 'HEAD'"), "91: document.head is the head element");
+    Check(LB("document.head === document.querySelector('head')"), "91: document.head is the same wrapper as querySelector('head')");
+    liveView.Evaluate("document.head.appendChild(document.createElement('meta'));");
+    Check(LB("document.head.querySelector('meta') !== null"), "91: document.head.appendChild works (the Tom's Hardware shape)");
+
+    Check(LB("typeof window.dispatchEvent === 'function'"), "91: window.dispatchEvent exists");
+    liveView.Evaluate("window.__hits = []; window.addEventListener('nct-test', e => window.__hits.push(e.type));");
+    Check(LB("window.dispatchEvent(new Event('nct-test')) === true && window.__hits.join(',') === 'nct-test'"), "91: window.dispatchEvent delivers to window listeners and returns true");
+    liveView.Evaluate("window.addEventListener('nct-cancel', e => e.preventDefault());");
+    Check(LB("window.dispatchEvent(new Event('nct-cancel', { cancelable: true })) === false"), "91: window.dispatchEvent returns false when a cancelable event is prevented");
+    Check(LB("window.frames === window && window.parent === window && window.top === window"), "91: frames, parent and top are the window in a top-level page");
+
+    Check(LB("typeof DocumentType === 'function' && document.doctype === null"), "91: the DocumentType global exists and document.doctype is null (the import omits the doctype node)");
+    liveView.Evaluate("document.head.append(document.createElement('link'));");
+    Check(LB("document.head.querySelector('link') !== null"), "91: Element.append inserts (the document.head.append shape)");
+    Check(LB("typeof crypto.randomUUID.bind === 'function'"), "91: crypto.randomUUID has Function.prototype (bind exists)");
+    Check(LB("typeof crypto.randomUUID.bind(crypto)() === 'string' && crypto.randomUUID.bind(crypto)().length === 36"), "91: crypto.randomUUID.bind(crypto)() produces a UUID");
+    Check(LB("atob.bind(null)('aGk=') === 'hi' && typeof setTimeout.bind === 'function'"), "91: host functions generally carry bind");
+    liveView.Dispose();
+}
+else Console.WriteLine("91: skipped (no Lexbor/JSC)");
+
+
+// 92: module top-level await settles during the script stage
+// (live-site responsiveness/compatibility programme): a module
+// whose TLA waits on a timer task must settle because the stage
+// pumps the task queue while it waits — at cd1803a nothing pumped
+// during the wait, so the fwcdn module on Tom's Hardware could
+// only exit through the 15-second limit. A dynamic import outside
+// the discovered graph at TLA must reject, not hang.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var tlaFetcher = new TlaFetcher();
+    var tlaView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), tlaFetcher), tlaFetcher, pageCapabilities: networkGrant);
+    await tlaView.NavigateAsync(new Uri("https://tla.test/"));
+    string TEv(string script) => tlaView.Evaluate(script) as string ?? "";
+    Check(TEv("window.__tlaTimer || ''") == "settled", "92: a module whose top-level await waits on a timer settles during the script stage");
+    Check(TEv("window.__dynTla || ''") == "rejected", "92: a top-level dynamic import outside the discovered graph rejects instead of hanging");
+    Check(!tlaView.ScriptDiagnostics.Any(d => d.Contains("did not settle")), "92: no module hit the settle limit");
+    tlaView.Dispose();
+}
+else Console.WriteLine("92: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4280,6 +4826,286 @@ sealed class MutationFetcher : PageFetcher
 /// two cross-origin module hosts — one CORS-granted, one not.
 /// Same-origin module fetches ride the checked path, cross-origin
 /// ones the script transport; both are served here by path.</summary>
+
+
+/// <summary>Section 81's page: stacked blocks over ~2,800px — a
+/// shadow caster whose shadow lands two bands below its box, and a
+/// transformed block painting far from its layout box.</summary>
+
+/// <summary>Section 82's page: an interval mutates the DOM on
+/// every tick (append + remove), counting its own runs.</summary>
+
+/// <summary>Section 83's page: a div with a child, an svg subtree
+/// and a paragraph.</summary>
+
+/// <summary>Section 85's pages: every path serves the same page,
+/// whose script records popstate state and hashchange URLs into
+/// localStorage — the store outlives document replacement in the
+/// view, so the checks can observe events in a reloaded document.</summary>
+
+/// <summary>Section 87's transport: serves the page, a JSON
+/// document with a marker header, an echo endpoint, a failing
+/// URL, and a slow URL whose gate never opens (abort fixture).
+/// Records every request for body/content-type assertions.</summary>
+
+/// <summary>Section 88's page: a visible box, a tall spacer, a
+/// below-fold box and a display:none box, all with exact sizes.</summary>
+sealed class GeometryFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        #vis { width: 120px; height: 40px; }
+        #spacer { height: 2000px; }
+        #far { width: 100px; height: 100px; }
+        #hidden { display: none; width: 50px; height: 50px; }
+        </style></head><body>
+        <div id="vis"></div><div id="spacer"></div><div id="far"></div><div id="hidden"></div>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class XhrFetcher : PageFetcher
+{
+    public List<(string Url, string Method, string BodyText, string? ContentType)> Requests { get; } = [];
+
+    private const string Html = "<!DOCTYPE html><html><body><h1>xhr</h1></body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+
+    // Script requests take the full-request transport entry point:
+    // the base PageFetcher implementation is the real HTTP loop
+    // and never delegates to FetchAsync.
+    public override async Task<FetchedPage> FetchForScriptRequestAsync(ScriptFetchRequest request, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        var uri = request.Uri;
+        var method = request.Method;
+        var body = request.Body;
+        var contentType = request.ContentType;
+        check(uri);
+        Requests.Add((uri.ToString(), method, body is null ? "" : System.Text.Encoding.UTF8.GetString(body), contentType));
+        switch (uri.AbsolutePath)
+        {
+            case "/data":
+                return new FetchedPage(uri, 200, "application/json", "utf-8", System.Text.Encoding.UTF8.GetBytes("{\"a\":1}"))
+                { Headers = [new KeyValuePair<string, string>("X-Mark", "yes"), new KeyValuePair<string, string>("Content-Length", "7")] };
+            case "/boom":
+                throw new HttpRequestException("boom");
+            case "/slow":
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+                throw new OperationCanceledException();
+            default:
+                return new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html));
+        }
+    }
+}
+
+sealed class HistFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><body><h1>hist</h1><script>
+        window.addEventListener('popstate', e => localStorage.setItem('hist-pop', JSON.stringify(e.state)));
+        window.addEventListener('hashchange', e => localStorage.setItem('hist-hash', e.newURL));
+        </script></body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class ApiFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><body>
+        <div id="x"><span id="y">text</span></div>
+        <svg><circle id="c" r="5"></circle></svg>
+        <p id="z">para</p>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 91's fetcher: a headed page for the live-site
+/// API surface checks.</summary>
+sealed class LiveFixFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><head><title>live</title></head><body>
+        <div id="x"><span id="y">text</span></div>
+        <p id="z">para</p>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 92's fetcher: modules whose top-level await
+/// depends on the task queue turning during the script stage.</summary>
+sealed class TlaFetcher : PageFetcher
+{
+    private const string Html = "<html><body>"
+        + "<script type=\"module\" src=\"https://tla.test/timer-entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://tla.test/dyn-entry.js\"></script>"
+        + "</body></html>";
+
+    private static FetchedPage Js(Uri uri, string source) =>
+        new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(source));
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/timer-entry.js" => Js(uri, "await new Promise(r => setTimeout(r, 30)); window.__tlaTimer = 'settled';"),
+            "/dyn-entry.js" => Js(uri, "try { await import('./undiscovered.js'); window.__dynTla = 'loaded'; } catch { window.__dynTla = 'rejected'; }"),
+            _ => new FetchedPage(uri, 404, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default) =>
+        FetchCheckedAsync(uri, check, cancellationToken);
+}
+
+sealed class StressFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><body><div id="root"></div>
+        <script>
+        window.__mutations = 0;
+        setInterval(() => {
+            const d = document.createElement('div');
+            d.textContent = 'node ' + window.__mutations;
+            document.body.appendChild(d);
+            if (document.body.children.length > 40) document.body.removeChild(document.body.children[0]);
+            window.__mutations++;
+        }, 0);
+        </script></body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class CullFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><head><style>
+        body { margin: 0; }
+        .a { height: 100px; background: rgb(255,0,0); }
+        .spacer { height: 800px; }
+        .caster { height: 100px; background: rgb(0,0,0); box-shadow: 0 400px 0 0 rgb(0,0,255); }
+        .moved { height: 100px; background: rgb(0,200,0); transform: translateY(1500px); }
+        .spacer2 { height: 1300px; }
+        .tail { height: 100px; background: rgb(255,200,0); }
+        p { font-size: 20px; margin: 0; }
+        </style></head><body>
+        <div class="a"></div><div class="spacer"></div><div class="caster"></div>
+        <p>band text sample for glyph overhang</p>
+        <div class="moved"></div><div class="spacer2"></div><div class="tail"></div>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class RedirectModuleFetcher : PageFetcher
+{
+    private const string Html = "<html><body>"
+        + "<script type=\"module\" src=\"https://rdir.test/app/main.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/cyc/a.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/x.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/chain/start.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/xo/entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/xo/entry2.js\"></script>"
+        + "<script type=\"module\" src=\"https://rdir.test/fail/entry.js\"></script>"
+        + "</body></html>";
+
+    public List<Uri> Requests { get; } = [];
+
+    private static FetchedPage Page(Uri final, string source, string mime = "text/javascript", bool cors = false) =>
+        new(final, 200, mime, "utf-8", Encoding.UTF8.GetBytes(source))
+        { Headers = cors ? [new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*")] : [] };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Serve(uri);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (Requests) Requests.Add(uri);
+        return Serve(uri);
+    }
+
+    private static Task<FetchedPage> Serve(Uri uri)
+    {
+        const string aSrc = "window.__aEvals = (window.__aEvals || 0) + 1; import { bval, readA } from './b.js'; export let aval = 'unset'; aval = 'A-set'; window.__cyc = bval + '/' + readA();";
+        const string sharedSrc = "window.__sharedEvals = (window.__sharedEvals || 0) + 1; export const token = { id: 7 };";
+        FetchedPage result;
+        if (uri.Host == "cdnok.test")
+        {
+            result = uri.AbsolutePath switch
+            {
+                "/go.js" => Page(new Uri("https://cdnok.test/lib/final.js"), "import { w } from './w.js'; export const v = w;", cors: true),
+                "/lib/final.js" => Page(uri, "import { w } from './w.js'; export const v = w;", cors: true),
+                "/lib/w.js" => Page(uri, "export const w = 'xo-ok';", cors: true),
+                _ => Page(uri, "", cors: true),
+            };
+            return Task.FromResult(result);
+        }
+        if (uri.Host == "cdnno.test")
+        {
+            result = uri.AbsolutePath switch
+            {
+                "/go.js" => Page(new Uri("https://cdnno.test/final.js"), "window.__xoNoSide = true;"),
+                _ => Page(uri, ""),
+            };
+            return Task.FromResult(result);
+        }
+        result = uri.AbsolutePath switch
+        {
+            "/app/main.js" => Page(new Uri("https://rdir.test/app/v2/main.js"), "import { h } from './helper.js'; import { l } from './lib.js'; import { m } from './meta.js'; window.__helper = h; window.__lib = l; window.__depMeta = m; window.__mainMeta = import.meta.url;"),
+            "/app/v2/helper.js" => Page(uri, "export const h = 'right-dir';"),
+            "/app/helper.js" => Page(uri, "export const h = 'wrong-dir';"),
+            "/app/v2/lib.js" => Page(new Uri("https://rdir.test/app/v3/lib.js"), "import { u } from './util.js'; export const l = u;"),
+            "/app/v3/util.js" => Page(uri, "export const u = 'v3-util';"),
+            "/app/v2/util.js" => Page(uri, "export const u = 'v2-util';"),
+            "/app/v2/meta.js" => Page(uri, "export const m = import.meta.url;"),
+            "/cyc/a.js" => Page(new Uri("https://rdir.test/cyc/final/a.js"), aSrc),
+            "/cyc/final/a.js" => Page(uri, aSrc),
+            "/cyc/final/b.js" => Page(uri, "import { aval } from './a.js'; export const bval = 'B'; export function readA() { return aval; }"),
+            "/x.js" => Page(uri, "import { token } from './alias-one.js'; import { token as token2 } from './alias-two.js'; window.__oneInstance = token === token2 ? 'yes' : 'no';"),
+            "/alias-one.js" => Page(new Uri("https://rdir.test/shared/final.js"), sharedSrc),
+            "/alias-two.js" => Page(new Uri("https://rdir.test/shared/final.js"), sharedSrc),
+            "/shared/final.js" => Page(uri, sharedSrc),
+            "/chain/start.js" => Page(new Uri("https://rdir.test/chain/deep/end.js"), "import { c } from './sib.js'; window.__chain = c + '|' + import.meta.url;"),
+            "/chain/deep/sib.js" => Page(uri, "export const c = 'deep';"),
+            "/xo/entry.js" => Page(uri, "import { v } from 'https://cdnok.test/go.js'; window.__xoOk = v;"),
+            "/xo/entry2.js" => Page(uri, "import 'https://cdnno.test/go.js'; window.__xoNo = 'ran';"),
+            "/fail/entry.js" => Page(uri, "import './gone.js'; window.__failRan = 'ran';"),
+            "/fail/gone.js" => Page(new Uri("https://rdir.test/fail/gone.html"), "<html>nope</html>", "text/html"),
+            _ => new FetchedPage(uri, 404, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("")),
+        };
+        return Task.FromResult(result);
+    }
+}
+
 sealed class ModuleFetcher : PageFetcher
 {
     private const string Html = "<html><body>"

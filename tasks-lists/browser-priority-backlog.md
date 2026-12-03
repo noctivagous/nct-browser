@@ -4,7 +4,7 @@
 
 This is a prioritized map of major work, not a claim that every feature is missing or that all tasks must be completed before a browser can display a page. At each start, inspect the current browser and pinned engine code, working trees, latest tests, live investigations and concurrent work. Reconcile stale documentation and reports with actual revisions. Keep site-driven causal blockers visible, but implement general behavior with deterministic fixtures and standards-linked checks.
 
-Related detailed lists: [major feature programmes](major-browser-feature-programmes.md), [JavaScript modules](javascript-module-scripts.md), [page work model](page-work-model.md), and [page work scheduler](page-work-scheduler.md). Existing planning sources include [standards backlog](../docs/standards-backlog.md), [architecture](../docs/ARCHITECTURE.md), [security boundary](../docs/PRIVILEGE-BOUNDARY.md), and [site reference](../testref-websites/slashdot.md).
+Related detailed lists: [major feature programmes](major-browser-feature-programmes.md), [web platform APIs](web-platform-api-programme.md), [JavaScript modules](javascript-module-scripts.md), [page work model](page-work-model.md), and [page work scheduler](page-work-scheduler.md). Existing planning sources include [standards backlog](../docs/standards-backlog.md), [architecture](../docs/ARCHITECTURE.md), [security boundary](../docs/PRIVILEGE-BOUNDARY.md), and [site reference](../testref-websites/slashdot.md).
 
 Actionable checklists for each level are in [priority task lists](priority-task-lists.md).
 

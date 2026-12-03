@@ -1,5 +1,7 @@
 # Browser responsiveness investigation and task list
 
+For the Slashdot scroll delay and paint-performance investigation, see [scrolling and paint performance](scrolling-and-paint-performance.md).
+
 ## Observed case: NVIDIA homepage
 
 On 2026-12-02 the user reported that loading `nvidia.com` takes a long time and Windows reports the application as not responding. The UI symptom is user-reported; the headless probe below does not measure UI message processing.
@@ -90,3 +92,36 @@ Environment: rig desktop-499qg3d, Windows 11 Pro 10.0.26200, i7-8700 (6c/12t), 1
 - Direct UI-thread occupancy / event-loop latency measurement (§2) — thread ownership is documented and the windowed Responding sampling stands in for it this round.
 - Formal responsiveness targets beyond the measured NVIDIA outcomes, bounded-retry review, and per-page/process limit review (§4).
 - Infinite-script and slow-network fixture breadth, input-latency measurement (§5).
+
+Cross-reference (2026-12-02, scrolling-and-paint milestone): the
+paint path now culls to the visible band and the shell surface is
+viewport-sized, so the "paint-triggered relayout runs on the UI
+thread" residual above now costs a band traversal plus any
+relayout the paint carries; the relayout itself is unchanged.
+Layout and paint also serialize against script execution through
+the engine gate — see scrolling-and-paint-performance.md's
+programme record for the race that forced it and the numbers.
+
+## Live-site programme — 2026-12-02 evening
+
+Isolated (sequential, own-process) headless captures supersede
+the concurrent-run numbers recorded earlier in this file for
+these two pages:
+
+- NVIDIA (browser cd1803a baseline): published 798ms; first
+  cascade 8,538ms (match 6,048, elementLoop 2,486), second
+  7,322ms; run complete in 24.3s; peak working set 2,092MB.
+  After the cascade fixes (see scrolling-and-paint-performance.md
+  for the change): first cascade 7,406ms (match 5,061), second
+  5,988ms (match 3,915), third 5,771ms; complete in 28.3s (image
+  stage longer this run); peak working set 2,596MB. Cascade is
+  still the dominant cost; match remains ~4-5s and elementLoop
+  ~2s on this page.
+- Tom's Hardware cascade: 3,301ms (match 1,921, elementLoop
+  1,376) -> 2,574ms (match 1,144, elementLoop 1,426). The
+  elementLoop share is now the larger half on Tom's and is
+  unaddressed.
+
+The deterministic NVIDIA fixture and matched Chrome comparison
+remain undone; these are live captures, with run-to-run network
+and content variance, not fixture benchmarks.

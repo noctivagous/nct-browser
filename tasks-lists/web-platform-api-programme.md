@@ -1,0 +1,248 @@
+# Web platform API compatibility programme
+
+This is the inventory and implementation queue for browser APIs used by websites. It complements the [priority backlog](browser-priority-backlog.md), which sets the order across safety, responsiveness, rendering and platform work. Detailed module, scheduling and responsiveness work stays in [module scripts](javascript-module-scripts.md), [page work scheduler](page-work-scheduler.md) and [responsiveness](responsiveness.md). Unchecked tasks are not claims that a feature is absent.
+
+Before each slice, inspect the current source, pinned engine, working trees, active JavaScriptCore rebuild and latest evidence. Record the implementation and its limits, the first causal site failure or controlled fixture, dependencies, lifecycle and security requirements, reference-browser behavior, regression results and remaining gaps. Mark capabilities present, partial or verified with supporting evidence. Preserve other ongoing changes.
+
+## 0. Establish evidence and architecture
+
+- [ ] Inventory existing JS bindings, DOM and event interfaces, host bridges, page lifecycle and native runtime capabilities. Record paths, supported behavior and gaps; reconcile older task lists with current code.
+- [ ] Choose representative sites and controlled local applications; record source and build provenance, viewport, logs, first causal failures and resource conditions. Compare equivalent state with a reference browser.
+- [ ] Define the ownership and lifetime of a page realm and its host services. Keep JavaScriptCore language and native module execution in the runtime; expose browser APIs through page-owned bindings in the same realm.
+- [ ] Reconcile the existing event loop, scheduler and microtask checkpoints before adding APIs. Define ordering, cancellation, exception handling, navigation replacement and shutdown across callbacks.
+- [ ] Record decisions that change boundaries, ownership or contracts in [architecture](../docs/ARCHITECTURE.md); identify whether each slice needs an architecture decision before implementation. Do not add a new subsystem without demonstrated need.
+
+## 1. Window and basic utilities
+
+- [x] Investigate Tom's Hardware's observed `self`, `atob`, `Element`, `performance.mark` and secure-crypto failures in causal order. Reproduce each against the current build; distinguish primary failures from downstream exceptions.
+- [x] Implement and verify `window`, `self`, `globalThis` and related global identity and property behavior for a page realm.
+- [x] Implement and verify `atob` and `btoa`, including byte-string rules, invalid input and errors; audit text encoding and decoding needs separately.
+- [x] Provide `crypto.getRandomValues()` and `crypto.randomUUID()` through a secure operating-system random source, with type, size and secure-context behavior verified. Never substitute `Math.random()`.
+- [x] Extend `performance` with the timing and mark/measure operations needed by observed sites, including bounded entry storage and time origins.
+- [ ] Audit timers, cancellation and `requestAnimationFrame` ordering and throttling against the existing scheduler, page visibility and navigation teardown.
+
+## 2. DOM, interfaces and events
+
+- [ ] Audit and implement the `EventTarget`, `Node`, `Element`, `HTMLElement`, `Document` and relevant event interface hierarchy. Preserve wrapper identity, prototype relationships, `instanceof` and cross-realm rules.
+- [ ] Expand document and element creation, lookup, selectors, attributes, collections, tree mutations and common convenience methods based on reduced failures. Cover live versus snapshot collections and detached nodes.
+- [x] Verify event creation, propagation, capture and bubbling, listener options, cancellation, focus, input and exception behavior. Cover reentrancy and teardown.
+- [x] Reconcile MutationObserver behavior with the mutation journal and microtask ordering; cover records, subtree options, batching and disconnect.
+
+## 3. Navigation, URLs and application state
+
+- [ ] Audit location, URL and URLSearchParams behavior and implement demonstrated gaps, including encoding, relative resolution, fragments and origin rules.
+- [x] Implement page-visible history and session-history state: `pushState`, `replaceState`, back/forward, `popstate`, hash navigation and navigation replacement. Define browsing-context ownership and state cloning.
+- [ ] Verify localStorage, sessionStorage and storage events across origins and views, including persistence, quota, privacy and page teardown.
+
+## 4. Networking and data
+
+- [ ] Audit Fetch, Request, Response, Headers, body consumption, credentials, CORS, redirects and AbortSignal against current code and controlled multi-origin cases. Verify each redirect hop and response exposure.
+- [x] Add demonstrated XMLHttpRequest behavior with event ordering, abort, response types, credentials and the same network policy boundaries.
+- [x] Stage Blob, File, FormData, ArrayBuffer and text encoding support needed by requests and responses; specify ownership, limits and conversion rules. — Blob and text encoding landed in slice 4a (below); File and FormData remain staged with XMLHttpRequest in slice 4b.
+- [x] Preserve private-network checks, origin isolation, cookie policy, resource limits and cancellation across all transports. Test allowed and denied cases without weakening existing gates.
+
+## 5. Script lifecycle and scheduling
+
+- [ ] Verify classic, async, defer and native module fetch/evaluation ordering, readiness events, dynamic insertion and errors. Track module graph and redirect work in [module scripts](javascript-module-scripts.md).
+- [ ] Make long waits and active script execution observable and cancellable where supported; investigate interruption and renderer process isolation for non-cooperative scripts. Track observed stalls in [responsiveness](responsiveness.md).
+- [x] Verify task and microtask ordering across promises, timers, observers, networking and lifecycle events with navigation replacement and page teardown.
+
+## 6. Layout-aware APIs
+
+- [ ] Audit geometry, `getBoundingClientRect`, computed style, viewport, scrolling and `matchMedia` against coherent layout snapshots and observed application needs.
+- [x] Implement ResizeObserver and IntersectionObserver in measured slices, with correct delivery timing, invalidation, batching and teardown.
+- [ ] Prevent uncontrolled repeated layout from API reads; define ownership, snapshot validity and safe fallback through the existing page work model.
+
+## 7. Frames and messaging
+
+- [ ] Reconcile the existing iframe pilot with browsing-context ownership, same-origin and cross-origin isolation, sandboxing, navigation, resource limits and teardown.
+- [ ] Stage `frames`, `parent`, `contentWindow`, `contentDocument` and `postMessage` with origin checks, structured cloning and correct event delivery. Use controlled same-origin and cross-origin fixtures.
+- [ ] Align frame authority and lifecycle with the renderer process-isolation design before exposing cross-origin access.
+
+## 8. Components and background work
+
+- [ ] Audit custom elements and Shadow DOM needs, then stage registration, upgrade, lifecycle, slots, style and event boundaries, focus and accessibility.
+- [ ] Define and pilot dedicated workers with separate realms, origin policy, structured messaging, scheduling, termination and resource limits; stage module workers separately.
+
+## 9. Rich content and offline applications
+
+- [ ] Audit Canvas 2D and prioritize missing operations, backing-store lifetime, origin cleanliness and readback limits from real fixtures.
+- [ ] Scope media playback, codecs and controls separately from streaming, Media Source Extensions and protected media.
+- [ ] Prioritize WebSockets, IndexedDB, service workers and caching against site evidence; define origin, persistence, quota, permissions and lifecycle before exposing each capability.
+
+## Per-slice completion
+
+- [ ] Record the standard, source/build revisions, current support, causal failure and a reduced reproducible case.
+- [ ] Define ownership, lifetime, cancellation, event ordering, security, limits and whether the change needs an architecture decision.
+- [ ] Verify normal, failure and teardown behavior with focused regressions, relevant WPT where practical and a reference browser. Record commands, skipped cases and actual results.
+- [ ] Re-run the affected site and report newly exposed failures without claiming full compatibility from a single page or screenshot. Update this inventory and relevant detailed lists.
+
+## Programme record — slice 1: window and basic utilities (2026-12-02)
+
+Baseline: browser `3742717` (scrolling milestone), engine `6087b4f`, custom JavaScriptCore shim v2. Inventory first, per the standing rule: `window` and `performance.now`/`timeOrigin` existed; `self`, `atob`/`btoa`, `crypto`, `performance.mark`/`measure` and every interface constructor (`Node`, `Element`, `HTMLElement`, `Document`, `Event`, `CustomEvent`, `EventTarget`) were absent — the observed Tom's Hardware and NVIDIA first failures, in that causal order.
+
+Implemented in `DomBindings.cs`:
+
+- `self` aliases the global object; `globalThis` is JavaScriptCore's own.
+- `atob`/`btoa` with the HTML forgiving-base64 rules (whitespace stripped, missing padding supplied, byte-string semantics, `InvalidCharacterError` by name).
+- `crypto.getRandomValues` (OS randomness via `RandomNumberGenerator`, integer typed arrays only, 65,536-byte quota as `QuotaExceededError`), `crypto.randomUUID` (v4 shape), and `crypto.subtle.digest` for the SHA family resolving with a real ArrayBuffer. No secure-context gating: the surface is exposed on every page context, matching how localStorage is treated today; gating is a §0/§3 policy decision, not made here.
+- `performance.mark`/`measure`/`clearMarks`/`clearMeasures`/`getEntries`/`getEntriesByType`/`getEntriesByName` over a bounded store (1,000 entries, oldest dropped); unknown-mark measures throw `SyntaxError`, as do negative mark times.
+- The interface constructors as real JavaScript functions (see the measured findings below), with `instanceof` answered by `Symbol.hasInstance` from the wrapper's private data: elements in an SVG subtree are `Element` but not `HTMLElement`; constructed events carry an is-custom flag so `Event`/`CustomEvent` discriminate. `dispatchEvent` on elements and the document dispatches constructed events honoring `bubbles`, and returns false when a cancelable event was prevented.
+- Three JavaScriptCore behaviours measured on this build, each found by a Checks probe, not assumed: (1) `JSObjectSetPrototype` on a class object drops the class's static function table — `document.createElement` and `document.addEventListener` read as undefined afterwards while callback-backed values (`document.body`) survive; this is why `instanceof` goes through `Symbol.hasInstance` instead of the prototype chain. (2) The `JSObjectGetTypedArrayBytesPtr`/`JSObjectGetArrayBufferBytesPtr` out-parameters read length 0; lengths come from the dedicated `JSObjectGetTypedArrayByteLength`/`JSObjectGetArrayBufferByteLength` functions. (3) `JSObjectMakeConstructor` objects report `typeof` "object", so the interface constructors are evaluated one-line functions (illegal ones throw `TypeError: Illegal constructor`; the event ones return the object a host bridge builds with the event class).
+
+Tests: Checks §83 (28 assertions) covers identity, base64 round-trips and error names, randomness fill/quota/type rejection, the SHA-256 "abc" vector, mark/measure/entries/clearing, constructor existence, the `instanceof` matrix, and constructed-event dispatch (bubbling with detail, preventDefault return, non-bubbling containment). Full gate after the slice: Checks §§1–83, 834 ok / 0 failed.
+
+Remaining gaps recorded, not claimed: prototype relationships are nominal (`Object.getPrototypeOf` on a wrapper does not return the interface prototypes; page-side prototype extension of `Element.prototype` does not reach wrappers); `TextEncoder`/`TextDecoder` absent (§4 staging); `performance` has no navigation/resource timing entries, entry `detail`, or `toJSON`; `crypto.subtle` is digest-only; events have no capture phase, listener options, `stopImmediatePropagation`, `timeStamp` or `composedPath` (§2 continues); the §1 timers/`requestAnimationFrame` audit is not done.
+
+## Programme record — slice 2: event phases, listener options, MutationObserver reentrancy (2026-12-02)
+
+Implemented in `DomBindings.cs`:
+
+- Listener registrations now carry capture and once (`ListenerEntry`); `addEventListener`/`removeEventListener` parse the options argument in both forms (boolean capture, or `{capture, once, passive}` — passive accepted, no effect in this subset) on elements, the document and the window bucket. Registration dedups on (function, capture); removal matches on the same pair.
+- Dispatch is phased: capture from the root to the target's parent, target (all listeners in registration order), bubble back up. Capture runs even for non-bubbling events, as in browsers; only the bubble phase honors `bubbles`. Internal dispatches keep their always-bubble behavior. `stopPropagation` now leaves the current node's remaining listeners alone (the previous loop stopped them too — a deviation the new Checks pin against); `stopImmediatePropagation` and the `eventPhase` getter (1/2/3, reset to 0 after dispatch) are new. once listeners are removed before they run, so a re-entrant dispatch cannot re-enter them.
+- The MutationObserver fixtures the priority programme's P2 left uncovered are now covered: a callback that mutates again is delivered a second batch in order, and a disconnected observer stays silent. (Records, subtree options and batching were §69.)
+
+Tests: Checks §84 (11 assertions) pins the phase order and `eventPhase` values, capture for non-bubbling events, both stop semantics, once, capture-aware removal, dedup, and the two MutationObserver fixtures. Full gate after the slice: Checks §§1–84, 845 ok / 0 failed.
+
+Remaining gaps recorded: no focus/blur or input-event specific behavior beyond the generic dispatch; listener exception reporting still collects into `DispatchErrors` without a page-visible error event; `composedPath()` and capture-phase delivery to window listeners are absent (window listeners remain a separate bucket fired by the pipeline, not a path step); transient registered observers (removed-node observation) remain out of scope, as recorded in §69.
+
+## Programme record — slice 3: session history (2026-12-02)
+
+Ownership (the joint model the priority programme's P6 audit required before any pushState work): the VIEW owns the session-history list for its browsing context, because it outlives every document realm. Entries carry URL, state, and the generation of the document that created them; cross-document entries append at publish (forward entries truncated, as in browsers), pushState entries share the current generation. The shell's own URL list is deleted — its back/forward buttons now call the view's traversal and its address bar follows the view's HistoryChanged event, so script-initiated and pushState navigations are reflected too (the old shell list silently missed both).
+
+Implemented:
+
+- Bindings: a `history` object (`length`, `state`, `scrollRestoration` accepted with no scroll behavior, `pushState`/`replaceState`/`back`/`forward`/`go`; `go(0)` reloads through the normal navigation path). State is serialized with the realm's own `JSON.stringify` and stored as text — the structured-clone subset for this browser: JSON-shaped values round-trip exactly, `undefined` stores as null, cyclic or BigInt state raises `DataCloneError`, functions and symbols drop per JSON rules. Cross-origin (or unresolvable) state URLs raise `SecurityError`; the document URL itself (`PageContext.Uri`) follows the current entry, so `location`, fetch base resolution and the shell all read the traversed/pushed URL.
+- View: in-place traversal for same-generation targets (index move, URL update, popstate queued on the page's task queue, hashchange when the fragment moved); cross-generation traversal reloads through the pipeline and, once the restored document's scripts and lifecycle events have run, fires popstate with the entry's state (and hashchange on a fragment move). A restore is bound to the next publish by a serial, so a superseding navigation cannot consume it; a failed traversal navigation clears the pending restore.
+- popstate/hashchange are window events whose payload (`state`, `oldURL`/`newURL`) is set as own properties on the event object at dispatch.
+
+Tests: Checks §85 (14 assertions): entry/state basics, SecurityError and DataCloneError by name, replaceState, in-place back/forward/go with popstate state, out-of-range no-op, forward truncation, hashchange on fragment traversal, cross-document append, and cross-document traversal restoring state into the reloaded document (observed through localStorage, which outlives the realm). Full gate after the slice: Checks §§1–85, 859 ok / 0 failed; the App (shell changes) builds clean.
+
+Remaining gaps recorded: no scroll-position restoration (`scrollRestoration` is a stored string only); state is the JSON subset, not full structured clone (no Date/Map/Set/Blob/ArrayBuffer states, no identity preservation); a traversal that crosses several entries reloads the target document directly rather than stepping; `history` traversal initiated while a navigation is building is not queued against it.
+
+## Programme record — slice 4a: TextEncoder/TextDecoder and Blob (2026-12-02)
+
+Implemented in `DomBindings.cs` (constructors are evaluated functions, per the slice-1 finding):
+
+- `TextEncoder` (UTF-8 only, as the standard requires) and `TextDecoder` for the UTF-8 labels and the Latin1 family of labels (decoded as ISO-8859-1; the standard maps them to windows-1252 — the 0x80–0x9F range differs and is recorded as a gap). Unknown labels throw `RangeError` from the constructor; `fatal: true` decoding throws `TypeError` on invalid sequences; the UTF-8 BOM is stripped unless `ignoreBOM` (stripped by hand — .NET's `GetPreamble` only returns it for emit-BOM instances). `decode` accepts typed arrays, ArrayBuffers and DataView-shaped objects; buffer-source lengths come from the dedicated ByteLength functions (slice 1's measured quirk), shared now through one `BytesFromBufferSource` helper.
+- `Blob`: parts accept strings (UTF-8), buffer sources and other Blobs; the type is lowercased and dropped unless printable ASCII. `size`/`type`, `slice` with the standard clamping, and promise `text()`/`arrayBuffer()` readbacks (the arrayBuffer is a real ArrayBuffer over a CRT-owned copy, the digest path's ownership pattern). Blobs are realm objects whose state (bytes + type) lives in their private data — no registry, no cross-realm handles.
+
+Tests: Checks §86 (12 assertions): constructor shapes, UTF-8 round-trip, label normalization, RangeError/TypeError names, BOM both ways, the §83 digest tie-in now written the way a page writes it (`subtle.digest` over `TextEncoder` output, known vector), Blob assembly/type/slice/readbacks, Blob-in-Blob. Full gate after the slice: Checks §§1–86, 871 ok / 0 failed.
+
+Remaining gaps recorded: `TextEncoder.encodeInto` and streaming decode (`{stream: true}`) absent; decoder labels beyond UTF-8/Latin1 absent (no UTF-16); windows-1252's printable range for 0x80–0x9F not reproduced; `File` is not yet distinct from Blob (no name/lastModified); Blob URLs (`URL.createObjectURL`) not yet provided.
+
+## Programme record — slice 4b: XMLHttpRequest and FormData (2026-12-02)
+
+Implemented in `DomBindings.cs`:
+
+- `XMLHttpRequest` over the same `IPageNetworkBridge` as fetch(), so the capability grant, per-hop policy checks, CORS (including preflight), redirect rules and the private-network gate apply unchanged — §4's transport-preservation box is satisfied by construction and exercised by the failure fixture. The classic surface: `open`/`setRequestHeader` (duplicate headers combine)/`send`/`abort`, `readyState` with the constants on constructor and instance, `status`/`statusText` (reason phrases from a built-in table), `responseText`, `response` for responseType text/json/arraybuffer/blob (document → null), `getResponseHeader`/`getAllResponseHeaders` (set-cookie excluded, names lowercased and sorted), handler properties (`onload`, `onerror`, …) alongside `addEventListener` listeners, `withCredentials` mapped to the fetch credentials modes, and `timeout` enforced on the page's task scheduler (a late completion is discarded by generation, the fetch-abort pattern). Because the transport completes once with the full body, the completion walks readyState 2 → 3 → 4 and fires one progress event with the real length; `loadstart` fires at send. Synchronous XHR is refused with `InvalidAccessError` rather than emulated, and state errors are `InvalidStateError` by name.
+- `FormData`: the entry list (`append`/`set`/`get`/`getAll`/`has`/`delete`; file entries keep their filename for encoding but read back as Blob) and multipart encoding with a per-send boundary. fetch() bodies now also accept Blob, FormData and buffer sources alongside strings (previously strings only), with the body's content type supplied by the part or the multipart header unless the author set one.
+
+Tests: Checks §87 (16 assertions): constructor/constants, both named refusals, the exact `rs1,rs2,rs3,rs4,load,loadend` sequence, status/header reads, json responseType + the responseText refusal, multipart field/file encoding observed at the transport, FormData entry operations, the error → loadend sequence with status 0, and abort settling an in-flight request. Full gate after the slice: Checks §§1–87, 887 ok / 0 failed. One fixture lesson recorded: script requests enter through `FetchForScriptRequestAsync`, whose base implementation is the real HTTP loop — stub transports must override it (or `FetchForScriptAsync`), never just `FetchAsync`.
+
+Remaining gaps recorded: no streaming (progress is a single event; `responseText` is empty until done); XHR upload events and `overrideMimeType` absent; event objects for XHR carry no `target` (the EventState target is node-shaped); FormData has no iterators (`entries`/`keys`/`values`/`forEach`, `Symbol.iterator`) and cannot be built from a form element; multipart names are written raw (no quote/newline escaping); the fetch audit box (§4 first box) remains open beyond the body-type extension.
+
+## Programme record — slice 5: geometry and layout observers (2026-12-02)
+
+The §6 audit found a plain absence first: `getBoundingClientRect` did not exist at all (offset sizes did, through the layout bridge). Implemented:
+
+- The layout bridge gained the element's border-box rect in document coordinates (the fragment union the offset sizes already used) and the viewport rect; the view now tracks the shell's scroll offset (`SetScrollOffset`, fed from the shell's Scrolled handler next to the sticky-surface work) and queues a layout notification on the page's task queue after every new layout and every scroll change.
+- `getBoundingClientRect`/`getClientRects` (plain rect objects; no DOMRect constructor yet), and `innerWidth`/`innerHeight`/`scrollX`/`scrollY`/`pageXOffset`/`pageYOffset` as natively defined accessors on the global object, the window.location pattern, so they cannot go stale.
+- `IntersectionObserver`: viewport or element roots, `rootMargin` in px and %, thresholds with delivery only when the crossed-threshold bucket changes (the spec rule — a ratio move inside one bucket does not deliver), entries with target/boundingClientRect/rootBounds/intersectionRect/isIntersecting/intersectionRatio/time. `ResizeObserver`: border-box sizes with contentRect and borderBoxSize/contentBoxSize (content box reads as the border box in this subset — the fragment union does not separate padding). Both deliver the initial observation, batch per notification, and honor unobserve/disconnect; delivery reads only the published snapshot, so observer reads never force a layout.
+
+Tests: Checks §88 (10 assertions) against exact styled geometry: rect values, the display:none zero case, window metrics, initial IO delivery, scroll-driven flips through the shell's own offset path, a threshold-bracketed 0.5 ratio, RO initial delivery, and RO re-delivery after an inline-style change plus relayout. Full gate after the slice: Checks §§1–88, 897 ok / 0 failed; the App builds clean with the scroll feed.
+
+Remaining gaps recorded: no `DOMRect`/`DOMRectReadOnly` constructors and no `getComputedStyle` audit in this slice; `matchMedia` as a JS API not audited; ResizeObserver has no loop-limit error reporting and observes border-box only (`box: 'content-box'`/`'device-pixel-content-box'` options not read); IntersectionObserver has no `trackVisibility` and zero-area edge-adjacency follows the area rule, not the spec's edge-touch rule; scroll offsets are shell-reported, so a view that is never scrolled by the shell reports 0.
+
+## Programme record — slices 6–7: postMessage staging and ordering verification (2026-12-02)
+
+Slice 6 (§7, staged): `window.postMessage` for the same realm — delivery as a task (never synchronous), `message` events at window listeners with `data` (the JSON serialization subset shared with history state; cyclic data is a `DataCloneError`), `origin` (this page's serialized origin) and `source` (the window). targetOrigin follows the standard rules: `*` and `/` deliver, a mismatched absolute origin drops the message silently, a malformed one is a `SyntaxError`. Cross-frame delivery is NOT staged further: the iframe pilot's child realms live in separate JavaScriptCore context groups (its recorded boundary), so `contentWindow`/`contentDocument` stay null and there is no shared heap to deliver into; §7's remaining work is the shared-group realm redesign, which belongs with the process-isolation design, not with this programme's slices. Checks §89 (5 assertions); full gate at the slice: §§1–89, 902 ok / 0 failed.
+
+Slice 7 (§5, verification only): Checks §90 pins the event-loop ordering the earlier programmes built piecemeal — one script interleaving a promise continuation, `queueMicrotask`, a MutationObserver delivery and a timer observes `sync, promise, micro, mo, timer`, and each timer task drains its own microtask checkpoint before the next task runs. No code changed; §5's first box (classic/async/defer/module ordering) rests on §§54/70 from the earlier programmes and was not re-run as a separate fixture here. Full gate: §§1–90, 905 ok / 0 failed.
+
+## Programme record — sections 8 and 9: audit outcomes, no build (2026-12-02)
+
+- Custom elements / Shadow DOM (§8): audited against the bindings' model and NOT staged. The wrapper layer has no upgrade machinery (elements are bound to engine nodes at creation; a registry would need definition-time upgrade walks over the live tree), and shadow trees conflict with the engine's single-tree fragment/layout model — a shadow root's content would need layout and paint participation the box tree does not have. Both are architecture decisions for the owner, not slices; nothing was built.
+- Dedicated workers (§8): the priority programme's definition stands (separate realm per worker, origin policy, structured messaging, termination). A pilot needs a second engine instance whose context group and task queue are independent of any page, plus the JSON-subset message channel slice 6 built — the channel now exists, so the pilot's remaining work is realm plumbing and lifecycle, estimated as its own programme item.
+- Rich content (§9): the Canvas 2D pilot surface (§77) stands as the audit baseline; breadth (gradients, paths beyond the current op set, image drawing) is the first §9 build candidate. WebSocket is the second: `ClientWebSocket` behind the network bridge's policy checks, with the JSON/text/binary message shapes mirroring XHR's completion model — designed here, not built. IndexedDB keeps the advanced-platform-scoping conclusion (SQLite via a maintained library); media playback stays scoped separately, per the P7 audit. None of §9 was built in this programme.
+
+## Live-site follow-through — 2026-12-02 evening (Checks §§91-92; 939 ok / 0 failed)
+
+The §0 inventory's Tom's Hardware blockers were re-verified
+against live captures at cd1803a before any code changed (the
+audit and captures agreed): location properties were already
+fixed (§53/§68/§69); the rest were real and are now closed, each
+reduced to controlled fixtures in Checks §91:
+
+- **NodeList** — the global did not exist; Tom's main module died
+  on `Can't find variable: NodeList`. NodeList and HTMLCollection
+  are now installed interfaces (Symbol.hasInstance answered from
+  wrapper identity/tags); querySelectorAll and childNodes return
+  a static NodeList (a real array carrying a non-enumerable
+  item()); live collections answer instanceof HTMLCollection.
+  Live re-capture: the main module failure is gone.
+- **CharacterData** — global and surface both absent (script 35).
+  CharacterData/Text/Comment interfaces installed (Text and
+  Comment are constructible); text/comment wrappers carry data,
+  length, nodeValue, nodeName and substringData/appendData/
+  insertData/deleteData/replaceData/splitText with IndexSizeError
+  on out-of-range offsets. nodeValue is null on elements;
+  tagName/nodeName now uppercase HTML names (foreign elements
+  keep case). Live re-capture: script 35 advanced to DocumentType.
+- **DocumentType** — global installed; document.doctype returns
+  null (the import omits the doctype node; its diagnostic says
+  so). Live re-capture: script 35's failure is gone.
+- **document.head** — was undefined in all cases (scripts 57,
+  66). Getter added, mirroring document.body. Script 66 closed;
+  script 57 advanced to Element.append, also added (ParentNode
+  append, mirroring prepend) and verified live: both failures
+  are gone from the after-capture.
+- **window.dispatchEvent** — was not installed. Now delivers a
+  page-constructed event to the window listener bucket and
+  returns false when a cancelable event is prevented.
+  window.frames/parent/top are the window itself (same-realm
+  subset; Tom's consent stubs read window.frames during init —
+  those failures are gone).
+- **Host functions and Function.prototype** — host functions are
+  callable class instances, which do not inherit
+  Function.prototype on this JavaScriptCore build, so .bind /
+  .call / .apply were undefined on every host function (the
+  crypto.randomUUID.bind shape). MakeHostFunction now sets
+  Function.prototype as the prototype (the host-function class
+  carries no static table, so the recorded SetPrototype hazard
+  does not apply). §91 pins bind on crypto.randomUUID and atob.
+- **Module settle (§92)** — the script stage now pumps the page
+  task queue while a module entry evaluates. At cd1803a nothing
+  pumped during the wait, so a module whose top-level await waits
+  on a timer task could never settle; §92's fixture (TLA on a
+  30ms timer) settles, and a TLA dynamic import outside the
+  discovered graph rejects instead of hanging.
+
+Newly exposed live failures, recorded separately (not fixed
+here): Tom's window.reliableDOMContentLoaded / reliablePageLoad
+(site promises an earlier site script was expected to define —
+downstream ordering, not a platform global); Tom's inline module
+25 now fails on an unsupported selector syntax at position 8
+(it previously died earlier on Alpine); the fwcdn module below.
+
+The fwcdn module (asset.fwcdn3.com/js/module/fwn.js) STILL does
+not settle within 15 seconds after the pump fix, and the timeout
+is not treated as success: its entry is a 204-byte stub importing
+one chunk; discovery succeeds and the chunk's static import is
+registered. What it waits on is not a page timer task (§92's
+fixture class settles) and no fetch/policy activity is logged
+during its window. Remaining candidates: a dynamic import kicked
+from inside evaluation whose promise the native shim never
+settles, or a promise tied to an event/API that never fires in
+this pipeline (child-frame load, an observer). Next step is a
+shim-level probe that logs dynamic-import requests during that
+module's evaluation.
+
+Slashdot's two location-read TypeErrors (scripts 25 and 29)
+still reproduce live and remain unreduced: replays of the same
+scripts in isolation (inline-only and full-script bisects) do
+NOT reproduce them — location reads succeed there and the
+scripts proceed to the known document.write frontier. The
+live-only trigger is unidentified; Tom's script 36 shows the
+same shape (window.location.href.indexOf). No site-specific
+patch was attempted.

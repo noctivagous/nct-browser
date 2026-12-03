@@ -69,6 +69,35 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private PageContext? building;
     private int latestGeneration;
 
+    // Session history for this browsing context, owned by the view
+    // because it outlives every document realm: cross-document
+    // entries are appended at publish, pushState adds entries that
+    // share the current context's generation, and traversal either
+    // settles in place (same generation) or reloads the target
+    // entry's document and restores it (state + popstate after the
+    // new document's scripts). The shell reads this model for its
+    // back/forward buttons instead of keeping a list of its own.
+    private sealed class SessionHistoryEntry
+    {
+        public required Uri Url;
+        public string? StateJson;
+        public int Generation;
+    }
+
+    private readonly List<SessionHistoryEntry> sessionHistory = [];
+    private int sessionIndex = -1;
+    private int pendingHistoryRestore = -1;
+    private int pendingRestoreSerial;
+    private int publishSerial;
+    private (string? StateJson, Uri FromUrl, Uri ToUrl, int Generation)? pendingPopState;
+
+    /// <summary>Raised when session history changes: a publish, a
+    /// pushState/replaceState, or a traversal.</summary>
+    public event Action? HistoryChanged;
+
+    public int SessionHistoryIndex { get { lock (gate) return sessionIndex; } }
+    public int SessionHistoryCount { get { lock (gate) return sessionHistory.Count; } }
+
     /// <summary>The view's work scheduler (page work programme,
     /// pilot: image fetch and decode). One per view, so its total
     /// budgets span the displayed page and a building one. The
@@ -134,6 +163,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private int AdmissionWindow => Math.Clamp(schedulerBudget.MaxQueuedPerPage / 4, 2, 32);
 
     /// <summary>The viewport of the most recent layout (0 until the first).</summary>
+    private double scrollX;
+    private double scrollY;
+
+    /// <summary>The shell's scroll offset, in CSS pixels. The view
+    /// does not own scrolling (the shell's ScrollViewer does), but
+    /// script-visible geometry (getBoundingClientRect, the layout
+    /// observers, window.scrollX/Y) is defined against it, so the
+    /// shell reports it here. A change queues a layout-observer
+    /// notification on the page's task queue.</summary>
+    public void SetScrollOffset(double x, double y)
+    {
+        if (Math.Abs(scrollX - x) < 0.5 && Math.Abs(scrollY - y) < 0.5) return;
+        scrollX = x;
+        scrollY = y;
+        QueueLayoutNotification();
+    }
+
+    public (double X, double Y) ScrollOffset => (scrollX, scrollY);
+
+    private void QueueLayoutNotification()
+    {
+        if (current?.JsEngine is { } engine)
+            engine.QueueTask(() => engine.NotifyLayoutChanged());
+    }
+
     public double LastViewportWidth { get; private set; }
     public double LastViewportHeight { get; private set; }
 
@@ -521,9 +575,170 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (ReferenceEquals(building, context)) building = null;
         }
         BrowserDebugLog.Log("nav", $"published page context gen={context.Generation} uri={context.Uri}");
+        RecordHistoryOnPublish(context);
         Stage(context, "published");
         if (old is not null) { UnregisterTraceContext(old); old.Dispose(); }
         PagePublished?.Invoke();
+    }
+
+    private void RecordHistoryOnPublish(PageContext context)
+    {
+        lock (gate)
+        {
+            publishSerial++;
+            if (pendingHistoryRestore >= 0 && pendingRestoreSerial == publishSerial
+                && pendingHistoryRestore < sessionHistory.Count)
+            {
+                var entry = sessionHistory[pendingHistoryRestore];
+                sessionIndex = pendingHistoryRestore;
+                entry.Generation = context.Generation;
+                if (context.Uri is { } finalUri) entry.Url = finalUri;
+                pendingPopState = (entry.StateJson, traversalFromUrl ?? entry.Url, entry.Url, context.Generation);
+            }
+            else
+            {
+                if (sessionIndex < sessionHistory.Count - 1)
+                    sessionHistory.RemoveRange(sessionIndex + 1, sessionHistory.Count - sessionIndex - 1);
+                sessionHistory.Add(new SessionHistoryEntry { Url = context.Uri ?? new Uri("about:blank"), Generation = context.Generation });
+                sessionIndex = sessionHistory.Count - 1;
+            }
+            pendingHistoryRestore = -1;
+        }
+        HistoryChanged?.Invoke();
+    }
+
+    private Uri? traversalFromUrl;
+
+    /// <summary>Completes a cross-document traversal once the
+    /// restored document's scripts and lifecycle events have run:
+    /// popstate with the entry's state, and hashchange when the
+    /// fragment moved. Called at the end of the script stage.</summary>
+    private void CompleteHistoryRestore(PageContext context)
+    {
+        (string? StateJson, Uri FromUrl, Uri ToUrl, int Generation)? pending;
+        lock (gate)
+        {
+            pending = pendingPopState;
+            if (pending is { } p && p.Generation == context.Generation) pendingPopState = null;
+            else pending = null;
+        }
+        if (pending is not { } pop || context.JsEngine is not { } engine) return;
+        engine.DispatchPopState(pop.StateJson);
+        if (pop.FromUrl.Fragment != pop.ToUrl.Fragment)
+            engine.DispatchHashChange(pop.FromUrl.ToString(), pop.ToUrl.ToString());
+    }
+
+    internal int HistoryLengthFor(PageContext context)
+    {
+        lock (gate) return ReferenceEquals(current, context) || ReferenceEquals(building, context) ? sessionHistory.Count : 0;
+    }
+
+    internal string? HistoryStateFor(PageContext context)
+    {
+        lock (gate)
+        {
+            if (!ReferenceEquals(current, context) || sessionIndex < 0) return null;
+            var entry = sessionHistory[sessionIndex];
+            return entry.Generation == context.Generation ? entry.StateJson : null;
+        }
+    }
+
+    internal void PushHistoryState(PageContext context, string? stateJson, string? url)
+    {
+        if (!ReferenceEquals(current, context) && !ReferenceEquals(building, context)) return;
+        lock (gate)
+        {
+            var target = ResolveHistoryUrl(context, url);
+            if (sessionIndex < sessionHistory.Count - 1)
+                sessionHistory.RemoveRange(sessionIndex + 1, sessionHistory.Count - sessionIndex - 1);
+            sessionHistory.Add(new SessionHistoryEntry { Url = target, StateJson = stateJson, Generation = context.Generation });
+            sessionIndex = sessionHistory.Count - 1;
+            context.Uri = target;
+        }
+        HistoryChanged?.Invoke();
+    }
+
+    internal void ReplaceHistoryState(PageContext context, string? stateJson, string? url)
+    {
+        if (!ReferenceEquals(current, context) && !ReferenceEquals(building, context)) return;
+        lock (gate)
+        {
+            if (sessionIndex < 0) return;
+            var target = ResolveHistoryUrl(context, url);
+            var entry = sessionHistory[sessionIndex];
+            entry.Url = target;
+            entry.StateJson = stateJson;
+            context.Uri = target;
+        }
+        HistoryChanged?.Invoke();
+    }
+
+    private Uri ResolveHistoryUrl(PageContext context, string? url)
+    {
+        var baseUri = (sessionIndex >= 0 ? sessionHistory[sessionIndex].Url : context.Uri)
+            ?? throw new HistoryBridgeException("SecurityError", "History state requires a current URL.");
+        if (url is null) return baseUri;
+        if (!Uri.TryCreate(baseUri, url, out var target) || !SameOrigin(baseUri, target))
+            throw new HistoryBridgeException("SecurityError", $"Cannot create a history entry for '{url}': the URL must be same-origin with the current entry.");
+        return target;
+    }
+
+    private static bool SameOrigin(Uri a, Uri b) =>
+        a.Scheme == b.Scheme && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase) && a.Port == b.Port;
+
+    internal void TraverseHistoryFrom(PageContext context, int delta)
+    {
+        if (!ReferenceEquals(current, context)) return;
+        _ = TraverseHistoryAsync(delta);
+    }
+
+    /// <summary>Moves through session history. Same-generation
+    /// targets settle in place (URL update, popstate queued on the
+    /// page's task queue, hashchange when the fragment moved);
+    /// other targets reload through the navigation pipeline and
+    /// are restored at publish. Out-of-range deltas are no-ops.</summary>
+    public async Task TraverseHistoryAsync(int delta)
+    {
+        SessionHistoryEntry target;
+        PageContext context;
+        bool inPlace;
+        lock (gate)
+        {
+            var t = sessionIndex + delta;
+            if (delta == 0 || t < 0 || t >= sessionHistory.Count || current is null) return;
+            target = sessionHistory[t];
+            context = current;
+            traversalFromUrl = sessionHistory[sessionIndex].Url;
+            inPlace = target.Generation == context.Generation;
+            if (inPlace)
+            {
+                sessionIndex = t;
+                context.Uri = target.Url;
+            }
+            else
+            {
+                pendingHistoryRestore = t;
+                pendingRestoreSerial = publishSerial + 1;
+            }
+        }
+        HistoryChanged?.Invoke();
+        if (inPlace)
+        {
+            var fromUrl = traversalFromUrl!;
+            var stateJson = target.StateJson;
+            var toUrl = target.Url;
+            context.JsEngine?.QueueTask(() =>
+            {
+                if (context.IsDisposed || context.JsEngine is not { } engine) return;
+                engine.DispatchPopState(stateJson);
+                if (fromUrl.Fragment != toUrl.Fragment)
+                    engine.DispatchHashChange(fromUrl.ToString(), toUrl.ToString());
+            });
+            ContentChanged?.Invoke();
+            return;
+        }
+        try { await NavigateAsync(target.Url); }
+        catch { lock (gate) { if (pendingHistoryRestore >= 0) pendingHistoryRestore = -1; } }
     }
 
     // ---- Resource collection (into the navigation's own context) ----
@@ -727,7 +942,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// canvas, each clipped to and translated into its iframe's
     /// content box. Child images and child canvases are not
     /// collected in the pilot, so their lookups come back empty.</summary>
-    private void PaintChildFrames(SKCanvas canvas, PageContext context)
+    private void PaintChildFrames(SKCanvas canvas, PageContext context, SKRect? visibleRect = null)
     {
         List<ChildFrame> frames;
         lock (context.ResourceGate) frames = context.ChildFrames.Values.ToList();
@@ -735,6 +950,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (frame.Layout is null || frame.Styles is null) continue;
             var rect = frame.ContentRect;
+            if (visibleRect is { } visible && !new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height)).IntersectsWith(visible)) continue;
             canvas.Save();
             canvas.ClipRect(new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height)));
             canvas.Translate((float)rect.X, (float)rect.Y);
@@ -2188,16 +2404,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // import.meta are the engine's real semantics. A module the
         // discovery did not reach (a runtime dynamic import outside
         // the graph) fails its fetch in the engine and rejects.
+        //
+        // Module identity is the FINAL response URL (the HTML rule:
+        // a module script's base URL is its response URL): sources
+        // are registered under FetchedPage.FinalUri, dependencies
+        // resolve against it, and every requested URL that a
+        // redirect moved is recorded in moduleAliases, which the
+        // engine's resolve step canonicalizes through — so two
+        // requested URLs landing on one final URL are one module,
+        // and import.meta.url reports the final URL.
         var moduleSources = new Dictionary<string, string>(StringComparer.Ordinal);
         var moduleFailures = new Dictionary<string, string>(StringComparer.Ordinal);
         var moduleDiscovered = new HashSet<string>(StringComparer.Ordinal);
+        var moduleAliases = new Dictionary<string, string>(StringComparer.Ordinal);
 
         async Task<bool> DiscoverModuleAsync(string key, Uri baseUri, string? inlineSource, Uri? fetchUri)
         {
             // Returns false only when the page was replaced mid-walk.
-            if (moduleSources.ContainsKey(key) || moduleFailures.ContainsKey(key)) return true;
+            // `key` is the REQUESTED URL; a fetched module registers
+            // under its final URL (finalKey below).
+            if (moduleFailures.ContainsKey(key)) return true;
             if (!moduleDiscovered.Add(key)) return true; // a cycle back-edge: the ancestor's walk owns it
             string source;
+            var finalKey = key;
+            var moduleBase = baseUri;
             if (inlineSource is not null) source = inlineSource;
             else
             {
@@ -2211,8 +2441,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     return true;
                 }
                 source = Decode(fetched);
+                finalKey = fetched.FinalUri.AbsoluteUri;
+                moduleBase = fetched.FinalUri;
+                if (!string.Equals(finalKey, key, StringComparison.Ordinal)) moduleAliases[key] = finalKey;
+                if (moduleSources.ContainsKey(finalKey)) return true; // another request already brought this module in
             }
-            moduleSources[key] = source;
+            moduleSources[finalKey] = source;
             foreach (var specifier in Nct.Browser.Core.JavaScript.ModuleGraphScanner.Specifiers(source))
             {
                 // Without an import map (not supported), a bare
@@ -2221,17 +2455,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (!Uri.TryCreate(specifier, UriKind.Absolute, out _) && !specifier.StartsWith('/') && !specifier.StartsWith("./", StringComparison.Ordinal) && !specifier.StartsWith("../", StringComparison.Ordinal))
                 {
                     moduleFailures[key] = $"the bare specifier '{specifier}' needs an import map, which is not supported; the module was not executed";
-                    moduleSources.Remove(key);
+                    moduleSources.Remove(finalKey);
                     return true;
                 }
                 Uri depUri;
-                try { depUri = new Uri(baseUri, specifier); }
-                catch (Exception ex) { moduleFailures[key] = $"the specifier '{specifier}' does not resolve: {ex.Message}"; moduleSources.Remove(key); return true; }
+                try { depUri = new Uri(moduleBase, specifier); }
+                catch (Exception ex) { moduleFailures[key] = $"the specifier '{specifier}' does not resolve: {ex.Message}"; moduleSources.Remove(finalKey); return true; }
                 if (!await DiscoverModuleAsync(depUri.AbsoluteUri, depUri, null, depUri)) return false;
                 if (moduleFailures.TryGetValue(depUri.AbsoluteUri, out var depFailure))
                 {
                     moduleFailures[key] = $"dependency {depUri.AbsoluteUri} failed ({depFailure}); the module was not executed";
-                    moduleSources.Remove(key);
+                    moduleSources.Remove(finalKey);
                     return true;
                 }
             }
@@ -2266,12 +2500,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 return true;
             }
             engine.SetModuleSources(moduleSources);
+            engine.SetModuleAliases(moduleAliases);
             var moduleTrace = context.Trace.Start($"Module {key}", context.TraceRoot);
             string? error;
             using var moduleTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             moduleTimeout.CancelAfter(TimeSpan.FromSeconds(15));
             BrowserDebugLog.Log("script", $"module {idx} evaluation started: {key}");
-            try { error = await engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, moduleTimeout.Token); }
+            try
+            {
+                var evaluation = engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, moduleTimeout.Token);
+                // Turn the page's task queue while the module settles:
+                // a top-level await on a timer, a fetch completion or
+                // a posted task can only resolve if the queue is
+                // pumped, and during the script stage nothing else
+                // pumps it (the shell's pump timer does not run the
+                // stage). Without this, such a module could never
+                // settle and the 15-second limit was the only exit —
+                // the fwcdn module on Tom's Hardware hit exactly that.
+                while (!evaluation.IsCompleted && !moduleTimeout.Token.IsCancellationRequested)
+                {
+                    try { context.JsEngine?.RunTasks(32); } catch (ObjectDisposedException) { break; }
+                    await Task.WhenAny(evaluation, Task.Delay(5, moduleTimeout.Token)).ConfigureAwait(false);
+                }
+                error = await evaluation;
+            }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 var message = $"module {key}: evaluation did not settle within 15 seconds; remaining scripts stopped";
@@ -2368,7 +2620,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var script in scripts)
         {
             index++;
-            BrowserDebugLog.Log("script", $"script {index}/{scripts.Length} starting (type={script.GetAttribute("type") ?? "classic"}, src={script.GetAttribute("src") ?? "inline"})");
             ReportProgress(context, "Running scripts", $"script {index} of {scripts.Length}");
             if (!IsExecutableScriptType(script, out var isModule))
             {
@@ -2433,6 +2684,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         catch (ObjectDisposedException) { diagnostics.Add("the page's script context was disposed during lifecycle events (page replaced)"); return diagnostics; }
         if (ReferenceEquals(current, context) && document.Version != context.ImageDiscoveryVersion)
             StartImageCollection(context, context.Uri, postScript: true);
+        if (ReferenceEquals(current, context)) CompleteHistoryRestore(context);
         ScriptDiagnostics = diagnostics;
         return diagnostics;
     }
@@ -2464,7 +2716,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context));
         return context.JsEngine;
     }
 
@@ -2851,6 +3103,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         public string? CurrentUrl => context.Uri?.ToString();
 
+        public int HistoryLength => view.HistoryLengthFor(context);
+
+        public string? HistoryStateJson => view.HistoryStateFor(context);
+
+        public void PushHistoryState(string? stateJson, string? url) => view.PushHistoryState(context, stateJson, url);
+
+        public void ReplaceHistoryState(string? stateJson, string? url) => view.ReplaceHistoryState(context, stateJson, url);
+
+        public void TraverseHistory(int delta) => view.TraverseHistoryFrom(context, delta);
+
         public void Navigate(string url)
         {
             if (!ReferenceEquals(view.current, context) && !ReferenceEquals(view.building, context)) return;
@@ -3144,9 +3406,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>The layout bridge script reads offset sizes through:
     /// the union of the element's fragments in this context's current
     /// layout snapshot.</summary>
-    private sealed class LayoutBridge(PageContext context) : IElementLayoutBridge
+    private sealed class LayoutBridge(BrowserPageView view, PageContext context) : IElementLayoutBridge
     {
-        public (double Width, double Height)? GetOffsetSize(string nodeId)
+        public (double Width, double Height)? GetOffsetSize(string nodeId) =>
+            GetBorderBoxRect(nodeId) is { } rect ? (rect.Width, rect.Height) : null;
+
+        public (double X, double Y, double Width, double Height)? GetBorderBoxRect(string nodeId)
         {
             if (context.Layout is not { } layout) return null;
             double left = double.PositiveInfinity, top = double.PositiveInfinity;
@@ -3158,7 +3423,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 left = Math.Min(left, box.X); top = Math.Min(top, box.Y);
                 right = Math.Max(right, box.X + box.Width); bottom = Math.Max(bottom, box.Y + box.Height);
             }
-            return double.IsFinite(left) ? (right - left, bottom - top) : null;
+            return double.IsFinite(left) ? (left, top, right - left, bottom - top) : null;
+        }
+
+        public (double X, double Y, double Width, double Height) GetViewportRect()
+        {
+            var (x, y) = view.ScrollOffset;
+            return (x, y,
+                view.LastViewportWidth > 0 ? view.LastViewportWidth : 1024,
+                view.LastViewportHeight > 0 ? view.LastViewportHeight : 768);
         }
 
         /// <summary>SVG-internal geometry comes from the paint layer's
@@ -3211,6 +3484,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
     {
+        // Layout reads the live document and styles; scripts mutate
+        // both under the engine gate. Take the same gate so a layout
+        // never enumerates a collection mid-mutation (observed live
+        // on slashdot.org: a paint-time relayout racing the script
+        // stage corrupted a child list and latched the surface).
+        if (current?.JsEngine?.SyncRoot is { } sync)
+        {
+            lock (sync) return RelayoutCore(viewportWidth, viewportHeight);
+        }
+        return RelayoutCore(viewportWidth, viewportHeight);
+    }
+
+    private LayoutResult? RelayoutCore(double viewportWidth, double viewportHeight = 768)
+    {
         var context = current;
         if (context?.Document is not { } document) return null;
         RefreshDisabledStates(context, document);
@@ -3258,7 +3545,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (layoutWatch.ElapsedMilliseconds >= 100)
         {
             var ct = Cascade.LastTimings;
-            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={context.Layout.Fragments.Count}");
+            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={context.Layout.Fragments.Count}");
         }
         LayoutChildFrames(context);
         context.Trace.End(layoutTrace);
@@ -3271,6 +3558,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         LastViewportWidth = viewportWidth;
         LastViewportHeight = viewportHeight;
         BrowserDebugLog.Log("layout", $"viewport {viewportWidth}x{viewportHeight} gen={context.Generation} docVersion={document.Version} fragments={context.Layout.Fragments.Count} contentHeight={context.Layout.ContentHeight:F1}");
+        QueueLayoutNotification();
         foreach (var diagnostic in boxes.Diagnostics) BrowserDebugLog.Log("layout", $"box: {diagnostic}");
         foreach (var diagnostic in context.Layout.Diagnostics) BrowserDebugLog.Log("layout", diagnostic);
         return context.Layout;
@@ -3903,9 +4191,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private int firstPaintLoggedGeneration;
 
     /// <summary>Paints at the given viewport width, relayouting first if needed.</summary>
-    public void Paint(SKCanvas canvas, double viewportWidth)
+    public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
+        // Painting walks the document (transform composition, child
+        // frames) as well as the layout snapshot: the same gate as
+        // Relayout, held across the whole paint.
+        if (current?.JsEngine?.SyncRoot is { } sync)
+        {
+            lock (sync) { PaintCore(canvas, viewportWidth, visibleRect); }
+            return;
+        }
+        PaintCore(canvas, viewportWidth, visibleRect);
+    }
+
+    private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
+    {
         if (Relayout(viewportWidth) is { } laidOut && current is { } context && context.Styles is not null)
         {
             var paintTrace = context.Trace.Start("Paint", context.TraceRoot);
@@ -3914,8 +4215,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var selectionRects = context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
                     ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
                 FragmentPainter.Paint(canvas, laidOut, context.Styles, images: ImageLookupFor(context), background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context),
-                    selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null);
-                PaintChildFrames(canvas, context);
+                    selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
+                    cullRect: visibleRect);
+                PaintChildFrames(canvas, context, visibleRect);
                 context.Trace.End(paintTrace);
             }
             catch (Exception ex) { context.Trace.End(paintTrace, TraceState.Failed, ex.Message); throw; }

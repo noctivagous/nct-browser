@@ -38,11 +38,19 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private static readonly object moduleGate = new();
     private static readonly Dictionary<IntPtr, WeakReference<JavaScriptCoreEngine>> enginesByContext = new();
     private static ModuleFetchCallback? moduleFetchDelegate;
+    private static ModuleResolveCallback? moduleResolveDelegate;
     private static readonly Lazy<bool> modulesAvailable = new(InitModuleSupport);
+    private static bool moduleAliasesAvailable;
 
     /// <summary>True when the loaded JavaScriptCore is NCT's custom
     /// build with the module shim: native ES modules can run.</summary>
     public static bool ModulesAvailable => modulesAvailable.Value;
+
+    /// <summary>True when the shim also exports the resolve callback,
+    /// so redirect aliases apply: a module's identity is its final
+    /// (response) URL. False on the first shim build, where modules
+    /// key by requested URL instead.</summary>
+    public static bool ModuleAliasesAvailable => modulesAvailable.Value && moduleAliasesAvailable;
 
     private static bool InitModuleSupport()
     {
@@ -52,7 +60,51 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         var setter = Marshal.GetDelegateForFunctionPointer<SetModuleFetchCallbackNative>(export);
         moduleFetchDelegate = OnModuleFetch;
         setter(Marshal.GetFunctionPointerForDelegate(moduleFetchDelegate), IntPtr.Zero);
+        if (NativeLibrary.TryGetExport(handle, "NCTJSCSetModuleResolveCallback", out var resolveExport))
+        {
+            var resolveSetter = Marshal.GetDelegateForFunctionPointer<SetModuleFetchCallbackNative>(resolveExport);
+            moduleResolveDelegate = OnModuleResolve;
+            resolveSetter(Marshal.GetFunctionPointerForDelegate(moduleResolveDelegate), IntPtr.Zero);
+            moduleAliasesAvailable = true;
+        }
         return true;
+    }
+
+    // The shim asks the host to canonicalize a specifier before the
+    // engine keys or fetches anything: resolve it against the
+    // referrer, then map the requested URL through the page's
+    // redirect aliases (requested -> final response URL). Returning
+    // zero means "no opinion" and the shim resolves with URL rules.
+    private static IntPtr OnModuleResolve(IntPtr host, IntPtr ctx, IntPtr specifierPtr, IntPtr referrerPtr)
+    {
+        try
+        {
+            var specifier = Marshal.PtrToStringUni(specifierPtr);
+            if (string.IsNullOrEmpty(specifier)) return IntPtr.Zero;
+            var referrer = Marshal.PtrToStringUni(referrerPtr) ?? "";
+            JavaScriptCoreEngine? engine;
+            lock (moduleGate)
+            {
+                if (!enginesByContext.TryGetValue(ctx, out var weak) || !weak.TryGetTarget(out engine))
+                    return IntPtr.Zero;
+            }
+            string? candidate = null;
+            if (Uri.TryCreate(specifier, UriKind.Absolute, out var absolute)) candidate = absolute.AbsoluteUri;
+            else if (Uri.TryCreate(referrer, UriKind.Absolute, out var referrerUri) &&
+                     Uri.TryCreate(referrerUri, specifier, out var resolved)) candidate = resolved.AbsoluteUri;
+            if (candidate is null) return IntPtr.Zero;
+            lock (engine.gate)
+            {
+                if (engine.disposed) return IntPtr.Zero;
+                if (engine.moduleAliases.TryGetValue(candidate, out var canonical)) candidate = canonical;
+            }
+            var buffer = Malloc((nuint)((candidate.Length + 1) * 2));
+            if (buffer == IntPtr.Zero) return IntPtr.Zero;
+            Marshal.Copy(candidate.ToCharArray(), 0, buffer, candidate.Length);
+            Marshal.WriteInt16(buffer, candidate.Length * 2, 0);
+            return buffer;
+        }
+        catch { return IntPtr.Zero; }
     }
 
     private static IntPtr OnModuleFetch(IntPtr host, IntPtr ctx, IntPtr keyPtr, IntPtr referrerPtr)
@@ -89,6 +141,14 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     }
 
     private readonly object gate = new();
+
+    /// <summary>The lock every engine entry point takes while it runs
+    /// page code or touches page state. Hosts that read the same state
+    /// off the engine's thread — layout and painting above all — take
+    /// this lock so a read never enumerates a collection a script is
+    /// mutating. It is a Monitor: re-entrant for code already running
+    /// under it (bindings that trigger layout mid-evaluation).</summary>
+    public object SyncRoot => gate;
     private readonly JsTaskScheduler scheduler = new();
     private IntPtr group;
     private IntPtr context;
@@ -96,6 +156,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private BrowserDocument? boundDocument;
     private bool disposed;
     private readonly Dictionary<string, string> moduleSources = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> moduleAliases = new(StringComparer.Ordinal);
     private readonly Dictionary<int, TaskCompletionSource<string?>> moduleCompletions = new();
     private int moduleCompletionSeq;
     private ModuleSettleCallback? settleDelegate;
@@ -145,6 +206,42 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             return dom?.DispatchWindowEvent(type) ?? false;
+        }
+    }
+
+    /// <summary>Delivers layout-observer callbacks (ResizeObserver,
+    /// IntersectionObserver) against the newest snapshot. Called
+    /// on the engine's task queue after a relayout or a scroll
+    /// change; the bindings recompute and deliver only changes.</summary>
+    public void NotifyLayoutChanged()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.NotifyLayoutChanged();
+        }
+    }
+
+    /// <summary>Fires popstate at the window with the traversed
+    /// entry's serialized state (see the session-history model in
+    /// the view). Returns true when a listener called preventDefault.</summary>
+    public bool DispatchPopState(string? stateJson)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.DispatchPopStateEvent(stateJson) ?? false;
+        }
+    }
+
+    /// <summary>Fires hashchange at the window for a traversal
+    /// whose fragment moved.</summary>
+    public bool DispatchHashChange(string oldUrl, string newUrl)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.DispatchHashChangeEvent(oldUrl, newUrl) ?? false;
         }
     }
 
@@ -236,6 +333,25 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             ObjectDisposedException.ThrowIf(disposed, this);
             moduleSources.Clear();
             foreach (var (key, source) in sources) moduleSources[key] = source;
+        }
+    }
+
+    /// <summary>Replaces the redirect alias map for this context:
+    /// requested URL → final response URL, as discovery learned it
+    /// from the transport. The shim's resolve step canonicalizes
+    /// every specifier through it, so a module's identity, its
+    /// import.meta.url and the base for its relative imports are
+    /// the final URL — matching the HTML rules (a module script's
+    /// base URL is its response URL). Sources are keyed by final
+    /// URL in <see cref="SetModuleSources"/>.</summary>
+    public void SetModuleAliases(IReadOnlyDictionary<string, string> aliases)
+    {
+        ArgumentNullException.ThrowIfNull(aliases);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            moduleAliases.Clear();
+            foreach (var (requested, final) in aliases) moduleAliases[requested] = final;
         }
     }
 
@@ -428,6 +544,8 @@ public sealed class JavaScriptCoreEngine : IJsEngine
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr ModuleFetchCallback(IntPtr host, IntPtr ctx, IntPtr key, IntPtr referrer);
+
+    private delegate IntPtr ModuleResolveCallback(IntPtr host, IntPtr ctx, IntPtr specifier, IntPtr referrer);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr ModuleSettleCallback(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
