@@ -2,6 +2,18 @@
 
 For the Slashdot scroll delay and paint-performance investigation, see [scrolling and paint performance](scrolling-and-paint-performance.md).
 
+## Live headless recapture (2026-12-02)
+
+One 60-second-bounded run per site used Debug snapshot `20261202-234133-715d7a87`, browser `cd1803a1b54fa0b9896be93a36ba32ed81b70d62`, engine `6087b4f4717b02dd5e8cb9eefae6de6de9ba44fe`, `dirty=false`, at width 1024. The three processes ran concurrently, so CPU, network and timing comparisons are confounded. Logs and reports are intermediate files in the current Codex workspace (`work/*-live.*`); live content and third-party scripts may change. Headless results do not measure window responsiveness or first paint.
+
+- Tom's Hardware exited 0 after 27.8 seconds, but its `fwn.js` module did not settle within 15 seconds and the guard stopped remaining scripts. Initial layout took 4.6 seconds, including 4.0 seconds of cascade. Errors included missing `NodeList` and `CharacterData`, a `crypto.randomUUID.bind` failure, location properties and `document.head` behavior; several later errors may be consequences of earlier failures.
+- NVIDIA exited 0 after 23.8 seconds. Initial layout took 10.0 seconds, of which cascade was 9.4 seconds and selector matching 6.9 seconds. Later script errors included an attributes access failure, missing jQuery after earlier failures, `document.head`, `window.dispatchEvent`, location properties and `CharacterData`. Repeated layout took 8.0 seconds. These measurements identify a costly path under shared load, not a standalone benchmark.
+- Slashdot exited 0 after 5.5 seconds. Its initial layout took 1.3 seconds and the later layout 0.86 seconds under shared load. Scripts reported location property failures. This headless run does not measure the first scroll, resize or UI latency.
+
+- [ ] Reduce the Tom's module wait and determine whether it reflects a pending top-level await, scheduling, resource work or another defect; retain bounded diagnostics and do not treat the guard as successful script completion.
+- [ ] Reproduce the earliest current location, DOM interface and host-function failures on controlled fixtures, then fix causal blockers and recapture both sites.
+- [ ] Measure cascade/selector matching in isolated repeat runs before selecting and verifying an optimization. Capture first scroll and resize on a windowed Slashdot session, including input latency and actual paint/layout activity.
+
 ## Observed case: NVIDIA homepage
 
 On 2026-12-02 the user reported that loading `nvidia.com` takes a long time and Windows reports the application as not responding. The UI symptom is user-reported; the headless probe below does not measure UI message processing.
