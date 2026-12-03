@@ -165,3 +165,84 @@ Slice 7 (§5, verification only): Checks §90 pins the event-loop ordering the e
 - Custom elements / Shadow DOM (§8): audited against the bindings' model and NOT staged. The wrapper layer has no upgrade machinery (elements are bound to engine nodes at creation; a registry would need definition-time upgrade walks over the live tree), and shadow trees conflict with the engine's single-tree fragment/layout model — a shadow root's content would need layout and paint participation the box tree does not have. Both are architecture decisions for the owner, not slices; nothing was built.
 - Dedicated workers (§8): the priority programme's definition stands (separate realm per worker, origin policy, structured messaging, termination). A pilot needs a second engine instance whose context group and task queue are independent of any page, plus the JSON-subset message channel slice 6 built — the channel now exists, so the pilot's remaining work is realm plumbing and lifecycle, estimated as its own programme item.
 - Rich content (§9): the Canvas 2D pilot surface (§77) stands as the audit baseline; breadth (gradients, paths beyond the current op set, image drawing) is the first §9 build candidate. WebSocket is the second: `ClientWebSocket` behind the network bridge's policy checks, with the JSON/text/binary message shapes mirroring XHR's completion model — designed here, not built. IndexedDB keeps the advanced-platform-scoping conclusion (SQLite via a maintained library); media playback stays scoped separately, per the P7 audit. None of §9 was built in this programme.
+
+## Live-site follow-through — 2026-12-02 evening (Checks §§91-92; 939 ok / 0 failed)
+
+The §0 inventory's Tom's Hardware blockers were re-verified
+against live captures at cd1803a before any code changed (the
+audit and captures agreed): location properties were already
+fixed (§53/§68/§69); the rest were real and are now closed, each
+reduced to controlled fixtures in Checks §91:
+
+- **NodeList** — the global did not exist; Tom's main module died
+  on `Can't find variable: NodeList`. NodeList and HTMLCollection
+  are now installed interfaces (Symbol.hasInstance answered from
+  wrapper identity/tags); querySelectorAll and childNodes return
+  a static NodeList (a real array carrying a non-enumerable
+  item()); live collections answer instanceof HTMLCollection.
+  Live re-capture: the main module failure is gone.
+- **CharacterData** — global and surface both absent (script 35).
+  CharacterData/Text/Comment interfaces installed (Text and
+  Comment are constructible); text/comment wrappers carry data,
+  length, nodeValue, nodeName and substringData/appendData/
+  insertData/deleteData/replaceData/splitText with IndexSizeError
+  on out-of-range offsets. nodeValue is null on elements;
+  tagName/nodeName now uppercase HTML names (foreign elements
+  keep case). Live re-capture: script 35 advanced to DocumentType.
+- **DocumentType** — global installed; document.doctype returns
+  null (the import omits the doctype node; its diagnostic says
+  so). Live re-capture: script 35's failure is gone.
+- **document.head** — was undefined in all cases (scripts 57,
+  66). Getter added, mirroring document.body. Script 66 closed;
+  script 57 advanced to Element.append, also added (ParentNode
+  append, mirroring prepend) and verified live: both failures
+  are gone from the after-capture.
+- **window.dispatchEvent** — was not installed. Now delivers a
+  page-constructed event to the window listener bucket and
+  returns false when a cancelable event is prevented.
+  window.frames/parent/top are the window itself (same-realm
+  subset; Tom's consent stubs read window.frames during init —
+  those failures are gone).
+- **Host functions and Function.prototype** — host functions are
+  callable class instances, which do not inherit
+  Function.prototype on this JavaScriptCore build, so .bind /
+  .call / .apply were undefined on every host function (the
+  crypto.randomUUID.bind shape). MakeHostFunction now sets
+  Function.prototype as the prototype (the host-function class
+  carries no static table, so the recorded SetPrototype hazard
+  does not apply). §91 pins bind on crypto.randomUUID and atob.
+- **Module settle (§92)** — the script stage now pumps the page
+  task queue while a module entry evaluates. At cd1803a nothing
+  pumped during the wait, so a module whose top-level await waits
+  on a timer task could never settle; §92's fixture (TLA on a
+  30ms timer) settles, and a TLA dynamic import outside the
+  discovered graph rejects instead of hanging.
+
+Newly exposed live failures, recorded separately (not fixed
+here): Tom's window.reliableDOMContentLoaded / reliablePageLoad
+(site promises an earlier site script was expected to define —
+downstream ordering, not a platform global); Tom's inline module
+25 now fails on an unsupported selector syntax at position 8
+(it previously died earlier on Alpine); the fwcdn module below.
+
+The fwcdn module (asset.fwcdn3.com/js/module/fwn.js) STILL does
+not settle within 15 seconds after the pump fix, and the timeout
+is not treated as success: its entry is a 204-byte stub importing
+one chunk; discovery succeeds and the chunk's static import is
+registered. What it waits on is not a page timer task (§92's
+fixture class settles) and no fetch/policy activity is logged
+during its window. Remaining candidates: a dynamic import kicked
+from inside evaluation whose promise the native shim never
+settles, or a promise tied to an event/API that never fires in
+this pipeline (child-frame load, an observer). Next step is a
+shim-level probe that logs dynamic-import requests during that
+module's evaluation.
+
+Slashdot's two location-read TypeErrors (scripts 25 and 29)
+still reproduce live and remain unreduced: replays of the same
+scripts in isolation (inline-only and full-script bisects) do
+NOT reproduce them — location reads succeed there and the
+scripts proceed to the known document.write frontier. The
+live-only trigger is unidentified; Tom's script 36 shows the
+same shape (window.location.href.indexOf). No site-specific
+patch was attempted.

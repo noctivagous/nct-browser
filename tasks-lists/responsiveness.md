@@ -101,3 +101,27 @@ relayout the paint carries; the relayout itself is unchanged.
 Layout and paint also serialize against script execution through
 the engine gate — see scrolling-and-paint-performance.md's
 programme record for the race that forced it and the numbers.
+
+## Live-site programme — 2026-12-02 evening
+
+Isolated (sequential, own-process) headless captures supersede
+the concurrent-run numbers recorded earlier in this file for
+these two pages:
+
+- NVIDIA (browser cd1803a baseline): published 798ms; first
+  cascade 8,538ms (match 6,048, elementLoop 2,486), second
+  7,322ms; run complete in 24.3s; peak working set 2,092MB.
+  After the cascade fixes (see scrolling-and-paint-performance.md
+  for the change): first cascade 7,406ms (match 5,061), second
+  5,988ms (match 3,915), third 5,771ms; complete in 28.3s (image
+  stage longer this run); peak working set 2,596MB. Cascade is
+  still the dominant cost; match remains ~4-5s and elementLoop
+  ~2s on this page.
+- Tom's Hardware cascade: 3,301ms (match 1,921, elementLoop
+  1,376) -> 2,574ms (match 1,144, elementLoop 1,426). The
+  elementLoop share is now the larger half on Tom's and is
+  unaddressed.
+
+The deterministic NVIDIA fixture and matched Chrome comparison
+remain undone; these are live captures, with run-to-run network
+and content variance, not fixture benchmarks.

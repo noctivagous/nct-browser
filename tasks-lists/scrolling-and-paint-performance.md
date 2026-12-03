@@ -112,3 +112,57 @@ What remains open (measured, not yet fixed):
   design review (the sticky surface is bounded by the viewport
   by construction; its invalidation rule is "repaint the band
   on any content change or scroll").
+
+## Live-site programme — 2026-12-02 evening (browser cd1803a + fixes, engine 6087b4f + fixes)
+
+Method: isolated headless captures (own process, own log, per-run
+timeout) against the recorded Debug snapshot for the baseline and
+against the rig checkout's bin build for the after-runs; windowed
+Slashdot measured through the app's own UIA ScrollPattern with the
+window resized through Win32 SetWindowPos (no synthetic input into
+the user's desktop). Rig: Windows 11 Pro 10.0.26200, i7-8700,
+display scale 1.0.
+
+Baseline (cd1803a, snapshot 20261202-234133): Slashdot headless
+complete in 5.1s, published 471ms, cascades 439/361/303ms (match
+373/317/265). Windowed scroll behaviour as in the milestone above.
+
+Windowed Slashdot after the fixes (1100x800 window, content
+1084px, 6,110 fragments, height 9,229px):
+
+- Scroll jumps (30/60/30/0%): first scroll UIA call 256ms (first
+  paint warmup), subsequent calls 0-1ms; CPU 16-62ms per jump;
+  paints 16-35ms; **zero layouts on any scroll**.
+- Resizes (900x700, 1200x850, then three rapid resizes at ~1.2s
+  spacing): every resize pays one full relayout, total
+  393-416ms (cascade 229-240ms, match 202-216ms) plus one
+  full-surface paint of 402-426ms; CPU 469-625ms per resize.
+  First and subsequent resizes cost the same. The window stayed
+  Responding throughout. The resize paint (~0.41s) is now as large
+  as the layout it follows and is not decomposed further here —
+  recorded as the next paint-side residual.
+
+Cascade work (engine, this programme): matched sets are memoised
+per computation by exact selector text (element and origin modes),
+and an element's class tokens are split once per document version
+instead of once per (rule, candidate) class test. Phase timings
+now log distinctSelectors and memoHits. Measured on the captures:
+Slashdot rules 3,351, distinct 2,974, memoHits ~390; windowed
+relayout match 202-216ms against the milestone's 270-284ms.
+Tom's: match 1,921 -> 1,144ms. NVIDIA: match 6,048 -> 5,061ms
+(first cascade), 5,184 -> 3,915ms (second). The memo's share is
+small on framework CSS (NVIDIA distinct 14,623 of 15,586 rules),
+as the pre-work analysis predicted; the class-token cache carries
+most of the gain. The dominant remaining term is unique selectors
+x bucket candidates x ancestor walk, plus elementLoop (NVIDIA
+~2.0-2.5s), which this programme did not attack.
+
+Still open from this list: matched reference-browser scroll
+comparison on controlled fixtures, rapid wheel/scrollbar-drag
+with real input, non-1.0 display scales, peak-memory capture
+during scroll (headless peaks this round: Slashdot 165MB, Tom's
+1,634MB, NVIDIA 2,596MB working set — the NVIDIA figure grew
+against the baseline run's 2,092MB and is not decomposed),
+resize-paint decomposition, and the subproblem-level match memo
+(per (selector prefix, node)) the analysis recommended as the
+next match lever after text memoisation.
