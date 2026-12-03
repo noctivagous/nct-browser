@@ -86,8 +86,6 @@ public partial class MainPage : ContentPage
     private bool autoLoaded;
     private bool paintFailed;
     private double lastPaintWidth, lastPaintHeight;
-    private int lastAppWindowWidth;
-    private int lastSurfaceWidth;
     private int lastAllocWidth, lastAllocHeight;
     private string? imeHostNodeId;
     private bool imeSyncing;
@@ -554,25 +552,6 @@ public partial class MainPage : ContentPage
             float scrollYPx = (float)(Scroller.ScrollY * Density);
             e.Surface.Canvas.Translate(0, -scrollYPx);
             var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, e.Info.Width, scrollYPx + e.Info.Height);
-            // Latest-wins (Report 3): note the window's CURRENT width
-            // before painting — the OS window advances even while
-            // paints queue, so a paint-initiated layout can consume
-            // the newest size instead of this paint's allocated one.
-            // The chrome delta (window width minus surface width) is
-            // tracked from the previous paint; it is constant across
-            // a drag.
-            try
-            {
-                if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window nctWinUiWindow)
-                {
-                    int appWindowWidth = nctWinUiWindow.AppWindow.Size.Width;
-                    if (lastAppWindowWidth > 0 && lastSurfaceWidth > 0)
-                        view.NotePaintViewport(appWindowWidth - (lastAppWindowWidth - lastSurfaceWidth));
-                    lastAppWindowWidth = appWindowWidth;
-                    lastSurfaceWidth = e.Info.Width;
-                }
-            }
-            catch { /* best effort: coalescing is an optimisation */ }
             view.Paint(e.Surface.Canvas, e.Info.Width, visibleRect);
             paintWatch.Stop();
             if (paintWatch.ElapsedMilliseconds >= 16)

@@ -3617,68 +3617,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 state.Disabled = ControlDisablement.IsDisabled(node);
     }
 
-    // ---- Latest-wins viewport requests (scrolling programme,
-    // Report 3): the shell notes the newest requested paint viewport
-    // width (read from the live window, which advances even while
-    // paints queue on the UI thread). A paint-initiated layout
-    // consumes the newest request AT ENTRY instead of laying out the
-    // size its queued paint was allocated at; requests superseded
-    // before consumption are coalesced (counted, never laid out).
-    // Requests are tagged with their page context: a retired
-    // document's requests are discarded by the identity check.
-    // Non-paint callers (pipeline, geometry queries) never take this
-    // path — their requested size is honoured exactly.
-    private readonly object paintViewportGate = new();
-    private (PageContext Context, double Width, long Sequence)? latestPaintViewport;
-    private long paintViewportSequence;
-    private long consumedPaintViewportSequence;
+    // ---- Latest-wins viewport requests: REMOVED (scrolling
+    // programme, Report 4). Report 3 implemented consumption of the
+    // newest noted paint viewport at layout entry; the drag
+    // experiments showed the platform already coalesces queued
+    // paints to first+final sizes, and the Report-4 gate-hold-
+    // release experiment showed the substitution path engaging
+    // (2 substitutions) yet producing MORE post-hold layouts than
+    // the pre-latest-wins build (4 vs 3) at identical convergence.
+    // No measurable benefit on any producer the rig can generate;
+    // removed per the advisor's disposition, null result preserved
+    // in the programme record.
 
-    /// <summary>Paint viewport requests superseded before any layout
-    /// consumed them (latest-wins coalescing, Report 3).</summary>
-    public long CoalescedPaintViewports { get; private set; }
-
-    /// <summary>Record the newest requested paint viewport width
-    /// (physical pixels, the units Paint lays out in). Called by the
-    /// shell at paint entry with the live window width.</summary>
-    public void NotePaintViewport(double width)
-    {
-        if (current is not { } context || width <= 0) return;
-        lock (paintViewportGate)
-        {
-            if (latestPaintViewport is not { } prevNote || Math.Abs(prevNote.Width - width) >= 0.5)
-                BrowserDebugLog.Log("layout", $"viewport-request noted width={width:F0} gen={context.Generation}");
-            if (latestPaintViewport is { } prev && ReferenceEquals(prev.Context, context)
-                && prev.Sequence > consumedPaintViewportSequence)
-                CoalescedPaintViewports++;
-            latestPaintViewport = (context, width, ++paintViewportSequence);
-        }
-    }
-
-    private bool TryConsumePaintViewport(PageContext context, ref double width)
-    {
-        lock (paintViewportGate)
-        {
-            if (latestPaintViewport is { } req && ReferenceEquals(req.Context, context)
-                && req.Sequence > consumedPaintViewportSequence)
-            {
-                consumedPaintViewportSequence = req.Sequence;
-                if (Math.Abs(req.Width - width) >= 0.5) { width = req.Width; return true; }
-            }
-            return false;
-        }
-    }
-
-    private bool HasPendingPaintViewport(PageContext context)
-    {
-        lock (paintViewportGate)
-        {
-            return latestPaintViewport is { } req && ReferenceEquals(req.Context, context)
-                && req.Sequence > consumedPaintViewportSequence
-                && Math.Abs(req.Width - LastViewportWidth) >= 0.5;
-        }
-    }
-
-    public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768, bool paintInitiated = false)
+    public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
     {
         // Layout reads the live document and styles; scripts mutate
         // both under the engine gate. Take the same gate so a layout
@@ -3693,31 +3644,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 lock (sync)
                 {
                     var waited = waitWatch.ElapsedMilliseconds;
-                    var result = RelayoutCore(viewportWidth, viewportHeight, paintInitiated: paintInitiated);
+                    var result = RelayoutCore(viewportWidth, viewportHeight);
                     WheelTrace.Log($"relayout gateWait={waited}ms total={waitWatch.ElapsedMilliseconds}ms");
                     return result;
                 }
             }
-            lock (sync) return RelayoutCore(viewportWidth, viewportHeight, paintInitiated: paintInitiated);
+            lock (sync) return RelayoutCore(viewportWidth, viewportHeight);
         }
-        return RelayoutCore(viewportWidth, viewportHeight, paintInitiated: paintInitiated);
+        return RelayoutCore(viewportWidth, viewportHeight);
     }
 
-    private LayoutResult? RelayoutCore(double viewportWidth, double viewportHeight = 768, bool ungated = false, bool paintInitiated = false)
+    private LayoutResult? RelayoutCore(double viewportWidth, double viewportHeight = 768, bool ungated = false)
     {
         var context = current;
         var rcWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         WheelTrace.Log($"relayoutcore enter gen={context?.Generation} width={viewportWidth:F0}");
         if (context?.Document is not { } document) return null;
-        // Latest-wins at layout entry (Report 3): consume the newest
-        // requested paint viewport instead of this call's possibly
-        // superseded size. Only the size changes — the cache check
-        // below still compares document/style/image/frame revisions,
-        // so document invalidations are never discarded by coalescing,
-        // and an ACTIVE layout's geometry is never modified (the
-        // substitution happens here, before any work).
-        if (paintInitiated && TryConsumePaintViewport(context, ref viewportWidth))
-            BrowserDebugLog.Log("layout", $"latest-wins: paint layout superseded to width {viewportWidth:F0} gen={context.Generation} coalesced={CoalescedPaintViewports}");
         RefreshDisabledStates(context, document);
         // Dynamic pseudo-classes answer from the live interaction
         // snapshot; a change to it (hover moved, press started or
@@ -4565,12 +4507,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (!Monitor.TryEnter(sync, 0)) { WheelTrace.Log("paint relayout: gate busy, snapshot fallback"); return false; }
             WheelTrace.Log("paint relayout: gate acquired");
-            try { layout = RelayoutCore(viewportWidth, paintInitiated: true); }
+            try { layout = RelayoutCore(viewportWidth); }
             finally { Monitor.Exit(sync); }
             return true;
         }
         WheelTrace.Log("paint relayout: no engine yet, ungated layout");
-        layout = RelayoutCore(viewportWidth, 768, ungated: true, paintInitiated: true);
+        layout = RelayoutCore(viewportWidth, 768, ungated: true);
         return true;
     }
 
@@ -4588,17 +4530,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             laidOut = tryLayout;
         }
-        else laidOut = Relayout(viewportWidth, paintInitiated: true);
-        // Latest-wins completion check (Report 3): a newer viewport
-        // may have been requested while the layout above ran. Never
-        // paint a superseded size when the newest is already known —
-        // relayout at it first. Bounded: a request still pending
-        // after the bound is taken by the next paint (the surface
-        // resize that carries it invalidates again), and the final
-        // paint after a drag ends renders the exact latest size.
-        if (snapshot is null && laidOut is not null && current is { } pendingContext)
-            for (int i = 0; i < 4 && HasPendingPaintViewport(pendingContext); i++)
-                laidOut = Relayout(viewportWidth, paintInitiated: true) ?? laidOut;
+        else laidOut = Relayout(viewportWidth);
         if (laidOut is not null && current is { } context && (snapshot?.Styles ?? context.Styles) is { } styles)
         {
             WheelTrace.Log($"paintcore layout ready gen={context.Generation} fragments={laidOut.Fragments.Count}");
