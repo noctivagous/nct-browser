@@ -398,3 +398,36 @@ Location fix. The Chrome-side predicate readout via the CDP
 probe's pred mode is still owed (that harness branch
 currently emits no predicate lines; the NCT values stand on
 the Step-19 probe run recorded in the investigation notes).
+
+Addendum 2026-12-03 (later): the JSC capability inventory and
+the bounded freyr spin trace are done, and Report 9 has gone to
+the advisor. The full inventory is
+docs/jsc-capability-inventory.md; the headlines: the microtask
+queue at the pinned revision is the 2025 MicrotaskQueue design
+(per-VM shared queue, drained at API-lock drop via
+VM::drainMicrotasks; jobs are QueuedTask records - internal enum
+jobs or JSMicrotaskDispatcher tasks; the queue's marked deque
+roots queued callbacks, so a native enqueue cannot repeat the
+Location failure mode); job exceptions route to the method
+table's reportUncaughtExceptionAtEventLoop, never to a rejected
+promise, and that hook is currently a no-op for the API global;
+rejection tracking needs no new JSC hook - the method table's
+promiseRejectionTracker is already wired (base implementation
+feeds the VM's delayed notification list) and the VM already
+implements the HTML-timing callback via the realm's
+unhandledRejectionCallback at checkpoint exhaustion. Workstream
+A is a shim export (NCTJSCEnqueueMicrotask) plus a dispatcher;
+workstream B is a tracker override (preserving the base call)
+plus an install export for the realm callback, with
+PromiseRejectionEvent built in DomBindings. The bounded spin
+trace (one 60 s run, diagnostic JSC counters, reverted after)
+shows the freyr spin is a single microtask checkpoint that never
+exits: entered with one job queued, depth 1 throughout,
+3.6 million jobs executed in ~34 s of process CPU, queue empty
+at every dequeue - a one-for-one self-perpetuating job chain.
+That rules out a stuck job body, a synchronous script loop,
+checkpoint recursion and a growing backlog; which job
+self-perpetuates is the replay-under-corrected-scheduling
+question, as sequenced. Next: the advisor's architecture
+selection on Report 9, then implementation of A, then the
+fixture battery, then the replay, then B.
