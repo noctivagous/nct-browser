@@ -565,11 +565,23 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     public bool TryRunTasks(int maxTasks, out int ran)
     {
         ran = 0;
-        if (!System.Threading.Monitor.TryEnter(gate, 0)) return false;
+        if (!System.Threading.Monitor.TryEnter(gate, 0))
+        {
+            // Report 4: a skipped pump is itself trace evidence —
+            // the gate is held elsewhere (a long evaluation or a
+            // blocking RunTasks on another thread), and without this
+            // line flag-on holds through the TryRunTasks path were
+            // invisible in the trace (the Report-3 timer-variant
+            // finding). Mirrors the RunTasks span below.
+            if (WheelTrace.Enabled) WheelTrace.Log("engine TryRunTasks gate-held skip");
+            return false;
+        }
         try
         {
             if (disposed) return false;
+            var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            if (WheelTrace.Enabled) WheelTrace.Log($"engine TryRunTasks wait=0ms hold={holdWatch!.ElapsedMilliseconds}ms ran={ran}");
             return true;
         }
         finally { System.Threading.Monitor.Exit(gate); }
