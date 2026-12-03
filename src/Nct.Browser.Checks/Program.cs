@@ -4738,6 +4738,163 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser tier-2 fetch/XHR checks passed");
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - tier-2 fetch/XHR checks not run");
+// ---- 95. webappapis timers and primitives (Tier-2 slice): the nesting
+// clamp at the scheduler level, on an injected clock. Timer nesting
+// follows the HTML timeout initialization steps: a timer scheduled
+// from a timer callback nests one deeper, anything else nests at 0,
+// and past level 5 the timeout clamps to 4 ms.
+{
+    var nestClock = new ManualClock();
+    var nestSched = new JsTaskScheduler(nestClock);
+    var nestOrder = new List<int>();
+    Action<int> arm = null!;
+    arm = level => nestSched.Schedule(() =>
+    {
+        nestOrder.Add(level);
+        if (level < 7) arm(level + 1);
+    }, TimeSpan.Zero);
+    arm(0);
+    while (nestSched.RunDue(100, () => { }) > 0) { }
+    Check(nestOrder.SequenceEqual([0, 1, 2, 3, 4, 5]) && nestSched.PendingCount == 1,
+        "95: nesting past level 5 clamps — levels 0-5 fire at once, level 6 stays pending");
+    nestClock.Advance(TimeSpan.FromMilliseconds(3));
+    while (nestSched.RunDue(100, () => { }) > 0) { }
+    Check(nestOrder.Count == 6, "95: the clamped level-6 timer waits the full 4 ms");
+    nestClock.Advance(TimeSpan.FromMilliseconds(1));
+    while (nestSched.RunDue(100, () => { }) > 0) { }
+    Check(nestOrder.SequenceEqual([0, 1, 2, 3, 4, 5, 6]) && nestSched.PendingCount == 1,
+        "95: level 6 fires at its clamp and arms level 7");
+    nestClock.Advance(TimeSpan.FromMilliseconds(3));
+    while (nestSched.RunDue(100, () => { }) > 0) { }
+    Check(nestOrder.Count == 7, "95: level 7 waits its own 4 ms clamp");
+    nestClock.Advance(TimeSpan.FromMilliseconds(1));
+    while (nestSched.RunDue(100, () => { }) > 0) { }
+    Check(nestOrder.SequenceEqual([0, 1, 2, 3, 4, 5, 6, 7]) && nestSched.PendingCount == 0,
+        "95: level 7 fires at its clamp; the chain drains");
+
+    // An interval armed past the nesting limit re-arms on the clamp.
+    var gapClock = new ManualClock();
+    var gapSched = new JsTaskScheduler(gapClock);
+    var gapFires = new List<long>();
+    Action<int> armGap = null!;
+    armGap = level => gapSched.Schedule(() =>
+    {
+        if (level < 6) armGap(level + 1);
+        else gapSched.Schedule(() => gapFires.Add(gapClock.GetTimestamp() / TimeSpan.TicksPerMillisecond), TimeSpan.Zero, TimeSpan.Zero);
+    }, TimeSpan.Zero);
+    armGap(0);
+    while (gapSched.RunDue(100, () => { }) > 0) { }
+    gapClock.Advance(TimeSpan.FromMilliseconds(4));
+    while (gapSched.RunDue(100, () => { }) > 0) { }
+    Check(gapFires.Count == 0, "95: an interval armed past the nesting limit waits the clamp for its first firing");
+    gapClock.Advance(TimeSpan.FromMilliseconds(3));
+    while (gapSched.RunDue(100, () => { }) > 0) { }
+    Check(gapFires.Count == 0, "95: the nested interval does not fire before the clamp elapses");
+    gapClock.Advance(TimeSpan.FromMilliseconds(1));
+    while (gapSched.RunDue(100, () => { }) > 0) { }
+    Check(gapFires.SequenceEqual([8]), "95: the nested interval fires on the clamp");
+    gapClock.Advance(TimeSpan.FromMilliseconds(4));
+    while (gapSched.RunDue(100, () => { }) > 0) { }
+    Check(gapFires.SequenceEqual([8, 12]), "95: the nested interval keeps the clamped spacing");
+    Console.WriteLine("Browser timer-nesting checks passed");
+}
+
+// ---- 94b. The same slice at the JS level (needs the real engine):
+// handles, cancellation after promotion, argument and delay rules,
+// queueMicrotask conformance, base64 validation, structuredClone.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var wapiFetcher = new ApiFetcher();
+    var wapiView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), wapiFetcher), wapiFetcher, pageCapabilities: networkGrant);
+    await wapiView.NavigateAsync(new Uri("https://wapi.test/"));
+    string WEv(string script) => wapiView.Evaluate(script) as string ?? "";
+    bool WB(string script) => WEv($"({script}) ? 'yes' : 'no'") == "yes";
+    string WProbe(string expr) => WEv($"(function(){{ try {{ var r = ({expr}); return (r === undefined) ? 'undef' : String(r); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+
+    wapiView.Evaluate("window.__h = [setTimeout(() => {}, 0), setInterval(() => {}, 1000), setTimeout(() => {}, 0)];");
+    Check(WB("window.__h.every(h => Number.isInteger(h) && h > 0)"), "95: timer handles are positive integers");
+    Check(WB("new Set(window.__h).size === 3"), "95: live timer handles are distinct");
+    wapiView.Evaluate("window.__h.forEach(h => { clearTimeout(h); clearInterval(h); });");
+
+    wapiView.Evaluate("window.__c = []; setTimeout(() => { clearTimeout(window.__v); clearInterval(window.__iv); }, 0); window.__v = setTimeout(() => window.__c.push('victim'), 0); window.__iv = setInterval(() => window.__c.push('ivictim'), 0);");
+    wapiView.PumpScriptTasks();
+    wapiView.PumpScriptTasks();
+    Check((double?)wapiView.Evaluate("window.__c.length") == 0, "95: a timer cancelled by an earlier task in the same pump never fires");
+    wapiView.Evaluate("window.__x = 0; var xa = setTimeout(() => window.__x++, 0); clearInterval(xa); var xb = setInterval(() => window.__x++, 0); clearTimeout(xb);");
+    wapiView.PumpScriptTasks();
+    Check((double?)wapiView.Evaluate("window.__x") == 0, "95: clearTimeout and clearInterval cancel each other's timers");
+
+    wapiView.Evaluate("window.__a = null; setTimeout(function(){ window.__a = Array.prototype.join.call(arguments, '|'); }, 0, 1, 'two', null);");
+    wapiView.PumpScriptTasks();
+    Check(WEv("window.__a") == "1|two|", "95: extra timer arguments are forwarded to the callback");
+    wapiView.Evaluate("window.__d = []; setTimeout(() => window.__d.push('neg'), -100); setTimeout(() => window.__d.push('missing')); setTimeout(() => window.__d.push('wrapped'), Math.pow(2, 32));");
+    wapiView.PumpScriptTasks();
+    Check(WEv("window.__d.join(',')") == "neg,missing,wrapped", "95: negative, missing and 2^32 delays all fire as 0 ms");
+
+    wapiView.Evaluate("window.__m = 'pending'; queueMicrotask(() => { setTimeout(() => { window.__m = 'fired'; }, 0); });");
+    Check(WEv("window.__m") == "pending", "95: a timer scheduled from a microtask waits for the pump");
+    wapiView.PumpScriptTasks();
+    Check(WEv("window.__m") == "fired", "95: the microtask-scheduled timer fires on the pump");
+
+    wapiView.Evaluate("window.__qm = []; [undefined, null, 0, {}, 'x'].forEach(v => { try { queueMicrotask(v); window.__qm.push('no-throw'); } catch (e) { window.__qm.push(e.name); } }); try { queueMicrotask(); } catch (e) { window.__qm.push(e.name); }");
+    Check(WEv("window.__qm.join(',')") == "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError", "95: queueMicrotask throws TypeError for non-functions");
+    Check(WB("(function(){ try { queueMicrotask({}); return false; } catch (e) { return e instanceof TypeError; } })()"), "95: the queueMicrotask TypeError is a genuine TypeError");
+    wapiView.Evaluate("window.__argc = -1; queueMicrotask(function(){ window.__argc = arguments.length; });");
+    Check((double?)wapiView.Evaluate("window.__argc") == 0, "95: queueMicrotask calls back with no arguments");
+    Check(WB("queueMicrotask.length === 1 && queueMicrotask.name === 'queueMicrotask'"), "95: queueMicrotask has the Web IDL length and name");
+
+    Check(WProbe("atob('ab')") == "i", "95: atob decodes an unpadded 2-char input");
+    Check(WB("atob('abc').length === 2"), "95: atob supplies missing padding for a 3-char input");
+    Check(WProbe("atob('aGVsbG8')") == "hello", "95: atob supplies missing padding");
+    Check(WProbe("atob('\\taGVsbG8=\\n')") == "hello", "95: atob strips ASCII whitespace");
+    Check(WProbe("atob('abcde')") == "ERR:InvalidCharacterError", "95: atob rejects a length that leaves remainder 1");
+    Check(WProbe("atob('ab=c')") == "ERR:InvalidCharacterError", "95: atob rejects interior padding");
+    Check(WProbe("atob('ab===')") == "ERR:InvalidCharacterError", "95: atob rejects over-padding");
+    Check(WProbe("btoa('\\u00FF')") == "/w==", "95: btoa encodes code point 255");
+    Check(WProbe("btoa()") == "ERR:TypeError", "95: btoa without an argument is a TypeError");
+    Check(WProbe("atob()") == "ERR:TypeError", "95: atob without an argument is a TypeError");
+
+    Check(WB("typeof structuredClone === 'function' && structuredClone.length === 1 && structuredClone.name === 'structuredClone'"), "95: structuredClone is installed with the Web IDL shape");
+    Check(WB("structuredClone(5) === 5 && structuredClone('x') === 'x' && structuredClone(null) === null && structuredClone(undefined) === undefined && structuredClone(true) === true"), "95: structuredClone passes primitives through");
+    Check(WB("typeof structuredClone(10n) === 'bigint' && structuredClone(10n) === 10n"), "95: structuredClone passes BigInt through");
+    Check(WB("Number.isNaN(structuredClone(NaN)) && 1 / structuredClone(-0) === -Infinity"), "95: structuredClone keeps NaN and negative zero");
+    Check(WB("(function(){ var o = { a: [1, { b: 2 }] }; var c = structuredClone(o); c.a[1].b = 99; return o.a[1].b === 2 && c.a[1].b === 99; })()"), "95: structuredClone deep-clones plain objects");
+    Check(WB("(function(){ var o = {}; o.self = o; var c = structuredClone(o); return c.self === c && c !== o; })()"), "95: structuredClone preserves cycles by identity");
+    Check(WB("(function(){ var s = {}; var c = structuredClone([s, s]); return c[0] === c[1] && c[0] !== s; })()"), "95: structuredClone preserves shared references");
+    Check(WB("(function(){ var c = structuredClone(new Array(3)); return c.length === 3 && !(0 in c); })()"), "95: structuredClone keeps array holes");
+    Check(WB("(function(){ var d = structuredClone(new Date(0)); return d instanceof Date && d.getTime() === 0; })()"), "95: structuredClone clones Dates");
+    Check(WB("(function(){ var r = new RegExp('ab+', 'gi'); r.lastIndex = 5; var c = structuredClone(r); return c instanceof RegExp && c.source === 'ab+' && c.global && c.ignoreCase && c.flags === 'gi' && c.lastIndex === 0; })()"), "95: structuredClone clones RegExps and resets lastIndex");
+    Check(WB("(function(){ var k = { x: 1 }; var m = structuredClone(new Map([[k, 'v']])); var e = Array.from(m.entries())[0]; return e[1] === 'v' && e[0].x === 1 && e[0] !== k; })()"), "95: structuredClone clones Map keys and values");
+    Check(WB("(function(){ var s = { x: 1 }; var c = structuredClone(new Set([s])); var v = Array.from(c)[0]; return v.x === 1 && v !== s; })()"), "95: structuredClone clones Set values");
+    Check(WB("(function(){ var b = new Uint8Array([1,2,3]).buffer; var c = structuredClone(b); return c instanceof ArrayBuffer && c.byteLength === 3 && new Uint8Array(c)[2] === 3 && c !== b; })()"), "95: structuredClone copies ArrayBuffers");
+    Check(WB("(function(){ var v = new Uint16Array([10,20,30,40]).subarray(1,3); var c = structuredClone(v); return c instanceof Uint16Array && c.length === 2 && c[0] === 20 && c[1] === 30 && c.byteOffset === 2 && c.buffer !== v.buffer; })()"), "95: structuredClone copies views with offset and length");
+    Check(WB("(function(){ var d = new DataView(new Uint8Array([7]).buffer); var c = structuredClone(d); return c instanceof DataView && c.getUint8(0) === 7 && c.buffer !== d.buffer; })()"), "95: structuredClone copies DataViews");
+    Check(WB("(function(){ var n = structuredClone(new Number(5)); return (n instanceof Number) && Number(n) === 5; })()"), "95: structuredClone keeps boxed primitives");
+    Check(WB("(function(){ var e = structuredClone(new TypeError('boom')); return e instanceof TypeError && e.constructor === TypeError && e.message === 'boom'; })()"), "95: structuredClone keeps the Error constructor and message");
+    Check(WB("(function(){ var e = new Error('x'); e.foo = 1; return structuredClone(e).foo === undefined; })()"), "95: structuredClone drops Error custom properties");
+    Check(WB("structuredClone(new Error('x', { cause: 7 })).cause === 7"), "95: structuredClone keeps the Error cause");
+    Check(WB("Object.getPrototypeOf(structuredClone(Object.create(null))) === null"), "95: structuredClone keeps null prototypes");
+    Check(WB("(function(){ var s = Symbol('k'); var o = {}; o[s] = 5; return structuredClone(o)[s] === 5; })()"), "95: structuredClone copies enumerable symbol keys");
+    Check(WB("(function(){ var o = {}; Object.defineProperty(o, 'h', { value: 1 }); return !('h' in structuredClone(o)); })()"), "95: structuredClone drops non-enumerable properties");
+    Check(WB("(function(){ function F() {} F.prototype.p = 1; return !('p' in structuredClone(new F())); })()"), "95: structuredClone drops prototypes");
+    Check(WProbe("structuredClone(function(){})") == "ERR:DataCloneError", "95: structuredClone rejects functions");
+    Check(WProbe("structuredClone(Symbol('s'))") == "ERR:DataCloneError", "95: structuredClone rejects symbols");
+    Check(WProbe("structuredClone(Promise.resolve())") == "ERR:DataCloneError", "95: structuredClone rejects promises");
+    Check(WProbe("structuredClone(new WeakMap())") == "ERR:DataCloneError", "95: structuredClone rejects WeakMaps");
+    Check(WProbe("structuredClone(document.body)") == "ERR:DataCloneError", "95: structuredClone rejects DOM nodes");
+    Check(WProbe("structuredClone({ el: document.body })") == "ERR:DataCloneError", "95: structuredClone rejects nested host objects instead of copying them silently");
+    Check(WProbe("structuredClone({}, { transfer: [new ArrayBuffer(1)] })") == "ERR:DataCloneError", "95: structuredClone rejects transfer lists");
+    Check(WProbe("structuredClone({}, 5)") == "ERR:TypeError", "95: structuredClone rejects a non-object options value");
+    Check(WB("(function(){ var b = new Blob(['hello'], { type: 'text/plain' }); var c = structuredClone(b); return c.size === 5 && c.type === 'text/plain' && c !== b; })()"), "95: structuredClone copies Blobs");
+    Check(WB("structuredClone({ b: new Blob(['x']) }).b.size === 1"), "95: structuredClone copies nested Blobs");
+    wapiView.Evaluate("window.__bt = ''; structuredClone(new Blob(['nested'])).text().then(t => { window.__bt = t; });");
+    for (var i = 0; i < 50 && WEv("window.__bt") == ""; i++) { wapiView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(WEv("window.__bt") == "nested", "95: a cloned Blob keeps its bytes");
+    wapiView.Dispose();
+    Console.WriteLine("Browser webappapis checks passed");
+}
+else Console.WriteLine("95: skipped (no Lexbor/JSC)");
+
 
 Console.WriteLine("Browser page-context checks passed");
 
@@ -4760,7 +4917,11 @@ Console.WriteLine("Browser page-context checks passed");
 // can leave a job queued across a disposal; the flag covers the
 // BindDocument-replacement path, and the disposal cases below pin
 // the observable safety properties.
-if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+// Requires the shimmed JavaScriptCore (NCTJSCEnqueueMicrotask): the
+// fixtures pin native-dispatcher ordering, which the stock engine
+// cannot produce. Skipped (not failed) where the export is absent,
+// like the module-shim gates.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && DomBindings.NativeMicrotaskAvailable)
 {
     // Fixture pages through the full view pipeline.
     var mt94Fetcher = new MicrotaskFixtureFetcher();
@@ -4908,7 +5069,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     mt94NavView.Dispose();
     Console.WriteLine("Browser native-microtask (Workstream A) checks passed");
 }
-else Console.WriteLine("94: skipped (no Lexbor/JSC)");
+else Console.WriteLine("94: skipped (no Lexbor/JSC/shimmed-JSC)");
 
 static bool Throws<T>(Action action) where T : Exception
 {

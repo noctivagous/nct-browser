@@ -818,12 +818,29 @@ in the scheduler's error list and never stops the pump); timer
 cancellation before due, after promotion (cancelled by an earlier
 task in the same pump, for timeouts and intervals), and at
 teardown (disposal drops everything pending; a disposed engine
-pumps nothing and refuses evaluation). The shell pumps on a 100 ms
+pumps nothing and refuses evaluation); the timer nesting clamp
+(timers scheduled from a timer callback nest one deeper, anything
+else nests at 0, past level 5 the timeout clamps to 4 ms — one
+limit: a timer scheduled from a queueMicrotask callback inherits
+the outer timer's level, because the engine drains promise jobs
+while the timer callback is still on the stack and the C API
+exposes no microtask hook to see the boundary); timer handles
+(positive, distinct while live, shared across the clear
+functions), extra callback arguments, and WebIDL-long delays
+(negative waits 0, 2**32 wraps to 0); queueMicrotask with the
+Web IDL contract (TypeError on non-functions, no callback
+arguments, promise-queue ordering). structuredClone covers the
+types the engine represents (primitives incl. BigInt, plain
+objects and arrays with cycles and shared identity, Date,
+RegExp, Map, Set, ArrayBuffer, views, boxed primitives, Errors,
+Blobs) and throws DataCloneError for the rest (functions,
+symbols, promises, host objects, transfer lists) instead of
+copying silently. The shell pumps on a 100 ms
 dispatcher timer and repaints when tasks ran - that pump is the
 only rendering opportunity in this slice. Deferred and not
 claimed: the HTML event loop's task sources (network, user
-interaction as distinct sources), the timer nesting clamp,
-setTimeout string code and extra arguments, workers.
+interaction as distinct sources), setTimeout string code,
+structuredClone transfer (detaching), workers.
 
 **Capability enforcement map.** PageCapabilities is deny-by-default
 and immutable. Enforced today: page subresources (stylesheets,
