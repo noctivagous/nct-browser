@@ -87,6 +87,34 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private static void OnUncaughtException(IntPtr host, IntPtr ctx, IntPtr value) =>
         DomBindings.OnNativeUncaughtException(ctx, value);
 
+    // ---- promise-rejection tracker forwarding (Workstream B) -------
+    // The shim's tracker override calls the base implementation first
+    // (populating the VM's notification list) and then forwards every
+    // Reject/Handle operation to this process-global callback;
+    // DomBindings routes it by context. Notification itself is the
+    // VM's: the realm callback DomBindings installs through
+    // NCTJSCSetUnhandledRejectionCallback.
+    private static readonly Lazy<bool> rejectionAvailable = new(InitRejectionSupport);
+    private static PromiseRejectionCallback? rejectionDelegate;
+
+    /// <summary>True when the loaded JavaScriptCore exports the
+    /// Workstream B promise-rejection registration.</summary>
+    public static bool RejectionReportingAvailable => rejectionAvailable.Value;
+
+    private static bool InitRejectionSupport()
+    {
+        if (!IsAvailable) return false;
+        if (!NativeLibrary.TryLoad(Lib, typeof(JavaScriptCoreEngine).Assembly, null, out var handle)) return false;
+        if (!NativeLibrary.TryGetExport(handle, "NCTJSCSetPromiseRejectionCallback", out var export)) return false;
+        var setter = Marshal.GetDelegateForFunctionPointer<SetPromiseRejectionCallbackNative>(export);
+        rejectionDelegate = OnPromiseRejection;
+        setter(Marshal.GetFunctionPointerForDelegate(rejectionDelegate), IntPtr.Zero);
+        return true;
+    }
+
+    private static void OnPromiseRejection(IntPtr host, IntPtr ctx, IntPtr promise, IntPtr reason, int operation) =>
+        DomBindings.OnNativePromiseRejection(ctx, promise, reason, operation);
+
     /// <summary>True when the loaded JavaScriptCore is NCT's custom
     /// build with the module shim: native ES modules can run.</summary>
     public static bool ModulesAvailable => modulesAvailable.Value;
@@ -327,6 +355,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             throw new InvalidOperationException("JavaScriptCore failed to create a script context.");
         _ = ModulesAvailable; // registers the process-wide module fetch callback
         _ = UncaughtReportingAvailable; // registers the process-wide uncaught-exception callback
+        _ = RejectionReportingAvailable; // registers the process-wide promise-rejection tracker callback (Workstream B: without this, the shim's tracker forward stays unregistered in any process that never evaluates the property — Checks section 95's availability assertion used to be the only evaluation, which is why bare-engine checks passed while real pages never saw a Handle forward)
         lock (moduleGate) enginesByContext[context] = new WeakReference<JavaScriptCoreEngine>(this);
         InstallModuleSettle();
     }
@@ -630,4 +659,9 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private delegate void UncaughtExceptionCallback(IntPtr host, IntPtr ctx, IntPtr value);
 
     private delegate void SetUncaughtExceptionCallbackNative(IntPtr callback, IntPtr host);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void PromiseRejectionCallback(IntPtr host, IntPtr ctx, IntPtr promise, IntPtr reason, int operation);
+
+    private delegate void SetPromiseRejectionCallbackNative(IntPtr callback, IntPtr host);
 }

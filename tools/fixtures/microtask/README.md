@@ -76,9 +76,13 @@ must deliver.
   sync3-done, direct-then:c2, qm:c3, qm-after-throw:c4, mo:c5,
   replaced:c6, async-inside:c7, patched-then:c1, async-result:c7,
   replaced-chain:c8:9, replaced-caught:c8:rp-boom` — pinned exactly
-  in Checks section 94. A Chrome reference trace for the combined
-  fixture is still owed (compatibility item); fixtures A and B
-  already match Chrome entry-for-entry under A.
+  in Checks section 94.
+- Chrome reference trace (2026-12-03, Chrome for Testing
+  158.0.8127.88, CDP probe over the served fixture): the log is
+  IDENTICAL to NCT's pinned order above, entry for entry — the
+  pin stands as measured Chrome behavior, not just NCT's observed
+  order. Fixtures A and B likewise match Chrome entry-for-entry
+  under A.
 
 Fixtures A and B under Workstream A deliver their full Chrome
 reference logs above, entry for entry (Checks section 94) — the
@@ -98,3 +102,12 @@ return e.then(function(){}) instanceof e.constructor[Symbol.species]; })()`,
 undefined, species TRUE, finally present, native-test TRUE,
 createEvent absent, UA `NctBrowser/0.1` — the missing
 rejection-reporting API is the only failing predicate.
+
+Addendum (2026-12-03, four-configuration verification): the
+NCT pred values above are the BASELINE (pre-Workstream-B)
+readout. Under B-only and A+B the probe's pred mode reports
+`PromiseRejectionEvent: function` - the core-js forcing
+clause no longer fires and the native Promise is retained -
+while baseline and A-only still report `undefined`. Full
+matrix in `tasks-lists/web-platform-api-programme.md`,
+"Final verification units".

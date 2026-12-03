@@ -41,7 +41,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> datasets = new(StringComparer.Ordinal);
     private IntPtr datasetClass;
     private readonly HashSet<string> fragmentIds = new(StringComparer.Ordinal);
-    private readonly record struct ListenerEntry(IntPtr Function, bool Capture, bool Once);
+    private readonly record struct ListenerEntry(IntPtr Function, bool Capture, bool Once, bool IsHandlerProp = false);
     private readonly Dictionary<string, Dictionary<string, List<ListenerEntry>>> listeners = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
@@ -63,12 +63,47 @@ internal sealed class DomBindings : IDisposable
     // bindings instance that owns the reporting context.
     private static readonly object microtaskGate = new();
     private static readonly Dictionary<IntPtr, WeakReference<DomBindings>> microtaskBindings = new();
+
+    // Diagnostic routing trace (NCT_REJECTION_TRACE=1, inert by
+    // default; the NCT_SPIN_TRACE pattern): every rejection-reporting
+    // hop logs the context pointer, this instance's id and the
+    // outstanding-set state, so a bare-engine run and a full-page run
+    // can be compared hop by hop. Instance ids are process-wide and
+    // monotonic, so a superseded bindings instance is visible as a
+    // different id on the same context pointer.
+    private static int bindingsInstanceSeq;
+    internal readonly int InstanceId;
+    private static bool RejTraceEnabled => Environment.GetEnvironmentVariable("NCT_REJECTION_TRACE") == "1";
+    private void TraceRej(string message)
+    {
+        if (RejTraceEnabled) BrowserDebugLog.Log("rejtrace", $"b#{InstanceId} ctx=0x{context:X} {message}");
+    }
+    private static void TraceRejStatic(IntPtr ctx, string message)
+    {
+        if (RejTraceEnabled) BrowserDebugLog.Log("rejtrace", $"ctx=0x{ctx:X} {message}");
+    }
     private static readonly Lazy<bool> nativeMicrotaskAvailable = new(ProbeNativeMicrotask);
     internal static bool NativeMicrotaskAvailable => nativeMicrotaskAvailable.Value;
 
     private static bool ProbeNativeMicrotask() =>
         NativeLibrary.TryLoad(Lib, typeof(DomBindings).Assembly, null, out var handle)
         && NativeLibrary.TryGetExport(handle, "NCTJSCEnqueueMicrotask", out _);
+
+    private static readonly Lazy<bool> customJscPresent = new(ProbeCustomJsc);
+
+    /// <summary>True when the loaded JavaScriptCore is NCT's custom
+    /// build — identified by the module-shim export, present in every
+    /// custom build since the shim landed — rather than a stock build.
+    /// The distinction decides what a missing NCTJSCEnqueueMicrotask
+    /// means: on a custom build it is a stale or partial binary (a
+    /// capability failure to surface); on a stock build it selects the
+    /// documented limited development configuration (see
+    /// CreateQueueMicrotaskFunction).</summary>
+    internal static bool CustomJscPresent => customJscPresent.Value;
+
+    private static bool ProbeCustomJsc() =>
+        NativeLibrary.TryLoad(Lib, typeof(DomBindings).Assembly, null, out var handle)
+        && NativeLibrary.TryGetExport(handle, "NCTJSCSetModuleFetchCallback", out _);
 
     /// <summary>The shim's uncaught-exception entry point (routed by
     /// JavaScriptCoreEngine): the original thrown value from a
@@ -104,6 +139,373 @@ internal sealed class DomBindings : IDisposable
     {
         if (disposed || !NativeMicrotaskAvailable) return false;
         return NCTJSCEnqueueMicrotask(context, callback);
+    }
+
+    // ---- Promise rejection reporting (Workstream B) -----------------
+    // The shim's tracker override (base implementation first, then a
+    // forward to the host) and the VM's realm unhandledRejectionCallback
+    // feed two entry points here:
+    //  - UnhandledRejectionNotify is a JS host function installed as
+    //    the realm callback. The VM calls it at checkpoint exhaustion
+    //    with (promise, reason) for promises still unhandled then. Per
+    //    the advisor's amendment it must NOT dispatch the event inside
+    //    the checkpoint: it only protects the two values (temporary
+    //    rooting for a pending notification) and posts a task to the
+    //    page scheduler.
+    //  - OnNativePromiseRejection is the tracker's managed forward
+    //    (routed by JavaScriptCoreEngine, keyed by context through the
+    //    same registry Workstream A uses). Only Handle matters here:
+    //    Reject needs no action (the VM's own list drives the notify
+    //    callback), while a Handle for an already-reported promise
+    //    schedules rejectionhandled as a subsequent task.
+    // Outstanding (already-reported) promises are tracked WEAKLY:
+    // nothing here JSValueProtects a reported promise, so one the
+    // page drops can still be collected -- the HTML outstanding list
+    // may be forgotten at any time. Identity is two-layer (B
+    // corrections): the bare-pointer set below is a candidate filter
+    // (a live object's address is stable, so it has no false
+    // negatives), and the intrinsic WeakSet beside it is the
+    // authoritative, GC-aware membership test (see its comment).
+    // Identity for a later rejectionhandled comes from the tracker
+    // forward itself (the live promise and its current reason), not
+    // from stored refs.
+    private static readonly Lazy<bool> nativeRejectionAvailable = new(ProbeNativeRejection);
+    internal static bool NativeRejectionAvailable => nativeRejectionAvailable.Value;
+
+    private static bool ProbeNativeRejection() =>
+        NativeLibrary.TryLoad(Lib, typeof(DomBindings).Assembly, null, out var handle)
+        && NativeLibrary.TryGetExport(handle, "NCTJSCSetUnhandledRejectionCallback", out _)
+        && NativeLibrary.TryGetExport(handle, "NCTJSCPromiseIsHandled", out _);
+
+    private IntPtr rejectionEventClass;
+    private IntPtr rejectionNotifyFunction;
+    private readonly HashSet<IntPtr> outstandingRejections = new();
+    // GC-aware outstanding identity (B corrections): the bare-pointer
+    // set above is only a candidate filter. A collected promise's
+    // address can be recycled by an unrelated promise, and a raw
+    // pointer cannot tell the two apart. The AUTHORITATIVE membership
+    // test is an intrinsic WeakSet held natively: created at install,
+    // protected for this bindings' lifetime, never exposed to page
+    // script (its add/has/delete functions are captured at creation,
+    // so later prototype patching cannot reach them). WeakSet
+    // membership is engine object identity — the GC removes a
+    // collected promise's entry itself, and a recycled address is a
+    // different object that can never match. The set is consulted
+    // inside the posted delivery task, never in the tracker forward,
+    // so no JS runs on the tracker's call stack.
+    private IntPtr outstandingWeakSet;
+    private IntPtr weakSetAddFn;
+    private IntPtr weakSetHasFn;
+    private IntPtr weakSetDeleteFn;
+    private readonly HashSet<IntPtr> dispatchingRejections = new();
+    private readonly HashSet<IntPtr> handledDuringDispatch = new();
+    private readonly List<(IntPtr Promise, IntPtr Reason)> pendingRejectionProtects = [];
+    private readonly List<(IntPtr Promise, IntPtr Reason)> constructedRejectionValues = [];
+    private readonly Dictionary<string, IntPtr> windowHandlerProps = new(StringComparer.Ordinal);
+
+    internal static void OnNativePromiseRejection(IntPtr ctx, IntPtr promise, IntPtr reason, int operation)
+    {
+        try
+        {
+            DomBindings? bindings;
+            lock (microtaskGate)
+            {
+                if (!microtaskBindings.TryGetValue(ctx, out var weak) || !weak.TryGetTarget(out bindings))
+                {
+                    TraceRejStatic(ctx, $"tracker op={operation} promise=0x{promise:X} REGISTRY MISS");
+                    return;
+                }
+            }
+            TraceRejStatic(ctx, $"tracker op={operation} promise=0x{promise:X} -> b#{bindings.InstanceId} disposed={bindings.disposed}");
+            if (operation == 1) bindings.OnPromiseHandled(promise, reason);
+        }
+        catch { /* the reporting path must never throw into the engine */ }
+    }
+
+    private void OnPromiseHandled(IntPtr promise, IntPtr reason)
+    {
+        TraceRej($"OnPromiseHandled promise=0x{promise:X} disposed={disposed} dispatching={dispatchingRejections.Contains(promise)} outstanding={outstandingRejections.Contains(promise)} outstandingCount={outstandingRejections.Count}");
+        if (disposed) return;
+        if (dispatchingRejections.Contains(promise))
+        {
+            // Handled while its unhandledrejection event is being
+            // dispatched: record it so the delivery flow, once the
+            // dispatch completes, does NOT register the promise as
+            // outstanding — and no rejectionhandled follows (see
+            // DeliverRejectionNotification).
+            handledDuringDispatch.Add(promise);
+            return;
+        }
+        if (!outstandingRejections.Remove(promise)) return; // never reported: nothing to do
+        // Schedule rejectionhandled as a subsequent task, carrying the
+        // tracker's live promise/reason (protected until the task runs).
+        JSValueProtect(context, promise);
+        JSValueProtect(context, reason);
+        pendingRejectionProtects.Add((promise, reason));
+        TraceRej($"OnPromiseHandled promise=0x{promise:X} posting DeliverRejectionHandled task");
+        scheduler.Post(() => DeliverRejectionHandled(promise, reason));
+    }
+
+    private IntPtr UnhandledRejectionNotify(IntPtr ctx, IntPtr[] args)
+    {
+        if (disposed || args.Length < 2) return JSValueMakeUndefined(ctx);
+        var promise = args[0];
+        var reason = args[1];
+        TraceRej($"notify promise=0x{promise:X} posting DeliverRejectionNotification task");
+        JSValueProtect(context, promise);
+        JSValueProtect(context, reason);
+        pendingRejectionProtects.Add((promise, reason));
+        scheduler.Post(() => DeliverRejectionNotification(promise, reason));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void ReleasePendingProtect(IntPtr promise, IntPtr reason)
+    {
+        if (pendingRejectionProtects.Remove((promise, reason)))
+        {
+            JSValueUnprotect(context, promise);
+            JSValueUnprotect(context, reason);
+        }
+    }
+
+    private void CreateOutstandingWeakSet()
+    {
+        var source = JSStringCreateWithUTF8CString("(function () { var ws = new WeakSet(); return [ws, WeakSet.prototype.add, WeakSet.prototype.has, WeakSet.prototype.delete]; })()");
+        try
+        {
+            var result = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var exception);
+            if (exception != IntPtr.Zero || result == IntPtr.Zero || !JSValueIsObject(context, result)) return;
+            var values = new[] { JSObjectGetPropertyAtIndex(context, result, 0, out _), JSObjectGetPropertyAtIndex(context, result, 1, out _), JSObjectGetPropertyAtIndex(context, result, 2, out _), JSObjectGetPropertyAtIndex(context, result, 3, out _) };
+            if (values.Any(v => v == IntPtr.Zero)) return;
+            foreach (var value in values) JSValueProtect(context, value);
+            outstandingWeakSet = values[0];
+            weakSetAddFn = values[1];
+            weakSetHasFn = values[2];
+            weakSetDeleteFn = values[3];
+        }
+        finally { JSStringRelease(source); }
+    }
+
+    private bool WeakSetCall(IntPtr fn, IntPtr promise)
+    {
+        if (outstandingWeakSet == IntPtr.Zero || fn == IntPtr.Zero) return false;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, promise);
+            var result = JSObjectCallAsFunction(context, fn, outstandingWeakSet, 1, buffer, out var exception);
+            return exception == IntPtr.Zero && result != IntPtr.Zero && JSValueToBoolean(context, result);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Registers a reported promise as outstanding in both
+    /// the candidate filter and the authoritative WeakSet.</summary>
+    private void OutstandingAdd(IntPtr promise)
+    {
+        outstandingRejections.Add(promise);
+        WeakSetCall(weakSetAddFn, promise);
+    }
+
+    /// <summary>The authoritative outstanding test: engine object
+    /// identity via the WeakSet. Falls back to the candidate filter
+    /// only when the WeakSet could not be created (an engine without
+    /// the intrinsic — not expected on the custom build).</summary>
+    private bool OutstandingIsAuthoritative(IntPtr promise) =>
+        outstandingWeakSet == IntPtr.Zero ? outstandingRejections.Contains(promise) : WeakSetCall(weakSetHasFn, promise);
+
+    private void OutstandingForget(IntPtr promise)
+    {
+        outstandingRejections.Remove(promise);
+        WeakSetCall(weakSetDeleteFn, promise);
+    }
+
+    private void DeliverRejectionNotification(IntPtr promise, IntPtr reason)
+    {
+        TraceRej($"DeliverRejectionNotification promise=0x{promise:X} disposed={disposed}");
+        if (disposed) { ReleasePendingProtect(promise, reason); return; }
+        // Recheck handled state natively at task time: a promise
+        // handled between the checkpoint and this task stays silent.
+        if (NativeRejectionAvailable && NCTJSCPromiseIsHandled(context, promise))
+        {
+            TraceRej($"DeliverRejectionNotification promise=0x{promise:X} suppressed: handled at task time");
+            ReleasePendingProtect(promise, reason);
+            return;
+        }
+        var state = new EventState
+        {
+            Type = "unhandledrejection", Bindings = this, Cancelable = true,
+            IsPromiseRejection = true, PromiseValue = promise, ReasonValue = reason,
+            TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Phase = 2,
+        };
+        var eventObject = JSObjectMake(context, rejectionEventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        dispatchingRejections.Add(promise);
+        try
+        {
+            if (listeners.TryGetValue(WindowListenerKey, out var byType) && byType.TryGetValue("unhandledrejection", out var list) && list.Count > 0)
+                DeliverToWindowListeners(state, eventObject, list);
+        }
+        finally { dispatchingRejections.Remove(promise); state.Phase = 0; state.CurrentNode = null; }
+        if (disposed) { ReleasePendingProtect(promise, reason); return; }
+        // Default reporting (the console report) unless a listener
+        // cancelled the event. preventDefault does NOT mark the
+        // promise handled: it stays outstanding below either way.
+        if (!state.Prevented)
+        {
+            string text;
+            try { text = ToManagedString(context, reason); } catch { text = "(unprintable reason)"; }
+            DispatchErrors.Add("Unhandled promise rejection: " + text);
+        }
+        if (handledDuringDispatch.Remove(promise))
+        {
+            // Handled synchronously DURING the dispatch above: under
+            // the current HTML algorithm the promise is never
+            // inserted into the outstanding-rejections list in this
+            // case, so NO rejectionhandled follows (advisor timing
+            // correction, reversing the original B instruction;
+            // Chrome agrees — of the four attach timings, only an
+            // attach after outstanding registration produces
+            // rejectionhandled). The promise simply leaves no trace.
+            TraceRej($"DeliverRejectionNotification promise=0x{promise:X} handled during dispatch; not registered outstanding, no rejectionhandled");
+            ReleasePendingProtect(promise, reason);
+            return;
+        }
+        // Track weakly from here: drop the protects, keep the marker
+        // in the candidate filter and the authoritative WeakSet.
+        OutstandingAdd(promise);
+        TraceRej($"DeliverRejectionNotification promise=0x{promise:X} added to outstanding (count={outstandingRejections.Count})");
+        ReleasePendingProtect(promise, reason);
+    }
+
+    private void DeliverRejectionHandled(IntPtr promise, IntPtr reason)
+    {
+        TraceRej($"DeliverRejectionHandled promise=0x{promise:X} disposed={disposed} listeners={(listeners.TryGetValue(WindowListenerKey, out var bt) && bt.TryGetValue("rejectionhandled", out var rl) ? rl.Count : 0)}");
+        if (disposed) { ReleasePendingProtect(promise, reason); return; }
+        // Authoritative identity check: the tracker forward's live
+        // promise must be the very object that was reported. A
+        // candidate-filter hit on a recycled address (the reported
+        // promise was collected; an unrelated promise now occupies
+        // its address) fails the WeakSet test and is suppressed.
+        if (!OutstandingIsAuthoritative(promise))
+        {
+            TraceRej($"DeliverRejectionHandled promise=0x{promise:X} suppressed: not in the authoritative outstanding set");
+            OutstandingForget(promise);
+            ReleasePendingProtect(promise, reason);
+            return;
+        }
+        OutstandingForget(promise);
+        var state = new EventState
+        {
+            Type = "rejectionhandled", Bindings = this, Cancelable = true,
+            IsPromiseRejection = true, PromiseValue = promise, ReasonValue = reason,
+            TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Phase = 2,
+        };
+        var eventObject = JSObjectMake(context, rejectionEventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        try
+        {
+            if (listeners.TryGetValue(WindowListenerKey, out var byType) && byType.TryGetValue("rejectionhandled", out var list) && list.Count > 0)
+                DeliverToWindowListeners(state, eventObject, list);
+        }
+        finally { state.Phase = 0; state.CurrentNode = null; }
+        ReleasePendingProtect(promise, reason);
+    }
+
+    private static readonly GetPropertyCallback getRejectionPromise = GetRejectionPromise;
+    private static readonly GetPropertyCallback getRejectionReason = GetRejectionReason;
+
+    private static IntPtr GetRejectionPromise(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        return state is null || state.PromiseValue == IntPtr.Zero ? JSValueMakeUndefined(ctx) : state.PromiseValue;
+    }
+
+    private static IntPtr GetRejectionReason(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        return state is null || state.ReasonValue == IntPtr.Zero ? JSValueMakeUndefined(ctx) : state.ReasonValue;
+    }
+
+    /// <summary>The host half of the PromiseRejectionEvent
+    /// constructor. The JS constructor body validates the init dict
+    /// (promise and reason are required WebIDL members) and throws
+    /// the TypeError itself; this half only reads the members. The
+    /// promise member is an object member in WebIDL: any OBJECT
+    /// (not only a real Promise) is accepted and preserved by
+    /// identity, while primitive values are rejected by the JS
+    /// constructor body above before this half runs.</summary>
+    private IntPtr ConstructPromiseRejectionEventFromHost(IntPtr ctx, IntPtr[] args)
+    {
+        var state = new EventState { Type = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "", Bindings = this, IsPromiseRejection = true };
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            var init = args[1];
+            state.Bubbles = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "bubbles"));
+            state.Cancelable = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "cancelable"));
+            state.Composed = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "composed"));
+            state.PromiseValue = GetNamedProp(ctx, init, "promise");
+            state.ReasonValue = GetNamedProp(ctx, init, "reason");
+            if (state.PromiseValue != IntPtr.Zero) JSValueProtect(ctx, state.PromiseValue);
+            if (state.ReasonValue != IntPtr.Zero) JSValueProtect(ctx, state.ReasonValue);
+            constructedRejectionValues.Add((state.PromiseValue, state.ReasonValue));
+        }
+        var obj = JSObjectMake(ctx, rejectionEventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        return obj;
+    }
+
+    private IntPtr WindowHandlerGet(IntPtr ctx, IntPtr[] args)
+    {
+        var type = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "";
+        return windowHandlerProps.TryGetValue(type, out var fn) ? fn : JSValueMakeNull(ctx);
+    }
+
+    private IntPtr WindowHandlerSet(IntPtr ctx, IntPtr[] args)
+    {
+        var type = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "";
+        var value = args.Length >= 2 ? args[1] : JSValueMakeNull(ctx);
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType)) listeners[WindowListenerKey] = byType = new(StringComparer.Ordinal);
+        if (!byType.TryGetValue(type, out var list)) byType[type] = list = [];
+        // Replacing the handler property removes the old registration
+        // (an event handler property is one listener slot).
+        var old = list.FindIndex(e => e.IsHandlerProp);
+        if (old >= 0) { JSValueUnprotect(context, list[old].Function); list.RemoveAt(old); }
+        windowHandlerProps.Remove(type);
+        if (JSValueIsObject(ctx, value) && JSObjectIsFunction(ctx, value))
+        {
+            JSValueProtect(context, value);
+            list.Add(new ListenerEntry(value, false, false, true));
+            windowHandlerProps[type] = value;
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void InstallPromiseRejectionReporting()
+    {
+        rejectionEventClass = CreateClass("NctPromiseRejectionEvent",
+            EventValues().Concat(new (string, GetPropertyCallback?, SetPropertyCallback?, uint)[]
+            {
+                ("promise", getRejectionPromise, null, 2),
+                ("reason", getRejectionReason, null, 2),
+            }).ToArray(),
+            EventFunctions());
+        if (!NativeRejectionAvailable) return;
+        CreateOutstandingWeakSet();
+        rejectionNotifyFunction = MakeHostFunction("unhandledRejectionNotify");
+        NCTJSCSetUnhandledRejectionCallback(context, rejectionNotifyFunction);
+        // window.onunhandledrejection / window.onrejectionhandled as
+        // accessor properties on the global object, backed by host
+        // functions (the location accessor's pattern).
+        SetGlobal("__nctGetWindowHandler", MakeHostFunction("windowHandlerGet"));
+        SetGlobal("__nctSetWindowHandler", MakeHostFunction("windowHandlerSet"));
+        foreach (var (prop, type) in new[] { ("onunhandledrejection", "unhandledrejection"), ("onrejectionhandled", "rejectionhandled") })
+        {
+            var source = JSStringCreateWithUTF8CString(
+                $"Object.defineProperty(globalThis, '{prop}', {{ get: function () {{ return __nctGetWindowHandler('{type}'); }}, set: function (f) {{ __nctSetWindowHandler('{type}', f); }}, configurable: true, enumerable: true }})");
+            try { JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out _); }
+            finally { JSStringRelease(source); }
+        }
     }
     private readonly List<IntPtr> hostFunctionObjects = [];
     private IntPtr xhrUploadClass;
@@ -501,6 +903,7 @@ internal sealed class DomBindings : IDisposable
 
     public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null)
     {
+        InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
         this.document = document;
         this.scheduler = scheduler;
@@ -513,6 +916,7 @@ internal sealed class DomBindings : IDisposable
         this.sessionStorage = sessionStorage;
         this.canvas = canvas;
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
+        TraceRej("bindings constructed and registered");
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
@@ -577,6 +981,7 @@ internal sealed class DomBindings : IDisposable
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
         InstallFetchApi();
+        InstallPromiseRejectionReporting();
         InstallPerformanceAndLocation();
         InstallMutationObserver();
         InstallUrlAndImage();
@@ -670,6 +1075,10 @@ internal sealed class DomBindings : IDisposable
             "mutationDeliver" => bindings.DeliverMutations(ctx, host),
             "interfaceHasInstance" => bindings.InterfaceHasInstance(ctx, thisObject, args),
             "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
+            "constructPromiseRejectionEvent" => bindings.ConstructPromiseRejectionEventFromHost(ctx, args),
+            "unhandledRejectionNotify" => bindings.UnhandledRejectionNotify(ctx, args),
+            "windowHandlerGet" => bindings.WindowHandlerGet(ctx, args),
+            "windowHandlerSet" => bindings.WindowHandlerSet(ctx, args),
             "constructTextHost" => bindings.ConstructTextFromHost(ctx, args),
             "constructCommentHost" => bindings.ConstructCommentFromHost(ctx, args),
             "nodeListItem" => bindings.NodeListItem(ctx, host, args),
@@ -684,7 +1093,6 @@ internal sealed class DomBindings : IDisposable
             "makeBlob" => bindings.MakeBlobObject(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
             "fetch" => bindings.StartFetch(ctx, args),
-            "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
             "fetchAbort" => bindings.FetchAbort(ctx, host),
             "canvasFillRect" => bindings.CanvasRect(ctx, host, args, stroke: false),
             "canvasStrokeRect" => bindings.CanvasRect(ctx, host, args, stroke: true),
@@ -804,16 +1212,51 @@ internal sealed class DomBindings : IDisposable
     /// realm's native Promise at install time for the fallback path.</summary>
     private IntPtr CreateQueueMicrotaskFunction()
     {
-        if (NativeMicrotaskAvailable) return MakeHostFunction("queueMicrotask");
-        // Diagnostic switch (NCT_QM_NATIVE=1): capture the realm's native
-        // Promise in a closure at install time - before any page script can
-        // replace the global - so the scheduler's base case cannot be
-        // redirected by a page-installed Promise replacement. Default path
-        // unchanged: the Promise lookup is dynamic, at call time.
-        var captureNative = Environment.GetEnvironmentVariable("NCT_QM_NATIVE") == "1";
-        var source = JSStringCreateWithUTF8CString(captureNative
-            ? "(function () { var P = Promise; return function queueMicrotask(fn) { if (typeof fn !== 'function') throw new TypeError('queueMicrotask requires a function.'); P.resolve().then(function () { fn(); }); }; })()"
-            : "(function queueMicrotask(fn) { if (typeof fn !== 'function') throw new TypeError('queueMicrotask requires a function.'); Promise.resolve().then(function () { fn(); }); })");
+        if (NativeMicrotaskAvailable)
+        {
+            var fn = MakeHostFunction("queueMicrotask");
+            // Web IDL shape: the callable host object reports JSC's
+            // default function name ('' ) and length (0), and both are
+            // non-writable (plain assignment silently fails), so
+            // redefine them through Object.defineProperty — they are
+            // configurable. The webappapis conformance checks pin
+            // queueMicrotask.length === 1 and .name === 'queueMicrotask'.
+            var shape = EvaluateFunction("(function (f, n, l) { Object.defineProperty(f, 'name', { value: n, configurable: true }); Object.defineProperty(f, 'length', { value: l, configurable: true }); })");
+            if (shape != IntPtr.Zero)
+            {
+                var shapeBuffer = Marshal.AllocHGlobal(IntPtr.Size * 3);
+                try
+                {
+                    Marshal.WriteIntPtr(shapeBuffer, 0, fn);
+                    Marshal.WriteIntPtr(shapeBuffer, IntPtr.Size, MakeString(context, "queueMicrotask"));
+                    Marshal.WriteIntPtr(shapeBuffer, IntPtr.Size * 2, JSValueMakeNumber(context, 1));
+                    JSObjectCallAsFunction(context, shape, JSContextGetGlobalObject(context), 3, shapeBuffer, out _);
+                }
+                finally { Marshal.FreeHGlobal(shapeBuffer); }
+            }
+            return fn;
+        }
+        if (CustomJscPresent)
+        {
+            // A custom build without the enqueue export is a stale or
+            // partial binary: surface a capability failure rather than
+            // silently degrading host scheduling to a Promise path
+            // (the fwcdn programme's invariant). queueMicrotask stays
+            // uninstalled, as in Workstream A's native-only resolution.
+            scheduler.Errors.Add("queueMicrotask unavailable: the custom JavaScriptCore build lacks NCTJSCEnqueueMicrotask (stale or partial native binary).");
+            return IntPtr.Zero;
+        }
+        // Stock JavaScriptCore: the documented limited development
+        // configuration (tools/javascriptcore/README.md). No NCT shim
+        // exports exist there, so host scheduling falls back to a
+        // WebIDL-validating Promise-based queueMicrotask. This path is
+        // known-insufficient against page Promise replacement and
+        // prototype patching (fixtures A/B fail on it by design); it
+        // is not the production configuration and inherits none of
+        // Workstream A's acceptance. The NCT_QM_NATIVE diagnostic
+        // variant of this fallback, deleted on main by Workstream A,
+        // is not restored.
+        var source = JSStringCreateWithUTF8CString("(function queueMicrotask(fn) { if (typeof fn !== 'function') throw new TypeError('queueMicrotask requires a function.'); Promise.resolve().then(function () { fn(); }); })");
         try
         {
             var fn = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
@@ -1630,11 +2073,14 @@ internal sealed class DomBindings : IDisposable
             state.DeliveryQueued = true;
             return;
         }
-        // Fallback (stock JavaScriptCore without the shim): deliver through
-        // the installed queueMicrotask function, as before the native
-        // path. Without this, observer delivery never runs where the
-        // shim export is absent and DeliveryQueued stays down.
-        if (queueMicrotaskFunction == IntPtr.Zero) return;
+        // Fallback (stock JavaScriptCore only — the limited development
+        // configuration): deliver through the installed queueMicrotask
+        // function, as before the native path. Without this, observer
+        // delivery never runs where the shim export is absent and
+        // DeliveryQueued stays down. On a custom build the fallback is
+        // not used: a missing enqueue export there is the capability
+        // failure recorded at install, not a degradation trigger.
+        if (CustomJscPresent || queueMicrotaskFunction == IntPtr.Zero) return;
         var buffer = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
@@ -2239,8 +2685,32 @@ internal sealed class DomBindings : IDisposable
         if (ex != IntPtr.Zero) scheduler.Errors.Add($"abort listener: {ToManagedString(context, ex)}");
     }
 
+    /// <summary>True for the realm's standard Error subclass names:
+    /// those must be constructed as genuine instances (a page testing
+    /// e instanceof TypeError must see a TypeError, per Web IDL), not
+    /// as a generic Error with the name overwritten. DOMException-style
+    /// names (DataCloneError, NotSupportedError, ...) keep the
+    /// Error-plus-name shape, which is their platform convention.</summary>
+    private static bool IsErrorConstructorName(string name) =>
+        name is "Error" or "TypeError" or "RangeError" or "SyntaxError" or "ReferenceError" or "URIError" or "EvalError";
+
     private IntPtr MakeNamedError(string name, string message)
     {
+        if (IsErrorConstructorName(name))
+        {
+            var ctor = GetGlobalProp(name);
+            if (ctor != IntPtr.Zero && JSValueIsObject(context, ctor))
+            {
+                var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+                try
+                {
+                    Marshal.WriteIntPtr(buffer, MakeString(context, message));
+                    var err = JSObjectCallAsConstructor(context, ctor, 1, buffer, out var ctorEx);
+                    if (ctorEx == IntPtr.Zero && err != IntPtr.Zero) return err;
+                }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+        }
         var source = JSStringCreateWithUTF8CString("new Error('" + message.Replace("'", "") + "')");
         try
         {
@@ -2310,16 +2780,17 @@ internal sealed class DomBindings : IDisposable
 
         var call = new FetchCall(this);
         fetchCalls.Add(call);
-        var executor = MakeHostFunction("fetchExecutor", call);
-        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
-        IntPtr promise;
-        try
-        {
-            Marshal.WriteIntPtr(buffer, executor);
-            promise = JSObjectCallAsConstructor(ctx, GetGlobalProp("Promise"), 1, buffer, out var ex);
-            if (ex != IntPtr.Zero || promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
-        }
-        finally { Marshal.FreeHGlobal(buffer); }
+        // Workstream C: the promise is a native deferred promise
+        // (JSObjectMakeDeferredPromise) — the realm's intrinsic
+        // %Promise% by construction, never the page-replaceable
+        // global constructor. Its resolving functions are the
+        // executor-captured pair, protected until settlement.
+        var promise = JSObjectMakeDeferredPromise(ctx, out var fetchResolve, out var fetchReject, out var promiseEx);
+        if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
+        call.Resolve = fetchResolve;
+        call.Reject = fetchReject;
+        JSValueProtect(ctx, call.Resolve);
+        JSValueProtect(ctx, call.Reject);
         if (unsupported is not null)
         {
             CompleteFetch(call, null, new PageFetchFailure($"fetch option not supported in this subset: {unsupported}"));
@@ -2389,18 +2860,6 @@ internal sealed class DomBindings : IDisposable
         var value = JSObjectGetProperty(ctx, obj, jsName, out _);
         JSStringRelease(jsName);
         return value != IntPtr.Zero && !JSValueIsUndefined(ctx, value) && !JSValueIsNull(ctx, value);
-    }
-
-    private IntPtr FetchExecutor(IntPtr ctx, HostFunction host, IntPtr[] args)
-    {
-        if (host.State is FetchCall call && args.Length >= 2)
-        {
-            call.Resolve = args[0];
-            call.Reject = args[1];
-            JSValueProtect(ctx, call.Resolve);
-            JSValueProtect(ctx, call.Reject);
-        }
-        return JSValueMakeUndefined(ctx);
     }
 
     private void CompleteFetch(FetchCall call, PageFetchResult? result, PageFetchFailure? failure)
@@ -2812,6 +3271,21 @@ internal sealed class DomBindings : IDisposable
 
     private static IntPtr MakeNamedErrorStatic(IntPtr ctx, string name, string message)
     {
+        if (IsErrorConstructorName(name))
+        {
+            var ctor = GetGlobalPropStatic(ctx, name);
+            if (ctor != IntPtr.Zero && JSValueIsObject(ctx, ctor))
+            {
+                var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+                try
+                {
+                    Marshal.WriteIntPtr(buffer, MakeString(ctx, message));
+                    var err = JSObjectCallAsConstructor(ctx, ctor, 1, buffer, out var ctorEx);
+                    if (ctorEx == IntPtr.Zero && err != IntPtr.Zero) return err;
+                }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+        }
         var source = JSStringCreateWithUTF8CString("new Error('" + message.Replace("'", "") + "')");
         try
         {
@@ -2999,31 +3473,17 @@ internal sealed class DomBindings : IDisposable
         _ => suggested ?? "",
     };
 
-    private static IntPtr ResolvePromiseWith(IntPtr ctx, IntPtr value)
-    {
-        var promiseCtor = GetGlobalPropStatic(ctx, "Promise");
-        var resolve = GetNamedProp(ctx, promiseCtor, "resolve");
-        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
-        try
-        {
-            Marshal.WriteIntPtr(buffer, value);
-            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, buffer, out _);
-        }
-        finally { Marshal.FreeHGlobal(buffer); }
-    }
+    // Workstream C's construction, extended to the fetch slice's body
+    // helpers by the integration reconciliation: a settled native
+    // deferred promise (JSObjectMakeDeferredPromise) — the page's
+    // Promise constructor and statics are never read. (The slice's
+    // original helpers here called the dynamic Promise.resolve /
+    // Promise.reject; that is exactly the dependency Workstream C
+    // removed, so the merged helpers settle through
+    // SettledNativePromise instead.)
+    private static IntPtr ResolvePromiseWith(IntPtr ctx, IntPtr value) => SettledNativePromise(ctx, value, reject: false);
 
-    private static IntPtr RejectPromiseWith(IntPtr ctx, IntPtr error)
-    {
-        var promiseCtor = GetGlobalPropStatic(ctx, "Promise");
-        var reject = GetNamedProp(ctx, promiseCtor, "reject");
-        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
-        try
-        {
-            Marshal.WriteIntPtr(buffer, error);
-            return JSObjectCallAsFunction(ctx, reject, promiseCtor, 1, buffer, out _);
-        }
-        finally { Marshal.FreeHGlobal(buffer); }
-    }
+    private static IntPtr RejectPromiseWith(IntPtr ctx, IntPtr error) => SettledNativePromise(ctx, error, reject: true);
 
     private static BodyState? BodyOfThis(IntPtr thisObject, out DomBindings? bindings)
     {
@@ -6224,6 +6684,9 @@ internal sealed class DomBindings : IDisposable
         public bool Composed;
         public bool IsCustom;
         public IntPtr Detail;
+        public bool IsPromiseRejection;
+        public IntPtr PromiseValue;
+        public IntPtr ReasonValue;
     }
 
     private static EventState? EventStateOf(IntPtr obj)
@@ -6570,6 +7033,7 @@ internal sealed class DomBindings : IDisposable
     {
         SetGlobal("postMessage", MakeHostFunction("windowPostMessage"));
         SetGlobal("__nctConstructEvent", MakeHostFunction("constructEventHost"));
+        SetGlobal("__nctConstructPromiseRejectionEvent", MakeHostFunction("constructPromiseRejectionEvent"));
         SetGlobal("__nctConstructText", MakeHostFunction("constructTextHost"));
         SetGlobal("__nctConstructComment", MakeHostFunction("constructCommentHost"));
         var eventTargetPrototype = MakeInterface("EventTarget", IntPtr.Zero, InterfaceKind.Illegal);
@@ -6585,12 +7049,13 @@ internal sealed class DomBindings : IDisposable
         MakeInterface("HTMLCollection", IntPtr.Zero, InterfaceKind.Illegal);
         var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
         MakeInterface("CustomEvent", eventPrototype, InterfaceKind.CustomEvent);
+        MakeInterface("PromiseRejectionEvent", eventPrototype, InterfaceKind.PromiseRejectionEvent);
     }
 
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent }
 
     /// <summary>Creates an interface constructor and its prototype.
     /// The constructor is a real JavaScript function, evaluated from
@@ -6609,6 +7074,7 @@ internal sealed class DomBindings : IDisposable
         {
             InterfaceKind.Event => "(function Event(type, init) { return __nctConstructEvent(type, init, false); })",
             InterfaceKind.CustomEvent => "(function CustomEvent(type, init) { return __nctConstructEvent(type, init, true); })",
+            InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
             InterfaceKind.Text => "(function Text(data) { return __nctConstructText(data); })",
             InterfaceKind.Comment => "(function Comment(data) { return __nctConstructComment(data); })",
             _ => $"(function {name}() {{ throw new TypeError('Illegal constructor'); }})",
@@ -6752,7 +7218,7 @@ internal sealed class DomBindings : IDisposable
         EventState? state = null;
         try { state = EventStateOf(obj); } catch (InvalidCastException) { }
         if (state is not null)
-            return JSValueMakeBoolean(ctx, name switch { "Event" => true, "CustomEvent" => state.IsCustom, _ => false });
+            return JSValueMakeBoolean(ctx, name switch { "Event" => true, "CustomEvent" => state.IsCustom, "PromiseRejectionEvent" => state.IsPromiseRejection, _ => false });
         return JSValueMakeBoolean(ctx, false);
     }
 
@@ -7136,32 +7602,14 @@ internal sealed class DomBindings : IDisposable
         }
         catch (PlatformMeasureException ex)
         {
-            var promiseCtor0 = GetGlobalProp("Promise");
-            var rejectName = JSStringCreateWithUTF8CString("reject");
-            var reject = JSObjectGetProperty(ctx, promiseCtor0, rejectName, out _);
-            JSStringRelease(rejectName);
-            var errBuffer = Marshal.AllocHGlobal(IntPtr.Size);
-            try
-            {
-                Marshal.WriteIntPtr(errBuffer, MakeNamedError("NotSupportedError", ex.Message));
-                return JSObjectCallAsFunction(ctx, reject, promiseCtor0, 1, errBuffer, out _);
-            }
-            finally { Marshal.FreeHGlobal(errBuffer); }
+            // Workstream C: native deferred rejection (see
+            // ResolvedPromise) — no read of the global Promise.
+            return RejectedPromise(ctx, MakeNamedError("NotSupportedError", ex.Message));
         }
         var buffer = CryptoMalloc((nuint)hash.Length);
         Marshal.Copy(hash, 0, buffer, hash.Length);
         var arrayBuffer = JSObjectMakeArrayBufferWithBytesNoCopy(ctx, buffer, (nuint)hash.Length, arrayBufferDeallocator, IntPtr.Zero);
-        var promiseCtor = GetGlobalProp("Promise");
-        var resolveName = JSStringCreateWithUTF8CString("resolve");
-        var resolve = JSObjectGetProperty(ctx, promiseCtor, resolveName, out _);
-        JSStringRelease(resolveName);
-        var argBuffer = Marshal.AllocHGlobal(IntPtr.Size);
-        try
-        {
-            Marshal.WriteIntPtr(argBuffer, arrayBuffer);
-            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, argBuffer, out _);
-        }
-        finally { Marshal.FreeHGlobal(argBuffer); }
+        return ResolvedPromise(ctx, arrayBuffer);
     }
 
     private delegate void ArrayBufferDeallocator(IntPtr bytes, IntPtr deallocatorContext);
@@ -7301,18 +7749,38 @@ internal sealed class DomBindings : IDisposable
         return JSObjectMakeArrayBufferWithBytesNoCopy(ctx, buffer, (nuint)bytes.Length, arrayBufferDeallocator, IntPtr.Zero);
     }
 
-    private IntPtr ResolvedPromise(IntPtr ctx, IntPtr value)
+    // Workstream C — intrinsic host promises. Web IDL requires a
+    // browser-created promise to be the realm's intrinsic %Promise%,
+    // so host code must never construct one through the current
+    // global Promise (page-replaceable), its statics (page-patchable)
+    // or the current prototype. The pinned JSC build exposes the
+    // native capability directly in the plain-C API:
+    // JSObjectMakeDeferredPromise (JSObjectRef.h:490, exported by
+    // the production DLL) creates a genuine native JSPromise of the
+    // realm and hands back its resolving functions — the
+    // executor-captured settlement pattern fetch already used, with
+    // no constructor capture to protect, leak or go stale, and no
+    // shim addition. Every host promise in this file is created
+    // here (fetch, Response.json/text, crypto.subtle.digest, Blob
+    // via ResolvedPromise/RejectedPromise).
+    private static IntPtr SettledNativePromise(IntPtr ctx, IntPtr value, bool reject)
     {
-        var promiseCtor = GetGlobalProp("Promise");
-        var resolve = GetNamedProp(ctx, promiseCtor, "resolve");
+        var promise = JSObjectMakeDeferredPromise(ctx, out var resolve, out var rejectFn, out var exception);
+        if (exception != IntPtr.Zero || promise == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        var settle = reject ? rejectFn : resolve;
         var args = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
             Marshal.WriteIntPtr(args, value);
-            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, args, out _);
+            JSObjectCallAsFunction(ctx, settle, JSValueMakeUndefined(ctx), 1, args, out _);
         }
         finally { Marshal.FreeHGlobal(args); }
+        return promise;
     }
+
+    private IntPtr ResolvedPromise(IntPtr ctx, IntPtr value) => SettledNativePromise(ctx, value, reject: false);
+
+    private IntPtr RejectedPromise(IntPtr ctx, IntPtr value) => SettledNativePromise(ctx, value, reject: true);
 
     private IntPtr MakeBlobObject(IntPtr ctx, IntPtr[] args)
     {
@@ -8696,6 +9164,7 @@ internal sealed class DomBindings : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        TraceRej($"bindings disposed (outstanding={outstandingRejections.Count})");
         disposed = true;
         // Workstream A liveness: flip this context's native alive flag
         // before anything else, so microtasks still queued for this
@@ -8764,12 +9233,40 @@ internal sealed class DomBindings : IDisposable
         // above already unprotected it. Only clear the field here.
         queueMicrotaskFunction = IntPtr.Zero;
         if (locationObject != IntPtr.Zero) { JSValueUnprotect(context, locationObject); locationObject = IntPtr.Zero; }
+        // Workstream B teardown: pending notification tasks are
+        // cancelled by the scheduler's own disposal; release the
+        // temporary protects they held, drop the weak outstanding
+        // markers, and release constructor-held event values.
+        foreach (var (p, r) in pendingRejectionProtects)
+        {
+            if (p != IntPtr.Zero) JSValueUnprotect(context, p);
+            if (r != IntPtr.Zero) JSValueUnprotect(context, r);
+        }
+        pendingRejectionProtects.Clear();
+        outstandingRejections.Clear();
+        dispatchingRejections.Clear();
+        handledDuringDispatch.Clear();
+        // The authoritative WeakSet and its captured methods were
+        // protected at install; release them with the context. The
+        // WeakSet itself roots nothing (weak membership), so no
+        // reported promise is retained by this teardown path.
+        foreach (var value in new[] { outstandingWeakSet, weakSetAddFn, weakSetHasFn, weakSetDeleteFn })
+            if (value != IntPtr.Zero) JSValueUnprotect(context, value);
+        outstandingWeakSet = weakSetAddFn = weakSetHasFn = weakSetDeleteFn = IntPtr.Zero;
+        foreach (var (p, r) in constructedRejectionValues)
+        {
+            if (p != IntPtr.Zero) JSValueUnprotect(context, p);
+            if (r != IntPtr.Zero) JSValueUnprotect(context, r);
+        }
+        constructedRejectionValues.Clear();
+        windowHandlerProps.Clear();
         if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
         if (navigatorClass != IntPtr.Zero) JSClassRelease(navigatorClass);
         if (classListClass != IntPtr.Zero) JSClassRelease(classListClass);
         if (eventClass != IntPtr.Zero) JSClassRelease(eventClass);
+        if (rejectionEventClass != IntPtr.Zero) JSClassRelease(rejectionEventClass);
         if (mutationObserverClass != IntPtr.Zero) JSClassRelease(mutationObserverClass);
         if (abortControllerClass != IntPtr.Zero) JSClassRelease(abortControllerClass);
         if (abortSignalClass != IntPtr.Zero) JSClassRelease(abortSignalClass);
@@ -8846,6 +9343,10 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArray(IntPtr ctx, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsFunction(IntPtr ctx, IntPtr obj, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsConstructor(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
+    // Workstream C: the plain-C API's native deferred promise
+    // (JSObjectRef.h) — a genuine realm %Promise% plus its resolving
+    // functions, with no read of the page-visible Promise global.
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeDeferredPromise(IntPtr ctx, out IntPtr resolve, out IntPtr reject, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPropertyAtIndex(IntPtr ctx, IntPtr obj, uint index, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeConstructor(IntPtr ctx, IntPtr jsClass, CallAsConstructorCallback constructor);
@@ -8867,4 +9368,8 @@ internal sealed class DomBindings : IDisposable
     // presence is probed by NativeMicrotaskAvailable before any call).
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool NCTJSCEnqueueMicrotask(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void NCTJSCInvalidateMicrotaskContext(IntPtr ctx);
+    // Workstream B shim exports (custom JavaScriptCore build only;
+    // presence is probed by NativeRejectionAvailable before any call).
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool NCTJSCSetUnhandledRejectionCallback(IntPtr ctx, IntPtr callback);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool NCTJSCPromiseIsHandled(IntPtr ctx, IntPtr value);
 }

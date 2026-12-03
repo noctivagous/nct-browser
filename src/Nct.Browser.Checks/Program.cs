@@ -4627,7 +4627,7 @@ else Console.WriteLine("93b: skipped (no Lexbor/JSC)");
     Console.WriteLine("Browser IME fail-closed checks passed");
 }
 
-// ---- 94. Tier-2 fetch/XHR slice: Headers/Request/Response, redirect
+// ---- 97. Tier-2 fetch/XHR slice (was section 94 on the integration branch; renumbered in the integration reconciliation - main's 94/95/96 are Workstreams A/B/C): Headers/Request/Response, redirect
 // modes, body helpers beyond text(), and XHR events over the real
 // checked transport against loopback origins. WPT tier-2 files are
 // the behavior spec, not runnable gates (no testharness); each
@@ -4662,83 +4662,83 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     }
 
     Check(await T2("(async () => { var h = new Headers(); h.append('X-A','1'); h.append('X-A','2'); h.set('Content-Type','text/plain'); window.__t2 = h.get('x-a') + '|' + h.get('CONTENT-TYPE') + '|' + h.has('x-a') + '|' + h.has('nope'); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "1, 2|text/plain|true|false", "94: Headers append/set/get/has combine duplicates and ignore case");
+        == "1, 2|text/plain|true|false", "97: Headers append/set/get/has combine duplicates and ignore case");
     Check(await T2("(async () => { var h1 = new Headers([['a','1'],['b','2']]); var h2 = new Headers({c:'3'}); var h3 = new Headers(h1); var out = h1.get('a') + h2.get('c') + h3.get('b'); try { new Headers([['bad name','x']]); out += 'NO-THROW'; } catch (e) { out += e.name; } try { new Headers(null); out += 'NO-THROW2'; } catch (e) { out += e.name; } try { new Headers('str'); out += 'NO-THROW3'; } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "132TypeErrorTypeErrorTypeError", "94: Headers inits (sequence, record, copy) and invalid inits throw");
+        == "132TypeErrorTypeErrorTypeError", "97: Headers inits (sequence, record, copy) and invalid inits throw");
     Check(await T2("(async () => { var h = new Headers({b:'2', a:'1'}); var keys = []; for (const k of h.keys()) keys.push(k); var vals = [...h.values()]; var pairs = []; h.forEach((v, k) => pairs.push(k + '=' + v)); var ent = h.entries().next(); var spread = [...h].map(p => p.join('=')); window.__t2 = keys.join(',') + '|' + vals.join(',') + '|' + pairs.join(';') + '|' + ent.value.join(':') + '|' + ent.done + '|' + spread.join(','); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "a,b|1,2|a=1;b=2|a:1|false|a=1,b=2", "94: Headers iteration is sorted across keys/values/entries/forEach/for-of");
+        == "a,b|1,2|a=1;b=2|a:1|false|a=1,b=2", "97: Headers iteration is sorted across keys/values/entries/forEach/for-of");
     Check(await T2("(async () => { var h = new Headers({Cookie:'c=1'}); var r = new Response('x'); window.__t2 = h.get('cookie') + '|' + r.headers.getSetCookie().length; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "c=1|0", "94: standalone Headers carry no guard; getSetCookie reads set-cookie values");
+        == "c=1|0", "97: standalone Headers carry no guard; getSetCookie reads set-cookie values");
     Check(await T2("(async () => { var r = new Request('/data', {method:'POST', headers:{'X-T':'1'}, body:'hi', mode:'same-origin', credentials:'omit', redirect:'manual', cache:'no-store'}); window.__t2 = r.method + '|' + r.url.endsWith('/data') + '|' + r.headers.get('x-t') + '|' + r.headers.get('content-type') + '|' + r.mode + '|' + r.credentials + '|' + r.redirect + '|' + r.cache + '|' + (r.headers === r.headers) + '|' + r.bodyUsed; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "POST|true|1|text/plain;charset=UTF-8|same-origin|omit|manual|no-store|true|false", "94: Request construction exposes members and defaults the body content type");
+        == "POST|true|1|text/plain;charset=UTF-8|same-origin|omit|manual|no-store|true|false", "97: Request construction exposes members and defaults the body content type");
     Check(await T2("(async () => { var out = ''; try { new Request('/x', {method:'CONNECT'}); } catch (e) { out += e.name; } try { new Request('/x', {body:'b'}); } catch (e) { out += e.name; } try { new Request('http://'); } catch (e) { out += e.name; } try { new Request(); } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "TypeErrorTypeErrorTypeErrorTypeError", "94: Request rejects forbidden methods, GET/HEAD bodies, bad URLs and missing input");
+        == "TypeErrorTypeErrorTypeErrorTypeError", "97: Request rejects forbidden methods, GET/HEAD bodies, bad URLs and missing input");
     Check(await T2("(async () => { var r = new Request('/x', {method:'POST', headers:{'Cookie':'c=1', 'X-Ok':'1'}, body:'b'}); var c = r.clone(); window.__t2 = r.headers.get('cookie') + '|' + r.headers.get('x-ok') + '|' + c.headers.get('x-ok') + '|' + (c === r); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "null|1|1|false", "94: Request drops forbidden headers and clones independently");
+        == "null|1|1|false", "97: Request drops forbidden headers and clones independently");
     Check(await T2("(async () => { var t = await (await fetch(new Request('/data', {method:'POST', headers:{'X-T':'abc'}, body:'payload'}))).text(); window.__t2 = t; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "t2-data", "94: fetch(Request) sends its method, headers and body");
+        == "t2-data", "97: fetch(Request) sends its method, headers and body");
     {
         var post = t2.Requests.Where(r => r.Path == "/data" && r.Method == "POST").ToList();
         Check(post.Count == 1 && post[0].Headers.TryGetValue("X-T", out var xt) && xt == "abc"
             && System.Text.Encoding.UTF8.GetString(post[0].Body ?? []) == "payload",
-            "94: the Request-driven POST carried the author header and the string body");
+            "97: the Request-driven POST carried the author header and the string body");
     }
     Check(await T2("(async () => { var base = new Request('/data', {method:'POST', body:'a'}); var r = await fetch(base, {method:'PUT', body:'b'}); window.__t2 = await r.text(); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "t2-data", "94: fetch(Request, init) lets init override method and body");
+        == "t2-data", "97: fetch(Request, init) lets init override method and body");
     {
         var put = t2.Requests.Where(r => r.Path == "/data" && r.Method == "PUT").ToList();
         Check(put.Count == 1 && System.Text.Encoding.UTF8.GetString(put[0].Body ?? []) == "b",
-            "94: the override PUT carried the replacement body");
+            "97: the override PUT carried the replacement body");
     }
     Check(await T2("(async () => { var h = new Headers([['X-Z','9']]); var r = await fetch('/data', {headers: h}); window.__t2 = await r.text(); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "t2-data", "94: fetch accepts a Headers instance as init headers");
+        == "t2-data", "97: fetch accepts a Headers instance as init headers");
     {
         var hz = t2.Requests.Where(r => r.Path == "/data" && r.Method == "GET" && r.Headers.TryGetValue("X-Z", out var v) && v == "9").ToList();
-        Check(hz.Count == 1, "94: the Headers-instance author header reached the server");
+        Check(hz.Count == 1, "97: the Headers-instance author header reached the server");
     }
     Check(await T2("(async () => { var r = await fetch('/data'); window.__t2 = r.status + '|' + r.statusText + '|' + r.ok + '|' + r.url.endsWith('/data') + '|' + r.type + '|' + r.redirected + '|' + (r.headers === r.headers) + '|' + r.bodyUsed + '|' + r.headers.get('x-multi'); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "200|X|true|true|basic|false|true|false|null", "94: network Response exposes status, reason, ok, url, type and headers identity");
+        == "200|X|true|true|basic|false|true|false|null", "97: network Response exposes status, reason, ok, url, type and headers identity");
     Check(await T2("(async () => { var r = await fetch('/multi'); window.__t2 = r.headers.get('x-multi') + '|' + JSON.stringify(r.headers.getSetCookie()); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "1, 2|[]", "94: duplicate response headers combine; getSetCookie reads empty");
+        == "1, 2|[]", "97: duplicate response headers combine; getSetCookie reads empty");
     Check(await T2("(async () => { var r = await fetch('/redir2'); window.__t2 = (await r.text()) + '|' + r.redirected + '|' + r.url.endsWith('/data'); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "t2-data|true|true", "94: redirect follow resolves the chain and marks redirected");
+        == "t2-data|true|true", "97: redirect follow resolves the chain and marks redirected");
     Check(await T2("(async () => { var e1 = ''; try { await fetch('/redir-same', {redirect:'error'}); e1 = 'resolved'; } catch (e) { e1 = e.name; } var r = await fetch('/redir-same', {redirect:'manual'}); window.__t2 = e1 + '|' + r.status + '|' + r.type + '|' + r.redirected + '|' + r.headers.entries().next().done; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "TypeError|0|opaqueredirect|true|true", "94: redirect error rejects; manual answers opaqueredirect");
+        == "TypeError|0|opaqueredirect|true|true", "97: redirect error rejects; manual answers opaqueredirect");
     Check(await T2("(async () => { var t = await (await fetch('/data')).arrayBuffer().then(b => b.byteLength); var b2 = await (await fetch('/data')).blob().then(b => b.size + '|' + b.type); var f = await (await fetch('/form')).formData(); var j = await (await fetch('/json')).json(); var bad = ''; try { await (await fetch('/badjson')).json(); } catch (e) { bad = e.name; } window.__t2 = t + '|' + b2 + '|' + f.get('b') + '|' + j.v + '|' + bad; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "7|7|text/plain|two words|7|SyntaxError", "94: arrayBuffer/blob/formData/json helpers decode the body");
+        == "7|7|text/plain|two words|7|SyntaxError", "97: arrayBuffer/blob/formData/json helpers decode the body");
     Check(await T2("(async () => { var r = await fetch('/data'); var c = r.clone(); var t1 = await r.text(); var t2b = await c.text(); var used = ''; try { await r.text(); } catch (e) { used = e.name; } window.__t2 = t1 + '|' + t2b + '|' + r.bodyUsed + '|' + used; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "t2-data|t2-data|true|TypeError", "94: clone reads independently; a consumed body rejects");
+        == "t2-data|t2-data|true|TypeError", "97: clone reads independently; a consumed body rejects");
     Check(await T2("(async () => { var r = new Response('hi', {status: 201, statusText: 'Created', headers: {'X-R':'1'}}); var e = Response.error(); var rd = Response.redirect('http://127.0.0.1:9/x'); var out = r.status + '|' + r.statusText + '|' + r.ok + '|' + r.headers.get('x-r') + '|' + r.type + '|' + r.url + '|' + e.type + '|' + e.status + '|' + rd.status + '|' + rd.headers.get('Location'); try { e.headers.append('a','b'); } catch (er) { out += '|' + er.name; } try { new Response('x', {status: 204}); } catch (er) { out += '|' + er.name; } try { new Response('x', {status: 99}); } catch (er) { out += '|' + er.name; } window.__t2 = out + '|' + (await r.text()); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "201|Created|true|1|default||error|0|302|http://127.0.0.1:9/x|TypeError|TypeError|RangeError|hi", "94: Response construction, error/redirect statics and guards");
+        == "201|Created|true|1|default||error|0|302|http://127.0.0.1:9/x|TypeError|TypeError|RangeError|hi", "97: Response construction, error/redirect statics and guards");
     Check(await T2("(async () => { var out = ''; try { await fetch('/data', {mode:'no-cors'}); } catch (e) { out += e.name; } try { await fetch('/data', {integrity:'sha256-x'}); } catch (e) { out += e.name; } try { await fetch('/data', {method:'POST', body:'b', duplex:'full'}); } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "TypeErrorTypeErrorTypeError", "94: unsupported members fail closed");
+        == "TypeErrorTypeErrorTypeError", "97: unsupported members fail closed");
     Check(await T2("(async () => { var x = new XMLHttpRequest(); var seq = []; x.onreadystatechange = () => seq.push('rs' + x.readyState); x.onloadstart = () => seq.push('loadstart'); x.onprogress = () => seq.push('progress'); x.onload = () => seq.push('load'); x.onloadend = () => { seq.push('loadend'); window.__t2 = seq.join(',') + '|' + x.status + '|' + x.statusText + '|' + x.responseText + '|' + x.responseURL.endsWith('/data') + '|' + x.getResponseHeader('Content-Type'); }; x.open('GET', '/data'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "rs1,loadstart,rs2,rs3,progress,rs4,load,loadend|200|OK|t2-data|true|text/plain", "94: XHR async GET walks readyState and fires the event order");
+        == "rs1,loadstart,rs2,rs3,progress,rs4,load,loadend|200|OK|t2-data|true|text/plain", "97: XHR async GET walks readyState and fires the event order");
     Check(await T2("(async () => { var x = new XMLHttpRequest(); var useq = []; x.upload.addEventListener('loadstart', () => useq.push('uls')); x.upload.addEventListener('progress', () => useq.push('up')); x.upload.onload = () => useq.push('ul'); x.upload.onloadend = () => useq.push('ule'); x.onloadend = () => { window.__t2 = useq.join(',') + '|' + x.status; }; x.open('POST', '/data'); x.setRequestHeader('X-Echo', 'yes'); x.setRequestHeader('Cookie', 'ignored=1'); x.send('payload!'); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "uls,up,ul,ule|200", "94: XHR POST fires upload events and ignores forbidden headers");
+        == "uls,up,ul,ule|200", "97: XHR POST fires upload events and ignores forbidden headers");
     {
         var xpost = t2.Requests.Where(r => r.Path == "/data" && r.Method == "POST" && r.Headers.TryGetValue("X-Echo", out var v) && v == "yes").ToList();
         Check(xpost.Count >= 1 && xpost.Any(r => System.Text.Encoding.UTF8.GetString(r.Body ?? []) == "payload!" && !r.Headers.ContainsKey("Cookie")),
-            "94: the XHR POST carried the header and body without the forbidden Cookie header");
+            "97: the XHR POST carried the header and body without the forbidden Cookie header");
     }
     Check(await T2("(async () => { var x = new XMLHttpRequest(); x.responseType = 'json'; x.onload = () => { window.__t2 = 'v' + x.response.v + '|' + x.status; }; x.open('GET', '/json'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "v7|200", "94: XHR json responseType parses");
+        == "v7|200", "97: XHR json responseType parses");
     Check(await T2("(async () => { var a = new XMLHttpRequest(); a.responseType = 'arraybuffer'; a.onload = () => { var b = new XMLHttpRequest(); b.responseType = 'blob'; b.onload = () => { var c = new XMLHttpRequest(); c.open('GET', '/data'); c.overrideMimeType('text/plain; charset=bogus-charset-xyz'); c.onload = () => { window.__t2 = a.response.byteLength + '|' + b.response.size + '|' + b.response.type + '|' + c.responseText; }; c.send(); }; b.open('GET', '/data'); b.send(); }; a.open('GET', '/data'); a.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "7|7|text/plain|t2-data", "94: XHR arraybuffer/blob responseTypes and overrideMimeType fallback");
+        == "7|7|text/plain|t2-data", "97: XHR arraybuffer/blob responseTypes and overrideMimeType fallback");
     Check(await T2("(async () => { var x = new XMLHttpRequest(); x.responseType = 'document'; x.onload = () => { window.__t2 = x.response + '|' + x.status; }; x.open('GET', '/data'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "null|200", "94: XHR document responseType has no parser behind it and reads null");
+        == "null|200", "97: XHR document responseType has no parser behind it and reads null");
     Check(await T2("(async () => { var x = new XMLHttpRequest(); var seq = []; x.onabort = () => seq.push('abort'); x.onload = () => seq.push('load'); x.onloadend = () => { seq.push('loadend'); window.__t2 = seq.join(',') + '|' + x.status + '|' + x.readyState; }; x.open('GET', '/gate'); x.send(); x.abort(); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "abort,loadend|0|4", "94: XHR abort fires abort/loadend without load");
+        == "abort,loadend|0|4", "97: XHR abort fires abort/loadend without load");
     Check(await T2("(async () => { var x = new XMLHttpRequest(); x.timeout = 60; var seq = []; x.ontimeout = () => seq.push('timeout'); x.onload = () => seq.push('load'); x.onloadend = () => { seq.push('loadend'); window.__t2 = seq.join(',') + '|' + x.status; }; x.open('GET', '/gate'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "timeout,loadend|0", "94: XHR timeout fires timeout/loadend on a gated response");
+        == "timeout,loadend|0", "97: XHR timeout fires timeout/loadend on a gated response");
     t2.ReleaseGate();
     for (int i = 0; i < 40; i++) { t2View.PumpScriptTasks(); await Task.Delay(25); }
     Check(await T2("(async () => { var out = ''; try { var x = new XMLHttpRequest(); x.open('GET', '/data', false); } catch (e) { out += e.name; } try { var y = new XMLHttpRequest(); y.open('TRACE', '/data'); } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "InvalidAccessErrorSecurityError", "94: XHR refuses sync open and forbidden methods");
+        == "InvalidAccessErrorSecurityError", "97: XHR refuses sync open and forbidden methods");
     Console.WriteLine("Browser tier-2 fetch/XHR checks passed");
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - tier-2 fetch/XHR checks not run");
-// ---- 95. webappapis timers and primitives (Tier-2 slice): the nesting
+// ---- 98. webappapis timers and primitives (Tier-2 slice; was section 95 on the integration branch): the nesting
 // clamp at the scheduler level, on an injected clock. Timer nesting
 // follows the HTML timeout initialization steps: a timer scheduled
 // from a timer callback nests one deeper, anything else nests at 0,
@@ -4756,21 +4756,21 @@ else Console.WriteLine("skip: lexbor or JSC unavailable - tier-2 fetch/XHR check
     arm(0);
     while (nestSched.RunDue(100, () => { }) > 0) { }
     Check(nestOrder.SequenceEqual([0, 1, 2, 3, 4, 5]) && nestSched.PendingCount == 1,
-        "95: nesting past level 5 clamps — levels 0-5 fire at once, level 6 stays pending");
+        "98: nesting past level 5 clamps — levels 0-5 fire at once, level 6 stays pending");
     nestClock.Advance(TimeSpan.FromMilliseconds(3));
     while (nestSched.RunDue(100, () => { }) > 0) { }
-    Check(nestOrder.Count == 6, "95: the clamped level-6 timer waits the full 4 ms");
+    Check(nestOrder.Count == 6, "98: the clamped level-6 timer waits the full 4 ms");
     nestClock.Advance(TimeSpan.FromMilliseconds(1));
     while (nestSched.RunDue(100, () => { }) > 0) { }
     Check(nestOrder.SequenceEqual([0, 1, 2, 3, 4, 5, 6]) && nestSched.PendingCount == 1,
-        "95: level 6 fires at its clamp and arms level 7");
+        "98: level 6 fires at its clamp and arms level 7");
     nestClock.Advance(TimeSpan.FromMilliseconds(3));
     while (nestSched.RunDue(100, () => { }) > 0) { }
-    Check(nestOrder.Count == 7, "95: level 7 waits its own 4 ms clamp");
+    Check(nestOrder.Count == 7, "98: level 7 waits its own 4 ms clamp");
     nestClock.Advance(TimeSpan.FromMilliseconds(1));
     while (nestSched.RunDue(100, () => { }) > 0) { }
     Check(nestOrder.SequenceEqual([0, 1, 2, 3, 4, 5, 6, 7]) && nestSched.PendingCount == 0,
-        "95: level 7 fires at its clamp; the chain drains");
+        "98: level 7 fires at its clamp; the chain drains");
 
     // An interval armed past the nesting limit re-arms on the clamp.
     var gapClock = new ManualClock();
@@ -4786,20 +4786,20 @@ else Console.WriteLine("skip: lexbor or JSC unavailable - tier-2 fetch/XHR check
     while (gapSched.RunDue(100, () => { }) > 0) { }
     gapClock.Advance(TimeSpan.FromMilliseconds(4));
     while (gapSched.RunDue(100, () => { }) > 0) { }
-    Check(gapFires.Count == 0, "95: an interval armed past the nesting limit waits the clamp for its first firing");
+    Check(gapFires.Count == 0, "98: an interval armed past the nesting limit waits the clamp for its first firing");
     gapClock.Advance(TimeSpan.FromMilliseconds(3));
     while (gapSched.RunDue(100, () => { }) > 0) { }
-    Check(gapFires.Count == 0, "95: the nested interval does not fire before the clamp elapses");
+    Check(gapFires.Count == 0, "98: the nested interval does not fire before the clamp elapses");
     gapClock.Advance(TimeSpan.FromMilliseconds(1));
     while (gapSched.RunDue(100, () => { }) > 0) { }
-    Check(gapFires.SequenceEqual([8]), "95: the nested interval fires on the clamp");
+    Check(gapFires.SequenceEqual([8]), "98: the nested interval fires on the clamp");
     gapClock.Advance(TimeSpan.FromMilliseconds(4));
     while (gapSched.RunDue(100, () => { }) > 0) { }
-    Check(gapFires.SequenceEqual([8, 12]), "95: the nested interval keeps the clamped spacing");
+    Check(gapFires.SequenceEqual([8, 12]), "98: the nested interval keeps the clamped spacing");
     Console.WriteLine("Browser timer-nesting checks passed");
 }
 
-// ---- 94b. The same slice at the JS level (needs the real engine):
+// ---- 98 (continued). The same slice at the JS level (needs the real engine):
 // handles, cancellation after promotion, argument and delay rules,
 // queueMicrotask conformance, base64 validation, structuredClone.
 if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
@@ -4812,88 +4812,88 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     string WProbe(string expr) => WEv($"(function(){{ try {{ var r = ({expr}); return (r === undefined) ? 'undef' : String(r); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
 
     wapiView.Evaluate("window.__h = [setTimeout(() => {}, 0), setInterval(() => {}, 1000), setTimeout(() => {}, 0)];");
-    Check(WB("window.__h.every(h => Number.isInteger(h) && h > 0)"), "95: timer handles are positive integers");
-    Check(WB("new Set(window.__h).size === 3"), "95: live timer handles are distinct");
+    Check(WB("window.__h.every(h => Number.isInteger(h) && h > 0)"), "98: timer handles are positive integers");
+    Check(WB("new Set(window.__h).size === 3"), "98: live timer handles are distinct");
     wapiView.Evaluate("window.__h.forEach(h => { clearTimeout(h); clearInterval(h); });");
 
     wapiView.Evaluate("window.__c = []; setTimeout(() => { clearTimeout(window.__v); clearInterval(window.__iv); }, 0); window.__v = setTimeout(() => window.__c.push('victim'), 0); window.__iv = setInterval(() => window.__c.push('ivictim'), 0);");
     wapiView.PumpScriptTasks();
     wapiView.PumpScriptTasks();
-    Check((double?)wapiView.Evaluate("window.__c.length") == 0, "95: a timer cancelled by an earlier task in the same pump never fires");
+    Check((double?)wapiView.Evaluate("window.__c.length") == 0, "98: a timer cancelled by an earlier task in the same pump never fires");
     wapiView.Evaluate("window.__x = 0; var xa = setTimeout(() => window.__x++, 0); clearInterval(xa); var xb = setInterval(() => window.__x++, 0); clearTimeout(xb);");
     wapiView.PumpScriptTasks();
-    Check((double?)wapiView.Evaluate("window.__x") == 0, "95: clearTimeout and clearInterval cancel each other's timers");
+    Check((double?)wapiView.Evaluate("window.__x") == 0, "98: clearTimeout and clearInterval cancel each other's timers");
 
     wapiView.Evaluate("window.__a = null; setTimeout(function(){ window.__a = Array.prototype.join.call(arguments, '|'); }, 0, 1, 'two', null);");
     wapiView.PumpScriptTasks();
-    Check(WEv("window.__a") == "1|two|", "95: extra timer arguments are forwarded to the callback");
+    Check(WEv("window.__a") == "1|two|", "98: extra timer arguments are forwarded to the callback");
     wapiView.Evaluate("window.__d = []; setTimeout(() => window.__d.push('neg'), -100); setTimeout(() => window.__d.push('missing')); setTimeout(() => window.__d.push('wrapped'), Math.pow(2, 32));");
     wapiView.PumpScriptTasks();
-    Check(WEv("window.__d.join(',')") == "neg,missing,wrapped", "95: negative, missing and 2^32 delays all fire as 0 ms");
+    Check(WEv("window.__d.join(',')") == "neg,missing,wrapped", "98: negative, missing and 2^32 delays all fire as 0 ms");
 
     wapiView.Evaluate("window.__m = 'pending'; queueMicrotask(() => { setTimeout(() => { window.__m = 'fired'; }, 0); });");
-    Check(WEv("window.__m") == "pending", "95: a timer scheduled from a microtask waits for the pump");
+    Check(WEv("window.__m") == "pending", "98: a timer scheduled from a microtask waits for the pump");
     wapiView.PumpScriptTasks();
-    Check(WEv("window.__m") == "fired", "95: the microtask-scheduled timer fires on the pump");
+    Check(WEv("window.__m") == "fired", "98: the microtask-scheduled timer fires on the pump");
 
     wapiView.Evaluate("window.__qm = []; [undefined, null, 0, {}, 'x'].forEach(v => { try { queueMicrotask(v); window.__qm.push('no-throw'); } catch (e) { window.__qm.push(e.name); } }); try { queueMicrotask(); } catch (e) { window.__qm.push(e.name); }");
-    Check(WEv("window.__qm.join(',')") == "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError", "95: queueMicrotask throws TypeError for non-functions");
-    Check(WB("(function(){ try { queueMicrotask({}); return false; } catch (e) { return e instanceof TypeError; } })()"), "95: the queueMicrotask TypeError is a genuine TypeError");
+    Check(WEv("window.__qm.join(',')") == "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError", "98: queueMicrotask throws TypeError for non-functions");
+    Check(WB("(function(){ try { queueMicrotask({}); return false; } catch (e) { return e instanceof TypeError; } })()"), "98: the queueMicrotask TypeError is a genuine TypeError");
     wapiView.Evaluate("window.__argc = -1; queueMicrotask(function(){ window.__argc = arguments.length; });");
-    Check((double?)wapiView.Evaluate("window.__argc") == 0, "95: queueMicrotask calls back with no arguments");
-    Check(WB("queueMicrotask.length === 1 && queueMicrotask.name === 'queueMicrotask'"), "95: queueMicrotask has the Web IDL length and name");
+    Check((double?)wapiView.Evaluate("window.__argc") == 0, "98: queueMicrotask calls back with no arguments");
+    Check(WB("queueMicrotask.length === 1 && queueMicrotask.name === 'queueMicrotask'"), "98: queueMicrotask has the Web IDL length and name");
 
-    Check(WProbe("atob('ab')") == "i", "95: atob decodes an unpadded 2-char input");
-    Check(WB("atob('abc').length === 2"), "95: atob supplies missing padding for a 3-char input");
-    Check(WProbe("atob('aGVsbG8')") == "hello", "95: atob supplies missing padding");
-    Check(WProbe("atob('\\taGVsbG8=\\n')") == "hello", "95: atob strips ASCII whitespace");
-    Check(WProbe("atob('abcde')") == "ERR:InvalidCharacterError", "95: atob rejects a length that leaves remainder 1");
-    Check(WProbe("atob('ab=c')") == "ERR:InvalidCharacterError", "95: atob rejects interior padding");
-    Check(WProbe("atob('ab===')") == "ERR:InvalidCharacterError", "95: atob rejects over-padding");
-    Check(WProbe("btoa('\\u00FF')") == "/w==", "95: btoa encodes code point 255");
-    Check(WProbe("btoa()") == "ERR:TypeError", "95: btoa without an argument is a TypeError");
-    Check(WProbe("atob()") == "ERR:TypeError", "95: atob without an argument is a TypeError");
+    Check(WProbe("atob('ab')") == "i", "98: atob decodes an unpadded 2-char input");
+    Check(WB("atob('abc').length === 2"), "98: atob supplies missing padding for a 3-char input");
+    Check(WProbe("atob('aGVsbG8')") == "hello", "98: atob supplies missing padding");
+    Check(WProbe("atob('\\taGVsbG8=\\n')") == "hello", "98: atob strips ASCII whitespace");
+    Check(WProbe("atob('abcde')") == "ERR:InvalidCharacterError", "98: atob rejects a length that leaves remainder 1");
+    Check(WProbe("atob('ab=c')") == "ERR:InvalidCharacterError", "98: atob rejects interior padding");
+    Check(WProbe("atob('ab===')") == "ERR:InvalidCharacterError", "98: atob rejects over-padding");
+    Check(WProbe("btoa('\\u00FF')") == "/w==", "98: btoa encodes code point 255");
+    Check(WProbe("btoa()") == "ERR:TypeError", "98: btoa without an argument is a TypeError");
+    Check(WProbe("atob()") == "ERR:TypeError", "98: atob without an argument is a TypeError");
 
-    Check(WB("typeof structuredClone === 'function' && structuredClone.length === 1 && structuredClone.name === 'structuredClone'"), "95: structuredClone is installed with the Web IDL shape");
-    Check(WB("structuredClone(5) === 5 && structuredClone('x') === 'x' && structuredClone(null) === null && structuredClone(undefined) === undefined && structuredClone(true) === true"), "95: structuredClone passes primitives through");
-    Check(WB("typeof structuredClone(10n) === 'bigint' && structuredClone(10n) === 10n"), "95: structuredClone passes BigInt through");
-    Check(WB("Number.isNaN(structuredClone(NaN)) && 1 / structuredClone(-0) === -Infinity"), "95: structuredClone keeps NaN and negative zero");
-    Check(WB("(function(){ var o = { a: [1, { b: 2 }] }; var c = structuredClone(o); c.a[1].b = 99; return o.a[1].b === 2 && c.a[1].b === 99; })()"), "95: structuredClone deep-clones plain objects");
-    Check(WB("(function(){ var o = {}; o.self = o; var c = structuredClone(o); return c.self === c && c !== o; })()"), "95: structuredClone preserves cycles by identity");
-    Check(WB("(function(){ var s = {}; var c = structuredClone([s, s]); return c[0] === c[1] && c[0] !== s; })()"), "95: structuredClone preserves shared references");
-    Check(WB("(function(){ var c = structuredClone(new Array(3)); return c.length === 3 && !(0 in c); })()"), "95: structuredClone keeps array holes");
-    Check(WB("(function(){ var d = structuredClone(new Date(0)); return d instanceof Date && d.getTime() === 0; })()"), "95: structuredClone clones Dates");
-    Check(WB("(function(){ var r = new RegExp('ab+', 'gi'); r.lastIndex = 5; var c = structuredClone(r); return c instanceof RegExp && c.source === 'ab+' && c.global && c.ignoreCase && c.flags === 'gi' && c.lastIndex === 0; })()"), "95: structuredClone clones RegExps and resets lastIndex");
-    Check(WB("(function(){ var k = { x: 1 }; var m = structuredClone(new Map([[k, 'v']])); var e = Array.from(m.entries())[0]; return e[1] === 'v' && e[0].x === 1 && e[0] !== k; })()"), "95: structuredClone clones Map keys and values");
-    Check(WB("(function(){ var s = { x: 1 }; var c = structuredClone(new Set([s])); var v = Array.from(c)[0]; return v.x === 1 && v !== s; })()"), "95: structuredClone clones Set values");
-    Check(WB("(function(){ var b = new Uint8Array([1,2,3]).buffer; var c = structuredClone(b); return c instanceof ArrayBuffer && c.byteLength === 3 && new Uint8Array(c)[2] === 3 && c !== b; })()"), "95: structuredClone copies ArrayBuffers");
-    Check(WB("(function(){ var v = new Uint16Array([10,20,30,40]).subarray(1,3); var c = structuredClone(v); return c instanceof Uint16Array && c.length === 2 && c[0] === 20 && c[1] === 30 && c.byteOffset === 2 && c.buffer !== v.buffer; })()"), "95: structuredClone copies views with offset and length");
-    Check(WB("(function(){ var d = new DataView(new Uint8Array([7]).buffer); var c = structuredClone(d); return c instanceof DataView && c.getUint8(0) === 7 && c.buffer !== d.buffer; })()"), "95: structuredClone copies DataViews");
-    Check(WB("(function(){ var n = structuredClone(new Number(5)); return (n instanceof Number) && Number(n) === 5; })()"), "95: structuredClone keeps boxed primitives");
-    Check(WB("(function(){ var e = structuredClone(new TypeError('boom')); return e instanceof TypeError && e.constructor === TypeError && e.message === 'boom'; })()"), "95: structuredClone keeps the Error constructor and message");
-    Check(WB("(function(){ var e = new Error('x'); e.foo = 1; return structuredClone(e).foo === undefined; })()"), "95: structuredClone drops Error custom properties");
-    Check(WB("structuredClone(new Error('x', { cause: 7 })).cause === 7"), "95: structuredClone keeps the Error cause");
-    Check(WB("Object.getPrototypeOf(structuredClone(Object.create(null))) === null"), "95: structuredClone keeps null prototypes");
-    Check(WB("(function(){ var s = Symbol('k'); var o = {}; o[s] = 5; return structuredClone(o)[s] === 5; })()"), "95: structuredClone copies enumerable symbol keys");
-    Check(WB("(function(){ var o = {}; Object.defineProperty(o, 'h', { value: 1 }); return !('h' in structuredClone(o)); })()"), "95: structuredClone drops non-enumerable properties");
-    Check(WB("(function(){ function F() {} F.prototype.p = 1; return !('p' in structuredClone(new F())); })()"), "95: structuredClone drops prototypes");
-    Check(WProbe("structuredClone(function(){})") == "ERR:DataCloneError", "95: structuredClone rejects functions");
-    Check(WProbe("structuredClone(Symbol('s'))") == "ERR:DataCloneError", "95: structuredClone rejects symbols");
-    Check(WProbe("structuredClone(Promise.resolve())") == "ERR:DataCloneError", "95: structuredClone rejects promises");
-    Check(WProbe("structuredClone(new WeakMap())") == "ERR:DataCloneError", "95: structuredClone rejects WeakMaps");
-    Check(WProbe("structuredClone(document.body)") == "ERR:DataCloneError", "95: structuredClone rejects DOM nodes");
-    Check(WProbe("structuredClone({ el: document.body })") == "ERR:DataCloneError", "95: structuredClone rejects nested host objects instead of copying them silently");
-    Check(WProbe("structuredClone({}, { transfer: [new ArrayBuffer(1)] })") == "ERR:DataCloneError", "95: structuredClone rejects transfer lists");
-    Check(WProbe("structuredClone({}, 5)") == "ERR:TypeError", "95: structuredClone rejects a non-object options value");
-    Check(WB("(function(){ var b = new Blob(['hello'], { type: 'text/plain' }); var c = structuredClone(b); return c.size === 5 && c.type === 'text/plain' && c !== b; })()"), "95: structuredClone copies Blobs");
-    Check(WB("structuredClone({ b: new Blob(['x']) }).b.size === 1"), "95: structuredClone copies nested Blobs");
+    Check(WB("typeof structuredClone === 'function' && structuredClone.length === 1 && structuredClone.name === 'structuredClone'"), "98: structuredClone is installed with the Web IDL shape");
+    Check(WB("structuredClone(5) === 5 && structuredClone('x') === 'x' && structuredClone(null) === null && structuredClone(undefined) === undefined && structuredClone(true) === true"), "98: structuredClone passes primitives through");
+    Check(WB("typeof structuredClone(10n) === 'bigint' && structuredClone(10n) === 10n"), "98: structuredClone passes BigInt through");
+    Check(WB("Number.isNaN(structuredClone(NaN)) && 1 / structuredClone(-0) === -Infinity"), "98: structuredClone keeps NaN and negative zero");
+    Check(WB("(function(){ var o = { a: [1, { b: 2 }] }; var c = structuredClone(o); c.a[1].b = 99; return o.a[1].b === 2 && c.a[1].b === 99; })()"), "98: structuredClone deep-clones plain objects");
+    Check(WB("(function(){ var o = {}; o.self = o; var c = structuredClone(o); return c.self === c && c !== o; })()"), "98: structuredClone preserves cycles by identity");
+    Check(WB("(function(){ var s = {}; var c = structuredClone([s, s]); return c[0] === c[1] && c[0] !== s; })()"), "98: structuredClone preserves shared references");
+    Check(WB("(function(){ var c = structuredClone(new Array(3)); return c.length === 3 && !(0 in c); })()"), "98: structuredClone keeps array holes");
+    Check(WB("(function(){ var d = structuredClone(new Date(0)); return d instanceof Date && d.getTime() === 0; })()"), "98: structuredClone clones Dates");
+    Check(WB("(function(){ var r = new RegExp('ab+', 'gi'); r.lastIndex = 5; var c = structuredClone(r); return c instanceof RegExp && c.source === 'ab+' && c.global && c.ignoreCase && c.flags === 'gi' && c.lastIndex === 0; })()"), "98: structuredClone clones RegExps and resets lastIndex");
+    Check(WB("(function(){ var k = { x: 1 }; var m = structuredClone(new Map([[k, 'v']])); var e = Array.from(m.entries())[0]; return e[1] === 'v' && e[0].x === 1 && e[0] !== k; })()"), "98: structuredClone clones Map keys and values");
+    Check(WB("(function(){ var s = { x: 1 }; var c = structuredClone(new Set([s])); var v = Array.from(c)[0]; return v.x === 1 && v !== s; })()"), "98: structuredClone clones Set values");
+    Check(WB("(function(){ var b = new Uint8Array([1,2,3]).buffer; var c = structuredClone(b); return c instanceof ArrayBuffer && c.byteLength === 3 && new Uint8Array(c)[2] === 3 && c !== b; })()"), "98: structuredClone copies ArrayBuffers");
+    Check(WB("(function(){ var v = new Uint16Array([10,20,30,40]).subarray(1,3); var c = structuredClone(v); return c instanceof Uint16Array && c.length === 2 && c[0] === 20 && c[1] === 30 && c.byteOffset === 2 && c.buffer !== v.buffer; })()"), "98: structuredClone copies views with offset and length");
+    Check(WB("(function(){ var d = new DataView(new Uint8Array([7]).buffer); var c = structuredClone(d); return c instanceof DataView && c.getUint8(0) === 7 && c.buffer !== d.buffer; })()"), "98: structuredClone copies DataViews");
+    Check(WB("(function(){ var n = structuredClone(new Number(5)); return (n instanceof Number) && Number(n) === 5; })()"), "98: structuredClone keeps boxed primitives");
+    Check(WB("(function(){ var e = structuredClone(new TypeError('boom')); return e instanceof TypeError && e.constructor === TypeError && e.message === 'boom'; })()"), "98: structuredClone keeps the Error constructor and message");
+    Check(WB("(function(){ var e = new Error('x'); e.foo = 1; return structuredClone(e).foo === undefined; })()"), "98: structuredClone drops Error custom properties");
+    Check(WB("structuredClone(new Error('x', { cause: 7 })).cause === 7"), "98: structuredClone keeps the Error cause");
+    Check(WB("Object.getPrototypeOf(structuredClone(Object.create(null))) === null"), "98: structuredClone keeps null prototypes");
+    Check(WB("(function(){ var s = Symbol('k'); var o = {}; o[s] = 5; return structuredClone(o)[s] === 5; })()"), "98: structuredClone copies enumerable symbol keys");
+    Check(WB("(function(){ var o = {}; Object.defineProperty(o, 'h', { value: 1 }); return !('h' in structuredClone(o)); })()"), "98: structuredClone drops non-enumerable properties");
+    Check(WB("(function(){ function F() {} F.prototype.p = 1; return !('p' in structuredClone(new F())); })()"), "98: structuredClone drops prototypes");
+    Check(WProbe("structuredClone(function(){})") == "ERR:DataCloneError", "98: structuredClone rejects functions");
+    Check(WProbe("structuredClone(Symbol('s'))") == "ERR:DataCloneError", "98: structuredClone rejects symbols");
+    Check(WProbe("structuredClone(Promise.resolve())") == "ERR:DataCloneError", "98: structuredClone rejects promises");
+    Check(WProbe("structuredClone(new WeakMap())") == "ERR:DataCloneError", "98: structuredClone rejects WeakMaps");
+    Check(WProbe("structuredClone(document.body)") == "ERR:DataCloneError", "98: structuredClone rejects DOM nodes");
+    Check(WProbe("structuredClone({ el: document.body })") == "ERR:DataCloneError", "98: structuredClone rejects nested host objects instead of copying them silently");
+    Check(WProbe("structuredClone({}, { transfer: [new ArrayBuffer(1)] })") == "ERR:DataCloneError", "98: structuredClone rejects transfer lists");
+    Check(WProbe("structuredClone({}, 5)") == "ERR:TypeError", "98: structuredClone rejects a non-object options value");
+    Check(WB("(function(){ var b = new Blob(['hello'], { type: 'text/plain' }); var c = structuredClone(b); return c.size === 5 && c.type === 'text/plain' && c !== b; })()"), "98: structuredClone copies Blobs");
+    Check(WB("structuredClone({ b: new Blob(['x']) }).b.size === 1"), "98: structuredClone copies nested Blobs");
     wapiView.Evaluate("window.__bt = ''; structuredClone(new Blob(['nested'])).text().then(t => { window.__bt = t; });");
     for (var i = 0; i < 50 && WEv("window.__bt") == ""; i++) { wapiView.PumpScriptTasks(); await Task.Delay(10); }
-    Check(WEv("window.__bt") == "nested", "95: a cloned Blob keeps its bytes");
+    Check(WEv("window.__bt") == "nested", "98: a cloned Blob keeps its bytes");
     wapiView.Dispose();
     Console.WriteLine("Browser webappapis checks passed");
 }
-else Console.WriteLine("95: skipped (no Lexbor/JSC)");
+else Console.WriteLine("98: skipped (no Lexbor/JSC)");
 
 
 Console.WriteLine("Browser page-context checks passed");
@@ -4961,7 +4961,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(Array.IndexOf(mt94CEntries, "qm:c3") < Array.IndexOf(mt94CEntries, "qm-after-throw:c4"),
         "94: combined fixture keeps queueMicrotask FIFO (throwing callback before its successor)");
     Check(mt94LogC == "sync1-done,native-pre-ctor,native-pre-then,both-installed,sync3-done,direct-then:c2,qm:c3,qm-after-throw:c4,mo:c5,replaced:c6,async-inside:c7,patched-then:c1,async-result:c7,replaced-chain:c8:9,replaced-caught:c8:rp-boom",
-        "94: combined fixture delivers the exact pinned order (observed under A and FIFO-reasoned; Chrome trace is a compatibility-suite item)");
+        "94: combined fixture delivers the exact pinned order (Chrome reference trace obtained 2026-12-03: identical, entry for entry)");
     Check(await Mt94Errs("/c") == "", "94: combined fixture records no synchronous errors");
 
     // MutationObserver batching through the view: two mutations, one
@@ -5070,6 +5070,461 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("Browser native-microtask (Workstream A) checks passed");
 }
 else Console.WriteLine("94: skipped (no Lexbor/JSC/shimmed-JSC)");
+
+// 95: promise rejection reporting (Workstream B) — PromiseRejectionEvent,
+// unhandledrejection and rejectionhandled with the advisor's amended
+// design: the VM's realm callback (installed through the shim) does NOT
+// dispatch inside the microtask checkpoint; it posts a notification
+// task to the page scheduler, which rechecks handled state natively
+// (NCTJSCPromiseIsHandled — page-visible Promise methods are never
+// consulted) before dispatching. Already-reported promises are
+// tracked weakly (no JSValueProtect), so a reported
+// promise the page drops can still be collected; identity is a
+// bare-pointer candidate filter backed by an authoritative intrinsic
+// WeakSet (B corrections — a recycled address cannot match). A later
+// Handle for one schedules rejectionhandled as a subsequent task with
+// the tracker's own live promise/reason — except a handle attached
+// synchronously DURING the unhandledrejection dispatch, which under
+// the current HTML algorithm never registers the promise as
+// outstanding and produces no rejectionhandled (B corrections,
+// reversing the original pin). preventDefault suppresses the
+// default report without marking the promise handled. NCT's error
+// reporting has no cross-origin muting path (every realm here is a
+// page's own; script errors are reported through DispatchErrors
+// unmuted), so the muted-restrictions item has no separate surface
+// to preserve — notifications route through the same DispatchErrors
+// sink as every other page error.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // PAGE-PIPELINE case first, on purpose (B corrections): this case
+    // drives rejectionhandled through BrowserPageView — the real
+    // navigation/script/pump path — and it must run BEFORE anything
+    // in this process evaluates JavaScriptCoreEngine's
+    // RejectionReportingAvailable property. That property's Lazy is
+    // what registers the shim's process-global tracker callback;
+    // evaluating it here (as the bare-engine battery below used to do
+    // first) primes the registration and makes the pipeline case
+    // unable to detect that the engine itself never registered it —
+    // the exact defect this case now pins (real pages saw
+    // unhandledrejection but never rejectionhandled, because the
+    // Handle forward was never registered in a page process).
+    {
+        using var mt95View = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+        await mt95View.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "script:window.__pipe95 = []; window.addEventListener('unhandledrejection', function (e) { __pipe95.push('unhandled:' + e.reason.message); }); window.addEventListener('rejectionhandled', function (e) { __pipe95.push('handled:' + e.reason.message); }); window.__p95pipe = Promise.reject(new Error('pipe95')); setTimeout(function () { window.__p95pipe.catch(function () {}); __pipe95.push('attached'); }, 300);"));
+        await mt95View.RunScriptsAsync();
+        for (var i = 0; i < 60 && !((string?)mt95View.Evaluate("__pipe95.join(',')") ?? "").Split(',').Contains("handled:pipe95"); i++)
+        {
+            mt95View.PumpScriptTasks();
+            await Task.Delay(50);
+        }
+        Check(((string?)mt95View.Evaluate("__pipe95.join(',')") ?? "") == "unhandled:pipe95,attached,handled:pipe95",
+            "95: the full page pipeline delivers rejectionhandled after a timer-callback attach (saw: " + ((string?)mt95View.Evaluate("__pipe95.join(',')") ?? "") + ")");
+    }
+
+    var mt95Engine = new JavaScriptCoreEngine();
+    var mt95Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt95"), null).Document;
+    mt95Engine.BindDocument(mt95Doc);
+    string Mt95Ev(string script) => mt95Engine.Evaluate(script) as string ?? "";
+    void Mt95Pump() { for (var i = 0; i < 60; i++) if (mt95Engine.RunTasks(50) == 0) break; }
+
+    Check(JavaScriptCoreEngine.RejectionReportingAvailable, "95: the shim's promise-rejection registration is available");
+    Check(Mt95Ev("typeof PromiseRejectionEvent") == "function", "95: PromiseRejectionEvent is installed as a constructor function");
+    Check(Mt95Ev("typeof window.onunhandledrejection") == "object" && (mt95Engine.Evaluate("window.onunhandledrejection === null") as bool? ?? false),
+        "95: window.onunhandledrejection exists and starts null");
+
+    // Event interface: constructor, Event inheritance, init dict.
+    mt95Engine.Evaluate("window.__r95 = { tag: 'R95' }; window.__p95ctor = Promise.resolve(1); window.__ev95 = new PromiseRejectionEvent('unhandledrejection', { promise: window.__p95ctor, reason: window.__r95 });");
+    Check(Mt95Ev("__ev95.type") == "unhandledrejection", "95: a constructed event carries its type");
+    Check((mt95Engine.Evaluate("__ev95.promise === __p95ctor && __ev95.reason === __r95") as bool? ?? false),
+        "95: a constructed event preserves the exact promise and reason identity");
+    Check((mt95Engine.Evaluate("__ev95 instanceof PromiseRejectionEvent && __ev95 instanceof Event") as bool? ?? false),
+        "95: PromiseRejectionEvent instances are Events (prototype chain + instanceof)");
+    Check((mt95Engine.Evaluate("__ev95.bubbles === false && __ev95.cancelable === false") as bool? ?? false),
+        "95: a constructed event defaults bubbles/cancelable from the init dict");
+    mt95Engine.Evaluate("window.__ev95b = new PromiseRejectionEvent('x', { promise: window.__r95, reason: undefined, bubbles: true, cancelable: true });");
+    Check((mt95Engine.Evaluate("__ev95b.bubbles === true && __ev95b.cancelable === true && __ev95b.promise === __r95") as bool? ?? false),
+        "95: the promise member accepts any object — a non-Promise object is accepted and preserved by identity");
+    mt95Engine.Evaluate("window.__ev95c = new PromiseRejectionEvent('x', { promise: function () {}, reason: 1 });");
+    Check((mt95Engine.Evaluate("typeof __ev95c.promise === 'function'") as bool? ?? false),
+        "95: the promise member accepts a callable object");
+    foreach (var bad95 in new[] { "new PromiseRejectionEvent('x')", "new PromiseRejectionEvent('x', {})", "new PromiseRejectionEvent('x', { promise: Promise.resolve() })", "new PromiseRejectionEvent('x', { reason: 1 })", "new PromiseRejectionEvent('x', { promise: 0, reason: 1 })", "new PromiseRejectionEvent('x', { promise: 'p', reason: 1 })", "new PromiseRejectionEvent('x', { promise: true, reason: 1 })", "new PromiseRejectionEvent('x', { promise: null, reason: 1 })", "new PromiseRejectionEvent('x', { promise: undefined, reason: 1 })" })
+    {
+        var mt95Threw = false;
+        try { mt95Engine.Evaluate(bad95); }
+        catch (JavaScriptException ex) { mt95Threw = ex.Message.Contains("TypeError"); }
+        Check(mt95Threw, "95: " + bad95 + " throws a TypeError (required init members)");
+    }
+
+    // Global recording listeners for the timing/tracking battery.
+    mt95Engine.Evaluate("window.__all95 = []; window.__rh95 = []; window.addEventListener('unhandledrejection', function (e) { __all95.push(e.reason && e.reason.message ? e.reason.message : String(e.reason)); }); window.addEventListener('rejectionhandled', function (e) { __rh95.push(e.reason && e.reason.message ? e.reason.message : String(e.reason)); });");
+    string Mt95All() => Mt95Ev("__all95.join(',')");
+    string Mt95Rh() => Mt95Ev("__rh95.join(',')");
+    int Mt95Count(string hay, string needle) => hay.Split(',', StringSplitOptions.RemoveEmptyEntries).Count(e => e == needle);
+
+    // Unhandled dispatches exactly once, from the scheduler task —
+    // never inside the checkpoint that settled the rejection.
+    var mt95ErrBefore = mt95Engine.DispatchErrors.Count;
+    mt95Engine.Evaluate("window.__p95 = Promise.reject(new Error('boom95')); window.__got95 = null; window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'boom95') window.__got95 = e; });");
+    Check(Mt95Count(Mt95All(), "boom95") == 0, "95: no unhandledrejection fires before the notification task runs (not inside the checkpoint)");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "boom95") == 1, "95: an unhandled rejection dispatches unhandledrejection exactly once (saw: " + Mt95All() + ")");
+    Check((mt95Engine.Evaluate("__got95 !== null && __got95.promise === __p95 && __got95.reason.message === 'boom95' && __got95.type === 'unhandledrejection' && __got95.cancelable === true") as bool? ?? false),
+        "95: the dispatched event carries the original promise and reason identity");
+    Check(mt95Engine.DispatchErrors.Count == mt95ErrBefore + 1 && mt95Engine.DispatchErrors[mt95ErrBefore].Contains("boom95"),
+        "95: an unprevented event produces exactly one default report");
+    Mt95Pump();
+    mt95Engine.Evaluate("void 0;");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "boom95") == 1, "95: further checkpoints and pumps do not re-dispatch the same rejection");
+
+    // preventDefault suppresses the default report only.
+    mt95Engine.Evaluate("window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'pd95') e.preventDefault(); });");
+    mt95ErrBefore = mt95Engine.DispatchErrors.Count;
+    mt95Engine.Evaluate("Promise.reject(new Error('pd95'));");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "pd95") == 1 && mt95Engine.DispatchErrors.Count == mt95ErrBefore,
+        "95: preventDefault suppresses the default report while the event still dispatches");
+
+    // Synchronous handling and same-checkpoint handling stay silent.
+    mt95Engine.Evaluate("Promise.reject(new Error('sync95')).catch(function () {}); var __scp95 = Promise.reject(new Error('cp95')); Promise.resolve().then(function () { __scp95.catch(function () {}); });");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "sync95") == 0 && Mt95Count(Mt95All(), "cp95") == 0,
+        "95: handling synchronously or within the same checkpoint suppresses the event entirely");
+
+    // Handling between the checkpoint and the notification task
+    // suppresses: the task rechecks handled state natively.
+    mt95Engine.Evaluate("window.__bt95 = Promise.reject(new Error('bt95'));");
+    mt95Engine.Evaluate("__bt95.catch(function () {});");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "bt95") == 0, "95: handling before the notification task runs suppresses the event (task-time native recheck)");
+
+    // Late handling of a reported promise schedules rejectionhandled.
+    mt95Engine.Evaluate("window.__lh95 = Promise.reject(new Error('lh95')); window.__lhEv95 = null; window.addEventListener('rejectionhandled', function (e) { if (e.reason && e.reason.message === 'lh95') window.__lhEv95 = e; });");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "lh95") == 1 && Mt95Count(Mt95Rh(), "lh95") == 0, "95: the reported rejection has no rejectionhandled before it is handled");
+    mt95Engine.Evaluate("__lh95.catch(function () {});");
+    Check(Mt95Count(Mt95Rh(), "lh95") == 0, "95: rejectionhandled is a subsequent task, not synchronous at the attach");
+    Mt95Pump();
+    Check(Mt95Count(Mt95Rh(), "lh95") == 1 && (mt95Engine.Evaluate("__lhEv95 !== null && __lhEv95.promise === __lh95 && __lhEv95.reason.message === 'lh95'") as bool? ?? false),
+        "95: late handling dispatches rejectionhandled once, with the same promise and reason identity");
+
+    // Handling DURING the unhandledrejection dispatch produces NO
+    // rejectionhandled: under the current HTML algorithm the promise
+    // is never inserted into the outstanding list in that case
+    // (advisor timing correction, reversing the original B pin; of
+    // the four attach timings — before the checkpoint, before the
+    // notification task, during dispatch, after outstanding
+    // registration — only the last produces rejectionhandled).
+    mt95Engine.Evaluate("window.__hd95 = Promise.reject(new Error('hd95')); window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'hd95') window.__hd95.catch(function () {}); });");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "hd95") == 1 && Mt95Count(Mt95Rh(), "hd95") == 0,
+        "95: handling during the unhandledrejection dispatch produces no rejectionhandled (saw all: " + Mt95All() + ", rh: " + Mt95Rh() + ")");
+    Mt95Pump();
+    Check(Mt95Count(Mt95Rh(), "hd95") == 0,
+        "95: the during-dispatch handling stays silent on later pumps too (never registered outstanding)");
+
+    // Multiple handlers (two listeners + the handler property) each
+    // see the event exactly once; the property reads back and clears.
+    mt95Engine.Evaluate("window.__mh95 = [0, 0, 0]; window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'mh95') __mh95[0]++; }); window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'mh95') __mh95[1]++; }); window.onunhandledrejection = function (e) { if (e.reason && e.reason.message === 'mh95') __mh95[2]++; };");
+    Check((mt95Engine.Evaluate("typeof window.onunhandledrejection") as string ?? "") == "function", "95: the handler property reads back the assigned function");
+    mt95Engine.Evaluate("Promise.reject(new Error('mh95'));");
+    Mt95Pump();
+    Check(Mt95Ev("__mh95.join(',')") == "1,1,1", "95: two listeners and the handler property each receive the event exactly once (saw: " + Mt95Ev("__mh95.join(',')") + ")");
+    mt95Engine.Evaluate("window.onunhandledrejection = null;");
+    Check((mt95Engine.Evaluate("window.onunhandledrejection === null") as bool? ?? false), "95: clearing the handler property restores null");
+
+    // A rejection created inside a rejection listener is itself
+    // reported, exactly once.
+    mt95Engine.Evaluate("window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'first95') Promise.reject(new Error('second95')); }); Promise.reject(new Error('first95'));");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "first95") == 1 && Mt95Count(Mt95All(), "second95") == 1,
+        "95: a rejection created inside a rejection listener is reported exactly once (saw: " + Mt95All() + ")");
+
+    // Non-Error and object reasons keep their identity.
+    mt95Engine.Evaluate("window.__obj95 = { code: 95 }; window.__objEv95 = null; window.addEventListener('unhandledrejection', function (e) { if (e.reason === window.__obj95) window.__objEv95 = e; }); Promise.reject('str95'); Promise.reject(window.__obj95);");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "str95") == 1, "95: a string reason is reported");
+    Check((mt95Engine.Evaluate("__objEv95 !== null && __objEv95.reason === __obj95") as bool? ?? false),
+        "95: an object reason is delivered by identity, unconverted");
+
+    // Async-function and host-created promise rejections.
+    mt95Engine.Evaluate("async function af95() { throw new Error('af95'); } af95();");
+    mt95Engine.Evaluate("crypto.subtle.digest('bogus-alg-95', new Uint8Array(1));");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "af95") == 1, "95: an async function's rejection is reported (saw: " + Mt95All() + ")");
+    Check(mt95Engine.DispatchErrors.Any(e => e.Contains("Unhandled promise rejection") && e.Contains("bogus-alg-95")),
+        "95: a host-created promise's rejection (crypto.subtle.digest) is reported with its reason");
+
+    // Module promises are ordinary realm promises: a module that
+    // leaves a rejection unhandled is reported the same way.
+    if (JavaScriptCoreEngine.ModulesAvailable)
+    {
+        mt95Engine.SetModuleSources(new Dictionary<string, string> { ["https://mt95.test/m.js"] = "Promise.reject(new Error('mod95'));" });
+        await mt95Engine.EvaluateModuleEntryAsync("https://mt95.test/m.js", "https://mt95.test/");
+        Mt95Pump();
+        Check(Mt95Count(Mt95All(), "mod95") == 1, "95: a module-created unhandled rejection is reported (saw: " + Mt95All() + ")");
+    }
+
+    // Throwing listeners are recorded and stop nothing.
+    mt95Engine.Evaluate("window.__th95 = 0; window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'th95') throw new Error('listener-boom-95'); }); window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'th95') window.__th95++; });");
+    mt95ErrBefore = mt95Engine.DispatchErrors.Count;
+    mt95Engine.Evaluate("Promise.reject(new Error('th95'));");
+    Mt95Pump();
+    Check((double?)mt95Engine.Evaluate("__th95") == 1, "95: a throwing listener does not stop the remaining listeners");
+    Check(mt95Engine.DispatchErrors.Skip(mt95ErrBefore).Any(e => e.Contains("listener-boom-95")),
+        "95: a throwing listener's exception is recorded as a page error");
+    mt95Engine.Evaluate("Promise.reject(new Error('th95b')); queueMicrotask(function () { window.__thQm95 = 'ran'; });");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "th95b") == 1 && Mt95Ev("__thQm95") == "ran",
+        "95: reporting continues after a throwing listener and the microtask queue is unharmed");
+
+    // queueMicrotask exceptions stay ordinary exceptions (Workstream
+    // A's path), never rejection reports.
+    var mt95AllBefore = Mt95All();
+    mt95ErrBefore = mt95Engine.DispatchErrors.Count;
+    mt95Engine.Evaluate("queueMicrotask(function () { throw 'qm95'; });");
+    Mt95Pump();
+    Check(Mt95All() == mt95AllBefore && mt95Engine.DispatchErrors.Skip(mt95ErrBefore).Any(e => e == "qm95"),
+        "95: a queueMicrotask exception is an ordinary uncaught exception, not an unhandledrejection");
+
+    // GC pressure while a notification is pending: the temporarily
+    // rooted promise/reason survive churn and still dispatch.
+    mt95Engine.Evaluate("Promise.reject(new Error('gc95')); for (var i = 0; i < 30; i++) { var junk = []; for (var j = 0; j < 20000; j++) junk.push({ a: j, s: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' }); }");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "gc95") == 1, "95: a pending notification survives GC pressure and dispatches exactly once");
+
+    // Weak outstanding tracking: many reported promises are dropped
+    // by the page; the engine neither retains them indefinitely (the
+    // outstanding set holds no protected refs — structural) nor
+    // breaks: a kept promise still gets rejectionhandled afterwards
+    // and fresh rejections still report.
+    mt95Engine.Evaluate("window.__bulk95 = 0; window.addEventListener('unhandledrejection', function (e) { if (e.reason && typeof e.reason.message === 'string' && e.reason.message.indexOf('bulk95-') === 0) window.__bulk95++; }); for (var i = 0; i < 200; i++) Promise.reject(new Error('bulk95-' + i));");
+    Mt95Pump();
+    Check((double?)mt95Engine.Evaluate("__bulk95") == 200, "95: 200 dropped-after-report promises each dispatch exactly once (saw: " + Mt95Ev("__bulk95") + ")");
+    mt95Engine.Evaluate("for (var i = 0; i < 30; i++) { var junk = []; for (var j = 0; j < 20000; j++) junk.push({ a: j, s: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' }); } window.__keep95 = Promise.reject(new Error('keep95'));");
+    Mt95Pump();
+    mt95Engine.Evaluate("__keep95.catch(function () {});");
+    Mt95Pump();
+    Check(Mt95Count(Mt95Rh(), "keep95") == 1, "95: after bulk reports and GC churn, a kept promise's late handling still dispatches rejectionhandled");
+
+    // Identity isolation under address recycling (B corrections):
+    // a reported promise is dropped and collected under churn; many
+    // fresh promises are then created and handled BEFORE their own
+    // notification (never reported). If any of them lands on the
+    // dropped promise's recycled address, the bare-pointer candidate
+    // filter alone would claim a match — the authoritative WeakSet
+    // identity must suppress every spurious rejectionhandled. The
+    // assertion is deterministic: no rejectionhandled may ever carry
+    // the dropped promise's reason, whatever the allocator does.
+    mt95Engine.Evaluate("window.__addr95 = Promise.reject(new Error('addr95'));");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "addr95") == 1, "95: the soon-to-be-dropped promise is reported first");
+    mt95Engine.Evaluate("window.__addr95 = null; for (var r = 0; r < 40; r++) { var junk = []; for (var j = 0; j < 20000; j++) junk.push({ a: j, s: 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy' }); } for (var i = 0; i < 2000; i++) { Promise.reject(new Error('never-reported-95')).catch(function () {}); }");
+    Mt95Pump();
+    Check(Mt95Count(Mt95Rh(), "addr95") == 0 && Mt95Count(Mt95Rh(), "never-reported-95") == 0,
+        "95: no spurious rejectionhandled from recycled addresses or never-reported promises (rh: " + Mt95Rh() + ")");
+
+    // Cross-engine isolation: a rejection reports only in its realm.
+    var mt95Iso = new JavaScriptCoreEngine();
+    var mt95IsoDoc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt95-iso"), null).Document;
+    mt95Iso.BindDocument(mt95IsoDoc);
+    mt95Iso.Evaluate("window.__all95 = []; window.addEventListener('unhandledrejection', function (e) { __all95.push(String(e.reason && e.reason.message || e.reason)); });");
+    mt95Engine.Evaluate("Promise.reject(new Error('iso95'));");
+    Mt95Pump();
+    for (var i = 0; i < 10; i++) mt95Iso.RunTasks(20);
+    Check(Mt95Count(Mt95All(), "iso95") == 1 && (mt95Iso.Evaluate("__all95.join(',')") as string ?? "") == "",
+        "95: a rejection reports in its own realm only (cross-engine isolation)");
+    mt95Iso.Dispose();
+
+    // Disposal with a pending notification: nothing fires afterwards
+    // and a fresh engine is unaffected.
+    var mt95Dead = new JavaScriptCoreEngine();
+    var mt95DeadDoc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt95-dead"), null).Document;
+    mt95Dead.BindDocument(mt95DeadDoc);
+    mt95Dead.Evaluate("Promise.reject(new Error('dead95'));");
+    mt95Dead.Dispose();
+    Check(mt95Dead.RunTasks() == 0, "95: a disposed engine delivers no pending rejection notification");
+    mt95Engine.Evaluate("Promise.reject(new Error('alive95'));");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "alive95") == 1, "95: disposing an engine with a pending notification leaves other engines working");
+    mt95Engine.Dispose();
+
+    // View level: the core-js detection predicate now passes, so a
+    // page running core-js's own guard keeps the native Promise.
+    var mt95PredFetcher = new MicrotaskFixtureFetcher();
+    var mt95PredView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mt95PredFetcher), mt95PredFetcher, pageCapabilities: networkGrant);
+    await mt95PredView.NavigateAsync(new Uri("https://mt95.test/pred"));
+    mt95PredView.PumpScriptTasks();
+    string Mt95PEv(string script) => mt95PredView.Evaluate(script) as string ?? "";
+    Check(Mt95PEv("typeof PromiseRejectionEvent") == "function", "95: pred page — PromiseRejectionEvent is present in a real page realm");
+    mt95PredView.Evaluate("window.__np95 = Promise; if (typeof PromiseRejectionEvent === 'undefined') { window.Promise = function () {}; } window.__kept95 = Promise === window.__np95;");
+    Check((mt95PredView.Evaluate("__kept95") as bool? ?? false),
+        "95: the core-js forcing clause (replace Promise when PromiseRejectionEvent is missing) no longer fires — the native Promise is retained");
+    mt95PredView.Dispose();
+
+    // View level: rejection reporting across navigation — each page
+    // reports its own rejections; the successor page starts clean
+    // and fully working.
+    var mt95NavFetcher = new ApiFetcher();
+    var mt95NavView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mt95NavFetcher), mt95NavFetcher, pageCapabilities: networkGrant);
+    await mt95NavView.NavigateAsync(new Uri("https://api.test/"));
+    mt95NavView.Evaluate("window.__nv95 = []; window.addEventListener('unhandledrejection', function (e) { window.__nv95.push(String(e.reason && e.reason.message || e.reason)); }); Promise.reject(new Error('nav-a95'));");
+    mt95NavView.PumpScriptTasks();
+    Check(((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-a95", "95: a page reports its own unhandled rejection");
+    await mt95NavView.NavigateAsync(new Uri("https://api.test/"));
+    Check((mt95NavView.Evaluate("typeof PromiseRejectionEvent") as string ?? "") == "function", "95: the successor page has PromiseRejectionEvent installed");
+    mt95NavView.Evaluate("window.__nv95 = []; window.addEventListener('unhandledrejection', function (e) { window.__nv95.push(String(e.reason && e.reason.message || e.reason)); }); Promise.reject(new Error('nav-b95'));");
+    mt95NavView.PumpScriptTasks();
+    Check(((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-b95", "95: the successor page reports its own rejections after navigation");
+    mt95NavView.Dispose();
+    Console.WriteLine("Browser promise-rejection (Workstream B) checks passed");
+}
+else Console.WriteLine("95: skipped (no Lexbor/JSC)");
+
+// 96: intrinsic host promises (Workstream C) — every promise the
+// host constructs (fetch, Response.json/text, crypto.subtle.digest,
+// Blob.text/arrayBuffer via the ResolvedPromise helper) is a native
+// deferred promise (JSObjectMakeDeferredPromise), the realm's
+// intrinsic %Promise% by construction. No host path reads the
+// current global Promise, its statics or its prototype, so page
+// modifications cannot reach host promises. The battery sabotages
+// the realm four ways — (1) global Promise replacement, (2) a
+// replacement constructor that throws, (3) patched
+// Promise.resolve/Promise.reject, (4) patched native
+// Promise.prototype.then — and for EACH affected API verifies
+// fulfillment and rejection still deliver, observed through the
+// ORIGINAL prototype's then captured before the sabotage (so a page
+// prototype change cannot be mistaken for a host failure), plus
+// instanceof against the captured original constructor.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    string[] sabotage96 =
+    [
+        "window.Promise = function Replacement96() {};",
+        "window.Promise = function Throwing96() { throw new Error('ctor-boom-96'); };",
+        "Promise.resolve = function () { throw new Error('resolve-boom-96'); }; Promise.reject = function () { throw new Error('reject-boom-96'); };",
+        "Promise.prototype.then = function () { throw new Error('then-boom-96'); };",
+    ];
+    string[] sabotageNames96 = ["global Promise replacement", "a throwing replacement constructor", "patched Promise.resolve/reject", "patched Promise.prototype.then"];
+    const string capture96 = "window.__N96 = Promise; window.__then96 = Promise.prototype.then; window.__log96 = []; window.__cap96 = function (p, tag, fmt) { __log96.push(tag + ':native:' + (p instanceof __N96)); __then96.call(p, function (v) { __log96.push(tag + ':ok:' + fmt(v)); }, function (e) { __log96.push(tag + ':err:' + (e && e.name || String(e))); }); };";
+
+    // Engine level: crypto.subtle.digest (fulfill + reject) and
+    // Blob.text (the ResolvedPromise helper), under each sabotage.
+    for (var s96 = 0; s96 < sabotage96.Length; s96++)
+    {
+        var mt96Engine = new JavaScriptCoreEngine();
+        var mt96Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96"), null).Document;
+        mt96Engine.BindDocument(mt96Doc);
+        string Mt96Ev(string script) => mt96Engine.Evaluate(script) as string ?? "";
+        mt96Engine.Evaluate(capture96);
+        mt96Engine.Evaluate(sabotage96[s96]);
+        mt96Engine.Evaluate("__cap96(crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])), 'digest', function (v) { return v.byteLength; }); __cap96(crypto.subtle.digest('SHA-999', new Uint8Array(1)), 'digestbad', function (v) { return 'fulfilled'; }); __cap96(new Blob(['hello96']).text(), 'blob', function (v) { return v; });");
+        for (var i = 0; i < 60; i++) if (mt96Engine.RunTasks(50) == 0) break;
+        Check(Mt96Ev("__log96.join(',')") == "digest:native:true,digestbad:native:true,blob:native:true,digest:ok:32,digestbad:err:NotSupportedError,blob:ok:hello96",
+            $"96: digest fulfillment, digest rejection and Blob.text deliver as native promises under {sabotageNames96[s96]} (saw: " + Mt96Ev("__log96.join(',')") + ")");
+        mt96Engine.Dispose();
+    }
+
+    // View level: fetch (fulfill + reject), Response.text and
+    // Response.json, under each sabotage.
+    const string fetch96 = "window.__fetch96 = function () { var fp = fetch('https://c96.test/data'); __log96.push('fetch:native:' + (fp instanceof __N96)); __then96.call(fp, function (r) { __log96.push('fetch:ok:' + r.status); var tp = r.text(); __log96.push('text:native:' + (tp instanceof __N96)); __then96.call(tp, function (t) { __log96.push('text:ok:' + t); }, function (e) { __log96.push('text:err:' + (e && e.name)); }); }, function (e) { __log96.push('fetch:err:' + (e && e.name) + ':' + (e && e.message)); }); var fj = fetch('https://c96.test/json'); __log96.push('jsonfetch:native:' + (fj instanceof __N96)); __then96.call(fj, function (r) { var jp = r.json(); __log96.push('json:native:' + (jp instanceof __N96)); __then96.call(jp, function (j) { __log96.push('json:ok:' + j.a); }, function (e) { __log96.push('json:err:' + (e && e.name)); }); }, function (e) { __log96.push('jsonfetch:err:' + (e && e.name) + ':' + (e && e.message)); }); var fb = fetch('https://c96.test/boom'); __then96.call(fb, function () { __log96.push('boom:ok'); }, function (e) { __log96.push('boom:err:' + (e && e.name)); }); }; __fetch96();";
+    var expected96 = new[] { "fetch:native:true", "fetch:ok:200", "text:native:true", "text:ok:hello fetch", "jsonfetch:native:true", "json:native:true", "json:ok:96", "boom:err:TypeError" };
+    for (var s96 = 0; s96 < sabotage96.Length; s96++)
+    {
+        var fetcher96 = new HostPromiseFetcher96();
+        var view96 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher96), fetcher96, pageCapabilities: networkGrant);
+        await view96.NavigateAsync(new Uri("https://c96.test/"));
+        await view96.RunScriptsAsync();
+        view96.Evaluate(capture96);
+        view96.Evaluate(sabotage96[s96]);
+        view96.Evaluate(fetch96);
+        for (var i = 0; i < 60 && ((view96.Evaluate("__log96.length") as double? ?? 0) < expected96.Length); i++)
+        {
+            view96.PumpScriptTasks();
+            await Task.Delay(25);
+        }
+        var saw96 = ((view96.Evaluate("__log96.join(',')") as string) ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
+        Check(saw96.OrderBy(x => x).SequenceEqual(expected96.OrderBy(x => x)),
+            $"96: fetch, Response.text, Response.json and fetch rejection deliver as native promises under {sabotageNames96[s96]} (saw: " + string.Join(",", saw96) + ")");
+        view96.Dispose();
+    }
+
+    // Integration extension (advisor ruling on the slice merge):
+    // the fetch slice's NEW promise-returning entry points —
+    // fetch(Request), a constructor-built Response's json(), and a
+    // Request's text() (the BodyState helpers) — under the same four
+    // sabotages. Their promises must be the realm's intrinsic native
+    // promises too: the merged body helpers settle through
+    // JSObjectMakeDeferredPromise, never the page's Promise statics.
+    const string fetch97 = "window.__fetch97 = function () { var rp = fetch(new Request('https://c96.test/data')); __log96.push('reqfetch:native:' + (rp instanceof __N96)); __then96.call(rp, function (r) { __log96.push('reqfetch:ok:' + r.status); }, function (e) { __log96.push('reqfetch:err:' + (e && e.name)); }); var cp = new Response('{\"a\":96}').json(); __log96.push('ctorjson:native:' + (cp instanceof __N96)); __then96.call(cp, function (j) { __log96.push('ctorjson:ok:' + j.a); }, function (e) { __log96.push('ctorjson:err:' + (e && e.name)); }); var qp = new Request('https://c96.test/data', { method: 'POST', body: 'req-body-96' }).text(); __log96.push('reqbody:native:' + (qp instanceof __N96)); __then96.call(qp, function (t) { __log96.push('reqbody:ok:' + t); }, function (e) { __log96.push('reqbody:err:' + (e && e.name)); }); }; __fetch97();";
+    var expected97 = new[] { "reqfetch:native:true", "reqfetch:ok:200", "ctorjson:native:true", "ctorjson:ok:96", "reqbody:native:true", "reqbody:ok:req-body-96" };
+    for (var s97 = 0; s97 < sabotage96.Length; s97++)
+    {
+        var fetcher97 = new HostPromiseFetcher96();
+        var view97 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher97), fetcher97, pageCapabilities: networkGrant);
+        await view97.NavigateAsync(new Uri("https://c96.test/"));
+        await view97.RunScriptsAsync();
+        view97.Evaluate(capture96);
+        view97.Evaluate(sabotage96[s97]);
+        view97.Evaluate(fetch97);
+        for (var i = 0; i < 60 && ((view97.Evaluate("__log96.length") as double? ?? 0) < expected97.Length); i++)
+        {
+            view97.PumpScriptTasks();
+            await Task.Delay(25);
+        }
+        var saw97 = ((view97.Evaluate("__log96.join(',')") as string) ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
+        Check(saw97.OrderBy(x => x).SequenceEqual(expected97.OrderBy(x => x)),
+            $"96: fetch(Request), constructor Response.json and Request.text deliver as native promises under {sabotageNames96[s97]} (saw: " + string.Join(",", saw97) + ")");
+        view97.Dispose();
+    }
+
+    // A host promise rejection the page never handles surfaces
+    // through native rejection reporting, like any native rejection.
+    {
+        var mt96Engine = new JavaScriptCoreEngine();
+        var mt96Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96-u"), null).Document;
+        mt96Engine.BindDocument(mt96Doc);
+        mt96Engine.Evaluate("window.__u96 = []; window.addEventListener('unhandledrejection', function (e) { __u96.push(e.reason && e.reason.name || String(e.reason)); }); crypto.subtle.digest('SHA-999', new Uint8Array(1));");
+        for (var i = 0; i < 60; i++) if (mt96Engine.RunTasks(50) == 0) break;
+        Check((mt96Engine.Evaluate("__u96.join(',')") as string ?? "") == "NotSupportedError",
+            "96: an unhandled host-promise rejection fires unhandledrejection with the host's reason");
+        mt96Engine.Dispose();
+    }
+
+    // GC pressure and disposal: nothing host-side is captured for
+    // promise construction (the capability is the native API), so
+    // there is no constructor reference to go stale or leak; a host
+    // promise created before heavy churn still delivers, disposal
+    // with host promises outstanding is clean, and a fresh engine
+    // is unaffected.
+    {
+        var mt96Engine = new JavaScriptCoreEngine();
+        var mt96Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96-gc"), null).Document;
+        mt96Engine.BindDocument(mt96Doc);
+        mt96Engine.Evaluate("window.__N96 = Promise; window.__then96 = Promise.prototype.then; window.__p96 = crypto.subtle.digest('SHA-256', new Uint8Array([1])); window.__done96 = ''; for (var i = 0; i < 200000; i++) { var o96 = { a: i, b: [i, i + 1] }; } __then96.call(__p96, function (v) { __done96 = 'len:' + v.byteLength; });");
+        for (var i = 0; i < 60; i++) if (mt96Engine.RunTasks(50) == 0) break;
+        Check((mt96Engine.Evaluate("__done96") as string ?? "") == "len:32", "96: a host promise survives GC churn and still delivers");
+        mt96Engine.Dispose();
+
+        var mt96Dead = new JavaScriptCoreEngine();
+        var mt96DeadDoc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96-dead"), null).Document;
+        mt96Dead.BindDocument(mt96DeadDoc);
+        mt96Dead.Evaluate("crypto.subtle.digest('SHA-256', new Uint8Array([1]));");
+        mt96Dead.Dispose();
+        Check(mt96Dead.RunTasks() == 0, "96: disposing an engine with host promises outstanding delivers nothing afterwards");
+
+        var mt96Fresh = new JavaScriptCoreEngine();
+        var mt96FreshDoc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96-fresh"), null).Document;
+        mt96Fresh.BindDocument(mt96FreshDoc);
+        mt96Fresh.Evaluate("crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then(function (v) { window.__d96 = v.byteLength; });");
+        for (var i = 0; i < 60; i++) if (mt96Fresh.RunTasks(50) == 0) break;
+        Check((mt96Fresh.Evaluate("window.__d96") as double? ?? 0) == 32, "96: a fresh engine's host promises deliver after another engine's disposal");
+        mt96Fresh.Dispose();
+    }
+    Console.WriteLine("Browser intrinsic host promise (Workstream C) checks passed");
+}
+else Console.WriteLine("96: skipped (no Lexbor/JSC)");
 
 static bool Throws<T>(Action action) where T : Exception
 {
@@ -5669,6 +6124,7 @@ sealed class MicrotaskFixtureFetcher : PageFetcher
             "/a" => FixtureText("reduction.html"),
             "/b" => FixtureText("fixture-b.html"),
             "/c" => FixtureText("fixture-c.html"),
+            "/pred" => FixtureText("pred.html"),
             _ => throw new HttpRequestException("no mt94 fixture for " + uri.AbsolutePath),
         })));
 }
@@ -6445,6 +6901,26 @@ sealed class FetchStubFetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:stub")));
+}
+
+/// <summary>Section 96's fetcher: a text endpoint, a JSON endpoint
+/// and a failing endpoint for the fetch/Response host-promise
+/// battery.</summary>
+sealed class HostPromiseFetcher96 : PageFetcher
+{
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return uri.AbsolutePath switch
+        {
+            "/json" => Task.FromResult(new FetchedPage(uri, 200, "application/json", "utf-8", Encoding.UTF8.GetBytes("{\"a\":96}"))),
+            "/boom" => throw new HttpRequestException("boom96"),
+            _ => Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("hello fetch"))),
+        };
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<!DOCTYPE html><html><body><h1>c96</h1></body></html>")));
 }
 
 /// <summary>Documents over the plain path; the stylesheet over the
