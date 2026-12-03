@@ -26,6 +26,9 @@ namespace Nct.Browser.App;
 ///   GET  /chrome/styles     when Chrome is not running
 ///   GET  /screenshot.png    the page as the pipeline renders it (?w=width)
 ///   POST /navigate?url=     navigate the shell
+///   POST /back              traverse session history back (shell traversal)
+///   POST /forward           traverse session history forward (shell traversal)
+///   POST /reload            reload the current page (shell reload, in place)
 ///   POST /eval              body = script; runs in the page, returns result
 ///   POST /click?x=&y=       dispatch a click at layout coordinates
 ///   POST /log/clear         clear the debug log
@@ -153,6 +156,25 @@ public static class DebugServer
                     // started). Callers poll /state for the settled page.
                     await OnUiAsync(() => { _ = navigate(new Uri(url)); return true; });
                     await WriteJsonAsync(context, new { ok = true, url, started = true });
+                    break;
+                case "/back":
+                    // Shell history traversal, like the shell's Back
+                    // button: started on the UI thread without awaiting
+                    // (a cross-document traversal runs the pipeline);
+                    // callers poll /state for the settled page.
+                    await OnUiAsync(() => { if (DebugBridge.Current.View is { } backView) _ = backView.TraverseHistoryAsync(-1); return true; });
+                    await WriteJsonAsync(context, new { ok = true, started = true });
+                    break;
+                case "/forward":
+                    await OnUiAsync(() => { if (DebugBridge.Current.View is { } forwardView) _ = forwardView.TraverseHistoryAsync(1); return true; });
+                    await WriteJsonAsync(context, new { ok = true, started = true });
+                    break;
+                case "/reload":
+                    // Shell reload, like the shell's Reload button: the
+                    // pipeline re-runs and replaces the current entry
+                    // in place. Callers poll /state for the settled page.
+                    await OnUiAsync(() => { if (DebugBridge.Current.View is { } reloadView) _ = reloadView.ReloadAsync(); return true; });
+                    await WriteJsonAsync(context, new { ok = true, started = true });
                     break;
                 case "/eval":
                     string script;

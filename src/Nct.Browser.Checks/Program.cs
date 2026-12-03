@@ -4396,8 +4396,11 @@ else Console.WriteLine("91: skipped (no Lexbor/JSC)");
 // pumps the task queue while it waits — at cd1803a nothing pumped
 // during the wait, so the fwcdn module on Tom's Hardware could
 // only exit through the 15-second limit. A dynamic import outside
-// the discovered graph at TLA must reject, not hang.
-if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+// the discovered graph at TLA must reject, not hang. Module
+// execution needs the custom-build shim (the section-80 family of
+// gates): a stock JavaScriptCore never runs the modules, so the
+// assertions cannot run there either.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.ModulesAvailable)
 {
     var tlaFetcher = new TlaFetcher();
     var tlaView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), tlaFetcher), tlaFetcher, pageCapabilities: networkGrant);
@@ -4408,7 +4411,221 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(!tlaView.ScriptDiagnostics.Any(d => d.Contains("did not settle")), "92: no module hit the settle limit");
     tlaView.Dispose();
 }
+else if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+    Console.WriteLine("92: skipped (the loaded JavaScriptCore has no module shim - module TLA checks not run)");
 else Console.WriteLine("92: skipped (no Lexbor/JSC)");
+
+// ---- 93. Shell navigation history (second-flight section 5's
+// open box): links, back, forward, reload, and a slow navigation
+// interrupted by a newer one — final URL, visible page, history
+// behavior and diagnostics — plus the failure policy at history
+// level and the shell/script distinction. The view owns session
+// history; the shell drives it through NavigateAsync (Go and link
+// taps), TraverseHistoryAsync (Back/Forward) and ReloadAsync
+// (Reload). Link taps follow the shell's own path (MainPage
+// OnSurfaceTapped): DispatchClick, and only when no listener
+// prevented, HitTestLink then NavigateAsync. Script navigation
+// rides the checked transport with the private-network gate
+// (§66); shell navigation rides the plain transport and is
+// exempt. Classic-script parts need only stock JavaScriptCore;
+// module scripts are not involved.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable)
+{
+    static (double X, double Y) LinkCenter(BrowserPageView v, string href)
+    {
+        var document = v.Document!;
+        var anchor = document.Descendants(document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element
+            && string.Equals(n.Name, "a", StringComparison.OrdinalIgnoreCase)
+            && n.GetAttribute("href") == href);
+        var ids = document.Descendants(anchor).Append(anchor).Select(n => n.Id).ToHashSet();
+        var frag = v.Layout!.Fragments.First(f => f.SourceNodeId is not null && ids.Contains(f.SourceNodeId)
+            && f.BorderBox.Width > 0 && f.BorderBox.Height > 0);
+        return (frag.BorderBox.X + frag.BorderBox.Width / 2, frag.BorderBox.Y + frag.BorderBox.Height / 2);
+    }
+
+    var navFetcher = new NavHistFetcher();
+    using var navView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), navFetcher), navFetcher, pageCapabilities: networkGrant);
+    var navHistoryEvents = 0;
+    navView.HistoryChanged += () => navHistoryEvents++;
+
+    // A link tap through the shell path: click (unprevented),
+    // hit-test, then a shell navigation to the target.
+    await navView.NavigateAsync(new Uri("https://navhist.test/start"));
+    Check(PageText(navView).Contains("page one") && navView.CurrentUri?.AbsolutePath == "/start", "93: the shell start page publishes its URL and text");
+    Check(navView.SessionHistoryCount == 1 && navView.SessionHistoryIndex == 0, "93: the first page is the only history entry");
+    navView.Relayout(800, 600);
+    var (linkX, linkY) = LinkCenter(navView, "/page2");
+    Check(!navView.DispatchClick(linkX, linkY), "93: clicking the link runs no preventing listener");
+    var linkTarget = navView.HitTestLink(linkX, linkY);
+    Check(linkTarget == "https://navhist.test/page2", "93: the tap hit-tests to the link target (saw " + linkTarget + ")");
+    var eventsBeforeLink = navHistoryEvents;
+    await navView.NavigateAsync(new Uri(linkTarget!));
+    Check(PageText(navView).Contains("page two") && navView.CurrentUri?.AbsolutePath == "/page2", "93: the shell link navigation lands on the target page");
+    Check(navView.LastNavigationError is null, "93: the link navigation reports no error");
+    Check(navView.SessionHistoryCount == 2 && navView.SessionHistoryIndex == 1, "93: the link navigation appends one history entry");
+    Check(navHistoryEvents > eventsBeforeLink, "93: publishing the link target raises HistoryChanged");
+    navView.Relayout(800, 600);
+    Check(navView.Layout!.Fragments.Count > 0, "93: the landed page lays out visible fragments");
+
+    // Shell back and forward restore the pages in place.
+    await navView.TraverseHistoryAsync(-1);
+    Check(navView.CurrentUri?.AbsolutePath == "/start" && PageText(navView).Contains("page one"), "93: shell back restores the first page");
+    Check(navView.SessionHistoryCount == 2 && navView.SessionHistoryIndex == 0, "93: back moves the index without adding entries");
+    await navView.TraverseHistoryAsync(1);
+    Check(navView.CurrentUri?.AbsolutePath == "/page2" && PageText(navView).Contains("page two"), "93: shell forward restores the second page");
+    Check(navView.SessionHistoryCount == 2 && navView.SessionHistoryIndex == 1, "93: forward returns to the newest entry");
+    Check(navView.LastNavigationError is null, "93: traversal reports no error");
+
+    // A new navigation after back truncates the forward entries.
+    await navView.TraverseHistoryAsync(-1);
+    await navView.NavigateAsync(new Uri("https://navhist.test/page3"));
+    Check(PageText(navView).Contains("page three"), "93: navigating after back lands on the new page");
+    Check(navView.SessionHistoryCount == 2 && navView.SessionHistoryIndex == 1, "93: the new navigation truncates the forward entries");
+
+    // Shell reload republishes in place: no new entry, generation advances.
+    var reloadGenBefore = navView.CurrentGeneration;
+    var eventsBeforeReload = navHistoryEvents;
+    await navView.ReloadAsync();
+    Check(PageText(navView).Contains("page three") && navView.CurrentUri?.AbsolutePath == "/page3", "93: shell reload republishes the same page");
+    Check(navView.SessionHistoryCount == 2 && navView.SessionHistoryIndex == 1, "93: reload replaces the entry in place (no new entry)");
+    Check(navView.CurrentGeneration > reloadGenBefore, "93: reload runs the pipeline again (generation advances)");
+    Check(navHistoryEvents > eventsBeforeReload, "93: reload raises HistoryChanged");
+    Check(navView.LastNavigationError is null, "93: reload reports no error");
+    // Reloading an older entry keeps the forward entry alive.
+    await navView.TraverseHistoryAsync(-1);
+    await navView.ReloadAsync();
+    Check(navView.CurrentUri?.AbsolutePath == "/start" && navView.SessionHistoryCount == 2 && navView.SessionHistoryIndex == 0, "93: reloading an older entry keeps the forward entry");
+    await navView.TraverseHistoryAsync(1);
+    Check(navView.CurrentUri?.AbsolutePath == "/page3", "93: the forward entry survives a reload of its predecessor");
+
+    // Reload with no page loaded is a no-op.
+    using var emptyView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), navFetcher), navFetcher, pageCapabilities: networkGrant);
+    Check((await emptyView.ReloadAsync()).Count == 0 && emptyView.SessionHistoryCount == 0 && emptyView.CurrentUri is null, "93: reload with no page is a no-op");
+
+    // A slow navigation interrupted by a newer one, end to end:
+    // the superseded fetch unwinds cancelled and leaves no entry.
+    using var slowView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), navFetcher), navFetcher, pageCapabilities: networkGrant);
+    await slowView.NavigateAsync(new Uri("https://navhist.test/first"));
+    var slowNav = slowView.NavigateAsync(new Uri("https://navhist.test/slow"));
+    await navFetcher.SlowArrived;
+    await slowView.NavigateAsync(new Uri("https://navhist.test/fast"));
+    Check(slowView.CurrentUri?.AbsolutePath == "/fast" && PageText(slowView).Contains("page fast"), "93: the newer navigation wins the interruption");
+    Check(slowView.SessionHistoryCount == 2 && slowView.SessionHistoryIndex == 1, "93: the superseded navigation leaves no history entry");
+    navFetcher.ReleaseSlow();
+    Check(await ThrowsAsync<OperationCanceledException>(slowNav), "93: the interrupted navigation unwinds as cancelled");
+    Check(PageText(slowView).Contains("page fast") && slowView.SessionHistoryCount == 2, "93: releasing the slow fetch cannot overwrite the published page or its history");
+
+    // Failure before publication preserves the page AND its history.
+    var failGen = navView.CurrentGeneration;
+    Check(await ThrowsAsync<HttpRequestException>(navView.NavigateAsync(new Uri("https://navhist.test/boom"))), "93: the failing navigation surfaces its exception");
+    Check(PageText(navView).Contains("page three") && navView.CurrentUri?.AbsolutePath == "/page3", "93: failure before publication keeps the previous page");
+    Check(navView.CurrentGeneration == failGen && navView.SessionHistoryCount == 2 && navView.SessionHistoryIndex == 1, "93: failure before publication leaves history untouched");
+    Check(navView.LastNavigationError?.Contains("navhist-boom") == true, "93: the failure is recorded in LastNavigationError");
+
+    // A post-publication image failure is reported, not a navigation error.
+    await navView.NavigateAsync(new Uri("https://navhist.test/badimg"));
+    for (int i = 0; i < 100 && navView.ImageDiagnostics.Count == 0; i++) await Task.Delay(50);
+    Check(navView.ImageDiagnostics.Count > 0, "93: a post-publication image failure is reported (saw: " + string.Join("; ", navView.ImageDiagnostics) + ")");
+    Check(PageText(navView).Contains("bad image page"), "93: the image failure leaves the published page live");
+    Check(navView.LastNavigationError is null, "93: a post-publication resource failure is not a navigation error");
+    Console.WriteLine("Browser shell navigation-history checks passed");
+}
+else Console.WriteLine("93: skipped (no Lexbor)");
+
+// 93b: the script side of the same history — preventDefault links,
+// script navigation appending entries, reload keeping state without
+// popstate, post-publication script failures, and the denied script
+// navigation leaving history untouched (needs classic script).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var jsFetcher = new NavHistFetcher();
+    using var jsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), jsFetcher), jsFetcher, pageCapabilities: networkGrant);
+    string JEv(string script) => jsView.Evaluate(script) as string ?? "";
+    await jsView.NavigateAsync(new Uri("https://navhist.test/scripthome"));
+
+    // A prevented link click navigates nowhere (the shell checks
+    // DispatchClick's result before following the hit-tested link).
+    await jsView.NavigateAsync(new Uri("https://navhist.test/guarded"));
+    jsView.Relayout(800, 600);
+    var guardedDoc = jsView.Document!;
+    var guardedAnchor = guardedDoc.Descendants(guardedDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element
+        && string.Equals(n.Name, "a", StringComparison.OrdinalIgnoreCase));
+    var guardedIds = guardedDoc.Descendants(guardedAnchor).Append(guardedAnchor).Select(n => n.Id).ToHashSet();
+    var guardedFrag = jsView.Layout!.Fragments.First(f => f.SourceNodeId is not null && guardedIds.Contains(f.SourceNodeId)
+        && f.BorderBox.Width > 0 && f.BorderBox.Height > 0);
+    var (guardedX, guardedY) = (guardedFrag.BorderBox.X + guardedFrag.BorderBox.Width / 2, guardedFrag.BorderBox.Y + guardedFrag.BorderBox.Height / 2);
+    Check(jsView.DispatchClick(guardedX, guardedY), "93: a prevented link click reports prevention");
+    Check(jsView.HitTestLink(guardedX, guardedY) == "https://navhist.test/page2", "93: the guarded link still resolves its target");
+    Check(jsView.CurrentUri?.AbsolutePath == "/guarded" && jsView.SessionHistoryCount == 2 && jsView.SessionHistoryIndex == 1, "93: the prevented click starts no navigation and adds no entry");
+
+    // Script navigation appends a history entry like shell navigation.
+    jsView.Evaluate("location.href = 'https://navhist.test/scripted';");
+    var scriptLanded = false;
+    for (int i = 0; i < 100 && !scriptLanded; i++) { await Task.Delay(20); scriptLanded = jsView.CurrentUri?.AbsolutePath == "/scripted"; }
+    Check(scriptLanded, "93: script navigation lands on its target");
+    Check(PageText(jsView).Contains("page scripted"), "93: the script-navigated page is visible");
+    Check(jsView.SessionHistoryCount == 3 && jsView.SessionHistoryIndex == 2, "93: script navigation appends a history entry");
+    Check(jsView.LastNavigationError is null, "93: script navigation reports no error");
+
+    // Reload keeps the entry's state and fires no popstate (the new
+    // document re-registers the listener through its inline script,
+    // so a popstate would be recorded if one fired).
+    await jsView.NavigateAsync(new Uri("https://navhist.test/stateful"));
+    jsView.Evaluate("history.pushState({ n: 9 }, '', '/stateful');");
+    Check(JEv("(history.length === 5 && history.state.n === 9) ? 'yes' : 'no'") == "yes", "93: pushState appends a same-document entry with state");
+    jsView.Evaluate("localStorage.removeItem('nav93-pop');");
+    await jsView.ReloadAsync();
+    Check(JEv("(history.state && history.state.n === 9) ? 'yes' : 'no'") == "yes", "93: reload keeps the entry's history state");
+    Check(JEv("history.length === 5 ? 'yes' : 'no'") == "yes" && jsView.SessionHistoryCount == 5 && jsView.SessionHistoryIndex == 4, "93: reload replaces the entry in place (no new entry)");
+    Check(JEv("localStorage.getItem('nav93-pop') || ''") == "", "93: reload fires no popstate");
+    Check(PageText(jsView).Contains("page stateful"), "93: the reloaded page is visible");
+
+    // A post-publication script failure is a diagnostic: the page
+    // stays, history is untouched, and it is not a navigation error.
+    var throwGen = jsView.CurrentGeneration;
+    await jsView.NavigateAsync(new Uri("https://navhist.test/thrower"));
+    Check(jsView.ScriptDiagnostics.Any(d => d.Contains("post-pub-boom")), "93: a post-publication script failure is reported (saw: " + string.Join("; ", jsView.ScriptDiagnostics) + ")");
+    Check(PageText(jsView).Contains("page thrower"), "93: the script failure leaves the published page live");
+    Check(jsView.CurrentGeneration == throwGen + 1 && jsView.LastNavigationError is null, "93: a post-publication script failure is not a navigation error");
+
+    // A denied script navigation (public page to a loopback target)
+    // fails closed: the page and its history are untouched. The
+    // fetcher serves the public page but the target rides the real
+    // checked transport, so the private-network gate denies it
+    // before any request is sent (§66).
+    var denyFetcher = new DenyNavFetcher();
+    using var denyView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), denyFetcher), denyFetcher, pageCapabilities: networkGrant);
+    denyView.SetAddressResolverOverride((host, _) => Task.FromResult<IPAddress[]>(IPAddress.TryParse(host, out var literal) ? [literal] : [IPAddress.Parse("93.184.216.34")]));
+    await denyView.NavigateAsync(new Uri("http://pubnav.test/home"));
+    var denyCount = denyView.SessionHistoryCount;
+    denyView.Evaluate("location.href = 'http://127.0.0.1:9/unreachable';");
+    for (int i = 0; i < 150 && denyView.LastNavigationError is null; i++) await Task.Delay(20);
+    Check(denyView.LastNavigationError is not null, "93: the denied script navigation fails with a recorded error");
+    Check(denyView.CurrentUri?.Host == "pubnav.test" && PageText(denyView).Contains("page pub home"), "93: a denied script navigation keeps the page");
+    Check(denyView.SessionHistoryCount == denyCount && denyView.SessionHistoryIndex == denyCount - 1, "93: a denied script navigation leaves history untouched");
+
+    // The same target through shell navigation is exempt and lands.
+    await denyView.NavigateAsync(new Uri("http://127.0.0.1:9/unreachable"));
+    Check(denyView.CurrentUri?.Host == "127.0.0.1" && PageText(denyView).Contains("page loopback target"), "93: shell navigation to the same target is exempt and succeeds");
+    Check(denyView.SessionHistoryCount == denyCount + 1 && denyView.SessionHistoryIndex == denyCount, "93: the exempt shell navigation appends its entry");
+    Console.WriteLine("Browser script navigation-history checks passed");
+}
+else Console.WriteLine("93b: skipped (no Lexbor/JSC)");
+
+// 93c: the page-side IME state machine fails closed headlessly (no
+// focus, or no active composition, refuses the step and changes
+// nothing). No OS input method exists in this harness — composition
+// is driven directly — so this covers the page side only; the OS
+// candidate session is recorded as blocked in the slice report.
+{
+    using var imeView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    await imeView.LoadBytesAsync(Encoding.UTF8.GetBytes("input:hello"));
+    Check(!imeView.BeginComposition(), "93: a composition with no focused control is refused");
+    Check(!imeView.UpdateComposition("x"), "93: an update with no active composition is refused");
+    Check(!imeView.EndComposition(), "93: an end with no active composition is refused");
+    Check(imeView.GetControls().Single(c => c.Kind == "TextInput").Value == "hello", "93: the refused steps change nothing");
+    Console.WriteLine("Browser IME fail-closed checks passed");
+}
 
 Console.WriteLine("Browser page-context checks passed");
 
@@ -4915,6 +5132,74 @@ sealed class HistFetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 93's shell-history web: linkable pages, a gated
+/// slow page, a failing page, a bad image, script pages and a
+/// popstate-recording stateful page. FetchCheckedAsync applies the
+/// policy check then serves the same canned web, so script
+/// navigation to these same-origin targets is allowed.</summary>
+sealed class NavHistFetcher : PageFetcher
+{
+    private readonly TaskCompletionSource slowGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource slowArrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task SlowArrived => slowArrived.Task;
+    public void ReleaseSlow() => slowGate.TrySetResult();
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var html = (string body) => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(body));
+        switch (uri.AbsolutePath)
+        {
+            case "/start": return Task.FromResult(html("<!DOCTYPE html><html><body>page one <a href=\"/page2\">go</a></body></html>"));
+            case "/page2": return Task.FromResult(html("<!DOCTYPE html><html><body>page two <a href=\"/start\">back</a></body></html>"));
+            case "/page3": return Task.FromResult(html("<!DOCTYPE html><html><body>page three</body></html>"));
+            case "/first": return Task.FromResult(html("<!DOCTYPE html><html><body>page first</body></html>"));
+            case "/fast": return Task.FromResult(html("<!DOCTYPE html><html><body>page fast</body></html>"));
+            case "/slow":
+                slowArrived.TrySetResult();
+                return SlowAsync();
+            case "/boom": throw new HttpRequestException("navhist-boom");
+            case "/badimg": return Task.FromResult(html("<!DOCTYPE html><html><body>bad image page <img src=\"/bad.png\"></body></html>"));
+            case "/bad.png": return Task.FromResult(new FetchedPage(uri, 200, "image/png", null, Encoding.UTF8.GetBytes("this is not an image")));
+            case "/scripthome": return Task.FromResult(html("<!DOCTYPE html><html><body>page script home</body></html>"));
+            case "/scripted": return Task.FromResult(html("<!DOCTYPE html><html><body>page scripted</body></html>"));
+            case "/guarded": return Task.FromResult(html("<!DOCTYPE html><html><body>page guarded <a href=\"/page2\">go</a><script>document.querySelector('a').addEventListener('click', function (e) { e.preventDefault(); });</script></body></html>"));
+            case "/stateful": return Task.FromResult(html("<!DOCTYPE html><html><body>page stateful<script>window.addEventListener('popstate', function (e) { localStorage.setItem('nav93-pop', JSON.stringify(e.state)); });</script></body></html>"));
+            case "/thrower": return Task.FromResult(html("<!DOCTYPE html><html><body>page thrower<script>throw new Error('post-pub-boom');</script></body></html>"));
+            default: throw new HttpRequestException($"no navhist handler for {uri.AbsolutePath}");
+        }
+
+        async Task<FetchedPage> SlowAsync()
+        {
+            await slowGate.Task.WaitAsync(cancellationToken);
+            return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<!DOCTYPE html><html><body>page slow</body></html>"));
+        }
+    }
+}
+
+/// <summary>Section 93's denied-script-navigation fixture: serves the
+/// public page over the plain transport only. The loopback target
+/// rides the REAL checked transport (no override here), so the
+/// private-network gate denies it before any request is sent.</summary>
+sealed class DenyNavFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var html = (string body) => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(body));
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/home" => html("<!DOCTYPE html><html><body>page pub home</body></html>"),
+            "/unreachable" => html("<!DOCTYPE html><html><body>page loopback target</body></html>"),
+            _ => throw new HttpRequestException($"no denynav handler for {uri.AbsolutePath}"),
+        });
+    }
 }
 
 sealed class ApiFetcher : PageFetcher

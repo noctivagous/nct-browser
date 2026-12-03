@@ -397,19 +397,45 @@ public partial class MainPage : ContentPage
         if (view.CurrentUri is { } uri && UrlEntry.Text != uri.ToString()) UrlEntry.Text = uri.ToString();
     }
 
+    private void OnReload(object? sender, EventArgs e) => _ = ReloadAsync();
+
+    private async Task ReloadAsync()
+    {
+        // The shell's reload: the same pipeline as a navigation, but
+        // the view replaces the current history entry in place
+        // instead of appending one.
+        var label = view.CurrentUri?.ToString() ?? UrlEntry.Text?.Trim() ?? "";
+        await RunPipelineAsync($"Reloading {label}…",
+            (view, token) => view.ReloadAsync(token),
+            finalUri: view.CurrentUri);
+    }
+
     private async Task NavigateToAsync(Uri uri)
+    {
+        if (uri.IsFile && uri != LaunchOptions.Current.Url)
+        {
+            SetStatus($"Failed: Local files can only be opened when specified at launch.");
+            return;
+        }
+        var file = uri.IsFile;
+        await RunPipelineAsync($"Loading {uri}…",
+            async (view, token) => file
+                ? await view.LoadBytesAsync(await File.ReadAllBytesAsync(uri.LocalPath))
+                : await view.NavigateAsync(uri, token),
+            finalUri: file ? uri : null);
+    }
+
+    private async Task RunPipelineAsync(string status, Func<Rendering.BrowserPageView, CancellationToken, Task<IReadOnlyList<string>>> start, Uri? finalUri)
     {
         paintFailed = false;
         HideImeHost();
-        SetStatus($"Loading {uri}…");
+        SetStatus(status);
         navigationCts?.Cancel();
         using var cts = new CancellationTokenSource();
         navigationCts = cts;
         BeginProgress();
         try
         {
-            if (uri.IsFile && uri != LaunchOptions.Current.Url)
-                throw new InvalidOperationException("Local files can only be opened when specified at launch.");
             // The pipeline runs OFF the UI thread: fetch, parse,
             // cascade, layout and script evaluation are CPU- and
             // I/O-heavy, and every continuation that resumed here
@@ -418,15 +444,13 @@ public partial class MainPage : ContentPage
             // built for cross-thread use (its events marshal back
             // here; painting reads published snapshots), so the
             // shell's job is only to start the work and report it.
-            var diagnostics = uri.IsFile
-                ? await Task.Run(async () => await view.LoadBytesAsync(await File.ReadAllBytesAsync(uri.LocalPath)))
-                : await Task.Run(async () => await view.NavigateAsync(uri, cts.Token));
+            var diagnostics = await Task.Run(async () => await start(view, cts.Token));
             if (!ReferenceEquals(navigationCts, cts)) return;
             var scriptDiagnostics = view.ScriptDiagnostics;
             var notes = diagnostics.Count + view.StyleDiagnostics.Count + view.ImageDiagnostics.Count + scriptDiagnostics.Count;
             SetStatus(notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}");
-            if ((view.CurrentUri ?? (uri.IsFile ? uri : null)) is { } finalUri)
-                UrlEntry.Text = finalUri.ToString();
+            if ((view.CurrentUri ?? finalUri) is { } shownUri)
+                UrlEntry.Text = shownUri.ToString();
         }
         catch (OperationCanceledException)
         {
