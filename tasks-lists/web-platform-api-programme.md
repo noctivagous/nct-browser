@@ -246,3 +246,24 @@ scripts proceed to the known document.write frontier. The
 live-only trigger is unidentified; Tom's script 36 shows the
 same shape (window.location.href.indexOf). No site-specific
 patch was attempted.
+
+## Advisor direction on the fwcdn module wait (2026-12-03)
+
+The advisor accepted the header close-out and directed the
+fwcdn investigation next, with this probe specification: first
+establish exactly what the 15-second limit is waiting on —
+module graph loading, linking, evaluation, a dynamic import, or
+a promise returned by top-level await. Log module identity,
+referrer, request and settlement times, and rejection details
+at the shim boundary, without logging script contents or
+credentials. Capture the module graph and relevant responses
+for a controlled replay if feasible; compare the same captured
+inputs in Chrome, then reduce the earliest difference to a
+fixture before changing the loader. If there are no
+dynamic-import requests during the wait, follow the pending
+promise and host callbacks rather than assuming dynamic import
+is the cause. Report whether the timeout still fires, whether
+the remaining scripts actually run, and any changes to module
+ordering or cancellation. Keep the 15-second guard observable
+while investigating; it is an escape path, not evidence of
+successful evaluation.
