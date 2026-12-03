@@ -541,3 +541,206 @@ four-configuration matrix (the B-only configuration needs an
 isolated historical build), live Slashdot Location
 verification, the deferred staircase + comparison suite, and
 Report 11 to the advisor.
+## Final verification units (2026-12-03, after Workstream B)
+
+Measured with the fwn-probe2 fixture harness against the repo
+fixtures served locally (127.0.0.1:8078, C:\dev\fwn-replay),
+each configuration in an isolated build on the rig; the rig
+checkout and the canonical probe were left in the A+B state
+afterwards (native-folder DLL verified SHA-256 55FE02DF...).
+
+### Four-configuration matrix
+
+Configurations: Baseline = f692a2b code + production DLL
+CAB2C160...; A only = preserved 0afa57d snapshot binaries
+(app-snapshot set; DLL 64752A1A...); B only = isolated test
+build, never committed: A+B managed code with
+CreateQueueMicrotaskFunction and QueueMutationDelivery
+reverted to the baseline Promise-based bodies (DLL 55FE02DF...,
+the native enqueue export present but unreachable - its only
+managed callers are the reverted paths); A+B = 2426a0f.
+
+| Cell | Baseline | A only | B only | A+B |
+|---|---|---|---|---|
+| (a) core-js retains native Promise (stripped wrapper) | NO - replaced (same:false) | NO - replaced (same:false) | YES - retained (same:true) | YES - retained (same:true) |
+| (a) pred readout: PromiseRejectionEvent | undefined | undefined | function | function |
+| (b) fixture A | FAIL (starvation log, as recorded) | PASS (Chrome log entry-for-entry) | FAIL (log identical to baseline) | PASS |
+| (c) fixture B | FAIL (starvation log, as recorded) | PASS (Chrome log entry-for-entry) | FAIL (log identical to baseline) | PASS |
+| (d) fixture C | FAIL (only direct-then + async deliver) | PASS (pinned log) | FAIL (log identical to baseline) | PASS |
+| (e) Sourcepoint wrapper reaction delivery (stripped wrapper monitor) | NONE (lastOrig/lastCur/lastQm stay 0; only timers advance) | DELIVERS (all monitor channels advance) | DELIVERS (all channels advance) | DELIVERS |
+| (f) freyr spin present | no (starvation without spin; probe exits, ticks advance) | no | no | no |
+| (g) fwcdn captured-graph settlement (bare graph page) | SETTLED | SETTLED | SETTLED | SETTLED |
+| (h) rejection events | absent (PRE:undefined, no events) | absent (PRE:undefined, no events) | unhandledrejection fires | unhandledrejection fires; see the rejectionhandled note below |
+
+The advisor's expected pattern holds in every cell: B-only
+still fails fixtures A, B (and C) - rejection reporting alone
+does not repair the intentionally broken scheduling - while
+B-only's real-page detection cell flips (the wrapper no
+longer replaces Promise, so its reactions deliver through the
+retained native engine even on the old queueMicrotask). A-only
+passes the scheduling fixtures but the wrapper still replaces
+Promise there; delivery survives because the replacement
+engine flushes through the native queueMicrotask. Cell (g) is
+not discriminating on the bare graph (it settled in ~81 ms
+even during the original investigation); the discriminating
+settlement evidence is cell (e) plus the live pass below.
+
+REJECTIONHANDLED NOTE (new, measured): in the bare-engine
+Checks harness (section 95) late handling of a reported
+promise dispatches rejectionhandled correctly. In the full
+page pipeline (fwn-probe2 / BrowserPageView), it does not: a
+probe page that lets unhandledrejection fire for three
+promises and then attaches handlers from three different
+contexts (timer callback, promise reaction, MutationObserver
+callback) sees all three attaches run, and no
+rejectionhandled event within 12 s of pumping. The
+unhandledrejection side works identically in both harnesses.
+The routing difference between the harnesses (the tracker
+Handle forward is routed through the engine registry, while
+the notify callback is installed per realm) is the leading
+hypothesis, not yet proven. This is a defect candidate in the
+B machinery as exercised by real pages, and it is the one
+cell of (h) that does not match the Checks record.
+
+### Captured wrapper + module replay under A+B (Unit 2)
+
+The B-era attempt's failure was an invocation error, not a
+probe defect: fwn-probe2's fixture mode is args[0]="fixture",
+args[1]=page URL (Program.cs:14,31,61); the earlier attempt
+did not pass the mode argument and the probe ran its default
+live-Tom's mode. With the correct invocation, against an
+observational copy of the stripped wrapper page (a trailing
+script copies the trusted monitor into window.__log):
+Promise retained (same:true), PromiseRejectionEvent present,
+every monitor channel (original-Promise reaction, current-
+Promise reaction, queueMicrotask, timer) advancing, probe
+exits normally - no spin. The captured fwcdn graph page
+settles (SETTLED in the fixture log).
+
+### Live verifications (Unit 3)
+
+- Live Tom's Hardware, A+B, full probe pass, 15 s guard
+  retained in the settle pump: navigation completed in
+  5.7 s; the fwcdn entry and chunk re-imports were SETTLED at
+  the first 2 s poll and stayed settled; window._fwn gained
+  globalStore (the chunk body ran); the live realm's Promise
+  is the native one (statics include any/withResolvers/try;
+  Function.prototype.toString shows [native code] for Promise
+  and Promise.prototype.then); every autopsy channel ran
+  (native reaction, host crypto digest promise, queueMicrotask,
+  setTimeout, MutationObserver, async function).
+- Live Location, Tom's: location typeof object,
+  location.href and String(location) =
+  https://www.tomshardware.com/, descriptor get/set are
+  functions, document.URL matches - no Location TypeError.
+- Live Slashdot, A+B app headless capture (1024x9031, full
+  page): the only script TypeError in diagnostics is
+  script 29's "document.write is not a function" (an
+  unsupported-API error); no Location TypeError appears
+  anywhere in the run's diagnostics or debug-log slice - the
+  scripts 25/29 Location failures from the investigation do
+  not recur.
+- Location GC-pressure regression (the owed Location-specific
+  one; section 94's GC case covers microtask callbacks): a
+  local page that snapshots location.href / String(location) /
+  protocol / host, then churns 1,000,000 objects plus 100,000
+  promise reactions and queueMicrotask callbacks, then
+  re-reads after a timer: all three snapshots identical, no
+  exception, clean teardown (probe exits, no errors).
+
+### Audits (Unit 4)
+
+(a) Host scheduling / dynamic reads of page-replaceable
+globals, DomBindings + engine + rendering at 2426a0f:
+- queueMicrotask: host function over NCTJSCEnqueueMicrotask
+  (DomBindings.cs:997-1012) - native-safe. MutationObserver
+  delivery rides the same native enqueue (:1799-1809) -
+  native-safe. Timers: host functions over the managed
+  JsTaskScheduler (:809-811, :900-901); callbacks are
+  JSValueProtect'd values invoked directly - native-safe.
+  window.postMessage: scheduler.Post of a managed closure
+  (:7447) - native-safe. Module settle: __nctModuleSettle
+  host function (JavaScriptCoreEngine.cs:366-382) -
+  native-safe. No requestAnimationFrame exists in the tree.
+  The checkpoint itself is JSC's (API-lock drain); the
+  managed RunMicrotaskCheckpointCore stays empty.
+- FLAGGED (value construction, not scheduling): host promise
+  creation reads the CURRENT global Promise dynamically -
+  fetch() (DomBindings.cs:2500, JSObjectCallAsConstructor on
+  GetGlobalProp("Promise")), Response.json() (:2662),
+  Response.text() (:2682), crypto.subtle.digest (:6135,
+  :6150), and the ResolvedPromise helper (:6302). Settlement
+  always calls the executor-captured resolve/reject
+  (protected at :2608-2609), so a replacement Promise would
+  receive the host's promises and own their reactions; under
+  A that still delivers (the replacement flushes through the
+  native queueMicrotask), and under A+B on real pages the
+  replacement no longer occurs - but these remain dynamic
+  reads of a page-replaceable global, the class the user's
+  audit targets. Also noted: JsonStringify/JsonParse read
+  the global JSON dynamically (:1334, :1349, :2663);
+  MakeNamedError evaluates `new Error(...)` against the
+  current realm (:2410) with a string fallback; several
+  helpers read the global Object (:1421, :1976, :5071,
+  :7067). The remaining JSEvaluateScript sites in
+  DomBindings (:359, :5748, :5832) are install-time
+  defineProperty snippets and function factories evaluated
+  before page scripts run.
+
+(b) Native-reference (JSValueProtect/Unprotect) audit:
+symmetric at install/Dispose for node wrappers, classLists,
+liveCollections, datasets, URLSearchParams wrappers,
+listeners, timer callbacks, host function objects (including
+queueMicrotaskFunction, rejectionNotifyFunction and the
+hasInstance helper), AbortSignal wrapper/reason/onabort/
+listeners, MutationObserver wrapper/callback, fetch
+resolve/reject, canvas context objects, the Location object
+(:1214 protect / Dispose unprotect - the 279a54a fix), and
+Workstream B's pendingRejectionProtects and
+constructedRejectionValues (paired, with Dispose release).
+Intentional exception: the outstanding-rejection sets hold
+bare pointers by design (weak tracking; identity at Handle
+time comes from the tracker's live forward). Flagged
+(leak-class only - values stay rooted, so this is the
+opposite failure mode from Location's stale pointer; each is
+bounded by context teardown): styleWrappers values are
+protected at creation (:3584) with no Dispose unprotect
+loop; functionPrototype is protected via EvaluateFunction
+(:872) with no Dispose unprotect; the engine's
+__nctModuleSettle function is protected at install
+(JavaScriptCoreEngine.cs:374) with no unprotect anywhere in
+the engine; XHR handler/listener protects are released on
+replace/remove but not at state finalization. Held without
+protect but globally rooted (reachable through data
+properties on the global object, which the GC scans - not
+the Location accessor pattern): localStorage/sessionStorage
+objects and the constructor objects (URL, Image,
+MutationObserver, AbortController/Signal); the storage
+objects are also read back from a field at :4819, which
+depends on the global property remaining intact.
+
+### Deferred staircase + comparison suite (Unit 5)
+
+Run 2026-12-03 (no user app window was open; the gate-prep
+precondition was met): the gates chain (gate-prep, flight
+staircase, comparison suite) ran end to end. Staircase:
+7/7 cases ok (enter: search input found, focus after click,
+query typed, results navigation, results state; button:
+input and button found, results navigation). Comparison
+suite: 25 passed, 1 failed of 26 - the only failure is
+metrics-fixture.html (exit 1), the known standing
+Times New Roman ~1px/line drift; every other page, including
+edge-glue and metrics-reduced, is clean. This closes the
+staircase + suite deferral recorded at the Workstream A
+landing.
+
+Still open after these units: the rejectionhandled-in-page-
+pipeline defect candidate above; the flagged dynamic-Promise
+reads in audit (a) (a fix would capture the realm's native
+Promise constructor at bindings install for host promise
+creation); the four leak-class protect asymmetries in audit
+(b); Report 11 to the advisor. The Chrome-side CDP pred
+readout remains as recorded (the NCT pred values now stand
+on the per-configuration probe readouts above: baseline and
+A-only report PromiseRejectionEvent undefined, B-only and
+A+B report function).

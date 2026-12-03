@@ -102,3 +102,12 @@ return e.then(function(){}) instanceof e.constructor[Symbol.species]; })()`,
 undefined, species TRUE, finally present, native-test TRUE,
 createEvent absent, UA `NctBrowser/0.1` — the missing
 rejection-reporting API is the only failing predicate.
+
+Addendum (2026-12-03, four-configuration verification): the
+NCT pred values above are the BASELINE (pre-Workstream-B)
+readout. Under B-only and A+B the probe's pred mode reports
+`PromiseRejectionEvent: function` - the core-js forcing
+clause no longer fires and the native Promise is retained -
+while baseline and A-only still report `undefined`. Full
+matrix in `tasks-lists/web-platform-api-programme.md`,
+"Final verification units".
