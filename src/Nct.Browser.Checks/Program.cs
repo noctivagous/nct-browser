@@ -5731,6 +5731,474 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser Blob/File checks passed");
 }
 else Console.WriteLine("101: skipped (no Lexbor/JSC)");
+// ---- 107. CSS animations and transitions (Tier-3 rendering slice).
+// The WPT css-animations / css-transitions suites are the behavior
+// spec, not runnable gates (no testharness here); each behavior below
+// is pinned by a local deterministic check instead — a ManualClock
+// drives every clock, so no check waits on real time.
+{
+    // Keyframes parsing: from/to/percent, multi-selector merging,
+    // tolerant declarations, empty rules.
+    var kf = KeyframesParser.Parse("@keyframes s { from { opacity: 0; } 50% { opacity: 0.5; } to { opacity: 1; } }");
+    Check(kf.Count == 1 && kf[0].Name == "s" && kf[0].Stops.Count == 3
+        && kf[0].Stops[0].Offset == 0 && kf[0].Stops[1].Offset == 0.5 && kf[0].Stops[2].Offset == 1
+        && kf[0].Stops[0].Declarations["opacity"] == "0" && kf[0].Stops[1].Declarations["opacity"] == "0.5" && kf[0].Stops[2].Declarations["opacity"] == "1",
+        "107: @keyframes parses from/to/percent stops in order");
+    var merge = KeyframesParser.Parse("@keyframes m { 0%, 100% { left: 0px; } 100% { left: 10px; } }");
+    Check(merge.Count == 1 && merge[0].Stops.Count == 2 && merge[0].Stops[1].Declarations["left"] == "10px",
+        "107: multi-selector stops merge with later declarations winning");
+    var empty = KeyframesParser.Parse("@keyframes empty { }");
+    Check(empty.Count == 1 && empty[0].Name == "empty" && empty[0].Stops.Count == 0,
+        "107: an empty @keyframes rule still names a rule");
+    var tolerant = KeyframesParser.Parse("@keyframes t { foo { opacity: 0; } from { opacity: 0; bad } to { opacity: 1; } }");
+    Check(tolerant.Count == 1 && tolerant[0].Stops.Count == 2 && tolerant[0].Stops[0].Declarations["opacity"] == "0",
+        "107: unknown keyframe selectors and bad declarations are dropped tolerantly");
+    var prefixed = KeyframesParser.Parse("@-webkit-keyframes v { to { opacity: 1; } }");
+    Check(prefixed.Count == 1 && prefixed[0].Name == "v", "107: vendor-prefixed @keyframes carries under its unprefixed name");
+
+    // Shorthand parsing: the animation and transition shorthands.
+    var single = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "sample 5s" });
+    Check(single.Count == 1 && single[0].Name == "sample" && single[0].Duration == TimeSpan.FromSeconds(5) && single[0].Delay == TimeSpan.Zero,
+        "107: 'animation: sample 5s' names the animation with a 5 s duration");
+    var orderFree = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "1s 2s width" });
+    Check(orderFree.Count == 1 && orderFree[0].Name == "width" && orderFree[0].Duration == TimeSpan.FromSeconds(1) && orderFree[0].Delay == TimeSpan.FromSeconds(2),
+        "107: the first time sets duration, the second delay, the identifier the name");
+    var full = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "slide 2s ease-in 1s infinite alternate both paused" });
+    Check(full.Count == 1 && full[0].Name == "slide" && full[0].Duration == TimeSpan.FromSeconds(2) && full[0].Delay == TimeSpan.FromSeconds(1)
+        && double.IsPositiveInfinity(full[0].Iterations) && full[0].Direction == AnimationDirection.Alternate
+        && full[0].Fill == AnimationFillMode.Both && full[0].Paused,
+        "107: the full animation shorthand resolves every longhand");
+    var longhandWins = AnimationSpecParser.Parse(new Dictionary<string, string>
+    {
+        ["animation"] = "foo 1s",
+        ["animation-duration"] = "5s",
+    });
+    Check(longhandWins.Count == 1 && longhandWins[0].Name == "foo" && longhandWins[0].Duration == TimeSpan.FromSeconds(5),
+        "107: an explicit longhand wins over the shorthand");
+    var cycling = AnimationSpecParser.Parse(new Dictionary<string, string>
+    {
+        ["animation-name"] = "a, b",
+        ["animation-duration"] = "3s",
+    });
+    Check(cycling.Count == 2 && cycling[1].Name == "b" && cycling[1].Duration == TimeSpan.FromSeconds(3),
+        "107: shorter longhand lists cycle across the animation list");
+    var tr = TransitionSpecParser.Parse(new Dictionary<string, string> { ["transition"] = "width .1s ease-in .2s" });
+    Check(tr.Count == 1 && tr[0].Property == "width" && tr[0].Duration == TimeSpan.FromMilliseconds(100)
+        && tr[0].Delay == TimeSpan.FromMilliseconds(200),
+        "107: 'transition: width .1s ease-in .2s' parses property, duration, timing and delay");
+    var trAll = TransitionSpecParser.Parse(new Dictionary<string, string> { ["transition"] = "1s 2s" });
+    Check(trAll.Count == 1 && trAll[0].Property == "all" && trAll[0].Duration == TimeSpan.FromSeconds(1) && trAll[0].Delay == TimeSpan.FromSeconds(2),
+        "107: a bare two-time transition defaults to all with duration then delay");
+
+    // Timing math: delay/fill, direction, zero-duration, easing.
+    var fillBoth = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5), 1,
+        AnimationDirection.Normal, AnimationFillMode.Both, TimingFunction.Identity, false);
+    Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(2)) is { Phase: AnimationPhase.Before, Progress: 0 },
+        "107: before the delay with backwards fill the animation holds its start");
+    Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0 },
+        "107: at the delay point the animation starts");
+    Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.After, Progress: 1 },
+        "107: at the end with forwards fill the animation holds its end");
+    var fillNone = fillBoth with { Fill = AnimationFillMode.None };
+    Check(AnimationClock.Sample(fillNone, TimeSpan.FromSeconds(2)).Phase == AnimationPhase.None
+        && AnimationClock.Sample(fillNone, TimeSpan.FromSeconds(15)).Phase == AnimationPhase.None,
+        "107: fill none has no effect outside the active phase");
+    var alternate = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.Zero, 2,
+        AnimationDirection.Alternate, AnimationFillMode.None, TimingFunction.Identity, false);
+    Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
+        "107: the first alternate iteration runs forwards");
+    Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
+        "107: the second alternate iteration runs backwards");
+    Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(20)).Phase == AnimationPhase.None,
+        "107: after the last iteration a non-filling animation has no effect");
+    var zeroDur = new AnimationSpec("s", TimeSpan.Zero, TimeSpan.Zero, 1,
+        AnimationDirection.Normal, AnimationFillMode.Forwards, TimingFunction.Identity, false);
+    Check(AnimationClock.Sample(zeroDur, TimeSpan.Zero) is { Phase: AnimationPhase.After, Progress: 1 },
+        "107: a zero-duration forwards animation applies its end value immediately");
+    var easeIn = TimingFunction.Parse("ease-in");
+    var eased = easeIn.Evaluate(0.5);
+    Check(easeIn.Evaluate(0) == 0 && easeIn.Evaluate(1) == 1 && eased > 0.30 && eased < 0.33,
+        "107: cubic-bezier ease-in eases the midpoint to ~0.315 (saw " + eased + ")");
+    var steps = TimingFunction.Parse("steps(2, end)");
+    Check(steps.Evaluate(0.24) == 0 && steps.Evaluate(0.5) == 0.5 && steps.Evaluate(1) == 1,
+        "107: steps(2, end) holds each step to its end");
+    var stepStart = TimingFunction.Parse("step-start");
+    Check(stepStart.Evaluate(0) == 1 && stepStart.Evaluate(0.5) == 1 && stepStart.Evaluate(1) == 1,
+        "107: step-start jumps to the end immediately");
+
+    // Interpolation: lengths, colors, numbers, transforms, discrete.
+    Check(ValueInterpolator.Interpolate("width", "0px", "100px", 0.25) == "25px",
+        "107: lengths interpolate in specified units");
+    Check(ValueInterpolator.Interpolate("width", "0%", "50%", 0.5) == "25%",
+        "107: percentages interpolate in percentage space");
+    Check(ValueInterpolator.Interpolate("width", "0px", "100%", 0.25) == "0px"
+        && ValueInterpolator.Interpolate("width", "0px", "100%", 0.75) == "100%",
+        "107: mixed length units fall back to a discrete flip");
+    Check(ValueInterpolator.Interpolate("background-color", "black", "white", 0.5) == "rgba(128, 128, 128, 1)",
+        "107: colors interpolate in sRGB");
+    Check(ValueInterpolator.Interpolate("opacity", "0", "1", 0.3) == "0.3",
+        "107: numbers interpolate");
+    Check(ValueInterpolator.Interpolate("transform", "translateX(0px)", "translateX(100px)", 0.5) == "translatex(50px)",
+        "107: matching transform lists interpolate per function");
+    Check(ValueInterpolator.Interpolate("transform", "translateX(0px)", "scale(2)", 0.25) == "translateX(0px)"
+        && ValueInterpolator.Interpolate("transform", "translateX(0px)", "scale(2)", 0.75) == "scale(2)",
+        "107: mismatched transform lists flip discretely at mid-progress");
+    Check(ValueInterpolator.Interpolate("width", "auto", "100px", 0.25) == "auto",
+        "107: unresolvable lengths stay discrete");
+    Console.WriteLine("Browser animation timing-model checks passed");
+}
+
+{
+    // CSS animations end to end through the real pipeline (fake
+    // parser, no script engine): @keyframes collection, cascade,
+    // overlay, and layout invalidation off the injected clock.
+    var animClock = new ManualClock();
+    using var animView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    animView.SetAnimationClock(animClock);
+    await animView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; width: 50px; }\nbox:b:hi"));
+    animView.Relayout(400, 300);
+    var bNode = animView.Document!.GetElementById("b")!;
+    string W(string property) => animView.GetAnimatedProperty(bNode.Id, property) ?? "<missing>";
+    Check(W("width") == "100px", "107: the animation overrides the base width with its start value (saw " + W("width") + ")");
+    Check(animView.GetPageAnimations(bNode.Id, false).Count == 1, "107: the running animation is listed");
+    animClock.Advance(TimeSpan.FromSeconds(5));
+    animView.Relayout(400, 300);
+    Check(W("width") == "150px", "107: halfway through, the animated width interpolates (saw " + W("width") + ")");
+    var mid = animView.GetPageAnimations(bNode.Id, false)[0];
+    Check(mid.PlayState == "running" && mid.Kind == "CSSAnimation" && mid.Name == "grow"
+        && mid.CurrentTimeMs >= 5000 && mid.StartTimeMs <= mid.CurrentTimeMs,
+        "107: the snapshot carries kind, name, play state and clock times");
+    animClock.Advance(TimeSpan.FromSeconds(5));
+    animView.Relayout(400, 300);
+    Check(W("width") == "50px" && animView.GetPageAnimations(bNode.Id, false).Count == 0,
+        "107: at the exact end a non-filling animation is in its after phase: base value, unlisted (saw " + W("width") + ")");
+    animClock.Advance(TimeSpan.FromMilliseconds(1));
+    animView.Relayout(400, 300);
+    Check(W("width") == "50px" && animView.GetPageAnimations(bNode.Id, false).Count == 0,
+        "107: a finished non-filling animation releases the base value and unlists (saw " + W("width") + ")");
+
+    // fill forwards: the end value persists and stays listed.
+    using var fillView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    fillView.SetAnimationClock(animClock);
+    await fillView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear forwards; width: 50px; }\nbox:b:hi"));
+    fillView.Relayout(400, 300);
+    var fNode = fillView.Document!.GetElementById("b")!;
+    string F(string property) => fillView.GetAnimatedProperty(fNode.Id, property) ?? "<missing>";
+    animClock.Advance(TimeSpan.FromSeconds(30));
+    fillView.Relayout(400, 300);
+    Check(F("width") == "200px", "107: fill forwards holds the end value after the finish (saw " + F("width") + ")");
+    var filled = fillView.GetPageAnimations(fNode.Id, false);
+    Check(filled.Count == 1 && filled[0].PlayState == "finished", "107: a forwards-filling finished animation stays listed as finished");
+
+    // delay with backwards fill: the start value shows during the delay.
+    using var delayView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var delayClock = new ManualClock();
+    delayView.SetAnimationClock(delayClock);
+    await delayView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear 5s backwards; width: 50px; }\nbox:b:hi"));
+    delayView.Relayout(400, 300);
+    var dNode = delayView.Document!.GetElementById("b")!;
+    string D(string property) => delayView.GetAnimatedProperty(dNode.Id, property) ?? "<missing>";
+    Check(D("width") == "100px" && delayView.GetPageAnimations(dNode.Id, false).Count == 1,
+        "107: backwards fill applies the start value during the delay (saw " + D("width") + ")");
+    delayClock.Advance(TimeSpan.FromSeconds(10));
+    delayView.Relayout(400, 300);
+    Check(D("width") == "150px", "107: five seconds into the active phase the delay-shifted animation interpolates");
+
+    // direction alternate, iterations, and play-state.
+    using var altView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var altClock = new ManualClock();
+    altView.SetAnimationClock(altClock);
+    await altView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear infinite alternate; width: 50px; }\nbox:b:hi"));
+    altView.Relayout(400, 300);
+    var aNode = altView.Document!.GetElementById("b")!;
+    string A(string property) => altView.GetAnimatedProperty(aNode.Id, property) ?? "<missing>";
+    altClock.Advance(TimeSpan.FromSeconds(7.5));
+    altView.Relayout(400, 300);
+    Check(A("width") == "175px", "107: the first alternate iteration runs forwards (saw " + A("width") + ")");
+    altClock.Advance(TimeSpan.FromSeconds(10));
+    altView.Relayout(400, 300);
+    Check(A("width") == "125px", "107: the second alternate iteration runs backwards (saw " + A("width") + ")");
+    altClock.Advance(TimeSpan.FromSeconds(100));
+    altView.Relayout(400, 300);
+    Check(altView.GetPageAnimations(aNode.Id, false).Count == 1, "107: an infinite animation never finishes");
+
+    // play-state paused freezes the animation on the style clock.
+    using var pausedView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var pausedClock = new ManualClock();
+    pausedView.SetAnimationClock(pausedClock);
+    await pausedView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; animation-play-state: paused; width: 50px; }\nbox:b:hi"));
+    pausedView.Relayout(400, 300);
+    var pNode = pausedView.Document!.GetElementById("b")!;
+    string P(string property) => pausedView.GetAnimatedProperty(pNode.Id, property) ?? "<missing>";
+    pausedClock.Advance(TimeSpan.FromSeconds(9));
+    pausedView.Relayout(400, 300);
+    Check(P("width") == "100px" && pausedView.GetPageAnimations(pNode.Id, false)[0].PlayState == "paused",
+        "107: animation-play-state paused freezes the start value (saw " + P("width") + ")");
+
+    // Script-level control through the view seam: pause/play/cancel/seek.
+    using var ctlView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var ctlClock = new ManualClock();
+    ctlView.SetAnimationClock(ctlClock);
+    await ctlView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; width: 50px; }\nbox:b:hi"));
+    ctlView.Relayout(400, 300);
+    var cNode = ctlView.Document!.GetElementById("b")!;
+    var ctlId = ctlView.GetPageAnimations(cNode.Id, false)[0].Id;
+    Check(ctlView.PausePageAnimation(ctlId), "107: pausing a running animation succeeds");
+    ctlClock.Advance(TimeSpan.FromSeconds(4));
+    Check(ctlView.GetPageAnimations(cNode.Id, false)[0] is { PlayState: "paused", CurrentTimeMs: 0 },
+        "107: a script-paused animation freezes its current time");
+    Check(ctlView.PlayPageAnimation(ctlId), "107: resuming a paused animation succeeds");
+    ctlClock.Advance(TimeSpan.FromSeconds(4));
+    ctlView.Relayout(400, 300);
+    Check((ctlView.GetAnimatedProperty(cNode.Id, "width") ?? "") == "140px",
+        "107: a resumed animation continues from its frozen time (saw " + ctlView.GetAnimatedProperty(cNode.Id, "width") + ")");
+    Check(ctlView.SeekPageAnimation(ctlId, 9000), "107: seeking sets the current time");
+    ctlView.Relayout(400, 300);
+    Check((ctlView.GetAnimatedProperty(cNode.Id, "width") ?? "") == "190px",
+        "107: the seeked time samples immediately (saw " + ctlView.GetAnimatedProperty(cNode.Id, "width") + ")");
+    Check(ctlView.CancelPageAnimation(ctlId) && ctlView.GetPageAnimations(cNode.Id, false).Count == 0,
+        "107: cancelling drops the animation");
+    ctlClock.Advance(TimeSpan.FromSeconds(1));
+    ctlView.Relayout(400, 300);
+    Check(ctlView.GetPageAnimations(cNode.Id, false).Count == 0,
+        "107: a script-cancelled animation stays gone across style passes");
+    Check(ctlView.PlayPageAnimation(ctlId) && ctlView.GetPageAnimations(cNode.Id, false).Count == 1,
+        "107: play() restarts a cancelled animation");
+
+    // Missing and none names create no animations; a zero-duration
+    // forwards animation applies its end value at once.
+    using var missView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    missView.SetAnimationClock(new ManualClock());
+    await missView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { animation: nope 10s; width: 50px; }\nbox:b:hi"));
+    missView.Relayout(400, 300);
+    var mNode = missView.Document!.GetElementById("b")!;
+    Check(missView.GetPageAnimations(mNode.Id, false).Count == 0
+        && (missView.GetAnimatedProperty(mNode.Id, "width") ?? "") == "50px",
+        "107: an animation naming missing @keyframes has no effect");
+    using var noneView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    noneView.SetAnimationClock(new ManualClock());
+    await noneView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: none 10s; width: 50px; }\nbox:b:hi"));
+    noneView.Relayout(400, 300);
+    var nNode = noneView.Document!.GetElementById("b")!;
+    Check(noneView.GetPageAnimations(nNode.Id, false).Count == 0, "107: animation-name none creates no animations");
+    using var zeroView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    zeroView.SetAnimationClock(new ManualClock());
+    await zeroView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 0s linear forwards; width: 50px; }\nbox:b:hi"));
+    zeroView.Relayout(400, 300);
+    var zNode = zeroView.Document!.GetElementById("b")!;
+    Check((zeroView.GetAnimatedProperty(zNode.Id, "width") ?? "") == "200px",
+        "107: a zero-duration forwards animation applies its end value at once");
+    Console.WriteLine("Browser CSS animation checks passed");
+}
+
+{
+    // CSS transitions: trigger on computed-style change,
+    // delay/duration/timing, reversing, cancellation.
+    var trClock = new ManualClock();
+    using var trView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    trView.SetAnimationClock(trClock);
+    await trView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { width: 100px; transition: width 10s linear; }\nbox:b:hi"));
+    trView.Relayout(400, 300);
+    var tNode = trView.Document!.GetElementById("b")!;
+    string T(string property) => trView.GetAnimatedProperty(tNode.Id, property) ?? "<missing>";
+    Check(T("width") == "100px" && trView.GetPageAnimations(tNode.Id, false).Count == 0,
+        "107: before any change there is no transition (saw " + T("width") + ")");
+    trView.Document.SetAttribute(tNode, "style", "width: 200px");
+    trView.Relayout(400, 300);
+    Check(T("width") == "100px", "107: a transition starts from the old value (saw " + T("width") + ")");
+    var started = trView.GetPageAnimations(tNode.Id, false);
+    Check(started.Count == 1 && started[0].Kind == "CSSTransition" && started[0].Name == "width" && started[0].PlayState == "running",
+        "107: the transition lists as a running CSSTransition on width");
+    trClock.Advance(TimeSpan.FromSeconds(5));
+    trView.Relayout(400, 300);
+    Check(T("width") == "150px", "107: halfway through, the transition interpolates (saw " + T("width") + ")");
+
+    // Exact reversal mid-flight (back to the running transition's
+    // start): the new transition keeps the specified timing but runs
+    // only the remaining fraction (10 s * |100-150| / |100-200| = 5 s).
+    trView.Document.SetAttribute(tNode, "style", "width: 100px");
+    trView.Relayout(400, 300);
+    var retargeted = trView.GetPageAnimations(tNode.Id, false);
+    Check(retargeted.Count == 1 && retargeted[0].Id != started[0].Id,
+        "107: retargeting replaces the transition with a new animation");
+    trClock.Advance(TimeSpan.FromSeconds(2.5));
+    trView.Relayout(400, 300);
+    Check(T("width") == "125px", "107: the reversed transition runs from the mid value on the shortened duration (saw " + T("width") + ")");
+    trClock.Advance(TimeSpan.FromSeconds(2.5));
+    trView.Relayout(400, 300);
+    Check(T("width") == "100px" && trView.GetPageAnimations(tNode.Id, false).Count == 0,
+        "107: the reversed transition lands on its start and drops (saw " + T("width") + ")");
+
+    // A non-swap retarget restarts at the full specified duration.
+    using var rtView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var rtClock = new ManualClock();
+    rtView.SetAnimationClock(rtClock);
+    await rtView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { width: 100px; transition: width 10s linear; }\nbox:b:hi"));
+    rtView.Relayout(400, 300);
+    var rtNode = rtView.Document!.GetElementById("b")!;
+    string RT(string property) => rtView.GetAnimatedProperty(rtNode.Id, property) ?? "<missing>";
+    rtView.Document.SetAttribute(rtNode, "style", "width: 200px");
+    rtView.Relayout(400, 300);
+    rtClock.Advance(TimeSpan.FromSeconds(5));
+    rtView.Relayout(400, 300);
+    rtView.Document.SetAttribute(rtNode, "style", "width: 300px");
+    rtView.Relayout(400, 300);
+    rtClock.Advance(TimeSpan.FromSeconds(3.75));
+    rtView.Relayout(400, 300);
+    Check(RT("width") == "206.25px",
+        "107: a non-swap retarget restarts at the full duration from the mid value (saw " + RT("width") + ")");
+
+    // Transition delay: the old value holds through the delay.
+    using var trdView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var trdClock = new ManualClock();
+    trdView.SetAnimationClock(trdClock);
+    await trdView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { width: 100px; transition: width 10s linear 5s; }\nbox:b:hi"));
+    trdView.Relayout(400, 300);
+    var tdNode = trdView.Document!.GetElementById("b")!;
+    string TD(string property) => trdView.GetAnimatedProperty(tdNode.Id, property) ?? "<missing>";
+    trdView.Document.SetAttribute(tdNode, "style", "width: 200px");
+    trdView.Relayout(400, 300);
+    trdClock.Advance(TimeSpan.FromSeconds(4));
+    trdView.Relayout(400, 300);
+    Check(TD("width") == "100px", "107: during the transition delay the old value holds (saw " + TD("width") + ")");
+    trdClock.Advance(TimeSpan.FromSeconds(11));
+    trdView.Relayout(400, 300);
+    Check(TD("width") == "200px" && trdView.GetPageAnimations(tdNode.Id, false).Count == 0,
+        "107: delay plus duration lands on the target (saw " + TD("width") + ")");
+
+    // transition-property all covers colors; zero-duration jumps;
+    // non-animatable properties and removed transitions cancel.
+    using var allView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var allClock = new ManualClock();
+    allView.SetAnimationClock(allClock);
+    await allView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { background-color: black; width: 100px; }\nbox:b:hi"));
+    allView.Relayout(400, 300);
+    var alNode = allView.Document!.GetElementById("b")!;
+    string AL(string property) => allView.GetAnimatedProperty(alNode.Id, property) ?? "<missing>";
+    allView.Document.SetAttribute(alNode, "style", "background-color: white; width: 200px; transition: all 10s linear");
+    allView.Relayout(400, 300);
+    allClock.Advance(TimeSpan.FromSeconds(5));
+    allView.Relayout(400, 300);
+    Check(AL("background-color") == "rgba(128, 128, 128, 1)" && AL("width") == "150px",
+        "107: transition-property all animates colors and lengths (saw " + AL("background-color") + " / " + AL("width") + ")");
+    var both = allView.GetPageAnimations(alNode.Id, false);
+    Check(both.Count == 2 && both[0].Kind == "CSSTransition",
+        "107: one transition runs per changed property (saw " + both.Count + ")");
+    allView.Document.SetAttribute(alNode, "style", "background-color: white; width: 200px");
+    allView.Relayout(400, 300);
+    Check(allView.GetPageAnimations(alNode.Id, false).Count == 0 && AL("width") == "200px",
+        "107: removing the transition list cancels the running transitions");
+    using var zeroTView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    zeroTView.SetAnimationClock(new ManualClock());
+    await zeroTView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { width: 100px; transition: width 0s; }\nbox:b:hi"));
+    zeroTView.Relayout(400, 300);
+    var ztNode = zeroTView.Document!.GetElementById("b")!;
+    zeroTView.Document.SetAttribute(ztNode, "style", "width: 200px");
+    zeroTView.Relayout(400, 300);
+    Check(zeroTView.GetPageAnimations(ztNode.Id, false).Count == 0
+        && (zeroTView.GetAnimatedProperty(ztNode.Id, "width") ?? "") == "200px",
+        "107: a zero-duration transition jumps to the target with no entry");
+    using var dispView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    dispView.SetAnimationClock(new ManualClock());
+    await dispView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { display: block; transition: display 10s linear; }\nbox:b:hi"));
+    dispView.Relayout(400, 300);
+    var dpNode = dispView.Document!.GetElementById("b")!;
+    dispView.Document.SetAttribute(dpNode, "style", "display: none");
+    dispView.Relayout(400, 300);
+    Check(dispView.GetPageAnimations(dpNode.Id, false).Count == 0,
+        "107: a non-animatable property change creates no transition");
+    Console.WriteLine("Browser CSS transition checks passed");
+}
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable)
+{
+    // The same clock through real HTML: @keyframes in a head style
+    // element and an inline animation drive the overlay.
+    using var lexView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var lexClock = new ManualClock();
+    lexView.SetAnimationClock(lexClock);
+    await lexView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<html><head><style>@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; width: 50px; }</style></head><body><div id=\"b\">hi</div></body></html>"));
+    lexView.Relayout(400, 300);
+    var lbNode = lexView.Document!.GetElementById("b")!;
+    lexClock.Advance(TimeSpan.FromSeconds(5));
+    lexView.Relayout(400, 300);
+    Check((lexView.GetAnimatedProperty(lbNode.Id, "width") ?? "") == "150px",
+        "107: the animation overlay applies through the real parser (saw " + lexView.GetAnimatedProperty(lbNode.Id, "width") + ")");
+    Check(lexView.GetPageAnimations(lbNode.Id, false).Count == 1, "107: the real-parser animation is listed");
+    lexView.Dispose();
+}
+else Console.WriteLine("107: skipped (no Lexbor - real-parser animation checks not run)");
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // The script surface: getComputedStyle, getAnimations, play
+    // state, currentTime, pause/play/cancel/seek — all deterministic
+    // off the injected view clock.
+    using var jsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var jsClock = new ManualClock();
+    jsView.SetAnimationClock(jsClock);
+    await jsView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<html><head><style>@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; width: 50px; transition: opacity 10s linear; opacity: 0; }</style></head><body><div id=\"b\">hi</div></body></html>"));
+    await jsView.RunScriptsAsync();
+    jsView.Relayout(400, 300);
+    string JEv(string script) => jsView.Evaluate(script) as string ?? "";
+    double JNum(string script) => (double?)jsView.Evaluate(script) ?? double.NaN;
+    Check(JEv("getComputedStyle(document.getElementById('b')).width") == "100px",
+        "107: getComputedStyle reads the animated value (saw " + JEv("getComputedStyle(document.getElementById('b')).width") + ")");
+    Check(JEv("getComputedStyle(document.getElementById('b')).getPropertyValue('width')") == "100px",
+        "107: getPropertyValue reads the animated value");
+    Check(JNum("document.getElementById('b').getAnimations().length") == 1
+        && JEv("document.getElementById('b').getAnimations()[0].playState") == "running"
+        && JEv("document.getElementById('b').getAnimations()[0].animationName") == "grow",
+        "107: getAnimations lists the CSS animation as running");
+    Check(JNum("document.getAnimations().length") == 1, "107: document.getAnimations aggregates the page");
+    jsClock.Advance(TimeSpan.FromSeconds(5));
+    Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 5000,
+        "107: currentTime follows the page clock (saw " + JNum("document.getElementById('b').getAnimations()[0].currentTime") + ")");
+    jsView.Evaluate("document.getElementById('b').getAnimations()[0].pause()");
+    jsClock.Advance(TimeSpan.FromSeconds(5));
+    Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 5000
+        && JEv("document.getElementById('b').getAnimations()[0].playState") == "paused",
+        "107: pause() freezes currentTime");
+    jsView.Evaluate("document.getElementById('b').getAnimations()[0].play()");
+    jsClock.Advance(TimeSpan.FromSeconds(2));
+    Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 7000,
+        "107: play() resumes from the frozen time");
+    jsView.Evaluate("document.getElementById('b').getAnimations()[0].currentTime = 1000");
+    Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 1000,
+        "107: currentTime is seekable from script");
+    jsView.Evaluate("document.getElementById('b').getAnimations()[0].cancel()");
+    Check(JNum("document.getElementById('b').getAnimations().length") == 0,
+        "107: cancel() drops the animation");
+    jsClock.Advance(TimeSpan.FromSeconds(1));
+    jsView.Relayout(400, 300);
+    Check(JNum("document.getElementById('b').getAnimations().length") == 0,
+        "107: a cancelled animation stays gone across style passes");
+    jsView.Evaluate("document.getElementById('b').style.opacity = '1'");
+    jsView.Relayout(400, 300);
+    Check(JNum("document.getElementById('b').getAnimations().length") == 1
+        && JEv("document.getElementById('b').getAnimations()[0].transitionProperty") == "opacity",
+        "107: a style change starts a CSSTransition visible to script");
+    jsView.Dispose();
+    Console.WriteLine("Browser animation script-surface checks passed");
+}
+else Console.WriteLine("107: skipped (no Lexbor/JSC - animation script-surface checks not run)");
 
 static bool Throws<T>(Action action) where T : Exception
 {
@@ -7049,6 +7517,14 @@ sealed class FakeParser : IHtmlByteParser
                 Add(new(ImportedHtmlKind.Element, "script", Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
             else if (line.StartsWith("img:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "img", Attributes: [new("src", line[4..])]));
+            else if (line.StartsWith("css:", StringComparison.Ordinal))
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "style", Children: [new(ImportedHtmlKind.Text, Text: line[4..])]));
+            else if (line.StartsWith("box:", StringComparison.Ordinal))
+            {
+                var boxParts = line[4..].Split(':', 2);
+                var boxAttrs = boxParts.Length > 1 && boxParts[0].Length > 0 ? [new ImportedHtmlAttribute("id", boxParts[0])] : Array.Empty<ImportedHtmlAttribute>();
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "div", Attributes: boxAttrs, Children: [new(ImportedHtmlKind.Text, Text: boxParts.Length > 1 ? boxParts[1] : "")]));
+            }
             else if (line.StartsWith("input:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("value", line[6..])]));
             else if (line.StartsWith("button:", StringComparison.Ordinal))

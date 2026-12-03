@@ -50,6 +50,7 @@ internal sealed class DomBindings : IDisposable
     private readonly JsTaskScheduler scheduler;
     private readonly IControlBridge? controls;
     private readonly IElementLayoutBridge? layout;
+    private readonly IAnimationBridge? animations;
     private IntPtr hostFunctionClass;
     private IntPtr functionPrototype;
     private IntPtr queueMicrotaskFunction;
@@ -908,7 +909,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -916,6 +917,7 @@ internal sealed class DomBindings : IDisposable
         this.scheduler = scheduler;
         this.controls = controls;
         this.layout = layout;
+        this.animations = animations;
         this.network = network;
         this.navigation = navigation;
         this.cookies = cookies;
@@ -927,6 +929,8 @@ internal sealed class DomBindings : IDisposable
         this.blobUrls = blobUrls;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
+        computedStyleClass = CreateComputedStyleClass();
+            animationClass = CreateAnimationClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
         selectionClass = CreateClass("NctSelection",
         [
@@ -985,6 +989,8 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("setInterval", MakeHostFunction("setInterval"));
         SetGlobal("clearInterval", MakeHostFunction("clearInterval"));
         SetGlobal("getSelection", MakeHostFunction("getSelection"));
+        SetGlobal("getComputedStyle", MakeHostFunction("getComputedStyle"));
+        SetGlobal("__nctComputedGetPropertyValue", MakeHostFunction("computedGetPropertyValue"));
         queueMicrotaskFunction = CreateQueueMicrotaskFunction();
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
@@ -1105,7 +1111,9 @@ internal sealed class DomBindings : IDisposable
             "urlCreateObjectURL" => bindings.UrlCreateObjectURL(ctx, args, out exception),
             "urlRevokeObjectURL" => bindings.UrlRevokeObjectURL(ctx, args, out exception),
             "getSelection" => bindings.MakeSelectionObject(),
-            "fetch" => bindings.StartFetch(ctx, args),
+            "getComputedStyle" => bindings.CallGetComputedStyle(ctx, args),
+        "computedGetPropertyValue" => bindings.CallComputedGetPropertyValue(ctx, args),
+                "fetch" => bindings.StartFetch(ctx, args),
             "fetchAbort" => bindings.FetchAbort(ctx, host),
             "canvasFillRect" => bindings.CanvasRect(ctx, host, args, stroke: false),
             "canvasStrokeRect" => bindings.CanvasRect(ctx, host, args, stroke: true),
@@ -4379,6 +4387,7 @@ internal sealed class DomBindings : IDisposable
         ("getElementsByClassName", callGetElementsByClassName, 0),
         ("getBoundingClientRect", callGetBoundingClientRect, 0),
         ("getClientRects", callGetClientRects, 0),
+        ("getAnimations", callGetAnimations, 0),
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("dispatchEvent", callDispatchEvent, 0),
@@ -5111,6 +5120,271 @@ internal sealed class DomBindings : IDisposable
 
     private static string FromName(IntPtr jsString) => Utf8FromJsString(jsString);
 
+    // ---- computed style and animations (Tier-3 rendering slice) -----
+    //
+    // getComputedStyle() reads the animated computed value (cascade plus
+    // the animation/transition overlay) through the animation bridge;
+    // without a bridge every property reads "". getAnimations() on
+    // elements and the document lists the page animation state's live
+    // records (transitions first, then CSS animations) as Animation
+    // wrappers with the Web Animations play state, currentTime (live),
+    // pause()/play()/cancel() and a settable currentTime. Wrappers are
+    // fresh per call — identity is a documented gap; control flows
+    // through the bridge's record ids, so pause/play/cancel still land.
+
+    private IntPtr computedStyleClass;
+    private IntPtr animationClass;
+
+    private static readonly CallAsFunctionCallback callGetAnimations = CallGetAnimations;
+    private static readonly CallAsFunctionCallback callDocumentGetAnimations = CallDocumentGetAnimations;
+    private static readonly CallAsFunctionCallback callAnimationPause = CallAnimationPause;
+    private static readonly CallAsFunctionCallback callAnimationPlay = CallAnimationPlay;
+    private static readonly CallAsFunctionCallback callAnimationCancel = CallAnimationCancel;
+    private static readonly HasPropertyCallback computedStyleHasProperty = ComputedStyleHasProperty;
+    private static readonly GetPropertyCallback computedStyleGetProperty = ComputedStyleGetProperty;
+    private static readonly SetPropertyCallback computedStyleSetProperty = ComputedStyleSetProperty;
+    private static readonly GetPropertyCallback getAnimationPlayState = GetAnimationPlayState;
+    private static readonly GetPropertyCallback getAnimationCurrentTime = GetAnimationCurrentTime;
+    private static readonly SetPropertyCallback setAnimationCurrentTime = SetAnimationCurrentTime;
+    private static readonly GetPropertyCallback getAnimationStartTime = GetAnimationStartTime;
+    private static readonly GetPropertyCallback getAnimationName = GetAnimationName;
+    private static readonly GetPropertyCallback getTransitionProperty = GetTransitionProperty;
+    private static readonly GetPropertyCallback getAnimationId = GetAnimationId;
+
+    private sealed record AnimationTarget(DomBindings Bindings, string AnimationId);
+
+    private static AnimationTarget? AnimationTargetOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (AnimationTarget?)GCHandle.FromIntPtr(priv).Target;
+    }
+
+    // The computed style is dynamic-only (no static table): property
+    // names resolve through the getProperty callback. getPropertyValue
+    // is the one exception in form: the callback returns a genuine JS
+    // closure delegating to the __nctComputedGetPropertyValue host
+    // global, because an API host-function object returned through
+    // this callback is not callable in this JavaScriptCore build
+    // (found at the Tier-3 integration gate, 2026-12-03).
+    private IntPtr CreateComputedStyleClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctComputedStyle"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(computedStyleHasProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(computedStyleGetProperty),
+            setProperty = Marshal.GetFunctionPointerForDelegate(computedStyleSetProperty)
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr CreateAnimationClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctAnimation"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            staticValues = BuildStaticValues(
+            [
+                ("playState", getAnimationPlayState, null, 2),
+                ("currentTime", getAnimationCurrentTime, setAnimationCurrentTime, 0),
+                ("startTime", getAnimationStartTime, null, 2),
+                ("animationName", getAnimationName, null, 2),
+                ("transitionProperty", getTransitionProperty, null, 2),
+                ("id", getAnimationId, null, 2),
+            ]),
+            staticFunctions = BuildStaticFunctions(
+            [
+                ("pause", callAnimationPause, 0),
+                ("play", callAnimationPlay, 0),
+                ("cancel", callAnimationCancel, 0),
+            ]),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr MakeComputedStyleWrapper(BrowserDocument.Node node)
+    {
+        var handle = GCHandle.Alloc(new Target(this, node));
+        var obj = JSObjectMake(context, computedStyleClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        return obj;
+    }
+
+    private IntPtr MakeAnimationWrapper(string animationId)
+    {
+        var handle = GCHandle.Alloc(new AnimationTarget(this, animationId));
+        var obj = JSObjectMake(context, animationClass, GCHandle.ToIntPtr(handle));
+        return obj;
+    }
+
+    private IntPtr CallGetComputedStyle(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 1) return JSValueMakeUndefined(ctx);
+        var target = TargetOf(args[0]);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Element) return JSValueMakeUndefined(ctx);
+        return target.Bindings.MakeComputedStyleWrapper(target.Node);
+    }
+
+    private static bool ComputedStyleHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName) => TargetOf(obj) is not null;
+
+    private static IntPtr ComputedStyleGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var name = FromName(propertyName);
+        if (name == "getPropertyValue") return target.Bindings.GetComputedGetPropertyValueFn();
+        var value = target.Bindings.animations?.GetComputedProperty(target.Node.Id, CamelToKebab(name));
+        return MakeString(ctx, value ?? "");
+    }
+
+    private static bool ComputedStyleSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        // The computed style is read-only: writes are ignored.
+        exception = IntPtr.Zero;
+        return TargetOf(obj) is not null;
+    }
+
+    private IntPtr computedGetPropertyValueJsFn;
+
+    private IntPtr GetComputedGetPropertyValueFn()
+    {
+        if (computedGetPropertyValueJsFn == IntPtr.Zero)
+        {
+            computedGetPropertyValueJsFn = EvaluateFunction("(function (name) { return __nctComputedGetPropertyValue(this, name); })");
+            if (computedGetPropertyValueJsFn != IntPtr.Zero) JSValueProtect(context, computedGetPropertyValueJsFn);
+        }
+        return computedGetPropertyValueJsFn;
+    }
+
+    private IntPtr CallComputedGetPropertyValue(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeString(ctx, "");
+        var target = TargetOf(args[0]);
+        if (target is null) return MakeString(ctx, "");
+        var name = CamelToKebab(ToManagedString(ctx, args[1]));
+        var value = target.Bindings.animations?.GetComputedProperty(target.Node.Id, name);
+        return MakeString(ctx, value ?? "");
+    }
+
+    private static IntPtr CallGetAnimations(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Element) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var subtree = count > 0 && ReadArg(arguments, 0) != IntPtr.Zero && JSValueIsObject(ctx, ReadArg(arguments, 0))
+            && JSValueToBoolean(ctx, GetNamedProp(ctx, ReadArg(arguments, 0), "subtree"));
+        var snapshots = target.Bindings.animations?.GetAnimations(target.Node.Id, subtree) ?? [];
+        return target.Bindings.MakeArray(snapshots.Select(s => target.Bindings.MakeAnimationWrapper(s.Id)).ToArray());
+    }
+
+    private static IntPtr CallDocumentGetAnimations(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var subtree = count > 0 && ReadArg(arguments, 0) != IntPtr.Zero && JSValueIsObject(ctx, ReadArg(arguments, 0))
+            && JSValueToBoolean(ctx, GetNamedProp(ctx, ReadArg(arguments, 0), "subtree"));
+        var snapshots = target.Bindings.animations?.GetAnimations(null, subtree) ?? [];
+        return target.Bindings.MakeArray(snapshots.Select(s => target.Bindings.MakeAnimationWrapper(s.Id)).ToArray());
+    }
+
+    private AnimationSnapshot? LookupAnimation(AnimationTarget target)
+    {
+        var all = animations?.GetAnimations(null, false) ?? [];
+        return all.FirstOrDefault(s => s.Id == target.AnimationId);
+    }
+
+    private static IntPtr GetAnimationPlayState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, target.Bindings.LookupAnimation(target)?.PlayState ?? "idle");
+    }
+
+    private static IntPtr GetAnimationCurrentTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var snapshot = target.Bindings.LookupAnimation(target);
+        return snapshot is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, snapshot.CurrentTimeMs);
+    }
+
+    private static bool SetAnimationCurrentTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return false;
+        var ms = JSValueToNumber(ctx, value, out _);
+        if (double.IsNaN(ms)) return true;
+        target.Bindings.animations?.SetAnimationCurrentTime(target.AnimationId, ms);
+        return true;
+    }
+
+    private static IntPtr GetAnimationStartTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var snapshot = target.Bindings.LookupAnimation(target);
+        return snapshot is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, snapshot.StartTimeMs);
+    }
+
+    private static IntPtr GetAnimationName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var snapshot = target.Bindings.LookupAnimation(target);
+        return MakeString(ctx, snapshot is { Kind: "CSSAnimation" } ? snapshot.Name : "");
+    }
+
+    private static IntPtr GetTransitionProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var snapshot = target.Bindings.LookupAnimation(target);
+        return MakeString(ctx, snapshot is { Kind: "CSSTransition" } ? snapshot.Name : "");
+    }
+
+    private static IntPtr GetAnimationId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        return target is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, target.AnimationId);
+    }
+
+    private static IntPtr CallAnimationPause(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is not null) target.Bindings.animations?.PauseAnimation(target.AnimationId);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAnimationPlay(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is not null) target.Bindings.animations?.PlayAnimation(target.AnimationId);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAnimationCancel(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is not null) target.Bindings.animations?.CancelAnimation(target.AnimationId);
+        return JSValueMakeUndefined(ctx);
+    }
+
     private static IntPtr CallFocus(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -5731,7 +6005,8 @@ internal sealed class DomBindings : IDisposable
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("dispatchEvent", callDispatchEvent, 0),
-        ("getSelection", callDocumentGetSelection, 0)
+        ("getSelection", callDocumentGetSelection, 0),
+        ("getAnimations", callDocumentGetAnimations, 0)
     ];
 
     private static IntPtr GetDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)

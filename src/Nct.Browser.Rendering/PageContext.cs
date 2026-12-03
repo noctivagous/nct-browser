@@ -249,6 +249,22 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     internal JavaScriptCoreEngine? JsEngine { get; set; }
 
+    // ---- CSS animations/transitions (Tier-3 rendering slice) ----
+
+    /// <summary>The page's animation state: collected @keyframes
+    /// rules, running CSS animations and transitions, and the previous
+    /// style snapshot transitions trigger against. Advanced by the
+    /// view with the page's animation clock at every style pass; dies
+    /// with the page.</summary>
+    internal PageAnimationState Animations { get; } = new();
+
+    /// <summary>The animation revision the current layout snapshot was
+    /// built from. Bumped whenever the animation state holds live
+    /// records, so advancing time invalidates the snapshot even though
+    /// the document is untouched.</summary>
+    internal long LaidOutAnimationRevision { get; set; } = -1;
+    internal long AnimationRevision { get; set; }
+
     // ---- Layout snapshot ----
 
     internal IReadOnlyDictionary<string, ComputedStyle>? Styles { get; set; }

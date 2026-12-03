@@ -63,6 +63,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal void SetAddressResolverOverride(Func<string, CancellationToken, Task<System.Net.IPAddress[]>>? resolver)
         => addressResolverOverride = resolver;
 
+    /// <summary>The page's animation clock (CSS animations and
+    /// transitions sample it; script-observed currentTime/startTime
+    /// read it). System time in production; a Checks seam replaces it
+    /// with a ManualClock so animation checks never wait on real time.
+    /// The animation clock is deliberately separate from the script
+    /// scheduler's injectable clock — the two advance together in
+    /// checks (advance both, then pump) and independently in
+    /// production (the shell pumps tasks on its timer).</summary>
+    private TimeProvider animationClock = TimeProvider.System;
+    private long animationClockOrigin = TimeProvider.System.GetTimestamp();
+
+    internal void SetAnimationClock(TimeProvider clock)
+    {
+        animationClock = clock ?? TimeProvider.System;
+        animationClockOrigin = animationClock.GetTimestamp();
+    }
+
+    internal TimeSpan AnimationNow =>
+        animationClock.GetElapsedTime(animationClockOrigin, animationClock.GetTimestamp());
+
     private Func<Uri, CancellationToken, Task<System.Net.IPAddress[]>> AddressGateFor(Uri? pageUri)
         => PrivateNetworkGate.ForPage(pageUri, addressResolverOverride);
     private PageContext? current;
@@ -205,6 +225,43 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     /// <summary>Author stylesheets collected for the current page (debug surface).</summary>
     public int AuthorSheetCount => current?.AuthorSheets.Count ?? 0;
+
+    /// <summary>The animated computed value of a kebab-case property
+    /// for the element in the current snapshot (cascade plus the
+    /// animation/transition overlay), or null when unknown. Backs
+    /// getComputedStyle(); Checks read it through the same path.</summary>
+    internal string? GetAnimatedProperty(string nodeId, string property)
+    {
+        if (current?.Styles is not { } styles) return null;
+        var key = property.Trim().ToLowerInvariant();
+        if (styles.TryGetValue(nodeId, out var style) && style.Get(key) is { } value) return value;
+        // The overlay cache covers sampled records between style
+        // passes; the snapshot above covers everything laid out.
+        return current.Animations.GetAnimatedValue(nodeId, key);
+    }
+
+    /// <summary>Running animations for script and Checks: the
+    /// element's own (plus descendants when <paramref name="subtree"/>
+    /// is set), or the whole page when <paramref name="nodeId"/> is
+    /// null. Transitions first, then CSS animations.</summary>
+    internal IReadOnlyList<AnimationSnapshot> GetPageAnimations(string? nodeId, bool subtree)
+    {
+        if (current is null) return [];
+        IEnumerable<string>? descendants = null;
+        if (nodeId is not null && subtree && current.Document is { } document)
+        {
+            var root = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
+            if (root is not null)
+                descendants = document.Descendants(root).Select(n => n.Id).ToHashSet();
+        }
+        return current.Animations.GetAnimations(nodeId, AnimationNow, subtree,
+            _ => descendants ?? Enumerable.Empty<string>());
+    }
+
+    internal bool PausePageAnimation(string id) => current is not null && current.Animations.Pause(id, AnimationNow);
+    internal bool PlayPageAnimation(string id) => current is not null && current.Animations.Play(id, AnimationNow);
+    internal bool CancelPageAnimation(string id) => current is not null && current.Animations.Cancel(id);
+    internal bool SeekPageAnimation(string id, double milliseconds) => current is not null && current.Animations.SetCurrentTime(id, milliseconds, AnimationNow);
 
     /// <summary>Images decoded for the current page (debug surface).</summary>
     public int ImageCount
@@ -2141,10 +2198,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // document order. NCT_WORK_SCHEDULER=0 keeps the pre-scheduler
         // semaphore path, as with images.
         var fetchGate = new SemaphoreSlim(4);
-        var slots = new List<Task<(CssStylesheet? Sheet, string? Error)>>();
+        var slots = new List<Task<(CssStylesheet? Sheet, string? Error, string? CssText)>>();
         var outstanding = new List<WorkHandle<FetchedPage>>();
 
-        async Task<(CssStylesheet?, string?)> FetchSheetLegacyAsync(Uri target, string href)
+        async Task<(CssStylesheet?, string?, string?)> FetchSheetLegacyAsync(Uri target, string href)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -2155,17 +2212,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
                     var fetchMs = watch.ElapsedMilliseconds;
-                    var sheet = CssStylesheetParser.Parse(Decode(fetched));
+                    var cssText = Decode(fetched);
+                    var sheet = CssStylesheetParser.Parse(cssText);
                     BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                     context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
-                    return (sheet, null);
+                    return (sheet, null, cssText);
                 }
                 finally { fetchGate.Release(); }
             }
-            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}"); }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null); }
         }
 
-        async Task<(CssStylesheet?, string?)> FetchSheetScheduledAsync(Uri target, string href)
+        async Task<(CssStylesheet?, string?, string?)> FetchSheetScheduledAsync(Uri target, string href)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -2183,20 +2241,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var fetched = await handle.Result;
                 var fetchMs = watch.ElapsedMilliseconds;
-                var sheet = CssStylesheetParser.Parse(Decode(fetched));
+                var cssText = Decode(fetched);
+                var sheet = CssStylesheetParser.Parse(cssText);
                 BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                 context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
-                return (sheet, null);
+                return (sheet, null, cssText);
             }
-            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}"); }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null); }
         }
 
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
         {
             if (string.Equals(element.Name, "style", StringComparison.OrdinalIgnoreCase))
             {
-                var sheet = CssStylesheetParser.Parse(TextOf(element));
-                slots.Add(Task.FromResult<(CssStylesheet?, string?)>((sheet, null)));
+                var cssText = TextOf(element);
+                var sheet = CssStylesheetParser.Parse(cssText);
+                slots.Add(Task.FromResult<(CssStylesheet?, string?, string?)>((sheet, null, cssText)));
             }
             else if (string.Equals(element.Name, "link", StringComparison.OrdinalIgnoreCase)
                      && (element.GetAttribute("rel")?.Contains("stylesheet", StringComparison.OrdinalIgnoreCase) ?? false)
@@ -2219,15 +2279,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
         }
         var applied = 0;
+        var keyframesTexts = new List<string>();
         foreach (var slot in slots)
         {
             if (context.Token.IsCancellationRequested) return;
-            var (sheet, error) = await slot;
+            var (sheet, error, cssText) = await slot;
             applied++;
             ReportProgress(context, "Loading styles and fonts", $"stylesheet {applied} of {slots.Count}");
             if (error is not null) { context.StyleDiagnostics.Add(error); continue; }
             if (sheet is not null) context.AuthorSheets.Add(sheet);
+            if (cssText is not null) keyframesTexts.Add(cssText);
         }
+        // @keyframes live in the same text the engine parses (which
+        // skips them with a diagnostic): collect them host-side so the
+        // animation state names resolve against every sheet.
+        context.Animations.SetKeyframes(keyframesTexts.SelectMany(KeyframesParser.Parse));
         foreach (var sheet in context.AuthorSheets) context.StyleDiagnostics.AddRange(sheet.Diagnostics);
         if (includeFonts) await CollectFontFacesAsync(context, cancellationToken);
         BrowserDebugLog.Log("style", $"collected {context.AuthorSheets.Count} author sheet(s), {context.AuthorSheets.Sum(sh => sh.Rules.Count)} rule(s), {context.StyleDiagnostics.Count} diagnostic(s)");
@@ -2768,7 +2834,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context);
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this));
         return context.JsEngine;
     }
 
@@ -3550,6 +3616,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
     }
 
+    /// <summary>The animation bridge script reads computed styles and
+    /// animations through: the current snapshot's animated values and
+    /// the page animation state's live records.</summary>
+    private sealed class AnimationBridge(BrowserPageView view) : IAnimationBridge
+    {
+        public string? GetComputedProperty(string nodeId, string property) => view.GetAnimatedProperty(nodeId, property);
+
+        public IReadOnlyList<AnimationSnapshot> GetAnimations(string? nodeId, bool subtree) =>
+            view.GetPageAnimations(nodeId, subtree);
+
+        public bool PauseAnimation(string animationId) => view.PausePageAnimation(animationId);
+
+        public bool PlayAnimation(string animationId) => view.PlayPageAnimation(animationId);
+
+        public bool CancelAnimation(string animationId) => view.CancelPageAnimation(animationId);
+
+        public bool SetAnimationCurrentTime(string animationId, double milliseconds) =>
+            view.SeekPageAnimation(animationId, milliseconds);
+    }
+
     /// <summary>Evaluates a script in the current page's engine (debug
     /// tooling). Returns the result's managed form, like IJsEngine.Evaluate.</summary>
     public object? Evaluate(string script)
@@ -3600,6 +3686,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Document is not { } document) return null;
+        // Live animations and transitions advance with the page's
+        // animation clock, not the document: while any record exists
+        // the style snapshot is time-dependent, so the revision moves
+        // and the early return below recomputes (whole-document, as
+        // every invalidation in this architecture).
+        if (context.Animations.HasRunning) context.AnimationRevision++;
         RefreshDisabledStates(context, document);
         // Dynamic pseudo-classes answer from the live interaction
         // snapshot; a change to it (hover moved, press started or
@@ -3607,7 +3699,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // even though the document itself is untouched.
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
-        if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
+        if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && context.LaidOutAnimationRevision == context.AnimationRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
         // Latest-wins during resize streaming (scrolling programme,
         // 2026-12-03): every input except the width still matches the
         // cached layout, but the shell has already recorded a NEWER
@@ -3617,7 +3709,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // the final size, whose width equals the requested width,
         // always relayouts. Measured before this change: a 10-step
         // resize drag paid 10 full relayouts (4.3s of serial work).
-        if (context.Layout is not null && RequestedViewportWidth > 0 && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction && Math.Abs(context.LaidOutWidth - viewportWidth) >= 0.5 && Math.Abs(RequestedViewportWidth - viewportWidth) > 0.5)
+        if (context.Layout is not null && RequestedViewportWidth > 0 && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && context.LaidOutAnimationRevision == context.AnimationRevision && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction && Math.Abs(context.LaidOutWidth - viewportWidth) >= 0.5 && Math.Abs(RequestedViewportWidth - viewportWidth) > 0.5)
         {
             BrowserDebugLog.Log("layout", $"stale width {viewportWidth:F0} presented; requested {RequestedViewportWidth:F0} pending (gen={context.Generation})");
             return context.Layout;
@@ -3647,6 +3739,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // their source id, so one merged dictionary serves both.
         var styles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
         foreach (var (key, value) in pseudoStyles) styles[key] = value;
+        // CSS animations and transitions apply as an overlay on the
+        // cascaded element styles (pseudo-element animations are out
+        // of scope: their keys never enter the animation state).
+        var animationOverlay = context.Animations.Update(elementStyles, AnimationNow);
+        foreach (var (nodeId, animated) in animationOverlay)
+        {
+            if (!styles.TryGetValue(nodeId, out var baseStyle)) continue;
+            var merged = new Dictionary<string, string>(baseStyle.Values, StringComparer.Ordinal);
+            foreach (var (property, value) in animated) merged[property] = value;
+            styles[nodeId] = new ComputedStyle(merged);
+        }
+        if (context.Animations.HasRunning) context.AnimationRevision++;
         context.Styles = styles;
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);
         var boxes = BoxGeneration.Generate(document, elementStyles, this, this, pseudoStyles);
@@ -3667,6 +3771,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.LaidOutStyleRevision = laidStyleRevision;
         context.LaidOutImageRevision = laidImageRevision;
         context.LaidOutFrameRevision = laidFrameRevision;
+        context.LaidOutAnimationRevision = context.AnimationRevision;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;
         LastViewportWidth = viewportWidth;
