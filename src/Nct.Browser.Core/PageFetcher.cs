@@ -16,6 +16,11 @@ public sealed record FetchedPage(Uri FinalUri, int StatusCode, string? ContentTy
     /// fails closed and same-origin reads fall back to the
     /// ContentType/CharacterSet fields.</summary>
     public IReadOnlyList<KeyValuePair<string, string>> Headers { get; init; } = [];
+
+    /// <summary>The final response's reason phrase (HTTP/1.1 only —
+    /// HTTP/2 sends none, so the field reads empty there). The
+    /// script-visible Response.statusText.</summary>
+    public string StatusText { get; init; } = "";
 }
 
 /// <summary>The fetch() credentials mode, as the transport applies
@@ -227,7 +232,7 @@ public class PageFetcher : IResourceFetcher
                 continue;
             }
             var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-            return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
+            return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };
         }
     }
 
@@ -327,7 +332,7 @@ public class PageFetcher : IResourceFetcher
                 continue;
             }
             var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-            return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
+            return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };
         }
     }
 
@@ -355,14 +360,14 @@ public class PageFetcher : IResourceFetcher
             request.Headers.TryAddWithoutValidation("Access-Control-Request-Headers", string.Join(", ", requestHeaderNames));
         using var response = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        return new(uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
+        return new(uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };
     }
     public virtual async Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(uri);
         using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseContentRead, cancellationToken);
         var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
+        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };
     }
 
     /// <summary>Fetches with an explicit method and body — form
@@ -378,6 +383,6 @@ public class PageFetcher : IResourceFetcher
         }
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
         var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response) };
+        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };
     }
 }

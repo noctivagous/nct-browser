@@ -4627,6 +4627,118 @@ else Console.WriteLine("93b: skipped (no Lexbor/JSC)");
     Console.WriteLine("Browser IME fail-closed checks passed");
 }
 
+// ---- 94. Tier-2 fetch/XHR slice: Headers/Request/Response, redirect
+// modes, body helpers beyond text(), and XHR events over the real
+// checked transport against loopback origins. WPT tier-2 files are
+// the behavior spec, not runnable gates (no testharness); each
+// behavior below is pinned by a local deterministic check instead.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var t2 = new MiniHttpServer(path => path switch
+    {
+        "/data" => (200, "Content-Type: text/plain", "t2-data"),
+        "/json" => (200, "Content-Type: application/json", "{\"v\":7}"),
+        "/badjson" => (200, "Content-Type: text/plain", "not-json{{{"),
+        "/form" => (200, "Content-Type: application/x-www-form-urlencoded", "a=1&b=two+words"),
+        "/multi" => (200, "Content-Type: text/plain\r\nX-Multi: 1\r\nX-Multi: 2", "m"),
+        "/redir-same" => (302, "Location: /data", ""),
+        "/redir2" => (302, "Location: /redir-same", ""),
+        "/gate" => MiniHttpServer.Gated,
+        _ => (200, "Content-Type: text/html", "<title>t2</title><p>t2</p>"),
+    });
+    var t2Fetcher = new PageFetcher();
+    using var t2View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), t2Fetcher), t2Fetcher, networkGrant);
+    await t2View.NavigateAsync(new Uri($"http://127.0.0.1:{t2.Port}/"));
+    async Task<string?> T2(string script)
+    {
+        t2View.Evaluate("window.__t2 = 'pending';" + script);
+        for (int i = 0; i < 200; i++)
+        {
+            t2View.PumpScriptTasks();
+            if (t2View.Evaluate("window.__t2") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+
+    Check(await T2("(async () => { var h = new Headers(); h.append('X-A','1'); h.append('X-A','2'); h.set('Content-Type','text/plain'); window.__t2 = h.get('x-a') + '|' + h.get('CONTENT-TYPE') + '|' + h.has('x-a') + '|' + h.has('nope'); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "1, 2|text/plain|true|false", "94: Headers append/set/get/has combine duplicates and ignore case");
+    Check(await T2("(async () => { var h1 = new Headers([['a','1'],['b','2']]); var h2 = new Headers({c:'3'}); var h3 = new Headers(h1); var out = h1.get('a') + h2.get('c') + h3.get('b'); try { new Headers([['bad name','x']]); out += 'NO-THROW'; } catch (e) { out += e.name; } try { new Headers(null); out += 'NO-THROW2'; } catch (e) { out += e.name; } try { new Headers('str'); out += 'NO-THROW3'; } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "132TypeErrorTypeErrorTypeError", "94: Headers inits (sequence, record, copy) and invalid inits throw");
+    Check(await T2("(async () => { var h = new Headers({b:'2', a:'1'}); var keys = []; for (const k of h.keys()) keys.push(k); var vals = [...h.values()]; var pairs = []; h.forEach((v, k) => pairs.push(k + '=' + v)); var ent = h.entries().next(); var spread = [...h].map(p => p.join('=')); window.__t2 = keys.join(',') + '|' + vals.join(',') + '|' + pairs.join(';') + '|' + ent.value.join(':') + '|' + ent.done + '|' + spread.join(','); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "a,b|1,2|a=1;b=2|a:1|false|a=1,b=2", "94: Headers iteration is sorted across keys/values/entries/forEach/for-of");
+    Check(await T2("(async () => { var h = new Headers({Cookie:'c=1'}); var r = new Response('x'); window.__t2 = h.get('cookie') + '|' + r.headers.getSetCookie().length; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "c=1|0", "94: standalone Headers carry no guard; getSetCookie reads set-cookie values");
+    Check(await T2("(async () => { var r = new Request('/data', {method:'POST', headers:{'X-T':'1'}, body:'hi', mode:'same-origin', credentials:'omit', redirect:'manual', cache:'no-store'}); window.__t2 = r.method + '|' + r.url.endsWith('/data') + '|' + r.headers.get('x-t') + '|' + r.headers.get('content-type') + '|' + r.mode + '|' + r.credentials + '|' + r.redirect + '|' + r.cache + '|' + (r.headers === r.headers) + '|' + r.bodyUsed; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "POST|true|1|text/plain;charset=UTF-8|same-origin|omit|manual|no-store|true|false", "94: Request construction exposes members and defaults the body content type");
+    Check(await T2("(async () => { var out = ''; try { new Request('/x', {method:'CONNECT'}); } catch (e) { out += e.name; } try { new Request('/x', {body:'b'}); } catch (e) { out += e.name; } try { new Request('http://'); } catch (e) { out += e.name; } try { new Request(); } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "TypeErrorTypeErrorTypeErrorTypeError", "94: Request rejects forbidden methods, GET/HEAD bodies, bad URLs and missing input");
+    Check(await T2("(async () => { var r = new Request('/x', {method:'POST', headers:{'Cookie':'c=1', 'X-Ok':'1'}, body:'b'}); var c = r.clone(); window.__t2 = r.headers.get('cookie') + '|' + r.headers.get('x-ok') + '|' + c.headers.get('x-ok') + '|' + (c === r); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "null|1|1|false", "94: Request drops forbidden headers and clones independently");
+    Check(await T2("(async () => { var t = await (await fetch(new Request('/data', {method:'POST', headers:{'X-T':'abc'}, body:'payload'}))).text(); window.__t2 = t; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "t2-data", "94: fetch(Request) sends its method, headers and body");
+    {
+        var post = t2.Requests.Where(r => r.Path == "/data" && r.Method == "POST").ToList();
+        Check(post.Count == 1 && post[0].Headers.TryGetValue("X-T", out var xt) && xt == "abc"
+            && System.Text.Encoding.UTF8.GetString(post[0].Body ?? []) == "payload",
+            "94: the Request-driven POST carried the author header and the string body");
+    }
+    Check(await T2("(async () => { var base = new Request('/data', {method:'POST', body:'a'}); var r = await fetch(base, {method:'PUT', body:'b'}); window.__t2 = await r.text(); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "t2-data", "94: fetch(Request, init) lets init override method and body");
+    {
+        var put = t2.Requests.Where(r => r.Path == "/data" && r.Method == "PUT").ToList();
+        Check(put.Count == 1 && System.Text.Encoding.UTF8.GetString(put[0].Body ?? []) == "b",
+            "94: the override PUT carried the replacement body");
+    }
+    Check(await T2("(async () => { var h = new Headers([['X-Z','9']]); var r = await fetch('/data', {headers: h}); window.__t2 = await r.text(); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "t2-data", "94: fetch accepts a Headers instance as init headers");
+    {
+        var hz = t2.Requests.Where(r => r.Path == "/data" && r.Method == "GET" && r.Headers.TryGetValue("X-Z", out var v) && v == "9").ToList();
+        Check(hz.Count == 1, "94: the Headers-instance author header reached the server");
+    }
+    Check(await T2("(async () => { var r = await fetch('/data'); window.__t2 = r.status + '|' + r.statusText + '|' + r.ok + '|' + r.url.endsWith('/data') + '|' + r.type + '|' + r.redirected + '|' + (r.headers === r.headers) + '|' + r.bodyUsed + '|' + r.headers.get('x-multi'); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "200|X|true|true|basic|false|true|false|null", "94: network Response exposes status, reason, ok, url, type and headers identity");
+    Check(await T2("(async () => { var r = await fetch('/multi'); window.__t2 = r.headers.get('x-multi') + '|' + JSON.stringify(r.headers.getSetCookie()); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "1, 2|[]", "94: duplicate response headers combine; getSetCookie reads empty");
+    Check(await T2("(async () => { var r = await fetch('/redir2'); window.__t2 = (await r.text()) + '|' + r.redirected + '|' + r.url.endsWith('/data'); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "t2-data|true|true", "94: redirect follow resolves the chain and marks redirected");
+    Check(await T2("(async () => { var e1 = ''; try { await fetch('/redir-same', {redirect:'error'}); e1 = 'resolved'; } catch (e) { e1 = e.name; } var r = await fetch('/redir-same', {redirect:'manual'}); window.__t2 = e1 + '|' + r.status + '|' + r.type + '|' + r.redirected + '|' + r.headers.entries().next().done; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "TypeError|0|opaqueredirect|true|true", "94: redirect error rejects; manual answers opaqueredirect");
+    Check(await T2("(async () => { var t = await (await fetch('/data')).arrayBuffer().then(b => b.byteLength); var b2 = await (await fetch('/data')).blob().then(b => b.size + '|' + b.type); var f = await (await fetch('/form')).formData(); var j = await (await fetch('/json')).json(); var bad = ''; try { await (await fetch('/badjson')).json(); } catch (e) { bad = e.name; } window.__t2 = t + '|' + b2 + '|' + f.get('b') + '|' + j.v + '|' + bad; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "7|7|text/plain|two words|7|SyntaxError", "94: arrayBuffer/blob/formData/json helpers decode the body");
+    Check(await T2("(async () => { var r = await fetch('/data'); var c = r.clone(); var t1 = await r.text(); var t2b = await c.text(); var used = ''; try { await r.text(); } catch (e) { used = e.name; } window.__t2 = t1 + '|' + t2b + '|' + r.bodyUsed + '|' + used; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "t2-data|t2-data|true|TypeError", "94: clone reads independently; a consumed body rejects");
+    Check(await T2("(async () => { var r = new Response('hi', {status: 201, statusText: 'Created', headers: {'X-R':'1'}}); var e = Response.error(); var rd = Response.redirect('http://127.0.0.1:9/x'); var out = r.status + '|' + r.statusText + '|' + r.ok + '|' + r.headers.get('x-r') + '|' + r.type + '|' + r.url + '|' + e.type + '|' + e.status + '|' + rd.status + '|' + rd.headers.get('Location'); try { e.headers.append('a','b'); } catch (er) { out += '|' + er.name; } try { new Response('x', {status: 204}); } catch (er) { out += '|' + er.name; } try { new Response('x', {status: 99}); } catch (er) { out += '|' + er.name; } window.__t2 = out + '|' + (await r.text()); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "201|Created|true|1|default||error|0|302|http://127.0.0.1:9/x|TypeError|TypeError|RangeError|hi", "94: Response construction, error/redirect statics and guards");
+    Check(await T2("(async () => { var out = ''; try { await fetch('/data', {mode:'no-cors'}); } catch (e) { out += e.name; } try { await fetch('/data', {integrity:'sha256-x'}); } catch (e) { out += e.name; } try { await fetch('/data', {method:'POST', body:'b', duplex:'full'}); } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "TypeErrorTypeErrorTypeError", "94: unsupported members fail closed");
+    Check(await T2("(async () => { var x = new XMLHttpRequest(); var seq = []; x.onreadystatechange = () => seq.push('rs' + x.readyState); x.onloadstart = () => seq.push('loadstart'); x.onprogress = () => seq.push('progress'); x.onload = () => seq.push('load'); x.onloadend = () => { seq.push('loadend'); window.__t2 = seq.join(',') + '|' + x.status + '|' + x.statusText + '|' + x.responseText + '|' + x.responseURL.endsWith('/data') + '|' + x.getResponseHeader('Content-Type'); }; x.open('GET', '/data'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "rs1,loadstart,rs2,rs3,progress,rs4,load,loadend|200|OK|t2-data|true|text/plain", "94: XHR async GET walks readyState and fires the event order");
+    Check(await T2("(async () => { var x = new XMLHttpRequest(); var useq = []; x.upload.addEventListener('loadstart', () => useq.push('uls')); x.upload.addEventListener('progress', () => useq.push('up')); x.upload.onload = () => useq.push('ul'); x.upload.onloadend = () => useq.push('ule'); x.onloadend = () => { window.__t2 = useq.join(',') + '|' + x.status; }; x.open('POST', '/data'); x.setRequestHeader('X-Echo', 'yes'); x.setRequestHeader('Cookie', 'ignored=1'); x.send('payload!'); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "uls,up,ul,ule|200", "94: XHR POST fires upload events and ignores forbidden headers");
+    {
+        var xpost = t2.Requests.Where(r => r.Path == "/data" && r.Method == "POST" && r.Headers.TryGetValue("X-Echo", out var v) && v == "yes").ToList();
+        Check(xpost.Count >= 1 && xpost.Any(r => System.Text.Encoding.UTF8.GetString(r.Body ?? []) == "payload!" && !r.Headers.ContainsKey("Cookie")),
+            "94: the XHR POST carried the header and body without the forbidden Cookie header");
+    }
+    Check(await T2("(async () => { var x = new XMLHttpRequest(); x.responseType = 'json'; x.onload = () => { window.__t2 = 'v' + x.response.v + '|' + x.status; }; x.open('GET', '/json'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "v7|200", "94: XHR json responseType parses");
+    Check(await T2("(async () => { var a = new XMLHttpRequest(); a.responseType = 'arraybuffer'; a.onload = () => { var b = new XMLHttpRequest(); b.responseType = 'blob'; b.onload = () => { var c = new XMLHttpRequest(); c.open('GET', '/data'); c.overrideMimeType('text/plain; charset=bogus-charset-xyz'); c.onload = () => { window.__t2 = a.response.byteLength + '|' + b.response.size + '|' + b.response.type + '|' + c.responseText; }; c.send(); }; b.open('GET', '/data'); b.send(); }; a.open('GET', '/data'); a.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "7|7|text/plain|t2-data", "94: XHR arraybuffer/blob responseTypes and overrideMimeType fallback");
+    Check(await T2("(async () => { var x = new XMLHttpRequest(); x.responseType = 'document'; x.onload = () => { window.__t2 = x.response + '|' + x.status; }; x.open('GET', '/data'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "null|200", "94: XHR document responseType has no parser behind it and reads null");
+    Check(await T2("(async () => { var x = new XMLHttpRequest(); var seq = []; x.onabort = () => seq.push('abort'); x.onload = () => seq.push('load'); x.onloadend = () => { seq.push('loadend'); window.__t2 = seq.join(',') + '|' + x.status + '|' + x.readyState; }; x.open('GET', '/gate'); x.send(); x.abort(); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "abort,loadend|0|4", "94: XHR abort fires abort/loadend without load");
+    Check(await T2("(async () => { var x = new XMLHttpRequest(); x.timeout = 60; var seq = []; x.ontimeout = () => seq.push('timeout'); x.onload = () => seq.push('load'); x.onloadend = () => { seq.push('loadend'); window.__t2 = seq.join(',') + '|' + x.status; }; x.open('GET', '/gate'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "timeout,loadend|0", "94: XHR timeout fires timeout/loadend on a gated response");
+    t2.ReleaseGate();
+    for (int i = 0; i < 40; i++) { t2View.PumpScriptTasks(); await Task.Delay(25); }
+    Check(await T2("(async () => { var out = ''; try { var x = new XMLHttpRequest(); x.open('GET', '/data', false); } catch (e) { out += e.name; } try { var y = new XMLHttpRequest(); y.open('TRACE', '/data'); } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "InvalidAccessErrorSecurityError", "94: XHR refuses sync open and forbidden methods");
+    Console.WriteLine("Browser tier-2 fetch/XHR checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - tier-2 fetch/XHR checks not run");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
