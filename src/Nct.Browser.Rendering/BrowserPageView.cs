@@ -3784,7 +3784,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             context.CommittedLayout = context.Layout;
             context.CommittedStyles = context.Styles;
+            var composeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+            var composeAlloc0 = PaintTrace.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
             context.CommittedTransforms = CssTransform.ComposeMap(document, context.Styles!, context.Layout);
+            if (composeWatch is not null)
+                BrowserDebugLog.Log("painttrace", $"compose-at-layout gen={context.Generation} ms={composeWatch.ElapsedMilliseconds} entries={context.CommittedTransforms?.Count ?? 0} allocBytes={GC.GetAllocatedBytesForCurrentThread() - composeAlloc0} fragments={context.Layout.Fragments.Count}");
             context.CommittedBackground = PageBackgroundFor(context);
             // Legend gaps are consumed ONLY by gate-free snapshot
             // paints; computing them on the production path pays a
@@ -4609,7 +4613,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     composedTransforms: snapshot?.Transforms ?? context.CommittedTransforms, legendGaps: snapshot?.LegendGaps);
                 WheelTrace.Log("paintcore fragments painted");
                 if (PaintTrace.Enabled)
-                    BrowserDebugLog.Log("painttrace", $"gen={context.Generation} snapshot={snapshot is not null} visited={PaintTrace.Visited} drawn={PaintTrace.Drawn} culled={PaintTrace.Culled} textFrag={PaintTrace.TextFragments} segments={PaintTrace.Segments} glyphs={PaintTrace.Glyphs} textMs={PaintTrace.TextMs} composeMs={PaintTrace.ComposeMs} composeEntries={PaintTrace.ComposeEntries} images={PaintTrace.Images} controls={PaintTrace.Controls}");
+                    BrowserDebugLog.Log("painttrace", $"gen={context.Generation} snapshot={snapshot is not null} visited={PaintTrace.Visited} drawn={PaintTrace.Drawn} culled={PaintTrace.Culled} textFrag={PaintTrace.TextFragments} segments={PaintTrace.Segments} glyphs={PaintTrace.Glyphs} textMs={PaintTrace.TextMs} shapeMs={PaintTrace.ShapeMs} drawMs={PaintTrace.DrawMs} composeMs={PaintTrace.ComposeMs} composeEntries={PaintTrace.ComposeEntries} composeAlloc={PaintTrace.ComposeAllocBytes} images={PaintTrace.Images} controls={PaintTrace.Controls}");
                 if (snapshot is null)
                 {
                     PaintChildFrames(canvas, context, visibleRect);

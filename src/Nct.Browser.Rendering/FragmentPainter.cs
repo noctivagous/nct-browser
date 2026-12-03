@@ -19,7 +19,13 @@ public static class PaintTrace
 {
     public static readonly bool Enabled = System.Environment.GetEnvironmentVariable("NCT_PAINT_TRACE") == "1";
     public static long Visited, Drawn, Culled, TextFragments, Segments, Glyphs, TextMs, ComposeMs, ComposeEntries, Images, Controls;
-    public static void Reset() => Visited = Drawn = Culled = TextFragments = Segments = Glyphs = TextMs = ComposeMs = ComposeEntries = Images = Controls = 0;
+    // Report 4 split: TextMs is the whole text branch (segment + shape
+    // + draw); ShapeMs and DrawMs separate shaping from rasterisation
+    // inside it, and ComposeAllocBytes is the managed allocation of a
+    // per-paint ComposeMap (the layout-time capture is logged
+    // separately by the view).
+    public static long ShapeMs, DrawMs, ComposeAllocBytes;
+    public static void Reset() => Visited = Drawn = Culled = TextFragments = Segments = Glyphs = TextMs = ComposeMs = ComposeEntries = Images = Controls = ShapeMs = DrawMs = ComposeAllocBytes = 0;
 }
 
 public static class FragmentPainter
@@ -85,8 +91,10 @@ public static class FragmentPainter
             if (PaintTrace.Enabled)
             {
                 var composeWatch = System.Diagnostics.Stopwatch.StartNew();
+                var composeAlloc0 = GC.GetAllocatedBytesForCurrentThread();
                 transforms = CssTransform.ComposeMap(document, styles, layout);
                 PaintTrace.ComposeMs = composeWatch.ElapsedMilliseconds;
+                PaintTrace.ComposeAllocBytes = GC.GetAllocatedBytesForCurrentThread() - composeAlloc0;
             }
             else transforms = CssTransform.ComposeMap(document, styles, layout);
         }
@@ -243,9 +251,13 @@ public static class FragmentPainter
                 if (PaintTrace.Enabled) PaintTrace.TextFragments++;
                 foreach (var segment in FontFallback.SegmentText(fragment.Text, face))
                 {
+                    var shapeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
                     var shaped = FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize);
+                    if (shapeWatch is not null) PaintTrace.ShapeMs += shapeWatch.ElapsedMilliseconds;
                     if (PaintTrace.Enabled) { PaintTrace.Segments++; PaintTrace.Glyphs += shaped.Points.Length; }
+                    var drawWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
                     PaintShapedRun(canvas, shaped, segment.Text, segment.Typeface, fontSize, rect.X + advance, baselineY, textPaint);
+                    if (drawWatch is not null) PaintTrace.DrawMs += drawWatch.ElapsedMilliseconds;
                     advance += shaped.Width;
                 }
                 if (textWatch is not null) PaintTrace.TextMs += textWatch.ElapsedMilliseconds;
