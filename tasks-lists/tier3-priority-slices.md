@@ -1,0 +1,41 @@
+# Tier-3 priority slices (2026-12-03)
+
+Programme: the five priority features from the Tier-3 scope table,
+built on integration/next after its reconciliation with main
+(merge 2c5338c over fccfdf2 + origin/main dddda87). WPT corpora
+stay in the external workspace (user decision); every behaviour
+below is pinned by local Checks fixtures. Sections start at §108.
+
+## Slice A — CSS Color 4/5 forms (§108)
+
+Defect (Report 4): hsl() colours painted NOTHING — CssColor knew
+no hsl at all, so the value fell out of the cascade as invalid and
+no paint was ever emitted. Hex/rgb/named verified working.
+
+Built (engine, CssColor in CssValues.cs):
+- hsl()/hsla(): legacy comma syntax and modern space/slash
+  syntax; hue as number or angle (deg/grad/rad/turn); `none`
+  components; alpha as number or percent.
+- rgb()/rgba(): modern space/slash syntax added alongside the
+  legacy comma form; percent alpha.
+- lab()/lch() (CIE Lab/LCH, D50 white, Bradford adaptation to
+  D65) and oklab()/oklch(), converted to sRGB with gamut clip.
+- color-mix(): `in srgb` (premultiplied-alpha mix) and
+  `in oklab`/`in oklch` (via the OKLab round trip); percentage
+  distribution per spec (omitted side takes the remainder; a sum
+  under 100% scales the resulting alpha).
+- #rgba (4-digit hex) added; #rgb/#rrggbb/#rrggbbaa unchanged.
+
+Not built / recorded: the `color()` function (display-p3 and
+other predefined spaces), relative color syntax, hwb(), and
+gamut *mapping* (results clip to sRGB, they are not mapped).
+The named-colour set stays the existing small set.
+
+Checks: engine ParityChecks gained 14 assertions over the new
+forms (one expectation corrected during the build: an OKLab
+white/black midpoint is sRGB ~0.39, not 0.5). Browser Checks
+§108: 6 parser-level + 6 end-to-end painted-pixel assertions
+(hsl green (0,255,0), modern-syntax blue, hsla blend
+(255,127,127), color-mix (128,0,128), oklch white, hsl in the
+background shorthand). Full gate after the slice: Browser Checks
+1,487 ok / 0 failed, ParityChecks exit 0.

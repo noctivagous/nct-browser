@@ -6200,6 +6200,57 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("107: skipped (no Lexbor/JSC - animation script-surface checks not run)");
 
+// ---- 108. CSS Color 4/5 forms (Tier-3 slice A): hsl()/hsla() in
+// both syntaxes, modern rgb(), lab()/lch(), oklab()/oklch(),
+// color-mix() and #rgba. Report 4's rendered-content endpoint found
+// hsl() colours painting NOTHING (CssColor knew no hsl at all, so
+// the value fell out of the cascade as invalid); the end-to-end
+// checks below pin the painted pixels, not just the parser.
+{
+    bool Near(Nct.Layout.Browser.CssColor c, double r, double g, double b, double a = 1, double tol = 0.01) =>
+        Math.Abs(c.R - r) < tol && Math.Abs(c.G - g) < tol && Math.Abs(c.B - b) < tol && Math.Abs(c.A - a) < tol;
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("hsl(120, 100%, 50%)"), 0, 1, 0), "108: hsl legacy comma syntax");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("hsl(240 100% 50% / 0.5)"), 0, 0, 1, 0.5), "108: hsl modern space/slash syntax");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("lab(100% 0 0)"), 1, 1, 1), "108: lab white");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("oklch(0% 0 0)"), 0, 0, 0), "108: oklch black");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("color-mix(in srgb, red, blue)"), 0.5, 0, 0.5), "108: color-mix srgb midpoint");
+    Check(Nct.Layout.Browser.CssColor.TryParse("hsl(120, 100%, 50%)", out _), "108: hsl is a valid colour for shorthand classification");
+}
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var colorFetch = new ColorFormsFetcher();
+    using var colorView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), colorFetch), colorFetch, networkGrant);
+    await colorView.NavigateAsync(new Uri("https://color.test/"));
+    (int R, int G, int B) SampleColor(string id)
+    {
+        colorView.Relayout(800, 600);
+        var node = colorView.Document!.Descendants(colorView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = colorView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+        colorView.Paint(surface.Canvas, 800);
+        surface.Canvas.Flush();
+        using var snapshot = surface.Snapshot();
+        using var bitmap = SkiaSharp.SKBitmap.FromImage(snapshot);
+        var px = bitmap.GetPixel((int)(box.X + box.Width / 2), (int)(box.Y + box.Height / 2));
+        return (px.Red, px.Green, px.Blue);
+    }
+    var hslPx = SampleColor("hslbox");
+    Check(hslPx.G > 200 && hslPx.R < 60 && hslPx.B < 60, $"108: hsl() background paints (pixel {hslPx})");
+    var modernPx = SampleColor("modernbox");
+    Check(modernPx.B > 200 && modernPx.R < 60 && modernPx.G < 60, $"108: modern hsl space syntax paints (pixel {modernPx})");
+    var alphaPx = SampleColor("alphabox");
+    Check(alphaPx.R > 240 && alphaPx.G > 100 && alphaPx.G < 160 && alphaPx.B > 100 && alphaPx.B < 160, $"108: hsla() blends over the page (pixel {alphaPx})");
+    var mixPx = SampleColor("mixbox");
+    Check(Math.Abs(mixPx.R - 128) <= 4 && mixPx.G < 10 && Math.Abs(mixPx.B - 128) <= 4, $"108: color-mix() background paints (pixel {mixPx})");
+    var okPx = SampleColor("okbox");
+    Check(okPx.R > 240 && okPx.G > 240 && okPx.B > 240, $"108: oklch() background paints (pixel {okPx})");
+    var shortPx = SampleColor("shortbox");
+    Check(shortPx.R > 200 && shortPx.G > 200 && shortPx.B < 60, $"108: background shorthand with hsl() paints (pixel {shortPx})");
+    Console.WriteLine("Browser CSS color checks passed");
+}
+else Console.WriteLine("108: skipped (no Lexbor/JSC - color paint checks not run)");
+
+
 // ---- 102. Snapshot paint prototype (scrolling programme, Report 2):
 // with the engine gate held by a long evaluation on another thread, a
 // gated paint blocks (the baseline), while a snapshot paint renders
@@ -6778,6 +6829,27 @@ sealed class FlexColumnFetcher : PageFetcher
         + "</style></head><body>"
         + "<div class=\"col\"><div class=\"grow\">first</div><div class=\"fixed\">second</div></div>"
         + "<div>after</div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section-108 fixture: one box per CSS Color
+/// 4/5 form, each a distinct saturated colour.</summary>
+sealed class ColorFormsFetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "div { width: 90px; height: 40px; }"
+        + "#hslbox { background-color: hsl(120, 100%, 50%); }"
+        + "#modernbox { background-color: hsl(240 100% 50%); }"
+        + "#alphabox { background-color: hsla(0, 100%, 50%, 0.5); }"
+        + "#mixbox { background-color: color-mix(in srgb, red, blue); }"
+        + "#okbox { background-color: oklch(100% 0 0); }"
+        + "#shortbox { background: hsl(60, 100%, 50%); }"
+        + "</style></head><body>"
+        + "<div id=\"hslbox\"></div><div id=\"modernbox\"></div><div id=\"alphabox\"></div>"
+        + "<div id=\"mixbox\"></div><div id=\"okbox\"></div><div id=\"shortbox\"></div>"
         + "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
