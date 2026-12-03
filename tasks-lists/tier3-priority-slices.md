@@ -130,3 +130,41 @@ entries reaching loaded, ArrayBuffer FontFace load + register
 operations, iteration, 404 -> NetworkError + error status).
 Full gate after the slice: Browser Checks 1,553 ok / 0
 failed, ParityChecks exit 0. No engine changes in this slice.
+
+## Slice D — CSS Geometry Interfaces (§111)
+
+Built in the bindings as an evaluated setup script (the
+geometry types are pure math over stored components; the
+script-installed classes carry real prototype chains,
+@@toStringTag, and instanceof): DOMPointReadOnly/DOMPoint,
+DOMRectReadOnly/DOMRect, DOMQuad, DOMMatrixReadOnly/
+DOMMatrix with full 4x4 multiply and inverse (Gauss-Jordan),
+transformPoint with homogeneous divide, translate/scale/
+rotate/skew/flip (+Self variants on the mutable flavour),
+sequence / CSS-transform-string / dict / matrix construction,
+toFloat32Array/toFloat64Array (column-major), toJSON, and
+matrix()/matrix3d() serialisation. getBoundingClientRect()
+and getClientRects() now return genuine DOMRect instances
+(host code constructs through the captured original
+constructor, so a page overwriting window.DOMRect cannot
+divert layout answers); observer entry rects became DOMRect
+through the same path.
+
+NOT BUILT (recorded): DOMMatrix from a live SVGMatrix (no
+SVGMatrix type exists in the bindings; an SVGMatrix-shaped
+dict copies through duck-typing), WebKitCSSMatrix alias,
+preMultiplySelf / setMatrixValue / rotateFromVector /
+rotateAxisAngle / scale3d methods (the string parser accepts
+scale3d/rotate3d/perspective), DOMQuad.getPoint (the spec
+surface is p1..p4, which is built). Recorded deviations:
+unparseable transform strings throw TypeError rather than
+SyntaxError; transform-string percentages resolve as bare
+numbers (no reference box in the constructor context);
+cross-realm instances fail the instanceof brand gate.
+
+Checks §111: 40 checks (constructors, derived edges incl.
+negative sizes, getBoundingClientRect instanceof + values,
+hand-computed matrix compositions, inverse round trip,
+serialisation, TypeError probes). Full gate after the slice:
+Browser Checks 1,593 ok / 0 failed, ParityChecks exit 0.
+No engine changes in this slice.

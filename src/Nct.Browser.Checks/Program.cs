@@ -6905,6 +6905,137 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exi
 }
 else Console.WriteLine("110: skipped (no Lexbor/JSC or no system font fixture)");
 
+// ---- 111. CSS Geometry Interfaces: DOMPoint/DOMRect/DOMQuad/DOMMatrix.
+// The script-visible geometry types (Geometry Interfaces spec): the
+// constructors live as real JS classes installed by the bindings'
+// evaluated setup code, so prototype/constructor names and instanceof
+// work natively; getBoundingClientRect/getClientRects build their
+// answers through the captured DOMRect original. Hand-computed
+// values below pin the 2D composition order (post-multiply:
+// translate-then-scale scales the translation) and the derived-edge
+// rules; 3D paths are pinned through storage/multiplication and a
+// rotate3d/round-trip pair.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var geo111Fetch = new GeometryFetcher();
+    using var geo111View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), geo111Fetch), geo111Fetch, pageCapabilities: networkGrant);
+    await geo111View.NavigateAsync(new Uri("https://geo111.test/"));
+    geo111View.Relayout(1024, 768);
+    string E111(string script) => geo111View.Evaluate(script) as string ?? "";
+    bool B111(string script) => E111(script) == "yes";
+    string Probe111(string expr) => E111("(function(){ try { return String(" + expr + "); } catch (e) { return 'ERR:' + e.name; } })()");
+    Check(B111("(function(){ return ['DOMPoint','DOMPointReadOnly','DOMRect','DOMRectReadOnly','DOMQuad','DOMMatrix','DOMMatrixReadOnly'].every(function(n){ return typeof window[n] === 'function' && window[n] === globalThis[n]; }) ? 'yes' : 'no'; })()"),
+        "111: window exposes all seven geometry constructors as globals");
+    Check(Probe111("DOMPoint.name + '|' + DOMRect.name + '|' + DOMQuad.name + '|' + DOMMatrix.name") == "DOMPoint|DOMRect|DOMQuad|DOMMatrix",
+        "111: the constructor functions carry the spec names");
+    Check(B111("(function(){ return (new DOMPoint() instanceof DOMPoint) && (new DOMPoint() instanceof DOMPointReadOnly) && !(new DOMPointReadOnly() instanceof DOMPoint) && (new DOMRect() instanceof DOMRectReadOnly) && !(new DOMRectReadOnly() instanceof DOMRect) && (new DOMMatrix() instanceof DOMMatrixReadOnly) ? 'yes' : 'no'; })()"),
+        "111: mutable/readonly pairs chain by prototype with no upcast");
+    Check(Probe111("Object.prototype.toString.call(new DOMPoint()) + '|' + Object.prototype.toString.call(new DOMRect()) + '|' + Object.prototype.toString.call(new DOMQuad()) + '|' + Object.prototype.toString.call(new DOMMatrix())") == "[object DOMPoint]|[object DOMRect]|[object DOMQuad]|[object DOMMatrix]",
+        "111: instances report the spec tag strings");
+    Check(Probe111("[new DOMPoint().x, new DOMPoint().y, new DOMPoint().z, new DOMPoint().w].join(',')") == "0,0,0,1"
+        && Probe111("[new DOMRect().x, new DOMRect().y, new DOMRect().width, new DOMRect().height, new DOMRect().top, new DOMRect().right, new DOMRect().bottom, new DOMRect().left].join(',')") == "0,0,0,0,0,0,0,0"
+        && Probe111("new DOMMatrix().toString()") == "matrix(1, 0, 0, 1, 0, 0)",
+        "111: constructor defaults are zero (w 1, identity matrix)");
+    Check(Probe111("(function(){ var q = new DOMQuad(); return [q.p1.x, q.p1.y, q.p1.z, q.p1.w, q.p4.x, q.p4.y, q.p4.z, q.p4.w].join(','); })()") == "0,0,0,1,0,0,0,1",
+        "111: a default DOMQuad carries four default points");
+    Check(Probe111("JSON.stringify(new DOMPoint(1, 2, 3, 4).toJSON())") == "{\"x\":1,\"y\":2,\"z\":3,\"w\":4}",
+        "111: DOMPoint keeps its four components and serialises them");
+    Check(Probe111("JSON.stringify(new DOMPoint(1, 2).toJSON())") == "{\"x\":1,\"y\":2,\"z\":0,\"w\":1}",
+        "111: DOMPoint fills missing z with 0 and w with 1");
+    Check(B111("(function(){ var p = new DOMPoint(); p.x = 5; p.w = 6; return (p.x === 5 && p.w === 6) ? 'yes' : 'no'; })()"),
+        "111: DOMPoint components are settable");
+    Check(Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMPointReadOnly.prototype, 'x'); return (d.get && !d.set) ? 'getonly' : 'other'; })()") == "getonly"
+        && Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMMatrixReadOnly.prototype, 'a'); return (d.get && !d.set) ? 'getonly' : 'other'; })()") == "getonly"
+        && Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMRect.prototype, 'x'); return (d.get && d.set) ? 'both' : 'other'; })()") == "both",
+        "111: readonly components expose getters only; mutable ones add setters");
+    Check(Probe111("JSON.stringify(DOMPoint.fromPoint({ x: 1, y: 2 }).toJSON())") == "{\"x\":1,\"y\":2,\"z\":0,\"w\":1}"
+        && Probe111("JSON.stringify(DOMPoint.fromPoint().toJSON())") == "{\"x\":0,\"y\":0,\"z\":0,\"w\":1}"
+        && Probe111("(function(){ var p = DOMPoint.fromPoint(new DOMPoint(1, 2, 3, 4)); return (p instanceof DOMPoint) && p.w === 4 ? 'yes' : 'no'; })()") == "yes",
+        "111: DOMPoint.fromPoint copies dicts and points with defaults");
+    Check(Probe111("JSON.stringify(new DOMRect(10, 20, 30, 40).toJSON())") == "{\"x\":10,\"y\":20,\"width\":30,\"height\":40,\"top\":20,\"right\":40,\"bottom\":60,\"left\":10}",
+        "111: DOMRect derives its edges from x/y/width/height");
+    Check(Probe111("JSON.stringify(new DOMRect(10, 20, -30, -40).toJSON())") == "{\"x\":10,\"y\":20,\"width\":-30,\"height\":-40,\"top\":-20,\"right\":10,\"bottom\":20,\"left\":-20}",
+        "111: negative sizes flip the derived edges by the min/max rules");
+    Check(Probe111("(function(){ var r = new DOMRect(10, 20, 30, 40); r.x = 0; r.width = 100; return JSON.stringify(r.toJSON()); })()") == "{\"x\":0,\"y\":20,\"width\":100,\"height\":40,\"top\":20,\"right\":100,\"bottom\":60,\"left\":0}",
+        "111: DOMRect setters move the box while the edges stay derived");
+    Check(Probe111("(function(){ var r = DOMRect.fromRect({ x: 1, y: 2, width: 3, height: 4 }); return (r instanceof DOMRect) + '|' + JSON.stringify(r.toJSON()); })()") == "true|{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"top\":2,\"right\":4,\"bottom\":6,\"left\":1}"
+        && Probe111("(function(){ var r = DOMRectReadOnly.fromRect(); return (r instanceof DOMRectReadOnly) + '|' + (r instanceof DOMRect) + '|' + r.x + ',' + r.width; })()") == "true|false|0,0",
+        "111: fromRect builds each flavour with zero defaults");
+    Check(B111("(function(){ var r = document.getElementById('vis').getBoundingClientRect(); return (r instanceof DOMRect) && (r instanceof DOMRectReadOnly) && r.constructor === DOMRect && r.x === 0 && r.y === 0 && r.width === 120 && r.height === 40 && r.top === 0 && r.left === 0 && r.right === 120 && r.bottom === 40 ? 'yes' : 'no'; })()"),
+        "111: getBoundingClientRect returns a DOMRect with the laid-out border box");
+    Check(Probe111("JSON.stringify(document.getElementById('vis').getBoundingClientRect().toJSON())") == "{\"x\":0,\"y\":0,\"width\":120,\"height\":40,\"top\":0,\"right\":120,\"bottom\":40,\"left\":0}",
+        "111: the fixture rect serialises with all eight properties");
+    Check(B111("(function(){ var rs = document.getElementById('vis').getClientRects(); return rs.length === 1 && (rs[0] instanceof DOMRect) && rs[0].width === 120 && document.getElementById('hidden').getClientRects().length === 0 ? 'yes' : 'no'; })()"),
+        "111: getClientRects returns one DOMRect per box, none for display:none");
+    Check(B111("document.getElementById('far').getBoundingClientRect().y === 2040 ? 'yes' : 'no'"),
+        "111: rects keep reporting document-space positions below the fold");
+    Check(Probe111("JSON.stringify(new DOMPoint(1, 2, 3).matrixTransform(new DOMMatrix().translate(10, 20)).toJSON())") == "{\"x\":11,\"y\":22,\"z\":3,\"w\":1}"
+        && Probe111("JSON.stringify(new DOMPoint(1, 2, 3, 4).matrixTransform(new DOMMatrix().translate(10, 20)).toJSON())") == "{\"x\":10.25,\"y\":20.5,\"z\":0.75,\"w\":4}",
+        "111: DOMPoint.matrixTransform applies the matrix (homogeneous w divides)");
+    Check(Probe111("new DOMPoint().matrixTransform({})") == "ERR:TypeError"
+        && Probe111("new DOMMatrix().multiply({})") == "ERR:TypeError"
+        && Probe111("new DOMMatrix(5)") == "ERR:TypeError"
+        && Probe111("new DOMMatrix('bogus')") == "ERR:TypeError"
+        && Probe111("new DOMMatrix([1, 2, 3])") == "ERR:TypeError"
+        && Probe111("new DOMQuad(5)") == "ERR:TypeError"
+        && Probe111("DOMPoint.fromPoint(null)") == "ERR:TypeError"
+        && Probe111("DOMMatrix.fromFloat32Array(new Float32Array(3))") == "ERR:TypeError",
+        "111: invalid geometry arguments throw TypeErrors");
+    Check(Probe111("new DOMMatrix().translate(10, 20).scale(2, 3).toString()") == "matrix(2, 0, 0, 3, 20, 60)"
+        && Probe111("new DOMMatrix().scale(2).toString()") == "matrix(2, 0, 0, 2, 0, 0)",
+        "111: translate-then-scale post-multiplies (the translation scales too)");
+    Check(Probe111("(function(){ var a = new DOMMatrix().translate(1, 2); var b = new DOMMatrix().scale(2, 3); return a.multiply(b).toString() + '|' + b.multiply(a).toString(); })()") == "matrix(2, 0, 0, 3, 2, 6)|matrix(2, 0, 0, 3, 1, 2)",
+        "111: multiply composes in order (the operands do not commute)");
+    Check(B111("(function(){ var m = new DOMMatrix().rotate(90); return Math.abs(m.a) < 1e-9 && Math.abs(m.b - 1) < 1e-9 && Math.abs(m.c + 1) < 1e-9 && Math.abs(m.d) < 1e-9 && m.e === 0 && m.f === 0 ? 'yes' : 'no'; })()"),
+        "111: rotate(90) matches the hand-computed quarter turn");
+    Check(Probe111("new DOMMatrix().translate(5, 0).flipX().toString()") == "matrix(-1, 0, 0, 1, -5, 0)"
+        && Probe111("new DOMMatrix().flipY().toString()") == "matrix(1, 0, 0, -1, 0, 0)",
+        "111: flipX/flipY mirror the axes (a translated flip moves the translation)");
+    Check(B111("(function(){ var m = new DOMMatrix().skewX(45); var n = new DOMMatrix().skewY(45); return Math.abs(m.c - 1) < 1e-12 && Math.abs(n.b - 1) < 1e-12 ? 'yes' : 'no'; })()"),
+        "111: skewX/skewY shear by the tangent of the angle");
+    Check(Probe111("new DOMMatrix().scale(2, 2, 1, 5, 5, 0).toString()") == "matrix(2, 0, 0, 2, 5, 5)",
+        "111: scale about an origin keeps the origin fixed");
+    Check(Probe111("JSON.stringify(new DOMMatrix([1, 0, 0, 1, 10, 20]).transformPoint({ x: 1, y: 2 }).toJSON())") == "{\"x\":11,\"y\":22,\"z\":0,\"w\":1}",
+        "111: transformPoint maps a point through the matrix");
+    Check(B111("(function(){ var m = new DOMMatrix().translate(5, -3).rotate(30).scale(2); var q = m.transformPoint(new DOMPoint(7, 11)); var r = m.inverse().transformPoint(q); return Math.abs(r.x - 7) < 1e-9 && Math.abs(r.y - 11) < 1e-9 && Math.abs(r.z) < 1e-9 && r.w === 1 ? 'yes' : 'no'; })()"),
+        "111: transformPoint round-trips through the inverse");
+    Check(B111("(function(){ var m = new DOMMatrix().translate(5, -3).rotate(30).scale(2); var p = m.multiply(m.inverse()); var d = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; var a = Array.from(p.toFloat64Array()); for (var i = 0; i < 16; i++) if (Math.abs(a[i] - d[i]) > 1e-9) return 'no'; return 'yes'; })()"),
+        "111: a matrix times its inverse is the identity (full 4x4 multiply)");
+    Check(B111("(function(){ var m = new DOMMatrix().scale(0); var i = m.inverse(); return isNaN(i.a) && !i.isIdentity ? 'yes' : 'no'; })()"),
+        "111: a singular matrix inverts to NaN components");
+    Check(B111("(function(){ var m = new DOMMatrix(); var i = m.inverse(); return (i !== m && m.isIdentity && i.isIdentity) ? 'yes' : 'no'; })()")
+        && B111("(function(){ var m = new DOMMatrix().translate(10, 20); var n = m.invertSelf(); return (n === m && m.e === -10 && m.f === -20) ? 'yes' : 'no'; })()"),
+        "111: inverse returns a new matrix; invertSelf rewrites in place");
+    Check(Probe111("(function(){ var m = new DOMMatrix(); return m.isIdentity + '|' + m.is2D; })()") == "true|true"
+        && Probe111("(function(){ var m = new DOMMatrix().translate(0, 0, 5); return m.isIdentity + '|' + m.is2D + '|' + m.toString().slice(0, 9); })()") == "false|false|matrix3d("
+        && Probe111("(function(){ var m = new DOMMatrix(); m.e = 5; m.m11 = 2; return m.e + ',' + m.a; })()") == "5,2",
+        "111: isIdentity/is2D track the components; a..f and m11..m44 are settable");
+    Check(B111("(function(){ var m = new DOMMatrix(); return (m.translateSelf(1, 2) === m && m.e === 1 && m.f === 2 && m.multiplySelf(new DOMMatrix().scale(2)) === m && m.a === 2 && m.e === 2) ? 'yes' : 'no'; })()")
+        && B111("(function(){ var m = new DOMMatrix(); var n = m.skewXSelf(45); var o = new DOMMatrix().rotateSelf(90); return (n === m && Math.abs(m.c - 1) < 1e-12 && Math.abs(o.b - 1) < 1e-9) ? 'yes' : 'no'; })()"),
+        "111: the Self variants mutate in place and return the same matrix");
+    Check(Probe111("new DOMMatrix([1, 2, 3, 4, 5, 6]).toString()") == "matrix(1, 2, 3, 4, 5, 6)"
+        && Probe111("new DOMMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1]).toString()") == "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1)"
+        && Probe111("new DOMMatrix('translate(10px, 20px)').toString()") == "matrix(1, 0, 0, 1, 10, 20)"
+        && Probe111("new DOMMatrix('translateX(10px) scale(2)').toString()") == "matrix(2, 0, 0, 2, 20, 0)"
+        && Probe111("new DOMMatrix('none').toString()") == "matrix(1, 0, 0, 1, 0, 0)",
+        "111: the constructor reads 6/16-sequences and transform strings");
+    Check(Probe111("(function(){ var c = new DOMMatrix().translate(1, 2); var d = new DOMMatrix(c); return (d instanceof DOMMatrix) + '|' + (d.toString() === c.toString()) + '|' + new DOMMatrix({ a: 2, e: 5 }).toString(); })()") == "true|true|matrix(2, 0, 0, 1, 5, 0)"
+        && Probe111("DOMMatrix.fromMatrix({ a: 3 }).toString()") == "matrix(3, 0, 0, 1, 0, 0)",
+        "111: the constructor and fromMatrix copy matrices and read dicts");
+    Check(Probe111("Array.from(new DOMMatrix().translate(10, 20).toFloat64Array()).join(',')") == "1,0,0,0,0,1,0,0,0,0,1,0,10,20,0,1"
+        && Probe111("(function(){ var t = new DOMMatrix().translate(10, 20); return (t.toFloat32Array() instanceof Float32Array) + '|' + t.toFloat32Array().length + '|' + DOMMatrix.fromFloat64Array(t.toFloat64Array()).toString(); })()") == "true|16|matrix(1, 0, 0, 1, 10, 20)",
+        "111: float arrays serialise column-major and fromFloat*Array restores them");
+    Check(Probe111("(function(){ var q = DOMQuad.fromRect({ x: 10, y: 20, width: 30, height: 40 }); return JSON.stringify(q.bounds.toJSON()) + '|' + (q.bounds instanceof DOMRectReadOnly) + '|' + (q.bounds instanceof DOMRect) + '|' + (typeof q.getBounds === 'function'); })()") == "{\"x\":10,\"y\":20,\"width\":30,\"height\":40,\"top\":20,\"right\":40,\"bottom\":60,\"left\":10}|true|false|true",
+        "111: DOMQuad.fromRect spans the rect; bounds is a DOMRectReadOnly (getBounds alias kept)");
+    Check(Probe111("(function(){ var q = DOMQuad.fromRect({ x: 10, y: 20, width: 30, height: 40 }); return [q.p1.x, q.p1.y, q.p3.x, q.p3.y].join(',') + '|' + (q.p1 instanceof DOMPoint) + '|' + (q.p1 !== q.p1); })()") == "10,20,40,60|true|true",
+        "111: quad corners read as fresh DOMPoint instances");
+    Check(Probe111("(function(){ var b = DOMQuad.fromQuad(DOMQuad.fromRect({ x: 1, y: 2, width: 3, height: 4 })).bounds; return JSON.stringify(b.toJSON()); })()") == "{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"top\":2,\"right\":4,\"bottom\":6,\"left\":1}"
+        && Probe111("JSON.stringify(new DOMQuad().toJSON())") == "{\"p1\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p2\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p3\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p4\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1}}",
+        "111: fromQuad round-trips through bounds; quads serialise per point");
+    Console.WriteLine("Browser geometry checks passed");
+}
+else Console.WriteLine("111: skipped (no Lexbor/JSC)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }

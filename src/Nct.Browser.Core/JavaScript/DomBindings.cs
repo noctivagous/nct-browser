@@ -894,6 +894,23 @@ internal sealed class DomBindings : IDisposable
     private IntPtr intersectionObserverClass;
     private IntPtr resizeObserverClass;
 
+    // ---- CSS Geometry Interfaces (slice 111) -------------------------------
+    // DOMPoint(ReadOnly), DOMRect(ReadOnly), DOMQuad and
+    // DOMMatrix(ReadOnly) live as real JS classes evaluated once per
+    // context (see GeometrySetupSource; the math-heavy parts stay in
+    // script rather than reimplemented in C#). The originals are
+    // captured here, published as window globals and protected, so
+    // host-side construction (getBoundingClientRect / getClientRects /
+    // observer entries) stays a genuine DOMRect even if the page
+    // replaces window.DOMRect.
+    private IntPtr domPointReadOnlyCtor;
+    private IntPtr domPointCtor;
+    private IntPtr domRectReadOnlyCtor;
+    private IntPtr domRectCtor;
+    private IntPtr domQuadCtor;
+    private IntPtr domMatrixReadOnlyCtor;
+    private IntPtr domMatrixCtor;
+
     private sealed class TextDecoderState { public required IncrementalDecoder Decoder; public required string Canonical; public bool Fatal; public bool IgnoreBom; }
     private sealed class TextDecoderHolder(TextDecoderState state, DomBindings bindings) { public TextDecoderState State = state; public DomBindings Bindings = bindings; }
     private sealed class BlobState { public required byte[] Data; public required string Type; public string? Name; public long LastModified; }
@@ -10727,9 +10744,716 @@ internal sealed class DomBindings : IDisposable
     // changes, plus the initial observation. Roots are the
     // viewport or an element; rootMargin accepts px and %.
 
+    /// <summary>Installs the CSS Geometry Interfaces surface
+    /// (slice 111): DOMPoint(ReadOnly), DOMRect(ReadOnly), DOMQuad
+    /// and DOMMatrix(ReadOnly) as real JS classes. The math-heavy
+    /// parts (4x4 multiply, transform-list parsing, inversion) live
+    /// in the evaluated setup class source below, so instances get
+    /// the right prototype/constructor names and native instanceof
+    /// for free; host-side rect construction goes through the
+    /// captured originals.</summary>
+    private void InstallGeometryTypes()
+    {
+        var source = JSStringCreateWithUTF8CString(GeometrySetupSource);
+        IntPtr result;
+        try
+        {
+            result = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var exception);
+            if (exception != IntPtr.Zero || result == IntPtr.Zero || !JSValueIsObject(context, result)) return;
+        }
+        finally { JSStringRelease(source); }
+        domPointReadOnlyCtor = CaptureGeometryCtor(result, "DOMPointReadOnly");
+        domPointCtor = CaptureGeometryCtor(result, "DOMPoint");
+        domRectReadOnlyCtor = CaptureGeometryCtor(result, "DOMRectReadOnly");
+        domRectCtor = CaptureGeometryCtor(result, "DOMRect");
+        domQuadCtor = CaptureGeometryCtor(result, "DOMQuad");
+        domMatrixReadOnlyCtor = CaptureGeometryCtor(result, "DOMMatrixReadOnly");
+        domMatrixCtor = CaptureGeometryCtor(result, "DOMMatrix");
+    }
+
+    private IntPtr CaptureGeometryCtor(IntPtr holder, string name)
+    {
+        var ctor = GetNamedProp(context, holder, name);
+        if (ctor == IntPtr.Zero || !JSObjectIsFunction(context, ctor)) return IntPtr.Zero;
+        JSValueProtect(context, ctor);
+        SetGlobal(name, ctor);
+        return ctor;
+    }
+
+    private const string GeometrySetupSource = """
+        (() => {
+          function own(o, name, value) { Object.defineProperty(o, name, { value: value, writable: true, configurable: true }); }
+          function reqObject(v, what) {
+            if (v === null || v === undefined || (typeof v !== 'object' && typeof v !== 'function'))
+              throw new TypeError(what + ' must be an object.');
+          }
+
+          // ---- DOMPoint ----
+          class DOMPointReadOnly {
+            constructor(x, y, z, w) {
+              own(this, '_x', Number(x === undefined ? 0 : x));
+              own(this, '_y', Number(y === undefined ? 0 : y));
+              own(this, '_z', Number(z === undefined ? 0 : z));
+              own(this, '_w', Number(w === undefined ? 1 : w));
+            }
+            get x() { return this._x; }
+            get y() { return this._y; }
+            get z() { return this._z; }
+            get w() { return this._w; }
+            static fromPoint(p) {
+              if (p === undefined) p = {};
+              reqObject(p, 'DOMPoint.fromPoint argument');
+              return new this(
+                p.x === undefined ? 0 : Number(p.x),
+                p.y === undefined ? 0 : Number(p.y),
+                p.z === undefined ? 0 : Number(p.z),
+                p.w === undefined ? 1 : Number(p.w));
+            }
+            matrixTransform(m) {
+              if (!(m instanceof DOMMatrixReadOnly))
+                throw new TypeError('DOMPoint.matrixTransform requires a DOMMatrix.');
+              return m.transformPoint(this);
+            }
+            toJSON() { return { x: this._x, y: this._y, z: this._z, w: this._w }; }
+          }
+          // NOTE: the getters are redeclared here: a subclass
+          // setter alone would shadow (not extend) the inherited
+          // getter, reading back as undefined.
+          class DOMPoint extends DOMPointReadOnly {
+            get x() { return this._x; }
+            set x(v) { this._x = Number(v); }
+            get y() { return this._y; }
+            set y(v) { this._y = Number(v); }
+            get z() { return this._z; }
+            set z(v) { this._z = Number(v); }
+            get w() { return this._w; }
+            set w(v) { this._w = Number(v); }
+          }
+
+          // ---- DOMRect ----
+          class DOMRectReadOnly {
+            constructor(x, y, width, height) {
+              own(this, '_x', Number(x === undefined ? 0 : x));
+              own(this, '_y', Number(y === undefined ? 0 : y));
+              own(this, '_w', Number(width === undefined ? 0 : width));
+              own(this, '_h', Number(height === undefined ? 0 : height));
+            }
+            get x() { return this._x; }
+            get y() { return this._y; }
+            get width() { return this._w; }
+            get height() { return this._h; }
+            get top() { return Math.min(this._y, this._y + this._h); }
+            get right() { return Math.max(this._x, this._x + this._w); }
+            get bottom() { return Math.max(this._y, this._y + this._h); }
+            get left() { return Math.min(this._x, this._x + this._w); }
+            static fromRect(r) {
+              if (r === undefined) r = {};
+              reqObject(r, 'DOMRect.fromRect argument');
+              return new this(
+                r.x === undefined ? 0 : Number(r.x),
+                r.y === undefined ? 0 : Number(r.y),
+                r.width === undefined ? 0 : Number(r.width),
+                r.height === undefined ? 0 : Number(r.height));
+            }
+            toJSON() {
+              return { x: this.x, y: this.y, width: this.width, height: this.height,
+                top: this.top, right: this.right, bottom: this.bottom, left: this.left };
+            }
+          }
+          // NOTE: the getters are redeclared here (see DOMPoint):
+          // a lone subclass setter would shadow the base getter.
+          class DOMRect extends DOMRectReadOnly {
+            get x() { return this._x; }
+            set x(v) { this._x = Number(v); }
+            get y() { return this._y; }
+            set y(v) { this._y = Number(v); }
+            get width() { return this._w; }
+            set width(v) { this._w = Number(v); }
+            get height() { return this._h; }
+            set height(v) { this._h = Number(v); }
+          }
+
+          // ---- DOMQuad ----
+          function quadPoint(v, what) {
+            if (v === undefined) return { x: 0, y: 0, z: 0, w: 1 };
+            if (v === null || (typeof v !== 'object' && typeof v !== 'function'))
+              throw new TypeError('DOMQuad constructor: ' + what + ' must be a point dictionary.');
+            return { x: v.x === undefined ? 0 : Number(v.x),
+              y: v.y === undefined ? 0 : Number(v.y),
+              z: v.z === undefined ? 0 : Number(v.z),
+              w: v.w === undefined ? 1 : Number(v.w) };
+          }
+          class DOMQuad {
+            constructor(p1, p2, p3, p4) {
+              own(this, '_p1', quadPoint(p1, 'p1'));
+              own(this, '_p2', quadPoint(p2, 'p2'));
+              own(this, '_p3', quadPoint(p3, 'p3'));
+              own(this, '_p4', quadPoint(p4, 'p4'));
+            }
+            get p1() { const p = this._p1; return new DOMPoint(p.x, p.y, p.z, p.w); }
+            get p2() { const p = this._p2; return new DOMPoint(p.x, p.y, p.z, p.w); }
+            get p3() { const p = this._p3; return new DOMPoint(p.x, p.y, p.z, p.w); }
+            get p4() { const p = this._p4; return new DOMPoint(p.x, p.y, p.z, p.w); }
+            getBounds() {
+              const x1 = Math.min(this._p1.x, this._p2.x, this._p3.x, this._p4.x);
+              const y1 = Math.min(this._p1.y, this._p2.y, this._p3.y, this._p4.y);
+              const x2 = Math.max(this._p1.x, this._p2.x, this._p3.x, this._p4.x);
+              const y2 = Math.max(this._p1.y, this._p2.y, this._p3.y, this._p4.y);
+              return new DOMRectReadOnly(x1, y1, x2 - x1, y2 - y1);
+            }
+            get bounds() { return this.getBounds(); }
+            static fromRect(r) {
+              if (r === undefined) r = {};
+              reqObject(r, 'DOMQuad.fromRect argument');
+              const x = r.x === undefined ? 0 : Number(r.x);
+              const y = r.y === undefined ? 0 : Number(r.y);
+              const w = r.width === undefined ? 0 : Number(r.width);
+              const h = r.height === undefined ? 0 : Number(r.height);
+              return new this({ x: x, y: y }, { x: x + w, y: y }, { x: x + w, y: y + h }, { x: x, y: y + h });
+            }
+            static fromQuad(q) {
+              reqObject(q, 'DOMQuad.fromQuad argument');
+              const keys = ['p1', 'p2', 'p3', 'p4'];
+              for (const k of keys)
+                if (q[k] === undefined) throw new TypeError('DOMQuad.fromQuad requires ' + k + '.');
+              return new this(q.p1, q.p2, q.p3, q.p4);
+            }
+            toJSON() {
+              const j = p => ({ x: p.x, y: p.y, z: p.z, w: p.w });
+              return { p1: j(this._p1), p2: j(this._p2), p3: j(this._p3), p4: j(this._p4) };
+            }
+          }
+
+          // ---- DOMMatrix ----
+          // Storage order is m11, m12, m13, m14, m21, ... m44 (the
+          // canonical 16-sequence shared by the sequence constructor,
+          // toFloat32Array/toFloat64Array and matrix3d() serialisation).
+          // Points are row vectors: x' = m11*x + m21*y + m31*z + m41*w.
+          // Composition post-multiplies (M.translate(t) is M * T), and
+          // the CSS transform list applies left to right by the same
+          // successive post-multiplication, so a parsed list and the
+          // equivalent method chain agree.
+          const MID = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+          function mulM(a, b) {
+            const c = new Array(16);
+            for (let r = 0; r < 4; r++)
+              for (let col = 0; col < 4; col++) {
+                let s = 0;
+                for (let k = 0; k < 4; k++) s += a[r * 4 + k] * b[k * 4 + col];
+                c[r * 4 + col] = s;
+              }
+            return c;
+          }
+          function invertM(m) {
+            const a = [];
+            for (let r = 0; r < 4; r++)
+              a.push([m[r * 4], m[r * 4 + 1], m[r * 4 + 2], m[r * 4 + 3],
+                r === 0 ? 1 : 0, r === 1 ? 1 : 0, r === 2 ? 1 : 0, r === 3 ? 1 : 0]);
+            for (let c = 0; c < 4; c++) {
+              let piv = c;
+              for (let r = c; r < 4; r++) if (Math.abs(a[r][c]) > Math.abs(a[piv][c])) piv = r;
+              if (a[piv][c] === 0) return null;
+              if (piv !== c) { const t = a[piv]; a[piv] = a[c]; a[c] = t; }
+              const d = a[c][c];
+              for (let k = 0; k < 8; k++) a[c][k] /= d;
+              for (let r = 0; r < 4; r++) {
+                if (r === c) continue;
+                const f = a[r][c];
+                if (f !== 0) for (let k = 0; k < 8; k++) a[r][k] -= f * a[c][k];
+              }
+            }
+            const inv = [];
+            for (let r = 0; r < 4; r++) for (let k = 4; k < 8; k++) inv.push(a[r][k]);
+            return inv;
+          }
+          function parseNum(t) {
+            const s = String(t).trim();
+            if (s === '') return NaN;
+            return Number(s);
+          }
+          function toLength(t) {
+            const s = String(t).trim().toLowerCase();
+            if (s.endsWith('px')) return parseNum(s.slice(0, -2));
+            if (s.endsWith('%')) return parseNum(s.slice(0, -1));
+            return parseNum(s);
+          }
+          function toAngle(t) {
+            const s = String(t).trim().toLowerCase();
+            const units = [['grad', 0.9], ['rad', 180 / Math.PI], ['deg', 1], ['turn', 360]];
+            for (const u of units) {
+              if (s.endsWith(u[0])) {
+                const v = parseNum(s.slice(0, -u[0].length));
+                return Number.isNaN(v) ? NaN : v * u[1];
+              }
+            }
+            return parseNum(s);
+          }
+          function transM(tx, ty, tz) { const m = MID.slice(); m[12] = tx; m[13] = ty; m[14] = tz; return m; }
+          function scaleM(sx, sy, sz) { const m = MID.slice(); m[0] = sx; m[5] = sy; m[10] = sz; return m; }
+          function rotAxisM(x, y, z, deg) {
+            const len = Math.sqrt(x * x + y * y + z * z);
+            if (!(len > 0)) return MID.slice();
+            x /= len; y /= len; z /= len;
+            const r = deg * Math.PI / 180, c = Math.cos(r), s = Math.sin(r), t = 1 - c;
+            return [
+              x * x * t + c, -(x * y * t - z * s), x * z * t + y * s, 0,
+              -(x * y * t + z * s), y * y * t + c, -(y * z * t - x * s), 0,
+              x * z * t - y * s, -(y * z * t + x * s), z * z * t + c, 0,
+              0, 0, 0, 1];
+          }
+          function functionMatrix(name, args) {
+            const nums = args.map(parseNum);
+            const bad = nums.some(Number.isNaN);
+            switch (name) {
+              case 'matrix': {
+                if (args.length !== 6 || bad) return null;
+                return [nums[0], nums[1], 0, 0, nums[2], nums[3], 0, 0, 0, 0, 1, 0, nums[4], nums[5], 0, 1];
+              }
+              case 'matrix3d': {
+                if (args.length !== 16 || bad) return null;
+                return nums.slice();
+              }
+              case 'translate': {
+                if (args.length < 1 || args.length > 3) return null;
+                const v = args.map(toLength);
+                if (v.some(Number.isNaN)) return null;
+                return transM(v[0], args.length > 1 ? v[1] : 0, args.length > 2 ? v[2] : 0);
+              }
+              case 'translatex': {
+                if (args.length !== 1) return null;
+                const v = toLength(args[0]);
+                if (Number.isNaN(v)) return null;
+                return transM(v, 0, 0);
+              }
+              case 'translatey': {
+                if (args.length !== 1) return null;
+                const v = toLength(args[0]);
+                if (Number.isNaN(v)) return null;
+                return transM(0, v, 0);
+              }
+              case 'translatez': {
+                if (args.length !== 1) return null;
+                const v = toLength(args[0]);
+                if (Number.isNaN(v)) return null;
+                return transM(0, 0, v);
+              }
+              case 'translate3d': {
+                if (args.length !== 3) return null;
+                const v = args.map(toLength);
+                if (v.some(Number.isNaN)) return null;
+                return transM(v[0], v[1], v[2]);
+              }
+              case 'scale': {
+                if (args.length < 1 || args.length > 3) return null;
+                if (bad) return null;
+                return scaleM(nums[0], args.length > 1 ? nums[1] : nums[0], args.length > 2 ? nums[2] : 1);
+              }
+              case 'scalex': {
+                if (args.length !== 1 || bad) return null;
+                return scaleM(nums[0], 1, 1);
+              }
+              case 'scaley': {
+                if (args.length !== 1 || bad) return null;
+                return scaleM(1, nums[0], 1);
+              }
+              case 'scalez': {
+                if (args.length !== 1 || bad) return null;
+                return scaleM(1, 1, nums[0]);
+              }
+              case 'scale3d': {
+                if (args.length !== 3 || bad) return null;
+                return scaleM(nums[0], nums[1], nums[2]);
+              }
+              case 'rotate': {
+                if (args.length < 1 || args.length > 3) return null;
+                const v = args.map(toAngle);
+                if (v.some(Number.isNaN)) return null;
+                if (args.length === 1) return rotAxisM(0, 0, 1, v[0]);
+                return mulM(mulM(rotAxisM(1, 0, 0, v[0]), rotAxisM(0, 1, 0, v[1])),
+                  rotAxisM(0, 0, 1, args.length > 2 ? v[2] : 0));
+              }
+              case 'rotatex': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                return rotAxisM(1, 0, 0, v);
+              }
+              case 'rotatey': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                return rotAxisM(0, 1, 0, v);
+              }
+              case 'rotatez': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                return rotAxisM(0, 0, 1, v);
+              }
+              case 'rotate3d': {
+                if (args.length !== 4) return null;
+                const x = parseNum(args[0]), y = parseNum(args[1]), z = parseNum(args[2]), a = toAngle(args[3]);
+                if (Number.isNaN(x) || Number.isNaN(y) || Number.isNaN(z) || Number.isNaN(a)) return null;
+                return rotAxisM(x, y, z, a);
+              }
+              case 'skew': {
+                if (args.length < 1 || args.length > 2) return null;
+                const v = args.map(toAngle);
+                if (v.some(Number.isNaN)) return null;
+                const tx = Math.tan(v[0] * Math.PI / 180);
+                const ty = args.length > 1 ? Math.tan(v[1] * Math.PI / 180) : 0;
+                return [1, ty, 0, 0, tx, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+              }
+              case 'skewx': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                const t = Math.tan(v * Math.PI / 180);
+                return [1, 0, 0, 0, t, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+              }
+              case 'skewy': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                const t = Math.tan(v * Math.PI / 180);
+                return [1, t, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+              }
+              case 'perspective': {
+                if (args.length !== 1) return null;
+                const v = toLength(args[0]);
+                if (Number.isNaN(v) || v <= 0) return null;
+                const m = MID.slice();
+                m[14] = -1 / v;
+                return m;
+              }
+              default: return null;
+            }
+          }
+          function parseTransformList(src) {
+            const text = String(src).trim().toLowerCase();
+            if (text === '' || text === 'none') return MID.slice();
+            let m = MID.slice();
+            let i = 0;
+            const isGap = ch => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === ',';
+            const isName = ch => (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+            while (true) {
+              while (i < text.length && isGap(text[i])) i++;
+              if (i >= text.length) break;
+              let j = i;
+              while (j < text.length && isName(text[j])) j++;
+              const name = text.slice(i, j);
+              if (name === '') return null;
+              while (j < text.length && isGap(text[j])) j++;
+              if (j >= text.length || text[j] !== '(') return null;
+              let depth = 0, k = j;
+              for (; k < text.length; k++) {
+                if (text[k] === '(') depth++;
+                else if (text[k] === ')') { depth--; if (depth === 0) break; }
+              }
+              if (k >= text.length) return null;
+              const parts = text.slice(j + 1, k).split(',').join(' ').split(/\s+/).filter(s => s.length > 0);
+              const f = functionMatrix(name, parts);
+              if (f === null) return null;
+              m = mulM(m, f);
+              i = k + 1;
+            }
+            return m;
+          }
+          function dictMatrix(d) {
+            const c16 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24',
+              'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
+            const c6 = ['a', 'b', 'c', 'd', 'e', 'f'];
+            const m = MID.slice();
+            if (c16.some(k => d[k] !== undefined)) {
+              for (let k = 0; k < 16; k++) if (d[c16[k]] !== undefined) m[k] = Number(d[c16[k]]);
+              return m;
+            }
+            if (c6.some(k => d[k] !== undefined)) {
+              m[0] = d.a !== undefined ? Number(d.a) : 1;
+              m[1] = d.b !== undefined ? Number(d.b) : 0;
+              m[4] = d.c !== undefined ? Number(d.c) : 0;
+              m[5] = d.d !== undefined ? Number(d.d) : 1;
+              m[12] = d.e !== undefined ? Number(d.e) : 0;
+              m[13] = d.f !== undefined ? Number(d.f) : 0;
+            }
+            return m;
+          }
+          function floatSeq(a, what) {
+            reqObject(a, 'DOMMatrix.' + what + ' argument');
+            if (typeof a.length !== 'number' || a.length !== 16)
+              throw new TypeError('DOMMatrix.' + what + ' requires 16 elements.');
+            const v = [];
+            for (let k = 0; k < 16; k++) v.push(Number(a[k]));
+            return v;
+          }
+          function reqMatrix(o, what) {
+            if (!(o instanceof DOMMatrixReadOnly))
+              throw new TypeError(what + ' requires a DOMMatrix.');
+            return o;
+          }
+          function nan16() { return new Array(16).fill(NaN); }
+          class DOMMatrixReadOnly {
+            constructor(init) {
+              let m;
+              if (init === undefined) m = MID.slice();
+              else if (typeof init === 'string') {
+                const p = parseTransformList(init);
+                if (p === null) throw new TypeError('DOMMatrix constructor: could not parse the transform list.');
+                m = p;
+              }
+              else if (init instanceof DOMMatrixReadOnly) m = init._m.slice();
+              else if (init === null) throw new TypeError('DOMMatrix constructor: invalid initializer.');
+              else if (typeof init === 'object' || typeof init === 'function') {
+                if (typeof init.length === 'number') {
+                  const len = init.length;
+                  if (len !== 6 && len !== 16)
+                    throw new TypeError('DOMMatrix constructor: a number sequence must have 6 or 16 elements.');
+                  const v = [];
+                  for (let k = 0; k < len; k++) v.push(Number(init[k]));
+                  m = len === 6
+                    ? [v[0], v[1], 0, 0, v[2], v[3], 0, 0, 0, 0, 1, 0, v[4], v[5], 0, 1]
+                    : v.slice(0, 16);
+                } else {
+                  m = dictMatrix(init);
+                }
+              }
+              else throw new TypeError('DOMMatrix constructor: invalid initializer.');
+              own(this, '_m', m);
+            }
+            get a() { return this._m[0]; }
+            get b() { return this._m[1]; }
+            get c() { return this._m[4]; }
+            get d() { return this._m[5]; }
+            get e() { return this._m[12]; }
+            get f() { return this._m[13]; }
+            get m11() { return this._m[0]; }
+            get m12() { return this._m[1]; }
+            get m13() { return this._m[2]; }
+            get m14() { return this._m[3]; }
+            get m21() { return this._m[4]; }
+            get m22() { return this._m[5]; }
+            get m23() { return this._m[6]; }
+            get m24() { return this._m[7]; }
+            get m31() { return this._m[8]; }
+            get m32() { return this._m[9]; }
+            get m33() { return this._m[10]; }
+            get m34() { return this._m[11]; }
+            get m41() { return this._m[12]; }
+            get m42() { return this._m[13]; }
+            get m43() { return this._m[14]; }
+            get m44() { return this._m[15]; }
+            get is2D() {
+              const m = this._m;
+              return m[2] === 0 && m[3] === 0 && m[6] === 0 && m[7] === 0 &&
+                m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
+                m[14] === 0 && m[15] === 1;
+            }
+            get isIdentity() {
+              const m = this._m;
+              for (let k = 0; k < 16; k++) if (m[k] !== MID[k]) return false;
+              return true;
+            }
+            static fromMatrix(o) {
+              if (o === undefined) o = {};
+              return new this(o);
+            }
+            static fromFloat32Array(a) { return new this(floatSeq(a, 'fromFloat32Array')); }
+            static fromFloat64Array(a) { return new this(floatSeq(a, 'fromFloat64Array')); }
+            multiply(o) {
+              reqMatrix(o, 'DOMMatrix.multiply');
+              return new DOMMatrix(mulM(this._m, o._m));
+            }
+            translate(tx, ty, tz) {
+              return new DOMMatrix(mulM(this._m, transM(
+                Number(tx === undefined ? 0 : tx),
+                Number(ty === undefined ? 0 : ty),
+                Number(tz === undefined ? 0 : tz))));
+            }
+            scale(sx, sy, sz, ox, oy, oz) {
+              return new DOMMatrix(mulM(this._m, scaleArgs(sx, sy, sz, ox, oy, oz)));
+            }
+            rotate(rx, ry, rz) {
+              return new DOMMatrix(mulM(this._m, rotateArgs(rx, ry, rz)));
+            }
+            skewX(sx) {
+              const t = Math.tan(Number(sx === undefined ? 0 : sx) * Math.PI / 180);
+              return new DOMMatrix(mulM(this._m, [1, 0, 0, 0, t, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
+            }
+            skewY(sy) {
+              const t = Math.tan(Number(sy === undefined ? 0 : sy) * Math.PI / 180);
+              return new DOMMatrix(mulM(this._m, [1, t, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
+            }
+            flipX() {
+              const m = MID.slice();
+              m[0] = -1;
+              return new DOMMatrix(mulM(this._m, m));
+            }
+            flipY() {
+              const m = MID.slice();
+              m[5] = -1;
+              return new DOMMatrix(mulM(this._m, m));
+            }
+            inverse() {
+              const inv = invertM(this._m);
+              return new DOMMatrix(inv === null ? nan16() : inv);
+            }
+            transformPoint(p) {
+              if (p === undefined) p = {};
+              reqObject(p, 'DOMMatrix.transformPoint argument');
+              const x = p.x === undefined ? 0 : Number(p.x);
+              const y = p.y === undefined ? 0 : Number(p.y);
+              const z = p.z === undefined ? 0 : Number(p.z);
+              const w = p.w === undefined ? 1 : Number(p.w);
+              const m = this._m;
+              let X = m[0] * x + m[4] * y + m[8] * z + m[12] * w;
+              let Y = m[1] * x + m[5] * y + m[9] * z + m[13] * w;
+              let Z = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
+              const W = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+              if (W !== 0 && W !== 1) { X /= W; Y /= W; Z /= W; }
+              return new DOMPoint(X, Y, Z, W);
+            }
+            toFloat32Array() { return new Float32Array(this._m); }
+            toFloat64Array() { return new Float64Array(this._m); }
+            toJSON() {
+              const m = this._m;
+              return { a: m[0], b: m[1], c: m[4], d: m[5], e: m[12], f: m[13],
+                m11: m[0], m12: m[1], m13: m[2], m14: m[3],
+                m21: m[4], m22: m[5], m23: m[6], m24: m[7],
+                m31: m[8], m32: m[9], m33: m[10], m34: m[11],
+                m41: m[12], m42: m[13], m43: m[14], m44: m[15] };
+            }
+            toString() {
+              const m = this._m;
+              if (this.is2D)
+                return 'matrix(' + m[0] + ', ' + m[1] + ', ' + m[4] + ', ' + m[5] + ', ' + m[12] + ', ' + m[13] + ')';
+              return 'matrix3d(' + m.join(', ') + ')';
+            }
+          }
+          function scaleArgs(sx, sy, sz, ox, oy, oz) {
+            const X = sx === undefined ? 1 : Number(sx);
+            const Y = sy === undefined ? X : Number(sy);
+            const Z = sz === undefined ? 1 : Number(sz);
+            let m = scaleM(X, Y, Z);
+            if (ox !== undefined || oy !== undefined || oz !== undefined) {
+              const X0 = ox === undefined ? 0 : Number(ox);
+              const Y0 = oy === undefined ? 0 : Number(oy);
+              const Z0 = oz === undefined ? 0 : Number(oz);
+              m = mulM(mulM(transM(X0, Y0, Z0), m), transM(-X0, -Y0, -Z0));
+            }
+            return m;
+          }
+          function rotateArgs(rx, ry, rz) {
+            if (ry === undefined && rz === undefined)
+              return rotAxisM(0, 0, 1, Number(rx === undefined ? 0 : rx));
+            return mulM(mulM(
+              rotAxisM(1, 0, 0, Number(rx === undefined ? 0 : rx)),
+              rotAxisM(0, 1, 0, Number(ry === undefined ? 0 : ry))),
+              rotAxisM(0, 0, 1, Number(rz === undefined ? 0 : rz)));
+          }
+          // NOTE: getters redeclared beside the setters (see
+          // DOMPoint): lone subclass setters shadow base getters.
+          class DOMMatrix extends DOMMatrixReadOnly {
+            get a() { return this._m[0]; }
+            set a(v) { this._m[0] = Number(v); }
+            get b() { return this._m[1]; }
+            set b(v) { this._m[1] = Number(v); }
+            get c() { return this._m[4]; }
+            set c(v) { this._m[4] = Number(v); }
+            get d() { return this._m[5]; }
+            set d(v) { this._m[5] = Number(v); }
+            get e() { return this._m[12]; }
+            set e(v) { this._m[12] = Number(v); }
+            get f() { return this._m[13]; }
+            set f(v) { this._m[13] = Number(v); }
+            get m11() { return this._m[0]; }
+            set m11(v) { this._m[0] = Number(v); }
+            get m12() { return this._m[1]; }
+            set m12(v) { this._m[1] = Number(v); }
+            get m13() { return this._m[2]; }
+            set m13(v) { this._m[2] = Number(v); }
+            get m14() { return this._m[3]; }
+            set m14(v) { this._m[3] = Number(v); }
+            get m21() { return this._m[4]; }
+            set m21(v) { this._m[4] = Number(v); }
+            get m22() { return this._m[5]; }
+            set m22(v) { this._m[5] = Number(v); }
+            get m23() { return this._m[6]; }
+            set m23(v) { this._m[6] = Number(v); }
+            get m24() { return this._m[7]; }
+            set m24(v) { this._m[7] = Number(v); }
+            get m31() { return this._m[8]; }
+            set m31(v) { this._m[8] = Number(v); }
+            get m32() { return this._m[9]; }
+            set m32(v) { this._m[9] = Number(v); }
+            get m33() { return this._m[10]; }
+            set m33(v) { this._m[10] = Number(v); }
+            get m34() { return this._m[11]; }
+            set m34(v) { this._m[11] = Number(v); }
+            get m41() { return this._m[12]; }
+            set m41(v) { this._m[12] = Number(v); }
+            get m42() { return this._m[13]; }
+            set m42(v) { this._m[13] = Number(v); }
+            get m43() { return this._m[14]; }
+            set m43(v) { this._m[14] = Number(v); }
+            get m44() { return this._m[15]; }
+            set m44(v) { this._m[15] = Number(v); }
+            multiplySelf(o) {
+              reqMatrix(o, 'DOMMatrix.multiplySelf');
+              this._m = mulM(this._m, o._m);
+              return this;
+            }
+            translateSelf(tx, ty, tz) {
+              this._m = mulM(this._m, transM(
+                Number(tx === undefined ? 0 : tx),
+                Number(ty === undefined ? 0 : ty),
+                Number(tz === undefined ? 0 : tz)));
+              return this;
+            }
+            scaleSelf(sx, sy, sz, ox, oy, oz) {
+              this._m = mulM(this._m, scaleArgs(sx, sy, sz, ox, oy, oz));
+              return this;
+            }
+            rotateSelf(rx, ry, rz) {
+              this._m = mulM(this._m, rotateArgs(rx, ry, rz));
+              return this;
+            }
+            skewXSelf(sx) {
+              const t = Math.tan(Number(sx === undefined ? 0 : sx) * Math.PI / 180);
+              this._m = mulM(this._m, [1, 0, 0, 0, t, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+              return this;
+            }
+            skewYSelf(sy) {
+              const t = Math.tan(Number(sy === undefined ? 0 : sy) * Math.PI / 180);
+              this._m = mulM(this._m, [1, t, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+              return this;
+            }
+            invertSelf() {
+              const inv = invertM(this._m);
+              this._m = inv === null ? nan16() : inv;
+              return this;
+            }
+          }
+
+          // WebIDL @@toStringTag per interface, so
+          // Object.prototype.toString reports [object DOMPoint]
+          // etc. (a subclass inherits its parent's tag, hence one
+          // entry per class rather than relying on inheritance).
+          const tags = [[DOMPointReadOnly, 'DOMPointReadOnly'], [DOMPoint, 'DOMPoint'],
+            [DOMRectReadOnly, 'DOMRectReadOnly'], [DOMRect, 'DOMRect'],
+            [DOMQuad, 'DOMQuad'], [DOMMatrixReadOnly, 'DOMMatrixReadOnly'], [DOMMatrix, 'DOMMatrix']];
+          for (const pair of tags)
+            Object.defineProperty(pair[0].prototype, Symbol.toStringTag, { value: pair[1], configurable: true });
+
+          return { DOMPointReadOnly: DOMPointReadOnly, DOMPoint: DOMPoint,
+            DOMRectReadOnly: DOMRectReadOnly, DOMRect: DOMRect,
+            DOMQuad: DOMQuad, DOMMatrixReadOnly: DOMMatrixReadOnly, DOMMatrix: DOMMatrix };
+        })();
+        """;
+
     private void InstallGeometryAndObservers()
     {
         InstallWindowMetrics();
+        InstallGeometryTypes();
         intersectionObserverClass = CreateClass("NctIntersectionObserver", [],
         [
             ("observe", callIoObserve, 0),
@@ -10794,7 +11518,35 @@ internal sealed class DomBindings : IDisposable
     private RectD ViewportRectD() =>
         layout?.GetViewportRect() is { } v ? new RectD(v.X, v.Y, v.Width, v.Height) : new RectD(0, 0, 1024, 768);
 
+    /// <summary>Rect-shaped layout answers (slice 111): genuine
+    /// DOMRect instances built through the captured original
+    /// constructor, so `instanceof DOMRect` holds. The plain-object
+    /// shape below is only the fallback when geometry setup
+    /// failed; it preserves the same numeric properties.</summary>
     private IntPtr MakeRectObject(RectD rect)
+    {
+        if (domRectCtor != IntPtr.Zero)
+        {
+            var args = new[]
+            {
+                JSValueMakeNumber(context, rect.X),
+                JSValueMakeNumber(context, rect.Y),
+                JSValueMakeNumber(context, rect.Width),
+                JSValueMakeNumber(context, rect.Height),
+            };
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size * args.Length);
+            try
+            {
+                Marshal.Copy(args, 0, buffer, args.Length);
+                var obj = JSObjectCallAsConstructor(context, domRectCtor, (nuint)args.Length, buffer, out var exception);
+                if (exception == IntPtr.Zero && obj != IntPtr.Zero) return obj;
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        return MakePlainRectObject(rect);
+    }
+
+    private IntPtr MakePlainRectObject(RectD rect)
     {
         var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
         SetProp(obj, "x", JSValueMakeNumber(context, rect.X));
@@ -11289,6 +12041,9 @@ internal sealed class DomBindings : IDisposable
         readyWaiters.Clear();
         if (fontFaceCtorObject != IntPtr.Zero) constructorBindings.Remove(fontFaceCtorObject);
         fontFaceCtorObject = IntPtr.Zero;
+        foreach (var ctor in new[] { domPointReadOnlyCtor, domPointCtor, domRectReadOnlyCtor, domRectCtor, domQuadCtor, domMatrixReadOnlyCtor, domMatrixCtor })
+            if (ctor != IntPtr.Zero) JSValueUnprotect(context, ctor);
+        domPointReadOnlyCtor = domPointCtor = domRectReadOnlyCtor = domRectCtor = domQuadCtor = domMatrixReadOnlyCtor = domMatrixCtor = IntPtr.Zero;
         foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var entry in list) JSValueUnprotect(context, entry.Function);
         listeners.Clear();
         foreach (var id in timerCallbacks.Keys.ToArray()) { scheduler.Cancel(id); ReleaseTimerCallback(id); }
