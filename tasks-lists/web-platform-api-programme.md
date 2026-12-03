@@ -239,7 +239,9 @@ shim-level probe that logs dynamic-import requests during that
 module's evaluation.
 
 Slashdot's two location-read TypeErrors (scripts 25 and 29)
-still reproduce live and remain unreduced: replays of the same
+still reproduce live and remain unreduced (superseded: the
+fwcdn investigation below found the root cause; live Slashdot
+re-verification is still owed): replays of the same
 scripts in isolation (inline-only and full-script bisects) do
 NOT reproduce them — location reads succeed there and the
 scripts proceed to the known document.write frontier. The
@@ -267,3 +269,132 @@ the remaining scripts actually run, and any changes to module
 ordering or cancellation. Keep the 15-second guard observable
 while investigating; it is an escape path, not evidence of
 successful evaluation.
+
+## fwcdn investigation - findings (2026-12-03)
+
+The probe specification above was carried out. What the
+15-second limit waits on is now established: not module graph
+loading (the shim-boundary trace, NCT_MODULE_TRACE, shows the
+whole fwcdn graph served in ~7ms: 38 fetches, 68 resolves,
+zero misses), not a dynamic import (zero dynamic-import
+traffic during the wait), and not a page-scheduler task (the
+settle pump finds no work). The chunk has no top-level await
+of its own (AST-verified). The same captured inputs settle in
+Chrome (~1.5s) and in this browser on a bare page (81ms); the
+hang is environment-dependent.
+
+Bisect on the live Tom's document (stubbing at the checked
+transport - classic scripts are fetched through
+FetchCheckedAsync, not the script-request path) named the
+trigger: the Sourcepoint consent wrapper
+(cdn.privacy-mgmt.com/unified/wrapperMessagingWithoutDetection.js).
+Hawk ecomwidgets is cleared. The wrapper alone, on the
+stripped document, reproduces the wedge.
+
+Mechanism, confirmed with pre-wrapper trusted captures and a
+clean-realm predicate probe:
+
+- The wrapper's bundled core-js 3.10.2 REPLACES the global
+  Promise. Its forcing predicate was extracted from the
+  captured bundle: replacement fires when the source is not
+  already core-js AND NOT node AND NOT PromiseRejectionEvent.
+  This browser has no PromiseRejectionEvent (and no
+  document.createEvent), so the clause fires. Every other
+  predicate passes: the exact species expression
+  ((e.constructor = {})[Symbol.species] = t;
+  e.then(noop) instanceof t) is TRUE against the native
+  Promise, finally exists, Promise.all().catch runs. The UA
+  (NctBrowser/0.1) yields no engine version, so the version
+  early-pass never applies here. In Chrome the event exists,
+  the clause does not fire, and the exact stripped fixture
+  runs 30s with Promise never replaced.
+- core-js also patches the native prototype in place
+  (AUTOPSY6/7): Promise.prototype.then no longer holds the
+  native function; it holds a core-js wrapper that settles a
+  replacement promise through the captured original then and
+  returns the replacement. Constructor, species, resolve and
+  the prototype chain are intact. The native drain itself
+  works: a reaction registered by calling the captured
+  original then directly still delivers in the wedged realm.
+- NCT's queueMicrotask was (function (fn) {
+  Promise.resolve().then(fn); }) - it resolves Promise
+  dynamically at call time, so after replacement every host
+  microtask enters the replacement's engine, whose reactions
+  schedule through the global queueMicrotask: a circular
+  deferral in which no callback ever runs. MutationObserver
+  delivery rides the same function. Native promises reached
+  through the patched prototype starve for the same reason;
+  timers (host scheduler) keep running throughout.
+
+A second, independent defect was found by the same bisect:
+the Location object was the one JS value in DomBindings held
+natively without JSValueProtect and reachable only through
+its accessor's getter, so under real-page GC pressure JSC
+collected it and the stale pointer later read as unrelated
+objects (observed: an NctEvent, a module URL string). That
+is the mechanism behind the Tom's script 36 and Slashdot
+scripts 25/29 location TypeErrors. Fixed by protecting the
+value at install and unprotecting at dispose; verified on
+the reduced Tom's configurations (module settles,
+location.href correct). Live Slashdot re-verification is
+still owed.
+
+Reductions (preserved under tools/fixtures/microtask/):
+
+- Fixture A (reduction.html): a minimal replacement Promise
+  whose reactions schedule through queueMicrotask reproduces
+  the cycle only - replacement reactions, direct
+  queueMicrotask, MutationObserver and the caught rejection
+  never run; native reactions deliver in all control
+  positions; Chrome delivers everything. Switching only NCT's
+  queueMicrotask to a closure-captured native Promise
+  (diagnostic NCT_QM_NATIVE=1) makes fixture A match Chrome
+  entry for entry.
+- Fixture B (fixture-b.html): patch ONLY
+  Promise.prototype.then with the AUTOPSY6-shaped wrapper
+  (replacement engine queue flushed via the global
+  queueMicrotask). This reproduces the native starvation:
+  under BOTH the baseline and the diagnostic queueMicrotask,
+  a normal .then on a native promise, direct queueMicrotask
+  callbacks, MutationObserver delivery and the replacement
+  chain's rejection observation never run, while captured-then
+  calls and async-function continuations deliver and timers
+  advance. Chrome delivers every channel (reference order in
+  the fixture README). Two consequences: (1) the diagnostic
+  captured-Promise queueMicrotask is NOT a viable permanent
+  fix - it still routes through Promise.prototype.then, which
+  is exactly what core-js patches; the permanent scheduling
+  fix must enqueue without touching any page-visible Promise
+  surface (a native enqueue primitive via the JSC shim is the
+  direction under examination). (2) Fixture B does not spin
+  under either configuration, so the spin seen on the full
+  page under the diagnostic switch (traced to freyr.js's
+  Evaluate call, its body or its drain) needs more than the
+  prototype patch alone; bounded in-Evaluate instrumentation,
+  not more watchdog runs, is the next step there.
+- Variations C (delete prototype.constructor) and D (species
+  changes) were not built: AUTOPSY6 shows neither premise
+  occurs (constructor present and identical, species true).
+
+What lands on main with this record: the Location fix, and
+the env-gated diagnostic instrumentation used above
+(NCT_MODULE_TRACE, NCT_SPIN_TRACE, NCT_QM_NATIVE) - inert by
+default, kept for the remaining freyr and replay work; the
+NCT_QM_NATIVE switch is diagnostic only, not the fix.
+
+Still open: the two permanent corrections, in the advisor's
+order - (A) trusted microtask scheduling that never resolves
+page-replaceable globals, with the ordering/exception/
+lifecycle regression battery (fixtures A and B become Checks
+sections); (B) Promise rejection reporting
+(PromiseRejectionEvent, unhandledrejection/rejectionhandled
+with HTML timing), which also removes the reason core-js
+replaces Promise on real pages at all. Then:
+four-configuration validation, captured wrapper + fwcdn
+replay, live Tom's with the 15s guard retained (report actual
+module settlement, not absence of a timeout), live Slashdot
+location verification, and a GC-pressure regression for the
+Location fix. The Chrome-side predicate readout via the CDP
+probe's pred mode is still owed (that harness branch
+currently emits no predicate lines; the NCT values stand on
+the Step-19 probe run recorded in the investigation notes).

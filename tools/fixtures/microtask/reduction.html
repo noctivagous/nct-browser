@@ -1,0 +1,78 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>reduction-fixture</title></head>
+<body>
+<div id="x">fixture</div>
+<script>
+window.__log = [];
+window.__errs = [];
+window.__ticks = 0;
+function note(s) { window.__log.push(s); }
+function guard(label, fn) { try { fn(); } catch (e) { window.__errs.push(label + ": " + (e && e.message ? e.message : e)); } }
+window.__capP = window.Promise;
+window.__capThen = window.Promise.prototype.then;
+setInterval(function () { window.__ticks++; }, 100);
+guard("a1", function () { window.__capP.resolve("a1").then(function (v) { note("native-pre-ctor:" + v); }); });
+guard("a2", function () { window.__capThen.call(window.__capP.resolve("a2"), function (v) { note("native-pre-then:" + v); }); });
+guard("a2x", function () {
+  window.__capP.resolve().then(function () { throw new Error("native-callback-boom"); });
+  window.__capP.resolve().then(function () { note("native-after-throw"); });
+});
+note("sync1-done");
+</script>
+<script>
+guard("install", function () {
+  var qm = window.queueMicrotask;
+  function MP(executor) {
+    var self = this;
+    self._s = 0; self._v = void 0; self._q = [];
+    function settle(st, v) {
+      if (self._s) return;
+      if (st === 1 && v && typeof v.then === "function") { v.then(function (x) { settle(1, x); }, function (e) { settle(2, e); }); return; }
+      self._s = st; self._v = v;
+      var q = self._q; self._q = [];
+      for (var i = 0; i < q.length; i++) schedule(q[i]);
+    }
+    function schedule(h) {
+      qm(function () {
+        var cb = self._s === 1 ? h.onF : h.onR;
+        if (typeof cb !== "function") { if (self._s === 1) h.res(self._v); else h.rej(self._v); return; }
+        try { h.res(cb(self._v)); } catch (e) { h.rej(e); }
+      });
+    }
+    self.then = function (onF, onR) {
+      return new MP(function (res, rej) {
+        var h = { onF: onF, onR: onR, res: res, rej: rej };
+        if (self._s) schedule(h); else self._q.push(h);
+      });
+    };
+    try { executor(function (v) { settle(1, v); }, function (e) { settle(2, e); }); }
+    catch (e) { settle(2, e); }
+  }
+  MP.resolve = function (v) { return new MP(function (res) { res(v); }); };
+  MP.reject = function (e) { return new MP(function (_, rej) { rej(e); }); };
+  window.Promise = MP;
+  note("replaced");
+});
+</script>
+<script>
+guard("b1", function () { window.Promise.resolve("b1").then(function (v) { note("mp-reaction:" + v); }); });
+guard("a3", function () { window.__capP.resolve("a3").then(function (v) { note("native-post-ctor:" + v); }); });
+guard("a4", function () { window.__capThen.call(window.__capP.resolve("a4"), function (v) { note("native-post-then:" + v); }); });
+guard("b2", function () { queueMicrotask(function () { note("qm-ran"); }); });
+guard("b3", function () {
+  queueMicrotask(function () { throw new Error("qm-boom"); });
+  queueMicrotask(function () { note("qm-after-throw"); });
+});
+guard("b4", function () {
+  var mo = new MutationObserver(function () { note("mo-ran"); });
+  mo.observe(document.getElementById("x"), { childList: true });
+  document.getElementById("x").appendChild(document.createElement("i"));
+});
+guard("b5", function () { (async function () { await null; note("async-ran"); })(); });
+guard("b6", function () {
+  window.Promise.resolve().then(function () { throw new Error("mp-boom"); })
+    .then(null, function (e) { note("mp-caught:" + e.message); });
+});
+note("sync3-done");
+</script>
+</body></html>
