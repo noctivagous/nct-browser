@@ -958,3 +958,66 @@ implementation and acceptance work is otherwise complete:
 Workstreams A, B (+ corrections) and C are landed with their
 batteries, and the four-configuration matrix, wrapper/module
 replay and live verifications all stand at A+B+C.
+
+## Programme closure (2026-12-03, advisor final ruling on Report 12)
+
+The fwcdn programme is CLOSED for engineering. Final commits on
+main: A 0afa57d; B 2426a0f; verification record 418f65a;
+B corrections 26a7044; C a5cb968; scratch cleanup e3aa499;
+this closure record follows. Advisor tracker: 22/23 after this
+reconciliation - the remaining milestone (event constructor and
+security semantics) is partially satisfied and its outstanding
+part is formally TRANSFERRED below, not marked passed.
+
+Final acceptance results, recorded accurately: full Checks
+1111 ok / 0 failed, exit 0 (progression 939 -> 1041 A -> 1089 B
+-> 1099 B corrections -> 1111 C; includes the intervening
+nav-history section); ParityChecks exit 0; app build exit 0;
+fixtures A/B/C pass; four-configuration matrix measured with
+the advisor's expected pattern in every cell; captured wrapper
++ module replay passed; live Tom's Hardware settled under the
+15s guard (guard not fired). Staircase 7/7 and comparison
+25/26 are PRESERVED results from the verification pass, not
+reruns; the comparison failure is the standing metrics-fixture
+Times New Roman drift and remains open in the rendering
+backlog. Investigation baselines preserved: diag/fwcdn-baseline
+branch; the A-only build archive on the rig
+(C:\dev\nct-browser-snapshots\a-only-0afa57d, manifest +
+reproduction commands); fixtures and Chrome reference logs in
+tools/fixtures/microtask/.
+
+TRANSFERRED / OUTSTANDING (not passed, not part of this
+programme's closure):
+- Cross-origin muted-error handling: HTML requires rejection
+  tracking to return without notification when the applicable
+  classic script has muted errors. NCT has no cross-origin
+  script-error muting surface, so this standards requirement is
+  UNIMPLEMENTED - a security-related platform limitation.
+  Recorded here as an outstanding release-readiness item: its
+  exposure must be assessed before a public Release.
+- Workstream D (separate follow-on programme; do not begin
+  automatically): the four leak-class protect asymmetries
+  (styleWrappers values, functionPrototype, the engine
+  module-settle function, XHR handler/listener values) - when D
+  begins, verify their context-lifetime boundedness directly;
+  the B lifetime tests do not independently establish it for
+  those four implementations. PLUS the weak-rejection
+  candidate-filter growth question: the intrinsic WeakSet
+  resolves identity correctness, but the bare-pointer candidate
+  filter may accumulate addresses of collected promises in
+  long-lived documents; measure its long-lived behaviour.
+- Clean-machine packaging verification of the custom JSC
+  build: outstanding release-readiness task.
+- CDP probe pred-readout gap: harness backlog (P3).
+
+Scratch-file record: the Workstream C commit (a5cb968) was
+staged with a broad git add that swept in the untracked local
+folder tools/compare/testpages-local/ (54 HTML files, local
+layout-comparison fixtures derived from public page markup).
+Content check at closure: no credentials, tokens, personal
+data or confidential material found. The files were removed
+from the tree in e3aa499; they remain in a5cb968's history.
+Per the advisor's disposition, history is NOT rewritten
+(disproportionate for accidentally committed test material);
+the directory is now excluded via .gitignore, and staging in
+this repo is named-files-only with a staged-diff review.
