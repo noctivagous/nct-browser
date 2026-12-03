@@ -14,6 +14,14 @@
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The AI Live Editor's in-page layout capture, loaded into
+         headless Chrome by the chrome-layout / layout-compare
+         flags so both browsers report layout in the same format. -->
+    <EmbeddedResource Include="LayoutCapture.js" LogicalName="Nct.Browser.App.LayoutCapture.js" />
+    <None Remove="LayoutCapture.js" />
+    <Content Remove="LayoutCapture.js" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\Nct.Browser.Core\Nct.Browser.Core.csproj" />
     <ProjectReference Include="..\Nct.Browser.Rendering\Nct.Browser.Rendering.csproj" />
     <PackageReference Include="Microsoft.Maui.Controls" Version="10.0.0" />
