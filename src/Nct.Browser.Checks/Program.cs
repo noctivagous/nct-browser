@@ -4324,6 +4324,92 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("90: skipped (no Lexbor/JSC)");
 
+
+// 91: live-site API gaps closed against the December 2026 captures
+// (Tom's Hardware and Slashdot at browser cd1803a): the NodeList
+// global, CharacterData and its Text/Comment constructors,
+// document.head, window.dispatchEvent and window.frames, and
+// Function.prototype on host functions (crypto.randomUUID.bind).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var liveFetcher = new LiveFixFetcher();
+    var liveView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), liveFetcher), liveFetcher, pageCapabilities: networkGrant);
+    await liveView.NavigateAsync(new Uri("https://live.test/"));
+    string LEv(string script) => liveView.Evaluate(script) as string ?? "";
+    bool LB(string script) => LEv($"({script}) ? 'yes' : 'no'") == "yes";
+    string LProbe(string script)
+    {
+        try { liveView.Evaluate(script); return "ok"; }
+        catch (JavaScriptException ex) { return "ERR:" + (ex.Message.Contains("IndexSizeError") ? "IndexSizeError" : ex.Message); }
+    }
+
+    Check(LB("typeof NodeList === 'function'"), "91: the NodeList global exists");
+    Check(LB("document.querySelectorAll('div') instanceof NodeList"), "91: querySelectorAll returns a NodeList");
+    Check(LB("document.querySelectorAll('div').item(0) === document.querySelectorAll('div')[0]"), "91: NodeList item(0) is the first element");
+    Check(LB("document.querySelectorAll('div').item(99) === null"), "91: NodeList item() out of range is null");
+    Check(LB("typeof document.querySelectorAll('div').forEach === 'function'"), "91: NodeList forEach is available");
+    Check(LB("document.body.childNodes instanceof NodeList && document.body.childNodes.item(0) === document.body.childNodes[0]"), "91: childNodes is a NodeList with item()");
+    Check(LB("document.getElementsByTagName('div') instanceof HTMLCollection"), "91: getElementsByTagName returns an HTMLCollection");
+    Check(LB("document.getElementsByTagName('div').item(0) === document.querySelector('div')"), "91: HTMLCollection item(0) matches");
+
+    Check(LB("typeof CharacterData === 'function' && typeof Text === 'function' && typeof Comment === 'function'"), "91: CharacterData, Text and Comment globals exist");
+    liveView.Evaluate("window.__t = document.createTextNode('hello');");
+    Check(LB("window.__t instanceof CharacterData && window.__t instanceof Text"), "91: a text node is CharacterData and Text");
+    Check(LEv("window.__t.data") == "hello" && LEv("window.__t.nodeValue") == "hello" && LEv("window.__t.nodeName") == "#text", "91: data, nodeValue and nodeName read the text");
+    Check(LB("window.__t.length === 5"), "91: CharacterData length");
+    Check(LEv("window.__t.substringData(1, 3)") == "ell", "91: substringData");
+    liveView.Evaluate("window.__t.appendData('!'); window.__t.insertData(0, '>'); window.__t.deleteData(0, 1); window.__t.replaceData(5, 1, '?');");
+    Check(LEv("window.__t.data") == "hello?", "91: appendData/insertData/deleteData/replaceData compose");
+    liveView.Evaluate("window.__t2 = window.__t.splitText(2); document.body.appendChild(window.__t);");
+    Check(LEv("window.__t.data + '|' + window.__t2.data") == "he|llo?", "91: splitText splits and returns the new node");
+    Check(LB("new Text('made').data === 'made' && new Text('made') instanceof Text"), "91: the Text constructor builds a text node");
+    Check(LB("new Comment('note') instanceof CharacterData && new Comment('note').data === 'note'"), "91: the Comment constructor builds a comment node");
+    Check(LB("document.querySelector('div').nodeValue === null && document.querySelector('div').data === undefined"), "91: elements have null nodeValue and no data");
+    Check(LProbe("window.__t.substringData(99, 1)") == "ERR:IndexSizeError", "91: substringData out of range is an IndexSizeError");
+
+    Check(LB("document.head !== null && document.head.tagName === 'HEAD'"), "91: document.head is the head element");
+    Check(LB("document.head === document.querySelector('head')"), "91: document.head is the same wrapper as querySelector('head')");
+    liveView.Evaluate("document.head.appendChild(document.createElement('meta'));");
+    Check(LB("document.head.querySelector('meta') !== null"), "91: document.head.appendChild works (the Tom's Hardware shape)");
+
+    Check(LB("typeof window.dispatchEvent === 'function'"), "91: window.dispatchEvent exists");
+    liveView.Evaluate("window.__hits = []; window.addEventListener('nct-test', e => window.__hits.push(e.type));");
+    Check(LB("window.dispatchEvent(new Event('nct-test')) === true && window.__hits.join(',') === 'nct-test'"), "91: window.dispatchEvent delivers to window listeners and returns true");
+    liveView.Evaluate("window.addEventListener('nct-cancel', e => e.preventDefault());");
+    Check(LB("window.dispatchEvent(new Event('nct-cancel', { cancelable: true })) === false"), "91: window.dispatchEvent returns false when a cancelable event is prevented");
+    Check(LB("window.frames === window && window.parent === window && window.top === window"), "91: frames, parent and top are the window in a top-level page");
+
+    Check(LB("typeof DocumentType === 'function' && document.doctype === null"), "91: the DocumentType global exists and document.doctype is null (the import omits the doctype node)");
+    liveView.Evaluate("document.head.append(document.createElement('link'));");
+    Check(LB("document.head.querySelector('link') !== null"), "91: Element.append inserts (the document.head.append shape)");
+    Check(LB("typeof crypto.randomUUID.bind === 'function'"), "91: crypto.randomUUID has Function.prototype (bind exists)");
+    Check(LB("typeof crypto.randomUUID.bind(crypto)() === 'string' && crypto.randomUUID.bind(crypto)().length === 36"), "91: crypto.randomUUID.bind(crypto)() produces a UUID");
+    Check(LB("atob.bind(null)('aGk=') === 'hi' && typeof setTimeout.bind === 'function'"), "91: host functions generally carry bind");
+    liveView.Dispose();
+}
+else Console.WriteLine("91: skipped (no Lexbor/JSC)");
+
+
+// 92: module top-level await settles during the script stage
+// (live-site responsiveness/compatibility programme): a module
+// whose TLA waits on a timer task must settle because the stage
+// pumps the task queue while it waits — at cd1803a nothing pumped
+// during the wait, so the fwcdn module on Tom's Hardware could
+// only exit through the 15-second limit. A dynamic import outside
+// the discovered graph at TLA must reject, not hang.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var tlaFetcher = new TlaFetcher();
+    var tlaView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), tlaFetcher), tlaFetcher, pageCapabilities: networkGrant);
+    await tlaView.NavigateAsync(new Uri("https://tla.test/"));
+    string TEv(string script) => tlaView.Evaluate(script) as string ?? "";
+    Check(TEv("window.__tlaTimer || ''") == "settled", "92: a module whose top-level await waits on a timer settles during the script stage");
+    Check(TEv("window.__dynTla || ''") == "rejected", "92: a top-level dynamic import outside the discovered graph rejects instead of hanging");
+    Check(!tlaView.ScriptDiagnostics.Any(d => d.Contains("did not settle")), "92: no module hit the settle limit");
+    tlaView.Dispose();
+}
+else Console.WriteLine("92: skipped (no Lexbor/JSC)");
+
 Console.WriteLine("Browser page-context checks passed");
 
 static bool Throws<T>(Action action) where T : Exception
@@ -4843,6 +4929,51 @@ sealed class ApiFetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 91's fetcher: a headed page for the live-site
+/// API surface checks.</summary>
+sealed class LiveFixFetcher : PageFetcher
+{
+    private const string Html = """
+        <!DOCTYPE html><html><head><title>live</title></head><body>
+        <div id="x"><span id="y">text</span></div>
+        <p id="z">para</p>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 92's fetcher: modules whose top-level await
+/// depends on the task queue turning during the script stage.</summary>
+sealed class TlaFetcher : PageFetcher
+{
+    private const string Html = "<html><body>"
+        + "<script type=\"module\" src=\"https://tla.test/timer-entry.js\"></script>"
+        + "<script type=\"module\" src=\"https://tla.test/dyn-entry.js\"></script>"
+        + "</body></html>";
+
+    private static FetchedPage Js(Uri uri, string source) =>
+        new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(source));
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/timer-entry.js" => Js(uri, "await new Promise(r => setTimeout(r, 30)); window.__tlaTimer = 'settled';"),
+            "/dyn-entry.js" => Js(uri, "try { await import('./undiscovered.js'); window.__dynTla = 'loaded'; } catch { window.__dynTla = 'rejected'; }"),
+            _ => new FetchedPage(uri, 404, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default) =>
+        FetchCheckedAsync(uri, check, cancellationToken);
 }
 
 sealed class StressFetcher : PageFetcher

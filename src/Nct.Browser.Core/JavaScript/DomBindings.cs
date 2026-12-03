@@ -51,6 +51,7 @@ internal sealed class DomBindings : IDisposable
     private readonly IControlBridge? controls;
     private readonly IElementLayoutBridge? layout;
     private IntPtr hostFunctionClass;
+    private IntPtr functionPrototype;
     private IntPtr queueMicrotaskFunction;
     private readonly List<IntPtr> hostFunctionObjects = [];
     private readonly Dictionary<int, IntPtr> timerCallbacks = new();
@@ -78,6 +79,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callRemove = CallRemove;
     private static readonly GetPropertyCallback getDocumentElement = GetDocumentElement;
     private static readonly GetPropertyCallback getBody = GetBody;
+    private static readonly GetPropertyCallback getHead = GetHead;
     private static readonly CallAsFunctionCallback callGetElementById = CallGetElementById;
     private static readonly CallAsFunctionCallback callCreateElement = CallCreateElement;
     private static readonly CallAsFunctionCallback callCreateElementNS = CallCreateElementNS;
@@ -90,6 +92,18 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getCollectionProperty = CollectionGetProperty;
     private static readonly HasPropertyCallback hasCollectionProperty = CollectionHasProperty;
     private static readonly GetPropertyCallback getNodeType = GetNodeType;
+    private static readonly GetPropertyCallback getNodeName = GetNodeName;
+    private static readonly GetPropertyCallback getNodeValue = GetNodeValue;
+    private static readonly SetPropertyCallback setNodeValue = SetNodeValue;
+    private static readonly GetPropertyCallback getData = GetData;
+    private static readonly SetPropertyCallback setData = SetData;
+    private static readonly GetPropertyCallback getDataLength = GetDataLength;
+    private static readonly CallAsFunctionCallback callSubstringData = CallSubstringData;
+    private static readonly CallAsFunctionCallback callAppendData = CallAppendData;
+    private static readonly CallAsFunctionCallback callInsertData = CallInsertData;
+    private static readonly CallAsFunctionCallback callDeleteData = CallDeleteData;
+    private static readonly CallAsFunctionCallback callReplaceData = CallReplaceData;
+    private static readonly CallAsFunctionCallback callSplitText = CallSplitText;
     private static readonly GetPropertyCallback getFirstChild = GetFirstChild;
     private static readonly GetPropertyCallback getLastChild = GetLastChild;
     private static readonly GetPropertyCallback getChildNodes = GetChildNodes;
@@ -124,6 +138,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callInsertAdjacentHTML = CallInsertAdjacentHTML;
     private static readonly CallAsFunctionCallback callHostFunction = CallHostFunction;
     private static readonly CallAsFunctionCallback callPrepend = CallPrepend;
+    private static readonly CallAsFunctionCallback callAppend = CallAppend;
+    private static readonly GetPropertyCallback getDoctype = GetDoctype;
     private static readonly GetPropertyCallback getLang = GetLang;
     private static readonly SetPropertyCallback setLang = SetLang;
     private static readonly GetPropertyCallback getNavigatorCookieEnabled = GetNavigatorCookieEnabled;
@@ -470,9 +486,18 @@ internal sealed class DomBindings : IDisposable
         // window is the global object itself; the timer functions and
         // queueMicrotask are the scheduling surface (see JsTaskScheduler).
         SetGlobal("window", global);
+        // Same-realm frame aliases: with no child realms exposed (the
+        // iframe pilot keeps contentWindow null), frames, parent and
+        // top are the window itself, as they are for a top-level page
+        // in a browser. Tom's Hardware's consent stubs read
+        // window.frames[...] during initialisation.
+        SetGlobal("frames", global);
+        SetGlobal("parent", global);
+        SetGlobal("top", global);
         hostFunctionClass = CreateHostFunctionClass();
         SetGlobal("addEventListener", MakeHostFunction("windowAddEventListener"));
         SetGlobal("removeEventListener", MakeHostFunction("windowRemoveEventListener"));
+        SetGlobal("dispatchEvent", MakeHostFunction("windowDispatchEvent"));
         SetGlobal("setTimeout", MakeHostFunction("setTimeout"));
         SetGlobal("clearTimeout", MakeHostFunction("clearTimeout"));
         SetGlobal("setInterval", MakeHostFunction("setInterval"));
@@ -529,6 +554,14 @@ internal sealed class DomBindings : IDisposable
     {
         var handle = GCHandle.Alloc(new HostFunction(this, name) { State = state });
         var obj = JSObjectMake(context, hostFunctionClass, GCHandle.ToIntPtr(handle));
+        // A callable class instance does not inherit Function.prototype
+        // on this JavaScriptCore build, so .bind/.call/.apply read as
+        // undefined on every host function — Tom's Hardware died on
+        // crypto.randomUUID.bind. The host-function class carries no
+        // static values or functions, so setting the prototype cannot
+        // drop a static table (the hazard recorded at MakeWrapper).
+        if (functionPrototype == IntPtr.Zero) functionPrototype = EvaluateFunction("(Function.prototype)");
+        if (functionPrototype != IntPtr.Zero) JSObjectSetPrototype(context, obj, functionPrototype);
         JSValueProtect(context, obj);
         hostFunctionObjects.Add(obj);
         return obj;
@@ -554,6 +587,7 @@ internal sealed class DomBindings : IDisposable
         {
             "windowAddEventListener" => bindings.WindowAddListener(ctx, args),
             "windowRemoveEventListener" => bindings.WindowRemoveListener(ctx, args),
+            "windowDispatchEvent" => bindings.WindowDispatchEvent(ctx, args, out exception),
             "setTimeout" => bindings.StartTimer(ctx, args, interval: false),
             "setInterval" => bindings.StartTimer(ctx, args, interval: true),
             "clearTimeout" or "clearInterval" => bindings.StopTimer(ctx, args),
@@ -565,6 +599,9 @@ internal sealed class DomBindings : IDisposable
             "mutationDeliver" => bindings.DeliverMutations(ctx, host),
             "interfaceHasInstance" => bindings.InterfaceHasInstance(ctx, thisObject, args),
             "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
+            "constructTextHost" => bindings.ConstructTextFromHost(ctx, args),
+            "constructCommentHost" => bindings.ConstructCommentFromHost(ctx, args),
+            "nodeListItem" => bindings.NodeListItem(ctx, host, args),
             "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
             "makeXhr" => bindings.MakeXhrObject(ctx),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
@@ -2495,6 +2532,10 @@ internal sealed class DomBindings : IDisposable
         ("parentElement", getParentElement, null, 2),
         ("children", getChildren, null, 2),
         ("nodeType", getNodeType, null, 2),
+        ("nodeName", getNodeName, null, 2),
+        ("nodeValue", getNodeValue, setNodeValue, 0),
+        ("data", getData, setData, 0),
+        ("length", getDataLength, null, 2),
         ("firstChild", getFirstChild, null, 2),
         ("lastChild", getLastChild, null, 2),
         ("childNodes", getChildNodes, null, 2),
@@ -2550,8 +2591,15 @@ internal sealed class DomBindings : IDisposable
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("dispatchEvent", callDispatchEvent, 0),
+        ("substringData", callSubstringData, 0),
+        ("appendData", callAppendData, 0),
+        ("insertData", callInsertData, 0),
+        ("deleteData", callDeleteData, 0),
+        ("replaceData", callReplaceData, 0),
+        ("splitText", callSplitText, 0),
         ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
         ("prepend", callPrepend, 0),
+        ("append", callAppend, 0),
         ("focus", callFocus, 0),
         ("click", callClickElement, 0),
         ("checkValidity", callCheckValidity, 0),
@@ -2570,8 +2618,20 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        return MakeString(ctx, target?.Node.Name ?? "");
+        return MakeString(ctx, target is null || target.Node.Kind != BrowserNodeKind.Element ? "" : DisplayName(target.Node));
     }
+
+    /// <summary>The nodeName/tagName presentation of a node: HTML
+    /// elements report their name uppercased (the parser stores it
+    /// lowercased), foreign (SVG/MathML) elements keep their case,
+    /// and the non-element kinds report their #names.</summary>
+    private static string DisplayName(BrowserDocument.Node node) => node.Kind switch
+    {
+        BrowserNodeKind.Text => "#text",
+        BrowserNodeKind.Comment => "#comment",
+        BrowserNodeKind.Document => "#document",
+        _ => node.Namespace is null or "http://www.w3.org/1999/xhtml" ? (node.Name?.ToUpperInvariant() ?? "") : (node.Name ?? ""),
+    };
 
     /// <summary>iframe.contentDocument / contentWindow in the
     /// pilot: the child document renders (the host loads, styles,
@@ -3333,6 +3393,154 @@ internal sealed class DomBindings : IDisposable
         return MakeString(ctx, builder.ToString());
     }
 
+    // ---- CharacterData surface ------------------------------------------------
+    // Text and comment wrappers share the element class, so the data
+    // members live on the same static tables and gate on node kind:
+    // elements read them as undefined, as they do in a browser (the
+    // properties exist only on CharacterData). Tom's Hardware's
+    // scripts referenced the CharacterData global itself and died.
+
+    private static bool IsCharacterData(BrowserDocument.Node node) =>
+        node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment;
+
+    private static IntPtr GetNodeName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return MakeString(ctx, "");
+        return MakeString(ctx, DisplayName(target.Node));
+    }
+
+    private static IntPtr GetNodeValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        return IsCharacterData(target.Node) ? MakeString(ctx, target.Node.Text) : JSValueMakeNull(ctx);
+    }
+
+    private static bool SetNodeValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsCharacterData(target.Node)) return true;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, JSValueIsNull(ctx, value) ? "" : ToManagedString(ctx, value)));
+    }
+
+    private static IntPtr GetData(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsCharacterData(target.Node)) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, target.Node.Text);
+    }
+
+    private static bool SetData(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsCharacterData(target.Node)) return true;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, ToManagedString(ctx, value)));
+    }
+
+    private static IntPtr GetDataLength(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsCharacterData(target.Node)) return JSValueMakeUndefined(ctx);
+        return JSValueMakeNumber(ctx, target.Node.Text.Length);
+    }
+
+    private static int DataOffset(IntPtr ctx, IntPtr arguments, int index, int length, out bool inRange)
+    {
+        var raw = (long)JSValueToNumber(ctx, ReadArg(arguments, index), out _);
+        inRange = raw >= 0 && raw <= length;
+        return (int)Math.Clamp(raw, 0, length);
+    }
+
+    private static IntPtr CallSubstringData(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !IsCharacterData(target.Node) || count < 1) return MakeString(ctx, "");
+        var text = target.Node.Text;
+        var offset = DataOffset(ctx, arguments, 0, text.Length, out var inRange);
+        if (!inRange) { exception = target.Bindings.MakeNamedError("IndexSizeError", "The offset is out of range."); return JSValueMakeUndefined(ctx); }
+        var length = count >= 2 ? Math.Max(0L, (long)JSValueToNumber(ctx, ReadArg(arguments, 1), out _)) : text.Length - offset;
+        return MakeString(ctx, text.Substring(offset, (int)Math.Min(length, text.Length - offset)));
+    }
+
+    private static IntPtr CallAppendData(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !IsCharacterData(target.Node) || count < 1) return JSValueMakeUndefined(ctx);
+        var extra = ToManagedString(ctx, ReadArg(arguments, 0));
+        Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, target.Node.Text + extra));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallInsertData(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !IsCharacterData(target.Node) || count < 2) return JSValueMakeUndefined(ctx);
+        var text = target.Node.Text;
+        var offset = DataOffset(ctx, arguments, 0, text.Length, out var inRange);
+        if (!inRange) { exception = target.Bindings.MakeNamedError("IndexSizeError", "The offset is out of range."); return JSValueMakeUndefined(ctx); }
+        var extra = ToManagedString(ctx, ReadArg(arguments, 1));
+        Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, text.Insert(offset, extra)));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallDeleteData(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !IsCharacterData(target.Node) || count < 2) return JSValueMakeUndefined(ctx);
+        var text = target.Node.Text;
+        var offset = DataOffset(ctx, arguments, 0, text.Length, out var inRange);
+        if (!inRange) { exception = target.Bindings.MakeNamedError("IndexSizeError", "The offset is out of range."); return JSValueMakeUndefined(ctx); }
+        var length = Math.Max(0L, (long)JSValueToNumber(ctx, ReadArg(arguments, 1), out _));
+        Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, text.Remove(offset, (int)Math.Min(length, text.Length - offset))));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallReplaceData(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !IsCharacterData(target.Node) || count < 3) return JSValueMakeUndefined(ctx);
+        var text = target.Node.Text;
+        var offset = DataOffset(ctx, arguments, 0, text.Length, out var inRange);
+        if (!inRange) { exception = target.Bindings.MakeNamedError("IndexSizeError", "The offset is out of range."); return JSValueMakeUndefined(ctx); }
+        var length = Math.Max(0L, (long)JSValueToNumber(ctx, ReadArg(arguments, 1), out _));
+        var extra = ToManagedString(ctx, ReadArg(arguments, 2));
+        Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node,
+            text.Remove(offset, (int)Math.Min(length, text.Length - offset)).Insert(offset, extra)));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallSplitText(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Text || count < 1) return JSValueMakeNull(ctx);
+        var node = target.Node;
+        var text = node.Text;
+        var offset = DataOffset(ctx, arguments, 0, text.Length, out var inRange);
+        if (!inRange) { exception = target.Bindings.MakeNamedError("IndexSizeError", "The offset is out of range."); return JSValueMakeUndefined(ctx); }
+        BrowserDocument.Node? created = null;
+        Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            created = document.CreateText(text[offset..]);
+            document.SetText(node, text[..offset]);
+            if (node.Parent is { } parent) document.Insert(parent, created, IndexOfChild(parent, node) + 1);
+        });
+        return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(created);
+    }
+
     private static readonly HashSet<string> VoidElements = new(StringComparer.OrdinalIgnoreCase)
         { "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr" };
 
@@ -3658,6 +3866,28 @@ internal sealed class DomBindings : IDisposable
         foreach (var diagnostic in diagnostics) BrowserDebugLog.Log("dom", $"{logTag}: {diagnostic}");
     }
 
+    /// <summary>ParentNode.append: inserts nodes (or strings, as
+    /// text nodes) at the end of the element, in argument order —
+    /// the counterpart of prepend, exposed by Tom's Hardware's
+    /// document.head.append(...) call.</summary>
+    private static IntPtr CallAppend(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            for (int i = 0; i < (int)count; i++)
+            {
+                var arg = ReadArg(arguments, i);
+                var child = TargetOf(arg)?.Node ?? document.CreateText(ToManagedString(ctx, arg));
+                InsertChild(document, target.Node, child, null, target.Bindings);
+            }
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
     /// <summary>ParentNode.prepend: inserts nodes (or strings, as text nodes)
     /// at the start of the element, in argument order.</summary>
     private static IntPtr CallPrepend(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -3686,10 +3916,12 @@ internal sealed class DomBindings : IDisposable
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DocumentValues() =>
     [
         ("nodeType", getNodeType, null, 2),
+        ("doctype", getDoctype, null, 2),
         ("URL", getDocumentURL, null, 2),
         ("location", getDocumentLocation, setDocumentLocation, 0),
         ("documentElement", getDocumentElement, null, 2),
         ("body", getBody, null, 2),
+        ("head", getHead, null, 2),
         ("activeElement", getActiveElement, null, 2),
         ("cookie", getDocumentCookie, setDocumentCookie, 0)
     ];
@@ -3728,6 +3960,27 @@ internal sealed class DomBindings : IDisposable
         var body = target.Bindings.document.Descendants(target.Bindings.document.DocumentNode)
             .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase));
         return body is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(body);
+    }
+
+    private static IntPtr GetDoctype(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // The HTML import does not represent the doctype as a node
+        // ("Document type was omitted" is its recorded diagnostic),
+        // so document.doctype is null — the spec's answer for a
+        // document with no doctype. The DocumentType global exists
+        // so feature checks and instanceof references resolve.
+        exception = IntPtr.Zero;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetHead(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var head = target.Bindings.document.Descendants(target.Bindings.document.DocumentNode)
+            .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "head", StringComparison.OrdinalIgnoreCase));
+        return head is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(head);
     }
 
     private static IntPtr CallGetElementById(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -3815,7 +4068,7 @@ internal sealed class DomBindings : IDisposable
             var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
             found = selector.QueryAll(target.Bindings.document, target.Node);
         });
-        return target.Bindings.MakeArray(found.Select(n => target.Bindings.WrapNode(n)).ToArray());
+        return target.Bindings.MakeNodeList(found.Select(n => target.Bindings.WrapNode(n)).ToArray());
     }
 
     private IntPtr MakeArray(IntPtr[] items)
@@ -4040,7 +4293,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
-        return target.Bindings.MakeArray(target.Node.Children.Select(c => target.Bindings.WrapNode(c)).ToArray());
+        return target.Bindings.MakeNodeList(target.Node.Children.Select(c => target.Bindings.WrapNode(c)).ToArray());
     }
 
     private static IntPtr GetParentNode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -4891,6 +5144,44 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    /// <summary>window.dispatchEvent for a page-constructed event:
+    /// delivers the event object to the window bucket's listeners for
+    /// its type, at-target phase, and returns false when a cancelable
+    /// event was prevented. The event's target reads as the document,
+    /// matching DispatchWindowEvent's lifecycle delivery.</summary>
+    private IntPtr WindowDispatchEvent(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        EventState? state = null;
+        if (args.Length >= 1 && JSValueIsObject(ctx, args[0]))
+            try { state = EventStateOf(args[0]); } catch (InvalidCastException) { }
+        if (state is null)
+        {
+            exception = MakeNamedError("TypeError", "dispatchEvent requires an Event object.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue(state.Type, out var list) || list.Count == 0)
+            return JSValueMakeBoolean(ctx, !state.Prevented);
+        state.TargetNode ??= document.DocumentNode;
+        state.CurrentNode = document.DocumentNode;
+        state.Phase = 2;
+        var callArgs = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(callArgs, args[0]);
+            var global = JSContextGetGlobalObject(ctx);
+            foreach (var entry in list.ToArray())
+            {
+                if (entry.Once) RemoveListener(WindowListenerKey, state.Type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(ctx, entry.Function, global, 1, callArgs, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(ctx, ex));
+                if (state.StoppedImmediate) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentNode = null; }
+        return JSValueMakeBoolean(ctx, !state.Prevented);
+    }
+
     /// <summary>Fires an event at the window itself (lifecycle events).
     /// The event's target reads as the document, as it does for load in
     /// browsers. Returns true when a listener called preventDefault.</summary>
@@ -5056,11 +5347,19 @@ internal sealed class DomBindings : IDisposable
     {
         SetGlobal("postMessage", MakeHostFunction("windowPostMessage"));
         SetGlobal("__nctConstructEvent", MakeHostFunction("constructEventHost"));
+        SetGlobal("__nctConstructText", MakeHostFunction("constructTextHost"));
+        SetGlobal("__nctConstructComment", MakeHostFunction("constructCommentHost"));
         var eventTargetPrototype = MakeInterface("EventTarget", IntPtr.Zero, InterfaceKind.Illegal);
         nodePrototype = MakeInterface("Node", eventTargetPrototype, InterfaceKind.Illegal);
         elementPrototype = MakeInterface("Element", nodePrototype, InterfaceKind.Illegal);
         htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.Illegal);
         documentPrototype = MakeInterface("Document", nodePrototype, InterfaceKind.Illegal);
+        MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
+        MakeInterface("CharacterData", nodePrototype, InterfaceKind.Illegal);
+        MakeInterface("Text", nodePrototype, InterfaceKind.Text);
+        MakeInterface("Comment", nodePrototype, InterfaceKind.Comment);
+        MakeInterface("NodeList", IntPtr.Zero, InterfaceKind.Illegal);
+        MakeInterface("HTMLCollection", IntPtr.Zero, InterfaceKind.Illegal);
         var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
         MakeInterface("CustomEvent", eventPrototype, InterfaceKind.CustomEvent);
     }
@@ -5068,7 +5367,7 @@ internal sealed class DomBindings : IDisposable
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment }
 
     /// <summary>Creates an interface constructor and its prototype.
     /// The constructor is a real JavaScript function, evaluated from
@@ -5087,6 +5386,8 @@ internal sealed class DomBindings : IDisposable
         {
             InterfaceKind.Event => "(function Event(type, init) { return __nctConstructEvent(type, init, false); })",
             InterfaceKind.CustomEvent => "(function CustomEvent(type, init) { return __nctConstructEvent(type, init, true); })",
+            InterfaceKind.Text => "(function Text(data) { return __nctConstructText(data); })",
+            InterfaceKind.Comment => "(function Comment(data) { return __nctConstructComment(data); })",
             _ => $"(function {name}() {{ throw new TypeError('Illegal constructor'); }})",
         });
         interfaceNames[ctor] = name;
@@ -5133,6 +5434,43 @@ internal sealed class DomBindings : IDisposable
         return obj;
     }
 
+    /// <summary>The host halves of the Text/Comment constructors:
+    /// build the node in this bindings' document and hand back its
+    /// wrapper, which the JS constructor returns in place of its
+    /// implicit this.</summary>
+    private IntPtr ConstructTextFromHost(IntPtr ctx, IntPtr[] args) =>
+        WrapNode(document.CreateText(args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) ? ToManagedString(ctx, args[0]) : ""));
+
+    private IntPtr ConstructCommentFromHost(IntPtr ctx, IntPtr[] args) =>
+        WrapNode(document.CreateComment(args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) ? ToManagedString(ctx, args[0]) : ""));
+
+    /// <summary>A static NodeList over the given wrappers: a real
+    /// array (so length, indexing, forEach and iteration behave as
+    /// pages expect from the array they can observe) carrying a
+    /// non-enumerable item() and the tag the NodeList
+    /// Symbol.hasInstance answers from.</summary>
+    private IntPtr MakeNodeList(IntPtr[] items)
+    {
+        var array = MakeArray(items);
+        SetHiddenProp(array, "item", MakeHostFunction("nodeListItem", items));
+        SetHiddenProp(array, "__nctNodeList", JSValueMakeBoolean(context, true));
+        return array;
+    }
+
+    private void SetHiddenProp(IntPtr obj, string name, IntPtr value)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        try { JSObjectSetProperty(context, obj, jsName, value, 2, out _); }
+        finally { JSStringRelease(jsName); }
+    }
+
+    private IntPtr NodeListItem(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not IntPtr[] items || args.Length < 1) return JSValueMakeNull(ctx);
+        var index = (long)JSValueToNumber(ctx, args[0], out _);
+        return index >= 0 && index < items.Length ? items[(int)index] : JSValueMakeNull(ctx);
+    }
+
     /// <summary>Gives an interface constructor a working instanceof
     /// through Symbol.hasInstance: the wrappers are class objects
     /// whose prototype chain cannot be extended (see MakeWrapper),
@@ -5160,6 +5498,14 @@ internal sealed class DomBindings : IDisposable
         var obj = args[0];
         if (obj == JSContextGetGlobalObject(ctx))
             return JSValueMakeBoolean(ctx, name == "EventTarget");
+        if (name == "NodeList")
+            return JSValueMakeBoolean(ctx, JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctNodeList")));
+        if (name == "HTMLCollection")
+        {
+            LiveCollectionTarget? live = null;
+            try { live = LiveTargetOf(obj); } catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, live is not null);
+        }
         // Node wrappers carry a Target in their private data and
         // event objects an EventState; both casts are blind, so each
         // is attempted under a guard and the other is tried on a miss.
@@ -5174,6 +5520,9 @@ internal sealed class DomBindings : IDisposable
                 "Document" => node.Kind == BrowserNodeKind.Document,
                 "Element" => node.Kind == BrowserNodeKind.Element,
                 "HTMLElement" => node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node),
+                "CharacterData" => node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment,
+                "Text" => node.Kind == BrowserNodeKind.Text,
+                "Comment" => node.Kind == BrowserNodeKind.Comment,
                 _ => false,
             });
         }

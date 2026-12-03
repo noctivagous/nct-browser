@@ -49,7 +49,7 @@ internal static class Program
         var diagnostics = options.Url!.IsFile
             ? await view.LoadBytesAsync(await File.ReadAllBytesAsync(options.Url.LocalPath))
             : await view.NavigateAsync(options.Url);
-        var layout = view.Relayout(options.Width) ?? throw new InvalidOperationException("No page was loaded.");
+        var layout = view.Relayout(options.Width, options.Height) ?? throw new InvalidOperationException("No page was loaded.");
         int height = Math.Max(1, (int)Math.Ceiling(Math.Max(layout.ContentHeight, view.LastViewportHeight)));
         if (options.Screenshot is not null || options.Picture is not null || options.Pdf is not null)
         {
@@ -89,11 +89,34 @@ internal static class Program
         if (options.Dom is { } dom) await File.WriteAllTextAsync(dom, DebugInfo.DomJson(view));
         if (options.Diagnostics is { } diagnosticsPath) await File.WriteAllTextAsync(diagnosticsPath, string.Join(Environment.NewLine, diagnostics) + Environment.NewLine + DebugInfo.DiagnosticsText(view));
         if (options.Log is { } log) await File.WriteAllTextAsync(log, Regex.Replace(DebugInfo.LogText(), @"(?i)(debug token \(this launch\):\s*)[0-9a-f]{64}", "$1[redacted]"));
+        int exitCode = 0;
+        if (options.Layout is not null || options.ChromeLayout is not null || options.LayoutCompare is not null)
+        {
+            string? nctDump = null, chromeDump = null;
+            if (options.Layout is not null || options.LayoutCompare is not null)
+            {
+                nctDump = LayoutCompare.BuildNctDump(view, options.Url, options.Width, options.Height);
+                if (options.Layout is { } layoutPath) await File.WriteAllTextAsync(layoutPath, nctDump);
+            }
+            if (options.ChromeLayout is not null || options.LayoutCompare is not null)
+            {
+                chromeDump = await LayoutCompare.CaptureChromeDumpAsync(options.Url, options.Width, options.Height, options.ChromePath);
+                if (options.ChromeLayout is { } chromePath) await File.WriteAllTextAsync(chromePath, chromeDump);
+            }
+            if (options.LayoutCompare is { } comparePath && nctDump is not null && chromeDump is not null)
+            {
+                var outcome = LayoutCompare.Compare(nctDump, chromeDump, options.LayoutTolerance);
+                await File.WriteAllTextAsync(comparePath, outcome.Json);
+                Console.WriteLine($"Layout compare: {outcome.Compared} boxes compared, {outcome.Intersecting} intersecting, " +
+                    $"{outcome.Disjoint} disjoint, {outcome.Missing} missing on one side, {outcome.BeyondTolerance} beyond {options.LayoutTolerance}px tolerance.");
+                if (!outcome.Clean) exitCode = 1;
+            }
+        }
         Console.WriteLine($"Captured {options.Url} at {options.Width}x{height}.");
         foreach (var diagnostic in diagnostics) Console.Error.WriteLine($"Navigation: {diagnostic}");
         foreach (var diagnostic in view.StyleDiagnostics) Console.Error.WriteLine($"Style: {diagnostic}");
         foreach (var diagnostic in view.ImageDiagnostics) Console.Error.WriteLine($"Image: {diagnostic}");
         foreach (var diagnostic in view.ScriptDiagnostics) Console.Error.WriteLine($"Script: {diagnostic}");
-        return 0;
+        return exitCode;
     }
 }

@@ -2506,7 +2506,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             using var moduleTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             moduleTimeout.CancelAfter(TimeSpan.FromSeconds(15));
             BrowserDebugLog.Log("script", $"module {idx} evaluation started: {key}");
-            try { error = await engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, moduleTimeout.Token); }
+            try
+            {
+                var evaluation = engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, moduleTimeout.Token);
+                // Turn the page's task queue while the module settles:
+                // a top-level await on a timer, a fetch completion or
+                // a posted task can only resolve if the queue is
+                // pumped, and during the script stage nothing else
+                // pumps it (the shell's pump timer does not run the
+                // stage). Without this, such a module could never
+                // settle and the 15-second limit was the only exit —
+                // the fwcdn module on Tom's Hardware hit exactly that.
+                while (!evaluation.IsCompleted && !moduleTimeout.Token.IsCancellationRequested)
+                {
+                    try { context.JsEngine?.RunTasks(32); } catch (ObjectDisposedException) { break; }
+                    await Task.WhenAny(evaluation, Task.Delay(5, moduleTimeout.Token)).ConfigureAwait(false);
+                }
+                error = await evaluation;
+            }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 var message = $"module {key}: evaluation did not settle within 15 seconds; remaining scripts stopped";
@@ -3528,7 +3545,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (layoutWatch.ElapsedMilliseconds >= 100)
         {
             var ct = Cascade.LastTimings;
-            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={context.Layout.Fragments.Count}");
+            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={context.Layout.Fragments.Count}");
         }
         LayoutChildFrames(context);
         context.Trace.End(layoutTrace);

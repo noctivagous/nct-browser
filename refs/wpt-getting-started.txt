@@ -1,0 +1,175 @@
+> when you are trying to test the capabilities of your rendering engine, where do you start in https://whatwg.org/ and https://github.com/whatwg
+
+Start with the **HTML Standard** — specifically **Section 15: Rendering** at [html.spec.whatwg.org](https://html.spec.whatwg.org/#rendering) — which defines the default rendering rules for web browsers. That's your reference for what a rendering engine should produce.
+
+For the actual test suites, go to **web-platform-tests** (`web-platform-tests/wpt` on GitHub). The `html/` directory there contains the rendering-related tests, and each WHATWG standard (DOM, Fetch, URL, etc.) has its own subdirectory. The [wpt.fyi](https://wpt.fyi) dashboard shows those tests running against browser engines, so you can see pass/fail results per engine.
+
+The WHATWG's own [CONTRIBUTING guide](https://github.com/whatwg/meta/blob/main/CONTRIBUTING.md) confirms this workflow: for investigating behavior across engines, "the best way to do this is to host a small test case and report the results in various engines," or "skip straight to working on web-platform-tests."
+
+| Where | What it gives you |
+|---|---|
+| [html.spec.whatwg.org §15](https://html.spec.whatwg.org/#rendering) | The normative rendering rules (your spec) |
+| [web-platform-tests/wpt](https://github.com/web-platform-tests/wpt) | The cross-browser test suites (run these against your engine) |
+| [wpt.fyi](https://wpt.fyi) | Dashboard of results per engine |
+
+
+
+Here's a breakdown of the patterns you'll encounter, from the [HTTP Archive Web Almanac](https://almanac.httparchive.org/en/2025/page-weight) and related research:
+
+## Page Composition (Median)
+
+| Resource | Desktop | Mobile | Notes |
+|---|---|---|---|
+| HTML | 22 KB | 22 KB | Small — the DOM is built from this |
+| CSS | 82 KB | 77 KB | ~8 files, **render-blocking** |
+| JavaScript | 697 KB | 632 KB | ~22 files, **parser-blocking** by default |
+| Images | 1,058 KB | 911 KB | ~19 files, progressive |
+| Fonts | 139 KB | 122 KB | ~4 files |
+| **Total requests** | **~78** | **~71** | |
+
+**Key fact:** 98.1% of pages load at least one JS file. JavaScript has surpassed images as the most-requested resource type.
+
+## DOM Shape
+
+- **Median:** 594 elements, 18 levels deep
+- **90th percentile:** 1,716 elements
+- **Lighthouse thresholds:** warn at >1,500 nodes / >32 depth / >60 children per parent
+- **Long tail:** 1% of sites exceed depth 180,899 (generated content, infinite scroll, etc.)
+
+You should handle both the "typical" shallow case and the "generated app" case (React/Vue/Angular rendering thousands of nodes).
+
+## CSS Patterns
+
+- **Median:** 448 rules, 5,454 declarations
+- **87.4% of shipped CSS is unused** on initial load (measured via Chrome DevTools coverage across 218 sites)
+- 72% of sites ship >200 KB CSS but only 11–37% is needed for first paint
+
+**Common architectures you'll see:**
+- **Utility-first** (Tailwind): hundreds of small single-purpose classes, flat specificity
+- **BEM**: `.block__element--modifier` — flat class selectors, no descendant chains
+- **CSS-in-JS / CSS Modules**: hashed class names (`.css-1a2b3c`), injected at runtime
+- **Cascade Layers** (`@layer`): increasingly common for ordering
+- **CSS Custom Properties**: `var(--token)` everywhere for theming/design tokens
+- **Media queries**: responsive breakpoints (often 3–5 per page)
+- **`:has()`**: growing adoption, but **expensive** — worst case O(n²) on large DOMs with universal arguments
+
+**Selector matching** is right-to-left: the key (rightmost) selector drives cost. Class/ID selectors are cheap; `*` and broad attribute selectors as the key are expensive.
+
+## JavaScript Patterns
+
+- **55.9% of shipped JS is unused** on load; median unused is ~1.6 MB uncompressed
+- **375 KB** of the median page's JS is **third-party** (analytics, ads, chat widgets)
+- Median 33 script files per homepage
+
+**Execution modes you must handle:**
+
+| Mode | Behavior |
+|---|---|
+| Synchronous (default) | **Blocks HTML parsing** until executed |
+| `defer` | Downloads in parallel, executes after parsing, in order |
+| `async` | Downloads in parallel, executes ASAP (out of order) |
+| `type="module"` | Behaves like `defer`, resolves dependency graph first |
+
+**DOM manipulation patterns that stress the renderer:**
+- **Layout thrashing**: JS reads `offsetWidth` → forces sync layout → writes style → next read forces another layout. This is the #1 source of jank.
+- **Framework diffing**: React/Vue batch DOM mutations and commit them, but a large state change can still invalidate thousands of nodes at once.
+- **CSS variable updates**: A single `--var` change on `:root` can trigger style recalc on every element that references it.
+- **`requestAnimationFrame` loops**: 60fps animation code that mutates styles every frame.
+
+## Rendering Pipeline (What Your Engine Must Do)
+
+```
+HTML parse → DOM
+CSS parse → CSSOM
+DOM + CSSOM → Style Resolution → Render Tree
+Render Tree → Layout (geometry, recursive, most expensive)
+Layout → Paint (rasterize per layer)
+Paint → Composite (GPU, layer stacking)
+```
+
+**Critical properties to get right:**
+
+| Stage | Cost driver | What to optimize |
+|---|---|---|
+| **Style recalc** | O(n × m) — n nodes × m matching rules | Invalidation scoping, `content-visibility`, CSS containment |
+| **Layout** | Recursive; one width change can cascade | `transform`/`opacity` animations bypass this entirely |
+| **Paint** | Large areas, shadows, blur, gradients | Layer promotion, dirty-region tracking |
+| **Composite** | Number of layers, GPU memory | Layer merging, `will-change` hints |
+
+## Practical Takeaways for a Rendering Engine
+
+1. **Start with the simple case**: a static page with ~600 DOM nodes, 500 CSS rules, minimal JS. Get that rendering correctly and fast.
+2. **Then handle the dynamic case**: JS that mutates the DOM, triggers reflow, and animates. The read-write-read-write pattern (layout thrashing) is where most real-world jank comes from.
+3. **CSS containment and `content-visibility: auto`** are increasingly common and give you 10× speedups on long pages by skipping offscreen content.
+4. **Third-party JS** (ads, analytics) is a major source of unpredictable main-thread blocking. Your engine needs to handle long tasks gracefully.
+5. **Test with real pages**, not just WPT. The [HTTP Archive dataset](https://httparchive.org/) gives you crawl data from millions of real pages to measure against.
+
+
+> What lightweight ML technologies would work to sort these things out, similar to and including Q-Tables?
+
+Good question — the rendering pipeline has several sub-problems that map cleanly onto lightweight ML. Here's a practical mapping:
+
+## Decision Problems & Matching Techniques
+
+| Problem | Best-fit technique | Why |
+|---|---|---|
+| **Which CSS rules are "hot"** (critical for first paint) | Gradient boosting (XGBoost/LightGBM) → **distilled to a LUT** | Predict rule importance from features: selector key type, element frequency in DOM, viewport position, media query match. Train offline on crawl data, deploy as a tiny lookup table. The [LUT-Opt paper](https://arxiv.org/html/2604.25178v1) does exactly this for 3D rendering params — sub-ms inference, **184 bytes** memory. |
+| **How deep to invalidate on style change** | **Q-Table / tabular RL** | State = (changed property, containment boundary, subtree size bucket, ancestor chain depth). Action = invalidate to leaf / to containment boundary / to root. Reward = negative layout time. Discrete enough for a flat `Float32Array`. |
+| **Which layers to promote to GPU** | **Multi-armed bandit** (UCB / Thompson Sampling) | Each layer is an "arm"; reward = composite time saved vs. GPU memory cost. Online, per-page adaptation with no training data needed. |
+| **Paint order / dirty-region scheduling** | **MDP with tabular value iteration** | State = (dirty region count, region area, layer overlap). Action = paint order permutation. Small enough for exact solution. |
+| **JS task scheduling** (which long task to yield) | **Bandit** or **learned priority score** (small GBDT) | Features: task duration history, main-thread occupancy, user-input pending. Output: yield-or-not decision. |
+| **Skip / partial / full re-render** (per component) | **Decision tree** (depth ≤ 5) | The [Salesforce LWC work](https://ijaidsml.org/index.php/ijaidsml/article/download/580/542) does this: features are state volatility, hierarchy depth, interaction proximity, past render cost. Output: render / skip / partial. Interpretable, tiny. |
+| **Adaptive `content-visibility` threshold** | **Bayesian optimization** | Tune the offscreen-skip threshold per-page based on scroll velocity and content density. No labeled data needed — just maximize a score (e.g., negative jank). |
+
+## Q-Tables Specifically — Where They Fit
+
+Q-Tables work well when:
+
+- **State space is small and discrete** (or bucketable): property changed × containment level × subtree size ≈ a few hundred states
+- **Action space is small**: 3–5 invalidation strategies
+- **You can get reward signal cheaply**: layout time is measurable in µs, no simulator needed
+
+The update is just:
+```
+Q[s][a] += α * (r + γ * max(Q[s']) - Q[s][a])
+```
+
+This runs in **nanoseconds** per step (array lookup + arithmetic). No GPU, no framework, no dependencies. You can even run it on a background thread and update the table incrementally.
+
+**Where Q-Tables break down:** if the state space explodes (e.g., you try to encode the full DOM tree), switch to a **linear function approximator** (just a dot product with a learned weight vector) or a **2-layer MLP** (~50 params).
+
+## Practical Architecture
+
+```
+┌─────────────────────────────────────────────────┐
+│  Offline (training, on crawl data)              │
+│  • XGBoost → LUT for CSS criticality scoring    │
+│  • Q-learning on synthetic + real page traces   │
+│  • Decision trees for render/skip classification │
+└──────────────────────┬──────────────────────────┘
+                       │ export
+                       ▼
+┌─────────────────────────────────────────────────┐
+│  Runtime (in-engine, per-frame)                 │
+│  • LUT lookup: "is this rule critical?" (ns)    │
+│  • Q-table: "how deep to invalidate?" (ns)      │
+│  • Bandit: "promote this layer?" (µs)           │
+│  • Decision tree: "skip this component?" (ns)   │
+│                                                 │
+│  Total overhead: < 1 µs per decision            │
+│  Total memory: < 1 KB per table                 │
+└─────────────────────────────────────────────────┘
+```
+
+## Key Insight from the LUT-Opt Work
+
+The pattern that's most directly applicable: **train a heavier model offline (XGBoost, ~2 MB), then distill it into a compact lookup table (184 bytes)** that does the same job in <0.1 ms. This is the "Q-Table philosophy" applied to supervised learning — you get the accuracy of a tree ensemble with the speed of an array index.
+
+For a rendering engine, this means:
+1. Collect traces from real pages (HTTP Archive, WPT runs)
+2. Train offline models that predict cost (layout time, paint area, composite cost)
+3. Distill into LUTs / Q-tables / small trees
+4. Ship the tiny artifacts in the engine binary
+
+The [RL-for-CSS paper](https://www.researchgate.net/publication/390283807_Reinforcement_Learning_for_CSS_Performance_Optimization) (2025) validates that this works end-to-end: an RL agent using FCP/CLS as rewards outperforms static heuristics for CSS optimization decisions.
+
