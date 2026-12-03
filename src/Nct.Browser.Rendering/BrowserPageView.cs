@@ -2388,6 +2388,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (string.IsNullOrWhiteSpace(source)) { context.Trace.End(scriptTrace, TraceState.Skipped, "Empty script"); return true; }
             var executeTrace = context.Trace.Start("Execute", scriptTrace);
             var evalWatch = System.Diagnostics.Stopwatch.StartNew();
+            if (Environment.GetEnvironmentVariable("NCT_SPIN_TRACE") == "1")
+                BrowserDebugLog.Log("spin", $"script {idx} ({label}) evaluate start");
             try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
             catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
             catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {idx}: the page's script context was disposed (page replaced)"); return false; }

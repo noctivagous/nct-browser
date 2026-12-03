@@ -1,3 +1,5 @@
+using Nct.Browser.Core.Debug;
+
 namespace Nct.Browser.Core.JavaScript;
 
 /// <summary>
@@ -25,6 +27,21 @@ internal sealed class JsTaskScheduler
     private readonly Queue<Action> tasks = new();
     private readonly List<TimerEntry> timers = [];
     private readonly Dictionary<int, TimerEntry> liveTimers = [];
+    // Diagnostic (NCT_SPIN_TRACE=1): boundary lines for non-returning
+    // execution — timer promotions and task starts, capped so a task-level
+    // spin cannot flood the log (first 200, then every 1000th).
+    private static readonly bool SpinTrace =
+        Environment.GetEnvironmentVariable("NCT_SPIN_TRACE") == "1";
+    private long spinSeq;
+
+    private void SpinLog(string what)
+    {
+        if (!SpinTrace) return;
+        var n = ++spinSeq;
+        if (n <= 200 || n % 1000 == 0)
+            BrowserDebugLog.Log("spin", $"#{n} {what}");
+    }
+
     private readonly TimeProvider clock;
     private readonly long clockOrigin;
     private int nextTimerId;
@@ -90,6 +107,7 @@ internal sealed class JsTaskScheduler
             }
             else timers.Remove(entry);
             var callback = entry.Callback;
+            SpinLog($"timer {entry.Id} promoted (interval={(entry.Interval is { } iv ? iv.TotalMilliseconds + "ms" : "once")})");
             tasks.Enqueue(() =>
             {
                 if (entry.Cancelled) return;
@@ -104,6 +122,7 @@ internal sealed class JsTaskScheduler
         while (ran < maxTasks && tasks.Count > 0)
         {
             var task = tasks.Dequeue();
+            SpinLog($"task run (pending={tasks.Count})");
             try { task(); }
             catch (Exception ex) { Errors.Add(ex.Message); }
             ran++;

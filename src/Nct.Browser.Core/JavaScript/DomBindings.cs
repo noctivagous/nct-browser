@@ -675,7 +675,15 @@ internal sealed class DomBindings : IDisposable
     /// ordering against promise continuations is the platform's, not ours.</summary>
     private IntPtr CreateQueueMicrotaskFunction()
     {
-        var source = JSStringCreateWithUTF8CString("(function (fn) { Promise.resolve().then(fn); })");
+        // Diagnostic switch (NCT_QM_NATIVE=1): capture the realm's native
+        // Promise in a closure at install time — before any page script can
+        // replace the global — so the scheduler's base case cannot be
+        // redirected by a page-installed Promise replacement. Default path
+        // unchanged: the Promise lookup is dynamic, at call time.
+        var captureNative = Environment.GetEnvironmentVariable("NCT_QM_NATIVE") == "1";
+        var source = JSStringCreateWithUTF8CString(captureNative
+            ? "(function () { var P = Promise; return function (fn) { P.resolve().then(fn); }; })()"
+            : "(function (fn) { Promise.resolve().then(fn); })");
         try
         {
             var fn = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
