@@ -146,6 +146,19 @@ Windowed Slashdot after the fixes (1100x800 window, content
   as the layout it follows and is not decomposed further here —
   recorded as the next paint-side residual.
 
+  **CORRECTION (2026-12-03, Report 2): the two figures above must
+  not be added.** The 402-426ms "paint" was the shell's paint-call
+  stopwatch, and the paint call CONTAINS the relayout (PaintCore
+  relayouts first, inside the same gated call). Decomposed on
+  2026-12-03: layout ~402ms (cascade 228 = match 203 +
+  elementLoop 25, boxes 25, geometry 149) inside a 456ms paint
+  call, leaving **pure paint ~= 54ms by subtraction** (exclusive
+  paint instrumentation still owed). Any reading of the Dec-2
+  resize cost as ~0.8s of layout + paint double-counts the
+  layout. The Dec-2 milestone section above ("a resize to 900x700
+  costs one ~0.49s relayout paint") states it correctly: one
+  combined figure.
+
 Cascade work (engine, this programme): matched sets are memoised
 per computation by exact selector text (element and origin modes),
 and an element's class tokens are split once per document version
@@ -366,3 +379,380 @@ failed** (same count as the Gate-2 baseline; §81 included);
   Slashdot paint; the app survived. Pre-existing engine behaviour
   on some subtree shape; unrelated to the scroll path.
 - The committed conflict markers in this file (flagged above).
+
+---
+
+## Scrolling programme Report 2 — 2026-12-03 (base 7c3f5da)
+
+Base: `7c3f5da` (Report-1 patch `b52def7` + conflict-marker cleanup
+`7c3f5da` on `c6b5d83`). Work follows the advisor's ruling on
+Report 1: (1) exact wheel-path diagnosis with the gate-block
+hypothesis treated as UNPROVEN, (2) a deterministic gate-blocking
+fixture, (3) snapshot dependency inventory + smallest prototype,
+(4) pass-scoped cascade subproblem memo, (5) resize scheduling
+experiment, (6) fragment-paint decomposition, (7) the Dec-2
+correction (inserted in the Dec-2 section above).
+
+### The wheel path as built (source audit)
+
+1. **Native receipt / WinUI dispatch.** The shell has no wheel
+   handling of its own — the word "wheel" appears nowhere in
+   `src/**/*.cs`. The MAUI `ScrollView` (WinUI `ScrollView`)
+   receives the wheel on the UI thread, updates its offset, raises
+   `Scroller.Scrolled`.
+2. **Browser wheel-event handling: does not exist.** No DOM
+   `wheel` event is dispatched; page script is never consulted
+   about wheel scrolling; cancelable wheel semantics are not
+   implemented (a platform gap — nothing to preserve in this work,
+   recorded so the snapshot design is not later accused of
+   bypassing them).
+3. **Offset update.** The `Scrolled` handler sets
+   `Surface.TranslationY`, calls `view.SetScrollOffset` (records
+   the offset, queues a JS layout-observer notification; does NOT
+   invalidate layout), then `Surface.InvalidateSurface()`.
+4. **Paint entry.** `OnPaintSurface` (UI thread) translates the
+   canvas and calls `view.Paint(canvas, width, visibleRect)`.
+5. **Gate acquisition.** `BrowserPageView.Paint` takes
+   `lock (JsEngine.SyncRoot)` around the whole paint; `PaintCore`
+   first calls `Relayout`, re-entering the same Monitor.
+   `SyncRoot` is the engine's single Monitor — every engine entry
+   point (Evaluate, RunTasks, module evaluation, binding
+   callbacks) holds it while running page code. A paint therefore
+   waits out any in-flight evaluation, then may pay a full
+   relayout before drawing a pixel: the mechanism behind Report
+   1's "paint took 7957 ms" (~7.5 s gate wait + 421 ms relayout).
+6. **Second, distinct exposure: the UI-thread pump.** The shell's
+   100 ms timer calls `view.PumpScriptTasks()` ON THE UI THREAD;
+   `RunTasks` takes the same gate and runs up to 64 tasks there. A
+   long TIMER task blocks the UI thread itself (no gate wait —
+   the thread is executing script). Snapshot painting cannot fix
+   this case; it is a scheduling property, recorded separately.
+7. **Presentation** is WinUI composition after `OnPaintSurface`
+   returns; unmeasured (Report 1's endpoint honesty stands).
+
+**Where the wheel movement is lost is NOT yet settled.** While the
+UI thread sits in `OnPaintSurface` -> `lock (SyncRoot)` it
+processes no window messages, so wheel input cannot reach the
+ScrollViewer — but the fixture evidence below complicates the
+simple version of that story, which is why the boundaries get
+instrumented independently (NCT_WHEEL_TRACE) before any fix is
+believed.
+
+### Deterministic fixtures + harness (built)
+
+Fixtures in `C:\dev\sb-fixtures\` (served on 8079): `tall.html`
+(control, 150 blocks, 3,306 fragments, ~9,137 px) and the gate
+family — `gate-fetch-{3000,8000}.html` (a fetch continuation
+busy-waits N ms, then mutates), `gate-module-{3000,8000}.html`
+(dynamic `import()` of a busy-waiting module), `gate-timer-{…}`
+(the busy-wait inside a `setTimeout` callback),
+`gate-mutate-8000.html` (mutations immediately before and at the
+start of the busy evaluation). Harness `C:\dev\sb-gate.ps1`
+(scroll-bench conventions): proves the scroll channel in-run
+(UIA jump + wheel pre-test after first paint), then injects wheel
+notches at settle+0.8/3.5/7.0 s and samples the UIA offset every
+~75 ms through the busy window and recovery. NOTE: the debug
+server's `/eval` marshals to the UI thread (OnUiAsync) — it is
+not a background gate-holder and is not used as one.
+
+Pre-instrumentation results (binary = landed 7c3f5da build):
+
+- **gate-timer-8000**: the pipeline's script stage pumps timers
+  to quiescence BEFORE settle — the 8 s busy-wait ran inside the
+  load (scripts stage 9,111 ms), not after first paint. A timer
+  busy-wait is therefore a LOAD-time case in this architecture,
+  not a post-paint one; the variant stays as documentation of
+  that fact.
+- **gate-fetch-8000** (two runs): the continuation ran AFTER
+  settle (mutation layout at settle+~8.7 s in run 1, +~8.45 s in
+  run 2 — the busy-wait occupied roughly settle+0.5 s to
+  settle+8.5 s). Run 1's gestures were invalidated by a harness
+  defect (the UIA tree search ran after settle and ate ~9 s;
+  fixed — the search now precedes settle and a channel pre-test
+  guards each run). Run 2, gestures inside the busy window:
+  **the offset MOVED** (first changes +479 ms, ~0 ms on an
+  already-easing offset, +265 ms; window never reported hung),
+  **but NO paint lines were logged for the whole 8 s window** —
+  the ScrollViewer offset and the UIA trajectory advanced while
+  the app produced no paint at all, and the post-busy paints paid
+  the pending relayout (274/291 ms). So the visible content did
+  NOT follow the offset during the busy window even though the
+  offset itself moved: the loss sits between offset update and
+  paint completion, not at input receipt — for THIS trigger.
+  Which thread held what during those 8 s (gate held by a
+  background continuation vs paints never entered vs invalidations
+  dropped) is exactly what the trace run answers; it is not
+  claimed here.
+- The fixture page class is light (relayout 246-345 ms, geometry
+  dominant) — paints on it are not Slashdot-representative; it
+  isolates the gate variable, as designed.
+
+### Snapshot dependency inventory (what a paint touches)
+
+`PaintCore` + `FragmentPainter.Paint` audited line by line.
+"Committed" = fixed when RelayoutCore published the layout.
+
+| Dependency | Verdict for gate-free snapshot paint |
+|---|---|
+| `LayoutResult` + `Fragment`s — sealed records; `DocumentLayout.Layout` builds fresh lists per call; nothing appends after publication | **SAFE** — effectively immutable |
+| Styles dictionary — replaced wholesale per cascade (one assignment site); `ComputedStyle`'s dictionary is built fresh in `ResolveStyle` and never mutated after construction | **SAFE** as a captured (layout, styles) pair |
+| Transform map — `CssTransform.ComposeMap(document, styles, layout)` runs on EVERY paint and walks the LIVE document | **UNSAFE as-is; fixable** — compute once per (layout, styles) under the gate (the shadow-node cache is the existing pattern) |
+| Box-shadow node set — already cached per (layout, styles) | **SAFE** |
+| Page background — `PageBackground()` walks the live document per paint; pure function of (document, styles) | **UNSAFE as-is; fixable** — precompute with the transform map |
+| Images — lookup under `ResourceGate` (not the engine gate); replaced images retire to `RetiredImages`, disposed only at context disposal | **SAFE** within the context's lifetime |
+| Inline SVG — `SvgPainter` walks the live SVG subtree | **UNSAFE** — prototype skips the subtree (box/background/border still paint); follow-up: record per-node SKPicture at commit time |
+| Fieldset legend gap — full document walk + linear fragment scan per bordered fieldset per paint | **UNSAFE + wasteful** — precompute per layout under the gate |
+| Controls — `ControlPaintOf` reads `ControlState` value fields (benign) but walks the live document per Select/Range/Progress/Meter control per paint | **MIXED** — cache `ControlPaintInfo` per node at gated-paint time |
+| Popup / selection rects — popup reads mutable state; selection geometry walks the live document | **MIXED / UNSAFE as-is** — cache at gated paint |
+| Child frames — frame Layout/Styles are committed, but the child's live document goes to the painter | **MIXED** — same treatments recursively |
+| Fixed / sticky — layout bakes `position: fixed` against the initial containing block; the painter has NO scroll-dependent repositioning, so fixed elements scroll with the document today | **Snapshot-neutral** — pre-existing gap, not this programme's fix |
+| Hit testing — pure over fragments for geometry; link/ancestor walks use the live document but are not on the paint path | **SAFE for paint** |
+| JSC consultation — the painter never touches the engine; only the gate couples paint to JSC | **SAFE** once bypassed for committed state |
+
+**Disposal caveat (verified in source):** `Publish()` disposes
+the old context on the pipeline thread. `PageContext.Dispose`
+disposes the engine first — and `JavaScriptCoreEngine.Dispose`
+takes the gate, so a GATED paint (which holds its context's gate
+for its whole duration) cannot be disposed under; image disposal
+follows engine disposal in the same call, so the gated path is
+disposal-safe today. A GATE-FREE snapshot paint holds no gate and
+widens the window: the prototype therefore adds a **paint lease**
+on PageContext (a paint increments a counter and checks
+`IsDisposed`; `Dispose` defers engine/image teardown until the
+last lease drains). The lease also hardens the gated path's
+assumption into an explicit mechanism.
+
+### Smallest viable design (prototype, `NCT_SNAPSHOT_PAINT=1`)
+
+- `BrowserPageView.Paint`: flag on + `Monitor.TryEnter(sync, 0)`
+  fails -> paint the committed state without the gate; TryEnter
+  succeeds -> today's gated `PaintCore` under the held gate.
+  Flag off = today's path, unchanged.
+- At the end of `RelayoutCore` (under the gate), precompute per
+  layout: transform map, page background, legend gaps — the three
+  live-document derivations paint needs. Gated paints use them
+  too (removes per-paint document walks from the hot path).
+- Snapshot paint uses: committed layout + styles + precomputed
+  derivations + image lookup + cached control/popup/selection
+  data; skips inline-SVG subtrees.
+- **No lost invalidations by construction:** the document's
+  Version/Style/Image/Frame revision counters ARE the pending-
+  invalidation record; a snapshot paint never touches the
+  LaidOut* fields, so the next gated paint relayouts if anything
+  moved and repaints regardless — that gated paint IS the
+  recovery rendering.
+- One captured (context, layout, styles, derivations) tuple per
+  paint = one generation per frame (atomic publication);
+  navigation isolation via the captured context + the lease;
+  memory bounded by per-layout dictionaries (no raster
+  retention).
+
+Advisor's twelve invariants — disposition: immutability ✔
+(verified above), engine independence ✔, nonblocking acquisition
+✔ (TryEnter(0), no retry loop), atomic publication ✔, resource
+ownership — via the paint lease, navigation isolation ✔, scroll
+geometry from the committed layout ✔, hit testing unchanged
+(gated path, same committed geometry), fixed/sticky
+snapshot-neutral (gap pre-existing), invalidation ✔ (revision
+counters), memory bounds ✔, recovery ✔.
+
+## Report 2 completion record - 2026-12-03 (second session; base 7c3f5da)
+
+### Incident: the 12:00 "browser not responding" report - classification
+
+- **Binary identity (settled with evidence).** The hung pid 56744 was a
+  harness instance, not the user's session. scroll-bench.ps1's default
+  Exe is the worktree bin; the memo-on bench JSON (written 12:00:36)
+  records that path; pid 56744 started 12:00:37; its start page was
+  the localhost:8079 many-fragments fixture. The bin it ran was the
+  Report-2 uncommitted build of that morning (snapshot prototype +
+  WheelTrace + cascade memo present but env-off, stale-width removal;
+  DLL timestamps: Nct.Layout 11:31, Core 11:48). It did NOT contain
+  the PaintTrace counters (that build finished 12:05:38, after the
+  instance was terminated) and it was NOT the landed 7c3f5da snapshot.
+- **What it did (log forensics, diagnosis session).** Sequence
+  many-fragments -> Slashdot (settled) -> Tom's Hardware at the
+  bench's 1084px-wide window. ~60s after the Tom's navigation it
+  began spinning on two threads at full core; the last log lines
+  before the silence were four [paint] lines with a full-document-
+  height surface (1084x9202, contentHeight 9201.6); memory flat; no
+  scrollbar-visibility or viewport transitions in the log (the
+  oscillation mechanism is NOT supported). No stack/dump tooling
+  exists on the rig, so no thread stacks were captured. The instance
+  was terminated at ~12:04 by a harness name-based Stop-Process (see
+  the corrective below), which ended the live evidence.
+- **Reproduction (sb-repro.ps1, NCT_SPIN_TRACE=1, per-thread CPU
+  sampled, 150s observation after Tom's settle):**
+  - (a) Report-2 tree build: NOT COMPLETED - the harness's debug-
+    server /navigate POST timed out at 15s while the UI thread was
+    busy on many-fragments, and the run aborted. A harness failure,
+    not a spin observation.
+  - (b) landed 7c3f5da: full sequence settled (many-fragments,
+    Slashdot, Tom's), NO spin, no full-height paint signature.
+  - (c) c6b5d83 (isolated worktree build): full sequence settled,
+    NO spin, no full-height paint signature.
+- **Status: UNRESOLVED, not fixed.** The spin did not recur in the
+  time box on any build that completed the sequence. The mechanism
+  remains unidentified; the precursor signature to watch for is a
+  full-height [paint] surface line followed by instance log silence
+  with two threads at full core.
+
+### Harness isolation corrective (P0, applied before further bench work)
+
+- No C:\dev harness stops Nct.Browser.App by name any more. The
+  pattern was swept from every C:\dev\*.ps1 that contained it
+  (34 files, including legacy kill/launch helpers, which are
+  effectively retired by the change). Benchmark harnesses now REFUSE
+  to run while any instance they did not launch is alive, and stop
+  only their own launched PID after re-verifying executable path +
+  creation time.
+- Every bench result JSON now records exe path, exe SHA-256 and
+  JavaScriptCore.dll SHA-256 (the runs in this record carry
+  jscSha256 55FE02DF..., the B-era custom JSC).
+- Two residual harness weaknesses, recorded honestly: (1) scripts
+  that throw mid-run (e.g. sb-quick's settle deadline) orphan their
+  launched instance - the batch drivers in this session cleaned up
+  orphans only under the same verified discipline (worktree-bin
+  path + start at/after batch start); (2) the in-script verified
+  stop did not fire in several runs (the Start-Process object's
+  Path appears unpopulated for this apphost, so the path leg of the
+  comparison fails safe - nothing is stopped - and the batch
+  cleanup is what actually reaped the instances). Both need a
+  structural fix in the harnesses (launch through a wrapper that
+  registers the PID in a finally), not more per-script patches.
+- Synthetic input in all runs was bound to the launched process's
+  own MainWindowHandle, as before.
+
+### Surface and scrollbar logging (shell, landed in this session)
+
+MainPage.xaml.cs now logs, default-on, at change granularity:
+[surface] allocated WxH px (with previous size, requested dips,
+generation, scroll offset) on allocated-size changes; [surface]
+surface height old -> new with the sizing call site as reason
+(scroller-resize / content-height), viewport and document extents,
+generation; [surface] host height changes with extents; [scrollbar]
+visibility transitions with content/viewport extents and
+generation. This is exactly the path that logged nothing during the
+incident.
+
+### Snapshot prototype - landing state and acceptance evidence
+
+- Lands behind NCT_SNAPSHOT_PAINT=1; the production default is
+  UNCHANGED (flag off = the pre-prototype paint path). Verified for
+  the refreshed shortcut build: no user/machine NCT_SNAPSHOT_PAINT
+  is set on the rig and the snapshot carries no enabling config.
+- Acceptance pair on the final tree (sb-gate2 + gate-script-8000,
+  an 8s pipeline-thread evaluation holding the engine gate):
+  flag OFF: in-busy wheel gestures first changed the offset after
+  5,600ms and 3,070ms (third gesture, injected near busy end: 98ms);
+  post-recovery controls 17/18ms. Flag ON: in-busy first change
+  78/2/82ms; controls 18/15ms; max paint 360ms; no hung samples;
+  clean recovery. This re-verifies the first session's prototype
+  measurement on the landed tree.
+- Extended coverage disposition: scrolling on committed content
+  during a gate hold - ESTABLISHED (pair above; first session's
+  45-snapshot-paint run). Eventual invalidation after gate release -
+  ESTABLISHED by the design (revision counters) and the first
+  session's mutate run; NOT re-run in this session (the sb-gate
+  module/timer/mutate/fetch runs in this session were VOID: their
+  busy evaluations never ran - scriptEvalLines empty in every
+  result - a fixture/harness mismatch in sb-gate's flow, recorded
+  as a harness defect, not product evidence). Navigation while an
+  older snapshot exists - UNTESTED. Resize during an outstanding
+  evaluation - UNTESTED. Image/font replacement against a snapshot -
+  UNTESTED (the paint lease covers disposal by construction).
+  Fixed/sticky - snapshot-neutral by audit (layout bakes fixed at
+  document origin; the gap pre-exists). Hit testing - unchanged
+  gated path over the same committed geometry, by audit. Memory
+  across generations - bounded by construction (no raster
+  retention); working set was flat (~245-257MB) across the gate
+  runs.
+- The stale-width path is REMOVED (it was inert as measured in
+  Report 1 and the snapshot audit did not claim it).
+
+### Cascade subproblem memo - verdict: REMOVED, not landed
+
+Evidence (pass-scoped memo, NCT_CASCADE_SUBMEMO, captured Slashdot):
+- Hit rate is real: 554,682 hits / 225,899 misses per full cascade
+  pass (~71%).
+- But exclusive match duration on the full passes where the memo is
+  active got WORSE: median match 236ms (off) -> 328ms (on), +39%;
+  median total layout 481 -> 598ms, +24% (5 alternating runs per
+  side; medians of the first two layouts per run). Building a
+  ~226k-entry dictionary costs more within the pass than the hits
+  save at this scale.
+- Steady-state resize-drag layouts: match 217 -> 211ms (-2.8%),
+  total 427 -> 408ms (-4.5%) - within noise; the sub-memo counters
+  do not move during those layouts.
+- End-to-end drag (first session): paintSum -3.97%, CPU -2.59% -
+  within noise.
+- Many-fragments A/B: NOT RUN to completion - the fixture does not
+  reach 'navigation settled' within sb-quick's 120s deadline in the
+  Report-2 tree (both memo states, repeated; see the settle note
+  below), so no evidence exists from that fixture in either
+  direction.
+- Correctness was never the problem (section 103 passed: outcome
+  equality, no cross-pass leakage). Per the advisor's disposition -
+  complexity and memory without demonstrated benefit anywhere is
+  removed, not landed - the engine changes are reverted (engine
+  stays at its landed revision; no engine commit, no pointer
+  change), the phase-timings line drops the subMemo field, and
+  Checks section 103 is retired with a note in Program.cs.
+  Resize scheduling remains open regardless.
+
+### Heavy-fixture settle note (new, unresolved)
+
+Under sb-quick's criterion ('navigation settled' in the debug log
+within 120s), long-text and many-fragments never settled in the
+Report-2 tree (multiple attempts, both memo states; the launched
+instances burned minutes of CPU and were reaped by the batch
+cleanup). Under the same criterion in sb-repro, the 7c3f5da and
+c6b5d83 builds settled many-fragments promptly (well inside 60s).
+Slashdot-captured settles in seconds in every build. Whether the
+Report-2 tree's per-layout derivation precompute (transform map,
+page background, legend gaps) stretches first settle on very large
+documents past the deadline, or something else in the tree stalls
+the settle path, is UNRESOLVED and is the first thing to check
+before the snapshot work continues. The [painttrace] fragment-
+paint decomposition is consequently still UNMEASURED in this
+programme: both decomposition runs died at the same settle wall.
+
+### Resize-hook experiment - verdict
+
+sb-resize-hook (captured Slashdot, 10-step drag, off-thread
+GetWindowRect poller at ~10ms): the poller observed every
+intermediate width in order during the drag (1136 -> 1460), i.e.
+the window's size STATE is observable from another thread while a
+layout executes on the UI thread; a native size hook is therefore
+not the missing piece. What blocks coalescing is that the UI
+thread can only act on a newer size at a layout boundary - and
+the harness's own SetWindowPos calls were serialised ~1.9s apart
+by the busy UI thread (13 layouts for 10 steps, ~0.4-0.5s each
+after the first two). Latest-wins must be implemented as a
+newest-size check at layout entry (the size is readable), not as
+a hook. Recorded; not implemented in this pass.
+
+### Gates on the landed tree
+
+App build 0 errors. Checks 1360 ok / 0 failed (1356 baseline +
+section 102 x4; section 103 retired by the memo removal - the
+pre-removal tree measured 1367 with it). ParityChecks exit 0.
+Bounded startup smoke on the refreshed shortcut build: see the
+landing note in the session report (run after the push).
+
+### Still open (explicit)
+
+- Incident spin mechanism: UNRESOLVED (above).
+- Heavy-fixture settle behaviour in the Report-2 tree: UNRESOLVED
+  (above); blocks the [painttrace] decomposition, still unmeasured.
+- Snapshot extended coverage: navigation during a snapshot, resize
+  during an evaluation, image/font replacement - untested.
+- sb-gate fixture/harness mismatch (busy evaluations not running
+  for module/timer/mutate/fetch variants) - harness defect.
+- Harness structural fix (PID registration in a finally) - open.
+- Resize latest-wins at layout entry - designed, not implemented.
+- 150% display scale, presentation timing (ETW/PresentMon),
+  direction reversal, diagonal resize, per-thread CPU/GC detail -
+  unmeasured.
+- Thumb-drag hand verification by the user - still owed.
+- Horizontal scrolling workstream - untouched in this pass.
