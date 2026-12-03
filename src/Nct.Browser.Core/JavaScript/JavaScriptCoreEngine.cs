@@ -355,6 +355,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             throw new InvalidOperationException("JavaScriptCore failed to create a script context.");
         _ = ModulesAvailable; // registers the process-wide module fetch callback
         _ = UncaughtReportingAvailable; // registers the process-wide uncaught-exception callback
+        _ = RejectionReportingAvailable; // registers the process-wide promise-rejection tracker callback (Workstream B: without this, the shim's tracker forward stays unregistered in any process that never evaluates the property — Checks section 95's availability assertion used to be the only evaluation, which is why bare-engine checks passed while real pages never saw a Handle forward)
         lock (moduleGate) enginesByContext[context] = new WeakReference<JavaScriptCoreEngine>(this);
         InstallModuleSettle();
     }

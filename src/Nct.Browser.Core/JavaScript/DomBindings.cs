@@ -63,6 +63,25 @@ internal sealed class DomBindings : IDisposable
     // bindings instance that owns the reporting context.
     private static readonly object microtaskGate = new();
     private static readonly Dictionary<IntPtr, WeakReference<DomBindings>> microtaskBindings = new();
+
+    // Diagnostic routing trace (NCT_REJECTION_TRACE=1, inert by
+    // default; the NCT_SPIN_TRACE pattern): every rejection-reporting
+    // hop logs the context pointer, this instance's id and the
+    // outstanding-set state, so a bare-engine run and a full-page run
+    // can be compared hop by hop. Instance ids are process-wide and
+    // monotonic, so a superseded bindings instance is visible as a
+    // different id on the same context pointer.
+    private static int bindingsInstanceSeq;
+    internal readonly int InstanceId;
+    private static bool RejTraceEnabled => Environment.GetEnvironmentVariable("NCT_REJECTION_TRACE") == "1";
+    private void TraceRej(string message)
+    {
+        if (RejTraceEnabled) BrowserDebugLog.Log("rejtrace", $"b#{InstanceId} ctx=0x{context:X} {message}");
+    }
+    private static void TraceRejStatic(IntPtr ctx, string message)
+    {
+        if (RejTraceEnabled) BrowserDebugLog.Log("rejtrace", $"ctx=0x{ctx:X} {message}");
+    }
     private static readonly Lazy<bool> nativeMicrotaskAvailable = new(ProbeNativeMicrotask);
     internal static bool NativeMicrotaskAvailable => nativeMicrotaskAvailable.Value;
 
@@ -123,12 +142,17 @@ internal sealed class DomBindings : IDisposable
     //    Reject needs no action (the VM's own list drives the notify
     //    callback), while a Handle for an already-reported promise
     //    schedules rejectionhandled as a subsequent task.
-    // Outstanding (already-reported) promises are tracked WEAKLY: the
-    // set below holds bare value pointers, never JSValueProtect'd, so
-    // a reported promise the page drops can still be collected -- the
-    // HTML outstanding list may be forgotten at any time. Identity for
-    // a later rejectionhandled comes from the tracker forward itself
-    // (the live promise and its current reason), not from stored refs.
+    // Outstanding (already-reported) promises are tracked WEAKLY:
+    // nothing here JSValueProtects a reported promise, so one the
+    // page drops can still be collected -- the HTML outstanding list
+    // may be forgotten at any time. Identity is two-layer (B
+    // corrections): the bare-pointer set below is a candidate filter
+    // (a live object's address is stable, so it has no false
+    // negatives), and the intrinsic WeakSet beside it is the
+    // authoritative, GC-aware membership test (see its comment).
+    // Identity for a later rejectionhandled comes from the tracker
+    // forward itself (the live promise and its current reason), not
+    // from stored refs.
     private static readonly Lazy<bool> nativeRejectionAvailable = new(ProbeNativeRejection);
     internal static bool NativeRejectionAvailable => nativeRejectionAvailable.Value;
 
@@ -140,6 +164,23 @@ internal sealed class DomBindings : IDisposable
     private IntPtr rejectionEventClass;
     private IntPtr rejectionNotifyFunction;
     private readonly HashSet<IntPtr> outstandingRejections = new();
+    // GC-aware outstanding identity (B corrections): the bare-pointer
+    // set above is only a candidate filter. A collected promise's
+    // address can be recycled by an unrelated promise, and a raw
+    // pointer cannot tell the two apart. The AUTHORITATIVE membership
+    // test is an intrinsic WeakSet held natively: created at install,
+    // protected for this bindings' lifetime, never exposed to page
+    // script (its add/has/delete functions are captured at creation,
+    // so later prototype patching cannot reach them). WeakSet
+    // membership is engine object identity — the GC removes a
+    // collected promise's entry itself, and a recycled address is a
+    // different object that can never match. The set is consulted
+    // inside the posted delivery task, never in the tracker forward,
+    // so no JS runs on the tracker's call stack.
+    private IntPtr outstandingWeakSet;
+    private IntPtr weakSetAddFn;
+    private IntPtr weakSetHasFn;
+    private IntPtr weakSetDeleteFn;
     private readonly HashSet<IntPtr> dispatchingRejections = new();
     private readonly HashSet<IntPtr> handledDuringDispatch = new();
     private readonly List<(IntPtr Promise, IntPtr Reason)> pendingRejectionProtects = [];
@@ -153,8 +194,13 @@ internal sealed class DomBindings : IDisposable
             DomBindings? bindings;
             lock (microtaskGate)
             {
-                if (!microtaskBindings.TryGetValue(ctx, out var weak) || !weak.TryGetTarget(out bindings)) return;
+                if (!microtaskBindings.TryGetValue(ctx, out var weak) || !weak.TryGetTarget(out bindings))
+                {
+                    TraceRejStatic(ctx, $"tracker op={operation} promise=0x{promise:X} REGISTRY MISS");
+                    return;
+                }
             }
+            TraceRejStatic(ctx, $"tracker op={operation} promise=0x{promise:X} -> b#{bindings.InstanceId} disposed={bindings.disposed}");
             if (operation == 1) bindings.OnPromiseHandled(promise, reason);
         }
         catch { /* the reporting path must never throw into the engine */ }
@@ -162,12 +208,15 @@ internal sealed class DomBindings : IDisposable
 
     private void OnPromiseHandled(IntPtr promise, IntPtr reason)
     {
+        TraceRej($"OnPromiseHandled promise=0x{promise:X} disposed={disposed} dispatching={dispatchingRejections.Contains(promise)} outstanding={outstandingRejections.Contains(promise)} outstandingCount={outstandingRejections.Count}");
         if (disposed) return;
         if (dispatchingRejections.Contains(promise))
         {
             // Handled while its unhandledrejection event is being
-            // dispatched: the dispatch completes first, then the
-            // delivery flow schedules rejectionhandled.
+            // dispatched: record it so the delivery flow, once the
+            // dispatch completes, does NOT register the promise as
+            // outstanding — and no rejectionhandled follows (see
+            // DeliverRejectionNotification).
             handledDuringDispatch.Add(promise);
             return;
         }
@@ -177,6 +226,7 @@ internal sealed class DomBindings : IDisposable
         JSValueProtect(context, promise);
         JSValueProtect(context, reason);
         pendingRejectionProtects.Add((promise, reason));
+        TraceRej($"OnPromiseHandled promise=0x{promise:X} posting DeliverRejectionHandled task");
         scheduler.Post(() => DeliverRejectionHandled(promise, reason));
     }
 
@@ -185,6 +235,7 @@ internal sealed class DomBindings : IDisposable
         if (disposed || args.Length < 2) return JSValueMakeUndefined(ctx);
         var promise = args[0];
         var reason = args[1];
+        TraceRej($"notify promise=0x{promise:X} posting DeliverRejectionNotification task");
         JSValueProtect(context, promise);
         JSValueProtect(context, reason);
         pendingRejectionProtects.Add((promise, reason));
@@ -201,13 +252,67 @@ internal sealed class DomBindings : IDisposable
         }
     }
 
+    private void CreateOutstandingWeakSet()
+    {
+        var source = JSStringCreateWithUTF8CString("(function () { var ws = new WeakSet(); return [ws, WeakSet.prototype.add, WeakSet.prototype.has, WeakSet.prototype.delete]; })()");
+        try
+        {
+            var result = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var exception);
+            if (exception != IntPtr.Zero || result == IntPtr.Zero || !JSValueIsObject(context, result)) return;
+            var values = new[] { JSObjectGetPropertyAtIndex(context, result, 0, out _), JSObjectGetPropertyAtIndex(context, result, 1, out _), JSObjectGetPropertyAtIndex(context, result, 2, out _), JSObjectGetPropertyAtIndex(context, result, 3, out _) };
+            if (values.Any(v => v == IntPtr.Zero)) return;
+            foreach (var value in values) JSValueProtect(context, value);
+            outstandingWeakSet = values[0];
+            weakSetAddFn = values[1];
+            weakSetHasFn = values[2];
+            weakSetDeleteFn = values[3];
+        }
+        finally { JSStringRelease(source); }
+    }
+
+    private bool WeakSetCall(IntPtr fn, IntPtr promise)
+    {
+        if (outstandingWeakSet == IntPtr.Zero || fn == IntPtr.Zero) return false;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, promise);
+            var result = JSObjectCallAsFunction(context, fn, outstandingWeakSet, 1, buffer, out var exception);
+            return exception == IntPtr.Zero && result != IntPtr.Zero && JSValueToBoolean(context, result);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Registers a reported promise as outstanding in both
+    /// the candidate filter and the authoritative WeakSet.</summary>
+    private void OutstandingAdd(IntPtr promise)
+    {
+        outstandingRejections.Add(promise);
+        WeakSetCall(weakSetAddFn, promise);
+    }
+
+    /// <summary>The authoritative outstanding test: engine object
+    /// identity via the WeakSet. Falls back to the candidate filter
+    /// only when the WeakSet could not be created (an engine without
+    /// the intrinsic — not expected on the custom build).</summary>
+    private bool OutstandingIsAuthoritative(IntPtr promise) =>
+        outstandingWeakSet == IntPtr.Zero ? outstandingRejections.Contains(promise) : WeakSetCall(weakSetHasFn, promise);
+
+    private void OutstandingForget(IntPtr promise)
+    {
+        outstandingRejections.Remove(promise);
+        WeakSetCall(weakSetDeleteFn, promise);
+    }
+
     private void DeliverRejectionNotification(IntPtr promise, IntPtr reason)
     {
+        TraceRej($"DeliverRejectionNotification promise=0x{promise:X} disposed={disposed}");
         if (disposed) { ReleasePendingProtect(promise, reason); return; }
         // Recheck handled state natively at task time: a promise
         // handled between the checkpoint and this task stays silent.
         if (NativeRejectionAvailable && NCTJSCPromiseIsHandled(context, promise))
         {
+            TraceRej($"DeliverRejectionNotification promise=0x{promise:X} suppressed: handled at task time");
             ReleasePendingProtect(promise, reason);
             return;
         }
@@ -237,19 +342,42 @@ internal sealed class DomBindings : IDisposable
         }
         if (handledDuringDispatch.Remove(promise))
         {
-            // Handled during the dispatch above: rejectionhandled is
-            // a subsequent task; the pending protects transfer to it.
-            scheduler.Post(() => DeliverRejectionHandled(promise, reason));
+            // Handled synchronously DURING the dispatch above: under
+            // the current HTML algorithm the promise is never
+            // inserted into the outstanding-rejections list in this
+            // case, so NO rejectionhandled follows (advisor timing
+            // correction, reversing the original B instruction;
+            // Chrome agrees — of the four attach timings, only an
+            // attach after outstanding registration produces
+            // rejectionhandled). The promise simply leaves no trace.
+            TraceRej($"DeliverRejectionNotification promise=0x{promise:X} handled during dispatch; not registered outstanding, no rejectionhandled");
+            ReleasePendingProtect(promise, reason);
             return;
         }
-        // Track weakly from here: drop the protects, keep the marker.
-        outstandingRejections.Add(promise);
+        // Track weakly from here: drop the protects, keep the marker
+        // in the candidate filter and the authoritative WeakSet.
+        OutstandingAdd(promise);
+        TraceRej($"DeliverRejectionNotification promise=0x{promise:X} added to outstanding (count={outstandingRejections.Count})");
         ReleasePendingProtect(promise, reason);
     }
 
     private void DeliverRejectionHandled(IntPtr promise, IntPtr reason)
     {
+        TraceRej($"DeliverRejectionHandled promise=0x{promise:X} disposed={disposed} listeners={(listeners.TryGetValue(WindowListenerKey, out var bt) && bt.TryGetValue("rejectionhandled", out var rl) ? rl.Count : 0)}");
         if (disposed) { ReleasePendingProtect(promise, reason); return; }
+        // Authoritative identity check: the tracker forward's live
+        // promise must be the very object that was reported. A
+        // candidate-filter hit on a recycled address (the reported
+        // promise was collected; an unrelated promise now occupies
+        // its address) fails the WeakSet test and is suppressed.
+        if (!OutstandingIsAuthoritative(promise))
+        {
+            TraceRej($"DeliverRejectionHandled promise=0x{promise:X} suppressed: not in the authoritative outstanding set");
+            OutstandingForget(promise);
+            ReleasePendingProtect(promise, reason);
+            return;
+        }
+        OutstandingForget(promise);
         var state = new EventState
         {
             Type = "rejectionhandled", Bindings = this, Cancelable = true,
@@ -287,8 +415,10 @@ internal sealed class DomBindings : IDisposable
     /// constructor. The JS constructor body validates the init dict
     /// (promise and reason are required WebIDL members) and throws
     /// the TypeError itself; this half only reads the members. The
-    /// promise member is typed as object in WebIDL -- NOT Promise --
-    /// so any value is accepted and preserved by identity.</summary>
+    /// promise member is an object member in WebIDL: any OBJECT
+    /// (not only a real Promise) is accepted and preserved by
+    /// identity, while primitive values are rejected by the JS
+    /// constructor body above before this half runs.</summary>
     private IntPtr ConstructPromiseRejectionEventFromHost(IntPtr ctx, IntPtr[] args)
     {
         var state = new EventState { Type = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "", Bindings = this, IsPromiseRejection = true };
@@ -345,6 +475,7 @@ internal sealed class DomBindings : IDisposable
             }).ToArray(),
             EventFunctions());
         if (!NativeRejectionAvailable) return;
+        CreateOutstandingWeakSet();
         rejectionNotifyFunction = MakeHostFunction("unhandledRejectionNotify");
         NCTJSCSetUnhandledRejectionCallback(context, rejectionNotifyFunction);
         // window.onunhandledrejection / window.onrejectionhandled as
@@ -739,6 +870,7 @@ internal sealed class DomBindings : IDisposable
 
     public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null)
     {
+        InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
         this.document = document;
         this.scheduler = scheduler;
@@ -751,6 +883,7 @@ internal sealed class DomBindings : IDisposable
         this.sessionStorage = sessionStorage;
         this.canvas = canvas;
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
+        TraceRej("bindings constructed and registered");
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
@@ -5727,7 +5860,7 @@ internal sealed class DomBindings : IDisposable
         {
             InterfaceKind.Event => "(function Event(type, init) { return __nctConstructEvent(type, init, false); })",
             InterfaceKind.CustomEvent => "(function CustomEvent(type, init) { return __nctConstructEvent(type, init, true); })",
-            InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); return __nctConstructPromiseRejectionEvent(type, init); })",
+            InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
             InterfaceKind.Text => "(function Text(data) { return __nctConstructText(data); })",
             InterfaceKind.Comment => "(function Comment(data) { return __nctConstructComment(data); })",
             _ => $"(function {name}() {{ throw new TypeError('Illegal constructor'); }})",
@@ -7498,6 +7631,7 @@ internal sealed class DomBindings : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        TraceRej($"bindings disposed (outstanding={outstandingRejections.Count})");
         disposed = true;
         // Workstream A liveness: flip this context's native alive flag
         // before anything else, so microtasks still queued for this
@@ -7574,6 +7708,13 @@ internal sealed class DomBindings : IDisposable
         outstandingRejections.Clear();
         dispatchingRejections.Clear();
         handledDuringDispatch.Clear();
+        // The authoritative WeakSet and its captured methods were
+        // protected at install; release them with the context. The
+        // WeakSet itself roots nothing (weak membership), so no
+        // reported promise is retained by this teardown path.
+        foreach (var value in new[] { outstandingWeakSet, weakSetAddFn, weakSetHasFn, weakSetDeleteFn })
+            if (value != IntPtr.Zero) JSValueUnprotect(context, value);
+        outstandingWeakSet = weakSetAddFn = weakSetHasFn = weakSetDeleteFn = IntPtr.Zero;
         foreach (var (p, r) in constructedRejectionValues)
         {
             if (p != IntPtr.Zero) JSValueUnprotect(context, p);

@@ -602,6 +602,107 @@ hypothesis, not yet proven. This is a defect candidate in the
 B machinery as exercised by real pages, and it is the one
 cell of (h) that does not match the Checks record.
 
+### B corrections (2026-12-03, after Report 11 and the advisor's ruling)
+
+The defect is diagnosed, fixed, and the advisor's three further
+corrections are landed with it, as one B-corrections change set
+(uncommitted at this writing; the parent lands it separately
+from B itself).
+
+DIAGNOSIS (proven by an env-gated routing trace,
+NCT_REJECTION_TRACE, now permanent in DomBindings — context
+pointer, bindings instance id, registry result, outstanding
+membership, task post and delivery logged per hop): in the page
+pipeline the trace shows ONE bindings instance on ONE context,
+all three probe promises notified and added to outstanding,
+disposal only at teardown — and ZERO tracker forwards of either
+operation for the whole run. The superseded-bindings hypothesis
+is therefore disproven. In the bare-engine Checks process the
+same trace shows the forwards flowing. The difference:
+JavaScriptCoreEngine's constructor forces the Lazy registration
+for modules and for Workstream A's uncaught-exception callback,
+but never for RejectionReportingAvailable — and the ONLY
+evaluation of that property in the tree was section 95's own
+first assertion. In any real page process
+NCTJSCSetPromiseRejectionCallback was never called, the shim's
+forward pointer stayed null, the base tracker still ran (hence
+unhandledrejection worked identically in both harnesses), and
+no Handle forward ever reached the host. Sorted: design — the
+registration split (per-realm notify installed by DomBindings'
+own export probe vs the process-global tracker behind an
+engine Lazy nobody in production evaluated); implementation —
+one missing forcing line in the engine constructor, now added;
+knowledge — see the harness lesson below.
+
+FIX AND VERIFICATION: with the constructor forcing added, the
+fwn-probe2 fixture run of rejection-probe3.html logs the full
+hop chain (Reject forwards, Handle forwards for the timer,
+promise-reaction and MutationObserver attaches, outstanding
+hits, delivery tasks) and the page's own log now records all
+three rejhandled entries in order. Section 95 gains a
+PAGE-PIPELINE case (BrowserPageView + LoadBytesAsync +
+RunScriptsAsync + PumpScriptTasks, a timer-callback attach)
+placed FIRST in the section, before anything evaluates
+RejectionReportingAvailable. Full Checks 1099 ok / 0 failed
+exit 0 (1089 at B + 10 net new); ParityChecks exit 0.
+
+HARNESS LESSON: an availability assertion that performs the
+registration it checks makes the harness self-priming — section
+95 could not see this defect because its first act switched on
+the machinery under test. Any future process-global registration
+must be forced by the engine constructor (the A pattern), and
+at least one regression must exercise the feature through the
+production path (BrowserPageView) before any test touches the
+availability property.
+
+WEAK IDENTITY (advisor P0): the outstanding set's bare pointers
+were non-rooting but not GC-aware — a collected promise's
+address could in principle be recycled and match an unrelated
+promise (a potential failure, never observed). The set is now
+only a candidate filter; the authoritative membership test is
+an intrinsic WeakSet held natively (created at install,
+protected for the bindings' lifetime, never exposed to page
+script, its add/has/delete captured at creation so prototype
+patching cannot reach them), consulted inside the posted
+delivery task so no JS runs on the tracker call stack. WeakSet
+membership is engine object identity: the GC removes a
+collected promise itself, and a recycled address is a different
+object that cannot match. (The C API's JSWeakObjectMap was
+evaluated and rejected: its Set contract restricts values to
+API callback objects and the map is intentionally leaked.)
+Section 95 pins identity isolation: a reported promise dropped
+and collected under churn, then 2,000 never-reported promises
+handled before their own notification — no spurious
+rejectionhandled, deterministically.
+
+TIMING CORRECTION (the advisor corrects its own earlier
+instruction): a handler attached synchronously DURING
+unhandledrejection dispatch no longer schedules
+rejectionhandled — under the current HTML algorithm the
+promise is never inserted into the outstanding list in that
+case. Chrome for Testing 158, four-case comparison page
+(rejection-timing-chrome.html in the replay set, read through
+the CDP probe): handled before the checkpoint — silent;
+handled before the notification task — silent; handled during
+dispatch — unhandledrejection only, no rejectionhandled;
+handled after outstanding registration — both events. Section
+95's during-dispatch case is reversed to pin the corrected
+behaviour; all four timings are now pinned in NCT.
+
+CONSTRUCTOR: PromiseRejectionEvent's promise member now
+rejects primitive values (number, string, boolean, null,
+undefined) with a TypeError, while accepting any object —
+including non-Promise objects and callables — by identity.
+Section 95 pins both directions.
+
+PROTECT BOUNDEDNESS (for programme D's record): everything B
+protects is released at delivery or at bindings Dispose
+(pending notification protects, constructor-held event values,
+and now the WeakSet and its three captured methods); the
+outstanding WeakSet roots nothing. Retention is therefore
+bounded by context destruction on every path the trace
+exercised; no contrary evidence appeared.
+
 ### Captured wrapper + module replay under A+B (Unit 2)
 
 The B-era attempt's failure was an invocation error, not a

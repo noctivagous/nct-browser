@@ -4805,10 +4805,16 @@ else Console.WriteLine("94: skipped (no Lexbor/JSC)");
 // task to the page scheduler, which rechecks handled state natively
 // (NCTJSCPromiseIsHandled — page-visible Promise methods are never
 // consulted) before dispatching. Already-reported promises are
-// tracked weakly (bare pointers, no JSValueProtect), so a reported
-// promise the page drops can still be collected; a later Handle for
-// one schedules rejectionhandled as a subsequent task with the
-// tracker's own live promise/reason. preventDefault suppresses the
+// tracked weakly (no JSValueProtect), so a reported
+// promise the page drops can still be collected; identity is a
+// bare-pointer candidate filter backed by an authoritative intrinsic
+// WeakSet (B corrections — a recycled address cannot match). A later
+// Handle for one schedules rejectionhandled as a subsequent task with
+// the tracker's own live promise/reason — except a handle attached
+// synchronously DURING the unhandledrejection dispatch, which under
+// the current HTML algorithm never registers the promise as
+// outstanding and produces no rejectionhandled (B corrections,
+// reversing the original pin). preventDefault suppresses the
 // default report without marking the promise handled. NCT's error
 // reporting has no cross-origin muting path (every realm here is a
 // page's own; script errors are reported through DispatchErrors
@@ -4817,6 +4823,32 @@ else Console.WriteLine("94: skipped (no Lexbor/JSC)");
 // sink as every other page error.
 if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
+    // PAGE-PIPELINE case first, on purpose (B corrections): this case
+    // drives rejectionhandled through BrowserPageView — the real
+    // navigation/script/pump path — and it must run BEFORE anything
+    // in this process evaluates JavaScriptCoreEngine's
+    // RejectionReportingAvailable property. That property's Lazy is
+    // what registers the shim's process-global tracker callback;
+    // evaluating it here (as the bare-engine battery below used to do
+    // first) primes the registration and makes the pipeline case
+    // unable to detect that the engine itself never registered it —
+    // the exact defect this case now pins (real pages saw
+    // unhandledrejection but never rejectionhandled, because the
+    // Handle forward was never registered in a page process).
+    {
+        using var mt95View = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
+        await mt95View.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "script:window.__pipe95 = []; window.addEventListener('unhandledrejection', function (e) { __pipe95.push('unhandled:' + e.reason.message); }); window.addEventListener('rejectionhandled', function (e) { __pipe95.push('handled:' + e.reason.message); }); window.__p95pipe = Promise.reject(new Error('pipe95')); setTimeout(function () { window.__p95pipe.catch(function () {}); __pipe95.push('attached'); }, 300);"));
+        await mt95View.RunScriptsAsync();
+        for (var i = 0; i < 60 && !((string?)mt95View.Evaluate("__pipe95.join(',')") ?? "").Split(',').Contains("handled:pipe95"); i++)
+        {
+            mt95View.PumpScriptTasks();
+            await Task.Delay(50);
+        }
+        Check(((string?)mt95View.Evaluate("__pipe95.join(',')") ?? "") == "unhandled:pipe95,attached,handled:pipe95",
+            "95: the full page pipeline delivers rejectionhandled after a timer-callback attach (saw: " + ((string?)mt95View.Evaluate("__pipe95.join(',')") ?? "") + ")");
+    }
+
     var mt95Engine = new JavaScriptCoreEngine();
     var mt95Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt95"), null).Document;
     mt95Engine.BindDocument(mt95Doc);
@@ -4837,10 +4869,13 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "95: PromiseRejectionEvent instances are Events (prototype chain + instanceof)");
     Check((mt95Engine.Evaluate("__ev95.bubbles === false && __ev95.cancelable === false") as bool? ?? false),
         "95: a constructed event defaults bubbles/cancelable from the init dict");
-    mt95Engine.Evaluate("window.__ev95b = new PromiseRejectionEvent('x', { promise: 0, reason: undefined, bubbles: true, cancelable: true });");
-    Check((mt95Engine.Evaluate("__ev95b.bubbles === true && __ev95b.cancelable === true && __ev95b.promise === 0") as bool? ?? false),
-        "95: the promise member is typed as object — a non-Promise value is accepted without validation");
-    foreach (var bad95 in new[] { "new PromiseRejectionEvent('x')", "new PromiseRejectionEvent('x', {})", "new PromiseRejectionEvent('x', { promise: Promise.resolve() })", "new PromiseRejectionEvent('x', { reason: 1 })" })
+    mt95Engine.Evaluate("window.__ev95b = new PromiseRejectionEvent('x', { promise: window.__r95, reason: undefined, bubbles: true, cancelable: true });");
+    Check((mt95Engine.Evaluate("__ev95b.bubbles === true && __ev95b.cancelable === true && __ev95b.promise === __r95") as bool? ?? false),
+        "95: the promise member accepts any object — a non-Promise object is accepted and preserved by identity");
+    mt95Engine.Evaluate("window.__ev95c = new PromiseRejectionEvent('x', { promise: function () {}, reason: 1 });");
+    Check((mt95Engine.Evaluate("typeof __ev95c.promise === 'function'") as bool? ?? false),
+        "95: the promise member accepts a callable object");
+    foreach (var bad95 in new[] { "new PromiseRejectionEvent('x')", "new PromiseRejectionEvent('x', {})", "new PromiseRejectionEvent('x', { promise: Promise.resolve() })", "new PromiseRejectionEvent('x', { reason: 1 })", "new PromiseRejectionEvent('x', { promise: 0, reason: 1 })", "new PromiseRejectionEvent('x', { promise: 'p', reason: 1 })", "new PromiseRejectionEvent('x', { promise: true, reason: 1 })", "new PromiseRejectionEvent('x', { promise: null, reason: 1 })", "new PromiseRejectionEvent('x', { promise: undefined, reason: 1 })" })
     {
         var mt95Threw = false;
         try { mt95Engine.Evaluate(bad95); }
@@ -4901,12 +4936,20 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(Mt95Count(Mt95Rh(), "lh95") == 1 && (mt95Engine.Evaluate("__lhEv95 !== null && __lhEv95.promise === __lh95 && __lhEv95.reason.message === 'lh95'") as bool? ?? false),
         "95: late handling dispatches rejectionhandled once, with the same promise and reason identity");
 
-    // Handling DURING the unhandledrejection dispatch still produces
-    // rejectionhandled, after the dispatch completes.
+    // Handling DURING the unhandledrejection dispatch produces NO
+    // rejectionhandled: under the current HTML algorithm the promise
+    // is never inserted into the outstanding list in that case
+    // (advisor timing correction, reversing the original B pin; of
+    // the four attach timings — before the checkpoint, before the
+    // notification task, during dispatch, after outstanding
+    // registration — only the last produces rejectionhandled).
     mt95Engine.Evaluate("window.__hd95 = Promise.reject(new Error('hd95')); window.addEventListener('unhandledrejection', function (e) { if (e.reason && e.reason.message === 'hd95') window.__hd95.catch(function () {}); });");
     Mt95Pump();
-    Check(Mt95Count(Mt95All(), "hd95") == 1 && Mt95Count(Mt95Rh(), "hd95") == 1,
-        "95: handling during the unhandledrejection dispatch schedules rejectionhandled (saw all: " + Mt95All() + ", rh: " + Mt95Rh() + ")");
+    Check(Mt95Count(Mt95All(), "hd95") == 1 && Mt95Count(Mt95Rh(), "hd95") == 0,
+        "95: handling during the unhandledrejection dispatch produces no rejectionhandled (saw all: " + Mt95All() + ", rh: " + Mt95Rh() + ")");
+    Mt95Pump();
+    Check(Mt95Count(Mt95Rh(), "hd95") == 0,
+        "95: the during-dispatch handling stays silent on later pumps too (never registered outstanding)");
 
     // Multiple handlers (two listeners + the handler property) each
     // see the event exactly once; the property reads back and clears.
@@ -4991,6 +5034,23 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     mt95Engine.Evaluate("__keep95.catch(function () {});");
     Mt95Pump();
     Check(Mt95Count(Mt95Rh(), "keep95") == 1, "95: after bulk reports and GC churn, a kept promise's late handling still dispatches rejectionhandled");
+
+    // Identity isolation under address recycling (B corrections):
+    // a reported promise is dropped and collected under churn; many
+    // fresh promises are then created and handled BEFORE their own
+    // notification (never reported). If any of them lands on the
+    // dropped promise's recycled address, the bare-pointer candidate
+    // filter alone would claim a match — the authoritative WeakSet
+    // identity must suppress every spurious rejectionhandled. The
+    // assertion is deterministic: no rejectionhandled may ever carry
+    // the dropped promise's reason, whatever the allocator does.
+    mt95Engine.Evaluate("window.__addr95 = Promise.reject(new Error('addr95'));");
+    Mt95Pump();
+    Check(Mt95Count(Mt95All(), "addr95") == 1, "95: the soon-to-be-dropped promise is reported first");
+    mt95Engine.Evaluate("window.__addr95 = null; for (var r = 0; r < 40; r++) { var junk = []; for (var j = 0; j < 20000; j++) junk.push({ a: j, s: 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy' }); } for (var i = 0; i < 2000; i++) { Promise.reject(new Error('never-reported-95')).catch(function () {}); }");
+    Mt95Pump();
+    Check(Mt95Count(Mt95Rh(), "addr95") == 0 && Mt95Count(Mt95Rh(), "never-reported-95") == 0,
+        "95: no spurious rejectionhandled from recycled addresses or never-reported promises (rh: " + Mt95Rh() + ")");
 
     // Cross-engine isolation: a rejection reports only in its realm.
     var mt95Iso = new JavaScriptCoreEngine();
