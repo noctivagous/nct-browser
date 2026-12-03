@@ -42,14 +42,9 @@ public static class PageOrigin
         // DnsSafeHost does NOT canonicalize a Unicode host to
         // punycode (it returns the Unicode form), so IDN equality
         // needs the explicit mapping the URL Standard's
-        // domain-to-ASCII performs. An unmappable name establishes
-        // no origin.
-        if (host.Any(c => c > 127))
-        {
-            try { host = new System.Globalization.IdnMapping().GetAscii(host); }
-            catch (ArgumentException) { return null; }
-        }
-        host = host.ToLowerInvariant();
+        // domain-to-ASCII performs (shared with the script URL
+        // model). An unmappable name establishes no origin.
+        if (!HostCanonicalization.TryToAscii(host, out host)) return null;
         if (host.EndsWith('.')) host = host[..^1];
         if (host.Length == 0) return null;
         if (WebIpv4Parser.LooksLikeIpv4(host))

@@ -2760,7 +2760,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context);
         return context.JsEngine;
     }
 
@@ -3177,6 +3177,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, request.Url, out var target))
             {
                 view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
+                return;
+            }
+            // Blob URLs resolve against this page's own store (fetch()
+            // and XHR ride the same lifetimes as createObjectURL):
+            // same-context by construction, revoked or foreign ones
+            // fail closed with a TypeError at the bindings.
+            if (target.Scheme == "blob")
+            {
+                if (((IBlobUrlRegistry)context).TryGet(target.OriginalString, out var blobData, out var blobType))
+                {
+                    var headers = blobType.Length > 0
+                        ? (IReadOnlyList<KeyValuePair<string, string>>)[new KeyValuePair<string, string>("Content-Type", blobType)]
+                        : [];
+                    view.QueueFetchCompletion(context, completion,
+                        new PageFetchResult(200, target.OriginalString, blobType.Length > 0 ? blobType : null, null, blobData, headers), null);
+                }
+                else
+                {
+                    view.QueueFetchCompletion(context, completion, null,
+                        new PageFetchFailure("the blob URL is not known to this page (unknown or revoked)."));
+                }
                 return;
             }
             // Fail closed before any request: a page without an
