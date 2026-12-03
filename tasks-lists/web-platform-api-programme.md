@@ -466,3 +466,78 @@ Workstream B (rejection reporting, per the advisor's amended
 design), the four-configuration matrix, live Slashdot Location
 verification, the deferred staircase + comparison suite, and
 Report 10 to the advisor.
+
+## Workstream B implemented (2026-12-03)
+
+Promise rejection reporting is built and gated, per the
+inventory's section 10B as amended by advisor reply 9 and the
+Report 10 ruling. Before the shim was touched, the A-only build
+was preserved on the rig at
+C:\dev\nct-browser-snapshots\a-only-0afa57d\ (JavaScriptCore.dll
+verified 34,818,048 bytes, SHA-256 64752A1A..., plus the verified
+A snapshot binaries, the Checks binaries, a full SHA-256
+manifest and reproduction commands).
+
+Shim (module-shim.patch, still one file, now +429/-5): the method
+table's promiseRejectionTracker slot is overridden
+(nctPromiseRejectionTracker) — it calls the BASE implementation
+first (required, or the VM's about-to-be-notified list never
+populates) and then forwards the operation (0 = Reject,
+1 = Handle), the promise and its reason to a host callback
+(NCTJSCSetPromiseRejectionCallback). NCTJSCSetUnhandledRejectionCallback
+installs a JS function as the realm's unhandledRejectionCallback
+(the VM calls it at checkpoint exhaustion with (promise, reason));
+NCTJSCPromiseIsHandled is the native handled-state query (a
+checked inherits<JSPromise>() + isHandled(); page-visible Promise
+methods are never consulted). New DLL: 34,818,048 bytes, SHA-256
+55FE02DF....
+
+Browser side: the VM callback does NOT dispatch inside the
+checkpoint (the advisor's critical amendment): it protects the
+promise/reason temporarily and posts a notification task to the
+page scheduler (JsTaskScheduler). At task time the task rechecks
+handled state natively and suppresses if handled — including
+handling between checkpoint and task, and handling during the
+dispatch itself (which then schedules rejectionhandled as a
+subsequent task). After dispatch, reported promises are tracked
+WEAKLY in an outstanding set (bare pointers, no JSValueProtect —
+the HTML list may be forgotten at any time); a later Handle for
+an outstanding promise schedules rejectionhandled as a subsequent
+task carrying the tracker's live promise/reason. preventDefault
+suppresses the default report (one DispatchErrors entry) without
+marking the promise handled. PromiseRejectionEvent is a real
+interface: Event inheritance, required init dict (promise/reason
+members, TypeError otherwise), the promise member typed as
+object (any value, identity preserved — no Promise validation),
+and window.onunhandledrejection / window.onrejectionhandled
+handler properties alongside addEventListener. Disposal cancels
+pending notification tasks and releases the temporary protects.
+NCT's error reporting has no cross-origin muting path, so the
+muted-restrictions item has no separate surface: notifications
+route through the same DispatchErrors sink as all page errors.
+
+Checks section 95 (48 checks): the advisor's 25-item battery —
+event interface 4, timing/tracking 8, correctness/security 7,
+lifetime/compatibility 6 — including the core-js outcome: the
+forcing clause no longer fires in a real page realm and the
+native Promise is retained (pred fixture), and fixtures A, B and
+C re-run under A+B through section 94. Full Checks: 1089 ok /
+0 failed (section 94: 43, section 95: 48); ParityChecks exit 0;
+app build 0 errors. Fixture C's Chrome reference trace was also
+captured this pass (Chrome for Testing 158.0.8127.88, CDP
+probe): identical to NCT's pinned order, entry for entry — the
+pin now stands as measured Chrome behavior. One real defect was
+found and fixed during the bring-up: clearing a window handler
+property passed a null JSValue to JSObjectIsFunction, which
+faulted in the engine; the setter now checks JSValueIsObject
+first. A bounded Sourcepoint replay attempt was made with
+fwn-probe2 against the stripped wrapper page, but the probe
+ignored the fixture arguments (it ran its default mode; the
+fixture readouts came back empty), so no controlled wrapper
+replay under A+B is claimed — the pred/core-js check in section
+95 is the recorded detection evidence, and a harness-ready
+wrapper replay remains owed. Still owed after B: the
+four-configuration matrix (the B-only configuration needs an
+isolated historical build), live Slashdot Location
+verification, the deferred staircase + comparison suite, and
+Report 11 to the advisor.

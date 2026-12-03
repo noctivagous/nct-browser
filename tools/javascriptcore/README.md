@@ -104,6 +104,37 @@ Patched DLL (module shim + Workstream A): 34,818,048 bytes, SHA-256
 Verified by Checks section 94 (fixtures A/B/combined, ordering,
 exception forwarding, GC pressure, disposal isolation).
 
+## Workstream B: promise rejection reporting (2026-12-03)
+
+The same patched file (still one file) also carries the rejection
+reporting machinery behind `PromiseRejectionEvent` /
+`unhandledrejection` / `rejectionhandled`:
+
+- The method table's `promiseRejectionTracker` slot is overridden
+  (`nctPromiseRejectionTracker`): it calls the base implementation
+  FIRST — required, or the VM's about-to-be-notified list never
+  populates — then forwards the operation (0 = Reject, 1 = Handle),
+  the promise and its reason to the host callback registered through
+  `NCTJSCSetPromiseRejectionCallback(fn, host)`.
+- `NCTJSCSetUnhandledRejectionCallback(JSGlobalContextRef,
+  JSValueRef) -> bool`: installs a JS function as the realm's
+  `unhandledRejectionCallback`; the VM invokes it at checkpoint
+  exhaustion with (promise, reason) for promises still unhandled at
+  that moment. The host function only posts a notification task to
+  the page scheduler — the event is never dispatched inside the
+  checkpoint.
+- `NCTJSCPromiseIsHandled(JSGlobalContextRef, JSValueRef) -> bool`:
+  the native handled-state query the notification task rechecks
+  before dispatching, so a promise handled between the checkpoint
+  and the task stays silent. Page-visible Promise methods are never
+  used to determine handled state.
+
+Patched DLL (module shim + Workstreams A and B): 34,818,048 bytes,
+SHA-256 55FE02DF8BF69782B795FD80C23B105859025FCEBD650D9FD31B76A57584CF41.
+Verified by Checks section 95 (event interface, timing/tracking,
+preventDefault, weak outstanding tracking, core-js predicate) with
+fixtures A/B/C re-run under A+B by section 94.
+
 Proven by a standalone harness (cyclic two-module graph sharing a global
 with a classic script, live bindings across the cycle, `import.meta.url`,
 top-level await, rejections for a missing module, a missing export

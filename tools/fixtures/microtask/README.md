@@ -76,9 +76,13 @@ must deliver.
   sync3-done, direct-then:c2, qm:c3, qm-after-throw:c4, mo:c5,
   replaced:c6, async-inside:c7, patched-then:c1, async-result:c7,
   replaced-chain:c8:9, replaced-caught:c8:rp-boom` — pinned exactly
-  in Checks section 94. A Chrome reference trace for the combined
-  fixture is still owed (compatibility item); fixtures A and B
-  already match Chrome entry-for-entry under A.
+  in Checks section 94.
+- Chrome reference trace (2026-12-03, Chrome for Testing
+  158.0.8127.88, CDP probe over the served fixture): the log is
+  IDENTICAL to NCT's pinned order above, entry for entry — the
+  pin stands as measured Chrome behavior, not just NCT's observed
+  order. Fixtures A and B likewise match Chrome entry-for-entry
+  under A.
 
 Fixtures A and B under Workstream A deliver their full Chrome
 reference logs above, entry for entry (Checks section 94) — the
