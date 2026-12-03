@@ -191,6 +191,28 @@ against two loopback origins):
   carve-out (it preflights); only string bodies; no no-cors mode;
   preflight results are not cached; a preflight response must be
   2xx.
+
+## Implementation update (Tier-2 fetch/XHR slice, Checks §94)
+
+On top of P3, the binding surface adds the Headers, Request and
+Response constructors (guards, cloning, single-use bodies, the
+body helpers beyond text()), fetch(Request) with per-member init
+overrides, the redirect follow / error / manual modes (the
+transport still follows same-origin chains; error and manual are
+decided from the final URL), and the XHR surface that rides the
+same bridge (events, text/json/arraybuffer/blob responseTypes,
+sync refusal, timeout/abort, responseURL, overrideMimeType,
+upload events). Body kinds widen from string-only to
+Blob/FormData/BufferSource/URLSearchParams; an explicit author
+Content-Type wins over the body's implied type, and string bodies
+default to text/plain;charset=UTF-8 on both fetch() and XHR
+sends. Response.statusText is the final hop's reason phrase
+(empty over HTTP/2). Still rejected, fail-closed: mode no-cors
+(no opaque responses), non-empty integrity (nothing verifies
+it), multipart formData() (no decoder), streaming bodies and
+ReadableStream members. Still accepted-but-unimplemented
+(recorded, ignored): cache values, referrer/referrerPolicy
+(nothing is sent), keepalive/duplex, preflight/redirect caching.
 - Two section-34 assertions that pinned the old fail-closed
   rejection of POST and author-header fetches were updated to the
   new supported behavior in the same change.

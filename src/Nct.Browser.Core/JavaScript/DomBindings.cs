@@ -54,6 +54,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr functionPrototype;
     private IntPtr queueMicrotaskFunction;
     private readonly List<IntPtr> hostFunctionObjects = [];
+    private IntPtr xhrUploadClass;
     private readonly Dictionary<int, IntPtr> timerCallbacks = new();
 
     // Native callback delegates, rooted for the process lifetime: JSC calls
@@ -273,6 +274,13 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callXhrGetAllResponseHeaders = CallXhrGetAllResponseHeaders;
     private static readonly CallAsFunctionCallback callXhrAddEventListener = CallXhrAddEventListener;
     private static readonly CallAsFunctionCallback callXhrRemoveEventListener = CallXhrRemoveEventListener;
+    private static readonly GetPropertyCallback getXhrResponseUrl = GetXhrResponseUrl;
+    private static readonly GetPropertyCallback getXhrUpload = GetXhrUpload;
+    private static readonly CallAsFunctionCallback callXhrOverrideMimeType = CallXhrOverrideMimeType;
+    private static readonly CallAsFunctionCallback callXhrUploadAddEventListener = CallXhrUploadAddEventListener;
+    private static readonly CallAsFunctionCallback callXhrUploadRemoveEventListener = CallXhrUploadRemoveEventListener;
+    private static readonly GetPropertyCallback getXhrUploadHandler = GetXhrUploadHandler;
+    private static readonly SetPropertyCallback setXhrUploadHandler = SetXhrUploadHandler;
     private static readonly CallAsFunctionCallback callFormDataAppend = CallFormDataAppend;
     private static readonly CallAsFunctionCallback callFormDataSet = CallFormDataSet;
     private static readonly CallAsFunctionCallback callFormDataGet = CallFormDataGet;
@@ -356,8 +364,16 @@ internal sealed class DomBindings : IDisposable
         public byte[] ResponseBytes = [];
         public string ResponseCharset = "utf-8";
         public IReadOnlyList<KeyValuePair<string, string>> ResponseHeaders = [];
+        public string ResponseUrl = "";
+        public string? OverrideCharset;
+        public string? OverrideType;
+        public bool UploadActive;
+        public long UploadLength;
+        public IntPtr UploadObj = IntPtr.Zero;
         public Dictionary<string, List<IntPtr>> Listeners = new(StringComparer.Ordinal);
         public Dictionary<string, IntPtr> Handlers = new(StringComparer.Ordinal);
+        public Dictionary<string, List<IntPtr>> UploadListeners = new(StringComparer.Ordinal);
+        public Dictionary<string, IntPtr> UploadHandlers = new(StringComparer.Ordinal);
     }
 
     private sealed class XhrHolder(XhrState state) { public XhrState State = state; }
@@ -506,6 +522,7 @@ internal sealed class DomBindings : IDisposable
         queueMicrotaskFunction = CreateQueueMicrotaskFunction();
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
+        InstallFetchApi();
         InstallPerformanceAndLocation();
         InstallMutationObserver();
         InstallUrlAndImage();
@@ -583,7 +600,7 @@ internal sealed class DomBindings : IDisposable
         if (host.Name.StartsWith("metric.", StringComparison.Ordinal)) return JSValueMakeNumber(ctx, bindings.ViewportMetric(host.Name[7..]));
         if (host.Name.StartsWith("base64.", StringComparison.Ordinal) || host.Name.StartsWith("perf.", StringComparison.Ordinal) || host.Name.StartsWith("crypto.", StringComparison.Ordinal))
             return bindings.PlatformDispatch(ctx, host.Name, args, out exception);
-        return host.Name switch
+        var result = host.Name switch
         {
             "windowAddEventListener" => bindings.WindowAddListener(ctx, args),
             "windowRemoveEventListener" => bindings.WindowRemoveListener(ctx, args),
@@ -612,8 +629,6 @@ internal sealed class DomBindings : IDisposable
             "fetch" => bindings.StartFetch(ctx, args),
             "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
             "fetchAbort" => bindings.FetchAbort(ctx, host),
-            "responseText" => bindings.ResponseText(ctx, host),
-            "responseJson" => bindings.ResponseJson(ctx, host),
             "canvasFillRect" => bindings.CanvasRect(ctx, host, args, stroke: false),
             "canvasStrokeRect" => bindings.CanvasRect(ctx, host, args, stroke: true),
             "canvasClearRect" => bindings.CanvasClearRect(ctx, host, args),
@@ -625,12 +640,25 @@ internal sealed class DomBindings : IDisposable
             "canvasStroke" => bindings.CanvasPathPaint(ctx, host, stroke: true),
             "canvasStyleGet" => bindings.CanvasStyleGet(ctx, host),
             "canvasStyleSet" => bindings.CanvasStyleSet(ctx, host, args),
-            "headersGet" => bindings.HeadersGet(ctx, host, args),
+            "responseStaticError" => bindings.ResponseStaticError(ctx, host),
+            "responseStaticRedirect" => bindings.ResponseStaticRedirect(ctx, host, args),
             "collectionItem" => bindings.CollectionItemCall(ctx, host, args),
             "collectionNamedItem" => bindings.CollectionNamedItemCall(ctx, host, args),
             _ => JSValueMakeUndefined(ctx),
         };
+        // Host functions return values, never exceptions; a host
+        // function that must throw (Response.redirect's argument
+        // validation) stages the error here instead.
+        if (bindings.pendingHostException != IntPtr.Zero)
+        {
+            exception = bindings.pendingHostException;
+            bindings.pendingHostException = IntPtr.Zero;
+            return JSValueMakeUndefined(ctx);
+        }
+        return result;
     }
+
+    private IntPtr pendingHostException = IntPtr.Zero;
 
     private IntPtr StartTimer(IntPtr ctx, IntPtr[] args, bool interval)
     {
@@ -778,11 +806,7 @@ internal sealed class DomBindings : IDisposable
         public bool Settled;
     }
 
-    private sealed class ResponseState(DomBindings bindings, PageFetchResult result)
-    {
-        public DomBindings Bindings = bindings;
-        public PageFetchResult Result = result;
-    }
+    // (ResponseState lives with the Tier-2 Fetch API section below.)
 
     private static readonly CallAsConstructorCallback constructAbortController = ConstructAbortController;
     private static readonly CallAsConstructorCallback constructMutationObserver = ConstructMutationObserver;
@@ -2112,67 +2136,49 @@ internal sealed class DomBindings : IDisposable
     private IntPtr StartFetch(IntPtr ctx, IntPtr[] args)
     {
         if (network is null || args.Length == 0) return JSValueMakeUndefined(ctx);
-        string url;
-        var init = IntPtr.Zero;
-        if (JSValueIsObject(ctx, args[0]))
-        {
-            url = GetStringProp(ctx, args[0], "url") ?? "";
-            init = args[0];
-        }
-        else url = ToManagedString(ctx, args[0]);
-        if (args.Length >= 2 && JSValueIsObject(ctx, args[1])) init = args[1];
-
-        // Parse the init dictionary (cors-design.md §6, extended by
-        // the P3 slice): any method; author headers as a plain
-        // object or an array of pairs; string bodies; credentials
-        // omit / same-origin / include; mode cors / same-origin; an
-        // AbortSignal. Anything beyond that REJECTS with a
-        // TypeError rather than being silently ignored — unsupported
-        // options fail closed.
+        // Seed the plan from a Request object, a legacy {url}
+        // object, or a URL string; an init dictionary overrides per
+        // member. Parsing is shared with the Request constructor
+        // (ApplyRequestInit), so fetch() and Request accept the same
+        // subset: any non-forbidden method; author headers as a
+        // plain object, a sequence of pairs, or a Headers instance;
+        // string/Blob/FormData/BufferSource/params bodies;
+        // credentials omit / same-origin / include; mode cors /
+        // same-origin; redirect follow / error / manual; an
+        // AbortSignal. Rejected members fail closed with a TypeError.
         string? unsupported = null;
-        var method = "GET";
-        var headers = new List<KeyValuePair<string, string>>();
-        byte[]? body = null;
-        string? contentType = null;
-        var credentials = "same-origin";
-        var mode = "cors";
-        AbortSignalState? signal = null;
-        if (init != IntPtr.Zero)
+        var plan = new RequestState(this);
+        if (RequestOf(args[0]) is { } source)
         {
-            if (GetStringProp(ctx, init, "method") is { } rawMethod) method = NormalizeFetchMethod(rawMethod);
-            var read = ReadFetchHeaders(ctx, init);
-            if (read.Error is not null) unsupported = read.Error;
-            else headers = read.Headers;
-            var bodyValue = GetNamedProp(ctx, init, "body");
-            string? bodyContentType = null;
-            if (bodyValue != IntPtr.Zero && !JSValueIsUndefined(ctx, bodyValue) && !JSValueIsNull(ctx, bodyValue))
+            if (source.Body?.Used == true)
+                unsupported = "request body has already been consumed.";
+            else
             {
-                if (JSValueIsString(ctx, bodyValue)) body = Encoding.UTF8.GetBytes(ToManagedString(ctx, bodyValue));
-                else if (BlobOf(ctx, bodyValue) is { } blobBody) { body = blobBody.Data; if (blobBody.Type.Length > 0) bodyContentType = blobBody.Type; }
-                else if (FormDataHolderOf(bodyValue) is { } formBody) (body, bodyContentType) = EncodeMultipart(formBody.State);
-                else if (BytesFromBufferSource(ctx, bodyValue) is { } bufferBody) body = bufferBody;
-                else unsupported ??= "body (unsupported body type)";
-            }
-            contentType = headers.FirstOrDefault(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).Value;
-            headers = headers.Where(h => !h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).ToList();
-            if (body is not null && contentType is null) contentType = bodyContentType ?? "text/plain;charset=UTF-8";
-            if (GetStringProp(ctx, init, "credentials") is { } rawCredentials)
-            {
-                if (rawCredentials is "omit" or "same-origin" or "include") credentials = rawCredentials;
-                else unsupported ??= $"credentials '{rawCredentials}'";
-            }
-            if (GetStringProp(ctx, init, "mode") is { } rawMode)
-            {
-                if (rawMode is "cors" or "same-origin") mode = rawMode;
-                else unsupported ??= $"mode '{rawMode}'";
-            }
-            var signalValue = GetNamedProp(ctx, init, "signal");
-            if (signalValue != IntPtr.Zero && !JSValueIsUndefined(ctx, signalValue) && !JSValueIsNull(ctx, signalValue))
-            {
-                signal = JSValueIsObject(ctx, signalValue) ? SignalOf(signalValue) : null;
-                if (signal is null) unsupported ??= "signal (not an AbortSignal)";
+                plan.Url = source.Url;
+                plan.Method = source.Method;
+                plan.Headers.Entries.AddRange(source.Headers.Entries);
+                plan.Body = source.Body is { } sourceBody ? new BodyState(sourceBody.Bytes, sourceBody.ContentType, sourceBody.Charset) : null;
+                plan.Mode = source.Mode;
+                plan.Credentials = source.Credentials;
+                plan.Redirect = source.Redirect;
+                plan.Cache = source.Cache;
+                plan.Referrer = source.Referrer;
+                plan.Integrity = source.Integrity;
+                plan.Keepalive = source.Keepalive;
+                plan.Duplex = source.Duplex;
+                plan.Signal = source.Signal;
             }
         }
+        else if (JSValueIsObject(ctx, args[0]))
+        {
+            plan.Url = GetStringProp(ctx, args[0], "url") ?? "";
+        }
+        else plan.Url = ToManagedString(ctx, args[0]);
+        var init = IntPtr.Zero;
+        if (RequestOf(args[0]) is null && JSValueIsObject(ctx, args[0])) init = args[0];
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1])) init = args[1];
+        if (unsupported is null && init != IntPtr.Zero)
+            unsupported = ApplyRequestInit(ctx, init, plan);
 
         var call = new FetchCall(this);
         fetchCalls.Add(call);
@@ -2191,12 +2197,17 @@ internal sealed class DomBindings : IDisposable
             CompleteFetch(call, null, new PageFetchFailure($"fetch option not supported in this subset: {unsupported}"));
             return promise;
         }
-        if (signal is not null)
+        if (plan.Signal is { } signal)
         {
             if (signal.Aborted) { CompleteFetchAborted(call, signal); return promise; }
             signal.Listeners.Add((MakeHostFunction("fetchAbort", new FetchAbortHook(call, signal)), false));
         }
-        network.Fetch(new PageFetchRequest(url, method, headers, body, contentType, credentials, mode),
+        // The transport carries Content-Type beside the author
+        // headers (as it always has); an explicit author header
+        // wins over the body's implied type.
+        var headers = plan.Headers.Entries.Where(h => h.Key != "content-type").ToList();
+        var contentType = plan.Headers.Entries.FirstOrDefault(h => h.Key == "content-type").Value ?? plan.Body?.ContentType;
+        network.Fetch(new PageFetchRequest(plan.Url, plan.Method, headers, plan.Body?.Bytes, contentType, plan.Credentials, plan.Mode, plan.Redirect),
             (result, failure) => CompleteFetch(call, result, failure));
         return promise;
     }
@@ -2206,38 +2217,6 @@ internal sealed class DomBindings : IDisposable
     private static string NormalizeFetchMethod(string method) =>
         method.ToUpperInvariant() is { } upper && upper is "DELETE" or "GET" or "HEAD" or "OPTIONS" or "POST" or "PUT" or "PATCH"
             ? upper : method;
-
-    /// <summary>Reads the init dictionary's headers member: a plain
-    /// object (own enumerable keys) or an array of [name, value]
-    /// pairs. A Headers-like object (a callable get that is not a
-    /// record) is outside the subset and reported as an error.</summary>
-    private (List<KeyValuePair<string, string>> Headers, string? Error) ReadFetchHeaders(IntPtr ctx, IntPtr init)
-    {
-        var list = new List<KeyValuePair<string, string>>();
-        var value = GetNamedProp(ctx, init, "headers");
-        if (value == IntPtr.Zero || JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value)) return (list, null);
-        if (!JSValueIsObject(ctx, value)) return (list, "headers (expected an object or an array of pairs)");
-        var lengthProp = GetNamedProp(ctx, value, "length");
-        if (JSValueIsNumber(ctx, lengthProp))
-        {
-            var length = (int)JSValueToNumber(ctx, lengthProp, out _);
-            for (var i = 0; i < length; i++)
-            {
-                var pair = JSObjectGetPropertyAtIndex(ctx, value, (uint)i, out _);
-                if (!JSValueIsObject(ctx, pair)) return (list, "headers (array items must be [name, value] pairs)");
-                list.Add(new(
-                    ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 0, out _)),
-                    ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 1, out _))));
-            }
-            return (list, null);
-        }
-        var getProp = GetNamedProp(ctx, value, "get");
-        if (getProp != IntPtr.Zero && JSValueIsObject(ctx, getProp) && JSObjectIsFunction(ctx, getProp))
-            return (list, "headers (a Headers-like object is not supported; use a plain object or an array of pairs)");
-        foreach (var key in CallObjectKeys(ctx, value))
-            list.Add(new(key, ToManagedString(ctx, GetNamedProp(ctx, value, key))));
-        return (list, null);
-    }
 
     private IntPtr FetchAbort(IntPtr ctx, HostFunction host)
     {
@@ -2304,7 +2283,7 @@ internal sealed class DomBindings : IDisposable
         if (result is null)
             CallWithOneArg(call.Reject, MakeNamedError("TypeError", "fetch failed: " + (failure?.Message ?? "network error")));
         else
-            CallWithOneArg(call.Resolve, BuildResponse(result));
+            CallWithOneArg(call.Resolve, MakeResponseObject(ResponseState.FromResult(this, result)));
         if (call.Resolve != IntPtr.Zero) JSValueUnprotect(context, call.Resolve);
         if (call.Reject != IntPtr.Zero) JSValueUnprotect(context, call.Reject);
     }
@@ -2322,79 +2301,1173 @@ internal sealed class DomBindings : IDisposable
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    private IntPtr BuildResponse(PageFetchResult result)
+    // ---- Tier-2 Fetch API: Headers, Request, Response ------------------------
+    //
+    // The Fetch Standard surface over the same checked transport as
+    // fetch() (docs/cors-design.md). Headers is a real constructor
+    // class with the guard model: standalone headers carry no guard,
+    // Request headers silently drop the Fetch forbidden header
+    // names, Response headers silently drop the response-guard names
+    // (Set-Cookie/Set-Cookie2 — the bridge already withholds them
+    // from the script-visible set). Request construction resolves
+    // relative URLs against the page; Response construction and
+    // fetch(Request) follow the standard's member and copy rules.
+    // Iteration is per-instance host iterators over a sorted
+    // snapshot (live-mutation-during-iteration is a documented gap:
+    // the snapshot does not move). Members not backed by the
+    // transport fail closed: mode 'no-cors' (no opaque responses),
+    // non-empty integrity (nothing verifies it), multipart
+    // formData() (no multipart decoder).
+
+    private sealed class HeadersState(string guard)
     {
-        var state = new ResponseState(this, result);
-        var response = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
-        SetProp(response, "status", JSValueMakeNumber(context, result.Status));
-        SetProp(response, "ok", JSValueMakeBoolean(context, result.Status is >= 200 and <= 299));
-        SetProp(response, "url", MakeString(context, result.FinalUrl));
-        var headers = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
-        SetProp(headers, "get", MakeHostFunction("headersGet", state));
-        SetProp(response, "headers", headers);
-        SetProp(response, "text", MakeHostFunction("responseText", state));
-        SetProp(response, "json", MakeHostFunction("responseJson", state));
-        return response;
+        public string Guard = guard;
+        public List<KeyValuePair<string, string>> Entries = [];
+        public IntPtr Wrapper = IntPtr.Zero;
     }
 
-    /// <summary>Response.json(): the body decoded as text, parsed
-    /// with the realm's own JSON.parse; a parse failure rejects the
-    /// returned promise with the parser's error.</summary>
-    private IntPtr ResponseJson(IntPtr ctx, HostFunction host)
+    private sealed class HeadersHolder(HeadersState state, DomBindings bindings) { public HeadersState State = state; public DomBindings Bindings = bindings; }
+
+    private sealed class BodyState(byte[] bytes, string contentType, string charset = "utf-8")
     {
-        if (host.State is not ResponseState state) return JSValueMakeUndefined(ctx);
-        var text = TextDecoding.DecodeBytes(state.Result.Bytes, state.Result.CharacterSet);
-        var promiseCtor = GetGlobalProp("Promise");
-        var json = GetGlobalProp("JSON");
+        public byte[] Bytes = bytes;
+        public string ContentType = contentType;
+        public string Charset = charset;
+        public bool Used;
+    }
+
+    private sealed class RequestState(DomBindings bindings)
+    {
+        public DomBindings Bindings = bindings;
+        public string Url = "";
+        public string Method = "GET";
+        public HeadersState Headers = new("request");
+        public BodyState? Body;
+        public string Mode = "cors";
+        public string Credentials = "same-origin";
+        public string Redirect = "follow";
+        public string Cache = "default";
+        public string Referrer = "";
+        public string Integrity = "";
+        public bool Keepalive;
+        public string Duplex = "";
+        public AbortSignalState? Signal;
+        public IntPtr Wrapper = IntPtr.Zero;
+    }
+
+    private sealed class RequestHolder(RequestState state) { public RequestState State = state; }
+
+    private sealed class ResponseState(DomBindings bindings)
+    {
+        public DomBindings Bindings = bindings;
+        public int Status = 200;
+        public string StatusText = "";
+        public string Url = "";
+        public bool Redirected;
+        public string Type = "default";
+        public HeadersState Headers = new("response");
+        public BodyState Body = new([], "");
+        public IntPtr Wrapper = IntPtr.Zero;
+
+        public static ResponseState FromResult(DomBindings bindings, PageFetchResult result)
+        {
+            var state = new ResponseState(bindings)
+            {
+                Status = result.Status,
+                StatusText = result.StatusText,
+                Url = result.FinalUrl,
+                Redirected = result.Redirected,
+                Type = result.Type,
+            };
+            var headers = new HeadersState("response");
+            if (result.Headers is { } list && list.Count > 0)
+                foreach (var h in list) headers.Entries.Add(new(h.Key.ToLowerInvariant(), h.Value));
+            else if (result.ContentType is { } ct)
+                headers.Entries.Add(new("content-type", result.CharacterSet is { Length: > 0 } cs && !ct.Contains("charset", StringComparison.OrdinalIgnoreCase)
+                    ? ct + "; charset=" + cs : ct));
+            var contentType = headers.Entries.FirstOrDefault(h => h.Key == "content-type").Value ?? result.ContentType ?? "";
+            state.Body = new BodyState(result.Bytes, contentType, result.CharacterSet ?? "utf-8");
+            // An opaque-redirect or network-error response exposes
+            // no headers to mutate: the guard is immutable.
+            if (result.Type is "opaqueredirect" or "error") headers.Guard = "immutable";
+            state.Headers = headers;
+            return state;
+        }
+    }
+
+    private sealed class ResponseHolder(ResponseState state) { public ResponseState State = state; }
+
+    private static readonly CallAsConstructorCallback constructHeaders = ConstructHeaders;
+    private static readonly CallAsConstructorCallback constructRequest = ConstructRequest;
+    private static readonly CallAsConstructorCallback constructResponse = ConstructResponse;
+    private static readonly CallAsFunctionCallback callHeadersAppend = CallHeadersAppend;
+    private static readonly CallAsFunctionCallback callHeadersDelete = CallHeadersDelete;
+    private static readonly CallAsFunctionCallback callHeadersGet = CallHeadersGet;
+    private static readonly CallAsFunctionCallback callHeadersHas = CallHeadersHas;
+    private static readonly CallAsFunctionCallback callHeadersSet = CallHeadersSet;
+    private static readonly CallAsFunctionCallback callHeadersKeys = CallHeadersKeys;
+    private static readonly CallAsFunctionCallback callHeadersValues = CallHeadersValues;
+    private static readonly CallAsFunctionCallback callHeadersEntries = CallHeadersEntries;
+    private static readonly CallAsFunctionCallback callHeadersForEach = CallHeadersForEach;
+    private static readonly CallAsFunctionCallback callHeadersGetSetCookie = CallHeadersGetSetCookie;
+    private static readonly CallAsFunctionCallback callBodyText = CallBodyText;
+    private static readonly CallAsFunctionCallback callBodyArrayBuffer = CallBodyArrayBuffer;
+    private static readonly CallAsFunctionCallback callBodyBlob = CallBodyBlob;
+    private static readonly CallAsFunctionCallback callBodyJson = CallBodyJson;
+    private static readonly CallAsFunctionCallback callBodyFormData = CallBodyFormData;
+    private static readonly CallAsFunctionCallback callRequestClone = CallRequestClone;
+    private static readonly CallAsFunctionCallback callResponseClone = CallResponseClone;
+    private static readonly GetPropertyCallback getRequestMethod = GetRequestMethod;
+    private static readonly GetPropertyCallback getRequestUrl = GetRequestUrl;
+    private static readonly GetPropertyCallback getRequestHeaders = GetRequestHeaders;
+    private static readonly GetPropertyCallback getRequestMode = GetRequestMode;
+    private static readonly GetPropertyCallback getRequestCredentials = GetRequestCredentials;
+    private static readonly GetPropertyCallback getRequestRedirect = GetRequestRedirect;
+    private static readonly GetPropertyCallback getRequestCache = GetRequestCache;
+    private static readonly GetPropertyCallback getRequestReferrer = GetRequestReferrer;
+    private static readonly GetPropertyCallback getRequestIntegrity = GetRequestIntegrity;
+    private static readonly GetPropertyCallback getRequestKeepalive = GetRequestKeepalive;
+    private static readonly GetPropertyCallback getRequestDuplex = GetRequestDuplex;
+    private static readonly GetPropertyCallback getRequestSignal = GetRequestSignal;
+    private static readonly GetPropertyCallback getRequestBodyNull = GetRequestBodyNull;
+    private static readonly GetPropertyCallback getResponseBodyNull = GetResponseBodyNull;
+    private static readonly GetPropertyCallback getRequestBodyUsed = GetRequestBodyUsed;
+    private static readonly GetPropertyCallback getResponseStatus = GetResponseStatus;
+    private static readonly GetPropertyCallback getResponseStatusText = GetResponseStatusText;
+    private static readonly GetPropertyCallback getResponseOk = GetResponseOk;
+    private static readonly GetPropertyCallback getResponseUrl = GetResponseUrl;
+    private static readonly GetPropertyCallback getResponseRedirected = GetResponseRedirected;
+    private static readonly GetPropertyCallback getResponseType = GetResponseType;
+    private static readonly GetPropertyCallback getResponseHeaders = GetResponseHeaders;
+    private static readonly GetPropertyCallback getResponseBodyUsed = GetResponseBodyUsed;
+
+    private IntPtr headersClass;
+    private IntPtr requestClass;
+    private IntPtr responseClass;
+    private IntPtr headersCtorObject;
+    private IntPtr requestCtorObject;
+    private IntPtr responseCtorObject;
+    private IntPtr tagIterableFunction;
+
+    /// <summary>Wrappers whose C# state must outlive the call that
+    /// created them (Headers/Request/Response objects): protected
+    /// while their bindings live, released with them. Plain JS
+    /// objects need no such rooting; host iterators are referenced
+    /// only from script.</summary>
+    private readonly List<IntPtr> fetchObjectWrappers = [];
+
+    private void InstallFetchApi()
+    {
+        headersClass = CreateClass("NctHeaders", [],
+        [
+            ("append", callHeadersAppend, 0),
+            ("delete", callHeadersDelete, 0),
+            ("get", callHeadersGet, 0),
+            ("has", callHeadersHas, 0),
+            ("set", callHeadersSet, 0),
+            ("keys", callHeadersKeys, 0),
+            ("values", callHeadersValues, 0),
+            ("entries", callHeadersEntries, 0),
+            ("forEach", callHeadersForEach, 0),
+            ("getSetCookie", callHeadersGetSetCookie, 0),
+        ]);
+        requestClass = CreateConstructibleClass("NctRequest",
+        [
+            ("method", getRequestMethod, null, 2),
+            ("url", getRequestUrl, null, 2),
+            ("headers", getRequestHeaders, null, 2),
+            ("mode", getRequestMode, null, 2),
+            ("credentials", getRequestCredentials, null, 2),
+            ("redirect", getRequestRedirect, null, 2),
+            ("cache", getRequestCache, null, 2),
+            ("referrer", getRequestReferrer, null, 2),
+            ("integrity", getRequestIntegrity, null, 2),
+            ("keepalive", getRequestKeepalive, null, 2),
+            ("duplex", getRequestDuplex, null, 2),
+            ("signal", getRequestSignal, null, 2),
+            ("body", getRequestBodyNull, null, 2),
+            ("bodyUsed", getRequestBodyUsed, null, 2),
+        ],
+        [
+            ("text", callBodyText, 0),
+            ("arrayBuffer", callBodyArrayBuffer, 0),
+            ("blob", callBodyBlob, 0),
+            ("json", callBodyJson, 0),
+            ("formData", callBodyFormData, 0),
+            ("clone", callRequestClone, 0),
+        ], constructRequest);
+        responseClass = CreateConstructibleClass("NctResponse",
+        [
+            ("status", getResponseStatus, null, 2),
+            ("statusText", getResponseStatusText, null, 2),
+            ("ok", getResponseOk, null, 2),
+            ("url", getResponseUrl, null, 2),
+            ("redirected", getResponseRedirected, null, 2),
+            ("type", getResponseType, null, 2),
+            ("headers", getResponseHeaders, null, 2),
+            ("body", getResponseBodyNull, null, 2),
+            ("bodyUsed", getResponseBodyUsed, null, 2),
+        ],
+        [
+            ("text", callBodyText, 0),
+            ("arrayBuffer", callBodyArrayBuffer, 0),
+            ("blob", callBodyBlob, 0),
+            ("json", callBodyJson, 0),
+            ("formData", callBodyFormData, 0),
+            ("clone", callResponseClone, 0),
+        ], constructResponse);
+        headersCtorObject = JSObjectMakeConstructor(context, headersClass, constructHeaders);
+        constructorBindings[headersCtorObject] = this;
+        SetGlobal("Headers", headersCtorObject);
+        requestCtorObject = JSObjectMakeConstructor(context, requestClass, constructRequest);
+        constructorBindings[requestCtorObject] = this;
+        SetGlobal("Request", requestCtorObject);
+        responseCtorObject = JSObjectMakeConstructor(context, responseClass, constructResponse);
+        constructorBindings[responseCtorObject] = this;
+        SetGlobal("Response", responseCtorObject);
+        SetProp(responseCtorObject, "error", MakeHostFunction("responseStaticError"));
+        SetProp(responseCtorObject, "redirect", MakeHostFunction("responseStaticRedirect"));
+        // Symbol-keyed properties are outside the P/Invoke surface,
+        // so iteration is tagged from script: Headers iterates its
+        // entries; each iterator returns itself.
+        tagIterableFunction = EvaluateFunction("((function(){ return function(o, m){ o[Symbol.iterator] = function(){ return this[m](); }; }; })())");
+        if (tagIterableFunction != IntPtr.Zero)
+        {
+            var proto = GetNamedProp(context, headersCtorObject, "prototype");
+            if (proto != IntPtr.Zero) CallTagFunction(tagIterableFunction, [proto, MakeString(context, "entries")]);
+        }
+    }
+
+    private void CallTagFunction(IntPtr fn, IntPtr[] args)
+    {
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * args.Length);
+        try
+        {
+            Marshal.Copy(args, 0, buffer, args.Length);
+            JSObjectCallAsFunction(context, fn, JSContextGetGlobalObject(context), (nuint)args.Length, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static HeadersState? HeadersOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as HeadersHolder)?.State;
+    }
+
+    private static RequestState? RequestOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as RequestHolder)?.State;
+    }
+
+    private static ResponseState? ResponseOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as ResponseHolder)?.State;
+    }
+
+    /// <summary>A Fetch header name: a non-empty HTTP token.</summary>
+    private static bool IsHeaderName(string name) =>
+        name.Length > 0 && name.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9'
+            or '!' or '#' or '$' or '%' or '&' or '\'' or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~');
+
+    /// <summary>The Fetch forbidden request-header names: silently
+    /// dropped under the "request" guard (and in XHR
+    /// setRequestHeader), never an error.</summary>
+    private static bool IsForbiddenRequestHeader(string lowerName) =>
+        lowerName is "accept-charset" or "accept-encoding" or "access-control-request-headers"
+            or "access-control-request-method" or "connection" or "content-length" or "cookie" or "cookie2"
+            or "date" or "dnt" or "expect" or "host" or "keep-alive" or "origin" or "referer"
+            or "set-cookie" or "te" or "trailer" or "transfer-encoding" or "upgrade" or "via"
+            || lowerName.StartsWith("proxy-", StringComparison.Ordinal)
+            || lowerName.StartsWith("sec-", StringComparison.Ordinal);
+
+    private static string? AppendHeader(HeadersState state, string name, string value)
+    {
+        if (state.Guard == "immutable") return "headers: this Headers list is immutable.";
+        var lower = name.ToLowerInvariant();
+        if (!IsHeaderName(name)) return $"headers: '{name}' is not a valid header name.";
+        if (value.Any(c => c is '\0' or '\r' or '\n')) return "headers: value contains a forbidden byte.";
+        var normalized = value.Trim(' ', '\t');
+        if (state.Guard == "request" && IsForbiddenRequestHeader(lower)) return null;
+        if (state.Guard == "response" && lower is "set-cookie" or "set-cookie2") return null;
+        state.Entries.Add(new(lower, normalized));
+        return null;
+    }
+
+    /// <summary>Fills a Headers list from a HeadersInit: a Headers
+    /// instance (copied verbatim), a sequence of [name, value]
+    /// pairs, or a record. Values stringify as the standard
+    /// prescribes (null becomes "null"). The guard filters as the
+    /// list is filled.</summary>
+    private static string? FillHeaders(IntPtr ctx, IntPtr init, HeadersState state)
+    {
+        if (HeadersOf(init) is { } source)
+        {
+            state.Entries.AddRange(source.Entries);
+            return null;
+        }
+        if (!JSValueIsObject(ctx, init)) return "headers (expected an object, a sequence of pairs, or a Headers instance).";
+        var lengthProp = GetNamedProp(ctx, init, "length");
+        if (JSValueIsNumber(ctx, lengthProp))
+        {
+            var length = (int)JSValueToNumber(ctx, lengthProp, out _);
+            for (var i = 0; i < length; i++)
+            {
+                var pair = JSObjectGetPropertyAtIndex(ctx, init, (uint)i, out _);
+                if (!JSValueIsObject(ctx, pair)) return "headers (sequence items must be [name, value] pairs).";
+                var name = ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 0, out _));
+                var value = ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 1, out _));
+                if (AppendHeader(state, name, value) is { } error) return error;
+            }
+            return null;
+        }
+        foreach (var key in CallObjectKeys(ctx, init))
+            if (AppendHeader(state, key, ToManagedString(ctx, GetNamedProp(ctx, init, key))) is { } error) return error;
+        return null;
+    }
+
+    /// <summary>The Fetch sorted-and-combined view: one entry per
+    /// name, values joined with ", ", ordered by name.</summary>
+    private static List<KeyValuePair<string, string>> SortedHeaders(HeadersState state) =>
+        state.Entries.GroupBy(h => h.Key, StringComparer.Ordinal)
+            .Select(g => new KeyValuePair<string, string>(g.Key, string.Join(", ", g.Select(h => h.Value))))
+            .OrderBy(h => h.Key, StringComparer.Ordinal)
+            .ToList();
+
+    private IntPtr MakeHeadersObject(HeadersState state)
+    {
+        var obj = JSObjectMake(context, headersClass, GCHandle.ToIntPtr(GCHandle.Alloc(new HeadersHolder(state, this))));
+        state.Wrapper = obj;
+        JSValueProtect(context, obj);
+        fetchObjectWrappers.Add(obj);
+        return obj;
+    }
+
+    private static DomBindings? HeadersBindings(IntPtr thisObject)
+    {
+        var priv = JSObjectGetPrivate(thisObject);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as HeadersHolder)?.Bindings;
+    }
+
+    private static IntPtr ConstructHeaders(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        var state = new HeadersState("none");
+        if (count >= 1)
+        {
+            var init = ReadArg(arguments, 0);
+            if (init == IntPtr.Zero || JSValueIsNull(ctx, init))
+            {
+                exception = bindings.MakeNamedError("TypeError", "Headers requires an object, a sequence, or a Headers instance.");
+                return JSValueMakeUndefined(ctx);
+            }
+            if (!JSValueIsUndefined(ctx, init) && FillHeaders(ctx, init, state) is { } error)
+            {
+                exception = bindings.MakeNamedError("TypeError", error);
+                return JSValueMakeUndefined(ctx);
+            }
+        }
+        return bindings.MakeHeadersObject(state);
+    }
+
+    private static IntPtr CallHeadersAppend(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (HeadersOf(thisObject) is { } state && count >= 2
+            && AppendHeader(state, ToManagedString(ctx, ReadArg(arguments, 0)), ToManagedString(ctx, ReadArg(arguments, 1))) is { } error)
+            exception = MakeNamedErrorStatic(ctx, "TypeError", error);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr MakeNamedErrorStatic(IntPtr ctx, string name, string message)
+    {
+        var source = JSStringCreateWithUTF8CString("new Error('" + message.Replace("'", "") + "')");
+        try
+        {
+            var error = JSEvaluateScript(ctx, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
+            if (ex != IntPtr.Zero || error == IntPtr.Zero) return JSValueMakeNull(ctx);
+            SetPropStatic(ctx, error, "name", MakeString(ctx, name));
+            return error;
+        }
+        finally { JSStringRelease(source); }
+    }
+
+    private static IntPtr CallHeadersDelete(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (HeadersOf(thisObject) is { } state && count >= 1)
+        {
+            if (state.Guard == "immutable")
+            {
+                exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: this Headers list is immutable.");
+                return JSValueMakeUndefined(ctx);
+            }
+            state.Entries.RemoveAll(h => h.Key == ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant());
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallHeadersGet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (HeadersOf(thisObject) is not { } state || count < 1) return JSValueMakeNull(ctx);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
+        var values = state.Entries.Where(h => h.Key == name).Select(h => h.Value).ToList();
+        return values.Count == 0 ? JSValueMakeNull(ctx) : MakeString(ctx, string.Join(", ", values));
+    }
+
+    private static IntPtr CallHeadersHas(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (HeadersOf(thisObject) is not { } state || count < 1) return JSValueMakeBoolean(ctx, false);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
+        return JSValueMakeBoolean(ctx, state.Entries.Any(h => h.Key == name));
+    }
+
+    private static IntPtr CallHeadersSet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (HeadersOf(thisObject) is { } state && count >= 2)
+        {
+            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            var value = ToManagedString(ctx, ReadArg(arguments, 1));
+            var lower = name.ToLowerInvariant();
+            if (!IsHeaderName(name) || value.Any(c => c is '\0' or '\r' or '\n'))
+            {
+                exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: invalid name or value.");
+                return JSValueMakeUndefined(ctx);
+            }
+            if (state.Guard == "immutable")
+            {
+                exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: this Headers list is immutable.");
+                return JSValueMakeUndefined(ctx);
+            }
+            if (state.Guard == "request" && IsForbiddenRequestHeader(lower)) return JSValueMakeUndefined(ctx);
+            if (state.Guard == "response" && lower is "set-cookie" or "set-cookie2") return JSValueMakeUndefined(ctx);
+            state.Entries.RemoveAll(h => h.Key == lower);
+            state.Entries.Add(new(lower, value.Trim(' ', '\t')));
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr MakePairArray(IntPtr ctx, KeyValuePair<string, string> entry)
+    {
+        var items = new[] { MakeString(ctx, entry.Key), MakeString(ctx, entry.Value) };
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.Copy(items, 0, buffer, 2);
+            return JSObjectMakeArray(ctx, 2, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Headers iteration rides the realm's own Array
+    /// iterator: the methods build a snapshot array and return its
+    /// values() iterator, so for..of, spread, .next() and the
+    /// prototype chain are the engine's own. The snapshot does not
+    /// move under live mutation (a documented gap).</summary>
+    private static IntPtr ArrayIteratorOf(DomBindings bindings, IntPtr ctx, HeadersState state, Func<KeyValuePair<string, string>, IntPtr> project)
+    {
+        var array = bindings.MakeArray(SortedHeaders(state).Select(project).ToArray());
+        var values = GetNamedProp(ctx, array, "values");
+        if (values == IntPtr.Zero || !JSObjectIsFunction(ctx, values)) return JSValueMakeUndefined(ctx);
+        return JSObjectCallAsFunction(ctx, values, array, 0, IntPtr.Zero, out _);
+    }
+
+    private static IntPtr CallHeadersKeys(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = HeadersOf(thisObject);
+        var bindings = HeadersBindings(thisObject);
+        return state is null || bindings is null ? JSValueMakeUndefined(ctx) : ArrayIteratorOf(bindings, ctx, state, e => MakeString(ctx, e.Key));
+    }
+
+    private static IntPtr CallHeadersValues(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = HeadersOf(thisObject);
+        var bindings = HeadersBindings(thisObject);
+        return state is null || bindings is null ? JSValueMakeUndefined(ctx) : ArrayIteratorOf(bindings, ctx, state, e => MakeString(ctx, e.Value));
+    }
+
+    private static IntPtr CallHeadersEntries(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = HeadersOf(thisObject);
+        var bindings = HeadersBindings(thisObject);
+        return state is null || bindings is null ? JSValueMakeUndefined(ctx) : ArrayIteratorOf(bindings, ctx, state, e => MakePairArray(ctx, e));
+    }
+
+    private static IntPtr CallHeadersForEach(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (HeadersOf(thisObject) is not { } state || count < 1 || !JSValueIsObject(ctx, ReadArg(arguments, 0))) return JSValueMakeUndefined(ctx);
+        var callback = ReadArg(arguments, 0);
+        var thisArg = count >= 2 ? ReadArg(arguments, 1) : JSValueMakeUndefined(ctx);
+        foreach (var entry in SortedHeaders(state))
+        {
+            var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+            try
+            {
+                Marshal.Copy([MakeString(ctx, entry.Value), MakeString(ctx, entry.Key), thisObject], 0, args, 3);
+                JSObjectCallAsFunction(ctx, callback, thisArg, 3, args, out var callException);
+                if (callException != IntPtr.Zero) { exception = callException; break; }
+            }
+            finally { Marshal.FreeHGlobal(args); }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallHeadersGetSetCookie(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = HeadersBindings(thisObject);
+        if (HeadersOf(thisObject) is not { } state || bindings is null) return bindings?.MakeArray([]) ?? JSValueMakeUndefined(ctx);
+        return bindings.MakeArray(state.Entries.Where(h => h.Key == "set-cookie").Select(h => MakeString(ctx, h.Value)).ToArray());
+    }
+
+    private static void SetPropStatic(IntPtr ctx, IntPtr obj, string name, IntPtr value)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        JSObjectSetProperty(ctx, obj, jsName, value, 0, out _);
+        JSStringRelease(jsName);
+    }
+
+    private enum FetchBodyKind { Text, Blob, Form, Params, Buffer }
+
+    /// <summary>Reads a BodyInit value: string, Blob, FormData,
+    /// URLSearchParams or a BufferSource. Anything else is outside
+    /// the subset and reported as an error. The suggested content
+    /// type travels with kinds that define one; the caller applies
+    /// the text/plain default for string and params bodies.</summary>
+    private static (byte[] Bytes, FetchBodyKind Kind, string? SuggestedType)? ExtractBody(IntPtr ctx, IntPtr value, out string? error)
+    {
+        error = null;
+        if (value == IntPtr.Zero || JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value)) return null;
+        if (JSValueIsString(ctx, value))
+            return (System.Text.Encoding.UTF8.GetBytes(ToManagedString(ctx, value)), FetchBodyKind.Text, null);
+        if (BlobOf(ctx, value) is { } blobBody) return (blobBody.Data, FetchBodyKind.Blob, blobBody.Type);
+        if (FormDataHolderOf(value) is { } formBody)
+        {
+            var (body, contentType) = EncodeMultipart(formBody.State);
+            return (body, FetchBodyKind.Form, contentType);
+        }
+        if (ParamsOf(value) is { } paramsState)
+            return (System.Text.Encoding.UTF8.GetBytes(paramsState.Serialize()), FetchBodyKind.Params, "application/x-www-form-urlencoded;charset=UTF-8");
+        if (BytesFromBufferSource(ctx, value) is { } bufferBody) return (bufferBody, FetchBodyKind.Buffer, null);
+        error = "body (unsupported body type).";
+        return null;
+    }
+
+    private static string DefaultBodyContentType(FetchBodyKind kind, string? suggested) => kind switch
+    {
+        FetchBodyKind.Text or FetchBodyKind.Params => "text/plain;charset=UTF-8",
+        FetchBodyKind.Blob => suggested is { Length: > 0 } t ? t : "application/octet-stream",
+        FetchBodyKind.Form => suggested ?? "multipart/form-data",
+        _ => suggested ?? "",
+    };
+
+    private static IntPtr ResolvePromiseWith(IntPtr ctx, IntPtr value)
+    {
+        var promiseCtor = GetGlobalPropStatic(ctx, "Promise");
+        var resolve = GetNamedProp(ctx, promiseCtor, "resolve");
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, value);
+            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static IntPtr RejectPromiseWith(IntPtr ctx, IntPtr error)
+    {
+        var promiseCtor = GetGlobalPropStatic(ctx, "Promise");
+        var reject = GetNamedProp(ctx, promiseCtor, "reject");
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, error);
+            return JSObjectCallAsFunction(ctx, reject, promiseCtor, 1, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static BodyState? BodyOfThis(IntPtr thisObject, out DomBindings? bindings)
+    {
+        bindings = null;
+        if (RequestOf(thisObject) is { } request) { bindings = request.Bindings; return request.Body; }
+        if (ResponseOf(thisObject) is { } response) { bindings = response.Bindings; return response.Body; }
+        return null;
+    }
+
+    /// <summary>Disturbs the body for one consumption: a used body
+    /// rejects with a TypeError, as the standard prescribes.</summary>
+    private static IntPtr DisturbBody(IntPtr ctx, BodyState body, out bool ok)
+    {
+        if (body.Used)
+        {
+            ok = false;
+            return RejectPromiseWith(ctx, MakeNamedErrorStatic(ctx, "TypeError", "Body has already been consumed."));
+        }
+        body.Used = true;
+        ok = true;
+        return IntPtr.Zero;
+    }
+
+    private static IntPtr CallBodyText(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        var reject = DisturbBody(ctx, body, out var ok);
+        if (!ok) return reject;
+        return ResolvePromiseWith(ctx, MakeString(ctx, TextDecoding.DecodeBytes(body.Bytes, body.Charset)));
+    }
+
+    private static IntPtr CallBodyArrayBuffer(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        var reject = DisturbBody(ctx, body, out var ok);
+        if (!ok) return reject;
+        return ResolvePromiseWith(ctx, bindings.MakeArrayBufferFromBytes(ctx, body.Bytes));
+    }
+
+    private static IntPtr CallBodyBlob(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        var reject = DisturbBody(ctx, body, out var ok);
+        if (!ok) return reject;
+        return ResolvePromiseWith(ctx, bindings.MakeBlobJsObject(body.Bytes, body.ContentType));
+    }
+
+    private static IntPtr CallBodyJson(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        var reject = DisturbBody(ctx, body, out var ok);
+        if (!ok) return reject;
+        var text = TextDecoding.DecodeBytes(body.Bytes, body.Charset);
+        var json = GetGlobalPropStatic(ctx, "JSON");
         var parse = GetNamedProp(ctx, json, "parse");
         var buffer = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
             Marshal.WriteIntPtr(buffer, MakeString(ctx, text));
             var parsed = JSObjectCallAsFunction(ctx, parse, json, 1, buffer, out var ex);
-            var member = ex != IntPtr.Zero ? "reject" : "resolve";
-            var fn = GetNamedProp(ctx, promiseCtor, member);
-            Marshal.WriteIntPtr(buffer, ex != IntPtr.Zero ? ex : parsed);
-            return JSObjectCallAsFunction(ctx, fn, promiseCtor, 1, buffer, out _);
+            if (ex != IntPtr.Zero) return RejectPromiseWith(ctx, ex);
+            return ResolvePromiseWith(ctx, parsed);
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    private IntPtr ResponseText(IntPtr ctx, HostFunction host)
+    private static IntPtr CallBodyFormData(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
-        if (host.State is not ResponseState state) return JSValueMakeUndefined(ctx);
-        var text = TextDecoding.DecodeBytes(state.Result.Bytes, state.Result.CharacterSet);
-        var promiseCtor = GetGlobalProp("Promise");
-        var resolveName = JSStringCreateWithUTF8CString("resolve");
-        var resolve = JSObjectGetProperty(ctx, promiseCtor, resolveName, out _);
-        JSStringRelease(resolveName);
-        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
-        try
+        exception = IntPtr.Zero;
+        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        var reject = DisturbBody(ctx, body, out var ok);
+        if (!ok) return reject;
+        var essence = body.ContentType.Split(';')[0].Trim().ToLowerInvariant();
+        if (essence != "application/x-www-form-urlencoded")
+            return RejectPromiseWith(ctx, MakeNamedErrorStatic(ctx, "TypeError", "formData supports urlencoded bodies in this subset (no multipart decoder)."));
+        var form = new FormDataState();
+        foreach (var pair in TextDecoding.DecodeBytes(body.Bytes, body.Charset).Split('&'))
         {
-            Marshal.WriteIntPtr(buffer, MakeString(ctx, text));
-            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, buffer, out _);
+            var cut = pair.IndexOf('=');
+            var name = cut < 0 ? pair : pair[..cut];
+            var value = cut < 0 ? "" : pair[(cut + 1)..];
+            form.Entries.Add(new FormDataEntry { Name = UrlFormDecode(name), Text = UrlFormDecode(value) });
         }
-        finally { Marshal.FreeHGlobal(buffer); }
+        return ResolvePromiseWith(ctx, bindings.MakeFormDataObject(form));
     }
 
-    private IntPtr HeadersGet(IntPtr ctx, HostFunction host, IntPtr[] args)
+    private static string UrlFormDecode(string part) =>
+        Uri.UnescapeDataString(part.Replace('+', ' '));
+
+    private IntPtr MakeRequestObject(RequestState state)
     {
-        if (host.State is not ResponseState state || args.Length == 0) return JSValueMakeNull(ctx);
-        var name = ToManagedString(ctx, args[0]).ToLowerInvariant();
-        // The host supplies only script-visible headers (all of
-        // them same-origin, the CORS-exposed set cross-origin), so
-        // a plain lookup is the whole policy here. Duplicate values
-        // combine with ", " as the Headers class specifies.
-        if (state.Result.Headers is { } headers)
+        var obj = JSObjectMake(context, requestClass, GCHandle.ToIntPtr(GCHandle.Alloc(new RequestHolder(state))));
+        state.Wrapper = obj;
+        state.Headers.Wrapper = MakeHeadersObject(state.Headers);
+        JSValueProtect(context, obj);
+        fetchObjectWrappers.Add(obj);
+        return obj;
+    }
+
+    private IntPtr MakeResponseObject(ResponseState state)
+    {
+        var obj = JSObjectMake(context, responseClass, GCHandle.ToIntPtr(GCHandle.Alloc(new ResponseHolder(state))));
+        state.Wrapper = obj;
+        state.Headers.Wrapper = MakeHeadersObject(state.Headers);
+        JSValueProtect(context, obj);
+        fetchObjectWrappers.Add(obj);
+        return obj;
+    }
+
+    private static IntPtr ConstructRequest(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        if (count < 1)
         {
-            var values = headers.Where(h => string.Equals(h.Key, name, StringComparison.OrdinalIgnoreCase)).Select(h => h.Value).ToList();
-            if (values.Count > 0) return MakeString(ctx, string.Join(", ", values));
-            if (name != "content-type") return JSValueMakeNull(ctx);
+            exception = bindings.MakeNamedError("TypeError", "Request requires an input URL or Request.");
+            return JSValueMakeUndefined(ctx);
         }
-        if (name == "content-type" && state.Result.ContentType is { } contentType)
-            return MakeString(ctx, state.Result.CharacterSet is { Length: > 0 } cs && !contentType.Contains("charset", StringComparison.OrdinalIgnoreCase)
-                ? contentType + "; charset=" + cs : contentType);
+        var state = new RequestState(bindings);
+        var input = ReadArg(arguments, 0);
+        if (RequestOf(input) is { } source)
+        {
+            if (source.Body?.Used == true)
+            {
+                exception = bindings.MakeNamedError("TypeError", "Request input body has already been consumed.");
+                return JSValueMakeUndefined(ctx);
+            }
+            state.Url = source.Url;
+            state.Method = source.Method;
+            state.Headers.Entries.AddRange(source.Headers.Entries);
+            state.Body = source.Body is { } sourceBody ? new BodyState(sourceBody.Bytes, sourceBody.ContentType, sourceBody.Charset) : null;
+            state.Mode = source.Mode;
+            state.Credentials = source.Credentials;
+            state.Redirect = source.Redirect;
+            state.Cache = source.Cache;
+            state.Referrer = source.Referrer;
+            state.Integrity = source.Integrity;
+            state.Keepalive = source.Keepalive;
+            state.Duplex = source.Duplex;
+            state.Signal = source.Signal;
+        }
+        else
+        {
+            var raw = ToManagedString(ctx, input);
+            if (bindings.ResolveRequestUrl(raw) is not { } resolved)
+            {
+                exception = bindings.MakeNamedError("TypeError", "Request input URL does not resolve against the page URL.");
+                return JSValueMakeUndefined(ctx);
+            }
+            state.Url = resolved;
+        }
+        var init = count >= 2 ? ReadArg(arguments, 1) : IntPtr.Zero;
+        if (init != IntPtr.Zero && !JSValueIsUndefined(ctx, init) && !JSValueIsNull(ctx, init)
+            && bindings.ApplyRequestInit(ctx, init, state) is { } error)
+        {
+            exception = bindings.MakeNamedError("TypeError", error);
+            return JSValueMakeUndefined(ctx);
+        }
+        // The body's implied content type lives on the headers, as
+        // the standard's fill prescribes (an explicit header wins).
+        if (state.Body is { } requestBody && !state.Headers.Entries.Any(h => h.Key == "content-type") && requestBody.ContentType.Length > 0)
+            state.Headers.Entries.Add(new("content-type", requestBody.ContentType));
+        return bindings.MakeRequestObject(state);
+    }
+
+    private static IntPtr ConstructResponse(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        var state = new ResponseState(bindings);
+        var bodyValue = count >= 1 ? ReadArg(arguments, 0) : IntPtr.Zero;
+        var hasBody = bodyValue != IntPtr.Zero && !JSValueIsUndefined(ctx, bodyValue) && !JSValueIsNull(ctx, bodyValue);
+        if (hasBody)
+        {
+            var extracted = ExtractBody(ctx, bodyValue, out var bodyError);
+            if (extracted is null)
+            {
+                exception = bindings.MakeNamedError("TypeError", bodyError ?? "Response body (unsupported body type).");
+                return JSValueMakeUndefined(ctx);
+            }
+            state.Body = new BodyState(extracted.Value.Bytes, DefaultBodyContentType(extracted.Value.Kind, extracted.Value.SuggestedType));
+        }
+        var init = count >= 2 ? ReadArg(arguments, 1) : IntPtr.Zero;
+        var status = 200;
+        var statusText = "";
+        var headers = new HeadersState("response");
+        if (init != IntPtr.Zero && !JSValueIsUndefined(ctx, init) && !JSValueIsNull(ctx, init))
+        {
+            if (!JSValueIsObject(ctx, init))
+            {
+                exception = bindings.MakeNamedError("TypeError", "Response init must be an object.");
+                return JSValueMakeUndefined(ctx);
+            }
+            var statusProp = GetNamedProp(ctx, init, "status");
+            if (statusProp != IntPtr.Zero && !JSValueIsUndefined(ctx, statusProp) && !JSValueIsNull(ctx, statusProp))
+                status = (int)JSValueToNumber(ctx, statusProp, out _);
+            var statusTextProp = GetNamedProp(ctx, init, "statusText");
+            if (statusTextProp != IntPtr.Zero && !JSValueIsUndefined(ctx, statusTextProp) && !JSValueIsNull(ctx, statusTextProp))
+                statusText = ToManagedString(ctx, statusTextProp);
+            var headersProp = GetNamedProp(ctx, init, "headers");
+            if (headersProp != IntPtr.Zero && !JSValueIsUndefined(ctx, headersProp) && !JSValueIsNull(ctx, headersProp)
+                && FillHeaders(ctx, headersProp, headers) is { } headersError)
+            {
+                exception = bindings.MakeNamedError("TypeError", headersError);
+                return JSValueMakeUndefined(ctx);
+            }
+        }
+        if (status is < 200 or > 599)
+        {
+            exception = bindings.MakeNamedError("RangeError", "Response status must be in the range 200 to 599.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (statusText.Any(c => c is < ' ' and not '\t' || c > '~' || c is '\x7f'))
+        {
+            exception = bindings.MakeNamedError("TypeError", "Response statusText is not a valid reason phrase.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (status is 101 or 204 or 205 or 304 && hasBody)
+        {
+            exception = bindings.MakeNamedError("TypeError", "A null-body status cannot carry a body.");
+            return JSValueMakeUndefined(ctx);
+        }
+        state.Status = status;
+        state.StatusText = statusText;
+        if (!headers.Entries.Any(h => h.Key == "content-type") && state.Body.ContentType.Length > 0)
+            headers.Entries.Add(new("content-type", state.Body.ContentType));
+        state.Headers = headers;
+        return bindings.MakeResponseObject(state);
+    }
+
+    private static IntPtr PropString(IntPtr ctx, IntPtr obj, string name, out IntPtr exception, Func<RequestState, string> request, Func<ResponseState, string> response)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is { } req) return MakeString(ctx, request(req));
+        if (ResponseOf(obj) is { } res) return MakeString(ctx, response(res));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetRequestMethod(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "method", out exception, r => r.Method, _ => "GET");
+    private static IntPtr GetRequestUrl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "url", out exception, r => r.Url, r => r.Url);
+    private static IntPtr GetRequestMode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "mode", out exception, r => r.Mode, _ => "cors");
+    private static IntPtr GetRequestCredentials(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "credentials", out exception, r => r.Credentials, _ => "same-origin");
+    private static IntPtr GetRequestRedirect(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "redirect", out exception, r => r.Redirect, _ => "follow");
+    private static IntPtr GetRequestCache(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "cache", out exception, r => r.Cache, _ => "default");
+    private static IntPtr GetRequestReferrer(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "referrer", out exception, r => r.Referrer, _ => "about:client");
+
+    private static IntPtr GetRequestIntegrity(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "integrity", out exception, r => r.Integrity, _ => "");
+
+    private static IntPtr GetRequestKeepalive(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is { } req) return JSValueMakeBoolean(ctx, req.Keepalive);
+        return JSValueMakeBoolean(ctx, false);
+    }
+
+    private static IntPtr GetRequestDuplex(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "duplex", out exception, r => r.Duplex, _ => "");
+
+    /// <summary>The streaming body is not modelled in this slice:
+    /// bodies are consumed whole through text()/json() and friends,
+    /// so the stream member reads null (as it does for a
+    /// network-error response).</summary>
+    private static IntPtr GetRequestBodyNull(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
         return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetResponseBodyNull(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetRequestHeaders(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is { } req) return req.Headers.Wrapper;
+        if (ResponseOf(obj) is { } res) return res.Headers.Wrapper;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetRequestSignal(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is { } req && req.Signal is { } signal) return signal.Wrapper;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetRequestBodyUsed(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is { } req) return JSValueMakeBoolean(ctx, req.Body?.Used ?? false);
+        if (ResponseOf(obj) is { } res) return JSValueMakeBoolean(ctx, res.Body.Used);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetResponseStatus(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, ResponseOf(obj)?.Status ?? 0);
+    }
+
+    private static IntPtr GetResponseStatusText(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, ResponseOf(obj)?.StatusText ?? "");
+    }
+
+    private static IntPtr GetResponseOk(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, ResponseOf(obj) is { } res && res.Status is >= 200 and <= 299);
+    }
+
+    private static IntPtr GetResponseUrl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, ResponseOf(obj)?.Url ?? "");
+    }
+
+    private static IntPtr GetResponseRedirected(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, ResponseOf(obj)?.Redirected ?? false);
+    }
+
+    private static IntPtr GetResponseType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, ResponseOf(obj)?.Type ?? "default");
+    }
+
+    private static IntPtr GetResponseHeaders(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ResponseOf(obj) is { } res) return res.Headers.Wrapper;
+        if (RequestOf(obj) is { } req) return req.Headers.Wrapper;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetResponseBodyUsed(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ResponseOf(obj) is { } res) return JSValueMakeBoolean(ctx, res.Body.Used);
+        if (RequestOf(obj) is { } req) return JSValueMakeBoolean(ctx, req.Body?.Used ?? false);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRequestClone(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(thisObject) is not { } source) return JSValueMakeUndefined(ctx);
+        var bindings = source.Bindings;
+        if (source.Body?.Used == true)
+        {
+            exception = bindings.MakeNamedError("TypeError", "Request body has already been consumed.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var copy = new RequestState(bindings)
+        {
+            Url = source.Url,
+            Method = source.Method,
+            Body = source.Body is { } body ? new BodyState(body.Bytes, body.ContentType, body.Charset) : null,
+            Mode = source.Mode,
+            Credentials = source.Credentials,
+            Redirect = source.Redirect,
+            Cache = source.Cache,
+            Referrer = source.Referrer,
+            Signal = source.Signal,
+        };
+        copy.Headers.Entries.AddRange(source.Headers.Entries);
+        return bindings.MakeRequestObject(copy);
+    }
+
+    private static IntPtr CallResponseClone(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ResponseOf(thisObject) is not { } source) return JSValueMakeUndefined(ctx);
+        var bindings = source.Bindings;
+        if (source.Body.Used)
+        {
+            exception = bindings.MakeNamedError("TypeError", "Response body has already been consumed.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var copy = new ResponseState(bindings)
+        {
+            Status = source.Status,
+            StatusText = source.StatusText,
+            Url = source.Url,
+            Redirected = source.Redirected,
+            Type = source.Type,
+            Body = new BodyState(source.Body.Bytes, source.Body.ContentType, source.Body.Charset),
+        };
+        copy.Headers.Entries.AddRange(source.Headers.Entries);
+        return bindings.MakeResponseObject(copy);
+    }
+
+    private IntPtr ResponseStaticError(IntPtr ctx, HostFunction host)
+    {
+        var state = new ResponseState(this) { Status = 0, Type = "error" };
+        state.Headers = new HeadersState("immutable");
+        return MakeResponseObject(state);
+    }
+
+    /// <summary>Response.redirect(url, status): invalid input throws
+    /// through the host-function pending channel, since the host
+    /// dispatcher returns values, not exceptions.</summary>
+    private IntPtr ResponseStaticRedirect(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        var target = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "";
+        var status = args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) ? (int)JSValueToNumber(ctx, args[1], out _) : 302;
+        if (status is not (301 or 302 or 303 or 307 or 308))
+        {
+            pendingHostException = MakeNamedError("RangeError", "Response.redirect status must be 301, 302, 303, 307 or 308.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (ResolveRequestUrl(target) is not { } resolved)
+        {
+            pendingHostException = MakeNamedError("TypeError", "Response.redirect URL does not resolve against the page URL.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var state = new ResponseState(this) { Status = status };
+        state.Headers.Entries.Add(new("location", resolved));
+        return MakeResponseObject(state);
+    }
+
+    /// <summary>Resolves a request URL against the page URL, or
+    /// parses it absolute. Null when neither works.</summary>
+    private string? ResolveRequestUrl(string raw)
+    {
+        if (navigation?.CurrentUrl is { } baseUrl && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
+            && Uri.TryCreate(baseUri, raw, out var resolved))
+            return resolved.AbsoluteUri;
+        if (Uri.TryCreate(raw, UriKind.Absolute, out var absolute)
+            && absolute.Scheme is "http" or "https")
+            return absolute.AbsoluteUri;
+        return null;
+    }
+
+    private static readonly string[] ValidModes = ["cors", "same-origin"];
+    private static readonly string[] ValidCredentials = ["omit", "same-origin", "include"];
+    private static readonly string[] ValidRedirects = ["follow", "error", "manual"];
+    private static readonly string[] ValidCaches = ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"];
+    private static readonly string[] ValidReferrerPolicies = ["", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin",
+        "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"];
+
+    /// <summary>Applies a RequestInit dictionary onto a request
+    /// state (a fresh construction or a fetch() override). Returns
+    /// the failure message, if any. Accepted-but-unimplemented
+    /// members (cache, referrer, referrerPolicy, keepalive, duplex)
+    /// are recorded and ignored — the transport behind them is a
+    /// plain network fetch with no cache, no referrer emission and
+    /// no streaming. Rejected members fail closed: a non-empty
+    /// integrity (nothing verifies it), window (must be null),
+    /// mode 'no-cors' (no opaque responses).</summary>
+    private string? ApplyRequestInit(IntPtr ctx, IntPtr init, RequestState state)
+    {
+        var methodProp = GetNamedProp(ctx, init, "method");
+        if (methodProp != IntPtr.Zero && !JSValueIsUndefined(ctx, methodProp) && !JSValueIsNull(ctx, methodProp))
+        {
+            var method = NormalizeFetchMethod(ToManagedString(ctx, methodProp));
+            if (method is "CONNECT" or "TRACE" or "TRACK")
+                return $"method '{method}' is forbidden.";
+            state.Method = method;
+        }
+        var headersProp = GetNamedProp(ctx, init, "headers");
+        if (headersProp != IntPtr.Zero && !JSValueIsUndefined(ctx, headersProp) && !JSValueIsNull(ctx, headersProp))
+        {
+            if (HeadersOf(headersProp) is { } source)
+            {
+                state.Headers.Entries.Clear();
+                state.Headers.Entries.AddRange(source.Entries.Where(h => !(state.Headers.Guard == "request" && IsForbiddenRequestHeader(h.Key))));
+            }
+            else
+            {
+                var fresh = new HeadersState(state.Headers.Guard);
+                if (FillHeaders(ctx, headersProp, fresh) is { } headersError) return headersError;
+                state.Headers = fresh;
+            }
+        }
+        var bodyProp = GetNamedProp(ctx, init, "body");
+        var hasBody = bodyProp != IntPtr.Zero && !JSValueIsUndefined(ctx, bodyProp) && !JSValueIsNull(ctx, bodyProp);
+        if (hasBody)
+        {
+            var extracted = ExtractBody(ctx, bodyProp, out var bodyError);
+            if (extracted is null) return bodyError ?? "body (unsupported body type).";
+            state.Body = new BodyState(extracted.Value.Bytes, extracted.Value.SuggestedType ?? DefaultBodyContentType(extracted.Value.Kind, null));
+        }
+        if (hasBody && state.Method is "GET" or "HEAD")
+            return $"method '{state.Method}' cannot carry a body.";
+        if (!hasBody && GetNamedProp(ctx, init, "body") != IntPtr.Zero)
+        {
+            // Explicit null/undefined body clears a copied one.
+            state.Body = null;
+        }
+        var credentialsProp = GetNamedProp(ctx, init, "credentials");
+        if (credentialsProp != IntPtr.Zero && !JSValueIsUndefined(ctx, credentialsProp) && !JSValueIsNull(ctx, credentialsProp))
+        {
+            var credentials = ToManagedString(ctx, credentialsProp);
+            if (Array.IndexOf(ValidCredentials, credentials) < 0) return $"credentials '{credentials}'.";
+            state.Credentials = credentials;
+        }
+        var modeProp = GetNamedProp(ctx, init, "mode");
+        if (modeProp != IntPtr.Zero && !JSValueIsUndefined(ctx, modeProp) && !JSValueIsNull(ctx, modeProp))
+        {
+            var mode = ToManagedString(ctx, modeProp);
+            if (mode == "no-cors") return "mode 'no-cors' is not supported in this subset (no opaque responses).";
+            if (Array.IndexOf(ValidModes, mode) < 0) return $"mode '{mode}'.";
+            state.Mode = mode;
+        }
+        var redirectProp = GetNamedProp(ctx, init, "redirect");
+        if (redirectProp != IntPtr.Zero && !JSValueIsUndefined(ctx, redirectProp) && !JSValueIsNull(ctx, redirectProp))
+        {
+            var redirect = ToManagedString(ctx, redirectProp);
+            if (Array.IndexOf(ValidRedirects, redirect) < 0) return $"redirect '{redirect}'.";
+            state.Redirect = redirect;
+        }
+        var cacheProp = GetNamedProp(ctx, init, "cache");
+        if (cacheProp != IntPtr.Zero && !JSValueIsUndefined(ctx, cacheProp) && !JSValueIsNull(ctx, cacheProp))
+        {
+            var cache = ToManagedString(ctx, cacheProp);
+            if (Array.IndexOf(ValidCaches, cache) < 0) return $"cache '{cache}'.";
+            state.Cache = cache;
+        }
+        var referrerProp = GetNamedProp(ctx, init, "referrer");
+        if (referrerProp != IntPtr.Zero && !JSValueIsUndefined(ctx, referrerProp) && !JSValueIsNull(ctx, referrerProp))
+            state.Referrer = ToManagedString(ctx, referrerProp);
+        var referrerPolicyProp = GetNamedProp(ctx, init, "referrerPolicy");
+        if (referrerPolicyProp != IntPtr.Zero && !JSValueIsUndefined(ctx, referrerPolicyProp) && !JSValueIsNull(ctx, referrerPolicyProp))
+        {
+            var policy = ToManagedString(ctx, referrerPolicyProp);
+            if (Array.IndexOf(ValidReferrerPolicies, policy) < 0) return $"referrerPolicy '{policy}'.";
+        }
+        var integrityProp = GetNamedProp(ctx, init, "integrity");
+        if (integrityProp != IntPtr.Zero && !JSValueIsUndefined(ctx, integrityProp) && !JSValueIsNull(ctx, integrityProp)
+            && ToManagedString(ctx, integrityProp) is { Length: > 0 } integrity)
+            return $"integrity '{integrity}' cannot be verified in this subset.";
+        var keepaliveProp = GetNamedProp(ctx, init, "keepalive");
+        if (keepaliveProp != IntPtr.Zero && !JSValueIsUndefined(ctx, keepaliveProp) && !JSValueIsNull(ctx, keepaliveProp))
+            state.Keepalive = JSValueToBoolean(ctx, keepaliveProp);
+        var duplexProp = GetNamedProp(ctx, init, "duplex");
+        if (duplexProp != IntPtr.Zero && !JSValueIsUndefined(ctx, duplexProp) && !JSValueIsNull(ctx, duplexProp))
+        {
+            var duplex = ToManagedString(ctx, duplexProp);
+            if (duplex != "half") return $"duplex '{duplex}' (only 'half' is defined).";
+            state.Duplex = duplex;
+        }
+        var windowProp = GetNamedProp(ctx, init, "window");
+        if (windowProp != IntPtr.Zero && !JSValueIsUndefined(ctx, windowProp) && !JSValueIsNull(ctx, windowProp))
+            return "window must be null.";
+        var signalProp = GetNamedProp(ctx, init, "signal");
+        if (signalProp != IntPtr.Zero && !JSValueIsUndefined(ctx, signalProp) && !JSValueIsNull(ctx, signalProp))
+        {
+            if (!JSValueIsObject(ctx, signalProp) || SignalOf(signalProp) is not { } signal)
+                return "signal (not an AbortSignal).";
+            state.Signal = signal;
+        }
+        // keepalive and duplex ride the plain transport: accepted, ignored.
+        return null;
     }
 
     // ---- navigator ------------------------------------------------------------
@@ -6164,7 +7237,9 @@ internal sealed class DomBindings : IDisposable
             ("onloadstart", getXhrHandler, setXhrHandler, 0),
             ("onprogress", getXhrHandler, setXhrHandler, 0),
             ("onabort", getXhrHandler, setXhrHandler, 0),
-            ("ontimeout", getXhrHandler, setXhrHandler, 0)
+            ("ontimeout", getXhrHandler, setXhrHandler, 0),
+            ("responseURL", getXhrResponseUrl, null, 2),
+            ("upload", getXhrUpload, null, 2)
         ],
         [
             ("open", callXhrOpen, 0),
@@ -6174,7 +7249,22 @@ internal sealed class DomBindings : IDisposable
             ("getResponseHeader", callXhrGetResponseHeader, 0),
             ("getAllResponseHeaders", callXhrGetAllResponseHeaders, 0),
             ("addEventListener", callXhrAddEventListener, 0),
-            ("removeEventListener", callXhrRemoveEventListener, 0)
+            ("removeEventListener", callXhrRemoveEventListener, 0),
+            ("overrideMimeType", callXhrOverrideMimeType, 0)
+        ]);
+        xhrUploadClass = CreateClass("NctXhrUpload",
+        [
+            ("onloadstart", getXhrUploadHandler, setXhrUploadHandler, 0),
+            ("onprogress", getXhrUploadHandler, setXhrUploadHandler, 0),
+            ("onload", getXhrUploadHandler, setXhrUploadHandler, 0),
+            ("onerror", getXhrUploadHandler, setXhrUploadHandler, 0),
+            ("onabort", getXhrUploadHandler, setXhrUploadHandler, 0),
+            ("ontimeout", getXhrUploadHandler, setXhrUploadHandler, 0),
+            ("onloadend", getXhrUploadHandler, setXhrUploadHandler, 0)
+        ],
+        [
+            ("addEventListener", callXhrUploadAddEventListener, 0),
+            ("removeEventListener", callXhrUploadRemoveEventListener, 0)
         ]);
         formDataClass = CreateClass("NctFormData", [],
         [
@@ -6216,6 +7306,16 @@ internal sealed class DomBindings : IDisposable
     {
         var obj = JSObjectMake(ctx, formDataClass, GCHandle.ToIntPtr(GCHandle.Alloc(new FormDataHolder(new FormDataState(), this))));
         JSValueProtect(ctx, obj);
+        return obj;
+    }
+
+    /// <summary>Wraps a decoded form state (Response/Request
+    /// formData()): the holder keeps the entries alive for the
+    /// wrapper's life.</summary>
+    private IntPtr MakeFormDataObject(FormDataState state)
+    {
+        var obj = JSObjectMake(context, formDataClass, GCHandle.ToIntPtr(GCHandle.Alloc(new FormDataHolder(state, this))));
+        JSValueProtect(context, obj);
         return obj;
     }
 
@@ -6261,7 +7361,7 @@ internal sealed class DomBindings : IDisposable
 
     private static string XhrResponseText(XhrState state)
     {
-        try { return System.Text.Encoding.GetEncoding(state.ResponseCharset).GetString(state.ResponseBytes); }
+        try { return System.Text.Encoding.GetEncoding(state.OverrideCharset ?? state.ResponseCharset).GetString(state.ResponseBytes); }
         catch { return System.Text.Encoding.UTF8.GetString(state.ResponseBytes); }
     }
 
@@ -6295,7 +7395,7 @@ internal sealed class DomBindings : IDisposable
             case "arraybuffer":
                 return state.Done ? bindings.MakeArrayBufferFromBytes(ctx, state.ResponseBytes) : JSValueMakeNull(ctx);
             case "blob":
-                return state.Done ? bindings.MakeBlobJsObject(state.ResponseBytes, state.ResponseHeaders.FirstOrDefault(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).Value ?? "") : JSValueMakeNull(ctx);
+                return state.Done ? bindings.MakeBlobJsObject(state.ResponseBytes, state.OverrideType ?? state.ResponseHeaders.FirstOrDefault(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)).Value ?? "") : JSValueMakeNull(ctx);
             default:
                 return JSValueMakeNull(ctx);
         }
@@ -6399,7 +7499,13 @@ internal sealed class DomBindings : IDisposable
             exception = state.Bindings.MakeNamedError("InvalidAccessError", "Synchronous XMLHttpRequest is not supported in this browser subset.");
             return JSValueMakeUndefined(ctx);
         }
-        state.Method = NormalizeFetchMethod(ToManagedString(ctx, ReadArg(arguments, 0)));
+        var method = NormalizeFetchMethod(ToManagedString(ctx, ReadArg(arguments, 0)));
+        if (method is "CONNECT" or "TRACE" or "TRACK")
+        {
+            exception = state.Bindings.MakeNamedError("SecurityError", $"XHR open forbids the method {method}.");
+            return JSValueMakeUndefined(ctx);
+        }
+        state.Method = method;
         state.Url = ToManagedString(ctx, ReadArg(arguments, 1));
         state.Opened = true;
         state.Sent = false;
@@ -6408,6 +7514,11 @@ internal sealed class DomBindings : IDisposable
         state.Status = 0;
         state.ResponseBytes = [];
         state.ResponseHeaders = [];
+        state.ResponseUrl = "";
+        state.OverrideCharset = null;
+        state.OverrideType = null;
+        state.UploadActive = false;
+        state.UploadLength = 0;
         state.RequestHeaders.Clear();
         state.Bindings.SetXhrReadyState(state, 1);
         return JSValueMakeUndefined(ctx);
@@ -6425,6 +7536,9 @@ internal sealed class DomBindings : IDisposable
         }
         var name = ToManagedString(ctx, ReadArg(arguments, 0));
         var value = ToManagedString(ctx, ReadArg(arguments, 1));
+        // Forbidden header names are silently ignored, as with the
+        // Fetch request guard.
+        if (IsForbiddenRequestHeader(name.ToLowerInvariant())) return JSValueMakeUndefined(ctx);
         var existing = state.RequestHeaders.FindIndex(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase));
         if (existing >= 0) state.RequestHeaders[existing] = new(name, state.RequestHeaders[existing].Value + ", " + value);
         else state.RequestHeaders.Add(new(name, value));
@@ -6480,6 +7594,135 @@ internal sealed class DomBindings : IDisposable
         FireXhrEvent(state, "readystatechange");
     }
 
+    private static IntPtr GetXhrResponseUrl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, XhrOf(obj)?.ResponseUrl ?? "");
+    }
+
+    private static XhrState? XhrUploadOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        if (priv == IntPtr.Zero) return null;
+        var target = GCHandle.FromIntPtr(priv).Target;
+        if (target is XhrUploadHolder holder) return holder.State;
+        return (target as XhrHolder)?.State is { } direct && direct.UploadObj == obj ? direct : null;
+    }
+
+    private sealed class XhrUploadHolder(XhrState state) { public XhrState State = state; }
+
+    private IntPtr MakeXhrUploadObject(XhrState state)
+    {
+        var obj = JSObjectMake(context, xhrUploadClass, GCHandle.ToIntPtr(GCHandle.Alloc(new XhrUploadHolder(state))));
+        JSValueProtect(context, obj);
+        return obj;
+    }
+
+    private static IntPtr GetXhrUpload(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrOf(obj);
+        var bindings = state?.Bindings;
+        if (state is null || bindings is null) return JSValueMakeUndefined(ctx);
+        if (state.UploadObj == IntPtr.Zero) state.UploadObj = bindings.MakeXhrUploadObject(state);
+        return state.UploadObj;
+    }
+
+    private static IntPtr GetXhrUploadHandler(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrUploadOf(obj);
+        var name = Utf8FromJsString(propertyName);
+        if (state is not null && name.StartsWith("on", StringComparison.Ordinal) && state.UploadHandlers.TryGetValue(name[2..], out var fn)) return fn;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static bool SetXhrUploadHandler(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrUploadOf(obj);
+        var name = Utf8FromJsString(propertyName);
+        if (state is null || !name.StartsWith("on", StringComparison.Ordinal)) return true;
+        var key = name[2..];
+        if (state.UploadHandlers.TryGetValue(key, out var old)) JSValueUnprotect(ctx, old);
+        if (JSObjectIsFunction(ctx, value)) { JSValueProtect(ctx, value); state.UploadHandlers[key] = value; }
+        else state.UploadHandlers.Remove(key);
+        return true;
+    }
+
+    private static IntPtr CallXhrUploadAddEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrUploadOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeUndefined(ctx);
+        var type = ToManagedString(ctx, ReadArg(arguments, 0));
+        var fn = ReadArg(arguments, 1);
+        if (!state.UploadListeners.TryGetValue(type, out var list)) state.UploadListeners[type] = list = [];
+        if (!list.Contains(fn)) { JSValueProtect(ctx, fn); list.Add(fn); }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallXhrUploadRemoveEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = XhrUploadOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeUndefined(ctx);
+        var type = ToManagedString(ctx, ReadArg(arguments, 0));
+        var fn = ReadArg(arguments, 1);
+        if (state.UploadListeners.TryGetValue(type, out var list) && list.Remove(fn)) JSValueUnprotect(ctx, fn);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>overrideMimeType(mime): the transport still delivers
+    /// bytes; the override replaces the charset used for
+    /// responseText (and the type exposed for blob responses).</summary>
+    private static IntPtr CallXhrOverrideMimeType(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (XhrOf(thisObject) is not { } state || count < 1) return JSValueMakeUndefined(ctx);
+        var mime = ToManagedString(ctx, ReadArg(arguments, 0));
+        var parts = mime.Split(';');
+        state.OverrideType = parts[0].Trim().ToLowerInvariant();
+        foreach (var part in parts.Skip(1))
+        {
+            var cut = part.IndexOf('=');
+            if (cut > 0 && part[..cut].Trim().Equals("charset", StringComparison.OrdinalIgnoreCase))
+                state.OverrideCharset = part[(cut + 1)..].Trim().Trim('"');
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void FireXhrUploadEvent(XhrState state, string type, (long Loaded, long Total, bool Computable)? progress = null)
+    {
+        if (state.UploadObj == IntPtr.Zero && state.UploadListeners.Count == 0 && state.UploadHandlers.Count == 0) return;
+        if (state.UploadObj == IntPtr.Zero) state.UploadObj = MakeXhrUploadObject(state);
+        var evState = new EventState { Type = type, Bindings = this, Phase = 2 };
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(evState)));
+        if (progress is { } p)
+        {
+            SetProp(eventObject, "lengthComputable", JSValueMakeBoolean(context, p.Computable));
+            SetProp(eventObject, "loaded", JSValueMakeNumber(context, p.Loaded));
+            SetProp(eventObject, "total", JSValueMakeNumber(context, p.Total));
+        }
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, eventObject);
+            if (state.UploadListeners.TryGetValue(type, out var list))
+                foreach (var fn in list.ToArray())
+                {
+                    JSObjectCallAsFunction(context, fn, state.UploadObj, 1, args, out var ex);
+                    if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                }
+            if (state.UploadHandlers.TryGetValue(type, out var handler))
+            {
+                JSObjectCallAsFunction(context, handler, state.UploadObj, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
     private void FireXhrEvent(XhrState state, string type, (long Loaded, long Total, bool Computable)? progress = null)
     {
         var evState = new EventState { Type = type, Bindings = this, Phase = 2 };
@@ -6530,11 +7773,15 @@ internal sealed class DomBindings : IDisposable
             }
         }
         var headers = state.RequestHeaders.ToList();
+        if (body is not null && contentType is null) contentType = "text/plain;charset=UTF-8";
         if (contentType is not null && !headers.Any(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)))
             headers.Add(new("Content-Type", contentType));
         state.Sent = true;
+        state.UploadActive = body is { Length: > 0 };
+        state.UploadLength = body?.Length ?? 0;
         var generation = ++state.Generation;
         FireXhrEvent(state, "loadstart", (0, 0, false));
+        if (state.UploadActive) state.Bindings.FireXhrUploadEvent(state, "loadstart", (0, state.UploadLength, true));
         if (network is null)
         {
             CompleteXhr(state, generation, null, new PageFetchFailure("XMLHttpRequest has no network bridge in this context."));
@@ -6562,7 +7809,19 @@ internal sealed class DomBindings : IDisposable
     {
         state.Done = true;
         state.Status = 0;
+        state.ResponseUrl = "";
         SetXhrReadyState(state, 4);
+        // The upload mirrors the terminal event when a body was
+        // sent — before the main object's own terminal events, as
+        // the XHR event order prescribes. The transport gives no
+        // send progress, so the completion carries the whole byte
+        // count at once.
+        if (state.UploadActive)
+        {
+            FireXhrUploadEvent(state, kind);
+            FireXhrUploadEvent(state, "loadend");
+            state.UploadActive = false;
+        }
         FireXhrEvent(state, kind);
         FireXhrEvent(state, "loadend");
     }
@@ -6579,6 +7838,7 @@ internal sealed class DomBindings : IDisposable
         state.ResponseBytes = result.Bytes;
         state.ResponseHeaders = result.Headers ?? [];
         state.ResponseCharset = result.CharacterSet ?? "utf-8";
+        state.ResponseUrl = result.FinalUrl;
         SetXhrReadyState(state, 2);
         if (result.Bytes.Length > 0)
         {
@@ -6589,6 +7849,13 @@ internal sealed class DomBindings : IDisposable
         }
         state.Done = true;
         SetXhrReadyState(state, 4);
+        if (state.UploadActive)
+        {
+            FireXhrUploadEvent(state, "progress", (state.UploadLength, state.UploadLength, true));
+            FireXhrUploadEvent(state, "load");
+            FireXhrUploadEvent(state, "loadend");
+            state.UploadActive = false;
+        }
         FireXhrEvent(state, "load");
         FireXhrEvent(state, "loadend");
     }
@@ -7201,6 +8468,11 @@ internal sealed class DomBindings : IDisposable
         constructorBindings.Remove(mutationObserverCtorObject);
         constructorBindings.Remove(abortControllerCtorObject);
         constructorBindings.Remove(abortSignalCtorObject);
+        constructorBindings.Remove(headersCtorObject);
+        constructorBindings.Remove(requestCtorObject);
+        constructorBindings.Remove(responseCtorObject);
+        foreach (var obj in fetchObjectWrappers) JSValueUnprotect(context, obj);
+        fetchObjectWrappers.Clear();
         foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var entry in list) JSValueUnprotect(context, entry.Function);
         listeners.Clear();
         foreach (var id in timerCallbacks.Keys.ToArray()) { scheduler.Cancel(id); ReleaseTimerCallback(id); }

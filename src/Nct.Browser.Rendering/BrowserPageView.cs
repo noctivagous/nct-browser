@@ -3279,9 +3279,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                                 serializedOrigin,
                                 CheckScriptHop, context.Token);
                     }
+                    // Redirect modes (Tier-2 slice): the checked
+                    // transport always follows the chain (same-origin
+                    // hops only — CheckScriptHop denies a
+                    // cross-origin hop before it is sent), and the
+                    // mode decides what script sees. "error" rejects
+                    // when the final URL differs from the requested
+                    // one; "manual" answers with the
+                    // opaque-redirect response (status 0, empty body
+                    // and headers) instead of the target.
+                    var redirected = !SameRequestTarget(target, fetched.FinalUri);
+                    if (request.Redirect == "error" && redirected)
+                    {
+                        view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("redirect mode 'error' forbids following a redirect."));
+                        return;
+                    }
+                    if (request.Redirect == "manual" && redirected)
+                    {
+                        view.QueueFetchCompletion(context, completion, new PageFetchResult(0, "", null, null, [], [], "", "opaqueredirect", true), null);
+                        return;
+                    }
                     if (PageOrigin.SameOrigin(context.Uri, fetched.FinalUri))
                     {
-                        view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ScriptVisibleHeaders(fetched.Headers)), null);
+                        view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ScriptVisibleHeaders(fetched.Headers), fetched.StatusText, "basic", redirected), null);
                         return;
                     }
                     var credentialed = credentials == ScriptCredentials.Include;
@@ -3290,7 +3310,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("CORS: the cross-origin response carries no Access-Control-Allow-Origin grant for this origin; the body is not exposed."));
                         return;
                     }
-                    view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ExposedHeaders(fetched.Headers, credentialed)), null);
+                    view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ExposedHeaders(fetched.Headers, credentialed), fetched.StatusText, "cors", redirected), null);
                 }
                 catch (Exception ex)
                 {
@@ -3298,6 +3318,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
             }
         }
+
+        /// <summary>Whether the transport's final URL is the
+        /// requested target: scheme, authority, path and query must
+        /// match. The fragment is ignored — fetch strips it before
+        /// sending, so the final URL never carries the request's.</summary>
+        private static bool SameRequestTarget(Uri requested, Uri final) =>
+            string.Equals(requested.GetLeftPart(UriPartial.Query), final.GetLeftPart(UriPartial.Query), StringComparison.Ordinal);
     }
 
     private void QueueFetchCompletion(PageContext context, Action<PageFetchResult?, PageFetchFailure?> completion, PageFetchResult? result, PageFetchFailure? failure)

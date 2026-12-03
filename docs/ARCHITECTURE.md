@@ -858,17 +858,34 @@ finding is that the handwritten bridge idioms (classes with
 private-data states, host functions for statics) carry the subset
 without a second bridge.
 
-**fetch(): the minimal Fetch-facing slice.** GET only; the
-argument is a URL string or an object with a url property. The
-response exposes status, ok, url (final, after redirects),
-headers.get (content-type only) and text(). Requests resolve
-against the page URL and run on the checked transport through
-IPageNetworkBridge, which the page view implements per context;
-completion is marshalled onto the context's engine task queue, and
-a torn-down page's promise never settles. Network and policy
-failures reject with a TypeError. Not in the slice: methods,
-bodies, request headers, json(), AbortSignal integration,
-credentials/cookies, CORS enforcement, streaming.
+**fetch() and XMLHttpRequest: the Tier-2 Fetch-facing slice.**
+The argument is a URL string, a Request object, or (legacy) an
+object with a url property, plus an init dictionary shared with
+the Request constructor. Supported: any non-forbidden method;
+author headers as a plain object, a sequence of pairs, or a
+Headers instance; string/Blob/FormData/BufferSource/params
+bodies; credentials omit / same-origin / include; mode cors /
+same-origin; redirect follow / error / manual; an AbortSignal.
+The Headers, Request and Response constructors exist with the
+standard's members, guards (request/response/immutable),
+cloning, single-use bodies and text/arrayBuffer/blob/json/
+urlencoded-formData helpers; network Responses additionally
+expose statusText, url, redirected and type (basic/cors/
+opaqueredirect). XMLHttpRequest runs the same checked transport
+with readyState/event order, responseTypes text/json/arraybuffer/
+blob (document reads null), sync refusal, timeout and abort over
+the generation guard, responseURL, overrideMimeType and upload
+events. Requests resolve against the page URL and run on the
+checked transport through IPageNetworkBridge, which the page view
+implements per context; completion is marshalled onto the
+context's engine task queue, and a torn-down page's promise never
+settles. Network and policy failures reject with a TypeError
+(fetch) or fire error (XHR). Not in the slice: mode no-cors
+(rejected), integrity verification (non-empty rejected),
+streaming bodies and ReadableStream members (body reads null),
+multipart formData() decoding, no-store-style caching, Referer
+emission, preflight and redirect caching, document response
+parsing.
 
 **Decoding boundary.** TextDecoding (Core) is the one byte-to-text
 boundary for fetched web text (stylesheets, scripts, fetch
