@@ -756,3 +756,235 @@ landing note in the session report (run after the push).
   unmeasured.
 - Thumb-drag hand verification by the user - still owed.
 - Horizontal scrolling workstream - untouched in this pass.
+
+---
+
+## Report 3 (2026-12-03, worktree at 6f8639d + uncommitted changes; parent lands)
+
+Executed in the advisor's priority order. All changes are in the
+worktree, uncommitted. Affected revisions confirmed: the settle
+regression exists in the landed 6f8639d snapshot binary (shortcut
+build 20261203-185947-5e9ab865, exe SHA-256 F56A11CB..., JSC
+55FE02DF..., all experimental switches off) and does not exist in
+the 7c3f5da snapshot (20261203-170328-f81eda8a) under the identical
+criterion.
+
+### Task 1 - Harness structural cleanup: DONE, verified
+
+- New shared wrapper C:\dev\sb-own.ps1. Start-BenchApp registers
+  ownership by querying CIM (Win32_Process ExecutablePath +
+  CreationDate) immediately at launch - independent of the
+  Start-Process object's Path - and persists a run manifest (pid,
+  exe path, creation time, exe + JavaScriptCore.dll SHA-256) into
+  the results directory. Stop-BenchApp re-queries CIM and stops
+  only on an exact path + creation-time match; on any mismatch it
+  returns refused-mismatch and touches nothing.
+  Assert-NoForeignBenchApp throws if any Nct.Browser.App instance
+  is running before a bench starts.
+- scroll-bench.ps1, sb-gate.ps1, sb-gate2.ps1 migrated: launch via
+  Start-BenchApp, body wrapped in try/finally that reaps via the
+  manifest; every result JSON carries runManifest + benchPid.
+  (The smaller one-off drivers - sb-quick, sb-repro,
+  sb-resize-hook, sb-scrollbar-verify, sb-uia-probe - still use the
+  older pattern; the new Report-3 drivers sb-settle-diag,
+  sb-scale-run, sb-resize-drag use sb-own.)
+- Verification (C:\dev\sb-own-test.ps1, run twice, verdict in
+  sb-results\own-test-verdict.txt): (a) tampered manifest ->
+  refused-mismatch, the running instance untouched; (b) a script
+  that throws inside its try block -> finally reaped its own
+  instance (reap=stopped), zero leftover app processes.
+
+### Task 2 - Heavy-fixture settle regression: ROOT CAUSE FOUND AND FIXED (P0)
+
+- (a) Confirmed on the exact landed binary: many-fragments (73,206
+  fragments) never reached "navigation settled" in 150 s; two
+  threads at ~a full core each the whole time. long-text (156,006
+  fragments) likewise never settled in 60 s.
+- (b) The settle criterion is correct: "navigation settled" logs
+  when MainPage's pipeline task completes, and the pipeline was
+  genuinely still computing. Log forensics: a [layout] phase line
+  for the 73k-fragment document printed, but the [layout] viewport
+  line that prints at the END of RelayoutCore never followed. The
+  work between those two points consumed >150 s.
+- (c)+(e) Causal change isolated by selective disable: between the
+  phase log and the viewport log sit LayoutChildFrames and the
+  Report-2 committed-state capture (fbfc10c, runs UNCONDITIONALLY
+  on every layout). Inside the capture,
+  FragmentPainter.ComputeLegendGaps was O(fragments x nodes): for
+  every fragment it called FieldsetLegendGap, which performs a
+  full document.Descendants traversal (FirstOrDefault on node id)
+  - ~10^9-10^10 node visits per layout at 73k fragments. Its result
+  is consumed ONLY by snapshot paints; production paint passes
+  legendGaps: null and derives gaps live. (CommittedTransforms is
+  also captured unconditionally but is O(N) with a no-transform
+  early exit and IS consumed by production paint - left alone.)
+- (d) Scaling family (generated fixtures, 6,402 / 24,002 / 60,002 /
+  73,206 / 156,006 fragments): phase-to-viewport gap on 6f8639d =
+  3.8 s / 80.2 s / >116 s / >150 s / none in 60 s; on 7c3f5da = 0.0 s
+  at 60k and 73k. Layout proper (cascade+boxes+geometry) grows
+  linearly on both (634 -> 4,385 ms across the family). Settle
+  times on 6f8639d: 5k-fixture 6.1 s, 20k-fixture 85 s, 50k /
+  many-fragments / long-text never. On 7c3f5da: 50k 6.1 s,
+  many-fragments 10.2 s.
+- (f) Fix (worktree): (1) ComputeLegendGaps rewritten O(N) - one
+  Descendants pass into an id->node dictionary plus a
+  first-non-text-fragment-per-id dictionary; semantics identical
+  to FieldsetLegendGap. (2) CommittedLegendGaps capture gated on
+  SnapshotPaintEnabled (null otherwise), so the disabled-flag path
+  does no legend-gap derivation at all. Isolation proof: gate-only
+  build restored many-fragments settle to 8.1 s; gate+O(N) build
+  with NCT_SNAPSHOT_PAINT=1 also settles in 8.1 s.
+- Regression: Checks section 104 - a generated ~45k-fragment
+  document must lay out in <30 s with snapshot paint disabled
+  (actual 1,614 ms), plus fieldset snapshot-vs-gated paint pixel
+  equality validating the captured legend gaps.
+- (g) After-fix settle timings (final tree): scale-20k 85 s ->
+  4.1 s; scale-50k never -> 6.1 s; many-fragments never -> 8.1 s;
+  long-text never -> 6.1 s. Gates: Checks exit 0, ParityChecks
+  exit 0 (see Task 4 gate run: 1,374 ok lines total).
+
+### Task 3 - Latest-wins at layout entry: IMPLEMENTED; NO MEASURABLE EFFECT ON THE RIG
+
+- Implementation (worktree): BrowserPageView.NotePaintViewport
+  records (context, width, sequence) under a lock; superseded
+  unconsumed requests increment CoalescedPaintViewports.
+  Relayout/RelayoutCore gained a paintInitiated flag - only
+  PaintCore and TryPaintRelayout pass true, so pipeline and
+  synchronous geometry-query callers keep exact-size semantics.
+  At RelayoutCore entry, a paint-initiated layout consumes the
+  newest same-context request (logs "latest-wins: paint layout
+  superseded to width ..."); PaintCore's completion loop (bounded
+  x4) relayouts if a newer request is pending. Requests for
+  retired documents are discarded (context identity checked);
+  document invalidations are never coalesced away (only the
+  viewport width is substituted; a pending invalidation still
+  forces its own relayout through the normal path). MainPage
+  notes AppWindow.Size.Width minus a tracked chrome delta before
+  each view.Paint. Height is NOT substituted: the paint path's
+  height is the fixed 768 default in this codebase - recorded as
+  a deliberate scope limit. In-progress layouts are never
+  cancelled, per the design.
+- Measurement (new driver sb-resize-drag.ps1, sb-own based;
+  10-step drag 1100x800 -> 900x700 on captured Slashdot): with a
+  SYNCHRONOUS SetWindowPos producer the baseline performs 10
+  layouts (one per step, sum 4,240 ms) because each step blocks
+  until the app paints it. With an ASYNC producer
+  (SWP_ASYNCWINDOWPOS), which is the only way a queue can form:
+  current build 2 layouts (first + final widths), sum 1,163 ms,
+  convergence 1,446 ms; parent 7c3f5da build ALSO 2 layouts, sum
+  1,019 ms, convergence 1,429 ms. The latest-wins substitution
+  line never fired in any run: by layout entry, the noted request
+  always equalled the paint's own size, because the platform
+  already coalesces queued paints to first+final. many-fragments
+  async drag (current build): 2 layouts (3,587 + 3,670 ms),
+  work-after-drag-end 6,973 ms ~ one final layout.
+- Verdict: the Reports 1-2 resize "backlog" was substantially an
+  artefact of the synchronous bench producer serialising with the
+  app. Latest-wins is implemented per the advisor's model, is
+  semantically safe, and logs its machinery, but no measurable
+  improvement is attributable to it on any producer the rig can
+  generate; whether to retain it is the parent/advisor's call
+  (cf. the stale-width disposition). The binding resize cost is
+  per-layout cost (~400-600 ms Slashdot, ~3.6 s many-fragments),
+  not scheduling; the provisional 200 ms post-drag convergence
+  target is NOT met, and the cause is layout cost. One scenario
+  remains untested where substitution could genuinely engage: a
+  paint released from a long gate hold into an already-resized
+  window.
+- Gates on the Task-3 tree were folded into the Task-4 gate run
+  below (Checks + ParityChecks exit 0). Settled-scroll sanity on
+  the final tree (captured Slashdot): wheel first change 30-31 ms,
+  zero layouts during scroll - no regression.
+
+### Task 4 - Snapshot extended coverage, tranche 1
+
+- Checks section 105 (worktree; all passing, gates: Checks exit 0
+  with 1,374 ok lines, ParityChecks exit 0):
+  - 105a navigation isolation: page A's committed snapshot paints
+    red during a gate hold; after navigating to page B while the
+    evaluation is outstanding, gated and snapshot paints render
+    B's blue - no retired-document pixels or callbacks reach the
+    replacement.
+  - 105b resource lifetime: an <img> referenced by snapshot paints
+    renders under a gate hold (the paint lease keeps the retired
+    context alive until paints drain); after swapping the image
+    bytes (new src, cache-busted), the new image lands as a new
+    ImageRevision and both gated and snapshot paints render the
+    new bytes (#ff0033cc), no disposed-resource failure. The
+    lease's behaviour, from PageContext: acquiring a paint lease
+    defers engine / image-store / canvas-store teardown of the
+    retired context until the last lease drains, at which point
+    disposal completes; paints never touch a disposed store
+    because the store outlives every lease taken against it.
+  - 105c resize during an outstanding evaluation: a snapshot
+    paint at width 400 during a gate hold returns in <700 ms with
+    the committed pixels; after release, the gated relayout
+    records width 400 exactly (LastViewportWidth).
+  - Section 104's fieldset test additionally pins captured
+    legend-gap equality between snapshot and gated paints.
+- sb-gate fixture mismatch: EXPLAINED AND REPAIRED. The
+  module/timer/mutate/fetch "void" runs were evidence failures,
+  not dead fixtures, in three stacked parts: (1) pumped-task
+  evaluations never emit the "script N evaluated" line sb-gate
+  read - they are visible only as WheelTrace "engine RunTasks
+  hold=" lines; (2) settle waits on the task queue, so for every
+  variant the busy window is not where sb-gate's settle-anchored
+  gestures looked; (3) sb-gate2's first-paint-anchored gestures
+  (+1.2/+3.7/+6.7 s) also miss the timer variant, whose busy
+  window opens ~8.3 s after first paint. Repairs: sb-gate2 (and
+  sb-gate) now force NCT_WHEEL_TRACE=1, parse busyHoldMs, and
+  stamp busyRan (any hold >= 0.75 x BusyMs) into every result
+  JSON so a void run marks itself; sb-gate is header-marked
+  superseded by sb-gate2 for busy-window evidence; sb-gate2
+  gained a CPU-saturation anchor (-Anchor cpu) that detects the
+  busy window from process CPU and schedules gestures inside it.
+- Re-runs (repaired harness, current tree): timer-8000 off/on,
+  fetch-8000 off/on, module-3000 on, mutate-8000 on all execute
+  their busy evaluations (busyRan=true where the RunTasks span
+  exists). Two further findings from the timer pair:
+  - TryRunTasks (the snapshot-mode pump) emits NO WheelTrace
+    span, unlike RunTasks - flag-on busy holds are invisible in
+    the trace and busyRan under-reports for snapshot-on runs.
+    The busy task's completion is still provable (busy-end
+    marker layout: fragments 3306 -> 3310). Instrumentation gap;
+    the fix is to mirror the span in TryRunTasks - NOT applied
+    here (engine change, parent's call).
+  - Which thread runs a post-load timer callback is a race
+    between the shell's UI-thread pump and pipeline-side
+    pumping. In r3t-cpu-off the UI pump won: hold=8006 ms on the
+    paint thread, ZERO paints and zero log lines for 7.94 s -
+    snapshot painting cannot help when the blocked thread is the
+    paint thread itself. In r3t-cpu-on the pipeline side won
+    (stage images elapsed=8933 ms), 150 paints with no gap
+    >1.5 s. Consequence: long post-load timer callbacks are a
+    UI-freeze risk independent of the snapshot architecture;
+    bounding or relocating pumped task execution is a design
+    question for the parent/advisor.
+  - The UIA ScrollPattern offset metric reported ~95 ms
+    "first changes" for gestures injected during the proven
+    7.94 s paint blackout (r3t-cpu-off): the metric reads
+    platform ScrollViewer state, not rendered content, and is
+    NOT a valid responsiveness endpoint during a UI-thread hold.
+    Log-based paint evidence is authoritative in that regime;
+    earlier sb-gate gesture latencies should be re-read with
+    this caveat.
+
+### Still open after Report 3
+
+- Snapshot coverage not yet done: committed-state immutability
+  under mutation, snapshot hit testing, newly-exposed content
+  during a hold, fixed/sticky elements in snapshot paints,
+  invalidation recovery after a failed snapshot paint, bounded
+  memory under repeated snapshot paints.
+- Latest-wins: retention decision (parent/advisor); the
+  gate-hold-release resize scenario is untested.
+- TryRunTasks WheelTrace span (instrumentation gap, engine).
+- Post-load timer callbacks executing on the UI thread (design
+  question raised by the timer-variant evidence).
+- Spin incident: UNRESOLVED, did not recur during Report 3; no
+  evidence links it to the settle regression (different thread
+  signature: the settle regression was bounded, explainable
+  computation; the spin was not).
+- Carried from Reports 1-2, untouched: thumb-drag hand test,
+  horizontal scrolling workstream, 150% scale, presentation
+  timing (ETW/PresentMon), budget ratification.
