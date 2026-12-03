@@ -1,0 +1,197 @@
+> what actual tests should I use from WPT to make a usable browser?  They seem to have a testing framework they use automatically at wpt.fyi
+
+## Test Types (the 6 kinds wptrunner runs)
+
+| Type | What it tests | How it works |
+|---|---|---|
+| **testharness** | JS APIs, DOM, parsing, fetch, etc. | HTML page with `testharness.js`; assertions in JS; reports PASS/FAIL per subtest |
+| **reftest** | Rendering & layout | Two pages must render **pixel-identically** (or not). The bulk of CSS/layout tests |
+| **crashtest** | Stability | Page loads without crashing/asserting. Trivial to write, essential for fuzzing |
+| **test262** | ECMAScript engine | Delegates to the [test262](https://github.com/tc39/test262) suite (the JS spec tests) |
+| **wdspec** | WebDriver protocol | Python/pytest tests for the automation protocol |
+| **aamtest** | Accessibility mappings | Core Accessibility API Mappings |
+
+For a usable browser, **testharness + reftest + crashtest + test262** are the four you need.
+
+## Priority Tiers of Directories
+
+Think in tiers. You don't need all ~100 top-level directories on day one:
+
+### Tier 1 — "It renders a page" (week 1–4)
+
+| Directory | What it covers | ~Test count |
+|---|---|---|
+| `css/css1/` | Basic CSS: box model, colors, fonts, display | ~2,000 |
+| `css/css2/` | CSS2: positioning, floats, tables, Paged Media | ~5,000 |
+| `css/css-flexbox/` | Flex layout | ~1,500 |
+| `css/css-grid/` | Grid layout | ~2,000 |
+| `css/css-overflow/` | Overflow, scroll | ~500 |
+| `html/parsing/` | HTML parser (tokenizer, tree builder) | ~3,000 |
+| `html/dom/` | DOM API (Node, Element, Document) | ~4,000 |
+| `html/semantics/` | Element behavior (script, iframe, form, etc.) | ~5,000 |
+| `dom/` | DOM spec (events, ranges, traversal) | ~3,000 |
+
+### Tier 2 — "It loads resources" (week 4–8)
+
+| Directory | What it covers |
+|---|---|
+| `fetch/` | Fetch API, Headers, Request, Response, CORS |
+| `url/` | URL parsing, serialization |
+| `encoding/` | TextEncoder/TextDecoder |
+| `http/` | HTTP semantics (headers, status codes) |
+| `html/browsing-the-web/` | Navigation, history, sessions |
+| `html/webappapis/` | Timers, queueMicrotask, atob/btoa, structuredClone |
+| `FileAPI/` | Blob, File, FileReader |
+| `xhr/` | XMLHttpRequest |
+
+### Tier 3 — "It's a real browser" (month 2–4)
+
+| Directory | What it covers |
+|---|---|
+| `workers/` | Web Workers |
+| `service-workers/` | Service Worker lifecycle |
+| `css/css-animations/` | CSS animations |
+| `css/css-transitions/` | CSS transitions |
+| `css/css-conditional/` | `@media`, `@supports` |
+| `css/css-cascade/` | Specificity, cascade, `@layer` |
+| `css/css-values/` | Value parsing (lengths, angles, colors) |
+| `css/css-color/` | Color spaces, `color-mix()`, `lab()`, `oklch()` |
+| `css/css-viewport/` | `viewport` meta, zoom |
+| `css/css-scroll-snap/` | Scroll snapping |
+| `css/css-contain/` | Containment (layout, paint, size, style) |
+| `css/css-content-visibility/` | `content-visibility: auto` |
+| `css/css-overflow/` | `overflow`, scrollbars |
+| `css/css-text/` | Text layout, `text-overflow`, `word-break` |
+| `css/css-writing-modes/` | Vertical text, RTL |
+| `css/css-unicode-bidi/` | Bidirectional text |
+| `css/css-masking/` | `clip-path`, `mask` |
+| `css/css-filter-effects/` | `filter`, `backdrop-filter` |
+| `css/css-transforms/` | `transform`, `perspective` |
+| `css/css-geometry/` | `inset`, `rect()`, geometry interfaces |
+| `css/css-viewport/` | Viewport units, `svh`/`lvh`/`dvh` |
+| `websockets/` | WebSocket API |
+| `webmessaging/` | `postMessage`, `BroadcastChannel` |
+| `webstorage/` | `localStorage`, `sessionStorage` |
+| `eventsource/` | Server-Sent Events |
+| `custom-elements/` | Custom Elements + Shadow DOM |
+| `shadow-dom/` | Shadow DOM v1 |
+| `html/semantics/scripting-1/` | Script execution timing, `defer`/`async` |
+| `html/semantics/forms/` | Form controls, validation, `FormData` |
+| `html/semantics/embedded-content/` | `<img>`, `<video>`, `<canvas>`, `<svg>` |
+| `html/browsers/history/` | History API, `pushState` |
+| `html/browsers/origin/` | Origin, CORS, COOP/COEP |
+| `html/browsers/windows/` | `window.open`, `location`, `screen` |
+| `html/browsers/browsing-the-web/` | Navigation, redirects, mixed content |
+| `html/infrastructure/` | Tasks, microtasks, events, structured clone |
+| `html/urls/` | URL parsing in HTML context |
+| `html/interaction/` | Focus, selection, drag & drop |
+| `html/editing/` | `contenteditable`, execCommand |
+| `html/imagebitmap-renderingcontext/` | `createImageBitmap` |
+| `html/worklets/` | Audio Worklet, etc. |
+| `html/x-frame-options/` | X-Frame-Options |
+| `storage/` | Storage API (quota, estimate) |
+| `storage-buckets/` | Storage Buckets |
+| `permissions/` | Permissions API |
+| `permissions-policy/` | Permissions-Policy header |
+| `notifications/` | Notifications API |
+| `push/` | Push API |
+| `webauthn/` | WebAuthn |
+| `webrtc/` | WebRTC |
+| `canvas/` | Canvas 2D |
+| `webgl/` | WebGL |
+| `webgpu/` | WebGPU |
+| `svg/` | SVG rendering |
+| `fonts/` | Font loading, `@font-face` |
+| `css/css-fonts/` | Font properties, `font-size-adjust` |
+| `css/css-font-loading/` | Font loading API |
+| `css/css-text-decor/` | Text decoration |
+| `css/css-text-spacing/` | Text spacing |
+| `css/css-text-em/` | `em`/`ex` units |
+| `css/css-overflow/` | Overflow |
+| `css/css-animations/` | Animations |
+| `css/css-transitions/` | Transitions |
+| `css/css-conditional/` | Conditional rules |
+| `css/css-cascade/` | Cascade |
+| `css/css-values/` | Values |
+| `css/css-color/` | Color |
+| `css/css-viewport/` | Viewport |
+| `css/css-scroll-snap/` | Scroll snap |
+| `css/css-contain/` | Containment |
+| `css/css-content-visibility/` | Content visibility |
+| `css/css-overflow/` | Overflow |
+| `css/css-text/` | Text |
+| `css/css-writing-modes/` | Writing modes |
+| `css/css-unicode-bidi/` | Bidi |
+| `css/css-masking/` | Masking |
+| `css/css-filter-effects/` | Filters |
+| `css/css-transforms/` | Transforms |
+| `css/css-geometry/` | Geometry |
+
+### Tier 4 — "It's competitive" (month 4+)
+
+`webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`, `webtransport/`, `mediacapture/`, `mediarecorder/`, `payment/`, `webauthn/`, `webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`, `webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`, `webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`
+
+## How the Framework Works
+
+The runner is **wptrunner** (Python, in `tools/wptrunner/`):
+
+```bash
+# Install
+pip install -r tools/requirements.txt
+
+# Run a single directory
+python -m wptrunner --product chrome css/css-flexbox/
+
+# Run with specific test types
+python -m wptrunner --product chrome --test-types reftest css/
+
+# Run against your own browser (needs a WebDriver-compatible driver)
+python -m wptrunner --product mybrowser html/dom/
+```
+
+**Architecture:**
+```
+wptrunner (Python)
+  ├── TestLoader: reads MANIFEST.json + .ini metadata → queue of tests
+  ├── TestRunnerManager: spawns N child processes
+  │     └── TestRunner (child): drives browser via WebDriver
+  │           ├── testharness executor: loads page, collects JS results
+  │           ├── reftest executor: renders two pages, pixel-compares
+  │           └── crashtest executor: loads page, checks no crash
+  └── Result reporter: JUnit XML / raw JSON
+```
+
+**Key detail:** wptrunner controls the browser **externally via WebDriver**. Your browser needs to expose a WebDriver endpoint (or you write a custom executor). This is how it handles crashes, timeouts, and reftest pixel comparison without the test page needing to report back.
+
+## How wpt.fyi Gets Its Data
+
+```
+Your CI (GitHub Actions / LUCI / etc.)
+  → runs wptrunner on every commit
+  → uploads results via wpt.fyi's upload API (JSON)
+  → wpt.fyi stores in Cloud Storage, serves via App Engine
+```
+
+The upload is a simple HTTP POST to `https://wpt.fyi/api/upload` with a JSON blob containing product name, OS, test results, and metadata. Each browser's CI does this automatically. You can see the upload format in the [wpt.fyi repo](https://github.com/web-platform-tests/wpt.fyi).
+
+## Practical Starting Point
+
+For a **first "does it render" milestone**, run this subset:
+
+```bash
+# ~15,000 tests, covers the absolute basics
+python -m wptrunner \
+  --product yourbrowser \
+  --test-types testharness,reftest,crashtest \
+  html/parsing/ \
+  html/dom/ \
+  css/css1/ \
+  css/css2/ \
+  css/css-flexbox/ \
+  css/css-grid/ \
+  css/css-overflow/ \
+  dom/
+```
+
+Servo's own [WPT dashboard](https://servo.org/wpt/) tracks focus areas (floats, abspos, CSS2, etc.) separately — that's a good model for tracking your own progress. They went from ~30% to ~93% pass rate over ~2.5 years, and the focus-area breakdown (not just the global number) is what actually drives engineering priorities.
+
