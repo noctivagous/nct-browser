@@ -3805,8 +3805,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         if (context.Animations.HasRunning) context.AnimationRevision++;
         context.Styles = styles;
+        // Shadow DOM (slice 109): each shadow root cascades its own
+        // <style> children (direct children only) over its subtree,
+        // seeded with the host's computed style for inheritance, and
+        // merges into the same per-node-id style map layout reads.
+        // Document author sheets never enter a shadow cascade, and
+        // shadow sheets never enter the document cascade.
+        var boxStyles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
+        foreach (var shadowRoot in document.ShadowRoots)
+        {
+            var host = document.HostOf(shadowRoot);
+            if (host is null || !styles.TryGetValue(host.Id, out var hostStyle)) continue;
+            var shadowSheets = new List<CssStylesheet> { sheets[0] };
+            foreach (var styleElement in shadowRoot.Children)
+            {
+                if (styleElement.Kind != BrowserNodeKind.Element
+                    || !string.Equals(styleElement.Name, "style", StringComparison.OrdinalIgnoreCase)) continue;
+                shadowSheets.Add(CssStylesheetParser.Parse(TextOf(styleElement)));
+            }
+            var shadowStyles = Cascade.ComputeShadowSubtree(document, shadowSheets,
+                new CssMediaContext(viewportWidth, viewportHeight), shadowRoot, hostStyle, interaction: interaction);
+            foreach (var (id, shadowStyle) in shadowStyles) { styles[id] = shadowStyle; boxStyles[id] = shadowStyle; }
+            context.Styles = styles;
+        }
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);
-        var boxes = BoxGeneration.Generate(document, elementStyles, this, this, pseudoStyles);
+        var boxes = BoxGeneration.Generate(document, boxStyles, this, this, pseudoStyles);
         context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
         var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);

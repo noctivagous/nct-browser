@@ -6691,6 +6691,90 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("106: skipped (no Lexbor/JSC)");
 
+// ---- 109. Custom Elements + Shadow DOM: define/upgrade (parser,
+// createElement), constructor invocation and prototype adoption,
+// connected/disconnected/attributeChanged callbacks,
+// customElements.get/whenDefined, name validation, attachShadow
+// open/closed, shadow rendering, scoped shadow styles and shadow
+// innerHTML. The fixture carries a parser-created custom element
+// (upgraded at define), a closed host and light controls; all
+// behaviour is driven through Evaluate and layout is re-resolved
+// explicitly.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var shadowFetch = new ShadowDomFetcher();
+    using var sView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), shadowFetch), shadowFetch, networkGrant);
+    await sView.NavigateAsync(new Uri("https://shadow.test/"));
+    sView.Evaluate("window.__log = []; window.__constructed = 0; window.MyPanel = class extends HTMLElement { constructor() { super(); window.__constructed++; var root = this.attachShadow({mode: 'open'}); var style = document.createElement('style'); style.textContent = '.tint { color: #ff0000; }'; root.appendChild(style); var s = document.createElement('span'); s.setAttribute('class', 'tint'); s.setAttribute('id', 'shadows1'); s.textContent = 'shadow-hi'; root.appendChild(s); } myMethod() { return 'proto-ok'; } connectedCallback() { window.__log.push('connected:' + this.id); } disconnectedCallback() { window.__log.push('disconnected:' + this.id); } attributeChangedCallback(n,o,v) { window.__log.push('attr:' + this.id + ':' + n + ':' + o + ':' + v); } }; window.MyPanel.observedAttributes = ['data-level']; customElements.define('x-panel', window.MyPanel);");
+    Check((double?)sView.Evaluate("window.__constructed") == 1, "109: define upgrades the parser-created element (constructor ran)");
+    Check((string?)sView.Evaluate("document.getElementById('p1').myMethod()") == "proto-ok", "109: the upgraded wrapper gains the constructor prototype (custom method callable)");
+    Check((bool?)sView.Evaluate("document.getElementById('p1') instanceof window.MyPanel") == true, "109: the upgraded wrapper passes instanceof against the constructor");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("connected:p1") == true, "109: connectedCallback fires on upgrade while connected");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:null:3") == true, "109: observed attributes present at upgrade replay attributeChangedCallback");
+    sView.Evaluate("document.getElementById('p1').setAttribute('data-level', '4');");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:3:4") == true, "109: setAttribute fires attributeChangedCallback for an observed attribute");
+    sView.Evaluate("document.getElementById('p1').removeAttribute('data-level');");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:4:null") == true, "109: removeAttribute fires attributeChangedCallback with null");
+    sView.Evaluate("window.__el2 = document.createElement('x-panel'); window.__el2.id = 'p2'; document.body.appendChild(window.__el2);");
+    Check((double?)sView.Evaluate("window.__constructed") == 2, "109: createElement after define upgrades the new element");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("connected:p2") == true, "109: connectedCallback fires when a customized element is inserted into the connected tree");
+    sView.Evaluate("document.body.removeChild(window.__el2);");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("disconnected:p2") == true, "109: disconnectedCallback fires on removal from the connected tree");
+    sView.Evaluate("document.getElementById('p1').appendChild(document.createElement('b'));");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').querySelector('b') !== null") == true, "109: element statics survive prototype adoption (appendChild/querySelector on the upgraded wrapper)");
+    Check((bool?)sView.Evaluate("customElements.get('x-panel') === window.MyPanel") == true, "109: customElements.get returns the constructor");
+    Check((bool?)sView.Evaluate("customElements.get('x-nope') === undefined") == true, "109: customElements.get is undefined for an unknown name");
+    Check((bool?)sView.Evaluate("customElements.whenDefined('x-panel') instanceof Promise") == true, "109: whenDefined returns a Promise, resolved immediately when already defined");
+    sView.Evaluate("window.__wdSettled = false; customElements.whenDefined('x-late').then(function(){ window.__wdSettled = true; });");
+    Check((bool?)sView.Evaluate("customElements.whenDefined('x-late') instanceof Promise") == true, "109: whenDefined returns a Promise before the definition exists");
+    sView.Evaluate("window.LateCtor = class extends HTMLElement {}; customElements.define('x-late', window.LateCtor);");
+    var wdSettled = false;
+    for (int i = 0; i < 20 && !wdSettled; i++) wdSettled = (bool?)sView.Evaluate("window.__wdSettled") == true;
+    Check(wdSettled, "109: whenDefined resolves when the name is defined");
+    sView.Evaluate("window.__rejName = null; customElements.whenDefined('novalidname').then(function(){ window.__rejName = 'resolved'; }, function(e){ window.__rejName = e.name; });");
+    string? rejName = null;
+    for (int i = 0; i < 20 && rejName is null; i++) rejName = sView.Evaluate("window.__rejName") as string;
+    Check(rejName == "SyntaxError", "109: whenDefined rejects with SyntaxError for an invalid name (got " + rejName + ")");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('foo', class extends HTMLElement {}); return 'none'; } catch (e) { return e.name; } })()") == "SyntaxError", "109: defining an invalid name throws SyntaxError");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('x-panel', class extends HTMLElement {}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "109: redefining a name throws NotSupportedError");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('x-other', window.MyPanel); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "109: reusing a constructor throws NotSupportedError");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot !== null") == true, "109: an open shadow root is visible via .shadowRoot");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.host === document.getElementById('p1')") == true, "109: shadowRoot.host reaches the host element");
+    sView.Evaluate("window.__closedBuilt = 0; window.ClosedCtor = class extends HTMLElement { constructor() { super(); window.__closedBuilt++; var r = this.attachShadow({mode: 'closed'}); var s = document.createElement('span'); s.textContent = 'closed-hi'; r.appendChild(s); } }; customElements.define('x-closed', window.ClosedCtor);");
+    Check((double?)sView.Evaluate("window.__closedBuilt") == 1, "109: a closed host upgrades (constructor ran)");
+    Check((bool?)sView.Evaluate("document.getElementById('c1').shadowRoot === null") == true, "109: a closed shadow root reads as null from script");
+    Check((string?)sView.Evaluate("(function(){ try { document.getElementById('p1').attachShadow({mode: 'open'}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "109: a second attachShadow throws NotSupportedError");
+    sView.Evaluate("window.BadCtor = class extends HTMLElement { constructor() { super(); throw new Error('boom'); } }; customElements.define('x-bad', window.BadCtor);");
+    Check((bool?)sView.Evaluate("document.createElement('x-bad') instanceof window.BadCtor") == false, "109: a throwing constructor leaves the element uncustomized");
+    sView.Relayout(800, 600);
+    var sDoc = sView.Document!;
+    var p1Host = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "p1");
+    var p1Shadow = sDoc.ShadowRootOf(p1Host);
+    Check(p1Shadow is not null, "109: the engine holds the shadow root for the upgraded host");
+    var shadowTextId = sDoc.Descendants(p1Shadow!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "shadow-hi").Id;
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == shadowTextId), "109: shadow content renders (layout fragment exists for the shadow child)");
+    var lightTextId = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "light").Id;
+    Check(!sView.Layout!.Fragments.Any(f => f.SourceNodeId == lightTextId), "109: a light child without a slot produces no fragment");
+    Check(string.Equals(sView.Layout!.Fragments.First(f => f.SourceNodeId == shadowTextId).Color, "#ff0000", StringComparison.OrdinalIgnoreCase), "109: a shadow <style> styles the shadow child");
+    var lightTintId = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "light-tint").Id;
+    Check(string.Equals(sView.Layout!.Fragments.First(f => f.SourceNodeId == lightTintId).Color, "#0000ff", StringComparison.OrdinalIgnoreCase), "109: the same document-level rule still styles light content (and does not reach the shadow child)");
+    var c1Host = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "c1");
+    var closedTextId = sDoc.Descendants(sDoc.ShadowRootOf(c1Host)!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "closed-hi").Id;
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == closedTextId), "109: closed shadow content renders (mode gates script visibility, not rendering)");
+    Check((bool?)sView.Evaluate("document.querySelector('#shadows1') === null") == true, "109: document.querySelector does not find shadow content");
+    Check((bool?)sView.Evaluate("document.querySelector('.tint').id === 'lighttint'") == true, "109: document selectors match light content only");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.querySelector('#shadows1') !== null") == true, "109: shadowRoot.querySelector finds shadow content");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.getElementById('shadows1') !== null") == true, "109: shadowRoot.getElementById finds shadow content");
+    Check((bool?)sView.Evaluate("document.getElementById('shadows1') === null") == true, "109: document.getElementById does not find shadow content");
+    sView.Evaluate("document.getElementById('p1').shadowRoot.innerHTML = '<b id=\"innerb\">bold</b>';");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.querySelector('#innerb') !== null") == true, "109: innerHTML on a shadow root replaces its children");
+    Check(((string?)sView.Evaluate("document.getElementById('p1').shadowRoot.innerHTML"))?.Contains("innerb") == true, "109: shadowRoot.innerHTML serializes its children");
+    sView.Relayout(800, 600);
+    var innerTextId = sDoc.Descendants(p1Shadow!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "bold").Id;
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == innerTextId), "109: shadow innerHTML content renders");
+    Console.WriteLine("Browser shadow-dom checks passed");
+}
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -6837,6 +6921,23 @@ sealed class FlexColumnFetcher : PageFetcher
 
 /// <summary>Serves the section-108 fixture: one box per CSS Color
 /// 4/5 form, each a distinct saturated colour.</summary>
+/// <summary>Serves the section-109 fixture: a parser-created custom
+/// element (upgraded at define), a closed host, and light controls
+/// proving document rules still apply to light content.</summary>
+sealed class ShadowDomFetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + ".tint { color: #0000ff; }"
+        + "</style></head><body>"
+        + "<x-panel id=\"p1\" data-level=\"3\"><span id=\"light1\">light</span></x-panel>"
+        + "<x-closed id=\"c1\"></x-closed>"
+        + "<span class=\"tint\" id=\"lighttint\">light-tint</span>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
 sealed class ColorFormsFetcher : PageFetcher
 {
     private const string Html = "<html><head><style>"

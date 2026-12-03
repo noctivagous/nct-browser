@@ -572,6 +572,11 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callCreateDocumentFragment = CallCreateDocumentFragment;
     private static readonly CallAsFunctionCallback callInsertBefore = CallInsertBefore;
     private static readonly CallAsFunctionCallback callRemoveChild = CallRemoveChild;
+    private static readonly CallAsFunctionCallback callAttachShadow = CallAttachShadow;
+    private static readonly GetPropertyCallback getShadowRoot = GetShadowRoot;
+    private static readonly GetPropertyCallback getShadowHost = GetShadowHost;
+    private static readonly GetPropertyCallback getShadowMode = GetShadowMode;
+    private static readonly GetPropertyCallback getShadowNodeType = GetShadowNodeType;
     private static readonly GetPropertyCallback getDatasetProperty = DatasetGetProperty;
     private static readonly SetPropertyCallback setDatasetProperty = DatasetSetProperty;
     private static readonly HasPropertyCallback hasDatasetProperty = DatasetHasProperty;
@@ -905,6 +910,28 @@ internal sealed class DomBindings : IDisposable
     private readonly List<AbortSignalState> abortSignals = [];
     private IntPtr mutationObserverClass;
     private readonly List<MutationObserverState> mutationObservers = [];
+    // ---- Custom Elements + Shadow DOM (slice 109) ---------------------------
+    // Registry per document/context: tag name (lowercase) -> definition.
+    // Customized state per node id; upgrade runs the user constructor
+    // with the wrapper as this (pending-node bridge for classes, direct
+    // call for plain functions), then adopts ctor.prototype onto the
+    // wrapper with Object.setPrototypeOf plus a static-function repair
+    // for the class-object quirk the wrappers carry.
+    private sealed class CustomElementDefinition(string name, IntPtr ctor, string[] observedAttributes, bool isClass)
+    {
+        public string Name = name;
+        public IntPtr Ctor = ctor;
+        public string[] ObservedAttributes = observedAttributes;
+        public bool IsClass = isClass;
+    }
+    private readonly Dictionary<string, CustomElementDefinition> customElementRegistry = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CustomElementDefinition> customizedElements = new(StringComparer.Ordinal);
+    private readonly HashSet<string> upgradingIds = new(StringComparer.Ordinal);
+    private readonly Stack<BrowserDocument.Node> pendingUpgradeStack = new();
+    private readonly Dictionary<string, List<(IntPtr Resolve, IntPtr Reject)>> whenDefinedWaiters = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> shadowModes = new(StringComparer.Ordinal);
+    private IntPtr shadowRootClass;
+    private IntPtr setPrototypeHelper;
     private readonly List<FetchCall> fetchCalls = [];
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
@@ -1095,6 +1122,10 @@ internal sealed class DomBindings : IDisposable
             "windowHandlerSet" => bindings.WindowHandlerSet(ctx, args),
             "constructTextHost" => bindings.ConstructTextFromHost(ctx, args),
             "constructCommentHost" => bindings.ConstructCommentFromHost(ctx, args),
+            "constructHTMLElementHost" => bindings.ConstructHTMLElementFromHost(ctx, args),
+            "customElements.define" => bindings.CustomElementsDefine(ctx, args, out exception),
+            "customElements.get" => bindings.CustomElementsGet(ctx, args),
+            "customElements.whenDefined" => bindings.CustomElementsWhenDefined(ctx, args),
             "nodeListItem" => bindings.NodeListItem(ctx, host, args),
             "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
             "makeXhr" => bindings.MakeXhrObject(ctx),
@@ -4238,7 +4269,25 @@ internal sealed class DomBindings : IDisposable
         return obj;
     }
 
-    internal IntPtr WrapElement(BrowserDocument.Node node) => MakeWrapper(elementClass, node);
+    internal IntPtr WrapElement(BrowserDocument.Node node)
+    {
+        var wrapper = MakeWrapper(elementClass, node);
+        MaybeUpgradeOnWrap(node);
+        return wrapper;
+    }
+
+    /// <summary>Upgrades a freshly wrapped element when its tag was
+    /// defined before the wrapper existed (parser, innerHTML and
+    /// createElement paths all land here). Already-customized nodes
+    /// and in-flight upgrades are skipped; a throwing constructor
+    /// leaves the element uncustomized.</summary>
+    private void MaybeUpgradeOnWrap(BrowserDocument.Node node)
+    {
+        if (disposed || node.Kind != BrowserNodeKind.Element || node.Name is null) return;
+        if (customizedElements.ContainsKey(node.Id) || upgradingIds.Contains(node.Id)) return;
+        if (customElementRegistry.TryGetValue(node.Name.ToLowerInvariant(), out var definition))
+            UpgradeElement(node, definition);
+    }
 
     private static Target? TargetOf(IntPtr obj)
     {
@@ -4364,6 +4413,7 @@ internal sealed class DomBindings : IDisposable
         ("returnValue", getReturnValue, setReturnValue, 0),
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
+        ("shadowRoot", getShadowRoot, null, 2),
         ("style", getStyle, null, 2)
     ];
 
@@ -4386,6 +4436,7 @@ internal sealed class DomBindings : IDisposable
         ("getElementsByTagName", callGetElementsByTagName, 0),
         ("getElementsByClassName", callGetElementsByClassName, 0),
         ("getBoundingClientRect", callGetBoundingClientRect, 0),
+        ("attachShadow", callAttachShadow, 0),
         ("getClientRects", callGetClientRects, 0),
         ("getAnimations", callGetAnimations, 0),
         ("addEventListener", callAddEventListener, 0),
@@ -5473,6 +5524,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return MakeString(ctx, "");
+        if (target.Bindings.document.HostOf(target.Node) is not null) return MakeString(ctx, "#shadow-root");
         return MakeString(ctx, DisplayName(target.Node));
     }
 
@@ -5692,8 +5744,13 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && count >= 2)
-            Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node,
-                ToManagedString(ctx, ReadArg(arguments, 0)), ToManagedString(ctx, ReadArg(arguments, 1))));
+        {
+            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            var value = ToManagedString(ctx, ReadArg(arguments, 1));
+            var oldValue = target.Node.GetAttribute(name);
+            Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, name, value));
+            if (exception == IntPtr.Zero && oldValue != value) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, value);
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -5702,8 +5759,13 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && count >= 1)
-            Guard(ctx, ref exception, () => target.Bindings.document.RemoveAttribute(target.Node,
-                ToManagedString(ctx, ReadArg(arguments, 0))));
+        {
+            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            var oldValue = target.Node.GetAttribute(name);
+            var removed = false;
+            Guard(ctx, ref exception, () => removed = target.Bindings.document.RemoveAttribute(target.Node, name));
+            if (exception == IntPtr.Zero && removed) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null);
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -6054,7 +6116,13 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
-        var found = target.Bindings.document.GetElementById(ToManagedString(ctx, ReadArg(arguments, 0)));
+        var wanted = ToManagedString(ctx, ReadArg(arguments, 0));
+        BrowserDocument.Node? found;
+        if (target.Bindings.document.HostOf(target.Node) is not null)
+            found = target.Bindings.document.Descendants(target.Node)
+                .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == wanted);
+        else
+            found = target.Bindings.document.GetElementById(wanted);
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(found);
     }
 
@@ -7392,6 +7460,7 @@ internal sealed class DomBindings : IDisposable
     private void InstallWindowPlatform()
     {
         var global = JSContextGetGlobalObject(context);
+        SetGlobal("__nctConstructHTMLElement", MakeHostFunction("constructHTMLElementHost"));
         SetGlobal("self", global);
         SetGlobal("atob", MakeHostFunction("base64.atob"));
         SetGlobal("btoa", MakeHostFunction("base64.btoa"));
@@ -7408,6 +7477,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("crypto", crypto);
 
         InstallInterfaces();
+        InstallCustomElements();
         InstallTextBlobAndFile();
         InstallXhrAndFormData();
         InstallGeometryAndObservers();
@@ -7423,7 +7493,7 @@ internal sealed class DomBindings : IDisposable
         var eventTargetPrototype = MakeInterface("EventTarget", IntPtr.Zero, InterfaceKind.Illegal);
         nodePrototype = MakeInterface("Node", eventTargetPrototype, InterfaceKind.Illegal);
         elementPrototype = MakeInterface("Element", nodePrototype, InterfaceKind.Illegal);
-        htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.Illegal);
+        htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.HtmlElement);
         documentPrototype = MakeInterface("Document", nodePrototype, InterfaceKind.Illegal);
         MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
         MakeInterface("CharacterData", nodePrototype, InterfaceKind.Illegal);
@@ -7439,7 +7509,7 @@ internal sealed class DomBindings : IDisposable
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement }
 
     /// <summary>Creates an interface constructor and its prototype.
     /// The constructor is a real JavaScript function, evaluated from
@@ -7457,6 +7527,7 @@ internal sealed class DomBindings : IDisposable
         var ctor = EvaluateFunction(kind switch
         {
             InterfaceKind.Event => "(function Event(type, init) { return __nctConstructEvent(type, init, false); })",
+            InterfaceKind.HtmlElement => "(function HTMLElement() { return __nctConstructHTMLElement(new.target); })",
             InterfaceKind.CustomEvent => "(function CustomEvent(type, init) { return __nctConstructEvent(type, init, true); })",
             InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
             InterfaceKind.Text => "(function Text(data) { return __nctConstructText(data); })",
@@ -7564,10 +7635,484 @@ internal sealed class DomBindings : IDisposable
         finally { JSStringRelease(source); }
     }
 
+    // ---- Custom Elements + Shadow DOM (slice 109) -------------------------
+    //
+    // window.customElements (define/get/whenDefined) with a
+    // per-document registry; Element.attachShadow/shadowRoot with
+    // open/closed modes; upgrade on define() and on wrapper creation
+    // (parser, createElement and innerHTML paths); constructor
+    // invocation with the wrapper as this; prototype adoption; and
+    // connected/disconnected/attributeChanged callbacks.
+    // Not built: :host, ::slotted and :host-context selectors;
+    // slot assignment (a <slot> renders its fallback children);
+    // autonomous construction (`new Ctor()` outside an upgrade
+    // throws); upgrade of cloned nodes is lazy (a clone upgrades
+    // on first wrap, where the platform would leave it
+    // uncustomized).
+
+    private IntPtr elementStaticsTemplate;
+    private IntPtr repairStaticsHelper;
+    private IntPtr ordinaryInstanceOfHelper;
+    private readonly Stack<BrowserDocument.Node> servedUpgradeStack = new();
+
+    private void InstallCustomElements()
+    {
+        document.Mutated += OnDocumentMutatedForCustomElements;
+        // A pristine element wrapper to copy static functions from:
+        // setPrototypeOf on a class-object wrapper drops its static
+        // function table on this build (see MakeWrapper), so an
+        // upgrade re-attaches the functions it dropped — missing
+        // ones only, so a custom prototype member wins.
+        elementStaticsTemplate = WrapElement(document.CreateElement("div"));
+        setPrototypeHelper = EvaluateFunction("((function(o,p){Object.setPrototypeOf(o,p);}))");
+        repairStaticsHelper = EvaluateFunction("((function(w,t){for(var k in t){if(!(k in w)){try{w[k]=t[k];}catch(e){}}}}))");
+        ordinaryInstanceOfHelper = EvaluateFunction("((function(o,c){try{return c.prototype.isPrototypeOf(o);}catch(e){return false;}}))");
+        shadowRootClass = CreateClass("NctShadowRoot", ShadowRootValues(), ShadowRootFunctions());
+        MakeInterface("ShadowRoot", nodePrototype, InterfaceKind.Illegal);
+        var registry = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(registry, "define", MakeHostFunction("customElements.define"));
+        SetProp(registry, "get", MakeHostFunction("customElements.get"));
+        SetProp(registry, "whenDefined", MakeHostFunction("customElements.whenDefined"));
+        SetGlobal("customElements", registry);
+    }
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ShadowRootValues() =>
+    [
+        ("nodeType", getShadowNodeType, null, 2),
+        ("nodeName", getNodeName, null, 2),
+        ("host", getShadowHost, null, 2),
+        ("mode", getShadowMode, null, 2),
+        ("innerHTML", getInnerHTML, setInnerHTML, 0),
+        ("textContent", getTextContent, setTextContent, 0),
+        ("childNodes", getChildNodes, null, 2),
+        ("children", getChildren, null, 2),
+        ("parentNode", getParentNode, null, 2),
+        ("firstChild", getFirstChild, null, 2),
+        ("lastChild", getLastChild, null, 2),
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] ShadowRootFunctions() =>
+    [
+        ("appendChild", callAppendChild, 0),
+        ("removeChild", callRemoveChild, 0),
+        ("insertBefore", callInsertBefore, 0),
+        ("querySelector", callQuerySelector, 0),
+        ("querySelectorAll", callQuerySelectorAll, 0),
+        ("getElementById", callGetElementById, 0),
+        ("getElementsByTagName", callGetElementsByTagName, 0),
+        ("getElementsByClassName", callGetElementsByClassName, 0),
+        ("addEventListener", callAddEventListener, 0),
+        ("removeEventListener", callRemoveEventListener, 0),
+        ("dispatchEvent", callDispatchEvent, 0),
+    ];
+
+    private IntPtr WrapShadowRoot(BrowserDocument.Node node) => MakeWrapper(shadowRootClass, node);
+
+    private static IntPtr CallAttachShadow(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        if (target.Node.Kind != BrowserNodeKind.Element)
+        { exception = target.Bindings.MakeNamedError("NotSupportedError", "attachShadow requires an element host."); return JSValueMakeUndefined(ctx); }
+        string? mode = null;
+        if (count >= 1)
+        {
+            var init = ReadArg(arguments, 0);
+            if (!JSValueIsUndefined(ctx, init) && !JSValueIsNull(ctx, init) && JSValueIsObject(ctx, init))
+                mode = target.Bindings.GetStringProp(ctx, init, "mode");
+        }
+        if (mode != "open" && mode != "closed")
+        { exception = target.Bindings.MakeNamedError("TypeError", "attachShadow requires a mode of 'open' or 'closed'."); return JSValueMakeUndefined(ctx); }
+        BrowserDocument.Node? shadow = null;
+        try { shadow = target.Bindings.document.AttachShadowRoot(target.Node); }
+        catch (Exception ex) { exception = target.Bindings.MakeNamedError("NotSupportedError", ex.Message); return JSValueMakeUndefined(ctx); }
+        target.Bindings.shadowModes[shadow.Id] = mode;
+        return target.Bindings.WrapShadowRoot(shadow);
+    }
+
+    private static IntPtr GetShadowRoot(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var shadow = target.Bindings.document.ShadowRootOf(target.Node);
+        if (shadow is null) return JSValueMakeNull(ctx);
+        // A closed root reads as null from script, but rendering is
+        // identical (box generation never consults the mode).
+        if (!target.Bindings.shadowModes.TryGetValue(shadow.Id, out var mode) || mode != "open") return JSValueMakeNull(ctx);
+        return target.Bindings.WrapShadowRoot(shadow);
+    }
+
+    private static IntPtr GetShadowHost(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var host = target is null ? null : target.Bindings.document.HostOf(target.Node);
+        return host is null ? JSValueMakeNull(ctx) : target!.Bindings.WrapElement(host);
+    }
+
+    private static IntPtr GetShadowMode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is not null && target.Bindings.shadowModes.TryGetValue(target.Node.Id, out var mode))
+            return MakeString(ctx, mode);
+        return MakeString(ctx, "open");
+    }
+
+    private static IntPtr GetShadowNodeType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, 11);
+    }
+
+    /// <summary>A valid custom element name: lowercase ASCII start,
+    /// lowercase alphanumerics plus . _ -, at least one hyphen, and
+    /// never one of the reserved names.</summary>
+    private static bool IsValidCustomElementName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || !name.Contains('-')) return false;
+        if (name[0] is < 'a' or > 'z') return false;
+        foreach (var c in name)
+            if (!(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '_' or '-')) return false;
+        return name is not ("annotation-xml" or "color-profile" or "font-face" or "font-face-src"
+            or "font-face-uri" or "font-face-format" or "font-face-name" or "missing-glyph");
+    }
+
+    private IntPtr CustomElementsDefine(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (disposed) return JSValueMakeUndefined(ctx);
+        if (args.Length < 2)
+        { exception = MakeNamedError("TypeError", "customElements.define requires a name and a constructor."); return JSValueMakeUndefined(ctx); }
+        var name = ToManagedString(ctx, args[0]);
+        var ctor = args[1];
+        if (ctor == IntPtr.Zero || !JSValueIsObject(ctx, ctor) || !JSObjectIsFunction(ctx, ctor))
+        { exception = MakeNamedError("TypeError", "customElements.define requires a constructor function."); return JSValueMakeUndefined(ctx); }
+        if (!IsValidCustomElementName(name))
+        { exception = MakeNamedError("SyntaxError", $"'{name}' is not a valid custom element name."); return JSValueMakeUndefined(ctx); }
+        var key = name.ToLowerInvariant();
+        if (customElementRegistry.ContainsKey(key))
+        { exception = MakeNamedError("NotSupportedError", $"'{name}' is already defined as a custom element."); return JSValueMakeUndefined(ctx); }
+        if (customElementRegistry.Values.Any(d => d.Ctor == ctor))
+        { exception = MakeNamedError("NotSupportedError", "The constructor is already used for another custom element."); return JSValueMakeUndefined(ctx); }
+        // observedAttributes is read once at define time; a throwing
+        // getter fails the define itself.
+        var observed = Array.Empty<string>();
+        var observedProp = GetPropEx(ctx, ctor, "observedAttributes", out var observedEx);
+        if (observedEx != IntPtr.Zero) { exception = observedEx; return JSValueMakeUndefined(ctx); }
+        if (observedProp != IntPtr.Zero && !JSValueIsUndefined(ctx, observedProp) && !JSValueIsNull(ctx, observedProp))
+        {
+            if (!JSValueIsObject(ctx, observedProp))
+            { exception = MakeNamedError("TypeError", "observedAttributes must be an array."); return JSValueMakeUndefined(ctx); }
+            var lengthValue = GetPropEx(ctx, observedProp, "length", out var lengthEx);
+            if (lengthEx != IntPtr.Zero) { exception = lengthEx; return JSValueMakeUndefined(ctx); }
+            var length = lengthValue == IntPtr.Zero ? 0 : (int)Math.Clamp(JSValueToNumber(ctx, lengthValue, out _), 0, 1024);
+            var list = new List<string>();
+            for (uint i = 0; i < (uint)length; i++)
+            {
+                var item = JSObjectGetPropertyAtIndex(ctx, observedProp, i, out var itemEx);
+                if (itemEx != IntPtr.Zero) { exception = itemEx; return JSValueMakeUndefined(ctx); }
+                list.Add(ToManagedString(ctx, item));
+            }
+            observed = list.ToArray();
+        }
+        var isClass = IsClassConstructor(ctor);
+        JSValueProtect(ctx, ctor);
+        var definition = new CustomElementDefinition(key, ctor, observed, isClass);
+        customElementRegistry[key] = definition;
+        if (whenDefinedWaiters.Remove(key, out var waiters))
+            foreach (var (resolve, reject) in waiters)
+            {
+                CallWithOneArg(resolve, JSValueMakeUndefined(ctx));
+                if (resolve != IntPtr.Zero) JSValueUnprotect(context, resolve);
+                if (reject != IntPtr.Zero) JSValueUnprotect(context, reject);
+            }
+        // Upgrade pre-existing elements with this tag (parser,
+        // innerHTML and createElement output included).
+        foreach (var element in document.Descendants(document.DocumentNode)
+            .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, key, StringComparison.OrdinalIgnoreCase)).ToArray())
+            UpgradeElement(element, definition);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CustomElementsGet(IntPtr ctx, IntPtr[] args)
+    {
+        if (disposed || args.Length < 1) return JSValueMakeUndefined(ctx);
+        var key = ToManagedString(ctx, args[0]).ToLowerInvariant();
+        return customElementRegistry.TryGetValue(key, out var definition) ? definition.Ctor : JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CustomElementsWhenDefined(IntPtr ctx, IntPtr[] args)
+    {
+        var name = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "";
+        var promise = JSObjectMakeDeferredPromise(ctx, out var resolve, out var reject, out var promiseEx);
+        if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        JSValueProtect(ctx, resolve);
+        JSValueProtect(ctx, reject);
+        var key = name.ToLowerInvariant();
+        if (!IsValidCustomElementName(name))
+        {
+            CallWithOneArg(reject, MakeNamedError("SyntaxError", $"'{name}' is not a valid custom element name."));
+            JSValueUnprotect(ctx, resolve);
+            JSValueUnprotect(ctx, reject);
+            return promise;
+        }
+        if (customElementRegistry.ContainsKey(key))
+        {
+            CallWithOneArg(resolve, JSValueMakeUndefined(ctx));
+            JSValueUnprotect(ctx, resolve);
+            JSValueUnprotect(ctx, reject);
+            return promise;
+        }
+        if (!whenDefinedWaiters.TryGetValue(key, out var list)) whenDefinedWaiters[key] = list = new();
+        list.Add((resolve, reject));
+        return promise;
+    }
+
+    private bool IsClassConstructor(IntPtr ctor)
+    {
+        try
+        {
+            var fn = GetGlobalProp("Function");
+            if (fn == IntPtr.Zero) return true;
+            var proto = GetNamedProp(context, fn, "prototype");
+            if (proto == IntPtr.Zero) return true;
+            var toStringFn = GetNamedProp(context, proto, "toString");
+            if (toStringFn == IntPtr.Zero || !JSObjectIsFunction(context, toStringFn)) return true;
+            var result = JSObjectCallAsFunction(context, toStringFn, ctor, 0, IntPtr.Zero, out var ex);
+            if (ex != IntPtr.Zero || result == IntPtr.Zero) return true;
+            return ToManagedString(context, result).StartsWith("class ", StringComparison.Ordinal);
+        }
+        catch { return true; }
+    }
+
+    /// <summary>The host half of the HTMLElement constructor: during
+    /// an upgrade (a pending node is on the stack) it returns the
+    /// pending node's wrapper, so `new Ctor()` runs the derived
+    /// constructor with the wrapper as this. Any other construction
+    /// is the platform's illegal-constructor TypeError.</summary>
+    private IntPtr ConstructHTMLElementFromHost(IntPtr ctx, IntPtr[] args)
+    {
+        if (!disposed && pendingUpgradeStack.Count > 0)
+        {
+            var node = pendingUpgradeStack.Peek();
+            servedUpgradeStack.Push(node);
+            return WrapElement(node);
+        }
+        pendingHostException = MakeNamedError("TypeError", "Illegal constructor.");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Runs the user constructor for one element and marks
+    /// it customized. Classes construct via `new Ctor()` through the
+    /// pending-node bridge; plain functions are called with the
+    /// wrapper as this. A throwing constructor leaves the element
+    /// uncustomized and its exception is reported through the
+    /// engine's normal error reporting.</summary>
+    private void UpgradeElement(BrowserDocument.Node node, CustomElementDefinition definition)
+    {
+        if (disposed || customizedElements.ContainsKey(node.Id) || !upgradingIds.Add(node.Id)) return;
+        try
+        {
+            if (disposed) return;
+            var wrapper = WrapElement(node);
+            var servedBase = servedUpgradeStack.Count;
+            pendingUpgradeStack.Push(node);
+            IntPtr exception = IntPtr.Zero;
+            try
+            {
+                if (definition.IsClass)
+                    JSObjectCallAsConstructor(context, definition.Ctor, 0, IntPtr.Zero, out exception);
+                else
+                    JSObjectCallAsFunction(context, definition.Ctor, wrapper, 0, IntPtr.Zero, out exception);
+            }
+            finally
+            {
+                if (pendingUpgradeStack.Count > 0 && ReferenceEquals(pendingUpgradeStack.Peek(), node))
+                    pendingUpgradeStack.Pop();
+            }
+            BrowserDocument.Node? served = null;
+            if (definition.IsClass)
+            {
+                served = servedUpgradeStack.Count == servedBase + 1 ? servedUpgradeStack.Pop() : null;
+                while (servedUpgradeStack.Count > servedBase) servedUpgradeStack.Pop();
+            }
+            else
+            {
+                while (servedUpgradeStack.Count > servedBase) servedUpgradeStack.Pop();
+            }
+            if (exception != IntPtr.Zero)
+            {
+                scheduler.Errors.Add($"custom element '{definition.Name}' constructor: {ToManagedString(context, exception)}");
+                return;
+            }
+            if (disposed) return;
+            if (definition.IsClass && !ReferenceEquals(served, node))
+            {
+                scheduler.Errors.Add($"custom element '{definition.Name}': constructor did not initialize the upgraded element.");
+                return;
+            }
+            // The wrapper gains the custom prototype so prototype
+            // methods resolve; the repair pass re-attaches any
+            // static element functions the adoption dropped.
+            var proto = GetNamedProp(context, definition.Ctor, "prototype");
+            if (proto != IntPtr.Zero && !JSValueIsUndefined(context, proto) && !JSValueIsNull(context, proto))
+            {
+                var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+                try
+                {
+                    Marshal.WriteIntPtr(buffer, 0, wrapper);
+                    Marshal.WriteIntPtr(buffer, IntPtr.Size, proto);
+                    JSObjectCallAsFunction(context, setPrototypeHelper, JSContextGetGlobalObject(context), 2, buffer, out var setEx);
+                    if (setEx != IntPtr.Zero)
+                    {
+                        scheduler.Errors.Add($"custom element '{definition.Name}' prototype adoption: {ToManagedString(context, setEx)}");
+                        return;
+                    }
+                    Marshal.WriteIntPtr(buffer, 0, wrapper);
+                    Marshal.WriteIntPtr(buffer, IntPtr.Size, elementStaticsTemplate);
+                    JSObjectCallAsFunction(context, repairStaticsHelper, JSContextGetGlobalObject(context), 2, buffer, out var repairEx);
+                    if (repairEx != IntPtr.Zero)
+                        scheduler.Errors.Add($"custom element '{definition.Name}' static repair: {ToManagedString(context, repairEx)}");
+                }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+            customizedElements[node.Id] = definition;
+            // Attributes already present replay as (name, null, value).
+            foreach (var attribute in definition.ObservedAttributes)
+            {
+                var current = node.GetAttribute(attribute);
+                if (current is not null) FireAttributeChanged(node, attribute, null, current);
+            }
+            if (IsEffectivelyConnected(node)) FireConnected(node);
+        }
+        finally { upgradingIds.Remove(node.Id); }
+    }
+
+    /// <summary>Calls one lifecycle method on an element's wrapper
+    /// when present and callable; a throwing callback is reported
+    /// through the engine's normal error reporting.</summary>
+    private void CallLifecycleMethod(BrowserDocument.Node node, string method, IntPtr[] args)
+    {
+        if (disposed) return;
+        if (!wrappers.TryGetValue(node.Id, out var wrapper)) return;
+        var fn = GetNamedProp(context, wrapper, method);
+        if (fn == IntPtr.Zero || !JSValueIsObject(context, fn) || !JSObjectIsFunction(context, fn)) return;
+        var buffer = IntPtr.Zero;
+        try
+        {
+            if (args.Length > 0)
+            {
+                buffer = Marshal.AllocHGlobal(IntPtr.Size * args.Length);
+                for (int i = 0; i < args.Length; i++) Marshal.WriteIntPtr(buffer, i * IntPtr.Size, args[i]);
+            }
+            JSObjectCallAsFunction(context, fn, wrapper, (nuint)args.Length, buffer, out var ex);
+            if (ex != IntPtr.Zero) scheduler.Errors.Add($"{method}: {ToManagedString(context, ex)}");
+        }
+        finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
+    }
+
+    private void FireConnected(BrowserDocument.Node node)
+    {
+        if (customizedElements.ContainsKey(node.Id))
+            CallLifecycleMethod(node, "connectedCallback", []);
+    }
+
+    private void FireDisconnected(BrowserDocument.Node node)
+    {
+        if (customizedElements.ContainsKey(node.Id))
+            CallLifecycleMethod(node, "disconnectedCallback", []);
+    }
+
+    private void FireAttributeChanged(BrowserDocument.Node node, string name, string? oldValue, string? newValue)
+    {
+        if (disposed || !customizedElements.TryGetValue(node.Id, out var definition)) return;
+        if (!definition.ObservedAttributes.Any(a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase))) return;
+        var reported = node.Namespace is null or "http://www.w3.org/1999/xhtml" ? name.ToLowerInvariant() : name;
+        CallLifecycleMethod(node, "attributeChangedCallback",
+        [
+            MakeString(context, reported),
+            oldValue is null ? JSValueMakeNull(context) : MakeString(context, oldValue),
+            newValue is null ? JSValueMakeNull(context) : MakeString(context, newValue),
+        ]);
+    }
+
+    /// <summary>Whether a node renders as connected: the light tree
+    /// reaches the document, or the shadow tree's host does.</summary>
+    private bool IsEffectivelyConnected(BrowserDocument.Node node)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+            if (current.Id == document.DocumentNode.Id) return true;
+        var top = node;
+        while (top.Parent is not null) top = top.Parent;
+        return document.HostOf(top) is { } host && IsEffectivelyConnected(host);
+    }
+
+    private void ForEachInComposedTree(BrowserDocument.Node node, Action<BrowserDocument.Node> action)
+    {
+        action(node);
+        foreach (var child in document.Descendants(node))
+        {
+            action(child);
+            if (document.ShadowRootOf(child) is { } shadow)
+                ForEachInComposedTree(shadow, action);
+        }
+        if (document.ShadowRootOf(node) is { } own)
+            ForEachInComposedTree(own, action);
+    }
+
+    /// <summary>Insertion/removal detection for lifecycle callbacks,
+    /// off the same mutation journal MutationObserver uses.
+    /// Delivery is synchronous at the mutation point. A move across
+    /// the connected boundary fires disconnected (for a connected
+    /// old parent) then connected (for a connected new parent), as
+    /// the removal-then-insertion steps do.</summary>
+    private void OnDocumentMutatedForCustomElements(BrowserMutation mutation)
+    {
+        if (disposed) return;
+        if (mutation.Kind == "release")
+        {
+            customizedElements.Remove(mutation.NodeId);
+            return;
+        }
+        if (mutation.Kind is not ("move" or "detach")) return;
+        if (customizedElements.Count == 0 && customElementRegistry.Count == 0) return;
+        var node = document.GetById(mutation.NodeId);
+        if (node is null) return;
+        var oldParent = mutation.OldParentId is null ? null : document.GetById(mutation.OldParentId);
+        var wasConnected = oldParent is not null && IsEffectivelyConnected(oldParent);
+        var isConnected = IsEffectivelyConnected(node);
+        if (mutation.Kind == "detach" && node.Parent is not null) return;
+        if (wasConnected) ForEachInComposedTree(node, FireDisconnected);
+        if (isConnected) ForEachInComposedTree(node, FireConnected);
+    }
+
     private IntPtr InterfaceHasInstance(IntPtr ctx, IntPtr thisObject, IntPtr[] args)
     {
-        if (args.Length < 1 || !interfaceNames.TryGetValue(thisObject, out var name) || !JSValueIsObject(ctx, args[0]))
+        if (args.Length < 1 || !JSValueIsObject(ctx, args[0]))
             return JSValueMakeBoolean(ctx, false);
+        if (!interfaceNames.TryGetValue(thisObject, out var name))
+        {
+            // A user constructor that inherited a platform
+            // Symbol.hasInstance (class X extends HTMLElement):
+            // fall back to the ordinary prototype-chain walk
+            // (isPrototypeOf), without which every such
+            // instanceof reads false. The walk runs in script:
+            // the native prototype accessor is unreliable on
+            // class-object wrappers in this build.
+            if (ordinaryInstanceOfHelper == IntPtr.Zero) return JSValueMakeBoolean(ctx, false);
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            try
+            {
+                Marshal.WriteIntPtr(buffer, 0, args[0]);
+                Marshal.WriteIntPtr(buffer, IntPtr.Size, thisObject);
+                var result = JSObjectCallAsFunction(ctx, ordinaryInstanceOfHelper, JSContextGetGlobalObject(ctx), 2, buffer, out _);
+                return JSValueMakeBoolean(ctx, result != IntPtr.Zero && JSValueToBoolean(ctx, result));
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
         var obj = args[0];
         if (obj == JSContextGetGlobalObject(ctx))
             return JSValueMakeBoolean(ctx, name == "EventTarget");
@@ -7593,6 +8138,7 @@ internal sealed class DomBindings : IDisposable
                 "Document" => node.Kind == BrowserNodeKind.Document,
                 "Element" => node.Kind == BrowserNodeKind.Element,
                 "HTMLElement" => node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node),
+                "ShadowRoot" => node.Kind == BrowserNodeKind.Element && target.Bindings.document.HostOf(node) is not null,
                 "CharacterData" => node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment,
                 "Text" => node.Kind == BrowserNodeKind.Text,
                 "Comment" => node.Kind == BrowserNodeKind.Comment,
@@ -9896,6 +10442,17 @@ internal sealed class DomBindings : IDisposable
         }
         abortSignals.Clear();
         document.Mutated -= OnDocumentMutated;
+        document.Mutated -= OnDocumentMutatedForCustomElements;
+        foreach (var definition in customElementRegistry.Values)
+            if (definition.Ctor != IntPtr.Zero) JSValueUnprotect(context, definition.Ctor);
+        customElementRegistry.Clear();
+        customizedElements.Clear();
+        foreach (var waiter in whenDefinedWaiters.Values.SelectMany(list => list))
+        {
+            if (waiter.Resolve != IntPtr.Zero) JSValueUnprotect(context, waiter.Resolve);
+            if (waiter.Reject != IntPtr.Zero) JSValueUnprotect(context, waiter.Reject);
+        }
+        whenDefinedWaiters.Clear();
         foreach (var state in mutationObservers)
         {
             if (state.Wrapper != IntPtr.Zero) JSValueUnprotect(context, state.Wrapper);

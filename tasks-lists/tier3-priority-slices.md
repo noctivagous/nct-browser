@@ -39,3 +39,51 @@ white/black midpoint is sRGB ~0.39, not 0.5). Browser Checks
 (255,127,127), color-mix (128,0,128), oklch white, hsl in the
 background shorthand). Full gate after the slice: Browser Checks
 1,487 ok / 0 failed, ParityChecks exit 0.
+
+## Slice B — Custom Elements + Shadow DOM (§109)
+
+Design (settled before code, per the §8 scoping record): a
+shadow root is a node in the engine's existing id-keyed store
+(name "#shadow-root"), held in a host->shadow map on
+BrowserDocument — NOT in the host's children. Encapsulation
+falls out: document traversal never reaches shadow content, so
+document selectors/queries cannot see it. Box generation
+enumerates EffectiveChildren (shadow children when a shadow
+root exists, light children otherwise) — the fragment tree
+stays single and flat, fragments keep their real node ids, and
+paint/hit-testing needed no new machinery. Shadow-local
+<style> children of the root are computed as a scoped cascade
+(Cascade.ComputeShadowSubtree: matching stops at the shadow
+root; inherited properties and custom properties inherit from
+the host's computed style) and merged by the view into the
+same style map layout consumes.
+
+Built: customElements define/get/whenDefined with spec-shaped
+name validation and named errors; upgrade on define (document
+walk), on createElement/parser/innerHTML wrapper creation, via
+a pending-node bridge — `new Ctor()` with the host-bridged
+HTMLElement base returning the pending node's wrapper, so ES
+class constructors run with the real element as `this`;
+connected/disconnected/attributeChanged callbacks (observed
+attributes read once at define; pre-upgrade attributes replayed
+at upgrade; same-value sets do not fire); attachShadow open +
+closed (closed reads null, renders identically); a ShadowRoot
+wrapper riding the existing node machinery (innerHTML,
+querySelector(All), getElementById scoped, childNodes...).
+
+NOT BUILT (recorded, not faked): slot assignment/distribution
+(light children of a shadow host do not render; a <slot>
+renders its fallback children — the spec behaviour absent
+distribution), :host / ::slotted / :host-context,
+::before/::after inside shadow trees, adoptedStyleSheets,
+ElementInternals / form-associated elements, declarative
+shadow DOM, customized built-ins (`is=`), autonomous
+`new Ctor()` outside upgrade (throws TypeError), child-frame
+cascade shadow handling. Clones upgrade lazily on first wrap.
+
+Checks §109: 40 checks (registry validation, upgrade paths,
+lifecycle, shadow rendering vs light children, style scoping,
+document-query invisibility). Full gate after the slice:
+Browser Checks 1,527 ok / 0 failed, ParityChecks exit 0.
+Engine companion: BrowserDocument shadow maps, BoxGeneration
+EffectiveChildren, Cascade scoped computation.
