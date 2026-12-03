@@ -988,3 +988,567 @@ criterion.
 - Carried from Reports 1-2, untouched: thumb-drag hand test,
   horizontal scrolling workstream, 150% scale, presentation
   timing (ETW/PresentMon), budget ratification.
+
+---
+
+## Report 4 — 2026-12-03 (execution ownership, rendered-content endpoint, latest-wins disposition, paint decomposition, snapshot tranche 2, horizontal inventory)
+
+Advisor's Report-3 ruling executed in order: P0 execution
+ownership, P0 rendered-content endpoint, then the P1 items.
+Working tree on `d695e5e` in `C:\dev\nct-integration`; nothing in
+this report is committed — the parent lands. Tree changes in this
+pass: (1) WheelTrace span in `TryRunTasks` (WS1a); (2) PaintTrace
+field extensions (WS4 instrumentation); (3) Checks §106 (WS5);
+(4) latest-wins REMOVAL (WS3 disposition — BrowserPageView +
+MainPage only; the parent may land it as its own commit).
+
+### WS1 — Document-execution ownership
+
+#### (a) TryRunTasks instrumentation
+
+`JavaScriptCoreEngine.TryRunTasks` now emits the same WheelTrace
+span as `RunTasks` (wait/hold watches around the task pump), plus
+a `tryruntasks gate-held, skipped` line when `TryEnter` fails —
+previously a flag-on hold that entered through the non-blocking
+pump left no trace at all (Report 3 instrumentation gap, closed).
+Env-gated by `NCT_WHEEL_TRACE` like every other span; inert by
+default.
+
+#### (b) Inventory — every path that runs or wakes page JS
+
+Engine facts (source audit, `JavaScriptCoreEngine` +
+`JsTaskScheduler` + callers):
+
+- The task queue is a FIFO inside the engine. Timers are promoted
+  into it **only** inside `JsTaskScheduler.RunDue`, in due-time
+  order (interval timers re-arm from the previous due time,
+  clamped to now; HTML nesting clamp: level > 5 → 4 ms minimum).
+  Nothing executes without a pump: there is no timer thread.
+- JSC drains promise jobs whenever the JS stack empties, so the
+  .NET microtask checkpoint is structural
+  (`RunMicrotaskCheckpointCore` is a no-op by design); host
+  microtasks use the native `NCTJSCEnqueueMicrotask` (Workstream A).
+- Every engine entry point takes the same re-entrant Monitor (the
+  "gate", `SyncRoot`): `Evaluate`, module entry, all
+  `Dispatch*Event` paths, `NotifyLayoutChanged`, `QueueTask`
+  (blocking post), `RunTasks` (blocking pump), `TryRunTasks`
+  (non-blocking pump).
+
+Callers and their threads:
+
+| Path | Caller | Thread(s) | Wake / sync |
+|---|---|---|---|
+| `RunTasks` (blocking pump) | `BrowserPageView.PumpScriptTasks` | shell UI thread (100 ms `DispatcherTimer` in MainPage), snapshot OFF | caller-driven; blocks on the gate |
+| `RunTasks` | module-settle loop in `RunScriptsAsync` | pipeline thread | runs while a module's top-level await settles (max 32 tasks/iter) |
+| `TryRunTasks` | `PumpScriptTasksNonBlocking` | shell UI thread, snapshot ON | `TryEnter(0)`; skips when held, retry next tick |
+| `QueueTask` (blocking post) | layout-observer delivery (relayout tail), history traversal (popstate/hashchange), script-fetch completion | pipeline / layout / threadpool threads | posts FIFO; executes later on whichever pump wins |
+| `TryQueueTask` | ungated layout-observer path (`SetScrollOffset`, ungated relayout tail) | UI / layout threads | falls back to a threadpool waiter that BLOCKS on the gate to post |
+| Timer scheduling | `DomBindings` (`setTimeout`/`setInterval`/`clearTimeout`) | whichever thread runs the script | registers in the scheduler; promotion only at the next pump |
+| Input dispatch | MainPage tap/pointer/key handlers → `view.Dispatch*` → `engine.Dispatch*` | UI thread, SYNCHRONOUS under the gate | UI waits out any running evaluation, then runs listeners on the UI thread; `preventDefault` returns synchronously |
+| Lifecycle / pipeline events | navigation pipeline script stage (`Evaluate`, `DispatchEvent` for DOMContentLoaded/load) | pipeline thread | under the gate |
+| Relayout tail | `RelayoutCore` end: gated path posts `NotifyLayoutChanged` via `QueueTask`; ungated path defers via `QueueLayoutNotificationUngated` | layout thread (already inside the gate — re-entrant) | the posted observer task executes on a later pump, thread racy |
+| Navigation / disposal | publish swaps `current` under the view gate; retired context disposed at publish; `PageContext.Dispose` defers teardown while paint leases are outstanding; engine `Dispose` takes the gate and `JsTaskScheduler.Clear()` drops ALL queued tasks and timers | pipeline thread (publish), any thread (deferred dispose) | total cancellation; `QueueTask` after disposal throws `ObjectDisposedException`, caught at call sites (fetch completion) or guarded by `IsDisposed` (history) |
+
+The race, stated precisely with the caller map in hand: after
+load, the only pumps are the shell's UI-thread timer (both
+variants) and any pipeline-thread pumping still active from the
+navigation (the module-settle loop is the only pipeline executor).
+A due timer callback therefore executes on the UI thread in the
+settled state — that is the Report-3 blackout regime (a 7.94 s
+timer callback froze painting for its whole duration because the
+paint thread and the executing thread were the same thread) — or
+on the pipeline thread if the navigation's pumping window is
+still open when the timer comes due. Which regime a given page
+gets is timing luck. Snapshot painting does not change this: the
+snapshot pump is still the UI-thread pump, and `TryRunTasks`
+executes the callback on the UI thread whenever the gate is free.
+
+Synchronous cross-thread dependencies worth naming: input
+dispatch (UI → gate → page listeners → synchronous
+`preventDefault`); `Relayout` from the UI thread takes the gate
+(a paint can wait out a full evaluation — the original scrolling
+complaint); bindings' synchronous geometry queries run on
+whichever thread executes the script, under the gate;
+`QueueLayoutNotificationUngated`'s fallback parks a threadpool
+thread on the gate just to POST a task.
+
+#### (c) Architecture proposal — a designated execution owner
+
+Proposal: generalise the existing navigation pipeline into a
+per-`PageContext` **document execution loop** — one dedicated
+owner thread per page context that is the SOLE executor of page
+tasks. The engine gate remains as the mutual-exclusion primitive
+for state readers (layout, paint, hit testing), but page JS only
+ever executes on the owner thread. No callback is classified as
+long/short anywhere; routing is by kind of work (page execution
+vs host reading), never by expected duration.
+
+Design points against the advisor's invariants:
+
+- **Single owner / serialisation.** All `RunDue` execution, script
+  stages, module-settle pumping, event dispatch and lifecycle
+  events run on the owner, in the one FIFO order the scheduler
+  already defines. One event loop per document; no concurrent
+  page tasks by construction.
+- **Microtask semantics / A+B+C preserved.** JSC's stack-empty
+  drain and the native microtask enqueue are properties of the
+  engine context, not of the calling thread; moving the caller
+  does not change checkpoint behaviour. The A (native enqueue),
+  B (rejection reporting) and C (host deferred promises)
+  behaviours are engine-level and untouched.
+- **Idle-page liveness.** The owner loop blocks on a
+  work-available signal with a timeout computed from the
+  scheduler's next timer due time (requires a `NextDueTime`
+  query on `JsTaskScheduler` — the only engine addition the
+  proposal needs). Timers fire with no navigation, paint or
+  input; the shell's 100 ms timer becomes a wake signal only,
+  never an executor.
+- **Synchronous host-API / geometry semantics.** Bindings execute
+  on the owner, which holds the gate by construction while
+  running page code; geometry queries call layout directly on
+  the owner thread — no cross-thread wait is introduced for
+  page-initiated reads. Host-side readers (paint, hit test,
+  debug bridge) keep taking the gate as today and never execute
+  JS.
+- **Cancelable events.** Input dispatch splits: the UI thread
+  hit-tests against committed geometry and posts the event to
+  the owner; the default action is applied when the owner
+  reports the event not-prevented. Defaults that are
+  observably synchronous today (link navigation, form
+  submission, checkbox/radio state, text-input editing via the
+  control hosts) must be enumerated and given an explicit
+  order-preserving treatment in the prototype design — this is
+  the proposal's largest behavioural surface and the reason
+  input dispatch is NOT part of the smallest prototype.
+- **UI-affinity marshalling.** The owner must never synchronously
+  call into the UI thread. UI-bound operations a binding needs
+  (control-host creation/focus, IME interaction, native
+  pickers) become posted requests with completion re-entering
+  through `QueueTask`. A prerequisite inventory of bindings that
+  currently touch UI objects synchronously is required before
+  the full move; the prototype (below) avoids the paths that
+  do.
+- **Deadlock prevention.** Candidate cycles, named: (1) UI waits
+  on the gate for a paint while the owner waits synchronously
+  for the UI thread — eliminated by the no-synchronous-UI-call
+  rule above; any binding found violating it blocks the move,
+  not the design. (2) Owner waits on the gate while the UI
+  holds it for a long paint — paints are bounded and this wait
+  already exists today (pipeline vs paint). (3) Disposal waits
+  for owner drain while the owner waits on a fetch the pipeline
+  cancelled — disposal keeps the existing order: cancel tokens
+  first, then stop accepting posts, then drain/dispose on the
+  owner thread itself.
+- **Navigation.** The owner belongs to the context. Publish
+  retires the old owner: stop accepting posts, `Clear()` the
+  scheduler (the existing total cancellation), dispose the
+  engine ON the owner thread (JSC teardown on the thread that
+  ran it — also removing today's cross-thread dispose-under-
+  gate).
+- **Fairness / starvation.** The owner yields the gate between
+  tasks (the scheduler already checkpoints per task). A single
+  long task still blocks the owner for its full duration —
+  identical to browsers — but it no longer blocks the UI:
+  committed-state (snapshot) paints and scroll-offset updates
+  proceed; only work needing a FRESH layout waits, bounded by
+  the running task, as today.
+- **Resource lifetime.** Paint leases and deferred disposal are
+  unchanged; the owner's lifetime is the context's.
+
+**Smallest controlled prototype** (not built in this pass): route
+only the post-load PUMP — all `RunDue` execution after publish —
+to a per-context owner thread behind `NCT_OWNER_PUMP=1`, leaving
+pipeline script stages and input dispatch exactly as they are.
+Direct `RunTasks` remains a working engine API (the Checks
+harness drives it from the test thread by design); only the
+shell/view pump call sites change. Proof on the timer fixture:
+a post-load 8 s timer callback runs on the owner; UI paints
+continue throughout (the WS2 visual endpoint is the judge);
+Checks §94/95/96 and the fwcdn suite must stay green. Risks:
+(i) bindings assuming the UI thread when reached from a timer
+callback (e.g. `focus()` from a timer) — mitigated by the flag
+and by logging the executing thread per task while the flag is
+on; (ii) task-order observability — the owner wakes immediately
+on post rather than at the next 100 ms tick, so host-completion
+vs timer ordering can shift within spec-permitted bounds;
+(iii) the ungated fallback's blocking threadpool waiter becomes
+unnecessary on the owner path and must not be carried into it.
+
+### WS2 — Rendered-content latency endpoint
+
+PresentMon is not installed on this rig (not on PATH, no
+install found) and no ETW/PresentMon association with the NCT
+viewport was established — the endpoint is the controlled
+visual method, after two instrument failures that are part of
+the result:
+
+- v1 captured through a PowerShell `Start-Job`: jobs run in a
+  non-interactive window station, and every capture was an
+  all-white frame, byte-identical across the run. The v1
+  "no movement" data is VOID and is not used.
+- v2 captures in-process and refuses a verdict unless the
+  baseline signature is sane. Its first fixture run was refused
+  (baseline all-white) — which exposed a real engine gap:
+  **`hsl()` colours paint nothing.** Headless A/B: `background:
+  #e03325` and `background-color:#e03325` render the colour;
+  `hsl(6,85%,55%)` in either form renders white (the colour
+  parser's failure path silently drops the background). The
+  fixture was regenerated with hex colours. (The hsl gap is
+  recorded in the still-open list — it is a page-visible
+  rendering defect in its own right, found by the endpoint's
+  sanity gate.)
+
+**The endpoint** (driver `sb-r4-visual2.ps1`, sb-own
+discipline): the bands fixture (80 distinctly coloured 100 px
+bands; a timer at load+8 s busy-loops 10 s) is loaded; at
+~1 s into the busy window a UIA `SetScrollPercent(-1, 50)`
+input is issued; the driver captures the window in-process
+every ~200–320 ms and reports, as SEPARATE metrics: input
+timestamp, UIA set-call return and readback (platform state),
+the app log's paint lines, and the first capture whose
+pixel signature (coarse RGB buckets down a column) differs
+from the pre-input baseline (rendered content). Regime proof
+is post-hoc from the log's WheelTrace hold lines.
+
+**Validation run (snapshot OFF — the production default):**
+
+| Metric | Value |
+|---|---|
+| Busy window (log) | `RunTasks hold=10006ms` on the UI thread, ≈15:15:03.2 → 13.2 |
+| Input issued | 15:15:04.376 (≈1.2 s into the hold) |
+| UIA set call | blocked 8,862 ms; returned when the UI thread freed |
+| UIA readback | 49.88% at 15:15:13.282 (8,905 ms after input) |
+| First paint after input | 15:15:13.238 (log) |
+| **First pixel movement** | **15:15:13.441 — 9,064 ms after input** |
+| Baseline sanity | 5 distinct buckets (bands visible) |
+
+**Snapshot-ON leg (same scenario):** first pixel movement
+9,114 ms after input; UIA readback 8,956 ms. Snapshot painting
+does not help in this regime — with the flag on, the pump is
+`TryRunTasks` on the UI thread (its new WheelTrace span is
+visible in the log), so the timer callback still executes on
+the paint thread. This is the WS1 ownership defect, measured
+end-to-end.
+
+What the endpoint establishes: in the blackout regime,
+rendered content moves only when the hold releases
+(~9.1 s), whatever UIA says — and what UIA says is itself
+regime-dependent (Report 3 read a ~95 ms "success" during a
+proven 7.94 s blackout; here the set call blocked for the
+whole hold). UIA numbers remain in all results, labelled
+platform-state. Known endpoint limits: the driver's capture
+cadence collapses while its own UIA call blocks (captures
+resume at release; the first post-release capture is the
+discriminating sample), capture granularity is ~200–320 ms,
+and the signature is a coarse column sample, not a full-frame
+diff. Within those limits the endpoint is trustworthy for
+the question the programme needs answered — did the user SEE
+the viewport move, and when.
+### WS3 — Latest-wins: final experiment and disposition
+
+Scenario (new driver `sb-r4-lw.ps1`, sb-own discipline): the
+gate-script-8000 fixture holds the engine gate ~8 s in an
+initial evaluation; four ASYNC `SetWindowPos` resizes
+(window 1100×800 → 1000×760 → 950×735 → 900×710 → 850×685;
+content widths 1084 → 984 → 934 → 884 → 834) are issued at
+400 ms intervals
+DURING the hold, so viewport requests accumulate behind the gate
+and release together — the one producer shape the Report-3 drag
+experiments could not generate.
+
+| | ON (d695e5e + R4 instrumentation) | OFF (7c3f5da, pre-latest-wins) |
+|---|---|---|
+| Evaluation gate hold | 8,005 ms | ~8.6 s (stage timestamps) |
+| Widths consumed at layout entry (post-hold) | 1084, 834, 1084, 834 | 1084, 1084, 834 |
+| Latest-wins substitutions | **2** (→834, →1084) | n/a |
+| Post-hold layout count | 4 | 3 |
+| Final layout width | 834 (correct) | 834 (correct) |
+| Convergence, last resize → final layout | 6,313 ms | 6,356 ms |
+| Convergence composition | ≈5.4 s remaining gate hold + ~0.9 s post-release layouts | same |
+
+Reading: the substitution path is NOT unused in this scenario —
+it fired twice. It also did not help: convergence is identical
+within noise (both runs are dominated by the remaining gate
+hold, which no request scheduling can shorten), and the ON build
+performed MORE post-hold layouts (4 vs 3) — the noted "newest"
+width oscillated during the release burst (834, then 1084 again)
+because the shell notes the live window width at paint entry and
+the platform presents the queued size sequence asynchronously.
+Combined with Report 3's drag result (async producer: the
+platform itself coalesces to first+final, 2 layouts with or
+without latest-wins), the evidence now covers both producer
+shapes: **no measurable benefit on any producer the rig can
+generate; the binding costs are the gate hold and per-layout
+cost, not request scheduling.**
+
+**Disposition: REMOVED** (per the advisor's rule — path engaged
+but no measurable benefit). Removed from the working tree:
+`NotePaintViewport` / `TryConsumePaintViewport` /
+`HasPendingPaintViewport` / `CoalescedPaintViewports`, the
+paint-viewport note fields, the `paintInitiated` parameter
+through `Relayout`/`RelayoutCore`/`TryPaintRelayout`/`PaintCore`
+(including the post-paint completion loop), and the shell's
+note call in `MainPage.OnPaintSurface` (with its chrome-delta
+fields). A removal note comment stands where the mechanism was.
+Exact-size semantics are restored everywhere: a paint-initiated
+layout lays out the size its paint was allocated, as before
+Report 3. The null result is preserved here and in the Report-3
+record; the resize problem that remains is per-layout cost
+(WS4's neighbour) and gate holds (WS1), both already named.
+
+### WS4 — Fragment-heavy paint decomposition
+
+Instrumentation: `NCT_PAINT_TRACE=1` now splits the text bucket
+into shaping (`shapeMs` = `FontFallback.Shape`) and rasterisation
+(`drawMs` = `PaintShapedRun`), and measures
+`CssTransform.ComposeMap` allocations; because production paints
+consume the transform map composed ONCE at layout (committed
+capture), the layout site logs `compose-at-layout` lines and
+per-paint `composeMs` reads 0 on the windowed path. Driver
+`sb-r4-pt.ps1` (sb-own discipline): settle, then 5 wheel
+notches down + 5 up (real `mouse_event`); the shell animates
+each notch over many frames, so the runs capture 57–59 paints
+per fixture. Zero layouts during gestures on both fixtures —
+scrolling never relayouts (Report 1's result, reconfirmed).
+
+| Per paint (median) | long-text | many-fragments |
+|---|---|---|
+| Fragments visited | **156,006** | **73,206** |
+| Fragments drawn | 331 | 208 |
+| Culled | 155,675 (99.79%) | 72,998 (99.72%) |
+| Text fragments / glyphs | 320 / ~1,750 | ~105 / ~340 |
+| textMs (all text) | 0–1 ms | 0 ms |
+| shapeMs / drawMs | 0–1 / 0 ms | 0 / 0 ms |
+| composeMs (per paint) | 0 | 0 |
+| Images / controls | 0 / 0 | 0 / 0 |
+| **Paint total** | **16–18 ms** | **31–42 ms (median 34)** |
+| Surface per paint | 2.97 MB (1084×684×4) | 2.97 MB |
+| Run total (10 notches) | 57 paints, 950 ms | 59 paints, 2,219 ms |
+
+**The dominant cost is the cull traversal itself.** Every
+paint walks the ENTIRE fragment list — 156k / 73k visits to
+draw ~0.2–0.3% of it — and every instrumented sub-cost inside
+the paint (text shaping, text rasterisation, transform
+composition) rounds to zero, so the paint total is, to
+measurement precision, the traversal plus surface
+presentation: ~0.1 µs per visited fragment on long-text,
+~0.46 µs on many-fragments (its fragments carry more
+per-fragment work before the cull decision). Transform
+composition is not a paint cost at all in the current
+architecture: `ComposeMap` runs once per layout at committed
+capture (entries/allocations are layout-time quantities, and
+zero on these transform-free fixtures).
+
+**Redundancy between successive paints:** the scroll
+animation advances ~10–45 px per frame on long-text (median
+frame delta ~30 px against a 684 px band ≈ **96% overlap**)
+and ~64 px median on many-fragments (≈ **91% overlap**).
+Roughly nine-tenths or more of every animated-scroll paint
+redraws content the previous frame already drew, shifted;
+each paint also rewrites a full 2.97 MB surface (~170 MB of
+surface traffic per 10-notch run).
+
+What an invalidation/retention contract would need to cover,
+if this cost is attacked (no cache was built in this pass):
+(1) traversal must become O(visible), not O(document) — a
+retained visible-window index over the fragment list, keyed
+by committed generation; (2) band reuse keyed by
+(generation, scroll offset) with damage limited to newly
+exposed strips plus invalidated fragments; (3) invalidation
+sources are exactly the revisions the layout cache already
+tracks (document, style, image, frame) plus scroll offset,
+viewport size, interaction state (hover/active/selection),
+and late font/image arrival; (4) the snapshot path's
+committed-state discipline is the natural owner of such a
+cache — it already freezes everything a retained band would
+need to trust.
+
+### WS5 — Snapshot tranche 2 (Checks §106)
+
+New Checks section 106 (16 assertions, all passing; full Checks
+run exit 0 — 1,389 ok lines, §105's 15 and §106's 16 included;
+ParityChecks exit 0). The flag stays DEFAULT OFF.
+
+- **(a) Committed-state immutability + invalidation recovery.**
+  The live document is mutated from inside a gate-holding
+  evaluation (the link's style changes while the gate is held).
+  Snapshot paints during the hold keep rendering the committed
+  generation (red at the committed position); the first gated
+  paint after release renders the mutated state (green at the
+  new position). PASS.
+- **(b) Hit testing against committed geometry.** During the
+  same hold, hit tests answer from the committed layout (the
+  link is found at its old position, not at its mutated one);
+  after relayout they answer from the new geometry. PASS.
+- **(c) Newly exposed content.** A snapshot paint of a band
+  900 px below the initially painted viewport, issued during a
+  gate hold, renders the committed content in that band; the
+  gated paint of the same band after release matches it
+  exactly. PASS.
+- **(d) Bounded memory.** 12 mutate/relayout/snapshot-paint
+  generations on a ~2,000-fragment page: managed-memory delta
+  0.0 MB against a 20 MB allowance. PASS.
+- **(e) Font-resource lifetime.** A snapshot referencing a
+  fetched @font-face typeface renders band-identical pixels
+  during a gate hold (the resource stays alive under the
+  committed state). PASS — with a semantics correction recorded:
+  the section as first written asserted per-context isolation
+  of same-family registrations, and that assertion FAILED,
+  because the web-font registry is process-global per family by
+  design (documented in `FontResolver`: two live contexts
+  registering the same family share the first registration;
+  entries are owner-scoped for removal). The section now
+  asserts the documented semantics plus the lifetime
+  invariants that are actually the snapshot's concern: the
+  second context's registration does not disturb the first
+  context's committed rendering (PASS), and the surviving
+  context's registration takes over only when the first owner
+  retires (PASS, observed at its next fresh layout — a cached
+  layout in the surviving context does not observe another
+  context's disposal, since no revision of its own changes;
+  recorded as expected behaviour, not a defect).
+- **Fixed/sticky during a gate hold: NOT COVERED — platform
+  gap.** The engine has no consumer of the `position`
+  property's `fixed`/`sticky` values anywhere in cascade,
+  layout or paint; there is no fixed/sticky behaviour for a
+  snapshot paint to preserve. Recorded as a pre-existing
+  platform gap (it also feeds the WS6 design), not a snapshot
+  failure.
+
+### WS6 — Horizontal scrolling: architecture inventory + design
+
+Current coupling (source audit: `MainPage.xaml(.cs)`,
+`BrowserPageView`, layout):
+
+- **Layout width** is the surface's allocated width, which is the
+  Scroller's viewport width, always: nothing ever widens the
+  surface host horizontally. CSS therefore sees the true viewport
+  width (media queries, percentage widths — correct), and any
+  content wider than the viewport is simply clipped.
+- **Surface width** = host grid cell width = viewport width. The
+  vertical analogue works because the shell sets
+  `SurfaceHost.HeightRequest` from the laid-out content height
+  (and mirrors it with `TranslationY` against `Scroller.ScrollY`);
+  there is no `WidthRequest` counterpart.
+- **Scroll extent**: vertical extent is real (host height =
+  content height ⇒ ScrollY range = document height). Horizontal
+  extent is identically zero: `Scroller` is already
+  `Orientation="Both"` and `UpdateScrollBarVisibility` computes a
+  content width (max fragment right edge, `contentWidthDips`) and
+  can show a horizontal bar when it exceeds the viewport — but
+  with the host never wider than the viewport, the ScrollX range
+  is always 0. The bar can appear yet cannot scroll (Report 1:
+  `hScrollable=False` on the 2400 px fixture). Decorative today.
+- **Paint**: the canvas is translated by `-scrollYPx` only and
+  the visible rect is built from scrollY only. The painter's cull
+  already tests an arbitrary rect, so a horizontal band needs no
+  painter redesign.
+- **Hit testing**: the shell adds `Scroller.ScrollY` to pointer Y
+  but passes X unshifted — correct only because ScrollX is always
+  0. `view.SetScrollOffset` already receives `Scroller.ScrollX`;
+  document-coordinate hit walks inherit whatever the shell passes.
+- **Layout output**: `LayoutResult` carries `ContentHeight` but
+  no content width. The shell's max-fragment-right-edge scan is
+  diagnostic-grade: it misses transform-mapped bounds, box-shadow
+  bleed, positioned descendants, and all negative-direction
+  (leftward) overflow.
+
+Design — smallest viable slice (inventory/design only in this
+pass; no implementation):
+
+1. **Engine/layout**: compute a real scrollable-overflow rect in
+   `DocumentLayout` — union of fragment border boxes,
+   transform-mapped bounds and shadow outsets, respecting
+   clipping ancestors (first slice may ship the unclipped union
+   with the refinement named) — exposed as
+   `LayoutResult.ContentWidth` / overflow-X alongside
+   `ContentHeight`. **Layout width stays the CSS viewport
+   width**; the extent is represented independently, never fed
+   back into layout.
+2. **Shell**: `SurfaceHost.WidthRequest = max(viewport,
+   overflowWidth)/Density`, exactly the HeightRequest pattern;
+   the surface itself stays viewport-sized and sticky
+   (`TranslationX` mirrors ScrollX as `TranslationY` mirrors
+   ScrollY); paint translates `-scrollXPx` and builds the
+   visible rect from both offsets; pointer handlers add
+   `Scroller.ScrollX`.
+3. **Scrollbars**: visibility logic unchanged in shape (already
+   landed: bar iff range nonzero) — it gains a real range to
+   drive.
+4. **Hit testing / selection** already work in document
+   coordinates and inherit correctness once the shell passes the
+   shifted X.
+
+Interactions to design for when implemented: `position:fixed`
+boxes must be excluded from the overflow rect (fixed/sticky are
+themselves unimplemented — WS5 records the gap); transforms are
+already how the cull tests bounds, so mapped bounds are
+available; root `overflow:hidden` must collapse the extent to
+the viewport (the cascade needs to surface the root overflow
+value to the shell); leftward/negative overflow cannot be
+represented by a ScrollView range starting at 0 and needs an
+origin shift in the host margin — explicitly deferred, named
+here so the slice does not silently clip it.
+
+### Gates, harness notes, and the tree
+
+Final tree (worktree `d695e5e` + this pass's changes, 5 files:
+`JavaScriptCoreEngine.cs` TryRunTasks span; `FragmentPainter.cs`
++ `BrowserPageView.cs` PaintTrace extensions; the same two
+files + `MainPage.xaml.cs` for the latest-wins removal;
+`Checks/Program.cs` §106): worktree App build exit 0, worktree
+Checks build + run exit 0 (1,389 ok lines, 0 failed — §106's 16
+assertions included), ParityChecks exit 0. NOT committed or
+pushed — the parent lands; the latest-wins removal is separable
+from the instrumentation/§106 changes by file and by hunk
+(removal: `BrowserPageView.cs` + `MainPage.xaml.cs` only, and
+within BrowserPageView it is the deleted regions, disjoint from
+the PaintTrace hunks).
+
+Harness notes: (1) the stock scripts `build-full.ps1`,
+`build-checks.ps1`, `run-checks-only.ps1` and `run-parity.ps1`
+all hardcode `C:\dev\nct-browser` (the user's main checkout) —
+they do NOT gate a worktree; this pass's gates were run with
+explicit worktree paths after an initial void round against
+the main checkout's stale binaries (caught by section counts,
+no results from that round are used). (2) Every new driver in
+this pass (`sb-r4-lw`, `sb-r4-visual2`, `sb-r4-pt`) runs under
+the sb-own ownership discipline; the pre-existing unmigrated
+one-offs (`sb-quick`, `sb-repro`, `sb-resize-hook`,
+`sb-scrollbar-verify`, `sb-uia-probe`) were not used. (3)
+Detached runner parents exited after their first bench leg
+twice (LW and PT runs); each second leg was run standalone —
+mechanism not identified, sb-own itself behaved correctly in
+every leg. (4) No spin-incident recurrence was observed in
+this pass; the incident stays UNRESOLVED and unlinked to the
+settle regression.
+
+### Still open after Report 4
+
+- Execution ownership: the WS1 proposal awaits the advisor's
+  word; the `NCT_OWNER_PUMP=1` pump-routing prototype is the
+  named smallest step. Until then, a long post-load timer
+  callback on the UI pump freezes rendering for its full
+  duration (WS2 measured 9.1 s, snapshot flag either way).
+- **`hsl()` colours do not paint** (WS2 finding): hex/rgb
+  work; an `hsl()` background in shorthand or longhand renders
+  nothing. Page-visible on real sites; not yet triaged into
+  the colour parser.
+- Snapshot flag stays DEFAULT OFF. Tranche 1 + 2 coverage is
+  complete except fixed/sticky, which is a platform gap (no
+  implementation exists), not a snapshot gap.
+- Per-layout cost remains the binding resize cost (WS3/WS4
+  neighbour): the traversal finding (WS4) is about paint;
+  layout cost on heavy documents is unchanged.
+- Horizontal scrolling: WS6 design only; implementation is a
+  future slice. The user's "scrollbars visible at all times on
+  overflow" requirement is met for the vertical bar; the
+  horizontal bar can appear but cannot scroll until the WS6
+  slice lands.
+- Thumb-drag hand verification still owed by the user on the
+  current shortcut build (six checks, Report 1/2 record).
+- Unmeasured, carried: 150% display scale, direction
+  reversal, diagonal resize, per-thread CPU/GC detail,
+  presentation timing beyond the WS2 visual endpoint
+  (PresentMon absent from the rig).
+- The spin incident: unresolved, unreproduced in this pass.
