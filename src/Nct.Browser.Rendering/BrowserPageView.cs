@@ -75,8 +75,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     // share the current context's generation, and traversal either
     // settles in place (same generation) or reloads the target
     // entry's document and restores it (state + popstate after the
-    // new document's scripts). The shell reads this model for its
-    // back/forward buttons instead of keeping a list of its own.
+    // new document's scripts). Reload replaces the current entry in
+    // place (no new entry, no popstate, state kept). The shell reads
+    // this model for its back/forward buttons instead of keeping a
+    // list of its own.
     private sealed class SessionHistoryEntry
     {
         public required Uri Url;
@@ -88,6 +90,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private int sessionIndex = -1;
     private int pendingHistoryRestore = -1;
     private int pendingRestoreSerial;
+    private int pendingReloadReplace = -1;
+    private int pendingReloadSerial;
     private int publishSerial;
     private (string? StateJson, Uri FromUrl, Uri ToUrl, int Generation)? pendingPopState;
 
@@ -288,6 +292,33 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     public Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
         => NavigateCoreAsync(uri, token => fetcher.FetchAsync(uri, token), cancellationToken);
+
+    /// <summary>Reloads the current page through the one navigation
+    /// pipeline (the shell's reload: the plain, capability-exempt
+    /// transport, like NavigateAsync). The reloaded document replaces
+    /// the current entry in place — no new entry is appended, no
+    /// popstate fires, and the entry's history state is kept. A
+    /// concurrent newer navigation wins: its publish consumes the
+    /// replace marker first and the reload then publishes as an
+    /// ordinary entry (or unwinds cancelled). With no page loaded
+    /// the call is a no-op.</summary>
+    public Task<IReadOnlyList<string>> ReloadAsync(CancellationToken cancellationToken = default)
+    {
+        Uri? target;
+        lock (gate)
+        {
+            if (current is null) return Task.FromResult<IReadOnlyList<string>>([]);
+            target = current.Uri;
+            pendingReloadReplace = sessionIndex;
+            pendingReloadSerial = publishSerial + 1;
+        }
+        if (target is null)
+        {
+            lock (gate) pendingReloadReplace = -1;
+            return Task.FromResult<IReadOnlyList<string>>([]);
+        }
+        return NavigateCoreAsync(target, token => fetcher.FetchAsync(target, token), cancellationToken);
+    }
 
     /// <summary>Script-initiated navigation (the location bridge):
     /// the one navigation pipeline, but its fetch rides the CHECKED
@@ -595,6 +626,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (context.Uri is { } finalUri) entry.Url = finalUri;
                 pendingPopState = (entry.StateJson, traversalFromUrl ?? entry.Url, entry.Url, context.Generation);
             }
+            else if (pendingReloadReplace >= 0 && pendingReloadSerial == publishSerial
+                && pendingReloadReplace < sessionHistory.Count)
+            {
+                var entry = sessionHistory[pendingReloadReplace];
+                sessionIndex = pendingReloadReplace;
+                entry.Generation = context.Generation;
+                if (context.Uri is { } finalUri) entry.Url = finalUri;
+                // No popstate: a reload is not a traversal. The
+                // entry keeps its state by construction.
+            }
             else
             {
                 if (sessionIndex < sessionHistory.Count - 1)
@@ -603,6 +644,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 sessionIndex = sessionHistory.Count - 1;
             }
             pendingHistoryRestore = -1;
+            pendingReloadReplace = -1;
         }
         HistoryChanged?.Invoke();
     }
