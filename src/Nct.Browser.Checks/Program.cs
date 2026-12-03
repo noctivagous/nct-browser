@@ -6775,6 +6775,136 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser shadow-dom checks passed");
 }
 
+// ---- 110. Font Loading API: FontFace + document.fonts. The
+// per-context set is seeded from @font-face rules at style
+// collection and settled by the same completion the background
+// fetch uses; script faces load through the checked script
+// transport (FetchForScriptAsync) or from ArrayBuffer bytes and
+// register with FontResolver under the context owner. No network:
+// the fixture serves the page and the font bytes (a system font
+// standing in for a redistributable test font, the §55 pattern).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exists(@"C:\Windows\Fonts\arial.ttf"))
+{
+    var font110Fetch = new FontFace110Fetcher(@"C:\Windows\Fonts\arial.ttf");
+    using var f110View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), font110Fetch), font110Fetch, networkGrant);
+    await f110View.NavigateAsync(new Uri("https://font110.test/"));
+    double FNum(string script) => (double?)f110View.Evaluate(script) ?? double.NaN;
+    async Task<bool> PBool(string expr, bool want, int tries = 200)
+    {
+        for (int i = 0; i < tries; i++)
+        {
+            f110View.PumpScriptTasks();
+            if (f110View.Evaluate(expr) is bool b && b == want) return true;
+            await Task.Delay(25);
+        }
+        return false;
+    }
+    async Task<string?> PStr(string expr, int tries = 200)
+    {
+        for (int i = 0; i < tries; i++)
+        {
+            f110View.PumpScriptTasks();
+            if (f110View.Evaluate(expr) is string s) return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check((string?)f110View.Evaluate("typeof document.fonts") == "object"
+        && (string?)f110View.Evaluate("typeof document.fonts.add") == "function"
+        && (string?)f110View.Evaluate("typeof document.fonts.load") == "function"
+        && (string?)f110View.Evaluate("typeof document.fonts.check") == "function"
+        && (string?)f110View.Evaluate("(function(){ try { new FontFace(); return 'none'; } catch (e) { return e.name; } })()") == "TypeError",
+        "110: document.fonts and the FontFace constructor exist");
+    Check(FNum("document.fonts.size") == 1,
+        "110: the page @font-face rule appears in document.fonts (size 1)");
+    Check((bool?)f110View.Evaluate("document.fonts.ready instanceof Promise") == true
+        && (bool?)f110View.Evaluate("document.fonts.ready !== document.fonts.ready") == true,
+        "110: ready is a fresh Promise every access");
+    Check((bool?)f110View.Evaluate("window.__readyEarly") == false,
+        "110: the inline script's ready promise was still pending before the font landed (scripts gate on it)");
+    Check(await PBool("window.__readyFired", true),
+        "110: document.fonts.ready resolves after the page @font-face font lands");
+    f110View.Evaluate("window.__seen = ''; document.fonts.forEach(function(f){ window.__seen += f.family + ':' + f.status + ';'; });");
+    Check(await PStr("window.__seen") == "TestFace110:loaded;",
+        "110: the @font-face entry reaches status loaded");
+    Check((bool?)f110View.Evaluate("document.fonts.check('16px TestFace110')") == true,
+        "110: check() is true for the loaded @font-face family");
+    // add/delete/has/size on a script-constructed face.
+    f110View.Evaluate("window.__buf = new FontFace('BufFace110', 'bufsrc.ttf');");
+    Check(FNum("document.fonts.size") == 2
+        && (bool?)f110View.Evaluate("document.fonts.has(window.__buf)") == true
+        && (string?)f110View.Evaluate("window.__buf.status") == "unloaded"
+        && (string?)f110View.Evaluate("window.__buf.family") == "BufFace110"
+        && (string?)f110View.Evaluate("window.__buf.weight") == "400"
+        && (string?)f110View.Evaluate("window.__buf.style") == "normal",
+        "110: new FontFace adds to the set with descriptor defaults");
+    Check((bool?)f110View.Evaluate("document.fonts.check('16px BufFace110')") == false,
+        "110: check() is false before the script face loads");
+    Check((bool?)f110View.Evaluate("document.fonts.delete(window.__buf)") == true
+        && FNum("document.fonts.size") == 1,
+        "110: delete() removes the face");
+    Check((bool?)f110View.Evaluate("document.fonts.has(window.__buf)") == false
+        && (bool?)f110View.Evaluate("document.fonts.add(window.__buf) === document.fonts") == true
+        && FNum("document.fonts.size") == 2,
+        "110: add() returns the set and restores membership");
+    f110View.Evaluate("window.__loadLen = -1; window.__bufLoaded = null; window.__buf.load().then(function(f){ window.__bufLoaded = f.status; }); window.__ready2 = false; document.fonts.ready.then(function(){ window.__ready2 = true; }); document.fonts.load('16px BufFace110').then(function(a){ window.__loadLen = a.length; });");
+    Check(await PStr("window.__bufLoaded") == "loaded",
+        "110: FontFace.load() fetches through the checked path and settles loaded with the face");
+    Check(font110Fetch.Requests.Contains("/bufsrc.ttf"),
+        "110: the script load arrived as a checked script-transport request");
+    Check(await PBool("window.__ready2", true),
+        "110: a ready captured while a script load is pending resolves when it lands");
+    Check((bool?)f110View.Evaluate("document.fonts.check('16px BufFace110')") == true
+        && FNum("window.__loadLen") == 1,
+        "110: fonts.load('16px <family>') resolves with the loaded faces and check() flips true");
+    // url() source form plus descriptor echo, from an ArrayBuffer.
+    f110View.Evaluate("window.__abState = null; window.__wWeight = null; fetch('bufsrc.ttf').then(function(r){ return r.arrayBuffer(); }).then(function(buf){ window.__ab = new FontFace('AbFace110', buf, { weight: '100 900', style: 'italic', display: 'swap', stretch: 'condensed' }); window.__wWeight = window.__ab.weight + '|' + window.__ab.style + '|' + window.__ab.display + '|' + window.__ab.stretch; return window.__ab.load(); }).then(function(f){ window.__abState = f.status; }, function(e){ window.__abState = 'rejected:' + e.name; });");
+    Check(await PStr("window.__abState") == "loaded", "110: an ArrayBuffer-sourced FontFace loads and registers");
+    Check(await PStr("window.__wWeight") == "100 900|italic|swap|condensed",
+        "110: weight/style/display/stretch echo the descriptors");
+    Check((bool?)f110View.Evaluate("document.fonts.check('italic 16px AbFace110')") == true,
+        "110: check() covers the ArrayBuffer face");
+    f110View.Evaluate("window.__urlState = null; window.__url = new FontFace('UrlForm110', 'url(bufsrc.ttf)'); window.__url.load().then(function(f){ window.__urlState = f.status; }, function(e){ window.__urlState = 'rejected:' + e.name; });");
+    Check(await PStr("window.__urlState") == "loaded", "110: the CSS url(...) source form loads");
+    // Error paths: a missing URL rejects with NetworkError; a
+    // non-string non-buffer source throws a TypeError.
+    f110View.Evaluate("window.__missState = null; window.__miss = new FontFace('Missing110', 'nope.ttf'); window.__miss.load().then(function(){ window.__missState = 'resolved'; }, function(e){ window.__missState = 'rejected:' + e.name + ':' + window.__miss.status; });");
+    Check(await PStr("window.__missState") == "rejected:NetworkError:error",
+        "110: a 404 font rejects load() with NetworkError and status error");
+    Check((bool?)f110View.Evaluate("document.fonts.check('16px Missing110')") == false,
+        "110: check() is false for the failed face");
+    Check((string?)f110View.Evaluate("(function(){ try { new FontFace('Bad110', 123); return 'none'; } catch (e) { return e.name; } })()") == "TypeError",
+        "110: a non-string non-buffer source throws TypeError");
+    // Set iteration: keys/values/entries plus for..of over the set.
+    Check((string?)f110View.Evaluate("document.fonts.values().next().value.family") == "TestFace110"
+        && (string?)f110View.Evaluate("document.fonts.keys().next().value.family") == "TestFace110"
+        && (string?)f110View.Evaluate("document.fonts.entries().next().value[0].family") == "TestFace110",
+        "110: keys/values/entries iterate faces in insertion order");
+    f110View.Evaluate("window.__ofCount = 0; for (var f of document.fonts) window.__ofCount++;");
+    Check(FNum("window.__ofCount") == FNum("document.fonts.size") && FNum("document.fonts.size") == 5,
+        "110: for..of walks the whole set");
+    // The loaded face resolves through FontResolver: text set in
+    // BufFace110 measures like its Arial bytes (the §55 QQ probe).
+    double WebWidth110(int idx)
+    {
+        var layout = f110View.Relayout(600, 300)!;
+        var ps = f110View.Document!.Descendants(f110View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+        var textId = ps[idx].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+        return layout.Fragments.First(f => f.SourceNodeId == textId).BorderBox.Width;
+    }
+    for (int i = 0; i < 100 && Math.Abs(WebWidth110(2) - WebWidth110(1)) >= 0.01; i++)
+    {
+        await Task.Delay(50);
+        f110View.PumpScriptTasks();
+    }
+    Check(Math.Abs(WebWidth110(2) - WebWidth110(1)) < 0.01,
+        $"110: text in the script-loaded face measures like its source typeface (web {WebWidth110(2)} vs Arial {WebWidth110(1)})");
+    Check(!f110View.StyleDiagnostics.Any(d => d.Contains("@font-face")),
+        "110: no font diagnostics on the happy path");
+    Console.WriteLine("Browser font-loading checks passed");
+}
+else Console.WriteLine("110: skipped (no Lexbor/JSC or no system font fixture)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -7078,6 +7208,52 @@ sealed class FontFaceFetcher(string fontFile) : PageFetcher
         if (uri.AbsolutePath == "/testface.ttf")
             return Task.FromResult(new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile)));
         return Task.FromResult(new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()));
+    }
+}
+
+/// <summary>Section 110: the Font Loading page — one @font-face
+/// rule plus an inline script that captures document.fonts.ready
+/// before the font lands (gating) and records when it fires. The
+/// @font-face bytes are delayed 300ms so the pending-then-settled
+/// order is deterministic; script-driven URLs serve immediately.</summary>
+sealed class FontFace110Fetcher(string fontFile) : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "@font-face { font-family: 'TestFace110'; src: url('https://font110.test/testface.ttf') format('truetype'); }"
+        + "p { font-size: 32px; } .web { font-family: 'TestFace110'; } .sys { font-family: Arial; } .buf { font-family: 'BufFace110'; }"
+        + "</style></head><body>"
+        + "<p class=\"web\">QQ</p><p class=\"sys\">QQ</p><p class=\"buf\">QQ</p>"
+        + "<script>window.__readyFired = false; window.__readyEarly = 'unknown'; document.fonts.ready.then(function(){ window.__readyFired = true; }); window.__readyEarly = window.__readyFired;</script>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Serve(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Serve(uri, cancellationToken);
+    }
+
+    public List<string> Requests { get; } = [];
+
+    private async Task<FetchedPage> Serve(Uri uri, CancellationToken cancellationToken)
+    {
+        lock (Requests) Requests.Add(uri.AbsolutePath);
+        if (uri.AbsolutePath == "/testface.ttf")
+        {
+            await Task.Delay(300, cancellationToken);
+            return new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile));
+        }
+        if (uri.AbsolutePath == "/bufsrc.ttf")
+            return new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile));
+        return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
     }
 }
 

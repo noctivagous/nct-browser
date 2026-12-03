@@ -2307,6 +2307,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // animation state names resolve against every sheet.
         context.Animations.SetKeyframes(keyframesTexts.SelectMany(KeyframesParser.Parse));
         foreach (var sheet in context.AuthorSheets) context.StyleDiagnostics.AddRange(sheet.Diagnostics);
+        SeedFontFaces(context);
         if (includeFonts) await CollectFontFacesAsync(context, cancellationToken);
         BrowserDebugLog.Log("style", $"collected {context.AuthorSheets.Count} author sheet(s), {context.AuthorSheets.Sum(sh => sh.Rules.Count)} rule(s), {context.StyleDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.StyleDiagnostics) BrowserDebugLog.Log("style", diagnostic);
@@ -2320,9 +2321,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// with the font resolver under this context's ownership, so
     /// measurement and painting pick it up and disposal removes it.
     /// A rule whose sources all fail is diagnosed once per context.</summary>
+    /// <summary>Seeds the context's Font Loading set from the
+    /// collected @font-face rules: one entry per rule, status
+    /// Loading (the background fetch is imminent — every collection
+    /// flow starts one right after). Idempotent across the
+    /// pre-publish and post-script collections, so document.fonts
+    /// and ready() observe pending faces before scripts run.</summary>
+    private static void SeedFontFaces(PageContext context)
+    {
+        foreach (var sheet in context.AuthorSheets)
+            foreach (var face in sheet.FontFaces)
+                context.Fonts.GetOrAddRule(face);
+    }
+
     private async Task CollectFontFacesAsync(PageContext context, CancellationToken cancellationToken)
     {
-        if (context.Uri is null) return;
+        if (context.Uri is null)
+        {
+            // No base URI (LoadBytesAsync pages): nothing can fetch,
+            // so seeded entries fail instead of pending forever
+            // (ready would never settle). Silent — no new diagnostic.
+            context.Fonts.MarkAllLoadingAsError("the page has no base URL to resolve the font source against");
+            return;
+        }
         // Faces are gathered in declaration order, fetched
         // CONCURRENTLY (bounded, like stylesheets — the serial
         // loop this replaces made a many-face page pay one network
@@ -2330,25 +2351,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // registered in declaration order once their fetches
         // settle, so registration never depends on completion
         // order. Each face keeps its own source fallback order.
-        var faces = new List<CssFontFaceRule>();
+        var faces = new List<(CssFontFaceRule Rule, PageFontFace Entry)>();
         foreach (var sheet in context.AuthorSheets)
         {
             foreach (var face in sheet.FontFaces)
             {
                 var key = face.Family + "|" + string.Join(",", face.Sources.Select(s => s.Url)) + "|" + face.WeightMin + "-" + face.WeightMax + "|" + face.Style;
                 if (!context.FontFacesFetched.Add(key)) continue;
-                faces.Add(face);
+                faces.Add((face, context.Fonts.GetOrAddRule(face)));
             }
         }
         if (faces.Count == 0) return;
         var gate = new SemaphoreSlim(4);
         var done = 0;
-        async Task<(CssFontFaceRule Face, SKTypeface? Typeface, string? UsedUrl, string? Error, long Ms)> FetchFaceAsync(CssFontFaceRule face)
+        async Task<(CssFontFaceRule Face, PageFontFace Entry, SKTypeface? Typeface, string? UsedUrl, string? Error, long Ms)> FetchFaceAsync((CssFontFaceRule Face, PageFontFace Entry) item)
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             await gate.WaitAsync(cancellationToken);
             try
             {
+                var (face, entry) = (item.Face, item.Entry);
                 SKTypeface? typeface = null;
                 string? usedUrl = null;
                 string? lastError = null;
@@ -2375,7 +2397,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     }
                     catch (Exception ex) { lastError = ex.Message; }
                 }
-                return (face, typeface, usedUrl, lastError, watch.ElapsedMilliseconds);
+                return (face, entry, typeface, usedUrl, lastError, watch.ElapsedMilliseconds);
             }
             finally
             {
@@ -2385,18 +2407,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
         }
         var results = await Task.WhenAll(faces.Select(FetchFaceAsync));
-        foreach (var (face, typeface, usedUrl, error, ms) in results)
+        foreach (var (face, entry, typeface, usedUrl, error, ms) in results)
         {
             if (typeface is not null)
             {
                 FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface);
+                context.Fonts.MarkLoaded(entry, typeface);
                 BrowserDebugLog.Log("font", $"registered @font-face '{face.Family}' ({face.Style} {face.WeightMin}-{face.WeightMax}) from {usedUrl} in {ms}ms");
             }
             else
             {
+                context.Fonts.MarkError(entry, error ?? "no source could be loaded");
                 BrowserDebugLog.Log("font", $"@font-face '{face.Family}' ({face.Style} {face.WeightMin}-{face.WeightMax}) failed in {ms}ms: {error}");
                 context.StyleDiagnostics.Add($"@font-face '{face.Family}': no source could be loaded ({error})");
             }
+            // The same completion settles document.fonts: the ready
+            // promise (and the face's loaded promise, when script
+            // has wrapped it) resolves on the engine task queue.
+            context.JsEngine?.NotifyFontFaceSettled(entry);
         }
     }
 
@@ -2869,7 +2897,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this), new PageFontBridge(context));
         return context.JsEngine;
     }
 

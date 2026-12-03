@@ -96,6 +96,12 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// (identity: family + sources + weight range + style), so the
     /// post-script style re-collection does not refetch them.</summary>
     internal HashSet<string> FontFacesFetched { get; } = new(StringComparer.Ordinal);
+    /// <summary>The context's Font Loading API set: one entry per
+    /// @font-face rule (seeded at style collection, settled by the
+    /// background fetch) plus script-constructed faces. Dies with
+    /// the context; typefaces stay owned by the FontResolver
+    /// registration, never by the entries.</summary>
+    internal FontFaceSet Fonts { get; } = new();
     /// <summary>The page's canvas backing stores (Canvas 2D
     /// pilot), drawn through the canvas bridge and painted
     /// through the image lookup; disposed with the context.</summary>

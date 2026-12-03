@@ -87,3 +87,46 @@ document-query invisibility). Full gate after the slice:
 Browser Checks 1,527 ok / 0 failed, ParityChecks exit 0.
 Engine companion: BrowserDocument shadow maps, BoxGeneration
 EffectiveChildren, Cascade scoped computation.
+
+## Slice C — Font Loading API (§110)
+
+Built on the existing machinery: FontResolver's owner-keyed
+web-font registry and BrowserPageView's background @font-face
+fetch. New per-context model (Rendering/FontFaceSet.cs):
+PageFontFace (family, source, weight range, style, status
+unloaded/loading/loaded/error) in an insertion-ordered
+FontFaceSet on PageContext; a Core-side IFontLoadingBridge
+keeps the layering (same grain as IAnimationBridge).
+
+document.fonts is that set: add/delete/clear/has/forEach/
+size, keys/values/entries iteration, load(font) -> Promise of
+the loaded faces (starts loads on matching faces), check(font)
+(never starts a load; true iff every set face for the family
+is loaded; families with no entry count as system-available),
+ready (fresh promise per access; resolves with the set once
+no loads are pending). @font-face rules seed entries at style
+collection — before publish, so scripts see pending faces —
+and the existing background fetch settles them on the same
+completion, so scripts gating on document.fonts.ready resolve
+when the page's fonts land. new FontFace(family, source,
+descriptors): source is a URL string (or url(...) form) or
+ArrayBuffer/typed view; load() fetches URL sources through
+the page's checked network bridge (the fetch() path — no raw
+HttpClient), decodes via SKTypeface.FromData, registers with
+FontResolver under the context owner; `loaded` is a stable
+promise; status transitions are observable.
+
+NOT BUILT (recorded): onloading/onloadingdone/onloadingerror
+events (no EventTarget machinery on plain host objects);
+unicodeRange/featureSettings/variationSettings descriptors;
+local()/data: sources (rejected); load/check matching is
+family-name only (weight/style parsed, not matched); the
+`text` argument of load/check is accepted and ignored (no
+unicode-range filtering exists to apply it against).
+
+Checks §110: 26 checks (ready gating, seeded @font-face
+entries reaching loaded, ArrayBuffer FontFace load + register
++ FontResolver resolution, check() false->true flip, set
+operations, iteration, 404 -> NetworkError + error status).
+Full gate after the slice: Browser Checks 1,553 ok / 0
+failed, ParityChecks exit 0. No engine changes in this slice.
