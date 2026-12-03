@@ -12,9 +12,27 @@ namespace Nct.Browser.Core.JavaScript;
 ///
 /// All access is serialized by the owning engine's call lock (the same lock
 /// that serializes evaluation), so this class takes no lock of its own.
+///
+/// Timer nesting follows the HTML timeout initialization steps: a timer
+/// scheduled while a timer callback runs nests one level deeper than
+/// that timer; anything scheduled outside a timer callback nests at
+/// level 0. Past level 5 the timeout clamps to 4 ms, for one-shot due
+/// times and for interval re-arms alike (an interval keeps the nesting
+/// level it was created with — it does not grow on every firing).
+/// One deliberate limit: the engine drains promise jobs while the timer
+/// callback is still on the stack, so a timer scheduled from a
+/// queueMicrotask callback inherits the outer timer's level here rather
+/// than resetting to 0. Distinguishing that case would need a microtask
+/// hook the JavaScriptCore C API does not expose.
 /// </summary>
 internal sealed class JsTaskScheduler
 {
+    /// <summary>Timeout clamp for deeply nested timers (HTML, 4 ms).</summary>
+    public static readonly TimeSpan NestingClamp = TimeSpan.FromMilliseconds(4);
+
+    /// <summary>Nesting levels above this clamp (HTML: nesting level > 5).</summary>
+    public const int MaxUnclampedNesting = 5;
+
     private sealed class TimerEntry
     {
         public required int Id;
@@ -22,6 +40,7 @@ internal sealed class JsTaskScheduler
         public required TimeSpan? Interval;
         public required Action Callback;
         public bool Cancelled;
+        public int Nesting;
     }
 
     private readonly Queue<Action> tasks = new();
@@ -45,6 +64,10 @@ internal sealed class JsTaskScheduler
     private readonly TimeProvider clock;
     private readonly long clockOrigin;
     private int nextTimerId;
+    // Nesting level of the timer callback currently running, if any.
+    // Schedule reads it to nest one level deeper; tasks and script
+    // evaluation outside a timer callback schedule at level 0.
+    private int? activeTimerNesting;
 
     public JsTaskScheduler(TimeProvider? clock = null)
     {
@@ -63,12 +86,21 @@ internal sealed class JsTaskScheduler
 
     public int Schedule(Action callback, TimeSpan delay, TimeSpan? interval = null)
     {
+        var nesting = activeTimerNesting.HasValue ? activeTimerNesting.Value + 1 : 0;
+        if (delay < TimeSpan.Zero) delay = TimeSpan.Zero;
+        if (interval < TimeSpan.Zero) interval = TimeSpan.Zero;
+        if (nesting > MaxUnclampedNesting)
+        {
+            if (delay < NestingClamp) delay = NestingClamp;
+            if (interval < NestingClamp) interval = NestingClamp;
+        }
         var entry = new TimerEntry
         {
             Id = ++nextTimerId,
-            Due = Now + (delay < TimeSpan.Zero ? TimeSpan.Zero : delay),
+            Due = Now + delay,
             Interval = interval,
             Callback = callback,
+            Nesting = nesting,
         };
         timers.Add(entry);
         liveTimers.Add(entry.Id, entry);
@@ -94,7 +126,11 @@ internal sealed class JsTaskScheduler
 
     /// <summary>Promotes due timers, then runs up to maxTasks tasks,
     /// invoking afterTask (the microtask checkpoint) after each. Returns
-    /// how many tasks ran.</summary>
+    /// how many tasks ran. Promotion order is stable in due time, so
+    /// timers due together run in schedule order. A timer callback
+    /// runs with its entry's nesting level active, so timers it
+    /// schedules nest one deeper; an interval re-arms from its
+    /// previous due time (clamped to now) at its own level.</summary>
     public int RunDue(int maxTasks, Action afterTask)
     {
         var now = Now;
@@ -107,13 +143,17 @@ internal sealed class JsTaskScheduler
             }
             else timers.Remove(entry);
             var callback = entry.Callback;
-            SpinLog($"timer {entry.Id} promoted (interval={(entry.Interval is { } iv ? iv.TotalMilliseconds + "ms" : "once")})");
+            var nesting = entry.Nesting;
+            SpinLog($"timer {entry.Id} promoted (interval={(entry.Interval is { } iv ? iv.TotalMilliseconds + "ms" : "once")}, nesting={nesting})");
             tasks.Enqueue(() =>
             {
                 if (entry.Cancelled) return;
                 if (entry.Interval is null) liveTimers.Remove(entry.Id);
+                var outer = activeTimerNesting;
+                activeTimerNesting = nesting;
                 try { callback(); }
                 catch (Exception ex) { Errors.Add(ex.Message); }
+                finally { activeTimerNesting = outer; }
             });
         }
         timers.RemoveAll(t => t.Cancelled);

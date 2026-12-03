@@ -55,6 +55,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr queueMicrotaskFunction;
     private readonly List<IntPtr> hostFunctionObjects = [];
     private readonly Dictionary<int, IntPtr> timerCallbacks = new();
+    private readonly Dictionary<int, IntPtr[]> timerExtraArgs = new();
 
     // Native callback delegates, rooted for the process lifetime: JSC calls
     // through these function pointers whenever script touches a wrapper.
@@ -606,6 +607,7 @@ internal sealed class DomBindings : IDisposable
             "makeXhr" => bindings.MakeXhrObject(ctx),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
             "windowPostMessage" => bindings.PostMessage(ctx, args, out exception),
+            "cloneHostValue" => bindings.CloneHostValue(ctx, args),
             "makeFormData" => bindings.MakeFormDataObject(ctx),
             "makeBlob" => bindings.MakeBlobObject(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
@@ -632,25 +634,61 @@ internal sealed class DomBindings : IDisposable
         };
     }
 
+    // The delay is a WebIDL long (timer initialization steps): the
+    // number converts with ECMAScript ToInt32, so 2**32 wraps to 0
+    // (the type-long WPT cases), and a negative result waits 0 ms.
+    // Extra arguments after the delay are forwarded to the callback
+    // (the arguments.html case); each is protected for the timer's
+    // life beside the callback. A string handler is not evaluated —
+    // script compilation from timers is out of this slice — so a
+    // non-function first argument schedules nothing (handle 0).
+    private static int TimerDelayMs(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2 || JSValueIsUndefined(ctx, args[1])) return 0;
+        var ms = ToInt32(JSValueToNumber(ctx, args[1], out _));
+        return Math.Max(0, ms);
+    }
+
+    private static int ToInt32(double value)
+    {
+        if (double.IsNaN(value) || double.IsInfinity(value) || value == 0) return 0;
+        var truncated = Math.Truncate(value) % 4294967296.0;
+        if (truncated < 0) truncated += 4294967296.0;
+        if (truncated >= 2147483648.0) truncated -= 4294967296.0;
+        return (int)truncated;
+    }
+
     private IntPtr StartTimer(IntPtr ctx, IntPtr[] args, bool interval)
     {
         if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeNumber(ctx, 0);
         var function = args[0];
-        var ms = args.Length > 1 ? JSValueToNumber(ctx, args[1], out _) : 0;
-        if (double.IsNaN(ms) || ms < 0) ms = 0;
+        var ms = TimerDelayMs(ctx, args);
+        var extra = new IntPtr[Math.Max(0, args.Length - 2)];
+        for (var i = 0; i < extra.Length; i++) { extra[i] = args[i + 2]; JSValueProtect(context, extra[i]); }
         JSValueProtect(context, function);
         var id = 0;
         var action = () =>
         {
+            var argv = IntPtr.Zero;
             try
             {
-                JSObjectCallAsFunction(context, function, JSContextGetGlobalObject(context), 0, IntPtr.Zero, out var ex);
+                if (extra.Length > 0)
+                {
+                    argv = Marshal.AllocHGlobal(IntPtr.Size * extra.Length);
+                    for (var i = 0; i < extra.Length; i++) Marshal.WriteIntPtr(argv, i * IntPtr.Size, extra[i]);
+                }
+                JSObjectCallAsFunction(context, function, JSContextGetGlobalObject(context), (nuint)extra.Length, argv, out var ex);
                 if (ex != IntPtr.Zero) scheduler.Errors.Add($"timer {id}: {ToManagedString(context, ex)}");
             }
-            finally { if (!interval) ReleaseTimerCallback(id); }
+            finally
+            {
+                if (argv != IntPtr.Zero) Marshal.FreeHGlobal(argv);
+                if (!interval) ReleaseTimerCallback(id);
+            }
         };
         id = scheduler.Schedule(action, TimeSpan.FromMilliseconds(ms), interval ? TimeSpan.FromMilliseconds(ms) : null);
         timerCallbacks[id] = function;
+        if (extra.Length > 0) timerExtraArgs[id] = extra;
         return JSValueMakeNumber(ctx, id);
     }
 
@@ -668,11 +706,16 @@ internal sealed class DomBindings : IDisposable
     private void ReleaseTimerCallback(int id)
     {
         if (timerCallbacks.Remove(id, out var function)) JSValueUnprotect(context, function);
+        if (timerExtraArgs.Remove(id, out var extra)) foreach (var value in extra) JSValueUnprotect(context, value);
     }
 
     /// <summary>queueMicrotask is a Web API, not ECMAScript: define it on the
     /// platform's own microtask queue — a resolved promise's then — so its
-    /// ordering against promise continuations is the platform's, not ours.</summary>
+    /// ordering against promise continuations is the platform's, not ours.
+    /// The wrapper enforces the Web IDL contract the bare then-call
+    /// cannot: a non-function argument throws a TypeError (then would
+    /// silently ignore it), and the callback runs with no arguments
+    /// (then would pass the fulfillment value).</summary>
     private IntPtr CreateQueueMicrotaskFunction()
     {
         // Diagnostic switch (NCT_QM_NATIVE=1): capture the realm's native
@@ -682,8 +725,8 @@ internal sealed class DomBindings : IDisposable
         // unchanged: the Promise lookup is dynamic, at call time.
         var captureNative = Environment.GetEnvironmentVariable("NCT_QM_NATIVE") == "1";
         var source = JSStringCreateWithUTF8CString(captureNative
-            ? "(function () { var P = Promise; return function (fn) { P.resolve().then(fn); }; })()"
-            : "(function (fn) { Promise.resolve().then(fn); })");
+            ? "(function () { var P = Promise; return function queueMicrotask(fn) { if (typeof fn !== 'function') throw new TypeError('queueMicrotask requires a function.'); P.resolve().then(function () { fn(); }); }; })()"
+            : "(function queueMicrotask(fn) { if (typeof fn !== 'function') throw new TypeError('queueMicrotask requires a function.'); Promise.resolve().then(function () { fn(); }); })");
         try
         {
             var fn = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
@@ -5347,6 +5390,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("self", global);
         SetGlobal("atob", MakeHostFunction("base64.atob"));
         SetGlobal("btoa", MakeHostFunction("base64.btoa"));
+        InstallStructuredClone();
 
         var cryptoClass = CreateClass("NctCrypto", [], []);
         var crypto = JSObjectMake(context, cryptoClass, IntPtr.Zero);
@@ -5634,6 +5678,129 @@ internal sealed class DomBindings : IDisposable
         var result = JSValueMakeString(ctx, jsString);
         JSStringRelease(jsString);
         return result;
+    }
+
+    // ---- structuredClone (webappapis slice) ---------------------------
+    //
+    // The value half lives in script, where typeof/instanceof classify
+    // exactly: primitives pass through; Date, RegExp (source and flags;
+    // lastIndex resets, as the battery requires), ArrayBuffer (slice),
+    // typed arrays and DataView (fresh buffer, same offset/length),
+    // Map/Set (cloned keys and values), plain objects and arrays
+    // (enumerable own string and symbol keys, holes kept), boxed
+    // primitives, and Errors (same constructor, message, name and
+    // cause; custom properties are dropped, as the battery requires)
+    // recurse with a seen-map, so cycles and shared references keep
+    // their identity, and class instances clone as plain objects (the
+    // prototype is dropped, as the battery requires). Anything else
+    // throws a DataCloneError: functions, symbols, promises, WeakMaps,
+    // DOM nodes, and any other host object. The native half answers
+    // one question the script cannot: whether a value is a host
+    // wrapper (non-null JSC private data).
+    // Blobs clone natively (bytes plus type); every other wrapper is
+    // an explicit DataCloneError, never a silent plain-object copy.
+    // Transfer lists are rejected with a DataCloneError: detaching
+    // needs engine support this slice does not have.
+    private void InstallStructuredClone()
+    {
+        SetGlobal("__nctHostClone", MakeHostFunction("cloneHostValue"));
+        SetGlobal("structuredClone", EvaluateFunction(@"(function structuredClone(value) {
+  function dataCloneError(message) {
+    var e = new Error(message);
+    e.name = 'DataCloneError';
+    return e;
+  }
+  var options = arguments.length > 1 ? arguments[1] : undefined;
+  if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('structuredClone options must be an object.');
+  var transfer = (options === undefined || options === null) ? undefined : options.transfer;
+  if (transfer !== undefined && transfer !== null) {
+    if (typeof transfer === 'string' || ((typeof transfer !== 'object' && typeof transfer !== 'function') || typeof transfer.length !== 'number')) throw new TypeError('structuredClone transfer must be a sequence.');
+    if (transfer.length > 0) throw dataCloneError('transfer is not supported in this slice.');
+  }
+  var seen = new Map();
+  function copyOwn(from, to) {
+    var keys = Object.keys(from);
+    for (var i = 0; i < keys.length; i++) to[keys[i]] = clone(from[keys[i]]);
+    if (typeof Object.getOwnPropertySymbols === 'function') {
+      var syms = Object.getOwnPropertySymbols(from);
+      for (var j = 0; j < syms.length; j++) {
+        if (Object.prototype.propertyIsEnumerable.call(from, syms[j])) to[syms[j]] = clone(from[syms[j]]);
+      }
+    }
+  }
+  function clone(v) {
+    if (v === null || v === undefined) return v;
+    var t = typeof v;
+    if (t === 'boolean' || t === 'number' || t === 'string' || t === 'bigint') return v;
+    if (t === 'function' || t === 'symbol') throw dataCloneError('The value cannot be cloned.');
+    var hosted = __nctHostClone(v);
+    if (hosted !== undefined) {
+      if (hosted instanceof Error) throw hosted;
+      return hosted;
+    }
+    if (seen.has(v)) return seen.get(v);
+    var out;
+    if (v instanceof Date) { out = new Date(v.getTime()); seen.set(v, out); return out; }
+    if (v instanceof RegExp) { out = new RegExp(v.source, v.flags); seen.set(v, out); return out; }
+    if (v instanceof ArrayBuffer) {
+      if (v.resizable || v.growable) throw dataCloneError('A resizable ArrayBuffer cannot be cloned in this slice.');
+      out = v.slice(0); seen.set(v, out); return out;
+    }
+    if (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer) throw dataCloneError('A SharedArrayBuffer cannot be cloned in this slice.');
+    if (typeof ArrayBuffer === 'function' && ArrayBuffer.isView(v)) {
+      var buf = clone(v.buffer);
+      if (v instanceof DataView) out = new DataView(buf, v.byteOffset, v.byteLength);
+      else out = new v.constructor(buf, v.byteOffset, v.length);
+      seen.set(v, out); return out;
+    }
+    if (v instanceof Map) { out = new Map(); seen.set(v, out); v.forEach(function (val, key) { out.set(clone(key), clone(val)); }); return out; }
+    if (v instanceof Set) { out = new Set(); seen.set(v, out); v.forEach(function (val) { out.add(clone(val)); }); return out; }
+    if (Array.isArray(v)) { out = new Array(v.length); seen.set(v, out); copyOwn(v, out); return out; }
+    if (t === 'object') {
+      var proto = Object.getPrototypeOf(v);
+      if (proto === Object.prototype || proto === null) {
+        out = (proto === null) ? Object.create(null) : {};
+        seen.set(v, out); copyOwn(v, out); return out;
+      }
+      if (v instanceof Boolean || v instanceof Number || v instanceof String || v instanceof BigInt) {
+        out = Object(v.valueOf()); seen.set(v, out); return out;
+      }
+      if (v instanceof Error) {
+        var message = ('message' in v) ? v.message : '';
+        try { out = new v.constructor(message); }
+        catch (ignored) { out = new Error(message); }
+        if (out.name !== v.name) { try { out.name = v.name; } catch (ignoredName) {} }
+        if (v.cause !== undefined) { try { out.cause = clone(v.cause); } catch (ignoredCause) {} }
+        seen.set(v, out); return out;
+      }
+      if (typeof Promise === 'function' && v instanceof Promise) throw dataCloneError('A Promise cannot be cloned.');
+      if (typeof WeakMap === 'function' && v instanceof WeakMap) throw dataCloneError('A WeakMap cannot be cloned.');
+      if (typeof WeakSet === 'function' && v instanceof WeakSet) throw dataCloneError('A WeakSet cannot be cloned.');
+      if (typeof WeakRef === 'function' && v instanceof WeakRef) throw dataCloneError('A WeakRef cannot be cloned.');
+      if (typeof FinalizationRegistry === 'function' && v instanceof FinalizationRegistry) throw dataCloneError('A FinalizationRegistry cannot be cloned.');
+      // An ordinary object with a custom prototype (a class instance):
+      // the prototype is dropped and the own properties are cloned
+      // into a plain object, as the battery requires. Host wrappers
+      // never reach here — __nctHostClone above already rejected them.
+      out = {}; seen.set(v, out); copyOwn(v, out); return out;
+    }
+    throw dataCloneError('The value cannot be cloned in this slice.');
+  }
+  return clone(value);
+})"));
+    }
+
+    private IntPtr CloneHostValue(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSValueIsObject(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var priv = JSObjectGetPrivate(args[0]);
+        if (priv == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        object? target;
+        try { target = GCHandle.FromIntPtr(priv).Target; }
+        catch (Exception) { return JSValueMakeUndefined(ctx); }
+        if (target is BlobHolder holder)
+            return MakeBlobJsObject((byte[])holder.State.Data.Clone(), holder.State.Type);
+        return MakeNamedError("DataCloneError", "The value cannot be cloned in this slice.");
     }
 
     private void PerformanceAdd(string name, string entryType, double startTime, double duration)
