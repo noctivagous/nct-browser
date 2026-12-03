@@ -5732,6 +5732,56 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("101: skipped (no Lexbor/JSC)");
 
+// ---- 102. Snapshot paint prototype (scrolling programme, Report 2):
+// with the engine gate held by a long evaluation on another thread, a
+// gated paint blocks (the baseline), while a snapshot paint renders
+// the last committed state immediately and identically; after the
+// gate releases, the gated paint recovers with the same pixels.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var snapView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await snapView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style><div style=\"background:#336699;width:300px;height:120px\"></div><p>snapshot probe</p>"));
+    await snapView.RunScriptsAsync();
+    snapView.Relayout(800, 600);
+    SkiaSharp.SKColor PixelAt(BrowserPageView v)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 200));
+        v.Paint(surface.Canvas, 800);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(20, 20);
+    }
+    var gatedPixel = PixelAt(snapView);
+    Check(Math.Abs(gatedPixel.Red - 0x33) <= 10 && Math.Abs(gatedPixel.Green - 0x66) <= 10 && Math.Abs(gatedPixel.Blue - 0x99) <= 10,
+        "102: the gated paint renders the probe div");
+    var hold = Task.Run(() => snapView.Evaluate("var __e = Date.now() + 2500; var __x = 0; while (Date.now() < __e) { __x += Math.sqrt(__x + 1); } __x"));
+    await Task.Delay(400);
+    BrowserPageView.SnapshotPaintEnabled = false;
+    var blockedPaint = Task.Run(() => PixelAt(snapView));
+    Check(!blockedPaint.Wait(TimeSpan.FromMilliseconds(700)),
+        "102: with the gate held, the gated paint blocks (the baseline the prototype removes)");
+    BrowserPageView.SnapshotPaintEnabled = true;
+    var snapWatch = System.Diagnostics.Stopwatch.StartNew();
+    var snapPixel = PixelAt(snapView);
+    Check(snapWatch.ElapsedMilliseconds < 700 && snapPixel == gatedPixel,
+        "102: the snapshot paint renders the committed state promptly, without the gate, with identical pixels");
+    BrowserPageView.SnapshotPaintEnabled = false;
+    await hold;
+    Check(blockedPaint.Result == gatedPixel,
+        "102: the blocked gated paint recovers with the same pixels once the gate releases");
+    Console.WriteLine("Browser snapshot-paint checks passed");
+}
+else Console.WriteLine("102: skipped (no Lexbor/JSC)");
+
+// ---- 103. (Removed 2026-12-03) The cascade subproblem memo was
+// prototyped in this section and in the layout engine; the measured
+// evidence showed no benefit (full-pass match cost rose; drag-layout
+// match was unchanged), so per the advisor's disposition it was
+// removed rather than landed. Evidence: tasks-lists/
+// scrolling-and-paint-performance.md, Report 2 completion record.
+// Section number retired, not reused.
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
