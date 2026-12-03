@@ -1552,3 +1552,387 @@ settle regression.
   presentation timing beyond the WS2 visual endpoint
   (PresentMon absent from the rig).
 - The spin incident: unresolved, unreproduced in this pass.
+
+---
+
+## Report 5 (2026-12-03, advisor ruling on Report 4 executed)
+
+Worktree `C:\dev\nct-integration` at `aca67b3` (origin/main).
+No commits/pushes in this pass — the parent lands. All benches
+under sb-own.ps1 discipline; every bench cell records the same
+binary: App exe SHA-256
+`E0B21C4E60A5DFFCB82425965610AC02D967B0E8177A1305C0974D6F9355D9BB`,
+JavaScriptCore.dll SHA-256
+`55FE02DF8BF69782B795FD80C23B105859025FCEBD650D9FD31B76A57584CF41`
+(custom JSC, the B-era build). Gates: **Checks 1425 ok / 0
+failed** (was 1389; +36: section 107 owner gate x11, section 108
+index x9, section 109 hsl + horizontal x16), **ParityChecks
+exit 0**, App build exit 0.
+
+Integration note (landing, 2026-12-03): the stack above was
+rebased onto `dddda87` (browser main had advanced one
+.gitignore commit past `aca67b3` during the pass). On the
+engine side, Report 5's hsl() commit (`2ae07ae`) was DROPPED
+at integration, on the user's decision: Tier-3 slice A had
+independently implemented CSS Color 4/5 in the same shared
+`CssColor` code (engine `32180c6` — hsl/hsla in both
+syntaxes, modern rgb(), lab/lch, oklab/oklch, color-mix,
+#rgba), a superset of the WS4 fix, and it is the
+implementation that shipped. `ScrollableOverflow`
+(`5577e20`) was cherry-picked onto the Tier-3 engine base
+(`028a8b1`, incl. slice B shadow roots), giving engine
+`337ad84`, pushed to nct-layout-engine main; the pointer
+bump in this stack names `337ad84`. The WS4 section below
+records Report 5's diagnosis (which stands — the failing
+layer was the shared parser) and its own fix, which did NOT
+land; section 109's hsl checks were re-gated against slice
+A's parser on the integrated tree and all pass, including
+the pixel-verified paints. Integrated-tree gates (explicit
+worktree paths): App build exit 0, **Checks 1425 ok / 0
+failed** (section 107 x11, section 108 x9, section 109 x15
+ok lines + its summary line), **ParityChecks exit 0**.
+
+### WS1 (P0) — document-execution owner prototype: BUILT, first gate PASSED
+
+Implementation, behind `NCT_OWNER_PUMP=1`, default OFF
+(`BrowserPageView.OwnerPumpEnabled`, in-process toggleable like
+the snapshot flag):
+
+- `JsTaskScheduler` gains the one query the Report-4 proposal
+  named — `NextDueIn` (time until the next timer is due; zero
+  when a task is queued or a timer is already due; null when
+  empty) — and an `OnWorkAdded` signal raised by `Post` and
+  `Schedule`. Producers signal; nothing polls.
+- `JavaScriptCoreEngine` gains the ownership contract:
+  `EnableOwnerMode`, `TryClaimOwnership` / `ReleaseOwnership`
+  (atomic under the engine gate), `RunTasksOwned` (throws from a
+  non-owner thread — a programming error), thread-attributed run
+  counters (`TasksRunByOwner` / `TasksRunOffOwner`), and refusal
+  semantics on the ordinary pumps: in settled owner mode,
+  `RunTasks` / `TryRunTasks` from any non-owner thread return
+  0/false and log the refusal — they cannot execute a callback
+  at all, which is what makes exactly-once structural rather
+  than racy. Host APIs are deliberately unchanged: `QueueTask`
+  only posts (and signals), `Evaluate` stays a host-initiated
+  synchronous evaluation serialized by the same gate.
+- `JsExecutionOwner` (new, Core): one dedicated thread per
+  PageContext. Phase 1 waits for the transfer without claiming —
+  navigation-time processing (script stage, module settle loop)
+  owns execution exactly as today. `TransferToSettled()` is
+  called by both pipeline paths (`LoadAsync`, `LoadBytesAsync`)
+  immediately after `RunScriptsAsync` completes; the owner then
+  claims and is sole executor. Work queued before the transfer
+  stays queued in the scheduler: no overlap, no gap. The settled
+  loop is event-driven — it sleeps on an AutoResetEvent signalled
+  by every post/schedule, with a timeout of `NextDueIn`; there
+  is no polling interval. `PageContext.Dispose` stops the owner
+  before teardown; teardown disposes it; the engine's own
+  `Dispose` clears whatever remains queued, so retired-document
+  work can never execute against new state.
+- Pump routing: in owner mode `PumpScriptTasks` /
+  `PumpScriptTasksNonBlocking` only signal the owner and return
+  0 executed (the view-level image-discovery tail still runs on
+  the caller — that is view work, not page work). The owner is
+  created in `EnsureEngine` for the published context, so it
+  exists from the engine's first use.
+- Shared-VM verification (asked for by the ruling): related
+  contexts do NOT share a VM or event loop. Each
+  `JavaScriptCoreEngine` constructs its own JSContextGroup;
+  `ChildFrame` carries no engine — child frames are laid out
+  inside the parent's Relayout and have no separate script
+  execution in this codebase. One PageContext = one engine =
+  one event loop = one owner is the actual sharing boundary.
+
+First acceptance gate (Checks section 107, all passing, before
+any responsiveness measurement):
+
+- (a) An idle settled page's timer executes with no pump,
+  paint or navigation from the test thread — owner alone.
+- (b) A posted host task wakes the owner and executes ON the
+  owner thread (attributed by thread id and the owner thread's
+  name, `nct-document-owner` — see the harness note below).
+- (c) Exactly-once / exclusivity: after the claim,
+  `TasksRunOffOwner` never moves; competing `RunTasks` returns
+  0 and `TryRunTasks` returns false. Before the transfer,
+  navigation-time pumps execute as today (the transfer's
+  no-gap half, also checked).
+- (d) Nested timers preserve ordering; (e) a Promise reaction
+  scheduled inside a timer callback runs at the checkpoint,
+  before the nested timer (`t1,p,t2`).
+- (f) View level: a timer set during navigation completion
+  fires under its one owner with no shell pump at all.
+- (g) Engine half: after `Stop()`, a due retired timer never
+  executes. View half: navigation while the owner is inside a
+  2,500 ms busy callback completes without deadlock (2,095 ms —
+  it waits out the callback through disposal, the pre-existing
+  gate bound), and the new page's owner is live afterwards.
+- (h) Idle CPU: with the next timer 60 s out, the owner loop
+  performs **0 iterations in 1,200 ms**. No polling regression
+  by construction and by measurement.
+
+Harness note (a measurement lesson, recorded like the others):
+the first 107b draft asserted the host task ran on a thread
+"not the caller's" — it failed while the diagnostics showed
+the task DID run on the owner. In this harness the test's own
+async continuations migrate across threadpool threads, so
+caller-inequality is not a stable predicate; attribution is by
+the owner's identity (id + thread name). The mechanism was
+right; the assertion was wrong; the diagnostics distinguished
+the two.
+
+Deadlock audit — synchronous UI<->document dependencies, with
+the prototype's behaviour in each case:
+
+1. `BrowserPageView.Evaluate` (host/debug/tests): blocks the
+   caller on the gate until the owner's current batch ends.
+   Bounded by the longest callback — the same bound the
+   baseline pump always had. The owner never waits on the
+   caller, so no cycle.
+2. Gated `Paint` / `Relayout`: the UI blocks on the gate while
+   the owner executes. This is the owner-only matrix cell's
+   paint starvation (below): not a deadlock (the batch ends),
+   but an 8 s paint wait. The snapshot path removes it — the
+   two prototypes compose, neither replaces the other.
+3. Event dispatch (`DispatchClick`, pointer handlers): page
+   event handlers still execute synchronously on the UI thread
+   under the gate. Input dispatch was explicitly outside the
+   Report-4 smallest prototype, so this is unchanged — a long
+   event handler still freezes the UI, and it is the named
+   boundary of this prototype, not a hidden one. Handlers have
+   no API to wait on the owner, so no cycle arises.
+4. `QueueTask` posters (fetch completion, history traversal,
+   layout-observer ungated fallback): block only to POST (gate
+   acquisition), never to execute; the ungated fallback blocks
+   a threadpool thread, not the UI. Execution lands on the
+   owner. No cycle.
+5. Owner -> view bridges (LayoutBridge geometry reads,
+   ControlBridge, PageNetworkBridge): the owner thread calls
+   view code that takes the engine gate re-entrantly (it
+   already holds it) and thread-agnostic view locks; no owner
+   path marshals to or waits on the UI thread. PagePublished /
+   ContentChanged are raised with BeginInvoke semantics by the
+   shell. No UI-affine operation is needed by the owner, so the
+   ruling's named deadlock shape (owner waits on UI while UI
+   waits on owner) has no instance in this codebase today.
+6. Disposal: `PageContext.Dispose` stops the owner (join
+   bounded at 2 s) before engine teardown; a longer callback is
+   then waited out by the engine's own gate in `Dispose` — the
+   pre-existing bound, exercised by gate (g).
+
+Four-configuration matrix (sb-gate2, CPU anchor, gestures at
++300/+2,800/+5,300 ms into the busy window; busy = 8,000 ms
+callback; thread ids: UI = tid 2 in every run, owner = tid 12;
+paint evidence = `paintSurface enter` lines inside the busy
+window — a paint that enters with a changed scroll offset is
+rendered content moving; UIA percent moved in ALL cells
+including baseline and is, per Report 4, platform ScrollViewer
+state, not rendered content, so it is not used as the pixel
+column):
+
+| fixture | config | busy executes on | paints inside busy window | recovery (control gestures) |
+|---|---|---|---|---|
+| gate-timer | baseline | UI tid 2, `RunTasks hold=8006ms` | 0 | 25 / 15 ms |
+| gate-timer | snapshot only | UI tid 2, `TryRunTasks hold=8005ms` | 1 (the entering paint, blocked) | 22 / 32 ms |
+| gate-timer | owner only | owner tid 12, 8,022 ms owner batch | 0 (gated paint waits out the gate) | 23 / 19 ms |
+| gate-timer | both | owner tid 12, 8,022 ms | **43** | 25 / 30 ms |
+| gate-fetch | baseline | UI tid 2, hold 8,013 ms | 0 | recovered |
+| gate-fetch | owner only | owner tid 12, 8,020 ms | 0 | recovered |
+| gate-fetch | both | owner tid 12, 8,018 ms | **42** | recovered |
+| gate-mutate | baseline | UI tid 2, hold 8,008 ms | 0 | recovered |
+| gate-mutate | owner only | owner tid 12, 8,015 ms | 0 | recovered |
+| gate-module | all four | **busy never executed in ANY configuration** | n/a | n/a |
+
+Reading of the matrix, plainly:
+
+- Execution ownership works as designed on the timer, fetch
+  and mutation mechanisms: the busy callback (including the
+  fetch/mutation promise continuations) runs on the owner
+  thread, the UI thread never holds it, ordering and recovery
+  are normal in every cell.
+- Owner alone does NOT restore rendering during a long
+  callback: the gated paint path waits on the same gate the
+  owner holds for its batch. Snapshot alone does NOT help
+  either (Report 4's result, replicated on the timer fixture):
+  execution is still on the UI thread, so there is no thread
+  free to paint. **Only the composition (owner + snapshot)
+  keeps rendered content moving through a long callback** —
+  42–43 paints inside the window against 0–1 in every other
+  cell. The two prototypes are complements, not alternatives.
+- gate-module is a finding, not a matrix gap: the fixture's
+  post-settle dynamic `import()` never visibly engaged in ANY
+  configuration, baseline included — no module fetch or
+  evaluation lines in any slice, CPU ~1.2–1.9 s in every cell.
+  Post-settle dynamic-import evaluation has no driver outside
+  the navigation-time settle loop (a pre-existing gap the
+  Report-4 inventory's boundary predicts). It is
+  configuration-independent, not an owner regression, and is
+  carried to the still-open list.
+
+### WS2 (P1) — spatial fragment index prototype: BUILT, targets met
+
+`FragmentBandIndex` (new, Rendering): an immutable vertical
+band index (256 px bands) built alongside the committed layout
+capture in `RelayoutCore`, same generation, lifetime following
+the layout; gated by `NCT_FRAG_INDEX=1` (default OFF) and to
+layouts of >= 1,000 fragments (`FragmentIndexMinFragments`).
+Bounds replicate the painter's cull test statement for
+statement (border box, composed transform mapping, text glyph
+growth, shadow-carrying fragments never culled — they and
+fragments spanning > 64 bands go to an always-candidate set,
+which bounds worst-case duplication). Candidates return in
+original paint order, deduplicated; the painter's own cull
+still runs per candidate, so the index is a conservative
+pre-filter that can only over-include. Construction is a
+single O(N) pass (the Report-3 anti-pattern — per-layout
+quadratic preparation — is the explicit contrast: index build
+is 12 ms against a 1,672 ms layout of the same document).
+`FragmentPainter.Paint` takes the index as an optional
+parameter; `PaintCore` passes it only when the painted layout
+IS the committed layout (reference equality), which covers the
+snapshot path with the same code.
+
+Acceptance (Checks section 108, heavy fixture, 52,002
+fragments):
+
+- Fragments visited per paint: **466 candidates for a viewport
+  band, of 52,002 — a 99.1% reduction** (target >= 90%).
+- Exclusive paint duration, same band, median of 5: **2 ms
+  indexed vs 17 ms traversal**.
+- Index construction: **12 ms** (0.7% of the 1,672 ms layout).
+- Memory: 55,862 band entries for 52,002 fragments (1.07x;
+  always-set = 2 on this fixture). Worst case is bounded by
+  construction at 64 entries per fragment plus the always set.
+- Pixel equality vs the traversal painter: **identical at
+  three bands (y = 0 / 20,000 / 60,000), full-bitmap compare**.
+- Hit testing: untouched by design (it reads the layout
+  directly, not the painter's candidate set); section 109's
+  hit-test checks pass on the same build.
+- Navigation settle / settled scrolling: the index is built
+  only under its flag (default OFF — production path
+  bit-identical when off) and, when on, adds the measured
+  12 ms per heavy layout; no settle or Slashdot measurement
+  moved in this pass (not re-benched: the flag-off path is
+  unchanged code, and the flag-on cost is the bounded build).
+
+Verdict: the index beats the traversal honestly on every
+acceptance measure. No retention machinery was built, per the
+ruling — that decision now has its evidence.
+
+### WS3 (P1) — horizontal scrolling slice: BUILT, verified live
+
+The advisor's three bounds are kept separate in code:
+
+- Layout bounds: per-fragment BorderBox/ContentBox (unchanged).
+- **Scrollable overflow**: `LayoutResult.ScrollableOverflow`
+  (new, engine): the union of every fragment's border box with
+  the root box, computed in one O(N) pass at the single
+  LayoutResult construction point. Border boxes only — ink
+  overflow (shadows, outlines, glyph overhang) exists in no
+  fragment and cannot enlarge the scroll range through this
+  rect.
+- Visual/ink overflow: the painter's cull bounds (unchanged,
+  and the WS2 index's bounds), a paint-time concern only.
+
+Shell: layout width stays the CSS viewport width (nothing in
+layout changed shape); `MainPage` mirrors the vertical pattern
+— `SurfaceHost.WidthRequest` now carries the scrollable
+width, `ApplySurfaceWidth` mirrors `ApplySurfaceHeight`, the
+surface sticks horizontally via `Surface.TranslationX =
+ScrollX`, `OnPaintSurface` translates the canvas by
+`-scrollXPx` and builds the visible rect with the X range,
+pointer/tap handlers add `ScrollX`, and the conditional
+scrollbar rule now reads the overflow rect (fragment-scan
+fallback retained for pre-field layouts).
+
+Verification:
+
+- Checks section 109: overflow width 2,408 on an 800 px
+  viewport wide page; hit test finds the wide link at its
+  document position; the link is absent from the unscrolled
+  band and paints at the shifted position after a 1,600 px
+  horizontal scroll (pixel-verified); a 700 px box with a
+  300 px-offset box-shadow on an 800 px viewport yields
+  overflow width 800 — **ink overflow does not enlarge the
+  scroll range**.
+- Live shell (bench app, wide.html, sb-own discipline):
+  `scrollbar visibility Default/Default -> Never/Always
+  contentH=160 contentW=2440 viewport=1084x684` — vertical bar
+  correctly absent, horizontal bar present exactly when its
+  range is nonzero; `host width -1 -> 2440 dips
+  reason=content`; a UIA `SetScrollPercent(60, -1)` produced
+  `scrolled y=0.0 x=813.6` — 60% of the 1,356 px range,
+  applied end-to-end through the shell. Narrow pages log a
+  single host-width transition to the viewport width (no
+  oscillation between axes observed in any run this pass).
+- Full Checks + ParityChecks green (above).
+
+### WS4 (P2) — hsl() correctness: DIAGNOSED, FIXED in the shared parser
+
+Diagnosis, with evidence: the failing layer is CSS parsing,
+in the shared implementation — not cascade, not conversion,
+not paint translation. `CssColor.Parse`
+(`external/nct-layout-engine/csharp/Nct.Layout/Browser/CssValues.cs`)
+handled hex, comma-form rgb()/rgba() and a named set, and had
+NO hsl/hsla branch: an hsl() value fell to the named-colour
+switch and threw `FormatException`; `FragmentPainter`'s colour
+lookup catches that and returns null, so hsl-coloured content
+painted nothing — exactly the Report-4 symptom, in shorthand
+and longhand alike (both go through the same parser).
+
+[Integration: the fix described in this paragraph (engine
+`2ae07ae`) was dropped at landing, superseded by Tier-3
+slice A's broader CSS Color implementation (`32180c6`) —
+see the integration note at the head of this report. The
+diagnosis above stands; section 109 was re-gated green
+against slice A's parser.]
+
+Fix, in the shared parser (no paint-specific code): an
+hsl/hsla branch implementing CSS Color 4 — legacy comma form
+and modern space form, slash alpha, alpha as number or
+percentage, saturation/lightness required percentages clamped
+to [0, 100], hue as a number or deg/grad/rad/turn angle
+normalised by wrapping into [0, 360) (negative hues wrap).
+Malformed values throw `FormatException`, consistent with
+every other colour here, so `TryParse` rejects them.
+
+Regression coverage (Checks section 109): legacy comma,
+modern space, legacy + modern alpha, hue wrap past 360 and
+below 0, turn units, invalid values rejected (missing %,
+non-numeric hue), and pixel verification through the full
+pipeline — legacy and modern backgrounds paint their exact
+colours, and an hsl() foreground renders red glyphs. The
+marked rig fixtures (ct-hsl*.html) exercise the same two
+syntaxes through the live shell path; the in-process pixel
+checks above are the gate.
+
+### Still open after Report 5
+
+- Owner prototype is a prototype: default OFF, and input
+  dispatch (event handlers on the UI thread) is outside it by
+  design. Whether it becomes the production path — and whether
+  the shell pump retires — is the advisor's / user's call on
+  this evidence. Snapshot likewise remains default OFF; the
+  matrix shows the two compose, which changes the readiness
+  question from "either" to "both, in which order".
+- Post-settle dynamic `import()` has no evaluation driver
+  outside the navigation-time settle loop (gate-module
+  finding, all configurations). Newly visible, pre-existing;
+  not scoped by any current workstream.
+- Individual layout-cost profiling (exclusive geometry /
+  cascade) was not reached in this pass; the memo and
+  latest-wins stay closed. Per-layout cost remains the
+  binding resize cost.
+- WS2 follow-ons by the ruling's order: retained raster
+  caching may now be reassessed against the index numbers;
+  the index is vertical-only (interface two-dimensional —
+  horizontal banding slots into the same shape, and WS3's
+  overflow rect gives it the horizontal extent).
+- Carried, unchanged: the user's thumb-drag hand test; 150%
+  scale / presentation timing (PresentMon still absent); the
+  spin incident (no recurrence observed in this pass's ~15
+  bench launches; still unresolved, not fixed).
+- The Tier 3 animations merge proceeded in parallel on
+  integration/next in its own checkout; this pass touched
+  none of its files, and Checks section numbers 107–109 here
+  will need the same renumbering care at landing time that
+  the Report-4 record describes for the slice's own sections.
