@@ -3766,6 +3766,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.CommittedLegendGaps = SnapshotPaintEnabled
                 ? FragmentPainter.ComputeLegendGaps(context.Layout, document)
                 : null;
+            // Band index (Report 5, WS2): built with the committed
+            // capture, gated to where traversal costs more than the
+            // index (below the threshold the O(N) walk is already
+            // cheap) and to the prototype flag. Construction is one
+            // O(N) pass; its measured cost is logged per layout.
+            if (FragmentIndexEnabled && context.Layout.Fragments.Count >= FragmentIndexMinFragments)
+            {
+                var indexWatch = System.Diagnostics.Stopwatch.StartNew();
+                context.CommittedFragmentIndex = FragmentBandIndex.Build(context.Layout, context.Styles!, context.CommittedTransforms, ShadowNodesFor(context, context.Layout));
+                indexWatch.Stop();
+                BrowserDebugLog.Log("painttrace", $"band-index gen={context.Generation} buildMs={indexWatch.ElapsedMilliseconds} fragments={context.Layout.Fragments.Count} entries={context.CommittedFragmentIndex.IndexedEntries} always={context.CommittedFragmentIndex.AlwaysCount} bands={context.CommittedFragmentIndex.BandCount}");
+            }
+            else context.CommittedFragmentIndex = null;
         }
         LastViewportWidth = viewportWidth;
         LastViewportHeight = viewportHeight;
@@ -4443,6 +4456,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// the Checks harness can toggle it in-process.</summary>
     public static bool OwnerPumpEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_PUMP") == "1";
 
+    /// <summary>Spatial fragment index prototype (scrolling
+    /// programme, Report 5, WS2): when enabled, each committed
+    /// layout of at least FragmentIndexMinFragments fragments gets a
+    /// band index that paints pre-filter through. Enabled by
+    /// NCT_FRAG_INDEX=1. Public so the Checks harness can toggle it
+    /// in-process.</summary>
+    public static bool FragmentIndexEnabled = Environment.GetEnvironmentVariable("NCT_FRAG_INDEX") == "1";
+
+    /// <summary>Below this fragment count the traversal is already
+    /// cheap and the index does not pay for its construction.</summary>
+    public const int FragmentIndexMinFragments = 1000;
+
     /// <summary>The navigation -&gt; settled ownership transfer: called
     /// by the pipeline when a navigation's script stage completes.
     /// No-op when owner mode is off or the page never created an
@@ -4585,7 +4610,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 FragmentPainter.Paint(canvas, laidOut, styles, images: ImageLookupFor(context), background: snapshot?.Background ?? PageBackground(), svgRoots: snapshot is null ? context.SvgRoots : null, document: snapshot is null ? context.Document : null, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, snapshot), popup: snapshot is null ? PopupPaintOf(context) : null,
                     selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
                     cullRect: visibleRect, shadowNodes: snapshot is null ? ShadowNodesFor(context, laidOut) : null,
-                    composedTransforms: snapshot?.Transforms ?? context.CommittedTransforms, legendGaps: snapshot?.LegendGaps);
+                    composedTransforms: snapshot?.Transforms ?? context.CommittedTransforms, legendGaps: snapshot?.LegendGaps,
+                    bandIndex: ReferenceEquals(laidOut, context.CommittedLayout) ? context.CommittedFragmentIndex : null);
                 WheelTrace.Log("paintcore fragments painted");
                 if (PaintTrace.Enabled)
                     BrowserDebugLog.Log("painttrace", $"gen={context.Generation} snapshot={snapshot is not null} visited={PaintTrace.Visited} drawn={PaintTrace.Drawn} culled={PaintTrace.Culled} textFrag={PaintTrace.TextFragments} segments={PaintTrace.Segments} glyphs={PaintTrace.Glyphs} textMs={PaintTrace.TextMs} shapeMs={PaintTrace.ShapeMs} drawMs={PaintTrace.DrawMs} composeMs={PaintTrace.ComposeMs} composeEntries={PaintTrace.ComposeEntries} composeAlloc={PaintTrace.ComposeAllocBytes} images={PaintTrace.Images} controls={PaintTrace.Controls}");

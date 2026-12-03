@@ -64,6 +64,13 @@ public static class FragmentPainter
         return raw is not null && raw.Trim().Length > 0 && !raw.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>The per-fragment shadow probe the cull path uses when
+    /// the caller did not supply a shadow-node set — shared with the
+    /// band index so index bounds and cull bounds cannot drift
+    /// (scrolling programme, Report 5, WS2).</summary>
+    internal static bool FragmentHasBoxShadow(Fragment fragment, IReadOnlyDictionary<string, ComputedStyle> styles) =>
+        HasBoxShadow(fragment.SourceNodeId is { } probeId && styles.TryGetValue(probeId, out var probeStyle) ? probeStyle : null);
+
     /// <summary>Paints the fragments onto any canvas (a live view surface, or a
     /// bitmap for export). The caller owns clearing and scaling.</summary>
     /// <param name="images">Optional decoded-image lookup by source node id; a
@@ -71,7 +78,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -102,7 +109,21 @@ public static class FragmentPainter
         if (PaintTrace.Enabled) PaintTrace.ComposeEntries = transforms?.Count ?? 0;
         if (transforms is { Count: 0 }) transforms = null;
 
-        foreach (var fragment in layout.Fragments)
+        // Band-index pre-filter (Report 5, WS2): when the caller
+        // supplies the committed generation's index and a cull rect,
+        // iterate only its candidates (in paint order) instead of
+        // the whole document. The per-fragment cull test below still
+        // runs unchanged, so the index can only over-include.
+        IReadOnlyList<Fragment> paintOrder = layout.Fragments;
+        if (bandIndex is not null && cullRect is { } indexCull)
+        {
+            var candidateIndices = bandIndex.Candidates(indexCull);
+            var selected = new List<Fragment>(candidateIndices.Count);
+            foreach (var ci in candidateIndices) selected.Add(layout.Fragments[ci]);
+            paintOrder = selected;
+        }
+
+        foreach (var fragment in paintOrder)
         {
             if (PaintTrace.Enabled) PaintTrace.Visited++;
             var rect = fragment.BorderBox;

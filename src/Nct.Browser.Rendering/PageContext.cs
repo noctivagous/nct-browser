@@ -279,6 +279,12 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     internal SKColor CommittedBackground { get; set; }
     internal IReadOnlyDictionary<string, Nct.Layout.Rect>? CommittedLegendGaps { get; set; }
 
+    /// <summary>The band index over the committed layout (scrolling
+    /// programme Report 5, WS2): built in the same capture as the
+    /// other committed derivations, belongs to the committed
+    /// generation, and is replaced with it.</summary>
+    internal FragmentBandIndex? CommittedFragmentIndex { get; set; }
+
     // ---- Gate-free paint leases ----
     // A snapshot paint holds no engine gate, so Publish() can dispose
     // this context underneath it. A lease defers the resource teardown
