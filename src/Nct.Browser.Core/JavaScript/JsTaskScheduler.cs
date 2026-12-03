@@ -82,7 +82,43 @@ internal sealed class JsTaskScheduler
 
     public int PendingCount => tasks.Count + timers.Count(t => !t.Cancelled);
 
-    public void Post(Action task) => tasks.Enqueue(task);
+    /// <summary>Raised whenever new work arrives (a posted task or a
+    /// scheduled timer). The document-execution owner (scrolling
+    /// programme Report 5, WS1) waits on this instead of polling:
+    /// producers signal, the owner wakes. Invoked under the engine
+    /// gate, so the hook must only signal, never run work.</summary>
+    public Action? OnWorkAdded { get; set; }
+
+    /// <summary>True when posted tasks are waiting to run.</summary>
+    public bool HasQueuedTasks => tasks.Count > 0;
+
+    /// <summary>Time until the next live timer is due, or null when
+    /// no timer is pending. A queued task or an already-due timer
+    /// reports zero — the owner's wait can end immediately. This is
+    /// the one scheduler query the owner loop needs: it sleeps until
+    /// the earlier of the next signal and the next due time.</summary>
+    public TimeSpan? NextDueIn
+    {
+        get
+        {
+            if (tasks.Count > 0) return TimeSpan.Zero;
+            TimeSpan? best = null;
+            foreach (var entry in timers)
+            {
+                if (entry.Cancelled) continue;
+                var dueIn = entry.Due - Now;
+                if (best is null || dueIn < best) best = dueIn;
+            }
+            if (best is null) return null;
+            return best < TimeSpan.Zero ? TimeSpan.Zero : best;
+        }
+    }
+
+    public void Post(Action task)
+    {
+        tasks.Enqueue(task);
+        OnWorkAdded?.Invoke();
+    }
 
     public int Schedule(Action callback, TimeSpan delay, TimeSpan? interval = null)
     {
@@ -104,6 +140,7 @@ internal sealed class JsTaskScheduler
         };
         timers.Add(entry);
         liveTimers.Add(entry.Id, entry);
+        OnWorkAdded?.Invoke();
         return entry.Id;
     }
 

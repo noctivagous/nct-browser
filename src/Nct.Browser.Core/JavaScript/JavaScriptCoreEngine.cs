@@ -565,6 +565,11 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     public bool TryRunTasks(int maxTasks, out int ran)
     {
         ran = 0;
+        if (OwnerRefusesExecution())
+        {
+            if (WheelTrace.Enabled) WheelTrace.Log("engine TryRunTasks refused: settled owner mode, caller is not the owner");
+            return false;
+        }
         if (!System.Threading.Monitor.TryEnter(gate, 0))
         {
             // Report 4: a skipped pump is itself trace evidence —
@@ -581,6 +586,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             if (disposed) return false;
             var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            RecordTaskRun(ran);
             if (WheelTrace.Enabled) WheelTrace.Log($"engine TryRunTasks wait=0ms hold={holdWatch!.ElapsedMilliseconds}ms ran={ran}");
             return true;
         }
@@ -593,10 +599,126 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         lock (gate)
         {
             if (disposed) return 0;
+            if (OwnerRefusesExecution())
+            {
+                if (WheelTrace.Enabled) WheelTrace.Log("engine RunTasks refused: settled owner mode, caller is not the owner");
+                return 0;
+            }
             var waited = waitWatch?.ElapsedMilliseconds ?? 0;
             var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             var ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            RecordTaskRun(ran);
             if (WheelTrace.Enabled) WheelTrace.Log($"engine RunTasks wait={waited}ms hold={holdWatch!.ElapsedMilliseconds}ms ran={ran}");
+            return ran;
+        }
+    }
+
+    // ---- document-execution ownership (scrolling programme,
+    // Report 5, WS1) ----
+    // When the view enables owner mode for a page (NCT_OWNER_PUMP=1),
+    // a per-context JsExecutionOwner thread becomes the ONLY thread
+    // allowed to run the task queue once it has claimed ownership at
+    // the navigation->settled transfer. Before the claim, navigation-
+    // time processing (the pipeline's script stage and module settle
+    // loop) pumps as today — the claim is the transfer point: atomic
+    // under the gate, so there is no overlap and no gap (work queued
+    // before the claim simply waits in the scheduler for the owner).
+    // After the claim, RunTasks/TryRunTasks from any other thread
+    // refuse (return 0/false) instead of executing page callbacks;
+    // host APIs (Evaluate, QueueTask) are unaffected — QueueTask only
+    // posts and signals, Evaluate is a host-initiated synchronous
+    // evaluation serialized by the same gate, as before.
+    private bool ownerMode;
+    private int ownerThreadId;
+    private long tasksRunByOwner;
+    private long tasksRunOffOwner;
+
+    /// <summary>Arms owner mode. Idempotent; called by the owner
+    /// object when it starts, before any claim.</summary>
+    public void EnableOwnerMode() { lock (gate) ownerMode = true; }
+
+    public bool OwnerModeEnabled { get { lock (gate) return ownerMode; } }
+
+    /// <summary>The managed thread id that claimed settled ownership,
+    /// or 0 while unclaimed (navigation-time processing).</summary>
+    public int OwnerThreadId => System.Threading.Volatile.Read(ref ownerThreadId);
+
+    /// <summary>True once the settled owner has claimed.</summary>
+    public bool OwnershipClaimed => ownerMode && OwnerThreadId != 0;
+
+    /// <summary>Claims settled ownership for the calling thread.
+    /// False when disposed or already claimed by another thread.</summary>
+    public bool TryClaimOwnership()
+    {
+        lock (gate)
+        {
+            if (disposed) return false;
+            var me = Environment.CurrentManagedThreadId;
+            if (ownerThreadId == 0) { ownerThreadId = me; return true; }
+            return ownerThreadId == me;
+        }
+    }
+
+    /// <summary>Releases the calling thread's claim, if it holds it.</summary>
+    public void ReleaseOwnership()
+    {
+        lock (gate)
+        {
+            if (ownerThreadId == Environment.CurrentManagedThreadId) ownerThreadId = 0;
+        }
+    }
+
+    private bool OwnerRefusesExecution() =>
+        ownerMode && ownerThreadId != 0 && ownerThreadId != Environment.CurrentManagedThreadId;
+
+    private void RecordTaskRun(int ran)
+    {
+        if (ran <= 0) return;
+        if (ownerThreadId != 0 && ownerThreadId == Environment.CurrentManagedThreadId)
+            System.Threading.Interlocked.Add(ref tasksRunByOwner, ran);
+        else
+            System.Threading.Interlocked.Add(ref tasksRunOffOwner, ran);
+    }
+
+    /// <summary>Tasks executed by the claimed owner thread since the
+    /// claim (diagnostics / acceptance evidence).</summary>
+    public long TasksRunByOwner => System.Threading.Interlocked.Read(ref tasksRunByOwner);
+
+    /// <summary>Tasks executed by any non-owner thread. In settled
+    /// owner mode this must stay at its pre-claim value — the
+    /// exactly-once / exclusive-ownership evidence.</summary>
+    public long TasksRunOffOwner => System.Threading.Interlocked.Read(ref tasksRunOffOwner);
+
+    /// <summary>The owner's wake-up hook: forwarded to the
+    /// scheduler's work-added signal. Set once by the owner object;
+    /// the hook only signals, never runs work.</summary>
+    public Action? WorkAddedHook
+    {
+        get => scheduler.OnWorkAdded;
+        set => scheduler.OnWorkAdded = value;
+    }
+
+    /// <summary>Time until the next queued task or timer is due
+    /// (zero when work is already due, null when the queue is
+    /// empty) — the owner's event-driven wait interval.</summary>
+    public TimeSpan? NextWorkDueIn()
+    {
+        lock (gate) return disposed ? null : scheduler.NextDueIn;
+    }
+
+    /// <summary>Runs due tasks as the claimed owner. Throws when the
+    /// caller is not the owner thread — a programming error, unlike
+    /// the pump paths which refuse quietly.</summary>
+    public int RunTasksOwned(int maxTasks = 32)
+    {
+        lock (gate)
+        {
+            if (disposed) return 0;
+            if (ownerThreadId == 0 || ownerThreadId != Environment.CurrentManagedThreadId)
+                throw new InvalidOperationException("RunTasksOwned called by a thread that does not hold settled ownership.");
+            var ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            RecordTaskRun(ran);
+            if (WheelTrace.Enabled) WheelTrace.Log($"engine RunTasksOwned ran={ran} thread={Environment.CurrentManagedThreadId}");
             return ran;
         }
     }

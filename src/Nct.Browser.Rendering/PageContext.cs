@@ -249,6 +249,12 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     internal JavaScriptCoreEngine? JsEngine { get; set; }
 
+    /// <summary>The document-execution owner (scrolling programme
+    /// Report 5, WS1): created by the view when owner mode is on,
+    /// once this context's engine exists; stopped at disposal so no
+    /// retired-document work executes after the context dies.</summary>
+    internal JsExecutionOwner? ExecutionOwner { get; set; }
+
     // ---- Layout snapshot ----
 
     internal IReadOnlyDictionary<string, ComputedStyle>? Styles { get; set; }
@@ -337,6 +343,10 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     public void Dispose()
     {
+        // Stop the execution owner first: it must not be mid-batch
+        // against the engine while teardown proceeds, and after this
+        // it accepts no further retired-document work (Report 5 WS1).
+        ExecutionOwner?.Stop();
         bool teardown;
         lock (leaseGate)
         {
@@ -355,6 +365,8 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// deferred until the last gate-free paint lease drains.</summary>
     private void Teardown()
     {
+        ExecutionOwner?.Dispose();
+        ExecutionOwner = null;
         JsEngine?.Dispose();
         JsEngine = null;
         CanvasStore.Dispose();

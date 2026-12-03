@@ -496,6 +496,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
             catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            SettleOwnership(context);
             Stage(context, "scripts");
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
@@ -545,6 +546,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
             catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            SettleOwnership(context);
             Stage(context, "scripts");
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
@@ -2760,6 +2762,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context is null) return 0;
+        // Owner mode (Report 5, WS1): the pump posts/signals, never
+        // executes. The owner thread runs the queue; this call only
+        // wakes it and does the view-level image-discovery tail.
+        if (OwnerPumpEnabled && context.ExecutionOwner is { } owner)
+        {
+            owner.Signal();
+            if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } ownerDoc && ownerDoc.Version != context.ImageDiscoveryVersion)
+                StartImageCollection(context, context.Uri, postScript: true);
+            return 0;
+        }
         var pumpWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         var count = context.JsEngine?.RunTasks(maxTasks) ?? 0;
         if (pumpWatch is not null) WheelTrace.Log($"pump ran {count} task(s) in {pumpWatch.ElapsedMilliseconds}ms");
@@ -2778,6 +2790,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context is null) return 0;
+        if (OwnerPumpEnabled && context.ExecutionOwner is { } ownerSignal)
+        {
+            ownerSignal.Signal();
+            return 0;
+        }
         if (context.JsEngine is not { } engine) return 0;
         if (!engine.TryRunTasks(maxTasks, out var count))
         {
@@ -2802,6 +2819,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             context.JsEngine = new JavaScriptCoreEngine();
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
+        }
+        // Owner prototype (Report 5, WS1): the owner starts with the
+        // engine, in its pre-transfer phase — navigation-time
+        // processing still executes; the claim happens at
+        // SettleOwnership, after the script stage completes.
+        if (OwnerPumpEnabled && context.ExecutionOwner is null && ReferenceEquals(current, context))
+        {
+            context.ExecutionOwner = new JsExecutionOwner(context.JsEngine, () => context.IsDisposed);
+            context.ExecutionOwner.Start();
         }
         context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context);
         return context.JsEngine;
@@ -4409,6 +4435,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// NCT_SNAPSHOT_PAINT=1. Public so the Checks harness can toggle
     /// it in-process.</summary>
     public static bool SnapshotPaintEnabled = Environment.GetEnvironmentVariable("NCT_SNAPSHOT_PAINT") == "1";
+
+    /// <summary>Document-execution owner prototype (scrolling
+    /// programme, Report 5, WS1): when enabled, a per-context owner
+    /// thread executes the settled page's task queue and the shell's
+    /// pump only signals it. Enabled by NCT_OWNER_PUMP=1. Public so
+    /// the Checks harness can toggle it in-process.</summary>
+    public static bool OwnerPumpEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_PUMP") == "1";
+
+    /// <summary>The navigation -&gt; settled ownership transfer: called
+    /// by the pipeline when a navigation's script stage completes.
+    /// No-op when owner mode is off or the page never created an
+    /// engine (a scriptless page has no task queue to own).</summary>
+    private void SettleOwnership(PageContext context)
+    {
+        if (!OwnerPumpEnabled) return;
+        context.ExecutionOwner?.TransferToSettled();
+    }
 
     /// <summary>Control paint info captured during gated paints of the
     /// current context's committed layout; snapshot paints read it

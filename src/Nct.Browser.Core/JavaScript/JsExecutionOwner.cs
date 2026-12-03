@@ -1,0 +1,152 @@
+using Nct.Browser.Core.Debug;
+
+namespace Nct.Browser.Core.JavaScript;
+
+/// <summary>
+/// The document-execution owner (scrolling programme, Report 5, WS1
+/// prototype, behind NCT_OWNER_PUMP=1 at the view level): one
+/// dedicated thread per page context that, after the ownership
+/// transfer, is the only thread executing that page's task queue.
+///
+/// Lifecycle, mirroring the navigation pipeline:
+///   1. Start() — called when the context publishes. The thread
+///      exists but does NOT claim: navigation-time processing (the
+///      pipeline's script stage, including the module settle loop)
+///      still owns execution and pumps as before.
+///   2. TransferToSettled() — called by the pipeline when the script
+///      stage completes. The owner claims the engine (atomically
+///      under the engine gate) and from then on every other pump
+///      refuses. Work queued before the transfer stays queued in
+///      the scheduler, so the transfer has no overlap and no gap.
+///   3. Stop() — called when the context is disposed. The owner
+///      stops accepting work: the signal hook is detached, the loop
+///      exits after its current batch, and the engine's own Dispose
+///      clears whatever remains queued, so retired-document work
+///      can never execute against new state.
+///
+/// The wait is event-driven: the loop sleeps on an AutoResetEvent
+/// that every task post and timer schedule signals (through the
+/// scheduler's OnWorkAdded hook), with a timeout of the scheduler's
+/// next due time. There is no polling interval and no busy spin;
+/// LoopIterations is the observable proof (an idle settled page
+/// costs a handful of iterations, not thousands).
+///
+/// One engine is one VM: a JavaScriptCoreEngine creates its own
+/// JSContextGroup, and child frames run inside their parent's
+/// engine (ChildFrame carries no engine of its own), so one owner
+/// per PageContext matches the actual sharing boundary — related
+/// contexts never share an event loop in this codebase.
+/// </summary>
+public sealed class JsExecutionOwner : IDisposable
+{
+    private readonly JavaScriptCoreEngine engine;
+    private readonly Func<bool> isRetired;
+    private readonly AutoResetEvent signal = new(false);
+    private Thread? thread;
+    private volatile bool transferred;
+    private volatile bool stopped;
+    private long loopIterations;
+
+    public JsExecutionOwner(JavaScriptCoreEngine engine, Func<bool> isRetired)
+    {
+        this.engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        this.isRetired = isRetired ?? throw new ArgumentNullException(nameof(isRetired));
+    }
+
+    /// <summary>Main-loop iterations so far. The idle-liveness
+    /// evidence: an idle page must keep this near zero growth.</summary>
+    public long LoopIterations => Interlocked.Read(ref loopIterations);
+
+    public bool IsRunning => thread is { IsAlive: true };
+
+    /// <summary>True after TransferToSettled() and the claim.</summary>
+    public bool HasClaimed => engine.OwnershipClaimed;
+
+    public void Start()
+    {
+        if (thread is not null) return;
+        engine.EnableOwnerMode();
+        engine.WorkAddedHook = Signal;
+        thread = new Thread(Loop)
+        {
+            IsBackground = true,
+            Name = "nct-document-owner",
+        };
+        thread.Start();
+        BrowserDebugLog.Log("owner", "document-execution owner started (awaiting transfer)");
+    }
+
+    /// <summary>The navigation -&gt; settled transfer point. After this
+    /// call the owner claims the engine and is its sole executor.</summary>
+    public void TransferToSettled()
+    {
+        transferred = true;
+        Signal();
+        BrowserDebugLog.Log("owner", "ownership transfer requested (navigation -> settled)");
+    }
+
+    /// <summary>Wakes the owner without executing anything. This is
+    /// all the UI-thread pump does in owner mode: post/signal, never
+    /// execute.</summary>
+    public void Signal()
+    {
+        if (stopped) return;
+        try { signal.Set(); }
+        catch (ObjectDisposedException) { /* raced with Dispose */ }
+    }
+
+    private void Loop()
+    {
+        // Phase 1: wait for the transfer. Navigation-time processing
+        // owns the engine until then; this thread must not execute
+        // or even claim. Woken by TransferToSettled or Stop.
+        while (!stopped && !transferred && !isRetired())
+            signal.WaitOne();
+        if (stopped || isRetired()) return;
+        if (!engine.TryClaimOwnership())
+        {
+            BrowserDebugLog.Log("owner", "ownership claim failed (engine disposed or already claimed)");
+            return;
+        }
+        BrowserDebugLog.Log("owner", $"settled ownership claimed by thread {Environment.CurrentManagedThreadId}");
+
+        // Phase 2: the settled loop. Run due work in batches; sleep
+        // until signalled or the next timer comes due.
+        while (!stopped && !isRetired())
+        {
+            Interlocked.Increment(ref loopIterations);
+            int ran;
+            try { ran = engine.RunTasksOwned(64); }
+            catch (ObjectDisposedException) { break; }
+            catch (InvalidOperationException) { break; } // claim lost (engine teardown race)
+            if (stopped || isRetired()) break;
+            var dueIn = engine.NextWorkDueIn();
+            if (dueIn == TimeSpan.Zero) continue; // more work already due
+            var wait = dueIn is null
+                ? Timeout.InfiniteTimeSpan
+                : dueIn.Value < TimeSpan.Zero ? TimeSpan.Zero : dueIn.Value;
+            signal.WaitOne(wait);
+        }
+        engine.ReleaseOwnership();
+        BrowserDebugLog.Log("owner", "document-execution owner stopped");
+    }
+
+    /// <summary>Stops accepting retired-document work and ends the
+    /// loop. Joins briefly; a long-running callback is bounded by
+    /// the engine gate discipline that already governs Dispose, and
+    /// the background thread never blocks process exit.</summary>
+    public void Stop()
+    {
+        if (stopped) return;
+        stopped = true;
+        try { signal.Set(); } catch (ObjectDisposedException) { }
+        engine.WorkAddedHook = null;
+        thread?.Join(TimeSpan.FromSeconds(2));
+    }
+
+    public void Dispose()
+    {
+        Stop();
+        signal.Dispose();
+    }
+}
