@@ -24,9 +24,9 @@ This list complements [responsiveness](responsiveness.md) and the [page work sch
 
 ## Validate and report
 
-<<<<<<< Updated upstream
 - [x] Measure before and after each change using the same fixtures and configuration: input latency, frame and paint duration, layout counts, first paint, CPU and peak memory. Record commands, revisions, timeouts and variance.
 - [x] Verify scrolling in both directions, rapid wheel and scrollbar movement, resize and scale changes, dynamic DOM and style updates, image and font arrival, navigation replacement and teardown.
+- [ ] Exercise rapid successive resizes and concurrent document/resource changes; verify stale calculations are discarded, queues stay bounded, the final viewport is presented and page replacement disposes pending work safely.
 - [x] Check visual output, transformed and clipped content, fixed positioning, interaction and hit testing against the existing correct path and a reference browser. Cover long pages and content just outside the viewport.
 - [x] Record the observed cause, changes, regression results, limitations and actual executable provenance in this list and update the responsiveness record. Keep unverified hypotheses open.
 
@@ -170,13 +170,6 @@ against the baseline run's 2,092MB and is not decomposed),
 resize-paint decomposition, and the subproblem-level match memo
 (per (selector prefix, node)) the analysis recommended as the
 next match lever after text memoisation.
-=======
-- [ ] Measure before and after each change using the same fixtures and configuration: input latency, frame and paint duration, layout counts, first paint, CPU and peak memory. Record commands, revisions, timeouts and variance.
-- [ ] Verify scrolling in both directions, rapid wheel and scrollbar movement, resize and scale changes, dynamic DOM and style updates, image and font arrival, navigation replacement and teardown.
-- [ ] Exercise rapid successive resizes and concurrent document/resource changes; verify stale calculations are discarded, queues stay bounded, the final viewport is presented and page replacement disposes pending work safely.
-- [ ] Check visual output, transformed and clipped content, fixed positioning, interaction and hit testing against the existing correct path and a reference browser. Cover long pages and content just outside the viewport.
-- [ ] Record the observed cause, changes, regression results, limitations and actual executable provenance in this list and update the responsiveness record. Keep unverified hypotheses open.
->>>>>>> Stashed changes
 
 
 ---
