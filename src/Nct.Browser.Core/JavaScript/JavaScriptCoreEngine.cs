@@ -61,6 +61,32 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private static readonly Lazy<bool> modulesAvailable = new(InitModuleSupport);
     private static bool moduleAliasesAvailable;
 
+    // ---- uncaught-exception forwarding (Workstream A) ----
+    // The shim forwards every exception the event loop reports
+    // (microtask callback exceptions, and uncaught internal-job
+    // exceptions through the same hook) to a process-global host
+    // callback; DomBindings routes it by context to the owning page.
+    private static readonly Lazy<bool> uncaughtAvailable = new(InitUncaughtSupport);
+    private static UncaughtExceptionCallback? uncaughtDelegate;
+
+    /// <summary>True when the loaded JavaScriptCore exports the
+    /// Workstream A uncaught-exception callback registration.</summary>
+    public static bool UncaughtReportingAvailable => uncaughtAvailable.Value;
+
+    private static bool InitUncaughtSupport()
+    {
+        if (!IsAvailable) return false;
+        if (!NativeLibrary.TryLoad(Lib, typeof(JavaScriptCoreEngine).Assembly, null, out var handle)) return false;
+        if (!NativeLibrary.TryGetExport(handle, "NCTJSCSetUncaughtExceptionCallback", out var export)) return false;
+        var setter = Marshal.GetDelegateForFunctionPointer<SetUncaughtExceptionCallbackNative>(export);
+        uncaughtDelegate = OnUncaughtException;
+        setter(Marshal.GetFunctionPointerForDelegate(uncaughtDelegate), IntPtr.Zero);
+        return true;
+    }
+
+    private static void OnUncaughtException(IntPtr host, IntPtr ctx, IntPtr value) =>
+        DomBindings.OnNativeUncaughtException(ctx, value);
+
     /// <summary>True when the loaded JavaScriptCore is NCT's custom
     /// build with the module shim: native ES modules can run.</summary>
     public static bool ModulesAvailable => modulesAvailable.Value;
@@ -300,6 +326,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         if (group == IntPtr.Zero || context == IntPtr.Zero)
             throw new InvalidOperationException("JavaScriptCore failed to create a script context.");
         _ = ModulesAvailable; // registers the process-wide module fetch callback
+        _ = UncaughtReportingAvailable; // registers the process-wide uncaught-exception callback
         lock (moduleGate) enginesByContext[context] = new WeakReference<JavaScriptCoreEngine>(this);
         InstallModuleSettle();
     }
@@ -598,4 +625,9 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private delegate IntPtr ModuleSettleCallback(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
 
     private delegate void SetModuleFetchCallbackNative(IntPtr callback, IntPtr host);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void UncaughtExceptionCallback(IntPtr host, IntPtr ctx, IntPtr value);
+
+    private delegate void SetUncaughtExceptionCallbackNative(IntPtr callback, IntPtr host);
 }

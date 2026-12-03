@@ -431,3 +431,38 @@ self-perpetuates is the replay-under-corrected-scheduling
 question, as sequenced. Next: the advisor's architecture
 selection on Report 9, then implementation of A, then the
 fixture battery, then the replay, then B.
+
+## Workstream A implemented (2026-12-03)
+
+Native microtask enqueue is built and gated. The shim
+(module-shim.patch, still one file, now +356/-4) adds
+NCTJSCEnqueueMicrotask (a file-local MicrotaskDispatcher whose
+tasks ride the VM queue; callback invoked with this = undefined,
+zero arguments; exceptions forward through
+reportUncaughtExceptionAtEventLoop), NCTJSCInvalidateMicrotaskContext
+(a per-context alive flag the dispatcher checks - the liveness
+mechanism, since the shared queue roots queued tasks) and
+NCTJSCSetUncaughtExceptionCallback (the event-loop hook now also
+forwards the original thrown value to the host's page error
+reporting). New DLL: 34,818,048 bytes, SHA-256 64752A1A....
+DomBindings' queueMicrotask is a host function over the export;
+the Promise-based body and the NCT_QM_NATIVE diagnostic variant
+are deleted; MutationObserver delivery enqueues through the same
+native path. Checks section 94 (42 checks) pins fixtures A and B
+to their Chrome reference logs entry-for-entry, adds the combined
+fixture C (global replacement AND prototype patch; NCT order
+pinned, Chrome trace still owed), and covers FIFO vs native jobs,
+nesting, reaction enqueue, the A4 checkpoint boundary, strict
+this/arguments, synchronous TypeError, original-value exception
+forwarding (Error, string, number), no spurious rejection report,
+GC pressure while queued, and disposal/cross-engine isolation.
+Full Checks: 1040 ok / 0 failed; ParityChecks exit 0. A-only
+replay (fwn-probe2, full Tom's pass, no diagnostic switches): the
+fwcdn chunk re-import is SETTLED at the first 2 s poll - the
+one-for-one self-perpetuating chain does NOT persist under
+corrected scheduling; it was a product of the defective
+queueMicrotask, not of freyr's own machinery. Still owed:
+Workstream B (rejection reporting, per the advisor's amended
+design), the four-configuration matrix, live Slashdot Location
+verification, the deferred staircase + comparison suite, and
+Report 10 to the advisor.
