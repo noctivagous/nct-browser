@@ -1021,3 +1021,95 @@ Per the advisor's disposition, history is NOT rewritten
 (disproportionate for accidentally committed test material);
 the directory is now excluded via .gitignore, and staging in
 this repo is named-files-only with a staged-diff review.
+
+## Slice integration (2026-12-03, advisor-ruled, user-authorised)
+
+Executed on the rig in the isolated worktree C:\dev\nct-integration
+(branch integration/reconcile); the user's main checkout, its
+uncommitted .gitignore edit and front-info/ were never touched.
+
+Ancestry (Gate 0, recorded before merging): origin/main f24eba1;
+origin/integration/next f041ca4; slice/url-platform fa87780
+(local-only until this integration pushed it); merge-base
+main/integration = 0afa57d (Workstream A only — integration lacked
+B 2426a0f, B-corrections 26a7044 and C a5cb968). Baselines:
+main 1111 Checks ok; integration 1057 ok on the stock DLL, and on
+the custom DLL the integration code threw in its section 94b at
+"the queueMicrotask TypeError is a genuine TypeError" — the first
+evidence of the host error-shape defect fixed below.
+
+DLL identities: custom B-era JavaScriptCore.dll 34,818,048 bytes,
+SHA-256 55FE02DF8BF69782B795FD80C23B105859025FCEBD650D9FD31B76A57584CF41
+(all NCTJSC exports present); stock bundle DLL 35,557,376 bytes,
+SHA-256 872E54FEA25F904F594AD44CD496B2021CB93279034B3AA42E6432A77504C9B6
+(no NCTJSC exports at all; JSObjectMakeDeferredPromise present).
+Note for future DLL swaps: the build copies the native DLL with
+PreserveNewest — a swap only takes effect when the incoming file
+is newer or the bin copies are deleted; one stock run in this
+integration initially measured the custom DLL for exactly that
+reason and was rerun (1057 ok, section 94 self-skips, section
+95's head page-pipeline case fails — rejection reporting does not
+exist on stock).
+
+Stock-JSC contract (decision 2A outcome (b)): no correct
+scheduling primitive exists on stock JSC — the plain-C API has no
+microtask enqueue, a Promise-based path fails fixtures A/B, and
+the managed task scheduler cannot provide microtask timing/FIFO.
+Stock is retained only as an explicitly documented limited
+development configuration (contract in
+tools/javascriptcore/README.md); the custom build is the sole
+production configuration. The hybrid Promise fallback survives
+only behind that gate (absence of every NCT export); a custom
+build missing NCTJSCEnqueueMicrotask surfaces a capability
+failure instead of degrading. On the merged tree, dynamic Promise
+reads in src/ are zero outside that gated fallback.
+
+Reconciliation (merge commit 5fa29b1): scheduling per Workstream
+A (native-only on custom); fetch slice surface preserved with ALL
+host promises — including fetch(Request) and the constructor
+Response/Request body paths — built by JSObjectMakeDeferredPromise
+(the slice helpers settle through SettledNativePromise; section
+96's sabotage battery extended to those entry points, 4 new
+checks); B + B-corrections preserved including the
+constructor-forced registration and the page-pipeline case at the
+head of section 95. Two genuine defects found and fixed on the
+way: host errors are now genuine instances for the standard Error
+subclass names (MakeNamedError built Error-plus-name, failing
+instanceof TypeError), and queueMicrotask carries its Web IDL
+name/length on the native path (Object.defineProperty; the host
+object's defaults are non-writable '' and 0).
+
+Section mapping as landed: main's 94 (native microtask), 95
+(rejection reporting), 96 (intrinsic host Promise) preserved;
+fetch slice 94 -> 97; webappapis 95 + its JS-level 94b -> 98;
+url-platform 94/95/96 -> 99/100/101. No section needed 102.
+
+Gate 1 (5fa29b1 content, custom DLL): app build 0; Checks 1210
+ok / 0 failed (94=43, 95=58, 96=16, 97=30, 98=65, none skipped);
+ParityChecks 0; fixtures A/B/C and the page-pipeline
+rejectionhandled case pass inside sections 94/95.
+
+URL merge (73e3913): constructor/dispose unions as recorded in
+the commit message; the slice's FileAPI construction supersedes
+MakeBlobObject. Gate 2 (custom DLL): app build 0; Checks 1356
+ok / 0 failed (99=45, 100=47, 101=54 added); ParityChecks 0;
+captured fwcdn module replay SETTLED; Sourcepoint wrapper replay
+clean (monitor identity same:true); live Tom's Hardware: fwcdn
+entry and chunk imports SETTLED within 2 s of kick (15 s guard
+not approached), _fwn globalStore present; Location GC-pressure
+regression: snapshots identical before/after 1M-object churn;
+first-flight staircase 7/7 against the candidate build (app
+reports commit 5fa29b1); comparison suite 25/26 — the only
+mismatch is metrics-fixture (10 boxes, the standing Times New
+Roman ~1px/line metrics drift), accepted as the baseline for
+this landing by decision 3A and STILL OPEN, not a pass. One
+suite row (hidden-inputs) failed its first run with a debug
+server HTTP 500 and passed cleanly on re-run; recorded as a
+transient harness hiccup, not a defect.
+
+Landing: the candidate was pushed to origin/integration/next and
+slice/url-platform pushed for preservation; main was re-fetched
+immediately before landing and the candidate fast-forwarded to
+main only after merge-base --is-ancestor verified main had not
+advanced beyond the tested ancestry (see the landing entry
+appended below this record if landing completed in this run).
