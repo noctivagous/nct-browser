@@ -273,6 +273,61 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     internal double LaidOutWidth { get; set; }
     internal double LaidOutHeight { get; set; }
 
+    // ---- Committed paint state (scrolling programme, Report 2) ----
+    // Captured under the engine gate at the end of every full layout:
+    // the (layout, styles) pair plus the derivations the painter
+    // otherwise computes by walking the live document on every paint
+    // (transform composition, page background, fieldset legend gaps).
+    // A gate-free snapshot paint reads only these fields plus the
+    // ResourceGate-guarded image lookup, so it can proceed while page
+    // script holds the engine gate. The revision counters above remain
+    // the pending-invalidation record: the next gated paint relayouts
+    // if anything moved while the gate was held.
+    internal LayoutResult? CommittedLayout { get; set; }
+    internal IReadOnlyDictionary<string, ComputedStyle>? CommittedStyles { get; set; }
+    internal IReadOnlyDictionary<string, SKMatrix>? CommittedTransforms { get; set; }
+    internal SKColor CommittedBackground { get; set; }
+    internal IReadOnlyDictionary<string, Nct.Layout.Rect>? CommittedLegendGaps { get; set; }
+
+    // ---- Gate-free paint leases ----
+    // A snapshot paint holds no engine gate, so Publish() can dispose
+    // this context underneath it. A lease defers the resource teardown
+    // (engine, images, canvas store) until the last lease releases;
+    // IsDisposed is still set immediately, so no new work starts.
+    private readonly object leaseGate = new();
+    private int paintLeases;
+    private bool disposeDeferred;
+
+    /// <summary>Take a paint lease, or null when the context is
+    /// already disposed. Dispose the lease when the paint ends.</summary>
+    public IDisposable? AcquirePaintLease()
+    {
+        lock (leaseGate)
+        {
+            if (IsDisposed) return null;
+            paintLeases++;
+            return new PaintLease(this);
+        }
+    }
+
+    private void ReleasePaintLease()
+    {
+        bool teardown;
+        lock (leaseGate)
+        {
+            paintLeases--;
+            teardown = disposeDeferred && paintLeases == 0;
+            if (teardown) disposeDeferred = false;
+        }
+        if (teardown) Teardown();
+    }
+
+    private sealed class PaintLease(PageContext owner) : IDisposable
+    {
+        private PageContext? owner = owner;
+        public void Dispose() => System.Threading.Interlocked.Exchange(ref owner, null)?.ReleasePaintLease();
+    }
+
     /// <summary>Identifies the current layout snapshot: which navigation
     /// produced it, from which document version, at which viewport. Hit
     /// testing and painting only ever read the published context's snapshot,
@@ -298,10 +353,24 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     public void Dispose()
     {
-        if (IsDisposed) return;
-        Trace.CancelRunning();
-        IsDisposed = true;
-        Cancellation.Cancel();
+        bool teardown;
+        lock (leaseGate)
+        {
+            if (IsDisposed) return;
+            Trace.CancelRunning();
+            IsDisposed = true;
+            try { Cancellation.Cancel(); }
+            catch (ObjectDisposedException) { /* raced with teardown */ }
+            teardown = paintLeases == 0;
+            if (!teardown) disposeDeferred = true;
+        }
+        if (teardown) Teardown();
+    }
+
+    /// <summary>The resource teardown, run by Dispose() directly or
+    /// deferred until the last gate-free paint lease drains.</summary>
+    private void Teardown()
+    {
         JsEngine?.Dispose();
         JsEngine = null;
         CanvasStore.Dispose();

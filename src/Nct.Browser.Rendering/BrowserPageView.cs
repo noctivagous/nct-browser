@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
@@ -201,7 +201,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (Math.Abs(scrollX - x) < 0.5 && Math.Abs(scrollY - y) < 0.5) return;
         scrollX = x;
         scrollY = y;
-        QueueLayoutNotification();
+        // Under snapshot painting the notification must not park the
+        // UI thread on the gate: SetScrollOffset is called from the
+        // shell's Scrolled handler, on the scroll path itself.
+        if (SnapshotPaintEnabled) QueueLayoutNotificationUngated();
+        else QueueLayoutNotification();
     }
 
     public (double X, double Y) ScrollOffset => (scrollX, scrollY);
@@ -212,15 +216,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             engine.QueueTask(() => engine.NotifyLayoutChanged());
     }
 
+    /// <summary>The layout-observer notification without ever
+    /// blocking the caller on the engine gate: posted immediately
+    /// when the gate is free, otherwise handed to a threadpool waiter
+    /// that posts it when the gate releases.</summary>
+    private void QueueLayoutNotificationUngated()
+    {
+        if (current?.JsEngine is { } engine)
+        {
+            Action notification = () => engine.NotifyLayoutChanged();
+            if (!engine.TryQueueTask(notification))
+                _ = Task.Run(() => engine.QueueTask(notification));
+        }
+    }
+
     public double LastViewportWidth { get; private set; }
 
-    /// <summary>The newest viewport width the shell has recorded (device
-    /// px), updated on every shell resize notification. Used by the
-    /// latest-wins stale-width path in RelayoutCore: a paint whose width
-    /// the shell has already superseded presents the cached layout
-    /// instead of paying a full relayout for an unseen size. Zero (the
-    /// default, e.g. headless use) disables the path.</summary>
-    public double RequestedViewportWidth { get; set; }
     public double LastViewportHeight { get; private set; }
 
     /// <summary>Author stylesheets collected for the current page (debug surface).</summary>
@@ -668,6 +679,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 throw new OperationCanceledException("Navigation was superseded by a newer one.");
             old = current;
             current = context;
+            committedControlPaint.Clear();
             if (ReferenceEquals(building, context)) building = null;
         }
         BrowserDebugLog.Log("nav", $"published page context gen={context.Generation} uri={context.Uri}");
@@ -2814,7 +2826,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context is null) return 0;
+        var pumpWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         var count = context.JsEngine?.RunTasks(maxTasks) ?? 0;
+        if (pumpWatch is not null) WheelTrace.Log($"pump ran {count} task(s) in {pumpWatch.ElapsedMilliseconds}ms");
+        if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } document && document.Version != context.ImageDiscoveryVersion)
+            StartImageCollection(context, context.Uri, postScript: true);
+        return count;
+    }
+
+    /// <summary>Snapshot-prototype pump: like PumpScriptTasks but
+    /// never blocks the caller on the engine gate — while page script
+    /// is mid-evaluation the cycle is skipped and the next timer tick
+    /// retries. Used by the shell's UI-thread timer when snapshot
+    /// painting is enabled, so a long evaluation can no longer park
+    /// the UI thread inside the pump (Report 2, mechanism M1b).</summary>
+    public int PumpScriptTasksNonBlocking(int maxTasks = 64)
+    {
+        var context = current;
+        if (context is null) return 0;
+        if (context.JsEngine is not { } engine) return 0;
+        if (!engine.TryRunTasks(maxTasks, out var count))
+        {
+            WheelTrace.Log("pump skipped: gate busy");
+            return 0;
+        }
         if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } document && document.Version != context.ImageDiscoveryVersion)
             StartImageCollection(context, context.Uri, postScript: true);
         return count;
@@ -3668,6 +3703,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 state.Disabled = ControlDisablement.IsDisabled(node);
     }
 
+    // ---- Latest-wins viewport requests: REMOVED (scrolling
+    // programme, Report 4). Report 3 implemented consumption of the
+    // newest noted paint viewport at layout entry; the drag
+    // experiments showed the platform already coalesces queued
+    // paints to first+final sizes, and the Report-4 gate-hold-
+    // release experiment showed the substitution path engaging
+    // (2 substitutions) yet producing MORE post-hold layouts than
+    // the pre-latest-wins build (4 vs 3) at identical convergence.
+    // No measurable benefit on any producer the rig can generate;
+    // removed per the advisor's disposition, null result preserved
+    // in the programme record.
+
     public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
     {
         // Layout reads the live document and styles; scripts mutate
@@ -3677,14 +3724,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // stage corrupted a child list and latched the surface).
         if (current?.JsEngine?.SyncRoot is { } sync)
         {
+            if (WheelTrace.Enabled)
+            {
+                var waitWatch = System.Diagnostics.Stopwatch.StartNew();
+                lock (sync)
+                {
+                    var waited = waitWatch.ElapsedMilliseconds;
+                    var result = RelayoutCore(viewportWidth, viewportHeight);
+                    WheelTrace.Log($"relayout gateWait={waited}ms total={waitWatch.ElapsedMilliseconds}ms");
+                    return result;
+                }
+            }
             lock (sync) return RelayoutCore(viewportWidth, viewportHeight);
         }
         return RelayoutCore(viewportWidth, viewportHeight);
     }
 
-    private LayoutResult? RelayoutCore(double viewportWidth, double viewportHeight = 768)
+    private LayoutResult? RelayoutCore(double viewportWidth, double viewportHeight = 768, bool ungated = false)
     {
         var context = current;
+        var rcWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+        WheelTrace.Log($"relayoutcore enter gen={context?.Generation} width={viewportWidth:F0}");
         if (context?.Document is not { } document) return null;
         // Live animations and transitions advance with the page's
         // animation clock, not the document: while any record exists
@@ -3699,21 +3759,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // even though the document itself is untouched.
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
-        if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && context.LaidOutAnimationRevision == context.AnimationRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
-        // Latest-wins during resize streaming (scrolling programme,
-        // 2026-12-03): every input except the width still matches the
-        // cached layout, but the shell has already recorded a NEWER
-        // requested width — this paint is for a superseded size, so
-        // present the cached layout rather than paying a full relayout
-        // (~0.4s on Slashdot) for a size nobody will see. The paint for
-        // the final size, whose width equals the requested width,
-        // always relayouts. Measured before this change: a 10-step
-        // resize drag paid 10 full relayouts (4.3s of serial work).
-        if (context.Layout is not null && RequestedViewportWidth > 0 && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && context.LaidOutAnimationRevision == context.AnimationRevision && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction && Math.Abs(context.LaidOutWidth - viewportWidth) >= 0.5 && Math.Abs(RequestedViewportWidth - viewportWidth) > 0.5)
-        {
-            BrowserDebugLog.Log("layout", $"stale width {viewportWidth:F0} presented; requested {RequestedViewportWidth:F0} pending (gen={context.Generation})");
-            return context.Layout;
-        }
+        if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && context.LaidOutAnimationRevision == context.AnimationRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) { WheelTrace.Log("relayout cache-hit"); return context.Layout; }
+        // (The Report-1 latest-wins stale-width path was removed in
+        // Report 2: it never engaged — the size signal and the paints
+        // share the same UI thread — and the snapshot design
+        // supersedes its intent. See the programme record. The
+        // animation-revision condition above is the animations
+        // slice's guard, kept through the reconciliation: a running
+        // animation must never be frozen by a cached layout.)
         // Capture the revisions this layout actually builds from,
         // BEFORE the work: an image accepted (or a style landing)
         // while this layout runs must not be recorded as laid out —
@@ -3774,16 +3827,46 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.LaidOutAnimationRevision = context.AnimationRevision;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;
+        // Committed paint state for gate-free snapshot paints: capture
+        // the derivations the painter otherwise walks the live document
+        // for, now, while the gate is held (Report 2 prototype).
+        if (ReferenceEquals(current, context))
+        {
+            context.CommittedLayout = context.Layout;
+            context.CommittedStyles = context.Styles;
+            var composeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+            var composeAlloc0 = PaintTrace.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
+            context.CommittedTransforms = CssTransform.ComposeMap(document, context.Styles!, context.Layout);
+            if (composeWatch is not null)
+                BrowserDebugLog.Log("painttrace", $"compose-at-layout gen={context.Generation} ms={composeWatch.ElapsedMilliseconds} entries={context.CommittedTransforms?.Count ?? 0} allocBytes={GC.GetAllocatedBytesForCurrentThread() - composeAlloc0} fragments={context.Layout.Fragments.Count}");
+            context.CommittedBackground = PageBackgroundFor(context);
+            // Legend gaps are consumed ONLY by gate-free snapshot
+            // paints; computing them on the production path pays a
+            // whole-document derivation per layout for data nothing
+            // reads (Report 3). The transform map, by contrast, is
+            // consumed by production paints and stays unconditional.
+            context.CommittedLegendGaps = SnapshotPaintEnabled
+                ? FragmentPainter.ComputeLegendGaps(context.Layout, document)
+                : null;
+        }
         LastViewportWidth = viewportWidth;
         LastViewportHeight = viewportHeight;
         BrowserDebugLog.Log("layout", $"viewport {viewportWidth}x{viewportHeight} gen={context.Generation} docVersion={document.Version} fragments={context.Layout.Fragments.Count} contentHeight={context.Layout.ContentHeight:F1}");
-        QueueLayoutNotification();
+        // The tail notification posts through the engine's gated
+        // QueueTask: a layout that ran gate-free (snapshot path) must
+        // not block on it while a script holds the gate — the
+        // notification is deferred to a threadpool waiter instead
+        // (layout observers are asynchronous by design).
+        if (ungated) QueueLayoutNotificationUngated();
+        else QueueLayoutNotification();
         foreach (var diagnostic in boxes.Diagnostics) BrowserDebugLog.Log("layout", $"box: {diagnostic}");
         foreach (var diagnostic in context.Layout.Diagnostics) BrowserDebugLog.Log("layout", diagnostic);
+        WheelTrace.Log($"relayoutcore full exit gen={context.Generation} ms={rcWatch?.ElapsedMilliseconds}");
         return context.Layout;
         }
         catch (Exception ex)
         {
+            WheelTrace.Log($"relayoutcore threw gen={context.Generation} ms={rcWatch?.ElapsedMilliseconds}: {ex.GetType().Name}");
             context.Trace.FailRunningChildren(layoutTrace, ex.Message);
             context.Trace.End(layoutTrace, TraceState.Failed, ex.Message);
             throw;
@@ -4388,9 +4471,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>The page's canvas background: the html element's computed
     /// background-color, propagated to the whole canvas per CSS (the body's
     /// when html has none), white when the page sets neither.</summary>
-    public SKColor PageBackground()
+    public SKColor PageBackground() => PageBackgroundFor(current);
+
+    private SKColor PageBackgroundFor(PageContext? context)
     {
-        var context = current;
         if (context?.Document is not { } document || context.Styles is not { } styles) return SKColors.White;
         var root = document.DocumentNode.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
         if (root is not null && ColorOf(root) is { } rootColor) return rootColor;
@@ -4427,6 +4511,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     }
 
     /// <summary>Paints at the given viewport width, relayouting first if needed.</summary>
+    /// <summary>Prototype, scrolling programme Report 2: when the
+    /// engine gate is unavailable, paint the last committed state
+    /// gate-free instead of blocking the caller. Enabled by
+    /// NCT_SNAPSHOT_PAINT=1. Public so the Checks harness can toggle
+    /// it in-process.</summary>
+    public static bool SnapshotPaintEnabled = Environment.GetEnvironmentVariable("NCT_SNAPSHOT_PAINT") == "1";
+
+    /// <summary>Control paint info captured during gated paints of the
+    /// current context's committed layout; snapshot paints read it
+    /// instead of walking the live document. Cleared on publish.</summary>
+    private readonly Dictionary<string, ControlPaintInfo> committedControlPaint = new();
+
+    private sealed record SnapshotPaintState(
+        PageContext Context,
+        LayoutResult Layout,
+        IReadOnlyDictionary<string, ComputedStyle> Styles,
+        IReadOnlyDictionary<string, SKMatrix>? Transforms,
+        SKColor Background,
+        IReadOnlyDictionary<string, Nct.Layout.Rect>? LegendGaps);
+
     public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
@@ -4435,35 +4539,135 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // Relayout, held across the whole paint.
         if (current?.JsEngine?.SyncRoot is { } sync)
         {
+            if (SnapshotPaintEnabled)
+            {
+                if (!Monitor.TryEnter(sync, 0))
+                {
+                    WheelTrace.Log($"paint dispatch: gate busy at entry, snapshot path (gen={current?.Generation})");
+                    PaintSnapshot(canvas, viewportWidth, visibleRect);
+                    return;
+                }
+                WheelTrace.Log($"paint dispatch: gate acquired at entry (gen={current?.Generation})");
+                try { PaintCore(canvas, viewportWidth, visibleRect); }
+                finally { Monitor.Exit(sync); }
+                return;
+            }
+            if (WheelTrace.Enabled)
+            {
+                var waitWatch = System.Diagnostics.Stopwatch.StartNew();
+                lock (sync)
+                {
+                    var waited = waitWatch.ElapsedMilliseconds;
+                    var coreWatch = System.Diagnostics.Stopwatch.StartNew();
+                    PaintCore(canvas, viewportWidth, visibleRect);
+                    WheelTrace.Log($"paint gateWait={waited}ms core={coreWatch.ElapsedMilliseconds}ms width={viewportWidth:F0}");
+                }
+                return;
+            }
             lock (sync) { PaintCore(canvas, viewportWidth, visibleRect); }
             return;
         }
         PaintCore(canvas, viewportWidth, visibleRect);
     }
 
-    private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
+    /// <summary>Gate-free paint of the committed state. Reads only the
+    /// context's committed fields (captured under the gate at layout
+    /// time), the ResourceGate-guarded image lookup and the control
+    /// info cached by gated paints; holds a paint lease so a
+    /// concurrent publish defers resource teardown until the paint
+    /// finishes. Inline SVG subtrees, child frames, popups and the
+    /// selection highlight are skipped for the frame (they walk the
+    /// live document); the next gated paint repaints everything and is
+    /// the recovery rendering.</summary>
+    private void PaintSnapshot(SKCanvas canvas, double viewportWidth, SKRect? visibleRect)
     {
-        if (Relayout(viewportWidth) is { } laidOut && current is { } context && context.Styles is not null)
+        var context = current;
+        WheelTrace.Log($"snapshot paint attempt gen={context?.Generation} committed={context?.CommittedLayout is not null}");
+        if (context?.CommittedLayout is not { } layout || context.CommittedStyles is not { } styles) return;
+        using var lease = context.AcquirePaintLease();
+        if (lease is null) return;
+        WheelTrace.Log($"snapshot paint gen={context.Generation}");
+        var state = new SnapshotPaintState(context, layout, styles, context.CommittedTransforms,
+            context.CommittedBackground, context.CommittedLegendGaps);
+        PaintCore(canvas, viewportWidth, visibleRect, state);
+    }
+
+    private ControlPaintInfo? ControlPaintFor(PageContext context, string nodeId, LayoutResult paintedLayout, SnapshotPaintState? snapshot)
+    {
+        if (snapshot is not null)
+            return committedControlPaint.TryGetValue(nodeId, out var cached) ? cached : null;
+        var info = ControlPaintOf(context, nodeId);
+        if (info is not null && ReferenceEquals(paintedLayout, context.CommittedLayout))
+            committedControlPaint[nodeId] = info;
+        return info;
+    }
+
+    /// <summary>The paint path's relayout under snapshot painting:
+    /// false when the engine gate is held elsewhere, in which case
+    /// the caller paints the committed state instead of blocking.
+    /// (The blocking point is Relayout's gate acquisition, not Paint's
+    /// entry: a first paint can enter while the engine does not exist
+    /// yet and only meet the gate here.)</summary>
+    private bool TryPaintRelayout(double viewportWidth, out LayoutResult? layout)
+    {
+        layout = null;
+        if (current?.JsEngine?.SyncRoot is { } sync)
         {
-            var paintTrace = context.Trace.Start("Paint", context.TraceRoot);
+            if (!Monitor.TryEnter(sync, 0)) { WheelTrace.Log("paint relayout: gate busy, snapshot fallback"); return false; }
+            WheelTrace.Log("paint relayout: gate acquired");
+            try { layout = RelayoutCore(viewportWidth); }
+            finally { Monitor.Exit(sync); }
+            return true;
+        }
+        WheelTrace.Log("paint relayout: no engine yet, ungated layout");
+        layout = RelayoutCore(viewportWidth, 768, ungated: true);
+        return true;
+    }
+
+    private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null, SnapshotPaintState? snapshot = null)
+    {
+        if (snapshot is not null && !ReferenceEquals(current, snapshot.Context)) return;
+        LayoutResult? laidOut;
+        if (snapshot is not null) laidOut = snapshot.Layout;
+        else if (SnapshotPaintEnabled)
+        {
+            if (!TryPaintRelayout(viewportWidth, out var tryLayout))
+            {
+                PaintSnapshot(canvas, viewportWidth, visibleRect);
+                return;
+            }
+            laidOut = tryLayout;
+        }
+        else laidOut = Relayout(viewportWidth);
+        if (laidOut is not null && current is { } context && (snapshot?.Styles ?? context.Styles) is { } styles)
+        {
+            WheelTrace.Log($"paintcore layout ready gen={context.Generation} fragments={laidOut.Fragments.Count}");
+            var paintTrace = snapshot is null ? context.Trace.Start("Paint", context.TraceRoot) : -1;
             try
             {
-                var selectionRects = context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
+                var selectionRects = snapshot is null && context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
                     ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
-                FragmentPainter.Paint(canvas, laidOut, context.Styles, images: ImageLookupFor(context), background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context),
+                FragmentPainter.Paint(canvas, laidOut, styles, images: ImageLookupFor(context), background: snapshot?.Background ?? PageBackground(), svgRoots: snapshot is null ? context.SvgRoots : null, document: snapshot is null ? context.Document : null, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, snapshot), popup: snapshot is null ? PopupPaintOf(context) : null,
                     selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
-                    cullRect: visibleRect, shadowNodes: ShadowNodesFor(context, laidOut));
-                PaintChildFrames(canvas, context, visibleRect);
-                context.Trace.End(paintTrace);
+                    cullRect: visibleRect, shadowNodes: snapshot is null ? ShadowNodesFor(context, laidOut) : null,
+                    composedTransforms: snapshot?.Transforms ?? context.CommittedTransforms, legendGaps: snapshot?.LegendGaps);
+                WheelTrace.Log("paintcore fragments painted");
+                if (PaintTrace.Enabled)
+                    BrowserDebugLog.Log("painttrace", $"gen={context.Generation} snapshot={snapshot is not null} visited={PaintTrace.Visited} drawn={PaintTrace.Drawn} culled={PaintTrace.Culled} textFrag={PaintTrace.TextFragments} segments={PaintTrace.Segments} glyphs={PaintTrace.Glyphs} textMs={PaintTrace.TextMs} shapeMs={PaintTrace.ShapeMs} drawMs={PaintTrace.DrawMs} composeMs={PaintTrace.ComposeMs} composeEntries={PaintTrace.ComposeEntries} composeAlloc={PaintTrace.ComposeAllocBytes} images={PaintTrace.Images} controls={PaintTrace.Controls}");
+                if (snapshot is null)
+                {
+                    PaintChildFrames(canvas, context, visibleRect);
+                    context.Trace.End(paintTrace);
+                }
             }
-            catch (Exception ex) { context.Trace.End(paintTrace, TraceState.Failed, ex.Message); throw; }
-            if (firstPaintLoggedGeneration != context.Generation)
+            catch (Exception ex) { if (snapshot is null) context.Trace.End(paintTrace, TraceState.Failed, ex.Message); throw; }
+            if (snapshot is null && firstPaintLoggedGeneration != context.Generation)
             {
                 firstPaintLoggedGeneration = context.Generation;
                 Stage(context, "firstpaint");
             }
         }
-        else canvas.Clear(SKColors.White);
+        else if (snapshot is null) canvas.Clear(SKColors.White);
     }
 
     /// <summary>Renders the current page to a PNG at the given width (export/tests).

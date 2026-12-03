@@ -1,4 +1,4 @@
-using Nct.Browser.Core;
+﻿using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.Lexbor;
 using Nct.Browser.Rendering;
@@ -53,17 +53,30 @@ public partial class MainPage : ContentPage
             contentWidthDips = maxRight / Density;
         }
         var wantV = layout.ContentHeight / Density > Scroller.Height + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
-        if (Scroller.VerticalScrollBarVisibility != wantV) Scroller.VerticalScrollBarVisibility = wantV;
         var wantH = contentWidthDips > Scroller.Width + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
-        if (Scroller.HorizontalScrollBarVisibility != wantH) Scroller.HorizontalScrollBarVisibility = wantH;
+        if (Scroller.VerticalScrollBarVisibility != wantV || Scroller.HorizontalScrollBarVisibility != wantH)
+        {
+            // Scrollbar transitions are logged (scrolling programme,
+            // 2026-12-03): the incident investigation found this path
+            // logged nothing, which made a whole class of feedback
+            // mechanisms unobservable. Transitions are rare.
+            BrowserDebugLog.Log("scrollbar", $"visibility {Scroller.VerticalScrollBarVisibility}/{Scroller.HorizontalScrollBarVisibility} -> {wantV}/{wantH} contentH={layout.ContentHeight / Density:F0} contentW={contentWidthDips:F0} viewport={Scroller.Width:F0}x{Scroller.Height:F0} gen={view.CurrentGeneration}");
+            Scroller.VerticalScrollBarVisibility = wantV;
+            Scroller.HorizontalScrollBarVisibility = wantH;
+        }
     }
 
-    private bool ApplySurfaceHeight()
+    private bool ApplySurfaceHeight(string reason = "paint")
     {
         double viewport = Scroller.Height > 0 ? Scroller.Height : 600;
         double want = appliedContentHeight > 0 ? Math.Min(viewport, appliedContentHeight) : viewport;
         if (Math.Abs(want - appliedSurfaceHeight) > 1)
         {
+            // Surface size changes are logged with their call site
+            // (scrolling programme, 2026-12-03): requested size, the
+            // viewport and document extents it was derived from, and
+            // the rendering generation.
+            BrowserDebugLog.Log("surface", $"surface height {appliedSurfaceHeight:F0} -> {want:F0} dips reason={reason} viewport={viewport:F0} content={appliedContentHeight:F0} gen={view.CurrentGeneration}");
             appliedSurfaceHeight = want;
             Surface.HeightRequest = want;
             return true;
@@ -73,6 +86,7 @@ public partial class MainPage : ContentPage
     private bool autoLoaded;
     private bool paintFailed;
     private double lastPaintWidth, lastPaintHeight;
+    private int lastAllocWidth, lastAllocHeight;
     private string? imeHostNodeId;
     private bool imeSyncing;
     private string activityContents = "";
@@ -139,10 +153,11 @@ public partial class MainPage : ContentPage
         ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
-        Scroller.Scrolled += (_, e) => { HideImeHost(); Surface.TranslationY = e.ScrollY; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
-        Scroller.SizeChanged += (_, _) => { view.RequestedViewportWidth = Scroller.Width * Density; UpdateScrollBarVisibility(); if (ApplySurfaceHeight()) Surface.InvalidateSurface(); };
+        Scroller.Scrolled += (_, e) => { WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
+        Scroller.SizeChanged += (_, _) => { UpdateScrollBarVisibility(); if (ApplySurfaceHeight("scroller-resize")) Surface.InvalidateSurface(); };
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
+        WheelTrace.Log("ui thread (main page ctor)");
     }
 
     // Physical keyboard for form controls: the canvas's native element
@@ -203,7 +218,7 @@ public partial class MainPage : ContentPage
         // task that changed the document makes the next paint relayout.
         Dispatcher.StartTimer(TimeSpan.FromMilliseconds(100), () =>
         {
-            try { if (view.PumpScriptTasks() > 0) Surface.InvalidateSurface(); }
+            try { if ((BrowserPageView.SnapshotPaintEnabled ? view.PumpScriptTasksNonBlocking() : view.PumpScriptTasks()) > 0) Surface.InvalidateSurface(); }
             catch (Exception ex) { BrowserDebugLog.LogException("shell", ex); }
             return true;
         });
@@ -517,11 +532,17 @@ public partial class MainPage : ContentPage
 
     private void OnPaintSurface(object? sender, SKPaintSurfaceEventArgs e)
     {
+        WheelTrace.Log($"paintSurface enter scrollY={Scroller.ScrollY:F1} size={e.Info.Width}x{e.Info.Height}");
         if (paintFailed) { e.Surface.Canvas.Clear(SkiaSharp.SKColors.White); return; }
         try
         {
             lastPaintWidth = e.Info.Width;
             lastPaintHeight = e.Info.Height;
+            if (e.Info.Width != lastAllocWidth || e.Info.Height != lastAllocHeight)
+            {
+                BrowserDebugLog.Log("surface", $"allocated {e.Info.Width}x{e.Info.Height}px (was {lastAllocWidth}x{lastAllocHeight}) requested {Surface.Width:F0}x{Surface.Height:F0} dips gen={view.CurrentGeneration} scrollY={Scroller.ScrollY:F1}");
+                lastAllocWidth = e.Info.Width; lastAllocHeight = e.Info.Height;
+            }
             var clipBounds = e.Surface.Canvas.DeviceClipBounds;
             var paintWatch = System.Diagnostics.Stopwatch.StartNew();
             // The surface is viewport-sized and stuck to the visible band
@@ -529,16 +550,6 @@ public partial class MainPage : ContentPage
             // translating the canvas, and let the painter cull everything
             // outside the band.
             float scrollYPx = (float)(Scroller.ScrollY * Density);
-            // Latest-wins resize support: the core window's client size
-            // is updated by the OS ahead of the managed layout queue, so
-            // during a resize stream it can name a NEWER width than the
-            // one this surface was created for — exactly the signal
-            // RelayoutCore's stale-width path needs. (The managed
-            // Scroller.Width cannot provide it: SizeChanged delivery
-            // serializes behind the same blocked UI thread as the
-            // paints, measured 2026-12-03.)
-            if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window platformWindow)
-                view.RequestedViewportWidth = platformWindow.AppWindow.ClientSize.Width;
             e.Surface.Canvas.Translate(0, -scrollYPx);
             var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, e.Info.Width, scrollYPx + e.Info.Height);
             view.Paint(e.Surface.Canvas, e.Info.Width, visibleRect);
@@ -558,13 +569,15 @@ public partial class MainPage : ContentPage
                 var heightDips = Math.Ceiling(layout.ContentHeight / Density);
                 if (Math.Abs(heightDips - appliedContentHeight) > 1)
                 {
+                    BrowserDebugLog.Log("surface", $"host height {appliedContentHeight:F0} -> {heightDips:F0} dips reason=content gen={view.CurrentGeneration} viewport={Scroller.Height:F0}");
                     appliedContentHeight = heightDips;
                     SurfaceHost.HeightRequest = heightDips;
-                    ApplySurfaceHeight();
+                    ApplySurfaceHeight("content-height");
                 }
                 UpdateScrollBarVisibility();
             }
             else BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} — no layout yet");
+            WheelTrace.Log("paintSurface exit");
         }
         catch (Exception ex)
         {

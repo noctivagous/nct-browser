@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using Nct.Layout;
 using Nct.Layout.Browser;
 using SkiaSharp;
@@ -11,6 +11,23 @@ namespace Nct.Browser.Rendering;
 /// size, in paint order. This is the v1 painter — no images, no shadows, uniform
 /// border width from the top edge.
 /// </summary>
+/// <summary>Per-paint decomposition counters (scrolling programme,
+/// Report 2, task 6), env-gated by NCT_PAINT_TRACE=1. Reset at the
+/// start of every FragmentPainter.Paint and read by the view after
+/// the paint. Inert when disabled (one bool check per paint).</summary>
+public static class PaintTrace
+{
+    public static readonly bool Enabled = System.Environment.GetEnvironmentVariable("NCT_PAINT_TRACE") == "1";
+    public static long Visited, Drawn, Culled, TextFragments, Segments, Glyphs, TextMs, ComposeMs, ComposeEntries, Images, Controls;
+    // Report 4 split: TextMs is the whole text branch (segment + shape
+    // + draw); ShapeMs and DrawMs separate shaping from rasterisation
+    // inside it, and ComposeAllocBytes is the managed allocation of a
+    // per-paint ComposeMap (the layout-time capture is logged
+    // separately by the view).
+    public static long ShapeMs, DrawMs, ComposeAllocBytes;
+    public static void Reset() => Visited = Drawn = Culled = TextFragments = Segments = Glyphs = TextMs = ComposeMs = ComposeEntries = Images = Controls = ShapeMs = DrawMs = ComposeAllocBytes = 0;
+}
+
 public static class FragmentPainter
 {
     public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, double minHeight = 0, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null)
@@ -54,7 +71,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -66,11 +83,28 @@ public static class FragmentPainter
         // CSS transforms: layout is unaffected; each fragment in a
         // transformed subtree paints under its node's composed
         // matrix (CssTransform). Null when the document uses none.
-        var transforms = document is not null ? CssTransform.ComposeMap(document, styles, layout) : null;
+        if (PaintTrace.Enabled) PaintTrace.Reset();
+        IReadOnlyDictionary<string, SKMatrix>? transforms;
+        if (composedTransforms is not null) transforms = composedTransforms;
+        else if (document is not null)
+        {
+            if (PaintTrace.Enabled)
+            {
+                var composeWatch = System.Diagnostics.Stopwatch.StartNew();
+                var composeAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+                transforms = CssTransform.ComposeMap(document, styles, layout);
+                PaintTrace.ComposeMs = composeWatch.ElapsedMilliseconds;
+                PaintTrace.ComposeAllocBytes = GC.GetAllocatedBytesForCurrentThread() - composeAlloc0;
+            }
+            else transforms = CssTransform.ComposeMap(document, styles, layout);
+        }
+        else transforms = null;
+        if (PaintTrace.Enabled) PaintTrace.ComposeEntries = transforms?.Count ?? 0;
         if (transforms is { Count: 0 }) transforms = null;
 
         foreach (var fragment in layout.Fragments)
         {
+            if (PaintTrace.Enabled) PaintTrace.Visited++;
             var rect = fragment.BorderBox;
             if (rect.Width <= 0 || rect.Height <= 0) continue;
             var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
@@ -104,7 +138,7 @@ public static class FragmentPainter
                         var grow = (float)Math.Max(2, (fragment.FontSize > 0 ? fragment.FontSize : 16) * 0.3);
                         test = new SKRect(test.Left - grow, test.Top - 1, test.Right + grow, test.Bottom + 1);
                     }
-                    if (!test.IntersectsWith(cull)) continue;
+                    if (!test.IntersectsWith(cull)) { if (PaintTrace.Enabled) PaintTrace.Culled++; continue; }
                 }
             }
             var style = fragment.SourceNodeId is { } id && styles.TryGetValue(id, out var s) ? s : null;
@@ -135,6 +169,7 @@ public static class FragmentPainter
                 if (fragment.SourceNodeId is { } imageNodeId && images?.Invoke(imageNodeId) is { } image)
                 {
                     var content = fragment.ContentBox;
+                    if (PaintTrace.Enabled) PaintTrace.Images++;
                     canvas.DrawImage(image, new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
                 }
                 if (fragment.SourceNodeId is { } svgNodeId && document is not null
@@ -147,7 +182,10 @@ public static class FragmentPainter
                 if (borderWidth > 0 && ParseColor(style?.Get("border-color")) is { } bc && bc.Alpha > 0)
                 {
                     using var borderPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = (float)borderWidth, Color = bc };
-                    if (FieldsetLegendGap(layout, document, fragment) is { } gap)
+                    var legendGap = legendGaps is not null
+                        ? (fragment.SourceNodeId is { } legendId && legendGaps.TryGetValue(legendId, out var committedGap) ? committedGap : (Rect?)null)
+                        : FieldsetLegendGap(layout, document, fragment);
+                    if (legendGap is { } gap)
                     {
                         // A fieldset's legend sits ON its top border:
                         // the border is painted in segments around the
@@ -167,7 +205,10 @@ public static class FragmentPainter
                 // control state paints the content — value or label,
                 // placeholder, caret, focus ring.
                 if (fragment.SourceNodeId is { } controlNodeId && controls?.Invoke(controlNodeId) is { } controlInfo)
+                {
+                    if (PaintTrace.Enabled) PaintTrace.Controls++;
                     PaintControl(canvas, fragment, controlInfo, images?.Invoke(controlNodeId));
+                }
             }
             else
             {
@@ -206,14 +247,23 @@ public static class FragmentPainter
                 // the fragment's left edge (it follows the word logically,
                 // precedes it visually), so the glyphs start that far in.
                 double advance = fragment.GlyphOffsetX;
+                var textWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+                if (PaintTrace.Enabled) PaintTrace.TextFragments++;
                 foreach (var segment in FontFallback.SegmentText(fragment.Text, face))
                 {
+                    var shapeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
                     var shaped = FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize);
+                    if (shapeWatch is not null) PaintTrace.ShapeMs += shapeWatch.ElapsedMilliseconds;
+                    if (PaintTrace.Enabled) { PaintTrace.Segments++; PaintTrace.Glyphs += shaped.Points.Length; }
+                    var drawWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
                     PaintShapedRun(canvas, shaped, segment.Text, segment.Typeface, fontSize, rect.X + advance, baselineY, textPaint);
+                    if (drawWatch is not null) PaintTrace.DrawMs += drawWatch.ElapsedMilliseconds;
                     advance += shaped.Width;
                 }
+                if (textWatch is not null) PaintTrace.TextMs += textWatch.ElapsedMilliseconds;
             }
             if (transformed) canvas.Restore();
+            if (PaintTrace.Enabled) PaintTrace.Drawn++;
         }
         // An open control popup paints last, above the page.
         if (popup is not null) PaintPopup(canvas, popup);
@@ -765,6 +815,42 @@ public static class FragmentPainter
     /// border by layout) — the span the top border must skip. Null
     /// for any other fragment, or when the document is unavailable
     /// to resolve the relationship.</summary>
+    /// <summary>Precompute every fieldset legend gap in a layout, for
+    /// gate-free snapshot painting: the per-fragment computation walks
+    /// the live document, so the committed state carries the results
+    /// instead (scrolling programme, Report 2).</summary>
+    public static IReadOnlyDictionary<string, Rect> ComputeLegendGaps(LayoutResult layout, BrowserDocument document)
+    {
+        // Index once, up front: the per-fragment helper this replaces
+        // walked the whole document (Descendants + FirstOrDefault) for
+        // EVERY fragment, which is O(fragments x nodes) — at 73k
+        // fragments that is billions of node visits inside a single
+        // layout, the heavy-fixture settle regression of Report 3.
+        // Semantics are FieldsetLegendGap's, unchanged: a fieldset
+        // fragment maps to its first legend element child's fragment
+        // box when the legend is seated on the fieldset's top border.
+        var nodesById = new Dictionary<string, BrowserDocument.Node>(StringComparer.Ordinal);
+        foreach (var node in document.Descendants(document.DocumentNode)) nodesById[node.Id] = node;
+        var fragmentsById = new Dictionary<string, Fragment>(StringComparer.Ordinal);
+        foreach (var fragment in layout.Fragments)
+            if (fragment.Text is null && fragment.SourceNodeId is { } fid && !fragmentsById.ContainsKey(fid))
+                fragmentsById[fid] = fragment;
+        var gaps = new Dictionary<string, Rect>();
+        foreach (var fragment in layout.Fragments)
+        {
+            if (fragment.SourceNodeId is not { } id) continue;
+            if (!nodesById.TryGetValue(id, out var node)) continue;
+            if (!string.Equals(node.Name, "fieldset", StringComparison.OrdinalIgnoreCase)) continue;
+            var legend = node.Children.FirstOrDefault(c => c.Kind == BrowserNodeKind.Element
+                && string.Equals(c.Name, "legend", StringComparison.OrdinalIgnoreCase));
+            if (legend is null) continue;
+            if (!fragmentsById.TryGetValue(legend.Id, out var legendFragment)) continue;
+            if (Math.Abs(legendFragment.BorderBox.Y - fragment.BorderBox.Y) > 0.6) continue;
+            gaps[id] = legendFragment.BorderBox;
+        }
+        return gaps;
+    }
+
     private static Rect? FieldsetLegendGap(LayoutResult layout, BrowserDocument? document, Fragment fragment)
     {
         if (document is null || fragment.SourceNodeId is not { } id) return null;

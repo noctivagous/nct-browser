@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -6200,6 +6200,446 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("107: skipped (no Lexbor/JSC - animation script-surface checks not run)");
 
+// ---- 102. Snapshot paint prototype (scrolling programme, Report 2):
+// with the engine gate held by a long evaluation on another thread, a
+// gated paint blocks (the baseline), while a snapshot paint renders
+// the last committed state immediately and identically; after the
+// gate releases, the gated paint recovers with the same pixels.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var snapView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await snapView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style><div style=\"background:#336699;width:300px;height:120px\"></div><p>snapshot probe</p>"));
+    await snapView.RunScriptsAsync();
+    snapView.Relayout(800, 600);
+    SkiaSharp.SKColor PixelAt(BrowserPageView v)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 200));
+        v.Paint(surface.Canvas, 800);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(20, 20);
+    }
+    var gatedPixel = PixelAt(snapView);
+    Check(Math.Abs(gatedPixel.Red - 0x33) <= 10 && Math.Abs(gatedPixel.Green - 0x66) <= 10 && Math.Abs(gatedPixel.Blue - 0x99) <= 10,
+        "102: the gated paint renders the probe div");
+    var hold = Task.Run(() => snapView.Evaluate("var __e = Date.now() + 2500; var __x = 0; while (Date.now() < __e) { __x += Math.sqrt(__x + 1); } __x"));
+    await Task.Delay(400);
+    BrowserPageView.SnapshotPaintEnabled = false;
+    var blockedPaint = Task.Run(() => PixelAt(snapView));
+    Check(!blockedPaint.Wait(TimeSpan.FromMilliseconds(700)),
+        "102: with the gate held, the gated paint blocks (the baseline the prototype removes)");
+    BrowserPageView.SnapshotPaintEnabled = true;
+    var snapWatch = System.Diagnostics.Stopwatch.StartNew();
+    var snapPixel = PixelAt(snapView);
+    Check(snapWatch.ElapsedMilliseconds < 700 && snapPixel == gatedPixel,
+        "102: the snapshot paint renders the committed state promptly, without the gate, with identical pixels");
+    BrowserPageView.SnapshotPaintEnabled = false;
+    await hold;
+    Check(blockedPaint.Result == gatedPixel,
+        "102: the blocked gated paint recovers with the same pixels once the gate releases");
+    Console.WriteLine("Browser snapshot-paint checks passed");
+}
+else Console.WriteLine("102: skipped (no Lexbor/JSC)");
+
+// ---- 103. (Removed 2026-12-03) The cascade subproblem memo was
+// prototyped in this section and in the layout engine; the measured
+// evidence showed no benefit (full-pass match cost rose; drag-layout
+// match was unchanged), so per the advisor's disposition it was
+// removed rather than landed. Evidence: tasks-lists/
+// scrolling-and-paint-performance.md, Report 2 completion record.
+// Section number retired, not reused.
+
+// ---- 104. Heavy-document layout regression (scrolling programme,
+// Report 3): a layout must complete promptly on a large document with
+// the snapshot prototype DISABLED. The Report-2 committed-state
+// capture originally derived fieldset legend gaps by walking the
+// whole document per fragment (O(fragments x nodes)); at 73k
+// fragments a single layout never finished, so heavy pages never
+// settled. The capture is now flag-gated and the derivation is O(N).
+// This section times a ~45k-fragment layout on the production path,
+// and verifies end-to-end that the snapshot paint of a fieldset page
+// (which reads the captured legend gaps) matches the gated paint
+// (which derives them live) pixel for pixel.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    BrowserPageView.SnapshotPaintEnabled = false;
+    using var heavyView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var heavy = new StringBuilder();
+    heavy.Append("<style>.row{display:block}.cell{display:inline-block;width:120px}</style>");
+    for (int i = 0; i < 6500; i++)
+        heavy.Append($"<div class='row'><span class='cell'>Item {i}-1</span><span class='cell'>{(i * 37) % 997}</span><span class='cell'>tag{i % 7}</span></div>");
+    await heavyView.LoadBytesAsync(Encoding.UTF8.GetBytes(heavy.ToString()));
+    await heavyView.RunScriptsAsync();
+    var heavyWatch = System.Diagnostics.Stopwatch.StartNew();
+    var heavyLayout = heavyView.Relayout(1084, 768);
+    heavyWatch.Stop();
+    Check(heavyLayout is not null && heavyLayout.Fragments.Count > 40000,
+        "104: heavy document lays out (fragment count)");
+    Check(heavyWatch.ElapsedMilliseconds < 30000,
+        $"104: heavy layout completes promptly with snapshot paint disabled ({heavyWatch.ElapsedMilliseconds}ms < 30000ms; the O(fragments x nodes) derivation took minutes)");
+
+    using var fsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await fsView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff} fieldset{border:4px solid #cc0000}</style><fieldset><legend>Legend</legend><p>inside the fieldset</p></fieldset>"));
+    await fsView.RunScriptsAsync();
+    BrowserPageView.SnapshotPaintEnabled = true;
+    fsView.Relayout(800, 600);
+    SkiaSharp.SKBitmap RenderFs(BrowserPageView v)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 200));
+        v.Paint(surface.Canvas, 800);
+        using var img = surface.Snapshot();
+        return SkiaSharp.SKBitmap.FromImage(img);
+    }
+    using var gatedBmp = RenderFs(fsView);
+    var fsHold = Task.Run(() => fsView.Evaluate("var __e2 = Date.now() + 2000; var __y = 0; while (Date.now() < __e2) { __y += Math.sqrt(__y + 1); } __y"));
+    await Task.Delay(350);
+    using var snapBmp = RenderFs(fsView);
+    await fsHold;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    var fsEqual = gatedBmp.Width == snapBmp.Width && gatedBmp.Height == snapBmp.Height;
+    if (fsEqual)
+        for (int y = 0; y < gatedBmp.Height && fsEqual; y += 3)
+            for (int x = 0; x < gatedBmp.Width; x += 3)
+                if (gatedBmp.GetPixel(x, y) != snapBmp.GetPixel(x, y)) { fsEqual = false; break; }
+    Check(fsEqual, "104: snapshot paint of a fieldset page matches the gated paint (captured legend gaps equivalent)");
+    Console.WriteLine("Heavy-document layout regression checks passed");
+}
+else Console.WriteLine("104: skipped (no Lexbor/JSC)");
+
+// ---- 105. Snapshot coverage tranche 1 (scrolling programme,
+// Report 3): the advisor's P0 invariants at Checks level.
+// (a) Navigation isolation: retiring a document while its committed
+//     snapshot exists must never let the old document's pixels reach
+//     the replacement — snapshot paints after navigation render the
+//     NEW committed state.
+// (b) Resource lifetime: replacing an image's bytes while snapshot
+//     painting is enabled must surface the new image in both gated
+//     and snapshot paints, with no disposed-resource failure (the
+//     paint lease defers the retired context's teardown until
+//     paints drain).
+// (c) Resize during an outstanding evaluation: a snapshot paint at
+//     a new width while the gate is held renders the committed state
+//     without blocking; after release, the gated relayout records
+//     the new width exactly.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    SkiaSharp.SKColor PaintPixel105(BrowserPageView v, int width, int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(width, 200));
+        v.Paint(surface.Canvas, width);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    // (a) navigation isolation
+    using var navView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await navView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style><div style=\"background:#cc0000;width:300px;height:120px\"></div>"));
+    await navView.RunScriptsAsync();
+    BrowserPageView.SnapshotPaintEnabled = true;
+    navView.Relayout(800, 600);
+    var redPixel = PaintPixel105(navView, 800, 20, 20);
+    Check(Math.Abs(redPixel.Red - 0xCC) <= 10 && redPixel.Green <= 40,
+        "105a: page A committed state paints red");
+    var navHold = Task.Run(() => navView.Evaluate("var __e3 = Date.now() + 2500; var __z = 0; while (Date.now() < __e3) { __z += Math.sqrt(__z + 1); } __z"));
+    await Task.Delay(350);
+    var snapDuringHold = PaintPixel105(navView, 800, 20, 20);
+    Check(snapDuringHold == redPixel,
+        "105a: snapshot paint during the gate hold renders page A's committed state");
+    await navView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style><div style=\"background:#0033cc;width:300px;height:120px\"></div>"));
+    await navView.RunScriptsAsync();
+    await navHold;
+    navView.Relayout(800, 600);
+    var bluePixel = PaintPixel105(navView, 800, 20, 20);
+    Check(Math.Abs(bluePixel.Blue - 0xCC) <= 10 && bluePixel.Red <= 40,
+        "105a: after navigation, paints render page B (no retired-document pixels)");
+    var navHold2 = Task.Run(() => navView.Evaluate("var __e4 = Date.now() + 2000; var __w = 0; while (Date.now() < __e4) { __w += Math.sqrt(__w + 1); } __w"));
+    await Task.Delay(350);
+    var snapB = PaintPixel105(navView, 800, 20, 20);
+    Check(snapB == bluePixel,
+        "105a: snapshot paint after navigation renders page B's committed state, not the retired page's");
+    await navHold2;
+    // (c) resize during an outstanding evaluation
+    var resizeHold = Task.Run(() => navView.Evaluate("var __e5 = Date.now() + 2000; var __v = 0; while (Date.now() < __e5) { __v += Math.sqrt(__v + 1); } __v"));
+    await Task.Delay(350);
+    var resizeWatch = System.Diagnostics.Stopwatch.StartNew();
+    var narrowPixel = PaintPixel105(navView, 400, 20, 20);
+    Check(resizeWatch.ElapsedMilliseconds < 700 && narrowPixel == bluePixel,
+        "105c: snapshot paint at a new width during a gate hold does not block and renders the committed state");
+    await resizeHold;
+    navView.Relayout(400, 600);
+    Check(Math.Abs(navView.LastViewportWidth - 400) < 0.5,
+        "105c: gated relayout after release records the new width exactly");
+    BrowserPageView.SnapshotPaintEnabled = false;
+
+    // (b) image replacement against a live snapshot
+    var swapFetch = new SwappableImageFetcher();
+    using var imgView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), swapFetch), swapFetch, networkGrant);
+    await imgView.NavigateAsync(new Uri("https://img2.test/"));
+    await imgView.RunScriptsAsync();
+    for (int i = 0; i < 100 && (imgView.GetSnapshot()?.ImageRevision ?? 0) < 1; i++) await Task.Delay(20);
+    BrowserPageView.SnapshotPaintEnabled = true;
+    imgView.Relayout(400, 300);
+    var imgNode = imgView.Document!.Descendants(imgView.Document.DocumentNode).First(nd => nd.Kind == BrowserNodeKind.Element && nd.Name == "img");
+    var imgFrag = imgView.Layout!.Fragments.First(f => f.SourceNodeId == imgNode.Id);
+    int imgX = (int)(imgFrag.BorderBox.X + imgFrag.BorderBox.Width / 2);
+    int imgY = (int)(imgFrag.BorderBox.Y + imgFrag.BorderBox.Height / 2);
+    var imgRed = PaintPixel105(imgView, 400, imgX, imgY);
+    Check(imgRed.Red > 150 && imgRed.Blue < 90,
+        $"105b: initial image paints red (got {imgRed})");
+    var imgHold = Task.Run(() => imgView.Evaluate("var __e6 = Date.now() + 2000; var __u = 0; while (Date.now() < __e6) { __u += Math.sqrt(__u + 1); } __u"));
+    await Task.Delay(350);
+    var imgSnapRed = PaintPixel105(imgView, 400, imgX, imgY);
+    Check(imgSnapRed == imgRed,
+        "105b: snapshot paint during a gate hold renders the referenced image (lease keeps it alive)");
+    await imgHold;
+    var revBefore = imgView.GetSnapshot()?.ImageRevision ?? 0;
+    swapFetch.SwapToBlue();
+    imgView.Evaluate("document.querySelector('img').src = 'https://img2.test/pic.png?v=2'");
+    for (int i = 0; i < 200 && (imgView.GetSnapshot()?.ImageRevision ?? 0) <= revBefore; i++)
+    { await Task.Delay(20); if (i % 5 == 4) { imgView.PumpScriptTasks(); imgView.Relayout(400, 300); } }
+    Check((imgView.GetSnapshot()?.ImageRevision ?? 0) > revBefore,
+        $"105b: replacing the image source lands as a new image revision (src now {imgView.Evaluate("document.querySelector('img').src")}; image diagnostics: {string.Join(" | ", imgView.ImageDiagnostics)})");
+    imgView.Relayout(400, 300);
+    var imgBlue = PaintPixel105(imgView, 400, imgX, imgY);
+    Check(imgBlue.Blue > 120 && imgBlue.Red < 90,
+        $"105b: gated paint after replacement renders the new image (got {imgBlue})");
+    var imgHold2 = Task.Run(() => imgView.Evaluate("var __e7 = Date.now() + 2000; var __t = 0; while (Date.now() < __e7) { __t += Math.sqrt(__t + 1); } __t"));
+    await Task.Delay(350);
+    var imgSnapBlue = PaintPixel105(imgView, 400, imgX, imgY);
+    Check(imgSnapBlue == imgBlue,
+        "105b: snapshot paint after replacement renders the new image, not the retired bytes");
+    await imgHold2;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    Console.WriteLine("Snapshot coverage tranche-1 checks passed");
+}
+else Console.WriteLine("105: skipped (no Lexbor/JSC)");
+
+
+// ---- 106. Snapshot coverage tranche 2 (scrolling programme,
+// Report 4): the remaining advisor invariants at Checks level.
+// (a) Committed-state immutability + invalidation recovery: the
+//     live document mutates DURING a gate hold (the mutation runs
+//     inside the holding evaluation itself); snapshot paints must
+//     keep rendering the committed generation, and the first gated
+//     paint after release must render the mutated state.
+// (b) Hit testing against committed geometry: during the same
+//     hold, hit tests answer from the committed (laid-out)
+//     geometry, not the live document's new positions.
+// (c) Newly exposed content: a snapshot paint of a band far below
+//     the initially painted viewport renders committed content
+//     that was never in the first band.
+// (d) Bounded memory: repeated committed generations (mutate,
+//     relayout, snapshot paint under a hold) do not accumulate
+//     managed memory beyond a bounded allowance.
+// (e) Font-resource lifetime: a snapshot referencing a fetched
+//     @font-face typeface renders identically during a gate hold;
+//     a second context registering the same family from different
+//     bytes does not disturb the first context's committed
+//     rendering (the registry is process-global per family —
+//     first registration wins while both owners live, documented
+//     in FontResolver) and takes over only when the first owner
+//     retires.
+// Fixed/sticky positioning is NOT covered: the engine has no
+// consumer of the position property's fixed/sticky values at all
+// (platform gap, recorded in the programme list), so there is no
+// fixed/sticky behaviour for a snapshot paint to preserve.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    SkiaSharp.SKColor PaintPixel106(BrowserPageView v, int width, int x, int y, double translateY = 0, SkiaSharp.SKRect? visible = null)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(width, 400));
+        if (translateY != 0) surface.Canvas.Translate(0, (float)-translateY);
+        v.Paint(surface.Canvas, width, visible);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    string BusyMutate106(int ms) =>
+        $"var __e = Date.now() + {ms}; var __x = 0; var __m = false; while (Date.now() < __e) {{ __x += Math.sqrt(__x + 1); if (!__m && Date.now() > __e - {ms * 3 / 5}) {{ var a = document.getElementById('lnk'); a.setAttribute('style', 'display:block;background:#00cc00;width:300px;height:120px;margin-top:300px'); __m = true; }} }} __x";
+
+    // (a) + (b): immutability, hit testing, recovery
+    using var mutView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await mutView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style><a id=\"lnk\" href=\"https://example.com/target\" style=\"display:block;background:#cc0000;width:300px;height:120px\">go</a><p>filler</p>"));
+    await mutView.RunScriptsAsync();
+    BrowserPageView.SnapshotPaintEnabled = true;
+    mutView.Relayout(800, 600);
+    var committedRed = PaintPixel106(mutView, 800, 20, 20);
+    Check(Math.Abs(committedRed.Red - 0xCC) <= 10 && committedRed.Green <= 40,
+        "106a: committed state paints the link red at its laid-out position");
+    Check(mutView.HitTestLink(20, 20) == "https://example.com/target",
+        "106b: hit test at the committed position finds the link before the hold");
+    var mutHold = Task.Run(() => mutView.Evaluate(BusyMutate106(3000)));
+    await Task.Delay(1900); // the in-evaluation mutation fires at ~1.2s
+    var snapDuring = PaintPixel106(mutView, 800, 20, 20);
+    Check(snapDuring == committedRed,
+        "106a: snapshot paint during the hold still renders the committed generation (live mutation invisible)");
+    Check(mutView.HitTestLink(20, 20) == "https://example.com/target" && mutView.HitTestLink(20, 320) is null,
+        "106b: hit testing during the hold answers from committed geometry, not the mutated live positions");
+    await mutHold;
+    mutView.Relayout(800, 600);
+    var recoveredTop = PaintPixel106(mutView, 800, 20, 20);
+    var recoveredMoved = PaintPixel106(mutView, 800, 20, 320);
+    Check(recoveredTop.Red > 240 && recoveredTop.Green > 240 && Math.Abs(recoveredMoved.Green - 0xCC) <= 10 && recoveredMoved.Red <= 40,
+        "106a: after release, the gated paint renders the mutated state (invalidation recovery)");
+    Check(mutView.HitTestLink(20, 320) == "https://example.com/target" && mutView.HitTestLink(20, 20) is null,
+        "106b: after relayout, hit testing answers from the new geometry");
+    BrowserPageView.SnapshotPaintEnabled = false;
+
+    // (c): newly exposed content below the first band
+    using var tallView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await tallView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style><div style=\"background:#336699;height:800px\"></div><div style=\"background:#cc6600;height:400px\"></div>"));
+    await tallView.RunScriptsAsync();
+    BrowserPageView.SnapshotPaintEnabled = true;
+    tallView.Relayout(800, 600);
+    var firstBand = PaintPixel106(tallView, 800, 20, 20, 0, new SkiaSharp.SKRect(0, 0, 800, 400));
+    Check(Math.Abs(firstBand.Red - 0x33) <= 10 && Math.Abs(firstBand.Blue - 0x99) <= 10,
+        "106c: the first band paints the top block");
+    var tallHold = Task.Run(() => tallView.Evaluate("var __e2 = Date.now() + 2500; var __y = 0; while (Date.now() < __e2) { __y += Math.sqrt(__y + 1); } __y"));
+    await Task.Delay(400);
+    tallView.SetScrollOffset(0, 900);
+    var exposed = PaintPixel106(tallView, 800, 20, 50, 900, new SkiaSharp.SKRect(0, 900, 800, 1300));
+    Check(Math.Abs(exposed.Red - 0xCC) <= 10 && Math.Abs(exposed.Green - 0x66) <= 10 && exposed.Blue <= 40,
+        "106c: snapshot paint during a hold renders committed content in a band never painted before (scroll offset 900)");
+    await tallHold;
+    var exposedGated = PaintPixel106(tallView, 800, 20, 50, 900, new SkiaSharp.SKRect(0, 900, 800, 1300));
+    Check(exposedGated == exposed,
+        "106c: the gated paint of the same band after release matches the snapshot paint");
+    BrowserPageView.SnapshotPaintEnabled = false;
+
+    // (d): bounded memory across committed generations
+    using var memView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var memHtml = new StringBuilder();
+    memHtml.Append("<style>.row{display:block}.cell{display:inline-block;width:120px}</style><div id=\"cap\" style=\"background:#111111;width:200px;height:60px\"></div>");
+    for (int i = 0; i < 300; i++)
+        memHtml.Append($"<div class='row'><span class='cell'>Item {i}-1</span><span class='cell'>{(i * 37) % 997}</span><span class='cell'>tag{i % 7}</span></div>");
+    await memView.LoadBytesAsync(Encoding.UTF8.GetBytes(memHtml.ToString()));
+    await memView.RunScriptsAsync();
+    BrowserPageView.SnapshotPaintEnabled = true;
+    async Task Generation106(int i)
+    {
+        memView.Evaluate($"document.getElementById('cap').setAttribute('style', 'background:#{(i * 20 % 200 + 30):x2}3030;width:200px;height:60px')");
+        memView.Relayout(800, 600);
+        var h = Task.Run(() => memView.Evaluate("var __e3 = Date.now() + 450; var __z = 0; while (Date.now() < __e3) { __z += Math.sqrt(__z + 1); } __z"));
+        await Task.Delay(120);
+        _ = PaintPixel106(memView, 800, 20, 20);
+        await h;
+    }
+    for (int i = 0; i < 3; i++) await Generation106(i);
+    GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+    var memBefore = GC.GetTotalMemory(true);
+    for (int i = 3; i < 15; i++) await Generation106(i);
+    GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+    var memAfter = GC.GetTotalMemory(true);
+    Check(memAfter - memBefore < 20_000_000,
+        $"106d: managed memory stays bounded across 12 committed generations (delta {(memAfter - memBefore) / 1048576.0:F1} MB < 20 MB)");
+    BrowserPageView.SnapshotPaintEnabled = false;
+
+    // (e): font-resource lifetime (system-font fixtures, as in section 55)
+    if (File.Exists(@"C:\Windows\Fonts\arial.ttf") && File.Exists(@"C:\Windows\Fonts\times.ttf"))
+    {
+        long BandChecksum106(BrowserPageView v, int y0)
+        {
+            using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(600, 200));
+            v.Paint(surface.Canvas, 600);
+            using var img = surface.Snapshot();
+            using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+            long sum = 0;
+            for (int y = y0; y < y0 + 40; y += 2)
+                for (int x = 0; x < 200; x += 2)
+                { var p = bmp.GetPixel(x, y); sum += p.Red + p.Green * 3 + p.Blue * 7; }
+            return sum;
+        }
+        double WebWidth106(BrowserPageView v)
+        {
+            var layout106 = v.Relayout(600, 300)!;
+            var p = v.Document!.Descendants(v.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.Name == "p");
+            var tid = p.Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+            return layout106.Fragments.First(f => f.SourceNodeId == tid).BorderBox.Width;
+        }
+        var fontFetchA = new FontFace106Fetcher(@"C:\Windows\Fonts\arial.ttf");
+        using var fontViewA = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fontFetchA), fontFetchA, networkGrant);
+        await fontViewA.NavigateAsync(new Uri("https://font106.test/"));
+        double arialWidth = 0, timesWidth = 0;
+        for (int i = 0; i < 100; i++)
+        {
+            var w = WebWidth106(fontViewA);
+            var ps = fontViewA.Document!.Descendants(fontViewA.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+            var layout106 = fontViewA.Layout!;
+            double W(int idx) { var tid = ps[idx].Children.First(c => c.Kind == BrowserNodeKind.Text).Id; return layout106.Fragments.First(f => f.SourceNodeId == tid).BorderBox.Width; }
+            arialWidth = W(1); timesWidth = W(2);
+            if (Math.Abs(w - arialWidth) < 0.01) break;
+            await Task.Delay(50);
+        }
+        Check(Math.Abs(WebWidth106(fontViewA) - arialWidth) < 0.01,
+            "106e: the first context's web font measures like its Arial bytes");
+        BrowserPageView.SnapshotPaintEnabled = true;
+        fontViewA.Relayout(600, 300);
+        var fontBandY = 0;
+        {
+            var p0 = fontViewA.Document!.Descendants(fontViewA.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.Name == "p");
+            var tid0 = p0.Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+            fontBandY = (int)fontViewA.Layout!.Fragments.First(f => f.SourceNodeId == tid0).BorderBox.Y;
+        }
+        var gatedChecksum = BandChecksum106(fontViewA, fontBandY);
+        Check(gatedChecksum != 0, "106e: the web-font text band renders ink in the gated paint");
+        var fontHold = Task.Run(() => fontViewA.Evaluate("var __e4 = Date.now() + 2000; var __w = 0; while (Date.now() < __e4) { __w += Math.sqrt(__w + 1); } __w"));
+        await Task.Delay(350);
+        var snapChecksum = BandChecksum106(fontViewA, fontBandY);
+        Check(snapChecksum == gatedChecksum,
+            "106e: snapshot paint during a hold renders the fetched typeface identically (resource alive under the lease)");
+        await fontHold;
+        // A second context registers the same family from different bytes.
+        var fontFetchB = new FontFace106Fetcher(@"C:\Windows\Fonts\times.ttf");
+        using var fontViewB = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fontFetchB), fontFetchB, networkGrant);
+        await fontViewB.NavigateAsync(new Uri("https://font106.test/"));
+        // Documented registry semantics (FontResolver): the web-font
+        // registry is process-global per family — two live contexts
+        // registering the same family share the FIRST registration.
+        // So while A lives, B measures with A's Arial bytes, not its
+        // own Times bytes; the lifetime invariant that matters for
+        // snapshots is that B's registration cannot disturb A's
+        // committed rendering, and that B's registration takes over
+        // only when A's registration retires with its owner.
+        for (int i = 0; i < 100; i++)
+        {
+            var w = WebWidth106(fontViewB);
+            if (Math.Abs(w - arialWidth) < 0.01) break;
+            await Task.Delay(50);
+        }
+        Check(Math.Abs(WebWidth106(fontViewB) - arialWidth) < 0.01,
+            "106e: while both contexts live, the second context shares the first registration (documented registry limit)");
+        var fontHold2 = Task.Run(() => fontViewA.Evaluate("var __e5 = Date.now() + 2000; var __v = 0; while (Date.now() < __e5) { __v += Math.sqrt(__v + 1); } __v"));
+        await Task.Delay(350);
+        var snapChecksum2 = BandChecksum106(fontViewA, fontBandY);
+        Check(snapChecksum2 == gatedChecksum,
+            "106e: the first context's committed rendering is undisturbed by the second context's font registration");
+        await fontHold2;
+        BrowserPageView.SnapshotPaintEnabled = false;
+        fontViewA.Dispose();
+        // A fresh navigation forces a fresh layout in B (its cached
+        // layout cannot observe A's retirement on its own — no
+        // revision in B changes when another context is disposed).
+        await fontViewB.NavigateAsync(new Uri("https://font106.test/"));
+        for (int i = 0; i < 100; i++)
+        {
+            var w = WebWidth106(fontViewB);
+            if (Math.Abs(w - timesWidth) < 0.01) break;
+            await Task.Delay(50);
+        }
+        Check(Math.Abs(WebWidth106(fontViewB) - timesWidth) < 0.01 && Math.Abs(WebWidth106(fontViewB) - arialWidth) > 0.5,
+            "106e: once the first owner retires, the surviving context's registration takes over (replacement lands at owner lifetime, not before)");
+        Console.WriteLine("Snapshot coverage tranche-2 checks passed");
+    }
+    else Console.WriteLine("106e: skipped (no system font fixtures)");
+}
+else Console.WriteLine("106: skipped (no Lexbor/JSC)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -6463,6 +6903,30 @@ sealed class FontFaceFetcher(string fontFile) : PageFetcher
     {
         check(uri);
         if (uri.AbsolutePath == "/testface.ttf")
+            return Task.FromResult(new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile)));
+        return Task.FromResult(new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()));
+    }
+}
+
+/// <summary>Section 106e: like FontFaceFetcher but registers the
+/// family 'SwapFace106' at font106.test, so two contexts can hold
+/// the same family name from different bytes at once.</summary>
+sealed class FontFace106Fetcher(string fontFile) : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "@font-face { font-family: 'SwapFace106'; src: url('https://font106.test/swapface.ttf') format('truetype'); }"
+        + "p { font-size: 32px; } .web { font-family: 'SwapFace106'; } .sys { font-family: Arial; } .tnr { font-family: 'Times New Roman'; }"
+        + "</style></head><body>"
+        + "<p class=\"web\">QQ</p><p class=\"sys\">QQ</p><p class=\"tnr\">QQ</p>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        if (uri.AbsolutePath == "/swapface.ttf")
             return Task.FromResult(new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile)));
         return Task.FromResult(new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()));
     }
@@ -7734,6 +8198,27 @@ sealed class GatedImageFetcher : PageFetcher
         // has no SkiaSharp reference of its own to generate one.
         var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
         return new FetchedPage(uri, 200, "image/png", null, png);
+    }
+}
+
+/// <summary>Section 105b: serves one HTML page whose &lt;img&gt; bytes
+/// can be swapped mid-test (red PNG, then a blue PNG at a cache-busted
+/// URL), for image-replacement-against-a-snapshot evidence.</summary>
+sealed class SwappableImageFetcher : PageFetcher
+{
+    private static readonly byte[] RedPng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
+    private static readonly byte[] BluePng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAI0lEQVR4nGNgMD4zMGjU4lGLRy0etXjU4lGLRy0etXjkWAwA40AdDozVSBMAAAAASUVORK5CYII=");
+    private volatile byte[] current = RedPng;
+    public void SwapToBlue() => current = BluePng;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+        => Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes("<style>body{background:#ffffff}</style><img src='https://img2.test/pic.png' width='40' height='20'>")));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(new FetchedPage(uri, 200, "image/png", null, current));
     }
 }
 

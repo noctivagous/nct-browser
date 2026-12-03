@@ -490,10 +490,15 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     public object? Evaluate(string script)
     {
         ArgumentNullException.ThrowIfNull(script);
+        var waitWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            return EvaluateCore(script, null);
+            var waited = waitWatch?.ElapsedMilliseconds ?? 0;
+            var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+            var result = EvaluateCore(script, null);
+            if (WheelTrace.Enabled) WheelTrace.Log($"engine Evaluate wait={waited}ms hold={holdWatch!.ElapsedMilliseconds}ms");
+            return result;
         }
     }
 
@@ -534,12 +539,65 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    /// <summary>QueueTask without blocking on the gate (scrolling
+    /// programme, Report 2): false when the gate is held elsewhere or
+    /// the engine is disposed. The snapshot-paint path completes its
+    /// layout gate-free and must not wait out a running script just
+    /// to post the layout-observer notification.</summary>
+    public bool TryQueueTask(Action task)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (!System.Threading.Monitor.TryEnter(gate, 0)) return false;
+        try
+        {
+            if (disposed) return false;
+            scheduler.Post(task);
+            return true;
+        }
+        finally { System.Threading.Monitor.Exit(gate); }
+    }
+
+    /// <summary>RunTasks without blocking on the gate (scrolling
+    /// programme, Report 2): false when the gate is held elsewhere.
+    /// The shell's UI-thread pump uses this under snapshot painting
+    /// so a long evaluation cannot park the UI thread inside the
+    /// pump's gate acquisition; the next 100ms tick retries.</summary>
+    public bool TryRunTasks(int maxTasks, out int ran)
+    {
+        ran = 0;
+        if (!System.Threading.Monitor.TryEnter(gate, 0))
+        {
+            // Report 4: a skipped pump is itself trace evidence —
+            // the gate is held elsewhere (a long evaluation or a
+            // blocking RunTasks on another thread), and without this
+            // line flag-on holds through the TryRunTasks path were
+            // invisible in the trace (the Report-3 timer-variant
+            // finding). Mirrors the RunTasks span below.
+            if (WheelTrace.Enabled) WheelTrace.Log("engine TryRunTasks gate-held skip");
+            return false;
+        }
+        try
+        {
+            if (disposed) return false;
+            var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+            ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            if (WheelTrace.Enabled) WheelTrace.Log($"engine TryRunTasks wait=0ms hold={holdWatch!.ElapsedMilliseconds}ms ran={ran}");
+            return true;
+        }
+        finally { System.Threading.Monitor.Exit(gate); }
+    }
+
     public int RunTasks(int maxTasks = 32)
     {
+        var waitWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         lock (gate)
         {
             if (disposed) return 0;
-            return scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            var waited = waitWatch?.ElapsedMilliseconds ?? 0;
+            var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+            var ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            if (WheelTrace.Enabled) WheelTrace.Log($"engine RunTasks wait={waited}ms hold={holdWatch!.ElapsedMilliseconds}ms ran={ran}");
+            return ran;
         }
     }
 
