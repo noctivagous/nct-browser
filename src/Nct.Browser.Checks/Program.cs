@@ -5840,6 +5840,116 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("104: skipped (no Lexbor/JSC)");
 
+// ---- 105. Snapshot coverage tranche 1 (scrolling programme,
+// Report 3): the advisor's P0 invariants at Checks level.
+// (a) Navigation isolation: retiring a document while its committed
+//     snapshot exists must never let the old document's pixels reach
+//     the replacement — snapshot paints after navigation render the
+//     NEW committed state.
+// (b) Resource lifetime: replacing an image's bytes while snapshot
+//     painting is enabled must surface the new image in both gated
+//     and snapshot paints, with no disposed-resource failure (the
+//     paint lease defers the retired context's teardown until
+//     paints drain).
+// (c) Resize during an outstanding evaluation: a snapshot paint at
+//     a new width while the gate is held renders the committed state
+//     without blocking; after release, the gated relayout records
+//     the new width exactly.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    SkiaSharp.SKColor PaintPixel105(BrowserPageView v, int width, int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(width, 200));
+        v.Paint(surface.Canvas, width);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    // (a) navigation isolation
+    using var navView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await navView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style><div style=\"background:#cc0000;width:300px;height:120px\"></div>"));
+    await navView.RunScriptsAsync();
+    BrowserPageView.SnapshotPaintEnabled = true;
+    navView.Relayout(800, 600);
+    var redPixel = PaintPixel105(navView, 800, 20, 20);
+    Check(Math.Abs(redPixel.Red - 0xCC) <= 10 && redPixel.Green <= 40,
+        "105a: page A committed state paints red");
+    var navHold = Task.Run(() => navView.Evaluate("var __e3 = Date.now() + 2500; var __z = 0; while (Date.now() < __e3) { __z += Math.sqrt(__z + 1); } __z"));
+    await Task.Delay(350);
+    var snapDuringHold = PaintPixel105(navView, 800, 20, 20);
+    Check(snapDuringHold == redPixel,
+        "105a: snapshot paint during the gate hold renders page A's committed state");
+    await navView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style><div style=\"background:#0033cc;width:300px;height:120px\"></div>"));
+    await navView.RunScriptsAsync();
+    await navHold;
+    navView.Relayout(800, 600);
+    var bluePixel = PaintPixel105(navView, 800, 20, 20);
+    Check(Math.Abs(bluePixel.Blue - 0xCC) <= 10 && bluePixel.Red <= 40,
+        "105a: after navigation, paints render page B (no retired-document pixels)");
+    var navHold2 = Task.Run(() => navView.Evaluate("var __e4 = Date.now() + 2000; var __w = 0; while (Date.now() < __e4) { __w += Math.sqrt(__w + 1); } __w"));
+    await Task.Delay(350);
+    var snapB = PaintPixel105(navView, 800, 20, 20);
+    Check(snapB == bluePixel,
+        "105a: snapshot paint after navigation renders page B's committed state, not the retired page's");
+    await navHold2;
+    // (c) resize during an outstanding evaluation
+    var resizeHold = Task.Run(() => navView.Evaluate("var __e5 = Date.now() + 2000; var __v = 0; while (Date.now() < __e5) { __v += Math.sqrt(__v + 1); } __v"));
+    await Task.Delay(350);
+    var resizeWatch = System.Diagnostics.Stopwatch.StartNew();
+    var narrowPixel = PaintPixel105(navView, 400, 20, 20);
+    Check(resizeWatch.ElapsedMilliseconds < 700 && narrowPixel == bluePixel,
+        "105c: snapshot paint at a new width during a gate hold does not block and renders the committed state");
+    await resizeHold;
+    navView.Relayout(400, 600);
+    Check(Math.Abs(navView.LastViewportWidth - 400) < 0.5,
+        "105c: gated relayout after release records the new width exactly");
+    BrowserPageView.SnapshotPaintEnabled = false;
+
+    // (b) image replacement against a live snapshot
+    var swapFetch = new SwappableImageFetcher();
+    using var imgView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), swapFetch), swapFetch, networkGrant);
+    await imgView.NavigateAsync(new Uri("https://img2.test/"));
+    await imgView.RunScriptsAsync();
+    for (int i = 0; i < 100 && (imgView.GetSnapshot()?.ImageRevision ?? 0) < 1; i++) await Task.Delay(20);
+    BrowserPageView.SnapshotPaintEnabled = true;
+    imgView.Relayout(400, 300);
+    var imgNode = imgView.Document!.Descendants(imgView.Document.DocumentNode).First(nd => nd.Kind == BrowserNodeKind.Element && nd.Name == "img");
+    var imgFrag = imgView.Layout!.Fragments.First(f => f.SourceNodeId == imgNode.Id);
+    int imgX = (int)(imgFrag.BorderBox.X + imgFrag.BorderBox.Width / 2);
+    int imgY = (int)(imgFrag.BorderBox.Y + imgFrag.BorderBox.Height / 2);
+    var imgRed = PaintPixel105(imgView, 400, imgX, imgY);
+    Check(imgRed.Red > 150 && imgRed.Blue < 90,
+        $"105b: initial image paints red (got {imgRed})");
+    var imgHold = Task.Run(() => imgView.Evaluate("var __e6 = Date.now() + 2000; var __u = 0; while (Date.now() < __e6) { __u += Math.sqrt(__u + 1); } __u"));
+    await Task.Delay(350);
+    var imgSnapRed = PaintPixel105(imgView, 400, imgX, imgY);
+    Check(imgSnapRed == imgRed,
+        "105b: snapshot paint during a gate hold renders the referenced image (lease keeps it alive)");
+    await imgHold;
+    var revBefore = imgView.GetSnapshot()?.ImageRevision ?? 0;
+    swapFetch.SwapToBlue();
+    imgView.Evaluate("document.querySelector('img').src = 'https://img2.test/pic.png?v=2'");
+    for (int i = 0; i < 200 && (imgView.GetSnapshot()?.ImageRevision ?? 0) <= revBefore; i++)
+    { await Task.Delay(20); if (i % 5 == 4) { imgView.PumpScriptTasks(); imgView.Relayout(400, 300); } }
+    Check((imgView.GetSnapshot()?.ImageRevision ?? 0) > revBefore,
+        $"105b: replacing the image source lands as a new image revision (src now {imgView.Evaluate("document.querySelector('img').src")}; image diagnostics: {string.Join(" | ", imgView.ImageDiagnostics)})");
+    imgView.Relayout(400, 300);
+    var imgBlue = PaintPixel105(imgView, 400, imgX, imgY);
+    Check(imgBlue.Blue > 120 && imgBlue.Red < 90,
+        $"105b: gated paint after replacement renders the new image (got {imgBlue})");
+    var imgHold2 = Task.Run(() => imgView.Evaluate("var __e7 = Date.now() + 2000; var __t = 0; while (Date.now() < __e7) { __t += Math.sqrt(__t + 1); } __t"));
+    await Task.Delay(350);
+    var imgSnapBlue = PaintPixel105(imgView, 400, imgX, imgY);
+    Check(imgSnapBlue == imgBlue,
+        "105b: snapshot paint after replacement renders the new image, not the retired bytes");
+    await imgHold2;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    Console.WriteLine("Snapshot coverage tranche-1 checks passed");
+}
+else Console.WriteLine("105: skipped (no Lexbor/JSC)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -7366,6 +7476,27 @@ sealed class GatedImageFetcher : PageFetcher
         // has no SkiaSharp reference of its own to generate one.
         var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
         return new FetchedPage(uri, 200, "image/png", null, png);
+    }
+}
+
+/// <summary>Section 105b: serves one HTML page whose &lt;img&gt; bytes
+/// can be swapped mid-test (red PNG, then a blue PNG at a cache-busted
+/// URL), for image-replacement-against-a-snapshot evidence.</summary>
+sealed class SwappableImageFetcher : PageFetcher
+{
+    private static readonly byte[] RedPng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC");
+    private static readonly byte[] BluePng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAI0lEQVR4nGNgMD4zMGjU4lGLRy0etXjU4lGLRy0etXjkWAwA40AdDozVSBMAAAAASUVORK5CYII=");
+    private volatile byte[] current = RedPng;
+    public void SwapToBlue() => current = BluePng;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+        => Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes("<style>body{background:#ffffff}</style><img src='https://img2.test/pic.png' width='40' height='20'>")));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, string method, byte[]? body, string? contentType, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(new FetchedPage(uri, 200, "image/png", null, current));
     }
 }
 
