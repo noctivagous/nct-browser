@@ -66,8 +66,43 @@ request-to-response map). The browser's side of the contract:
   (network, MIME, CORS on the final response) records no alias and
   fails the importing module with a diagnostic, as before.
 
-Patched DLL: 34,813,440 bytes, SHA-256
+Patched DLL (module shim only): 34,813,440 bytes, SHA-256
 CAB2C1604E47D3D9E054D94A1658EBF5F5CE809877621CCEC4769A1946D5AAFE.
+
+## Workstream A: native microtask enqueue (2026-12-03)
+
+The same patched file (`module-shim.patch` is now +356/−4, still one
+file) also carries the native microtask machinery that replaced the
+Promise-based `queueMicrotask`:
+
+- `NCTJSCEnqueueMicrotask(JSGlobalContextRef, JSValueRef) -> bool`:
+  validates the value is callable (false otherwise, so the host
+  throws the spec TypeError) and enqueues it on the VM's own
+  microtask queue as a dispatcher task (`NCTMicrotaskDispatcher`, a
+  file-local `MicrotaskDispatcher` subclass). The dispatcher invokes
+  the callback with `this = undefined` and zero arguments under a
+  top exception scope; an exception is forwarded through the global's
+  `reportUncaughtExceptionAtEventLoop` method-table entry, the same
+  path internal jobs use. Termination exceptions are never cleared
+  by the dispatcher (the `clearExceptionExceptTermination` pattern),
+  so a termination still stops the checkpoint.
+- Liveness: the shared VM queue roots queued tasks, so each context
+  owns a RefCounted alive flag that enqueue captures into the
+  dispatcher. `NCTJSCInvalidateMicrotaskContext(JSGlobalContextRef)`
+  flips it — the host calls it when a page's bindings are disposed —
+  and a task whose flag is down returns `Discard` without running.
+- `NCTJSCSetUncaughtExceptionCallback(fn, host)`:
+  `JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop` now also
+  forwards the original thrown value to the registered host
+  callback, which routes it into the page's error reporting. This
+  also surfaces uncaught internal-job exceptions that the base
+  implementation (an empty no-op) discarded before. A re-entrancy
+  guard prevents recursive reporting loops.
+
+Patched DLL (module shim + Workstream A): 34,818,048 bytes, SHA-256
+64752A1A0B8F93CBF9BF981124D643743A160C9EE47BF62EC9E1387CB8A3E5BF.
+Verified by Checks section 94 (fixtures A/B/combined, ordering,
+exception forwarding, GC pressure, disposal isolation).
 
 Proven by a standalone harness (cyclic two-module graph sharing a global
 with a classic script, live bindings across the cycle, `import.meta.url`,

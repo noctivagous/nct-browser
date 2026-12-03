@@ -4741,6 +4741,175 @@ else Console.WriteLine("skip: lexbor or JSC unavailable - tier-2 fetch/XHR check
 
 Console.WriteLine("Browser page-context checks passed");
 
+// 94: native microtask enqueue (Workstream A) — queueMicrotask and
+// MutationObserver delivery ride the VM's own microtask queue through
+// the shim's dispatcher tasks (NCTJSCEnqueueMicrotask), so no
+// page-replaceable Promise — global or prototype — is consulted.
+// Covers the advisor's acceptance tracker for A: fixtures A, B and
+// the combined control; FIFO against native promise jobs; nesting;
+// enqueue from inside a reaction; the checkpoint boundary at nested
+// host calls (A4); strict this/arguments (A1); synchronous TypeError
+// for non-callables; exception forwarding with the original value
+// (A3); GC pressure while queued; disposal and cross-engine
+// isolation (A2). The termination-exception item is structural: NCT
+// installs no script watchdog, and the dispatcher follows
+// runMicrotask's clearExceptionExceptTermination pattern, so a
+// termination exception still stops the checkpoint. The Discard
+// branch of the liveness flag is defense-in-depth: on the serialized
+// engine thread every drain precedes any Dispose, so no Checks case
+// can leave a job queued across a disposal; the flag covers the
+// BindDocument-replacement path, and the disposal cases below pin
+// the observable safety properties.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // Fixture pages through the full view pipeline.
+    var mt94Fetcher = new MicrotaskFixtureFetcher();
+    async Task<string> Mt94Log(string path)
+    {
+        using var v = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mt94Fetcher), mt94Fetcher, pageCapabilities: networkGrant);
+        await v.NavigateAsync(new Uri("https://mt94.test" + path));
+        v.PumpScriptTasks();
+        return v.Evaluate("(window.__log || []).join(',')") as string ?? "";
+    }
+    async Task<string> Mt94Errs(string path)
+    {
+        using var v = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mt94Fetcher), mt94Fetcher, pageCapabilities: networkGrant);
+        await v.NavigateAsync(new Uri("https://mt94.test" + path));
+        v.PumpScriptTasks();
+        return v.Evaluate("(window.__errs || []).join(',')") as string ?? "";
+    }
+
+    var mt94LogA = await Mt94Log("/a");
+    Check(mt94LogA == "sync1-done,native-pre-ctor:a1,native-pre-then:a2,native-after-throw,replaced,sync3-done,mp-reaction:b1,native-post-ctor:a3,native-post-then:a4,qm-ran,qm-after-throw,mo-ran,async-ran,mp-caught:mp-boom",
+        "94: fixture A (global Promise replacement) delivers the full Chrome reference log (saw: " + mt94LogA + ")");
+    Check(await Mt94Errs("/a") == "", "94: fixture A records no synchronous errors");
+
+    var mt94LogB = await Mt94Log("/b");
+    Check(mt94LogB == "sync1-done,native-pre-ctor,native-pre-then,patched,sync3-done,direct-then:c2,qm:c3,qm-after-throw:c4,mo:c5,async-inside:c6,patched-then:c1,patched-caught:c7:then-boom,patched-chain:c8:5,async-result:c6",
+        "94: fixture B (prototype then patch only) delivers the full Chrome reference log (saw: " + mt94LogB + ")");
+    Check(await Mt94Errs("/b") == "", "94: fixture B records no synchronous errors");
+
+    var mt94LogC = await Mt94Log("/c");
+    var mt94CEntries = mt94LogC.Split(',', StringSplitOptions.RemoveEmptyEntries);
+    foreach (var expected in new[] { "native-pre-ctor", "native-pre-then", "patched-then:c1", "direct-then:c2", "qm:c3", "qm-after-throw:c4", "mo:c5", "replaced:c6", "async-inside:c7", "async-result:c7", "replaced-chain:c8:9", "replaced-caught:c8:rp-boom" })
+        Check(mt94CEntries.Count(e => e == expected) == 1, "94: combined fixture delivers channel " + expected + " exactly once (saw: " + mt94LogC + ")");
+    Check(mt94CEntries.Length >= 3 && mt94CEntries[0] == "sync1-done"
+        && Array.IndexOf(mt94CEntries, "both-installed") > 0
+        && Array.IndexOf(mt94CEntries, "both-installed") < Array.IndexOf(mt94CEntries, "sync3-done"),
+        "94: combined fixture keeps its sync markers in order (saw: " + mt94LogC + ")");
+    Check(Array.IndexOf(mt94CEntries, "qm:c3") < Array.IndexOf(mt94CEntries, "qm-after-throw:c4"),
+        "94: combined fixture keeps queueMicrotask FIFO (throwing callback before its successor)");
+    Check(mt94LogC == "sync1-done,native-pre-ctor,native-pre-then,both-installed,sync3-done,direct-then:c2,qm:c3,qm-after-throw:c4,mo:c5,replaced:c6,async-inside:c7,patched-then:c1,async-result:c7,replaced-chain:c8:9,replaced-caught:c8:rp-boom",
+        "94: combined fixture delivers the exact pinned order (observed under A and FIFO-reasoned; Chrome trace is a compatibility-suite item)");
+    Check(await Mt94Errs("/c") == "", "94: combined fixture records no synchronous errors");
+
+    // MutationObserver batching through the view: two mutations, one
+    // delivery carrying both records.
+    var mt94MoFetcher = new ApiFetcher();
+    var mt94MoView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mt94MoFetcher), mt94MoFetcher, pageCapabilities: networkGrant);
+    await mt94MoView.NavigateAsync(new Uri("https://api.test/"));
+    mt94MoView.Evaluate("window.__mo94 = []; new MutationObserver(function (recs) { window.__mo94.push(recs.length); }).observe(document.body, { childList: true }); document.body.appendChild(document.createElement('i')); document.body.appendChild(document.createElement('b'));");
+    Check((mt94MoView.Evaluate("window.__mo94.join(',')") as string ?? "") == "2", "94: MutationObserver delivery batches two mutations into one callback with two records");
+    mt94MoView.Dispose();
+
+    // Engine-level semantics.
+    var mt94Engine = new JavaScriptCoreEngine();
+    var mt94Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt94"), null).Document;
+    mt94Engine.BindDocument(mt94Doc);
+    string Mt94Ev(string script) => mt94Engine.Evaluate(script) as string ?? "";
+    Check(JavaScriptCoreEngine.UncaughtReportingAvailable, "94: the shim's uncaught-exception registration is available");
+    Check(Mt94Ev("typeof queueMicrotask") == "function", "94: queueMicrotask is installed as a function");
+
+    // A1: strict receiver and argument count.
+    mt94Engine.Evaluate("globalThis.__qmThis = 'unset'; globalThis.__qmArgc = -1; queueMicrotask(function () { 'use strict'; globalThis.__qmThis = this === undefined ? 'undefined' : 'other'; globalThis.__qmArgc = arguments.length; });");
+    Check(Mt94Ev("__qmThis") == "undefined" && (double?)mt94Engine.Evaluate("__qmArgc") == 0, "94: the callback runs with this === undefined and zero arguments (A1)");
+
+    // FIFO against native promise jobs, nesting, reaction enqueue.
+    mt94Engine.Evaluate("globalThis.__fifo = []; Promise.resolve().then(() => __fifo.push('p1')); queueMicrotask(() => __fifo.push('q1')); Promise.resolve().then(() => __fifo.push('p2')); queueMicrotask(() => __fifo.push('q2'));");
+    Check(Mt94Ev("__fifo.join(',')") == "p1,q1,p2,q2", "94: queueMicrotask interleaves with native promise jobs in FIFO order");
+    mt94Engine.Evaluate("globalThis.__nest = []; queueMicrotask(() => { __nest.push('q1'); queueMicrotask(() => __nest.push('q1-inner')); }); queueMicrotask(() => __nest.push('q2'));");
+    Check(Mt94Ev("__nest.join(',')") == "q1,q2,q1-inner", "94: a nested queueMicrotask runs after already-queued jobs");
+    mt94Engine.Evaluate("globalThis.__rx = []; Promise.resolve().then(() => { __rx.push('r1'); queueMicrotask(() => __rx.push('qm-in-r')); }); Promise.resolve().then(() => __rx.push('r2'));");
+    Check(Mt94Ev("__rx.join(',')") == "r1,r2,qm-in-r", "94: queueMicrotask from inside a promise reaction queues behind pending reactions");
+
+    // Non-callable arguments throw a synchronous TypeError.
+    foreach (var bad in new[] { "queueMicrotask(42)", "queueMicrotask()", "queueMicrotask('x')" })
+    {
+        var mt94Threw = false;
+        try { mt94Engine.Evaluate(bad); }
+        catch (JavaScriptException ex) { mt94Threw = ex.Message.Contains("TypeError"); }
+        Check(mt94Threw, "94: " + bad + " throws a synchronous TypeError");
+    }
+
+    // A3: exception forwarding — original value, successor runs,
+    // exactly one report, no spurious rejection reporting.
+    var mt94ErrBefore = mt94Engine.DispatchErrors.Count;
+    mt94Engine.Evaluate("queueMicrotask(() => { throw new Error('qm-boom-94'); }); queueMicrotask(() => { globalThis.__afterThrow = 'ran'; });");
+    Check(Mt94Ev("__afterThrow") == "ran", "94: the successor microtask executes after a throwing callback");
+    Check(mt94Engine.DispatchErrors.Count == mt94ErrBefore + 1 && mt94Engine.DispatchErrors[mt94ErrBefore].Contains("qm-boom-94"),
+        "94: a throwing callback reports its original Error exactly once (saw: " + string.Join(" | ", mt94Engine.DispatchErrors.Skip(mt94ErrBefore)) + ")");
+    mt94ErrBefore = mt94Engine.DispatchErrors.Count;
+    mt94Engine.Evaluate("queueMicrotask(() => { throw 'plain-string-94'; });");
+    Check(mt94Engine.DispatchErrors.Count == mt94ErrBefore + 1 && mt94Engine.DispatchErrors[mt94ErrBefore] == "plain-string-94",
+        "94: a thrown non-Error string is forwarded as the original value");
+    mt94ErrBefore = mt94Engine.DispatchErrors.Count;
+    mt94Engine.Evaluate("queueMicrotask(() => { throw 42; });");
+    Check(mt94Engine.DispatchErrors.Count == mt94ErrBefore + 1 && mt94Engine.DispatchErrors[mt94ErrBefore] == "42",
+        "94: a thrown number is forwarded as the original value");
+    mt94ErrBefore = mt94Engine.DispatchErrors.Count;
+    mt94Engine.Evaluate("Promise.reject(new Error('unhandled-94')); Promise.resolve().then(() => { throw new Error('reaction-boom-94'); });");
+    Check(mt94Engine.DispatchErrors.Count == mt94ErrBefore,
+        "94: promise rejections (unhandled or from a throwing reaction) are NOT reported as uncaught exceptions — rejection reporting is Workstream B, and A adds no spurious report");
+
+    // A4: the checkpoint boundary — a microtask enqueued inside a
+    // nested host call (window.dispatchEvent delivering to a
+    // listener) must not run before the enclosing script finishes.
+    mt94Engine.Evaluate("globalThis.__a4 = []; window.addEventListener('nct-a4', function () { __a4.push('listener'); queueMicrotask(function () { __a4.push('qm'); }); __a4.push('listener-after'); }); window.dispatchEvent(new Event('nct-a4')); __a4.push('after-dispatch');");
+    Check(Mt94Ev("__a4.join(',')") == "listener,listener-after,after-dispatch,qm",
+        "94: no premature microtask execution inside a nested host call (A4) (saw: " + Mt94Ev("__a4.join(',')") + ")");
+    // A4 second half: a host-to-JS callback (a timer) that itself
+    // calls queueMicrotask — the microtask drains before the next task.
+    mt94Engine.Evaluate("globalThis.__tc = []; setTimeout(function () { __tc.push('timer'); queueMicrotask(function () { __tc.push('qm-from-timer'); }); }, 0); setTimeout(function () { __tc.push('timer2'); }, 0);");
+    for (var i = 0; i < 200 && Mt94Ev("__tc.join(',')") != "timer,qm-from-timer,timer2"; i++) { mt94Engine.RunTasks(10); await Task.Delay(5); }
+    Check(Mt94Ev("__tc.join(',')") == "timer,qm-from-timer,timer2",
+        "94: a timer callback's queueMicrotask drains before the next task (A4) (saw: " + Mt94Ev("__tc.join(',')") + ")");
+
+    // GC pressure while queued: a callback referenced only by the
+    // queue must survive churn that forces collections mid-checkpoint.
+    mt94Engine.Evaluate("globalThis.__gc = []; (function () { var f = function () { __gc.push('lonely'); }; queueMicrotask(f); })(); for (var i = 0; i < 40; i++) queueMicrotask(function () { var junk = []; for (var j = 0; j < 20000; j++) junk.push({ a: j, s: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' }); __gc.push('churn'); }); queueMicrotask(function () { __gc.push('tail'); });");
+    Check(Mt94Ev("__gc[0] + ',' + __gc[__gc.length - 1] + ',' + __gc.length") == "lonely,tail,42",
+        "94: queued callbacks survive GC pressure mid-checkpoint (queue rooting)");
+
+    // A2: cross-engine isolation and disposal safety.
+    var mt94Iso = new JavaScriptCoreEngine();
+    var mt94IsoDoc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt94-iso"), null).Document;
+    mt94Iso.BindDocument(mt94IsoDoc);
+    mt94Engine.Evaluate("globalThis.__iso = []; queueMicrotask(() => __iso.push('e1'));");
+    mt94Iso.Evaluate("globalThis.__iso = []; queueMicrotask(() => __iso.push('e2'));");
+    Check(Mt94Ev("__iso.join(',')") == "e1" && (mt94Iso.Evaluate("__iso.join(',')") as string) == "e2",
+        "94: two engines' microtask queues are isolated");
+    mt94Engine.Dispose();
+    Check(mt94Engine.RunTasks() == 0, "94: a disposed engine pumps nothing");
+    mt94Iso.Evaluate("queueMicrotask(() => { globalThis.__iso.push('e2-after'); });");
+    Check((mt94Iso.Evaluate("__iso.join(',')") as string) == "e2,e2-after",
+        "94: disposing one engine leaves the other's queue working (shared-state isolation)");
+    mt94Iso.Dispose();
+
+    // Navigation replacement at view level: the old page's queued
+    // callbacks belong to its own (now disposed) context; the new
+    // page starts clean.
+    var mt94NavFetcher = new ApiFetcher();
+    var mt94NavView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mt94NavFetcher), mt94NavFetcher, pageCapabilities: networkGrant);
+    await mt94NavView.NavigateAsync(new Uri("https://api.test/"));
+    mt94NavView.Evaluate("window.__navMark = []; queueMicrotask(() => window.__navMark.push('a-qm'));");
+    Check((mt94NavView.Evaluate("window.__navMark.join(',')") as string ?? "") == "a-qm", "94: a page's own microtask runs in its own page");
+    await mt94NavView.NavigateAsync(new Uri("https://api.test/"));
+    Check((mt94NavView.Evaluate("typeof window.__navMark") as string ?? "") == "undefined", "94: after navigation the successor page has none of the old page's microtask state");
+    mt94NavView.Dispose();
+    Console.WriteLine("Browser native-microtask (Workstream A) checks passed");
+}
+else Console.WriteLine("94: skipped (no Lexbor/JSC)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -5312,6 +5481,35 @@ sealed class DenyNavFetcher : PageFetcher
             _ => throw new HttpRequestException($"no denynav handler for {uri.AbsolutePath}"),
         });
     }
+}
+
+/// <summary>Section 94's fetcher: serves the microtask fixtures from
+/// tools/fixtures/microtask (located by walking up from the test
+/// binary and the working directory) so the Checks pin the same files
+/// the investigation used.</summary>
+sealed class MicrotaskFixtureFetcher : PageFetcher
+{
+    private static string FixtureText(string name)
+    {
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
+            {
+                var candidate = Path.Combine(dir.FullName, "tools", "fixtures", "microtask", name);
+                if (File.Exists(candidate)) return File.ReadAllText(candidate);
+            }
+        }
+        throw new FileNotFoundException("microtask fixture not found: " + name);
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(uri.AbsolutePath switch
+        {
+            "/a" => FixtureText("reduction.html"),
+            "/b" => FixtureText("fixture-b.html"),
+            "/c" => FixtureText("fixture-c.html"),
+            _ => throw new HttpRequestException("no mt94 fixture for " + uri.AbsolutePath),
+        })));
 }
 
 sealed class ApiFetcher : PageFetcher

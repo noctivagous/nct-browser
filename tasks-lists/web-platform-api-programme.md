@@ -398,3 +398,71 @@ Location fix. The Chrome-side predicate readout via the CDP
 probe's pred mode is still owed (that harness branch
 currently emits no predicate lines; the NCT values stand on
 the Step-19 probe run recorded in the investigation notes).
+
+Addendum 2026-12-03 (later): the JSC capability inventory and
+the bounded freyr spin trace are done, and Report 9 has gone to
+the advisor. The full inventory is
+docs/jsc-capability-inventory.md; the headlines: the microtask
+queue at the pinned revision is the 2025 MicrotaskQueue design
+(per-VM shared queue, drained at API-lock drop via
+VM::drainMicrotasks; jobs are QueuedTask records - internal enum
+jobs or JSMicrotaskDispatcher tasks; the queue's marked deque
+roots queued callbacks, so a native enqueue cannot repeat the
+Location failure mode); job exceptions route to the method
+table's reportUncaughtExceptionAtEventLoop, never to a rejected
+promise, and that hook is currently a no-op for the API global;
+rejection tracking needs no new JSC hook - the method table's
+promiseRejectionTracker is already wired (base implementation
+feeds the VM's delayed notification list) and the VM already
+implements the HTML-timing callback via the realm's
+unhandledRejectionCallback at checkpoint exhaustion. Workstream
+A is a shim export (NCTJSCEnqueueMicrotask) plus a dispatcher;
+workstream B is a tracker override (preserving the base call)
+plus an install export for the realm callback, with
+PromiseRejectionEvent built in DomBindings. The bounded spin
+trace (one 60 s run, diagnostic JSC counters, reverted after)
+shows the freyr spin is a single microtask checkpoint that never
+exits: entered with one job queued, depth 1 throughout,
+3.6 million jobs executed in ~34 s of process CPU, queue empty
+at every dequeue - a one-for-one self-perpetuating job chain.
+That rules out a stuck job body, a synchronous script loop,
+checkpoint recursion and a growing backlog; which job
+self-perpetuates is the replay-under-corrected-scheduling
+question, as sequenced. Next: the advisor's architecture
+selection on Report 9, then implementation of A, then the
+fixture battery, then the replay, then B.
+
+## Workstream A implemented (2026-12-03)
+
+Native microtask enqueue is built and gated. The shim
+(module-shim.patch, still one file, now +356/-4) adds
+NCTJSCEnqueueMicrotask (a file-local MicrotaskDispatcher whose
+tasks ride the VM queue; callback invoked with this = undefined,
+zero arguments; exceptions forward through
+reportUncaughtExceptionAtEventLoop), NCTJSCInvalidateMicrotaskContext
+(a per-context alive flag the dispatcher checks - the liveness
+mechanism, since the shared queue roots queued tasks) and
+NCTJSCSetUncaughtExceptionCallback (the event-loop hook now also
+forwards the original thrown value to the host's page error
+reporting). New DLL: 34,818,048 bytes, SHA-256 64752A1A....
+DomBindings' queueMicrotask is a host function over the export;
+the Promise-based body and the NCT_QM_NATIVE diagnostic variant
+are deleted; MutationObserver delivery enqueues through the same
+native path. Checks section 94 (42 checks) pins fixtures A and B
+to their Chrome reference logs entry-for-entry, adds the combined
+fixture C (global replacement AND prototype patch; NCT order
+pinned, Chrome trace still owed), and covers FIFO vs native jobs,
+nesting, reaction enqueue, the A4 checkpoint boundary, strict
+this/arguments, synchronous TypeError, original-value exception
+forwarding (Error, string, number), no spurious rejection report,
+GC pressure while queued, and disposal/cross-engine isolation.
+Full Checks: 1040 ok / 0 failed; ParityChecks exit 0. A-only
+replay (fwn-probe2, full Tom's pass, no diagnostic switches): the
+fwcdn chunk re-import is SETTLED at the first 2 s poll - the
+one-for-one self-perpetuating chain does NOT persist under
+corrected scheduling; it was a product of the defective
+queueMicrotask, not of freyr's own machinery. Still owed:
+Workstream B (rejection reporting, per the advisor's amended
+design), the four-configuration matrix, live Slashdot Location
+verification, the deferred staircase + comparison suite, and
+Report 10 to the advisor.

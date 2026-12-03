@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>fixture-c</title></head>
+<body>
+<div id="x">x</div>
+<script>
+"use strict";
+// Fixture C (combined control, Workstream A): BOTH replacement shapes
+// at once -- the global Promise is replaced (fixture A shape) AND the
+// captured native Promise.prototype.then is patched (fixture B
+// shape). A correct queueMicrotask consults neither, so every
+// channel must deliver.
+window.__log = [];
+window.__errs = [];
+window.__note = function (s) { window.__log.push(s); };
+window.__guard = function (tag, fn) {
+  try { fn(); } catch (e) { window.__errs.push(tag + ": " + (e && e.message ? e.message : String(e))); }
+};
+window.__capP = window.Promise;
+window.__capThen = window.Promise.prototype.then;
+window.__guard("pre-ctor", function () {
+  window.__capP.resolve(1).then(function () { window.__note("native-pre-ctor"); });
+});
+window.__guard("pre-then", function () {
+  window.__capThen.call(window.__capP.resolve(2), function () { window.__note("native-pre-then"); });
+});
+window.__note("sync1-done");
+</script>
+<script>
+"use strict";
+// ---- MP: engine-queued replacement promise (fixture B shape) ----
+var __mq = [];
+var __mqFlushRunning = false;
+function mqFlush() {
+  if (__mqFlushRunning) return;
+  __mqFlushRunning = true;
+  try {
+    while (__mq.length) {
+      var job = __mq.shift();
+      job();
+    }
+  } finally {
+    __mqFlushRunning = false;
+  }
+}
+function mqEnqueue(job) {
+  var wasEmpty = __mq.length === 0 && !__mqFlushRunning;
+  __mq.push(job);
+  if (wasEmpty) queueMicrotask(mqFlush);
+}
+function MP(executor) {
+  this._state = 0;
+  this._value = undefined;
+  this._reactions = [];
+  var self = this;
+  function resolve(v) { settle(1, v); }
+  function reject(e) { settle(2, e); }
+  function settle(st, val) {
+    if (self._state !== 0) return;
+    if (st === 1 && val !== null && (typeof val === "object" || typeof val === "function")) {
+      var thenFn;
+      try { thenFn = val.then; } catch (e) { settle(2, e); return; }
+      if (typeof thenFn === "function") {
+        var called = false;
+        try {
+          thenFn.call(val,
+            function (v) { if (!called) { called = true; resolve(v); } },
+            function (e) { if (!called) { called = true; reject(e); } });
+        } catch (e) { if (!called) { called = true; settle(2, e); } }
+        return;
+      }
+    }
+    self._state = st;
+    self._value = val;
+    var rs = self._reactions;
+    self._reactions = [];
+    rs.forEach(function (r) { enqueueReaction(self, r); });
+  }
+  this._resolve = resolve;
+  this._reject = reject;
+  try { executor(resolve, reject); } catch (e) { settle(2, e); }
+}
+function enqueueReaction(p, r) {
+  mqEnqueue(function () {
+    var cb = p._state === 1 ? r.onF : r.onR;
+    if (typeof cb !== "function") {
+      if (p._state === 1) r.resolve(p._value); else r.reject(p._value);
+      return;
+    }
+    try { r.resolve(cb(p._value)); } catch (e) { r.reject(e); }
+  });
+}
+MP.prototype.then = function (onF, onR) {
+  var self = this;
+  var res, rej;
+  var derived = new MP(function (a, b) { res = a; rej = b; });
+  var r = { onF: onF, onR: onR, resolve: res, reject: rej };
+  if (this._state === 0) this._reactions.push(r);
+  else enqueueReaction(this, r);
+  return derived;
+};
+MP.resolve = function (v) { return new MP(function (res) { res(v); }); };
+MP.reject = function (e) { return new MP(function (_, rej) { rej(e); }); };
+window.__MP = MP;
+
+// ---- The prototype patch (fixture B shape) ----
+var capThen = window.__capThen;
+window.__capP.prototype.then = function (onF, onR) {
+  var n = this;
+  return new MP(function (res, rej) { capThen.call(n, res, rej); }).then(onF, onR);
+};
+
+// ---- RP: global replacement promise (fixture A shape) ----
+var qm = window.queueMicrotask;
+function RP(executor) {
+  var self = this;
+  self._s = 0; self._v = void 0; self._q = [];
+  function settle(st, v) {
+    if (self._s) return;
+    if (st === 1 && v && typeof v.then === "function") { v.then(function (x) { settle(1, x); }, function (e) { settle(2, e); }); return; }
+    self._s = st; self._v = v;
+    var q = self._q; self._q = [];
+    for (var i = 0; i < q.length; i++) schedule(q[i]);
+  }
+  function schedule(h) {
+    qm(function () {
+      var cb = self._s === 1 ? h.onF : h.onR;
+      if (typeof cb !== "function") { if (self._s === 1) h.res(self._v); else h.rej(self._v); return; }
+      try { h.res(cb(self._v)); } catch (e) { h.rej(e); }
+    });
+  }
+  self.then = function (onF, onR) {
+    return new RP(function (res, rej) {
+      var h = { onF: onF, onR: onR, res: res, rej: rej };
+      if (self._s) schedule(h); else self._q.push(h);
+    });
+  };
+  try { executor(function (v) { settle(1, v); }, function (e) { settle(2, e); }); }
+  catch (e) { settle(2, e); }
+}
+RP.resolve = function (v) { return new RP(function (res) { res(v); }); };
+RP.reject = function (e) { return new RP(function (_, rej) { rej(e); }); };
+window.__RP = RP;
+window.Promise = RP;
+window.__note("both-installed");
+window.__patchFacts = {
+  globalReplaced: window.Promise !== window.__capP,
+  thenPatched: window.__capP.prototype.then !== window.__capThen
+};
+</script>
+<script>
+"use strict";
+var note = window.__note, guard = window.__guard;
+var capP = window.__capP, capThen = window.__capThen;
+
+// C1: normal method call on a native promise -> through the patch
+guard("c1", function () { capP.resolve(1).then(function () { note("patched-then:c1"); }); });
+// C2: captured original then called directly -> bypasses the patch
+guard("c2", function () { capThen.call(capP.resolve(2), function () { note("direct-then:c2"); }); });
+// C3: direct queueMicrotask
+guard("c3", function () { queueMicrotask(function () { note("qm:c3"); }); });
+// C4: queueMicrotask callback that throws + a successor
+guard("c4", function () {
+  queueMicrotask(function () { throw new Error("qm-boom"); });
+  queueMicrotask(function () { note("qm-after-throw:c4"); });
+});
+// C5: MutationObserver (delivery rides the native microtask path)
+guard("c5", function () {
+  var mo = new MutationObserver(function () { note("mo:c5"); });
+  mo.observe(document.getElementById("x"), { childList: true });
+  document.getElementById("x").appendChild(document.createTextNode("y"));
+});
+// C6: the replaced global Promise
+guard("c6", function () { window.Promise.resolve(3).then(function () { note("replaced:c6"); }); });
+// C7: async function: continuation inside + result via captured then
+guard("c7", function () {
+  var f = async function () { await null; note("async-inside:c7"); return 7; };
+  var pr = f();
+  capThen.call(pr, function () { note("async-result:c7"); });
+});
+// C8: replaced-promise chain with a value transform + a caught throw
+guard("c8", function () {
+  window.Promise.resolve(4).then(function (v) { return v + 5; })
+    .then(function (v) { note("replaced-chain:c8:" + v); });
+  window.Promise.resolve().then(function () { throw new Error("rp-boom"); })
+    .then(null, function (e) { note("replaced-caught:c8:" + (e && e.message)); });
+});
+note("sync3-done");
+</script>
+</body></html>

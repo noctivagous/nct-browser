@@ -53,6 +53,58 @@ internal sealed class DomBindings : IDisposable
     private IntPtr hostFunctionClass;
     private IntPtr functionPrototype;
     private IntPtr queueMicrotaskFunction;
+
+    // Native microtask support (Workstream A): the custom JSC build
+    // exports NCTJSCEnqueueMicrotask, and callbacks ride the VM's own
+    // microtask queue as dispatcher tasks — true FIFO against native
+    // promise jobs, with no page-replaceable global consulted. The
+    // static registry routes the shim's uncaught-exception callback
+    // (registered once per process by JavaScriptCoreEngine) to the
+    // bindings instance that owns the reporting context.
+    private static readonly object microtaskGate = new();
+    private static readonly Dictionary<IntPtr, WeakReference<DomBindings>> microtaskBindings = new();
+    private static readonly Lazy<bool> nativeMicrotaskAvailable = new(ProbeNativeMicrotask);
+    internal static bool NativeMicrotaskAvailable => nativeMicrotaskAvailable.Value;
+
+    private static bool ProbeNativeMicrotask() =>
+        NativeLibrary.TryLoad(Lib, typeof(DomBindings).Assembly, null, out var handle)
+        && NativeLibrary.TryGetExport(handle, "NCTJSCEnqueueMicrotask", out _);
+
+    /// <summary>The shim's uncaught-exception entry point (routed by
+    /// JavaScriptCoreEngine): the original thrown value from a
+    /// microtask callback — or, through the same event-loop hook, an
+    /// uncaught internal-job exception — reaches the owning page's
+    /// error reporting. Never throws back into the engine.</summary>
+    internal static void OnNativeUncaughtException(IntPtr ctx, IntPtr value)
+    {
+        try
+        {
+            DomBindings? bindings;
+            lock (microtaskGate)
+            {
+                if (!microtaskBindings.TryGetValue(ctx, out var weak) || !weak.TryGetTarget(out bindings)) return;
+            }
+            bindings.RecordUncaughtException(value);
+        }
+        catch { /* the reporting path must never throw into the engine */ }
+    }
+
+    private void RecordUncaughtException(IntPtr value)
+    {
+        if (disposed) return;
+        var text = value == IntPtr.Zero ? "" : ToManagedString(context, value);
+        DispatchErrors.Add(text);
+        scheduler.Errors.Add(text);
+    }
+
+    /// <summary>Enqueues a callback value on the VM's native microtask
+    /// queue. False when the context is disposed or the loaded
+    /// JavaScriptCore has no shim export.</summary>
+    internal bool EnqueueNativeMicrotask(IntPtr callback)
+    {
+        if (disposed || !NativeMicrotaskAvailable) return false;
+        return NCTJSCEnqueueMicrotask(context, callback);
+    }
     private readonly List<IntPtr> hostFunctionObjects = [];
     private IntPtr xhrUploadClass;
     private readonly Dictionary<int, IntPtr> timerCallbacks = new();
@@ -459,6 +511,7 @@ internal sealed class DomBindings : IDisposable
         this.storage = storage;
         this.sessionStorage = sessionStorage;
         this.canvas = canvas;
+        lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
@@ -623,6 +676,7 @@ internal sealed class DomBindings : IDisposable
             "makeXhr" => bindings.MakeXhrObject(ctx),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
             "windowPostMessage" => bindings.PostMessage(ctx, args, out exception),
+            "queueMicrotask" => bindings.QueueMicrotaskNative(ctx, args, out exception),
             "makeFormData" => bindings.MakeFormDataObject(ctx),
             "makeBlob" => bindings.MakeBlobObject(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
@@ -698,28 +752,31 @@ internal sealed class DomBindings : IDisposable
         if (timerCallbacks.Remove(id, out var function)) JSValueUnprotect(context, function);
     }
 
-    /// <summary>queueMicrotask is a Web API, not ECMAScript: define it on the
-    /// platform's own microtask queue — a resolved promise's then — so its
-    /// ordering against promise continuations is the platform's, not ours.</summary>
+    /// <summary>queueMicrotask is a Web API, not ECMAScript: the host
+    /// function enqueues its callback on the VM's native microtask
+    /// queue through the shim (Workstream A), so ordering against
+    /// promise continuations is the engine's own FIFO and no
+    /// page-replaceable Promise — global or prototype — is consulted.
+    /// The Promise-based body and its NCT_QM_NATIVE diagnostic variant
+    /// are gone: fixture B proved any route through
+    /// Promise.prototype.then starves under a prototype patch. When
+    /// the loaded JavaScriptCore has no shim export, no queueMicrotask
+    /// global is installed (the module shim's rollback story).</summary>
     private IntPtr CreateQueueMicrotaskFunction()
     {
-        // Diagnostic switch (NCT_QM_NATIVE=1): capture the realm's native
-        // Promise in a closure at install time — before any page script can
-        // replace the global — so the scheduler's base case cannot be
-        // redirected by a page-installed Promise replacement. Default path
-        // unchanged: the Promise lookup is dynamic, at call time.
-        var captureNative = Environment.GetEnvironmentVariable("NCT_QM_NATIVE") == "1";
-        var source = JSStringCreateWithUTF8CString(captureNative
-            ? "(function () { var P = Promise; return function (fn) { P.resolve().then(fn); }; })()"
-            : "(function (fn) { Promise.resolve().then(fn); })");
-        try
+        if (!NativeMicrotaskAvailable) return IntPtr.Zero;
+        return MakeHostFunction("queueMicrotask");
+    }
+
+    private IntPtr QueueMicrotaskNative(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (args.Length < 1 || !NCTJSCEnqueueMicrotask(context, args[0]))
         {
-            var fn = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
-            if (ex != IntPtr.Zero || fn == IntPtr.Zero) return IntPtr.Zero;
-            JSValueProtect(context, fn);
-            return fn;
+            exception = MakeNamedError("TypeError", "queueMicrotask requires a function argument.");
+            return JSValueMakeUndefined(ctx);
         }
-        finally { JSStringRelease(source); }
+        return JSValueMakeUndefined(ctx);
     }
 
 
@@ -1505,16 +1562,14 @@ internal sealed class DomBindings : IDisposable
 
     private void QueueMutationDelivery(MutationObserverState state)
     {
-        if (state.DeliveryQueued || queueMicrotaskFunction == IntPtr.Zero) return;
-        state.DeliveryQueued = true;
+        if (state.DeliveryQueued) return;
+        // Delivery rides the same native microtask path as
+        // queueMicrotask (Workstream A), so observer delivery inherits
+        // the scheduling fix. If the enqueue fails (no shim, disposed
+        // context) the flag stays down and a later mutation retries.
         var deliver = MakeHostFunction("mutationDeliver", state);
-        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
-        try
-        {
-            Marshal.WriteIntPtr(buffer, deliver);
-            JSObjectCallAsFunction(context, queueMicrotaskFunction, JSContextGetGlobalObject(context), 1, buffer, out _);
-        }
-        finally { Marshal.FreeHGlobal(buffer); }
+        if (!EnqueueNativeMicrotask(deliver)) return;
+        state.DeliveryQueued = true;
     }
 
     private IntPtr DeliverMutations(IntPtr ctx, HostFunction host)
@@ -8445,6 +8500,14 @@ internal sealed class DomBindings : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        // Workstream A liveness: flip this context's native alive flag
+        // before anything else, so microtasks still queued for this
+        // page are discarded by their dispatcher instead of running
+        // into a successor page or a torn-down context (the VM queue
+        // roots them, so releasing the context alone would not stop
+        // them). Also drop the uncaught-exception routing entry.
+        lock (microtaskGate) microtaskBindings.Remove(context);
+        if (NativeMicrotaskAvailable) NCTJSCInvalidateMicrotaskContext(context);
         if (storage is not null && localStorageMutationHandler is not null) storage.Mutated -= localStorageMutationHandler;
         if (sessionStorage is not null && sessionStorageMutationHandler is not null) sessionStorage.Mutated -= sessionStorageMutationHandler;
         foreach (var state in canvasStates.Values)
@@ -8500,7 +8563,9 @@ internal sealed class DomBindings : IDisposable
             if (call.Reject != IntPtr.Zero) JSValueUnprotect(context, call.Reject);
         }
         fetchCalls.Clear();
-        if (queueMicrotaskFunction != IntPtr.Zero) { JSValueUnprotect(context, queueMicrotaskFunction); queueMicrotaskFunction = IntPtr.Zero; }
+        // queueMicrotaskFunction is a host function: hostFunctionObjects
+        // above already unprotected it. Only clear the field here.
+        queueMicrotaskFunction = IntPtr.Zero;
         if (locationObject != IntPtr.Zero) { JSValueUnprotect(context, locationObject); locationObject = IntPtr.Zero; }
         if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
@@ -8601,4 +8666,8 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeUndefined(IntPtr ctx);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueProtect(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueUnprotect(IntPtr ctx, IntPtr value);
+    // Workstream A shim exports (custom JavaScriptCore build only;
+    // presence is probed by NativeMicrotaskAvailable before any call).
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool NCTJSCEnqueueMicrotask(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void NCTJSCInvalidateMicrotaskContext(IntPtr ctx);
 }

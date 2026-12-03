@@ -61,6 +61,30 @@ fix: a correct queueMicrotask (one that never resolves
 page-replaceable globals and never routes through
 `Promise.prototype.then`) must deliver the full Chrome log.
 
+## fixture-c.html — fixture C: combined control (Workstream A)
+
+Script 2 installs BOTH shapes at once: the global `Promise` is
+replaced (fixture A shape, reactions scheduled directly through
+`queueMicrotask`) AND the captured native
+`Promise.prototype.then` is patched (fixture B shape, reactions
+through an engine queue flushed by `queueMicrotask`). A correct
+`queueMicrotask` consults neither replacement, so every channel
+must deliver.
+
+- NCT under Workstream A (native enqueue), full log:
+  `sync1-done, native-pre-ctor, native-pre-then, both-installed,
+  sync3-done, direct-then:c2, qm:c3, qm-after-throw:c4, mo:c5,
+  replaced:c6, async-inside:c7, patched-then:c1, async-result:c7,
+  replaced-chain:c8:9, replaced-caught:c8:rp-boom` — pinned exactly
+  in Checks section 94. A Chrome reference trace for the combined
+  fixture is still owed (compatibility item); fixtures A and B
+  already match Chrome entry-for-entry under A.
+
+Fixtures A and B under Workstream A deliver their full Chrome
+reference logs above, entry for entry (Checks section 94) — the
+baseline/diagnostic starvation recorded for the old
+Promise-based `queueMicrotask` is gone.
+
 ## pred.html — predicate probe page
 
 A scriptless page. Evaluate the core-js forcing predicates in
