@@ -845,3 +845,116 @@ readout remains as recorded (the NCT pred values now stand
 on the per-configuration probe readouts above: baseline and
 A-only report PromiseRejectionEvent undefined, B-only and
 A+B report function).
+
+### Workstream C (2026-12-03, after Report 11 and the advisor's ruling)
+
+The audit-(a) flag is closed: no host code constructs a promise
+through the page-replaceable Promise global any more.
+
+MECHANISM: the advisor's first preference — a native
+Promise-capability API on the pinned JSC — exists and needs no
+shim. JSObjectMakeDeferredPromise is declared in the public C
+API header (JSObjectRef.h:490 in the pinned tree) and exported
+by the production DLL (verified in its export table on the
+rig). It creates a genuine native JSPromise of the realm — the
+intrinsic %Promise% by construction — and returns its resolving
+functions, which is exactly the executor-captured settlement
+pattern fetch already used. The captured-constructor fallback
+was therefore unnecessary: nothing is captured at install, so
+there is no constructor reference to protect, leak, or go
+stale, and no statics or prototype methods are ever looked up
+on a captured value. (The B-corrections WeakSet pattern remains
+the model for the outstanding-rejection set, its own case.)
+
+SITES CHANGED (DomBindings.cs; found by search, line numbers
+are the post-B-corrections tree): fetch() — the
+JSObjectCallAsConstructor(GetGlobalProp("Promise")) construction
+and its executor host function are replaced by one deferred
+creation whose resolve/reject are stored and protected exactly
+as the executor-captured pair was; Response.json() and
+Response.text() — the dynamic Promise.resolve/Promise.reject
+member reads are replaced by settling a deferred promise
+(json keeps the realm's JSON.parse for the parse itself; only
+the Promise reads were in scope); crypto.subtle.digest — both
+the resolve path and the NotSupportedError reject path;
+ResolvedPromise — now a deferred settled through its captured
+resolve, with a RejectedPromise sibling on the same helper
+(SettledNativePromise). A tree-wide search confirms no
+GetGlobalProp("Promise") read remains anywhere in src/. Audit
+for other sites of the same class: XHR, timers, postMessage
+and the module-settle path construct no promises; the JSON /
+Object / Error dynamic reads noted in audit (a) are value
+reads, not promise construction, and stay as recorded there.
+
+ACCEPTANCE (Checks section 96, new): for EACH affected API —
+crypto.subtle.digest (fulfillment and rejection) and
+Blob.text (the ResolvedPromise helper) at engine level, fetch
+(fulfillment and rejection), Response.text and Response.json
+at view level — under (1) global Promise replacement, (2) a
+replacement constructor that throws, (3) patched
+Promise.resolve/Promise.reject, (4) patched native
+Promise.prototype.then: fulfillment and rejection deliver,
+observed through the ORIGINAL prototype's then captured before
+the sabotage, and every host promise tests instanceof the
+captured original constructor. Plus: an unhandled host-promise
+rejection (digest with an unsupported algorithm) fires
+unhandledrejection with the host's reason; a host promise
+survives 200k-object GC churn and delivers; disposal with host
+promises outstanding delivers nothing afterwards and a fresh
+engine is unaffected. Three harness artifacts were found and
+fixed during the battery's construction, none a product
+defect: the expected log interleaved the instanceof probes
+(they all record synchronously, before any reaction); the
+fetcher served a "text:" body that parses as an origin-less
+text document, so the fetch bridge failed closed as designed;
+and script fetch's legacy subset runs through
+FetchForScriptAsync, not the checked entry point — the
+fetcher now overrides the script entry point, matching the
+section-22 stub's shape.
+
+### Final acceptance pass (2026-12-03, A+B+C)
+
+- Full Checks: 1111 ok / 0 failed, exit 0 (1099 at the
+  B-corrections landing + 12 new in section 96). App build
+  exit 0. ParityChecks exit 0.
+- Fixtures A/B/C: PASS — the section 94 cases (which pin the
+  three fixtures' logs) are inside the 1111.
+- Page-pipeline rejection reporting regression (section 95's
+  head case, BrowserPageView timer-callback attach): PASS,
+  first in its section as placed by the B corrections.
+- Captured wrapper + module replay under A+B+C (fwn-probe2,
+  fixture mode with the correct args[0]="fixture",
+  args[1]=URL invocation; probe rebuilt against the A+B+C
+  tree): the stripped wrapper page retains the native Promise
+  (same:true), PromiseRejectionEvent is present
+  (pre:function), every monitor channel (original-Promise
+  reaction, current-Promise reaction, queueMicrotask, timer)
+  advances across all polls, no errors, probe exits normally —
+  no spin. The captured fwcdn graph page reads SETTLED from
+  the first poll.
+- Live Tom's Hardware, full probe pass, the 15 s guard
+  retained in the settle pump (an escape path; it did not
+  fire): navigation completed in 5.6 s; the fwcdn entry and
+  chunk re-imports were SETTLED at the first 2 s poll and
+  stayed settled; window._fwn gained globalStore (the chunk
+  body ran); the live realm's Promise is native (statics
+  include any/withResolvers/try; [native code] for Promise
+  and Promise.prototype.then); the autopsy readout "Promise
+  proto of digest: true/true" shows the host crypto promise
+  is a genuine native promise on the live page; every autopsy
+  channel ran; Location reads correctly with no TypeError.
+- NOT rerun, preserved as ordered: the staircase (7/7) and
+  the comparison suite (25/26 — the one failure is the
+  standing metrics-fixture Times New Roman ~1 px/line drift,
+  not a pass). No gate-prep was run; no user app window was
+  open during this pass (verified before the builds).
+
+Still open after this pass: Workstream D (the four leak-class
+protect asymmetries from audit (b), a separate follow-on
+programme per the advisor); the Chrome-side CDP pred readout
+gap (harness backlog, P3); clean-machine packaging
+verification of the custom JSC build. The fwcdn programme's
+implementation and acceptance work is otherwise complete:
+Workstreams A, B (+ corrections) and C are landed with their
+batteries, and the four-configuration matrix, wrapper/module
+replay and live verifications all stand at A+B+C.

@@ -1057,7 +1057,6 @@ internal sealed class DomBindings : IDisposable
             "makeBlob" => bindings.MakeBlobObject(ctx, args),
             "getSelection" => bindings.MakeSelectionObject(),
             "fetch" => bindings.StartFetch(ctx, args),
-            "fetchExecutor" => bindings.FetchExecutor(ctx, host, args),
             "fetchAbort" => bindings.FetchAbort(ctx, host),
             "responseText" => bindings.ResponseText(ctx, host),
             "responseJson" => bindings.ResponseJson(ctx, host),
@@ -2624,16 +2623,17 @@ internal sealed class DomBindings : IDisposable
 
         var call = new FetchCall(this);
         fetchCalls.Add(call);
-        var executor = MakeHostFunction("fetchExecutor", call);
-        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
-        IntPtr promise;
-        try
-        {
-            Marshal.WriteIntPtr(buffer, executor);
-            promise = JSObjectCallAsConstructor(ctx, GetGlobalProp("Promise"), 1, buffer, out var ex);
-            if (ex != IntPtr.Zero || promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
-        }
-        finally { Marshal.FreeHGlobal(buffer); }
+        // Workstream C: the promise is a native deferred promise
+        // (JSObjectMakeDeferredPromise) — the realm's intrinsic
+        // %Promise% by construction, never the page-replaceable
+        // global constructor. Its resolving functions are the
+        // executor-captured pair, protected until settlement.
+        var promise = JSObjectMakeDeferredPromise(ctx, out var fetchResolve, out var fetchReject, out var promiseEx);
+        if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
+        call.Resolve = fetchResolve;
+        call.Reject = fetchReject;
+        JSValueProtect(ctx, call.Resolve);
+        JSValueProtect(ctx, call.Reject);
         if (unsupported is not null)
         {
             CompleteFetch(call, null, new PageFetchFailure($"fetch option not supported in this subset: {unsupported}"));
@@ -2732,18 +2732,6 @@ internal sealed class DomBindings : IDisposable
         return value != IntPtr.Zero && !JSValueIsUndefined(ctx, value) && !JSValueIsNull(ctx, value);
     }
 
-    private IntPtr FetchExecutor(IntPtr ctx, HostFunction host, IntPtr[] args)
-    {
-        if (host.State is FetchCall call && args.Length >= 2)
-        {
-            call.Resolve = args[0];
-            call.Reject = args[1];
-            JSValueProtect(ctx, call.Resolve);
-            JSValueProtect(ctx, call.Reject);
-        }
-        return JSValueMakeUndefined(ctx);
-    }
-
     private void CompleteFetch(FetchCall call, PageFetchResult? result, PageFetchFailure? failure)
     {
         if (call.Settled || disposed) return;
@@ -2792,7 +2780,6 @@ internal sealed class DomBindings : IDisposable
     {
         if (host.State is not ResponseState state) return JSValueMakeUndefined(ctx);
         var text = TextDecoding.DecodeBytes(state.Result.Bytes, state.Result.CharacterSet);
-        var promiseCtor = GetGlobalProp("Promise");
         var json = GetGlobalProp("JSON");
         var parse = GetNamedProp(ctx, json, "parse");
         var buffer = Marshal.AllocHGlobal(IntPtr.Size);
@@ -2800,10 +2787,9 @@ internal sealed class DomBindings : IDisposable
         {
             Marshal.WriteIntPtr(buffer, MakeString(ctx, text));
             var parsed = JSObjectCallAsFunction(ctx, parse, json, 1, buffer, out var ex);
-            var member = ex != IntPtr.Zero ? "reject" : "resolve";
-            var fn = GetNamedProp(ctx, promiseCtor, member);
-            Marshal.WriteIntPtr(buffer, ex != IntPtr.Zero ? ex : parsed);
-            return JSObjectCallAsFunction(ctx, fn, promiseCtor, 1, buffer, out _);
+            // Workstream C: settle a native deferred promise; the
+            // page's current Promise (global, statics) is never read.
+            return ex != IntPtr.Zero ? RejectedPromise(ctx, ex) : ResolvedPromise(ctx, parsed);
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
@@ -2812,17 +2798,7 @@ internal sealed class DomBindings : IDisposable
     {
         if (host.State is not ResponseState state) return JSValueMakeUndefined(ctx);
         var text = TextDecoding.DecodeBytes(state.Result.Bytes, state.Result.CharacterSet);
-        var promiseCtor = GetGlobalProp("Promise");
-        var resolveName = JSStringCreateWithUTF8CString("resolve");
-        var resolve = JSObjectGetProperty(ctx, promiseCtor, resolveName, out _);
-        JSStringRelease(resolveName);
-        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
-        try
-        {
-            Marshal.WriteIntPtr(buffer, MakeString(ctx, text));
-            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, buffer, out _);
-        }
-        finally { Marshal.FreeHGlobal(buffer); }
+        return ResolvedPromise(ctx, MakeString(ctx, text));
     }
 
     private IntPtr HeadersGet(IntPtr ctx, HostFunction host, IntPtr[] args)
@@ -6265,32 +6241,14 @@ internal sealed class DomBindings : IDisposable
         }
         catch (PlatformMeasureException ex)
         {
-            var promiseCtor0 = GetGlobalProp("Promise");
-            var rejectName = JSStringCreateWithUTF8CString("reject");
-            var reject = JSObjectGetProperty(ctx, promiseCtor0, rejectName, out _);
-            JSStringRelease(rejectName);
-            var errBuffer = Marshal.AllocHGlobal(IntPtr.Size);
-            try
-            {
-                Marshal.WriteIntPtr(errBuffer, MakeNamedError("NotSupportedError", ex.Message));
-                return JSObjectCallAsFunction(ctx, reject, promiseCtor0, 1, errBuffer, out _);
-            }
-            finally { Marshal.FreeHGlobal(errBuffer); }
+            // Workstream C: native deferred rejection (see
+            // ResolvedPromise) — no read of the global Promise.
+            return RejectedPromise(ctx, MakeNamedError("NotSupportedError", ex.Message));
         }
         var buffer = CryptoMalloc((nuint)hash.Length);
         Marshal.Copy(hash, 0, buffer, hash.Length);
         var arrayBuffer = JSObjectMakeArrayBufferWithBytesNoCopy(ctx, buffer, (nuint)hash.Length, arrayBufferDeallocator, IntPtr.Zero);
-        var promiseCtor = GetGlobalProp("Promise");
-        var resolveName = JSStringCreateWithUTF8CString("resolve");
-        var resolve = JSObjectGetProperty(ctx, promiseCtor, resolveName, out _);
-        JSStringRelease(resolveName);
-        var argBuffer = Marshal.AllocHGlobal(IntPtr.Size);
-        try
-        {
-            Marshal.WriteIntPtr(argBuffer, arrayBuffer);
-            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, argBuffer, out _);
-        }
-        finally { Marshal.FreeHGlobal(argBuffer); }
+        return ResolvedPromise(ctx, arrayBuffer);
     }
 
     private delegate void ArrayBufferDeallocator(IntPtr bytes, IntPtr deallocatorContext);
@@ -6430,18 +6388,38 @@ internal sealed class DomBindings : IDisposable
         return JSObjectMakeArrayBufferWithBytesNoCopy(ctx, buffer, (nuint)bytes.Length, arrayBufferDeallocator, IntPtr.Zero);
     }
 
-    private IntPtr ResolvedPromise(IntPtr ctx, IntPtr value)
+    // Workstream C — intrinsic host promises. Web IDL requires a
+    // browser-created promise to be the realm's intrinsic %Promise%,
+    // so host code must never construct one through the current
+    // global Promise (page-replaceable), its statics (page-patchable)
+    // or the current prototype. The pinned JSC build exposes the
+    // native capability directly in the plain-C API:
+    // JSObjectMakeDeferredPromise (JSObjectRef.h:490, exported by
+    // the production DLL) creates a genuine native JSPromise of the
+    // realm and hands back its resolving functions — the
+    // executor-captured settlement pattern fetch already used, with
+    // no constructor capture to protect, leak or go stale, and no
+    // shim addition. Every host promise in this file is created
+    // here (fetch, Response.json/text, crypto.subtle.digest, Blob
+    // via ResolvedPromise/RejectedPromise).
+    private IntPtr SettledNativePromise(IntPtr ctx, IntPtr value, bool reject)
     {
-        var promiseCtor = GetGlobalProp("Promise");
-        var resolve = GetNamedProp(ctx, promiseCtor, "resolve");
+        var promise = JSObjectMakeDeferredPromise(ctx, out var resolve, out var rejectFn, out var exception);
+        if (exception != IntPtr.Zero || promise == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        var settle = reject ? rejectFn : resolve;
         var args = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
             Marshal.WriteIntPtr(args, value);
-            return JSObjectCallAsFunction(ctx, resolve, promiseCtor, 1, args, out _);
+            JSObjectCallAsFunction(ctx, settle, JSValueMakeUndefined(ctx), 1, args, out _);
         }
         finally { Marshal.FreeHGlobal(args); }
+        return promise;
     }
+
+    private IntPtr ResolvedPromise(IntPtr ctx, IntPtr value) => SettledNativePromise(ctx, value, reject: false);
+
+    private IntPtr RejectedPromise(IntPtr ctx, IntPtr value) => SettledNativePromise(ctx, value, reject: true);
 
     private IntPtr MakeBlobObject(IntPtr ctx, IntPtr[] args)
     {
@@ -7805,6 +7783,10 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArray(IntPtr ctx, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsFunction(IntPtr ctx, IntPtr obj, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsConstructor(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
+    // Workstream C: the plain-C API's native deferred promise
+    // (JSObjectRef.h) — a genuine realm %Promise% plus its resolving
+    // functions, with no read of the page-visible Promise global.
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeDeferredPromise(IntPtr ctx, out IntPtr resolve, out IntPtr reject, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPropertyAtIndex(IntPtr ctx, IntPtr obj, uint index, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeConstructor(IntPtr ctx, IntPtr jsClass, CallAsConstructorCallback constructor);

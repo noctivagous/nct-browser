@@ -5109,6 +5109,121 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("95: skipped (no Lexbor/JSC)");
 
+// 96: intrinsic host promises (Workstream C) — every promise the
+// host constructs (fetch, Response.json/text, crypto.subtle.digest,
+// Blob.text/arrayBuffer via the ResolvedPromise helper) is a native
+// deferred promise (JSObjectMakeDeferredPromise), the realm's
+// intrinsic %Promise% by construction. No host path reads the
+// current global Promise, its statics or its prototype, so page
+// modifications cannot reach host promises. The battery sabotages
+// the realm four ways — (1) global Promise replacement, (2) a
+// replacement constructor that throws, (3) patched
+// Promise.resolve/Promise.reject, (4) patched native
+// Promise.prototype.then — and for EACH affected API verifies
+// fulfillment and rejection still deliver, observed through the
+// ORIGINAL prototype's then captured before the sabotage (so a page
+// prototype change cannot be mistaken for a host failure), plus
+// instanceof against the captured original constructor.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    string[] sabotage96 =
+    [
+        "window.Promise = function Replacement96() {};",
+        "window.Promise = function Throwing96() { throw new Error('ctor-boom-96'); };",
+        "Promise.resolve = function () { throw new Error('resolve-boom-96'); }; Promise.reject = function () { throw new Error('reject-boom-96'); };",
+        "Promise.prototype.then = function () { throw new Error('then-boom-96'); };",
+    ];
+    string[] sabotageNames96 = ["global Promise replacement", "a throwing replacement constructor", "patched Promise.resolve/reject", "patched Promise.prototype.then"];
+    const string capture96 = "window.__N96 = Promise; window.__then96 = Promise.prototype.then; window.__log96 = []; window.__cap96 = function (p, tag, fmt) { __log96.push(tag + ':native:' + (p instanceof __N96)); __then96.call(p, function (v) { __log96.push(tag + ':ok:' + fmt(v)); }, function (e) { __log96.push(tag + ':err:' + (e && e.name || String(e))); }); };";
+
+    // Engine level: crypto.subtle.digest (fulfill + reject) and
+    // Blob.text (the ResolvedPromise helper), under each sabotage.
+    for (var s96 = 0; s96 < sabotage96.Length; s96++)
+    {
+        var mt96Engine = new JavaScriptCoreEngine();
+        var mt96Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96"), null).Document;
+        mt96Engine.BindDocument(mt96Doc);
+        string Mt96Ev(string script) => mt96Engine.Evaluate(script) as string ?? "";
+        mt96Engine.Evaluate(capture96);
+        mt96Engine.Evaluate(sabotage96[s96]);
+        mt96Engine.Evaluate("__cap96(crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])), 'digest', function (v) { return v.byteLength; }); __cap96(crypto.subtle.digest('SHA-999', new Uint8Array(1)), 'digestbad', function (v) { return 'fulfilled'; }); __cap96(new Blob(['hello96']).text(), 'blob', function (v) { return v; });");
+        for (var i = 0; i < 60; i++) if (mt96Engine.RunTasks(50) == 0) break;
+        Check(Mt96Ev("__log96.join(',')") == "digest:native:true,digestbad:native:true,blob:native:true,digest:ok:32,digestbad:err:NotSupportedError,blob:ok:hello96",
+            $"96: digest fulfillment, digest rejection and Blob.text deliver as native promises under {sabotageNames96[s96]} (saw: " + Mt96Ev("__log96.join(',')") + ")");
+        mt96Engine.Dispose();
+    }
+
+    // View level: fetch (fulfill + reject), Response.text and
+    // Response.json, under each sabotage.
+    const string fetch96 = "window.__fetch96 = function () { var fp = fetch('https://c96.test/data'); __log96.push('fetch:native:' + (fp instanceof __N96)); __then96.call(fp, function (r) { __log96.push('fetch:ok:' + r.status); var tp = r.text(); __log96.push('text:native:' + (tp instanceof __N96)); __then96.call(tp, function (t) { __log96.push('text:ok:' + t); }, function (e) { __log96.push('text:err:' + (e && e.name)); }); }, function (e) { __log96.push('fetch:err:' + (e && e.name) + ':' + (e && e.message)); }); var fj = fetch('https://c96.test/json'); __log96.push('jsonfetch:native:' + (fj instanceof __N96)); __then96.call(fj, function (r) { var jp = r.json(); __log96.push('json:native:' + (jp instanceof __N96)); __then96.call(jp, function (j) { __log96.push('json:ok:' + j.a); }, function (e) { __log96.push('json:err:' + (e && e.name)); }); }, function (e) { __log96.push('jsonfetch:err:' + (e && e.name) + ':' + (e && e.message)); }); var fb = fetch('https://c96.test/boom'); __then96.call(fb, function () { __log96.push('boom:ok'); }, function (e) { __log96.push('boom:err:' + (e && e.name)); }); }; __fetch96();";
+    var expected96 = new[] { "fetch:native:true", "fetch:ok:200", "text:native:true", "text:ok:hello fetch", "jsonfetch:native:true", "json:native:true", "json:ok:96", "boom:err:TypeError" };
+    for (var s96 = 0; s96 < sabotage96.Length; s96++)
+    {
+        var fetcher96 = new HostPromiseFetcher96();
+        var view96 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher96), fetcher96, pageCapabilities: networkGrant);
+        await view96.NavigateAsync(new Uri("https://c96.test/"));
+        await view96.RunScriptsAsync();
+        view96.Evaluate(capture96);
+        view96.Evaluate(sabotage96[s96]);
+        view96.Evaluate(fetch96);
+        for (var i = 0; i < 60 && ((view96.Evaluate("__log96.length") as double? ?? 0) < expected96.Length); i++)
+        {
+            view96.PumpScriptTasks();
+            await Task.Delay(25);
+        }
+        var saw96 = ((view96.Evaluate("__log96.join(',')") as string) ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
+        Check(saw96.OrderBy(x => x).SequenceEqual(expected96.OrderBy(x => x)),
+            $"96: fetch, Response.text, Response.json and fetch rejection deliver as native promises under {sabotageNames96[s96]} (saw: " + string.Join(",", saw96) + ")");
+        view96.Dispose();
+    }
+
+    // A host promise rejection the page never handles surfaces
+    // through native rejection reporting, like any native rejection.
+    {
+        var mt96Engine = new JavaScriptCoreEngine();
+        var mt96Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96-u"), null).Document;
+        mt96Engine.BindDocument(mt96Doc);
+        mt96Engine.Evaluate("window.__u96 = []; window.addEventListener('unhandledrejection', function (e) { __u96.push(e.reason && e.reason.name || String(e.reason)); }); crypto.subtle.digest('SHA-999', new Uint8Array(1));");
+        for (var i = 0; i < 60; i++) if (mt96Engine.RunTasks(50) == 0) break;
+        Check((mt96Engine.Evaluate("__u96.join(',')") as string ?? "") == "NotSupportedError",
+            "96: an unhandled host-promise rejection fires unhandledrejection with the host's reason");
+        mt96Engine.Dispose();
+    }
+
+    // GC pressure and disposal: nothing host-side is captured for
+    // promise construction (the capability is the native API), so
+    // there is no constructor reference to go stale or leak; a host
+    // promise created before heavy churn still delivers, disposal
+    // with host promises outstanding is clean, and a fresh engine
+    // is unaffected.
+    {
+        var mt96Engine = new JavaScriptCoreEngine();
+        var mt96Doc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96-gc"), null).Document;
+        mt96Engine.BindDocument(mt96Doc);
+        mt96Engine.Evaluate("window.__N96 = Promise; window.__then96 = Promise.prototype.then; window.__p96 = crypto.subtle.digest('SHA-256', new Uint8Array([1])); window.__done96 = ''; for (var i = 0; i < 200000; i++) { var o96 = { a: i, b: [i, i + 1] }; } __then96.call(__p96, function (v) { __done96 = 'len:' + v.byteLength; });");
+        for (var i = 0; i < 60; i++) if (mt96Engine.RunTasks(50) == 0) break;
+        Check((mt96Engine.Evaluate("__done96") as string ?? "") == "len:32", "96: a host promise survives GC churn and still delivers");
+        mt96Engine.Dispose();
+
+        var mt96Dead = new JavaScriptCoreEngine();
+        var mt96DeadDoc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96-dead"), null).Document;
+        mt96Dead.BindDocument(mt96DeadDoc);
+        mt96Dead.Evaluate("crypto.subtle.digest('SHA-256', new Uint8Array([1]));");
+        mt96Dead.Dispose();
+        Check(mt96Dead.RunTasks() == 0, "96: disposing an engine with host promises outstanding delivers nothing afterwards");
+
+        var mt96Fresh = new JavaScriptCoreEngine();
+        var mt96FreshDoc = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:mt96-fresh"), null).Document;
+        mt96Fresh.BindDocument(mt96FreshDoc);
+        mt96Fresh.Evaluate("crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then(function (v) { window.__d96 = v.byteLength; });");
+        for (var i = 0; i < 60; i++) if (mt96Fresh.RunTasks(50) == 0) break;
+        Check((mt96Fresh.Evaluate("window.__d96") as double? ?? 0) == 32, "96: a fresh engine's host promises deliver after another engine's disposal");
+        mt96Fresh.Dispose();
+    }
+    Console.WriteLine("Browser intrinsic host promise (Workstream C) checks passed");
+}
+else Console.WriteLine("96: skipped (no Lexbor/JSC)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -6484,6 +6599,26 @@ sealed class FetchStubFetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:stub")));
+}
+
+/// <summary>Section 96's fetcher: a text endpoint, a JSON endpoint
+/// and a failing endpoint for the fetch/Response host-promise
+/// battery.</summary>
+sealed class HostPromiseFetcher96 : PageFetcher
+{
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return uri.AbsolutePath switch
+        {
+            "/json" => Task.FromResult(new FetchedPage(uri, 200, "application/json", "utf-8", Encoding.UTF8.GetBytes("{\"a\":96}"))),
+            "/boom" => throw new HttpRequestException("boom96"),
+            _ => Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("hello fetch"))),
+        };
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<!DOCTYPE html><html><body><h1>c96</h1></body></html>")));
 }
 
 /// <summary>Documents over the plain path; the stylesheet over the
