@@ -6172,6 +6172,276 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("106: skipped (no Lexbor/JSC)");
 
+// ---- 107. Document-execution owner prototype (scrolling
+// programme, Report 5, WS1): the FIRST ACCEPTANCE GATE — exclusive
+// ownership + idle liveness — proven before any responsiveness
+// measurement. Engine level first (attribution is exact there),
+// then view level (navigation while the owner is busy).
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    var eng107 = new JavaScriptCoreEngine();
+    var doc107 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:owner gate"), null).Document;
+    eng107.BindDocument(doc107);
+    var retired107 = false;
+    using var owner107 = new JsExecutionOwner(eng107, () => retired107);
+    owner107.Start();
+    // Navigation phase: before the transfer, pumps execute as today
+    // (this is the no-overlap/no-gap contract's first half).
+    eng107.Evaluate("globalThis.__nav = 0; setTimeout(() => { __nav = 1; }, 0);");
+    for (var i = 0; i < 50 && (double)eng107.Evaluate("__nav") == 0; i++) { eng107.RunTasks(); await Task.Delay(5); }
+    Check((double)eng107.Evaluate("__nav") == 1 && eng107.TasksRunOffOwner >= 1,
+        "107: before the transfer, navigation-time pumps execute (no gap at the transfer's near side)");
+    eng107.Evaluate("globalThis.__log = []; setTimeout(() => { __log.push('t1'); setTimeout(() => { __log.push('t2'); }, 40); Promise.resolve().then(() => __log.push('p')); }, 60);");
+    owner107.TransferToSettled();
+    for (var i = 0; i < 100 && !eng107.OwnershipClaimed; i++) await Task.Delay(5);
+    Check(eng107.OwnershipClaimed, "107: the owner claims at the transfer");
+    var offAtClaim107 = eng107.TasksRunOffOwner;
+    // (a) an idle settled page's timer fires with NO pump, paint or
+    // navigation activity from this thread — the owner alone runs it.
+    // (d) the nested timer preserves ordering; (e) the promise
+    // reaction scheduled inside the timer callback runs at the
+    // checkpoint, before the nested timer.
+    for (var i = 0; i < 200 && (string?)eng107.Evaluate("__log.join(',')") != "t1,p,t2"; i++) await Task.Delay(10);
+    Check((string?)eng107.Evaluate("__log.join(',')") == "t1,p,t2",
+        "107a/d/e: idle timer executes on the owner alone; nested timer ordering and promise checkpoint preserved");
+    Check(eng107.TasksRunByOwner >= 2 && eng107.TasksRunOffOwner == offAtClaim107,
+        "107c: settled execution is exclusively the owner's (thread-attributed counters)");
+    Check(eng107.RunTasks() == 0 && !eng107.TryRunTasks(8, out var refused107) && refused107 == 0,
+        "107c: competing pumps refuse in settled owner mode (exactly-once: they cannot run a callback at all)");
+    // (b) a posted host task wakes the owner and runs ON the owner.
+    var hostThread107 = 0;
+    string? hostThreadName107 = null;
+    var hostRan107 = new TaskCompletionSource();
+    eng107.QueueTask(() => { hostThread107 = Environment.CurrentManagedThreadId; hostThreadName107 = System.Threading.Thread.CurrentThread.Name; hostRan107.TrySetResult(); });
+    var hostDone107 = await Task.WhenAny(hostRan107.Task, Task.Delay(3000)) == hostRan107.Task;
+    // Attribution is by the owner thread's identity (id + the name
+    // the owner loop thread carries), NOT by inequality with the
+    // calling thread: this harness's async continuations migrate
+    // across threadpool threads, so "not the caller" is not a
+    // stable predicate here — the first run of this section proved
+    // exactly that (the continuation landed on a thread whose id
+    // matched, while the task itself ran on the named owner).
+    Check(hostDone107 && hostThread107 == eng107.OwnerThreadId && hostThreadName107 == "nct-document-owner",
+        "107b: a posted host task wakes the owner and executes on the owner thread");
+    // (h) idle: with the next timer 60s out, the loop must not poll.
+    eng107.Evaluate("setTimeout(() => { globalThis.__far = 1; }, 60000);");
+    await Task.Delay(300); // let the owner settle into its wait
+    var iter107 = owner107.LoopIterations;
+    await Task.Delay(1200);
+    Check(owner107.LoopIterations - iter107 <= 3,
+        $"107h: idle owner does not poll ({owner107.LoopIterations - iter107} loop iterations in 1200ms)");
+    // (g, engine half) after Stop, retired work never executes.
+    eng107.Evaluate("globalThis.__ret = 0; setTimeout(() => { __ret = 1; }, 120);");
+    owner107.Stop();
+    await Task.Delay(450);
+    Check((double)eng107.Evaluate("__ret") == 0,
+        "107g: a stopped owner executes no retired-document work");
+    eng107.Dispose();
+
+    // View level: (f) a timer set during navigation completion is
+    // not lost — it fires under the owner with no shell pump at all;
+    // (g) navigation while the owner is busy completes (no deadlock)
+    // and the new page's owner is live afterwards.
+    BrowserPageView.OwnerPumpEnabled = true;
+    try
+    {
+        using var view107 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await view107.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>setTimeout(() => { window.__f = 'fired'; }, 500);</script><p>page A</p>"));
+        for (var i = 0; i < 200 && (string?)view107.Evaluate("window.__f") != "fired"; i++) await Task.Delay(10);
+        Check((string?)view107.Evaluate("window.__f") == "fired",
+            "107f: a timer becoming due around navigation completion fires under its one owner, unpumped");
+        await view107.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>setTimeout(() => { var e = Date.now() + 2500; var x = 0; while (Date.now() < e) { x += Math.sqrt(x + 1); } window.__busyDone = x; }, 100);</script><p>busy A</p>"));
+        await Task.Delay(500); // the owner is now inside the busy callback
+        var navWatch107 = System.Diagnostics.Stopwatch.StartNew();
+        var nav107 = view107.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>setTimeout(() => { window.__b = 'alive'; }, 300);</script><p>page B</p>"));
+        Check(await Task.WhenAny(nav107, Task.Delay(15000)) == nav107,
+            $"107g: navigation while the owner is busy completes without deadlock ({navWatch107.ElapsedMilliseconds}ms)");
+        for (var i = 0; i < 200 && (string?)view107.Evaluate("window.__b") != "alive"; i++) await Task.Delay(10);
+        Check((string?)view107.Evaluate("window.__b") == "alive",
+            "107g: the new page's owner is live after the busy-owner navigation");
+    }
+    finally { BrowserPageView.OwnerPumpEnabled = false; }
+    Console.WriteLine("Document-execution owner checks passed");
+}
+else Console.WriteLine("107: skipped (no Lexbor/JSC)");
+
+// ---- 108. Spatial fragment index prototype (scrolling programme,
+// Report 5, WS2): candidates in paint order, pixel equality against
+// the un-indexed painter (the gate), visited-count reduction,
+// construction cost and spanning behaviour.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var idxView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var heavy108 = new StringBuilder();
+    heavy108.Append("<style>.row{display:block}.cell{display:inline-block;width:120px}</style>");
+    for (int i = 0; i < 6500; i++)
+        heavy108.Append($"<div class='row'><span class='cell'>Item {i}-1</span><span class='cell'>{(i * 37) % 997}</span><span class='cell'>tag{i % 7}</span></div>");
+    await idxView.LoadBytesAsync(Encoding.UTF8.GetBytes(heavy108.ToString()));
+    await idxView.RunScriptsAsync();
+    var layoutWatch108 = System.Diagnostics.Stopwatch.StartNew();
+    var idxLayout = idxView.Relayout(1084, 768)!;
+    layoutWatch108.Stop();
+    var idxStyles = idxView.Styles!;
+    var index108 = FragmentBandIndex.Build(idxLayout, idxStyles, null, FragmentPainter.ComputeShadowNodes(idxStyles));
+    Check(idxLayout.Fragments.Count > 40000, "108: heavy document lays out (fragment count)");
+    Check(index108.BuildMilliseconds < layoutWatch108.ElapsedMilliseconds,
+        $"108: index construction ({index108.BuildMilliseconds}ms) is small relative to layout ({layoutWatch108.ElapsedMilliseconds}ms)");
+    Check(index108.IndexedEntries < idxLayout.Fragments.Count * 3,
+        $"108: spanning duplication is bounded (entries={index108.IndexedEntries} for {idxLayout.Fragments.Count} fragments)");
+    var band108 = new SkiaSharp.SKRect(0, 20000, 1084, 20768);
+    var candidates108 = index108.Candidates(band108);
+    Check(candidates108.Count * 10 < idxLayout.Fragments.Count,
+        $"108: a viewport band visits {candidates108.Count} of {idxLayout.Fragments.Count} fragments (>90% reduction)");
+    var ascending108 = true;
+    for (int i = 1; i < candidates108.Count; i++) if (candidates108[i] <= candidates108[i - 1]) ascending108 = false;
+    Check(ascending108, "108: candidates are in original paint order, deduplicated");
+    // Pixel equality, three bands, indexed vs traversal painter.
+    SkiaSharp.SKBitmap Paint108(SkiaSharp.SKRect cull, bool useIndex)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1084, 768));
+        surface.Canvas.Translate(0, -cull.Top);
+        FragmentPainter.Paint(surface.Canvas, idxLayout, idxStyles, cullRect: cull, bandIndex: useIndex ? index108 : null);
+        using var img = surface.Snapshot();
+        return SkiaSharp.SKBitmap.FromImage(img);
+    }
+    foreach (var top108 in new[] { 0f, 20000f, 60000f })
+    {
+        using var plain108 = Paint108(new SkiaSharp.SKRect(0, top108, 1084, top108 + 768), false);
+        using var indexed108 = Paint108(new SkiaSharp.SKRect(0, top108, 1084, top108 + 768), true);
+        var equal108 = plain108.Width == indexed108.Width && plain108.Height == indexed108.Height;
+        if (equal108)
+            for (int y = 0; y < plain108.Height && equal108; y++)
+                for (int x = 0; x < plain108.Width; x++)
+                    if (plain108.GetPixel(x, y) != indexed108.GetPixel(x, y)) { equal108 = false; break; }
+        Check(equal108, $"108: indexed paint is pixel-identical to traversal paint at band y={top108}");
+    }
+    // Exclusive paint duration, same band, median of 5.
+    long TimePaint108(bool useIndex)
+    {
+        var times = new List<long>();
+        for (int i = 0; i < 5; i++)
+        {
+            using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1084, 768));
+            surface.Canvas.Translate(0, -20000);
+            var w = System.Diagnostics.Stopwatch.StartNew();
+            FragmentPainter.Paint(surface.Canvas, idxLayout, idxStyles, cullRect: band108, bandIndex: useIndex ? index108 : null);
+            w.Stop();
+            times.Add(w.ElapsedMilliseconds);
+        }
+        times.Sort();
+        return times[2];
+    }
+    var traversalMs108 = TimePaint108(false);
+    var indexedMs108 = TimePaint108(true);
+    Check(indexedMs108 <= traversalMs108,
+        $"108: indexed exclusive paint ({indexedMs108}ms) does not lose to traversal ({traversalMs108}ms) on the heavy fixture");
+    Console.WriteLine($"108 measurements: fragments={idxLayout.Fragments.Count} candidates={candidates108.Count} buildMs={index108.BuildMilliseconds} layoutMs={layoutWatch108.ElapsedMilliseconds} traversalPaintMs={traversalMs108} indexedPaintMs={indexedMs108} entries={index108.IndexedEntries} always={index108.AlwaysCount}");
+    Console.WriteLine("Spatial fragment index checks passed");
+}
+else Console.WriteLine("108: skipped (no Lexbor/JSC)");
+
+// ---- 109. hsl() correctness (Report 5, WS4) and the horizontal
+// scrolling slice (WS3): the shared CSS colour parser gains hsl in
+// both grammars; layout exposes a scrollable-overflow rect that ink
+// overflow cannot enlarge; a wide page paints and hit-tests
+// correctly at a horizontal offset.
+{
+    static bool Near109(CssColor c, double r, double g, double b, double a = 1) =>
+        Math.Abs(c.R - r) < 0.01 && Math.Abs(c.G - g) < 0.01 && Math.Abs(c.B - b) < 0.01 && Math.Abs(c.A - a) < 0.01;
+    Check(Near109(CssColor.Parse("hsl(120, 100%, 25%)"), 0, 0.5, 0), "109: hsl legacy comma syntax");
+    Check(Near109(CssColor.Parse("hsl(120 100% 25%)"), 0, 0.5, 0), "109: hsl modern space syntax");
+    Check(Near109(CssColor.Parse("hsla(240, 100%, 50%, 0.5)"), 0, 0, 1, 0.5), "109: hsla legacy alpha");
+    Check(Near109(CssColor.Parse("hsl(240 100% 50% / 50%)"), 0, 0, 1, 0.5), "109: hsl modern alpha (slash, percentage)");
+    Check(Near109(CssColor.Parse("hsl(480, 100%, 50%)"), 0, 1, 0) && Near109(CssColor.Parse("hsl(-120, 100%, 50%)"), 0, 0, 1),
+        "109: hue normalisation wraps past 360 and below 0");
+    Check(Near109(CssColor.Parse("hsl(0.5turn 100% 50%)"), 0, 1, 1), "109: hue angle units (turn)");
+    Check(Throws<FormatException>(() => CssColor.Parse("hsl(120, 100, 50)")) && Throws<FormatException>(() => CssColor.Parse("hsl(abc, 100%, 50%)")) && !CssColor.TryParse("hsl(1, 2, 3)", out _),
+        "109: invalid hsl values are rejected (missing %, non-numeric hue)");
+}
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var hslView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await hslView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style>" +
+        "<div style=\"background:hsl(120, 100%, 25%);width:200px;height:100px\"></div>" +
+        "<div style=\"background:hsl(240 100% 50%);width:200px;height:100px\"></div>" +
+        "<p style=\"color:hsl(0, 100%, 50%)\">red text</p>"));
+    await hslView.RunScriptsAsync();
+    SkiaSharp.SKColor HslPixel(int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        hslView.Paint(surface.Canvas, 800);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    var hslBg = HslPixel(100, 50);
+    Check(Math.Abs(hslBg.Green - 128) <= 12 && hslBg.Red <= 30 && hslBg.Blue <= 30,
+        "109: hsl() background paints (legacy syntax, pixel-verified)");
+    var hslBg2 = HslPixel(100, 150);
+    Check(hslBg2.Blue >= 240 && hslBg2.Red <= 30 && hslBg2.Green <= 30,
+        "109: hsl() background paints (modern syntax, pixel-verified)");
+    // Foreground: the hsl-coloured text must actually render red
+    // glyphs in its row (scan the text band for a red-dominant
+    // pixel — antialiasing keeps some channel headroom).
+    var hslTextFound = false;
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        hslView.Paint(surface.Canvas, 800);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        for (int y = 195; y < 240 && !hslTextFound; y++)
+            for (int x = 0; x < 300; x++)
+            {
+                var px = bmp.GetPixel(x, y);
+                if (px.Red >= 170 && px.Green <= 110 && px.Blue <= 110) { hslTextFound = true; break; }
+            }
+    }
+    Check(hslTextFound, "109: hsl() foreground (text colour) paints (pixel-verified)");
+
+    // WS3: the wide fixture.
+    using var wideView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await wideView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style>" +
+        "<div style=\"width:2400px;height:60px;background:#336699\"></div>" +
+        "<a href=\"https://example.com/wide\" style=\"display:block;width:200px;height:50px;background:#cc0000;margin-left:1800px\">wide link</a>"));
+    await wideView.RunScriptsAsync();
+    var wideLayout = wideView.Relayout(800, 600)!;
+    Check(wideLayout.ScrollableOverflow.Width >= 2400,
+        $"109: layout exposes the scrollable-overflow width ({wideLayout.ScrollableOverflow.Width:0} >= 2400) independently of the 800px layout width");
+    Check(wideView.HitTestLink(1900, 80) == "https://example.com/wide",
+        "109: hit testing finds the wide link at its document position");
+    SkiaSharp.SKColor WidePixel(double scrollX, int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        surface.Canvas.Translate((float)-scrollX, 0);
+        wideView.Paint(surface.Canvas, 800, new SkiaSharp.SKRect((float)scrollX, 0, (float)scrollX + 800, 400));
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    var wideAt0 = WidePixel(0, 300, 80);
+    Check(!(wideAt0.Red >= 180 && wideAt0.Green <= 60),
+        "109: the wide link is not painted in the unscrolled band");
+    var wideAt1600 = WidePixel(1600, 300, 80);
+    Check(wideAt1600.Red >= 180 && wideAt1600.Green <= 60,
+        "109: after a 1600px horizontal scroll the wide link paints at the shifted position (pixel-verified)");
+    // Ink overflow must NOT enlarge the scroll range: a 700px box
+    // with a 300px-offset shadow on an 800px viewport.
+    using var inkView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await inkView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"width:700px;height:40px;background:#eeeeee;box-shadow:300px 0 0 #000000\"></div>"));
+    await inkView.RunScriptsAsync();
+    var inkLayout = inkView.Relayout(800, 600)!;
+    Check(inkLayout.ScrollableOverflow.Width <= 801,
+        $"109: box-shadow ink overflow does not enlarge the scrollable overflow ({inkLayout.ScrollableOverflow.Width:0} <= viewport)");
+    Console.WriteLine("hsl + horizontal checks passed");
+}
+else Console.WriteLine("109: skipped (no Lexbor/JSC)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
