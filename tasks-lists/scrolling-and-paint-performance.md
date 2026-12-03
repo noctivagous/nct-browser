@@ -10,6 +10,7 @@ This list complements [responsiveness](responsiveness.md) and the [page work sch
 - [x] Capture input-to-visible-update latency and UI thread occupancy, including scroll event timestamps, paint duration, layout cache hits and misses, script pump duration, image and font arrivals, CPU and memory. Capture stacks for long pauses without logging sensitive page data.
 - [x] Determine when Windows invalidates or repaints the document-height surface during scrolling, the actual canvas and clip dimensions, and how much content is processed and drawn. Distinguish a blank or delayed region from delayed input or a stale frame.
 - [ ] Repeat on controlled long-text, many-fragment, image-heavy and dynamically changing fixtures, in both directions and at matched viewport and state in a reference browser. Record variance and first paint separately from steady-state scrolling.
+- [ ] Measure window resizing separately: capture input latency, viewport changes, cascade, layout and paint durations, cache misses, CPU and memory while dragging and after the final size settles. Determine which work actually blocks the UI thread before choosing a threading strategy.
 
 ## Reduce measured costs
 
@@ -18,9 +19,12 @@ This list complements [responsiveness](responsiveness.md) and the [page work sch
 - [ ] Measure script callbacks and waits for the JavaScript engine on the UI thread. Bound or move work only under a defined ownership, ordering, cancellation and publication contract; a timer on a blocked thread cannot interrupt a non-cooperative script.
 - [ ] Evaluate viewport-sized surfaces, retained painting, tiles or buffered regions only when measurements justify them. Define memory limits, invalidation, scaling, navigation and disposal rules before adopting a design.
 - [ ] Coalesce redundant invalidations and resource-triggered work where doing so preserves observable behavior and does not postpone necessary updates indefinitely.
+- [ ] Investigate a background layout pilot for resize if measurements justify it. Define stable or isolated inputs, page and viewport generation checks, cancellation and coalescing of intermediate sizes, and serialized publication. Keep the previous completed layout available while new work runs, with paint, hit testing and controls using one coherent snapshot; retain the full-layout fallback.
+- [ ] Audit `nct-layout-engine` layout and its dependencies for thread safety and opportunities to parallelize independent work. Distinguish moving a calculation off the UI thread from shortening it with parallel execution; measure both against the existing path and account for parent, child and sibling layout dependencies. The browser owns page state, scheduling and result acceptance; the engine owns its calculation and thread-safety contract.
 
 ## Validate and report
 
+<<<<<<< Updated upstream
 - [x] Measure before and after each change using the same fixtures and configuration: input latency, frame and paint duration, layout counts, first paint, CPU and peak memory. Record commands, revisions, timeouts and variance.
 - [x] Verify scrolling in both directions, rapid wheel and scrollbar movement, resize and scale changes, dynamic DOM and style updates, image and font arrival, navigation replacement and teardown.
 - [x] Check visual output, transformed and clipped content, fixed positioning, interaction and hit testing against the existing correct path and a reference browser. Cover long pages and content just outside the viewport.
@@ -166,3 +170,10 @@ against the baseline run's 2,092MB and is not decomposed),
 resize-paint decomposition, and the subproblem-level match memo
 (per (selector prefix, node)) the analysis recommended as the
 next match lever after text memoisation.
+=======
+- [ ] Measure before and after each change using the same fixtures and configuration: input latency, frame and paint duration, layout counts, first paint, CPU and peak memory. Record commands, revisions, timeouts and variance.
+- [ ] Verify scrolling in both directions, rapid wheel and scrollbar movement, resize and scale changes, dynamic DOM and style updates, image and font arrival, navigation replacement and teardown.
+- [ ] Exercise rapid successive resizes and concurrent document/resource changes; verify stale calculations are discarded, queues stay bounded, the final viewport is presented and page replacement disposes pending work safely.
+- [ ] Check visual output, transformed and clipped content, fixed positioning, interaction and hit testing against the existing correct path and a reference browser. Cover long pages and content just outside the viewport.
+- [ ] Record the observed cause, changes, regression results, limitations and actual executable provenance in this list and update the responsiveness record. Keep unverified hypotheses open.
+>>>>>>> Stashed changes
