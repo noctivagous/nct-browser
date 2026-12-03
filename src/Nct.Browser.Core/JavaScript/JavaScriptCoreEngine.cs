@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using Nct.Browser.Core.Debug;
 using Nct.Layout.Browser;
 
 namespace Nct.Browser.Core.JavaScript;
@@ -39,6 +40,24 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private static readonly Dictionary<IntPtr, WeakReference<JavaScriptCoreEngine>> enginesByContext = new();
     private static ModuleFetchCallback? moduleFetchDelegate;
     private static ModuleResolveCallback? moduleResolveDelegate;
+
+    // Shim-boundary tracing for module investigations (the fwcdn
+    // module on Tom's Hardware never settles; the advisor's probe
+    // spec, 2026-12-03): with NCT_MODULE_TRACE=1, every resolve and
+    // fetch the native loader makes, and every entry kick, settle,
+    // rejection and abandonment, is logged with module identity,
+    // referrer and elapsed time. Script contents and credentials
+    // are never logged — URLs and lengths only. Off by default:
+    // module callbacks are frequent on module-heavy pages and the
+    // debug log writes synchronously.
+    private static readonly bool moduleTrace = Environment.GetEnvironmentVariable("NCT_MODULE_TRACE") == "1";
+    private static readonly System.Diagnostics.Stopwatch moduleClock = System.Diagnostics.Stopwatch.StartNew();
+    private static readonly Dictionary<int, long> moduleKickTimes = new();
+
+    private static void TraceModule(string message)
+    {
+        if (moduleTrace) BrowserDebugLog.Log("module", $"+{moduleClock.ElapsedMilliseconds}ms {message}");
+    }
     private static readonly Lazy<bool> modulesAvailable = new(InitModuleSupport);
     private static bool moduleAliasesAvailable;
 
@@ -92,12 +111,17 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             if (Uri.TryCreate(specifier, UriKind.Absolute, out var absolute)) candidate = absolute.AbsoluteUri;
             else if (Uri.TryCreate(referrer, UriKind.Absolute, out var referrerUri) &&
                      Uri.TryCreate(referrerUri, specifier, out var resolved)) candidate = resolved.AbsoluteUri;
-            if (candidate is null) return IntPtr.Zero;
+            if (candidate is null)
+            {
+                TraceModule($"resolve specifier={specifier} referrer={referrer} -> (no opinion)");
+                return IntPtr.Zero;
+            }
             lock (engine.gate)
             {
                 if (engine.disposed) return IntPtr.Zero;
                 if (engine.moduleAliases.TryGetValue(candidate, out var canonical)) candidate = canonical;
             }
+            TraceModule($"resolve specifier={specifier} referrer={referrer} -> {candidate}");
             var buffer = Malloc((nuint)((candidate.Length + 1) * 2));
             if (buffer == IntPtr.Zero) return IntPtr.Zero;
             Marshal.Copy(candidate.ToCharArray(), 0, buffer, candidate.Length);
@@ -113,6 +137,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         {
             var key = Marshal.PtrToStringUni(keyPtr);
             if (key is null) return IntPtr.Zero;
+            var referrer = Marshal.PtrToStringUni(referrerPtr) ?? "";
             JavaScriptCoreEngine? engine;
             lock (moduleGate)
             {
@@ -128,6 +153,9 @@ public sealed class JavaScriptCoreEngine : IJsEngine
                 if (engine.disposed) return IntPtr.Zero;
                 source = engine.moduleSources.TryGetValue(key, out var s) ? s : null;
             }
+            TraceModule(source is null
+                ? $"fetch key={key} referrer={referrer} -> MISS (not in the registered graph)"
+                : $"fetch key={key} referrer={referrer} -> {source.Length} chars");
             if (source is null) return IntPtr.Zero;
             // The shim frees the returned buffer with the CRT free();
             // allocate from the same CRT (ucrtbase) so the pair matches.
@@ -312,6 +340,12 @@ public sealed class JavaScriptCoreEngine : IJsEngine
                 {
                     if (moduleCompletions.Remove(id, out var found)) pending = found;
                 }
+                if (moduleTrace)
+                {
+                    long elapsed = -1;
+                    lock (moduleGate) { if (moduleKickTimes.Remove(id, out var kick)) elapsed = moduleClock.ElapsedMilliseconds - kick; }
+                    TraceModule($"entry settle id={id} ok={ok} elapsed={elapsed}ms" + (ok ? "" : $" error={error}"));
+                }
                 pending?.TrySetResult(ok ? null : error);
             }
         }
@@ -334,6 +368,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             moduleSources.Clear();
             foreach (var (key, source) in sources) moduleSources[key] = source;
         }
+        TraceModule($"sources registered: {sources.Count} modules");
     }
 
     /// <summary>Replaces the redirect alias map for this context:
@@ -377,10 +412,22 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         var script = "import(" + System.Text.Json.JsonSerializer.Serialize(key)
             + ").then(function () { __nctModuleSettle(" + id + ", true, ''); }, function (e) { __nctModuleSettle(" + id
             + ", false, String(e && e.message ? e.message : e)); })";
+        if (moduleTrace) { lock (moduleGate) moduleKickTimes[id] = moduleClock.ElapsedMilliseconds; }
+        TraceModule($"entry kick id={id} key={key}");
         try { EvaluateCore(script, baseSourceUrl); }
         catch (JavaScriptException ex) { lock (gate) moduleCompletions.Remove(id); return ex.Message; }
         catch (ObjectDisposedException) { lock (gate) moduleCompletions.Remove(id); return "the page's script context was disposed"; }
         try { return await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        catch (OperationCanceledException)
+        {
+            if (moduleTrace)
+            {
+                long elapsed = -1;
+                lock (moduleGate) { if (moduleKickTimes.Remove(id, out var kick)) elapsed = moduleClock.ElapsedMilliseconds - kick; }
+                TraceModule($"entry ABANDONED id={id} key={key} after {elapsed}ms (the wait was cancelled; the module promise itself never settled or rejected)");
+            }
+            throw;
+        }
         finally { lock (gate) moduleCompletions.Remove(id); }
     }
 

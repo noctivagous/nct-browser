@@ -675,7 +675,15 @@ internal sealed class DomBindings : IDisposable
     /// ordering against promise continuations is the platform's, not ours.</summary>
     private IntPtr CreateQueueMicrotaskFunction()
     {
-        var source = JSStringCreateWithUTF8CString("(function (fn) { Promise.resolve().then(fn); })");
+        // Diagnostic switch (NCT_QM_NATIVE=1): capture the realm's native
+        // Promise in a closure at install time — before any page script can
+        // replace the global — so the scheduler's base case cannot be
+        // redirected by a page-installed Promise replacement. Default path
+        // unchanged: the Promise lookup is dynamic, at call time.
+        var captureNative = Environment.GetEnvironmentVariable("NCT_QM_NATIVE") == "1";
+        var source = JSStringCreateWithUTF8CString(captureNative
+            ? "(function () { var P = Promise; return function (fn) { P.resolve().then(fn); }; })()"
+            : "(function (fn) { Promise.resolve().then(fn); })");
         try
         {
             var fn = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
@@ -874,6 +882,19 @@ internal sealed class DomBindings : IDisposable
         ]);
         var location = JSObjectMake(context, locationClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
         locationObject = location;
+        // The Location object is rooted ONLY here: the window
+        // accessor's getter returns it, but no JS property holds it
+        // (the descriptor holds the get/set functions, not the
+        // object), so without protection the GC collects it under
+        // real-page pressure and the stale pointer later reads as
+        // whatever object reused the slot — observed live on Tom's
+        // Hardware as window.location returning an event object in
+        // one run and a {href: <last module URL>} object in
+        // another, which is also why the Slashdot location reads
+        // failed live but never in fixtures. Every other natively
+        // held value in this class is protected or SetGlobal'd;
+        // this one was missed. Unprotected in Dispose.
+        JSValueProtect(context, locationObject);
         InstallLocationAccessor();
         InstallHistory();
     }
@@ -7208,6 +7229,7 @@ internal sealed class DomBindings : IDisposable
         }
         fetchCalls.Clear();
         if (queueMicrotaskFunction != IntPtr.Zero) { JSValueUnprotect(context, queueMicrotaskFunction); queueMicrotaskFunction = IntPtr.Zero; }
+        if (locationObject != IntPtr.Zero) { JSValueUnprotect(context, locationObject); locationObject = IntPtr.Zero; }
         if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
