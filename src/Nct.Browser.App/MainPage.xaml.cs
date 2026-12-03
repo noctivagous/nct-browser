@@ -27,6 +27,37 @@ public partial class MainPage : ContentPage
     /// (or the whole document when the document is shorter). The host grid
     /// carries the document height so the ScrollView scrolls the full
     /// extent; the surface sticks to the viewport via TranslationY.</summary>
+    // Conditional scrollbar visibility (scrolling programme, 2026-12-03):
+    // a bar is shown exactly when the corresponding scroll range is
+    // nonzero — MAUI's ScrollBarVisibility.Always would show one even
+    // when the content fits, so visibility is driven from the measured
+    // overflow and refreshed whenever the layout or the viewport
+    // changes. Horizontal overflow is the widest fragment's right edge
+    // (the layout result carries no content width), recomputed only
+    // when the layout object changes.
+    private object? scrollBarLayoutSeen;
+    private double contentWidthDips;
+
+    private void UpdateScrollBarVisibility()
+    {
+        if (view.Layout is not { } layout) return;
+        if (!ReferenceEquals(scrollBarLayoutSeen, layout))
+        {
+            scrollBarLayoutSeen = layout;
+            double maxRight = 0;
+            foreach (var fragment in layout.Fragments)
+            {
+                var right = fragment.BorderBox.X + fragment.BorderBox.Width;
+                if (right > maxRight) maxRight = right;
+            }
+            contentWidthDips = maxRight / Density;
+        }
+        var wantV = layout.ContentHeight / Density > Scroller.Height + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
+        if (Scroller.VerticalScrollBarVisibility != wantV) Scroller.VerticalScrollBarVisibility = wantV;
+        var wantH = contentWidthDips > Scroller.Width + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
+        if (Scroller.HorizontalScrollBarVisibility != wantH) Scroller.HorizontalScrollBarVisibility = wantH;
+    }
+
     private bool ApplySurfaceHeight()
     {
         double viewport = Scroller.Height > 0 ? Scroller.Height : 600;
@@ -109,7 +140,7 @@ public partial class MainPage : ContentPage
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
         Scroller.Scrolled += (_, e) => { HideImeHost(); Surface.TranslationY = e.ScrollY; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
-        Scroller.SizeChanged += (_, _) => { if (ApplySurfaceHeight()) Surface.InvalidateSurface(); };
+        Scroller.SizeChanged += (_, _) => { view.RequestedViewportWidth = Scroller.Width * Density; UpdateScrollBarVisibility(); if (ApplySurfaceHeight()) Surface.InvalidateSurface(); };
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
     }
@@ -474,6 +505,7 @@ public partial class MainPage : ContentPage
         UpdateHistoryUi();
         appliedContentHeight = -1;
         appliedSurfaceHeight = -1;
+        scrollBarLayoutSeen = null;
         // Invalidate FIRST and scroll unawaited: ScrollToAsync(0, 0) never
         // completes when the view is already at the origin (observed live —
         // the await parked here, the surface was never invalidated, and
@@ -497,6 +529,16 @@ public partial class MainPage : ContentPage
             // translating the canvas, and let the painter cull everything
             // outside the band.
             float scrollYPx = (float)(Scroller.ScrollY * Density);
+            // Latest-wins resize support: the core window's client size
+            // is updated by the OS ahead of the managed layout queue, so
+            // during a resize stream it can name a NEWER width than the
+            // one this surface was created for — exactly the signal
+            // RelayoutCore's stale-width path needs. (The managed
+            // Scroller.Width cannot provide it: SizeChanged delivery
+            // serializes behind the same blocked UI thread as the
+            // paints, measured 2026-12-03.)
+            if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window platformWindow)
+                view.RequestedViewportWidth = platformWindow.AppWindow.ClientSize.Width;
             e.Surface.Canvas.Translate(0, -scrollYPx);
             var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, e.Info.Width, scrollYPx + e.Info.Height);
             view.Paint(e.Surface.Canvas, e.Info.Width, visibleRect);
@@ -520,6 +562,7 @@ public partial class MainPage : ContentPage
                     SurfaceHost.HeightRequest = heightDips;
                     ApplySurfaceHeight();
                 }
+                UpdateScrollBarVisibility();
             }
             else BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} — no layout yet");
         }

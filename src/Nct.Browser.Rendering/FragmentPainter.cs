@@ -28,6 +28,17 @@ public static class FragmentPainter
         return data.ToArray();
     }
 
+    /// <summary>The set of source node ids whose style carries a real
+    /// box-shadow, computed once per (layout, styles) pair by the caller
+    /// and handed to Paint so the per-fragment cull path stays cheap on
+    /// large documents (scrolling programme, 2026-12-03).</summary>
+    public static HashSet<string> ComputeShadowNodes(IReadOnlyDictionary<string, ComputedStyle> styles)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (id, style) in styles) if (HasBoxShadow(style)) set.Add(id);
+        return set;
+    }
+
     /// <summary>True when the style carries a real box-shadow (its paint
     /// can extend beyond the fragment's border box).</summary>
     private static bool HasBoxShadow(ComputedStyle? style)
@@ -43,7 +54,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -60,7 +71,6 @@ public static class FragmentPainter
 
         foreach (var fragment in layout.Fragments)
         {
-            var style = fragment.SourceNodeId is { } id && styles.TryGetValue(id, out var s) ? s : null;
             var rect = fragment.BorderBox;
             if (rect.Width <= 0 || rect.Height <= 0) continue;
             var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
@@ -72,16 +82,32 @@ public static class FragmentPainter
             // region from a box outside it); a transformed fragment is
             // tested by its mapped bounds; text is grown for glyph
             // overhang. Paint order among the survivors is unchanged.
-            if (cullRect is { } cull && !HasBoxShadow(style))
+            // The cull test runs BEFORE the per-fragment style lookup:
+            // everything it needs (border box, transform map, shadow
+            // membership) is style-free when the caller supplies the
+            // per-layout shadow-node set, so an outside-band fragment
+            // costs only a bounds test no matter how large the document
+            // is (scrolling programme, 2026-12-03: at 73k fragments the
+            // style dictionary probe per fragment was the same order as
+            // the band paint itself). Without a set, the shadow test
+            // falls back to the per-fragment style probe, as before.
+            if (cullRect is { } cull)
             {
-                var test = hasMatrix ? matrix.MapRect(skRect) : skRect;
-                if (fragment.Text is not null)
+                bool neverCull = shadowNodes is not null
+                    ? fragment.SourceNodeId is { } shadowId && shadowNodes.Contains(shadowId)
+                    : HasBoxShadow(fragment.SourceNodeId is { } probeId && styles.TryGetValue(probeId, out var probeStyle) ? probeStyle : null);
+                if (!neverCull)
                 {
-                    var grow = (float)Math.Max(2, (fragment.FontSize > 0 ? fragment.FontSize : 16) * 0.3);
-                    test = new SKRect(test.Left - grow, test.Top - 1, test.Right + grow, test.Bottom + 1);
+                    var test = hasMatrix ? matrix.MapRect(skRect) : skRect;
+                    if (fragment.Text is not null)
+                    {
+                        var grow = (float)Math.Max(2, (fragment.FontSize > 0 ? fragment.FontSize : 16) * 0.3);
+                        test = new SKRect(test.Left - grow, test.Top - 1, test.Right + grow, test.Bottom + 1);
+                    }
+                    if (!test.IntersectsWith(cull)) continue;
                 }
-                if (!test.IntersectsWith(cull)) continue;
             }
+            var style = fragment.SourceNodeId is { } id && styles.TryGetValue(id, out var s) ? s : null;
             bool transformed = false;
             if (hasMatrix)
             {

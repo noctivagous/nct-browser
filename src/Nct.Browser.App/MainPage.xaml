@@ -28,7 +28,7 @@
         </Grid>
         <Grid Grid.Row="2" ColumnDefinitions="*,Auto">
           <Grid Grid.Column="0">
-            <ScrollView x:Name="Scroller" HorizontalScrollBarVisibility="Never">
+            <ScrollView x:Name="Scroller" Orientation="Both">
                 <Grid x:Name="SurfaceHost" VerticalOptions="Start" HeightRequest="600">
                     <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" HeightRequest="600" VerticalOptions="Start" />
                 </Grid>

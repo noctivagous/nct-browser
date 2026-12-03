@@ -177,3 +177,199 @@ next match lever after text memoisation.
 - [ ] Check visual output, transformed and clipped content, fixed positioning, interaction and hit testing against the existing correct path and a reference browser. Cover long pages and content just outside the viewport.
 - [ ] Record the observed cause, changes, regression results, limitations and actual executable provenance in this list and update the responsiveness record. Keep unverified hypotheses open.
 >>>>>>> Stashed changes
+
+
+---
+
+## Scrolling programme, 2026-12-03 (current build c6b5d83 + uncommitted patch)
+
+Revisions: base `c6b5d83` (origin/main, post-integration). All Phase 5
+changes are UNCOMMITTED in the rig worktree `C:\dev\nct-integration`
+(4 files, +119/-11); the parent lands. Build identity for all v2/v3
+numbers: Nct.Browser.App.exe SHA-256
+`96851D81…E53C22A7` (built 2026-12-03 10:31 CST), JavaScriptCore.dll
+`55FE02DF…` (the B-era custom JSC build, unchanged). Baseline (v1)
+numbers are the same tree before the patch.
+
+> **FLAG — committed merge-conflict markers are on main.** This file
+> at `c6b5d83` still contains `<<<<<<< Updated upstream` (line ~27)
+> and `>>>>>>> Stashed changes` (line ~179), committed. Verified in
+> the sandbox copy and via `git show origin/main:`. Needs a cleanup
+> commit by whoever lands next; this programme did not touch them.
+
+### Method
+
+Harness: `C:\dev\scroll-bench.ps1` (rig harness family) drives the
+windowed app (1100x800, display scale 1.0) with REAL input —
+`mouse_event` wheel bursts and drags, UIA ScrollPattern jumps for
+Dec-2 comparability, `SetWindowPos` single + 10-step drag resizes.
+Per gesture: input-to-first-offset-change and to-stable (UIA polling
+~5 ms, so ±~10 ms precision), paints >=16 ms and layout phase timings
+from the app's own debug log, CPU delta, working set, Responding.
+**Measured endpoint, named honestly: input-to-UIA-scroll-offset-
+stability — not presented-frame timing; no ETW/PresentMon data.**
+Fixtures in `C:\dev\sb-fixtures\` served on port 8079 (8078 was
+already shared with the fwn-replay server): `long-text.html` (4,000
+paragraphs, 156,006 fragments, 336,137 px tall — an extreme stress
+fixture, far heavier than Slashdot), `many-fragments.html` (73,206
+fragments), `slashdot-captured.html` (frozen 2026-12-03 capture,
+scripts stripped, live assets; 5,904 fragments), plus live
+slashdot.org. Raw results: `C:\dev\sb-results\*.json`.
+
+### Phase 1 verdict — real-input baseline vs the 2026-12-02 record
+
+Settled live Slashdot: **known Dec-2 behaviour, not a regression.**
+Wheel first-change 12–26 ms, 1–2 paints >=16 ms per notch (16–26 ms),
+zero layouts during scroll gestures, window Responding throughout,
+working set ~300 MB. (To-stable ~370–390 ms per notch is WinUI's
+animated wheel easing, not app lag.) The slice integration did not
+change the shell scroll path (MainPage.xaml/.cs byte-identical
+f24eba1..c6b5d83).
+
+**New behaviour the Dec-2 record could not see (it never tested the
+post-load window): scrolling immediately after load is dead.** In
+fresh mode (gestures right after the "navigation settled" line, while
+post-load script work continues), all six wheel gestures produced
+ZERO scroll offset, while UIA jumps in the same run worked. Cause,
+from the log: a page script evaluated for **7,544 ms** holding the
+engine gate; a paint spanning it logged **"paint took 7957 ms"**
+(~7.5 s gate wait + 421 ms relayout + ~10 ms paint). Paint — and
+therefore the visible scroll update — serializes behind script
+evaluation on the engine gate and behind full relayouts whenever a
+mutation has invalidated layout (mutation relayouts of 1,001 / 789 /
+665 ms also logged in that window; geometry 492/438/301 ms; element
+count fell 1,272 -> 1,205 as the page mutated). **This answers the
+advisor's central question with evidence: yes — moving the viewport
+waits for document processing unrelated to the movement.** Together
+with the resize backlog (below) this is the measured substance of
+the user's "delayed a lot, isn't responsive" report.
+
+Fragment-heavy pages stutter on wheel even when settled (known
+residual class, now quantified): many-fragments paints 3–6 per notch
+at 50–82 ms (sum 146–286 ms), CPU 359–469 ms/notch; long-text ~10–12
+paints >=16 ms per notch summing ~200 ms. Zero layouts in both —
+the cost is paint, not layout.
+
+Invalidation attribution during scroll gestures: every layout
+observed during any scroll gesture in any run was attributable —
+there were none on settled pages; in the fresh window, layouts were
+mutation-driven relayouts (document Version bump) executed inside
+the first paints, plus the gate-wait paint above. No
+scroll-triggered layout exists in the code path (SetScrollOffset's
+queued JS notification does not invalidate; verified in source and
+by the zero-layout counts).
+
+### Phase 2 — resize decomposition (the never-decomposed 0.41 s)
+
+Slashdot resize, typical (captured): layout total ~402 ms = cascade
+228 (match 203, elementLoop 25) + boxes 25 + geometry 149; shell
+paint-took 456 ms, so **pure paint ~= 54 ms**. The Dec-2 "0.41 s
+resize paint" was mostly the relayout inside the paint call, not
+painting. Live Slashdot resizes: cascade 229–413 (match 202–387),
+paint-took 407–589 ms. Many-fragments single resize: layout ~3.6 s
+of which geometry ~2.7–3.0 s and cascade ~420–490 (elementLoop
+330–470 dominant there; match only ~85–93). **Resize does NOT
+recreate a document-height surface and does NOT bypass culling**
+(surface stayed 1084x656, cull clip = viewport band).
+
+The resize defect is the **backlog**: exactly one full relayout per
+intermediate size step, executed serially, no latest-wins dropping.
+10-step drag on captured Slashdot: 10 layouts, paints summing
+4,158 ms, CPU ~4.9 s — work continues seconds after the drag ends.
+Many-fragments drag: 9 layouts, CPU 33.9 s. Long-text drag: 12
+layouts, ~26.7 s CPU.
+
+### Phase 4 — scrollbars (conditional visibility)
+
+Implemented in the patch: Scroller `Orientation="Both"`, and
+`Vertical/HorizontalScrollBarVisibility` driven from measured
+overflow (Always iff the range is nonzero), refreshed on paint (when
+the layout object changes) and on resize. Horizontal overflow = max
+fragment right edge (LayoutResult carries no content width),
+recomputed only when the layout object changes.
+
+Verified (`C:\dev\sb-scrollbar-verify.ps1`, `C:\dev\sb-uia-probe.ps1`):
+Slashdot — right-edge strip shows persistent structure at idle t0
+and t+3 s (no auto-hide); ScrollPattern viewSizeV 7.7–8.2%,
+vScrollable=True, hScrollable=False. Short page — vScrollable=False,
+viewSizeV=100% (no bar implied where nothing scrolls). **Thumb drag
+could NOT be verified**: synthetic mouse drags at the inferred thumb
+position (viewport rect from UIA: 68,122–1152,806; presses at insets
+3/6/10/16 px, hover-first, fine steps) produced no offset change, on
+both the old auto-hide and the new configuration. The WinUI bar is
+not exposed as a UIA element, so its exact thumb geometry is
+inferred, not read. Whether this is a harness limitation
+(mouse_event vs the fluent thumb) or a real defect is undetermined —
+a human hand on the rig settles it in seconds. TOP scrollbar
+follow-up.
+
+**Horizontal scrolling does not exist in this shell, by
+architecture**: layout width always equals surface width, so wide
+content is clipped by layout, never overflowed into a scrollable
+range (wide fixture: hScrollable=False, viewSizeH=100% despite a
+2,400 px block). Making it real needs the surface sized to content
+width with horizontal stickiness, mirroring the vertical design —
+a shell change beyond this programme's measured scope; recorded as
+an open design item, not silently absent.
+
+### Phase 5 — changes made (all in the uncommitted patch)
+
+1. **Painter cull fast path** (`FragmentPainter.cs`,
+   `BrowserPageView.cs`): the cull test now runs BEFORE the
+   per-fragment style lookup, using a per-(layout, styles)
+   box-shadow node set computed once per layout (semantics identical:
+   the set is exactly the nodes HasBoxShadow accepts). Before/after
+   on many-fragments wheel: **no measurable change** (v1 sums
+   146–286 ms/notch; v3 199–285 ms/notch) — traversal order was NOT
+   the dominant cost; the remaining per-paint cost on fragment-heavy
+   pages is in-band work (text shaping/drawing per paint) and
+   per-paint fixed scans (CssTransform.ComposeMap is the named next
+   suspect, unmeasured). The change is kept: it is provably less work
+   per outside-band fragment and Checks §81 band-vs-full pixel
+   equality passes, but no speedup is claimed for it.
+2. **Conditional scrollbars** (above).
+3. **Latest-wins stale-width presentation — implemented, INERT as
+   measured.** `BrowserPageView.RelayoutCore` presents the cached
+   layout when every input except width still matches and the shell
+   has recorded a newer requested width. Two signal sources were
+   tried: Scroller.SizeChanged (managed) and
+   `AppWindow.ClientSize` read in OnPaintSurface (core window).
+   NEITHER runs ahead of the paints: resize-drag layout counts were
+   10/10 before and after. On this platform the size queue and the
+   paint queue are the same blocked UI thread, so no shell-side
+   signal of a superseded size is observable while it matters. The
+   code path is retained (correct, and it activates if a signal
+   source appears — e.g. a background-thread GetWindowRect poll,
+   designed but not landed as too brittle to ship unproven); the
+   resize backlog itself remains OPEN. The durable fix is making
+   relayout cheaper (cascade match subproblem memo — the advisor's
+   HIGH caching item, not attempted here) or a native size hook.
+
+Gates for the patch: app build 0 errors; **Checks 1356 ok / 0
+failed** (same count as the Gate-2 baseline; §81 included);
+**ParityChecks exit 0**.
+
+### Still open
+
+- Engine-gate-blocked paint during long script evaluation (the
+  7.5 s paint): architectural. A stale-snapshot paint (TryEnter the
+  gate; on contention, paint the last published layout/styles at the
+  new offset without relayout) was sketched; its invariants are
+  unproven and the Dec-2 race is the standing warning. For the
+  advisor's decision, not hacked here.
+- Resize backlog (above): 1 full relayout per delivered size step.
+- Thumb-drag verification (human hand or a pointer-input method
+  that reaches the fluent thumb).
+- Horizontal document scrolling (shell architecture item, above).
+- In-band paint cost on fragment-heavy pages (text shaping per
+  paint; ComposeMap per paint) — unmeasured suspects, in that order.
+- Not measured this programme: 150% display scale (changing it
+  would disturb the user's desktop), ETW/PresentMon presentation
+  timing, direction-reversal / diagonal-resize / mutation-during-
+  scroll scenarios (the fresh-mode run covers mutation-adjacent
+  scrolling only partially), per-thread CPU, GC counts.
+- Observed, not diagnosed: a deep-recursion exception trace in
+  BoxGeneration.Build (straddledLegend path) logged during one
+  Slashdot paint; the app survived. Pre-existing engine behaviour
+  on some subtree shape; unrelated to the scroll path.
+- The committed conflict markers in this file (flagged above).

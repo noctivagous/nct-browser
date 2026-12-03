@@ -193,6 +193,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     }
 
     public double LastViewportWidth { get; private set; }
+
+    /// <summary>The newest viewport width the shell has recorded (device
+    /// px), updated on every shell resize notification. Used by the
+    /// latest-wins stale-width path in RelayoutCore: a paint whose width
+    /// the shell has already superseded presents the cached layout
+    /// instead of paying a full relayout for an unseen size. Zero (the
+    /// default, e.g. headless use) disables the path.</summary>
+    public double RequestedViewportWidth { get; set; }
     public double LastViewportHeight { get; private set; }
 
     /// <summary>Author stylesheets collected for the current page (debug surface).</summary>
@@ -3600,6 +3608,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
         if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) return context.Layout;
+        // Latest-wins during resize streaming (scrolling programme,
+        // 2026-12-03): every input except the width still matches the
+        // cached layout, but the shell has already recorded a NEWER
+        // requested width — this paint is for a superseded size, so
+        // present the cached layout rather than paying a full relayout
+        // (~0.4s on Slashdot) for a size nobody will see. The paint for
+        // the final size, whose width equals the requested width,
+        // always relayouts. Measured before this change: a 10-step
+        // resize drag paid 10 full relayouts (4.3s of serial work).
+        if (context.Layout is not null && RequestedViewportWidth > 0 && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction && Math.Abs(context.LaidOutWidth - viewportWidth) >= 0.5 && Math.Abs(RequestedViewportWidth - viewportWidth) > 0.5)
+        {
+            BrowserDebugLog.Log("layout", $"stale width {viewportWidth:F0} presented; requested {RequestedViewportWidth:F0} pending (gen={context.Generation})");
+            return context.Layout;
+        }
         // Capture the revisions this layout actually builds from,
         // BEFORE the work: an image accepted (or a style landing)
         // while this layout runs must not be recorded as laid out —
@@ -4282,6 +4304,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private int firstPaintLoggedGeneration;
 
+    // Per-(layout, styles) box-shadow node set for the painter's cull
+    // fast path; recomputed only when either reference changes.
+    private LayoutResult? shadowCacheLayout;
+    private IReadOnlyDictionary<string, ComputedStyle>? shadowCacheStyles;
+    private HashSet<string>? shadowCacheNodes;
+
+    private IReadOnlySet<string> ShadowNodesFor(PageContext context, LayoutResult layout)
+    {
+        if (!ReferenceEquals(shadowCacheLayout, layout) || !ReferenceEquals(shadowCacheStyles, context.Styles))
+        {
+            shadowCacheLayout = layout;
+            shadowCacheStyles = context.Styles;
+            shadowCacheNodes = FragmentPainter.ComputeShadowNodes(context.Styles!);
+        }
+        return shadowCacheNodes!;
+    }
+
     /// <summary>Paints at the given viewport width, relayouting first if needed.</summary>
     public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
     {
@@ -4308,7 +4347,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
                 FragmentPainter.Paint(canvas, laidOut, context.Styles, images: ImageLookupFor(context), background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context),
                     selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
-                    cullRect: visibleRect);
+                    cullRect: visibleRect, shadowNodes: ShadowNodesFor(context, laidOut));
                 PaintChildFrames(canvas, context, visibleRect);
                 context.Trace.End(paintTrace);
             }
