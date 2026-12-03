@@ -131,11 +131,20 @@ parts .NET does not implement to the standard.
     distinct (DNS-equivalent) host, as in browsers.
   - Userinfo is excluded from origins by Uri's Host in both
     worlds; scheme/host case folding matches.
-- **Next URL slices** (not started): relative-resolution
-  corner cases against the spec's URL parser states (the
-  bridge resolves with System.Uri today); non-special schemes
-  and opaque paths if the browser ever grows them; URLSearch
-  Params / form encoding alignment with the form code.
+- **Tier-2 URL surface -- DONE** (Checks sections 64, 94).
+  The script URL model still parses on System.Uri but conforms
+  the Tier-2 surface around it: ASCII input processing,
+  backslash handling for the special schemes, punycode hosts
+  and canonical IPv4/IPv6 forms (shared with the section-35
+  audit), the canParse/parse statics, construction failure
+  modes, the search/hash empty-value edges, and blob: URLs
+  whose origin is the inner URL's. Residual divergences, NOT
+  compensated: unreserved %XX that Uri unescapes (restored
+  only for absolute inputs whose raw section decodes to Uri's
+  section); exotic percent-encode sets in opaque paths (the
+  fallback encodes C0 controls, spaces and non-ASCII only);
+  userinfo percent-encoding; non-special relative inputs Uri
+  rejects fail closed instead of parsing.
 
 ## 4. DOM — https://dom.spec.whatwg.org/
 
@@ -160,12 +169,22 @@ selection.
 - **Current state:** decoding is centralized in TextDecoding;
   HTML, CSS and script paths each select encodings by their
   own rules today.
-- **Next slices** (not started): audit TextDecoding and the
-  three selection paths against the Encoding Standard's label
-  table and BOM rules; TextEncoder/TextDecoder bindings once
-  the audit settles the shared behaviour. The goal is one
-  consistent decoder behaviour, not a parallel decoder per
-  subsystem.
+- **Labels, fatal/streaming and incremental decode -- DONE**
+  (Checks sections 86, 95). One shared boundary
+  (TextEncodings in Core, used by the TextDecoder binding and
+  the transport's TextDecoding instead of a parallel decoder
+  per subsystem): the full WHATWG label table; hand decoders
+  for UTF-8/UTF-16 with exact per-byte errors; single-byte
+  indexes transcribed from the standard; legacy multi-byte
+  through the platform code pages; replacement mapping to one
+  U+FFFD; x-user-defined mapping high bytes to U+F780+.
+  Streaming holds incomplete tails across chunks and flushes
+  on a plain call; fatal maps to TypeError. TextEncoder adds
+  encodeInto with read/written counts and an untouched tail.
+  Residual divergence, NOT compensated: mapped CJK code
+  points follow the platform tables where they differ from
+  the WHATWG indexes (label resolution, unmapped-byte
+  behaviour, streaming holds and fatal semantics are exact).
 
 ## 6. Later: Streams, Storage
 
@@ -175,3 +194,23 @@ selection.
   storage once the origin and security rules above are
   established — the cookie jar is session-only and in-memory
   today, deliberately (docs/page-network-access.md).
+
+## 7. FileAPI (https://w3c.github.io/FileAPI/) -- Blob/File/object URLs DONE (Checks section 96)
+
+Boundary: the host Blob/File classes in DomBindings, the
+page-scoped registry in PageContext.
+
+- Blob/File construction from sequences (custom iterables,
+  live arrays, throwing getters propagate exactly), string /
+  buffer-source / Blob parts, endings transparent / native,
+  ASCII-only lowercased types, File names and lastModified;
+  slice with clamped negative / overflow bounds; instanceof
+  chains and class strings. URL.createObjectURL mints
+  page-scoped blob: URLs (blob: + page origin + UUID);
+  revokeObjectURL removes them; disposing the context clears
+  the store; fetch() and XHR resolve blob: URLs against the
+  same store (same-context by construction; revoked or foreign
+  URLs fail closed with a TypeError).
+- Not in this slice: FileReader; Request pinning of a revoked
+  URL (NCT looks the URL up at fetch time, so a revoke before
+  the fetch rejects); blob: image sources.

@@ -34,7 +34,7 @@ public sealed class ChildFrame
     public Nct.Layout.Rect ContentRect;
 }
 
-public sealed class PageContext : IDisposable
+public sealed class PageContext : IDisposable, IBlobUrlRegistry
 {
     public PageContext(int generation, Uri? requestedUri, PageCapabilities? capabilities = null)
     {
@@ -101,6 +101,50 @@ public sealed class PageContext : IDisposable
     /// through the image lookup; disposed with the context.</summary>
     internal CanvasStore CanvasStore { get; } = new();
     internal Dictionary<string, SKImage> Images { get; } = new(StringComparer.Ordinal);
+
+    // ---- Blob URLs (FileAPI, page-scoped) ----
+
+    /// <summary>Blob URLs minted by this page's scripts
+    /// (URL.createObjectURL), keyed by the exact minted string.
+    /// Page-scoped: revoking removes one, disposing the context
+    /// clears them all, and the script fetch bridge resolves them
+    /// against this same store. Guarded by ResourceGate like the
+    /// image dictionaries.</summary>
+    private readonly Dictionary<string, (byte[] Data, string Type)> blobUrls = new(StringComparer.Ordinal);
+
+    /// <summary>How many blob URLs are live on this page (tests).</summary>
+    public int BlobUrlCount { get { lock (ResourceGate) return blobUrls.Count; } }
+
+    string IBlobUrlRegistry.Create(byte[] data, string type, string origin)
+    {
+        lock (ResourceGate)
+        {
+            var url = "blob:" + origin + "/" + Guid.NewGuid().ToString("D");
+            blobUrls[url] = (data, type);
+            return url;
+        }
+    }
+
+    bool IBlobUrlRegistry.Revoke(string url)
+    {
+        lock (ResourceGate) return blobUrls.Remove(url);
+    }
+
+    bool IBlobUrlRegistry.TryGet(string url, out byte[] data, out string type)
+    {
+        lock (ResourceGate)
+        {
+            if (blobUrls.TryGetValue(url, out var entry))
+            {
+                data = entry.Data;
+                type = entry.Type;
+                return true;
+            }
+        }
+        data = [];
+        type = "";
+        return false;
+    }
     /// <summary>The source each node's current image was collected
     /// from (the snapshot's src string). A later collection pass
     /// re-fetches a node whose source has changed — an img whose
@@ -254,6 +298,7 @@ public sealed class PageContext : IDisposable
             foreach (var image in RetiredImages) image.Dispose();
             RetiredImages.Clear();
             ImageSources.Clear();
+            blobUrls.Clear();
         }
         Cancellation.Dispose();
     }

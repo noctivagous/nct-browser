@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Nct.Browser.Core.Network;
 
 namespace Nct.Browser.Core.JavaScript;
 
@@ -198,29 +199,147 @@ internal sealed class UrlState
     }
 
     // Serialized origin: the tuple form for the special schemes
-    // (those with a default port); an opaque origin ("null") for
-    // everything else, file included.
-    public string Origin => Host is not null && DefaultPort(Scheme) is not null
-        ? $"{Scheme}://{Host}{(Port is { } p && p != DefaultPort(Scheme) ? ":" + p : "")}"
-        : "null";
+    // (those with a default port); the inner URL's origin for blob:;
+    // an opaque origin ("null") for everything else, file included.
+    public string Origin
+    {
+        get
+        {
+            if (Scheme == "blob" && Host is null)
+                return TryParse(Path, null)?.Origin ?? "null";
+            return Host is not null && DefaultPort(Scheme) is not null
+                ? $"{Scheme}://{Host}{(Port is { } p && p != DefaultPort(Scheme) ? ":" + p : "")}"
+                : "null";
+        }
+    }
+
+    public static bool IsSpecialScheme(string scheme) => scheme.ToLowerInvariant() switch
+    {
+        "http" or "https" or "ws" or "wss" or "ftp" or "file" => true,
+        _ => false,
+    };
+
+    private static string SchemeGuess(string input)
+    {
+        var end = input.IndexOfAny([':', '/', '?', '#']);
+        return end < 0 ? "" : input[..end];
+    }
+
+    private static string? OwnScheme(string input)
+    {
+        var colon = input.IndexOf(':');
+        if (colon <= 0) return null;
+        var cand = input[..colon];
+        return cand.Length > 0 && char.IsLetter(cand[0])
+            && cand.All(c => char.IsLetterOrDigit(c) || c is '+' or '-' or '.')
+            ? cand : null;
+    }
 
     public static UrlState? TryParse(string input, string? baseHref)
     {
-        input = input.Trim().Replace("\t", "").Replace("\n", "").Replace("\r", "");
+        // WHATWG input processing: strip leading/trailing C0
+        // controls and spaces, drop tabs and newlines anywhere, and
+        // treat a backslash as a slash for the special schemes (an
+        // absolute input answers for itself; a relative one follows
+        // its base).
+        var start = 0;
+        while (start < input.Length && input[start] <= ' ') start++;
+        var stop = input.Length;
+        while (stop > start && input[stop - 1] <= ' ') stop--;
+        input = input[start..stop].Replace("\t", "").Replace("\n", "").Replace("\r", "");
+        var own = OwnScheme(input);
+        var forSpecial = own is not null
+            ? IsSpecialScheme(own)
+            : baseHref is not null && IsSpecialScheme(SchemeGuess(baseHref));
+        if (forSpecial) input = input.Replace('\\', '/');
         Uri? uri;
         if (Uri.TryCreate(input, UriKind.Absolute, out var absolute)) uri = absolute;
         else if (baseHref is not null && Uri.TryCreate(baseHref, UriKind.Absolute, out var baseUri)
                  && Uri.TryCreate(baseUri, input, out var resolved)) uri = resolved;
+        else if (own is not null && !IsSpecialScheme(own)) return OpaqueFallback(input, own);
         else return null;
         return FromUri(uri, input);
     }
 
-    public static UrlState FromUri(Uri uri, string originalInput)
+    /// <summary>Absolute non-special URLs Uri rejects outright (a
+    /// backslash in the opaque path, which the URL Standard keeps,
+    /// is the common one): decompose scheme ':' rest manually and
+    /// keep the path verbatim, percent-encoding only the C0
+    /// controls, spaces and non-ASCII bytes every WHATWG encode set
+    /// agrees on. Exotic encode-set characters stay raw — recorded
+    /// in the standards backlog.</summary>
+    private static UrlState? OpaqueFallback(string input, string scheme)
+    {
+        var rest = input[(scheme.Length + 1)..];
+        string? fragment = null;
+        var hash = rest.IndexOf('#');
+        if (hash >= 0) { fragment = EncodeOpaque(rest[(hash + 1)..]); rest = rest[..hash]; }
+        var state = new UrlState { Scheme = scheme.ToLowerInvariant(), Fragment = fragment };
+        var query = rest.IndexOf('?');
+        if (query >= 0)
+        {
+            state.QueryPresent = true;
+            state.Params.ReplaceWith(EncodeOpaque(rest[(query + 1)..]));
+            rest = rest[..query];
+        }
+        else if (input.Contains('#') && fragment is null) state.Fragment = "";
+        state.Path = EncodeOpaque(rest);
+        return state;
+    }
+
+    private static string EncodeOpaque(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (var c in text)
+        {
+            if (c <= ' ' || c == 0x7F) sb.Append('%').Append(((int)c).ToString("X2", CultureInfo.InvariantCulture));
+            else if (c < 0x80) sb.Append(c);
+            else foreach (var b in Encoding.UTF8.GetBytes([c])) sb.Append('%').Append(b.ToString("X2", CultureInfo.InvariantCulture));
+        }
+        return sb.ToString();
+    }
+
+    public static UrlState? FromUri(Uri uri, string originalInput)
     {
         var state = new UrlState { Scheme = uri.Scheme.ToLowerInvariant() };
+        if (state.Scheme == "blob")
+        {
+            // Opaque blob path: keep the creation text verbatim so
+            // the URL round-trips and parses back to its inner URL.
+            state.Host = null;
+            var colon = originalInput.IndexOf(':');
+            state.Path = colon >= 0 ? originalInput[(colon + 1)..] : "";
+            ReadQueryAndFragment(uri, originalInput, state);
+            return state;
+        }
+        var special = IsSpecialScheme(state.Scheme);
         if (uri.IsUnc || uri.Authority.Length > 0 || uri.Scheme == "file")
         {
-            state.Host = uri.Host.ToLowerInvariant();
+            string host;
+            if (uri.HostNameType == UriHostNameType.IPv6)
+            {
+                // Uri expands the address; the URL Standard keeps the
+                // compressed serialization.
+                var inner = uri.Host.Trim('[', ']');
+                host = "[" + (System.Net.IPAddress.TryParse(inner, out var ip) ? ip.ToString() : inner) + "]";
+            }
+            else
+            {
+                host = uri.Host;
+                if (host.Length == 0 && state.Scheme != "file") return null;
+                // The URL Standard's domain-to-ASCII (shared with the
+                // origin audit): Unicode hosts serialize as punycode.
+                if (!HostCanonicalization.TryToAscii(host, out host)) return null;
+                // WHATWG IPv4 parsing for special schemes (shared with
+                // the origin audit): an IPv4-form host canonicalizes,
+                // and one the parser rejects fails the whole URL.
+                if (special && WebIpv4Parser.LooksLikeIpv4(host))
+                {
+                    if (!WebIpv4Parser.TryParse(host, out var ipv4)) return null;
+                    host = ipv4.ToString();
+                }
+            }
+            state.Host = host;
             // Explicit port: Uri reports the scheme default even when
             // the text carried none, so read the authority text.
             var authority = ExtractAuthority(originalInput, uri);
@@ -244,6 +363,56 @@ internal sealed class UrlState
             state.Host = null;
             state.Path = uri.AbsolutePath;
         }
+        ReadQueryAndFragment(uri, originalInput, state);
+        RestoreRawEscapes(uri, originalInput, state);
+        return state;
+    }
+
+    /// <summary>Uri unescapes unreserved %XX triplets (turning "/%41"
+    /// into "/A" and "#%41" into "#A) while the URL Standard keeps
+    /// them. When the input is absolute and the raw section decodes
+    /// to exactly Uri's section, the raw text wins. Query strings
+    /// are exempt: the form layer legitimately normalizes them.</summary>
+    private static void RestoreRawEscapes(Uri uri, string originalInput, UrlState state)
+    {
+        var schemeEnd = originalInput.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd < 0) return;
+        var rest = originalInput[(schemeEnd + 3)..];
+        var pathEnd = rest.IndexOfAny(['?', '#']);
+        var authorityEnd = rest.IndexOf('/');
+        string rawPath;
+        if (authorityEnd >= 0 && (pathEnd < 0 || authorityEnd < pathEnd)) rawPath = pathEnd < 0 ? rest[authorityEnd..] : rest[authorityEnd..pathEnd];
+        else rawPath = "";
+        if (DecodePercent(rawPath) == state.Path) state.Path = rawPath;
+        var hash = rest.IndexOf('#');
+        if (hash >= 0 && state.Fragment is not null)
+        {
+            var rawFrag = rest[(hash + 1)..];
+            if (DecodePercent(rawFrag) == state.Fragment) state.Fragment = rawFrag;
+        }
+    }
+
+    private static string? DecodePercent(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '%')
+            {
+                if (i + 2 >= text.Length || !IsHex(text[i + 1]) || !IsHex(text[i + 2])) return null;
+                sb.Append((char)(HexVal(text[i + 1]) * 16 + HexVal(text[i + 2])));
+                i += 2;
+            }
+            else sb.Append(text[i]);
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsHex(char c) => c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
+    private static int HexVal(char c) => c switch { >= '0' and <= '9' => c - '0', >= 'a' and <= 'f' => c - 'a' + 10, _ => c - 'A' + 10 };
+
+    private static void ReadQueryAndFragment(Uri uri, string originalInput, UrlState state)
+    {
         var query = uri.Query;
         if (query.Length > 0)
         {
@@ -252,7 +421,6 @@ internal sealed class UrlState
         }
         if (uri.Fragment.Length > 0) state.Fragment = uri.Fragment[1..];
         else if (originalInput.Contains('#')) state.Fragment = "";
-        return state;
     }
 
     private static string ExtractAuthority(string input, Uri uri)
