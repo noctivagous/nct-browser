@@ -1113,3 +1113,21 @@ immediately before landing and the candidate fast-forwarded to
 main only after merge-base --is-ancestor verified main had not
 advanced beyond the tested ancestry (see the landing entry
 appended below this record if landing completed in this run).
+
+Landing addendum (2026-12-03): the candidate (5a2c1e2) was
+pushed to origin/integration/next (f041ca4..5a2c1e2) and
+slice/url-platform was pushed for preservation. origin/main was
+re-fetched immediately before landing and was still f24eba1,
+verified an ancestor of the candidate
+(merge-base --is-ancestor), so main fast-forwarded
+f24eba1..5a2c1e2 by normal push — no untested combination was
+landed. Post-landing verification: origin/main ==
+origin/integration/next == candidate tip; a final pass on the
+landed tree gives app build 0, Checks 1356 ok / 0 failed,
+ParityChecks 0 (the one app-build failure in that pass was the
+just-tested app still running and locking its outputs; exit 0
+once stopped). Final diff review f24eba1..5a2c1e2: 19 files, no
+front-info/, no scratch files, .gitignore identical to f24eba1's
+own version, no native DLL (gitignored). The user's main
+checkout still carries only its own uncommitted .gitignore edit
+and untracked front-info/, untouched by this integration.
