@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
@@ -3716,7 +3716,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.CommittedStyles = context.Styles;
             context.CommittedTransforms = CssTransform.ComposeMap(document, context.Styles!, context.Layout);
             context.CommittedBackground = PageBackgroundFor(context);
-            context.CommittedLegendGaps = FragmentPainter.ComputeLegendGaps(context.Layout, document);
+            // Legend gaps are consumed ONLY by gate-free snapshot
+            // paints; computing them on the production path pays a
+            // whole-document derivation per layout for data nothing
+            // reads (Report 3). The transform map, by contrast, is
+            // consumed by production paints and stays unconditional.
+            context.CommittedLegendGaps = SnapshotPaintEnabled
+                ? FragmentPainter.ComputeLegendGaps(context.Layout, document)
+                : null;
         }
         LastViewportWidth = viewportWidth;
         LastViewportHeight = viewportHeight;

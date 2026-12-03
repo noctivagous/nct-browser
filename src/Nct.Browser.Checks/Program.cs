@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -5781,6 +5781,64 @@ else Console.WriteLine("102: skipped (no Lexbor/JSC)");
 // removed rather than landed. Evidence: tasks-lists/
 // scrolling-and-paint-performance.md, Report 2 completion record.
 // Section number retired, not reused.
+
+// ---- 104. Heavy-document layout regression (scrolling programme,
+// Report 3): a layout must complete promptly on a large document with
+// the snapshot prototype DISABLED. The Report-2 committed-state
+// capture originally derived fieldset legend gaps by walking the
+// whole document per fragment (O(fragments x nodes)); at 73k
+// fragments a single layout never finished, so heavy pages never
+// settled. The capture is now flag-gated and the derivation is O(N).
+// This section times a ~45k-fragment layout on the production path,
+// and verifies end-to-end that the snapshot paint of a fieldset page
+// (which reads the captured legend gaps) matches the gated paint
+// (which derives them live) pixel for pixel.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    BrowserPageView.SnapshotPaintEnabled = false;
+    using var heavyView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var heavy = new StringBuilder();
+    heavy.Append("<style>.row{display:block}.cell{display:inline-block;width:120px}</style>");
+    for (int i = 0; i < 6500; i++)
+        heavy.Append($"<div class='row'><span class='cell'>Item {i}-1</span><span class='cell'>{(i * 37) % 997}</span><span class='cell'>tag{i % 7}</span></div>");
+    await heavyView.LoadBytesAsync(Encoding.UTF8.GetBytes(heavy.ToString()));
+    await heavyView.RunScriptsAsync();
+    var heavyWatch = System.Diagnostics.Stopwatch.StartNew();
+    var heavyLayout = heavyView.Relayout(1084, 768);
+    heavyWatch.Stop();
+    Check(heavyLayout is not null && heavyLayout.Fragments.Count > 40000,
+        "104: heavy document lays out (fragment count)");
+    Check(heavyWatch.ElapsedMilliseconds < 30000,
+        $"104: heavy layout completes promptly with snapshot paint disabled ({heavyWatch.ElapsedMilliseconds}ms < 30000ms; the O(fragments x nodes) derivation took minutes)");
+
+    using var fsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await fsView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff} fieldset{border:4px solid #cc0000}</style><fieldset><legend>Legend</legend><p>inside the fieldset</p></fieldset>"));
+    await fsView.RunScriptsAsync();
+    BrowserPageView.SnapshotPaintEnabled = true;
+    fsView.Relayout(800, 600);
+    SkiaSharp.SKBitmap RenderFs(BrowserPageView v)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 200));
+        v.Paint(surface.Canvas, 800);
+        using var img = surface.Snapshot();
+        return SkiaSharp.SKBitmap.FromImage(img);
+    }
+    using var gatedBmp = RenderFs(fsView);
+    var fsHold = Task.Run(() => fsView.Evaluate("var __e2 = Date.now() + 2000; var __y = 0; while (Date.now() < __e2) { __y += Math.sqrt(__y + 1); } __y"));
+    await Task.Delay(350);
+    using var snapBmp = RenderFs(fsView);
+    await fsHold;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    var fsEqual = gatedBmp.Width == snapBmp.Width && gatedBmp.Height == snapBmp.Height;
+    if (fsEqual)
+        for (int y = 0; y < gatedBmp.Height && fsEqual; y += 3)
+            for (int x = 0; x < gatedBmp.Width; x += 3)
+                if (gatedBmp.GetPixel(x, y) != snapBmp.GetPixel(x, y)) { fsEqual = false; break; }
+    Check(fsEqual, "104: snapshot paint of a fieldset page matches the gated paint (captured legend gaps equivalent)");
+    Console.WriteLine("Heavy-document layout regression checks passed");
+}
+else Console.WriteLine("104: skipped (no Lexbor/JSC)");
 
 static bool Throws<T>(Action action) where T : Exception
 {

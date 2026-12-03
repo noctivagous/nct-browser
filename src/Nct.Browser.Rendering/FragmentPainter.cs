@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using Nct.Layout;
 using Nct.Layout.Browser;
 using SkiaSharp;
@@ -809,10 +809,33 @@ public static class FragmentPainter
     /// instead (scrolling programme, Report 2).</summary>
     public static IReadOnlyDictionary<string, Rect> ComputeLegendGaps(LayoutResult layout, BrowserDocument document)
     {
+        // Index once, up front: the per-fragment helper this replaces
+        // walked the whole document (Descendants + FirstOrDefault) for
+        // EVERY fragment, which is O(fragments x nodes) — at 73k
+        // fragments that is billions of node visits inside a single
+        // layout, the heavy-fixture settle regression of Report 3.
+        // Semantics are FieldsetLegendGap's, unchanged: a fieldset
+        // fragment maps to its first legend element child's fragment
+        // box when the legend is seated on the fieldset's top border.
+        var nodesById = new Dictionary<string, BrowserDocument.Node>(StringComparer.Ordinal);
+        foreach (var node in document.Descendants(document.DocumentNode)) nodesById[node.Id] = node;
+        var fragmentsById = new Dictionary<string, Fragment>(StringComparer.Ordinal);
+        foreach (var fragment in layout.Fragments)
+            if (fragment.Text is null && fragment.SourceNodeId is { } fid && !fragmentsById.ContainsKey(fid))
+                fragmentsById[fid] = fragment;
         var gaps = new Dictionary<string, Rect>();
         foreach (var fragment in layout.Fragments)
-            if (fragment.SourceNodeId is { } id && FieldsetLegendGap(layout, document, fragment) is { } gap)
-                gaps[id] = gap;
+        {
+            if (fragment.SourceNodeId is not { } id) continue;
+            if (!nodesById.TryGetValue(id, out var node)) continue;
+            if (!string.Equals(node.Name, "fieldset", StringComparison.OrdinalIgnoreCase)) continue;
+            var legend = node.Children.FirstOrDefault(c => c.Kind == BrowserNodeKind.Element
+                && string.Equals(c.Name, "legend", StringComparison.OrdinalIgnoreCase));
+            if (legend is null) continue;
+            if (!fragmentsById.TryGetValue(legend.Id, out var legendFragment)) continue;
+            if (Math.Abs(legendFragment.BorderBox.Y - fragment.BorderBox.Y) > 0.6) continue;
+            gaps[id] = legendFragment.BorderBox;
+        }
         return gaps;
     }
 
