@@ -1565,3 +1565,308 @@ this is a full-design-discussion item BEFORE any
 building; it is recorded here as the door the
 programme now stands at, and nothing in this tranche
 pre-empts it.
+
+
+---
+
+## BROWSING-CONTEXT INVENTORY (evidence only, 2026-12-04)
+
+Measured current state of nested browsing contexts, taken against
+browser main 7845e08 / engine 3921dd0 (worktree C:\dev\nct-yt1).
+No implementation was changed for this inventory. Every row cites
+source (file:line in the landed tree) plus, where marked [probe],
+an empirical result from the fixtures in C:\dev\bc-fixtures and
+C:\dev\bc-fixtures-b (outputs in C:\dev\bc-results: report.json,
+diagnostics.txt, dom.txt, nct-dump.json, shot.png; Release app
+built from this tree, --headless --settle stable, 1024x768,
+parent at http://127.0.0.1:8931/parent.html, cross-origin child
+at http://127.0.0.1:8932/xchild.html - a different port is a
+different origin under PageOrigin). This section is the input to
+the browsing-context architecture consultation the programme
+charter already schedules early (see the standing note at the
+top of this ledger: consult before the child-frame
+implementation is extended substantially).
+
+### 1. Document / frame model
+
+- The ENGINE has no frame concept. An iframe is an ordinary
+  element in the parent's BrowserDocument; box generation treats
+  it as a REPLACED LEAF (with canvas and svg): content is "painted
+  by the host, never walked as layout boxes", sized from the
+  width/height attributes with the 300x150 default object size
+  (engine BoxGeneration.cs:235-243). Engine ParityChecks proves
+  the leaf sizing in isolation (200x80 from attributes,
+  ParityChecks Program.cs:151).
+- The HOST model is a "pilot": PageContext.ChildFrame
+  (src/Nct.Browser.Rendering/PageContext.cs:25-35) is a plain
+  record - Uri, Document (a separate BrowserDocument), Sheets,
+  Styles, Layout, ContentRect. The parent PageContext holds them
+  in ChildFrames, a Dictionary<string, ChildFrame> keyed by
+  iframe node id, alongside FrameDiagnostics, FramesTask and
+  FrameRevision/LaidOutFrameRevision (PageContext.cs:292-299).
+- A child is NOT a PageContext. It has no JsEngine, no
+  JsExecutionOwner, no capabilities, no navigation/history
+  state, no CommittedState (census of every ChildFrame reference
+  in src: collection, layout, paint, disposal, and the Checks -
+  nothing else touches it).
+- A child has NO JavaScript realm at all. Engines are created
+  only for the top context (BrowserPageView.EnsureEngine,
+  BrowserPageView.cs:3103-3107, which also creates its owner);
+  RunScriptsAsync operates on the current context's document
+  only (BrowserPageView.cs:2681-2687). No code path creates an
+  engine, a context group or a global object for a child.
+- Collection: BrowserPageView.StartFrameCollection
+  (BrowserPageView.cs:1049-1097) has exactly ONE caller - the
+  navigation pipeline (BrowserPageView.cs:638), before the
+  script stage. It scans the top document for iframe elements
+  with a non-empty src, and fetches each on a background task
+  (context.FramesTask, which the headless settle counts as a
+  pending resource) through the parent's checked transport
+  (FetchCheckedAsync with PageNetworkPolicy.Check per hop and
+  the address gate), parses the bytes into a child
+  BrowserDocument, and collects the child's stylesheets
+  (CollectChildSheetsAsync, style elements + linked sheets).
+
+### 2. Lifecycle
+
+- Initial load: present, for STATIC parse-time iframes with a
+  src only (see collection above).
+- srcdoc: ABSENT. Zero occurrences of "srcdoc" in product
+  source (browser src + engine). The IDL attribute does not
+  exist [probe: 'srcdoc' in el === false, el.srcdoc ===
+  undefined], collection never targets a srcdoc iframe, and its
+  content never renders [probe: srcdoc band of the screenshot
+  is page white].
+- about:blank initial document: ABSENT as a concept. An iframe
+  without src gets no ChildFrame and no document object of any
+  kind; its contentDocument reads null (not an empty Document)
+  [probe].
+- Navigation inside a frame: ABSENT. There is no per-frame
+  navigation pipeline, location or history; ChildFrame.Uri is
+  written once at collection. Child link activation cannot
+  occur (children have no script or input surface at all).
+- Dynamic insertion / src mutation: ABSENT. Collection runs
+  once per parent navigation from a single call site; nothing
+  re-scans on DOM mutation. [probe: a script-created iframe
+  with a valid same-origin src is never loaded or painted -
+  its band stays page white - though it does appear in the
+  capture's frames list as an embedding element.]
+- Frame removal: PARTIAL, by inspection only. Entries are
+  pruned only when the whole PageContext is disposed
+  (PageContext.cs:588, ChildFrames.Clear() in Dispose). If the
+  iframe element leaves the DOM, LayoutChildFrames finds no
+  fragment for the node id and sets frame.Layout = null
+  (BrowserPageView.cs:1140), so it stops painting, but the
+  entry and its document persist for the context's lifetime.
+  No Checks cover removal.
+- Iframe load events: ABSENT. No load/onload dispatch to
+  iframe elements exists anywhere in src (grep over the tree).
+- Nested frames: ABSENT. Collection scans only the top
+  document; a child's own iframes are never collected.
+  [probe: the grandchild area of the painted child shows the
+  child's green, not the grandchild's blue.]
+- sandbox / allow / referrerpolicy / loading attributes:
+  ABSENT (no occurrences as attribute concepts in source).
+
+### 3. Cross-frame surface (script-visible)
+
+- contentDocument / contentWindow: one getter serves both
+  (DomBindings.cs:4559-4560 property table; GetIframeRealm,
+  DomBindings.cs:4686-4698): null on iframe elements,
+  undefined on everything else - for EVERY iframe regardless of
+  origin or load state [probe: same-origin, srcdoc, no-src,
+  cross-origin and dynamic iframes all read null]. Checks
+  section 78 pins this as intended pilot behaviour.
+- window.frames / window.parent / window.top are all the
+  window itself (DomBindings.cs:1166-1172, installed as
+  same-realm aliases for a top-level page). frames.length
+  reads undefined [probe]; there is no indexed frame access.
+- window.postMessage is same-realm self-post only
+  (DomBindings.cs:13791-13812): data through JSON
+  serialization (the legacy path recorded in tranche 1), a
+  message event whose origin is the page's own serialized
+  origin and whose source is the window. The code comment
+  defers cross-frame delivery to the frame-realm design.
+  MessageChannel/MessagePort (tranche 1, section 125) are
+  likewise same-realm only.
+- Origin computation: PageOrigin (src/Nct.Browser.Rendering/
+  PageOrigin.cs) computes a (scheme, host, effective port)
+  tuple with WHATWG host canonicalization; Of() returns null
+  for non-http(s) or hostless URLs and SameOrigin fails closed
+  (a URL without an origin is never same-origin, even with
+  itself). Per-frame origins are computed ONLY transiently, at
+  collection time, for the load gate: before the fetch and on
+  every redirect hop, a non-same-origin target is refused with
+  a diagnostic and a cross-origin redirect throws
+  (BrowserPageView.cs:1066-1079). No origin is stored on
+  ChildFrame, exposed to script, or attached to any per-frame
+  object - there is no per-frame object to attach it to.
+
+### 4. Layout / paint
+
+- Child layout runs INSIDE the parent's Relayout:
+  LayoutChildFrames (BrowserPageView.cs:1128-1166) finds the
+  iframe's fragment in the parent's fresh layout, takes its
+  ContentBox as the child's viewport (ChildFrame.ContentRect),
+  runs the child's full cascade against a CssMediaContext of
+  the content box, then BoxGeneration + DocumentLayout at that
+  size, and stores Styles/Layout on the ChildFrame (assigned
+  as a pair once both have computed). A child cascade/layout
+  exception becomes a diagnostic and Layout = null.
+- CommittedState interaction: the committed record
+  (PageContext.cs:480-487) carries the PARENT's Layout, Styles,
+  Transforms, Background, LegendGaps, FragmentIndex and
+  Effects ONLY. Child state is not in CommittedState:
+  ChildFrame.Styles/Layout are mutable fields on the
+  PageContext, outside the immutable published snapshot. What
+  does integrate is invalidation: FrameRevision participates
+  in the parent's relayout cache key (LaidOutFrameRevision,
+  BrowserPageView.cs:4113 and 4222), so a late-arriving child
+  forces a parent relayout.
+- Fragment index: built from the parent layout's fragments
+  only (BrowserPageView.cs:4254). Child fragments live in the
+  child's own LayoutResult and are never indexed; child paint
+  does its own full FragmentPainter walk.
+- Snapshot paint: child frames are SKIPPED by PaintSnapshot by
+  design (BrowserPageView.cs:5198-5201: "child frames ...
+  are skipped for the frame (they walk the live document);
+  the next gated paint repaints everything and is the
+  recovery rendering"). PaintChildFrames (BrowserPageView.cs:
+  1170-1185) runs from the gated paint path and from the
+  gated fallback when no snapshot exists (lines 5335, 5299):
+  Save / ClipRect to the content box / Translate /
+  FragmentPainter.Paint. Consequence: during busy-callback
+  snapshot paints - the scrolling programme's headline
+  behaviour - iframe contents are absent until a gated paint
+  recovers them.
+- Child subresources: images and canvases inside children are
+  NOT collected; PaintChildFrames passes images: _ => null
+  and the pilot comment records the lookups come back empty
+  (BrowserPageView.cs:1166-1169). Child fonts: no collection
+  path exists (font collection is per top context); the
+  child's layout uses the parent's measurer. A child's own
+  internal scrolling: ABSENT (no per-child scroll state; the
+  child is laid out at content-box size).
+- Input / hit-testing into frames: ABSENT. No ChildFrame
+  reference exists in any interaction code path (full
+  reference census, section 1).
+- [probe] Paint itself is real for the pilot case: the
+  same-origin child's static styled background paints into
+  its box (screenshot pixel rgb(0,200,0) at the child's body).
+
+### 5. Execution-owner coverage - what the claim concretely means
+
+- The scrolling programme's section 107 coverage matrix has a
+  child-frame row ("No owner - see finding") whose finding
+  (tasks-lists/scrolling-and-paint-performance.md:2848-2861)
+  concludes child frames "inherit the parent's execution
+  boundary" because ChildFrame carries no engine or owner and
+  no code path calls EnsureEngine for a child. Section 107j's
+  7/7 coverage figure is about top-level PageContexts across
+  navigations, not frames; the frame row was verified by
+  inspection, not by a frame check.
+- Concretely, the claim is VACUOUS for execution today: child
+  scripts do not run at all, so there is no child event loop
+  for an owner to own. [probe: the child fixture's script
+  would have turned the child's body red (rgb(220,0,0)) and
+  set window.parent.__childRan; the painted body stayed
+  green and the flag read undefined.] What actually executes
+  under the parent's boundary is the child's fetch (a
+  background task under the parent context's token) and the
+  child's cascade/layout/paint (inside the parent's Relayout
+  and paint).
+- If child script execution is ever built, the current
+  structure pre-decides nothing: the JsExecutionOwner doc
+  (JsExecutionOwner.cs:56-59) asserts one engine is one VM
+  group and one owner per PageContext "matches the actual
+  sharing boundary", but no child engine exists in either
+  shape - neither shared with the parent nor per-child.
+
+### 6. Checks census (what the existing checks actually prove)
+
+- Section 78 (Checks Program.cs:3999-4026) is the ONLY
+  frame-behaviour section. Against a stub fetcher
+  (FrameFetcher, Program.cs:10774-10794) it proves: one
+  static same-origin child loads (ChildFrameCount == 1); a
+  cross-origin child is refused with a diagnostic;
+  contentDocument/contentWindow read null; the iframe element
+  lays out at its attribute size (200x100); the child's
+  styled content paints inside the frame (green pixel). It
+  does NOT exercise: child scripts (its child fixture has
+  none), srcdoc, nesting, dynamic frames, removal,
+  snapshot-paint behaviour, or a real network fetch.
+- Section 133's fixture includes a src-less iframe only as an
+  interface-census element (instanceof HTMLIFrameElement -
+  [probe] also true on the live page).
+- Engine ParityChecks: the replaced-leaf sizing check only
+  (section 4 above).
+- The iframe check that surfaced in tranche 2's contaminated
+  run was section 78's paint assertion inside a full-suite run
+  under NCT_WHEEL_TRACE load (recorded there as a trace-load
+  flake); it is a harness-load artefact, not frame evidence.
+- Capture tooling: the layout-compare NCT dump records each
+  iframe element in a frames list with internalsCaptured =
+  false and coverage documentsCaptured = 1,
+  frameInternalsCaptured = false (LayoutCompare.cs:43-49,
+  224-248) - the schema accommodates frames, the capture is
+  top-document only [probe: all five fixture iframes listed,
+  element count covers the top document only; the srcdoc
+  iframe's src reads null - the srcdoc attribute is not
+  surfaced]. FrameDiagnostics surface only through
+  BrowserPageView.FrameDiagnostics (Checks / debug surface):
+  the headless diagnostics file and report JSON carry
+  navigation/styles/images/scripts/layout diagnostics and NO
+  frame section [probe: diagnostics.txt of the probe run has
+  no frame entries despite a refused cross-origin child].
+
+### 7. Gap table
+
+| Capability | State | Evidence | Size |
+|---|---|---|---|
+| Static same-origin iframe: fetch, style, layout, paint | present (pilot) | StartFrameCollection/LayoutChildFrames/PaintChildFrames; Checks 78; [probe] green child painted | - |
+| Iframe element box (replaced leaf, attribute size, 300x150 default) | present | engine BoxGeneration.cs:235-243; ParityChecks; Checks 78. Known residual: body-level iframe takes the 150px default height where Chrome computes 1px (layout-compare record) | bounded |
+| Child script execution / child realm | absent | no engine creation path for children; [probe] child script never ran | CLUSTER-OPENING (realm construction; same ground as the tranche-4 realm item and this ledger's early-consultation note) |
+| contentDocument / contentWindow exposure | absent (null by pilot design) | DomBindings.cs:4686-4698; Checks 78; [probe] | cluster (rides the realm design and cross-realm object access) |
+| Cross-origin frame rendering | absent (refused at the load gate) | BrowserPageView.cs:1066-1079; Checks 78; [probe] xo band white | cluster (needs the realm/origin model before any cross-origin content is admitted) |
+| srcdoc | absent | zero source occurrences; [probe] IDL absent, band white | bounded (parse-from-string into the existing ChildFrame path) |
+| about:blank initial document | absent | [probe] no-src iframe has no document object | bounded alone; meaningful only with the realm surface |
+| Nested frames | absent | collection scans the top document only; [probe] grandchild never painted | bounded (recursion of the existing path, plus depth/cycle guards) |
+| Dynamic insertion / src mutation re-collection | absent | single collection call site; [probe] dynamic iframe never loaded | bounded (mutation-triggered collection) |
+| Frame removal lifecycle | partial | inspection: entry persists, paint stops via Layout = null (BrowserPageView.cs:1140); pruned only at context disposal | bounded |
+| Navigation inside a frame; per-frame history | absent | ChildFrame.Uri written once; no per-frame pipeline | cluster |
+| Truthful window.parent / top / frames[] | absent (self-aliases) | DomBindings.cs:1166-1172; [probe] frames.length undefined | cluster (needs child realms to point at) |
+| Cross-frame postMessage | absent (self-post only) | DomBindings.cs:13791-13812 | cluster (rides realm design) |
+| Per-frame origin beyond the load gate | partial (gate only; nothing stored or exposed) | PageOrigin.cs; ChildFrame fields | bounded as bookkeeping; cluster as a security model |
+| Snapshot-paint coverage of frame contents | absent (skipped by design; gated paint recovers) | BrowserPageView.cs:5198-5201 | bounded-to-cluster (child state lives outside CommittedState; including it is a committed-state design question) |
+| Child subresources (images, canvas) | absent (paint lookups return null) | BrowserPageView.cs:1166-1169 | bounded |
+| Child fonts | unverified (no collection path found by inspection) | StartFontCollection is per top context | bounded |
+| Frame input / hit-testing / focus | absent | full ChildFrame reference census | cluster (rides layout + realm) |
+| sandbox / allow / referrerpolicy enforcement | absent | zero source occurrences | bounded individually; permissions policy is a design topic |
+| Layout-compare capture of frame internals | absent (schema accommodates) | LayoutCompare.cs:43-49, 224-248; [probe] | bounded (capture-side; already phase 2 of the adopted work order) |
+| Frame diagnostics in headless/debug output | partial (view property only) | DebugInfo census; [probe] no frame section in diagnostics/report | bounded |
+
+### 8. Corrections to earlier records (from this evidence)
+
+- This ledger's Browsing-contexts table (Child frames row)
+  describes the architecture as "child PageContexts under the
+  parent" and the implementation as "child contexts publish".
+  Both are inaccurate: children are ChildFrame records on the
+  parent's single PageContext, with no PageContext, engine,
+  owner or CommittedState of their own, and nothing child-side
+  publishes in the committed-state sense (child Styles/Layout
+  are mutable fields assigned during the parent's Relayout).
+- JsExecutionOwner.cs:56-59 and the scrolling record
+  (scrolling-and-paint-performance.md:2850-2861 and
+  1641-1644) say "child frames run inside their parent's
+  engine". No child script execution exists; the accurate
+  statement is that child frames have no script execution,
+  and the parent's engine is merely the only engine present.
+  The DomBindings comment at 13797-13800 ("child realms live
+  in separate JavaScriptCore context groups today") likewise
+  describes an isolation rationale, not an existing structure:
+  there are no child realms.
+- The pilot's own doc comments (BrowserPageView.cs:1040-1048,
+  DomBindings.cs:4686-4692) are accurate as far as they go -
+  they record the realm non-exposure as a deliberate pilot
+  boundary - and this inventory confirms the implementation
+  matches them.
