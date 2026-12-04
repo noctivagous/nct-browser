@@ -2773,3 +2773,290 @@ and the rest was the measuring instrument.
   grew by 5: the same landing care as sections 107-112
   (numbering reconciliation against the Tier 3 sections at
   landing).
+
+
+## Report 8, WS2 (P0) — owner-coverage correction: explicit owner lifecycle state machine (DRAFT, uncommitted in the integration worktree)
+
+### What was built
+
+Ownership is now an explicit, idempotent state machine per
+PageContext, replacing the implicit two-flag protocol
+(`ExecutionOwner is null` + `ReferenceEquals(current, context)` in
+EnsureEngine, and a settle that called
+`ExecutionOwner?.TransferToSettled()` and silently did nothing when
+no owner existed yet — the Report 7 WS5 defect, 1 of 7 contexts
+ever claiming in rapid-navigation cycles).
+
+States: Uncreated -> Creating -> PendingTransfer -> Claimed ->
+Retiring -> Retired (`OwnerLifecycleState`, in
+src/Nct.Browser.Core/JavaScript/JsExecutionOwner.cs).
+
+Where the state lives, and who transitions it:
+
+- The authoritative state lives in the PageContext
+  (src/Nct.Browser.Rendering/PageContext.cs): a lock-guarded
+  `ownerState` + `ownerSettleRequested` flag, exposed read-only as
+  `PageContext.OwnerState` / `OwnerSettleRequested`. The context —
+  not the view, not only the owner — remembers a settle from the
+  moment it happens, in every state.
+- `BrowserPageView.SettleOwnership` now records FIRST
+  (`RecordSettleOwnership`) and delivers the transfer second. A
+  settle for a context whose owner does not exist is NOT complete:
+  Uncreated/Creating -> PendingTransfer, logged. It never reports
+  completion without an owner.
+- `BrowserPageView.EnsureEngine` claims the single creation slot
+  atomically via `TryBeginOwnerCreation` (Uncreated, PendingTransfer
+  or Retired -> Creating; any other state is a no-op, so concurrent
+  or repeated creation attempts never produce a duplicate owner).
+  The old `ReferenceEquals(current, context)` guard is gone:
+  creation is a thread start only — no synchronous UI wait for
+  owner construction, and the claim itself happens on the owner
+  thread.
+- Transfer replay: after `Start()`, `OnOwnerCreated()` returns true
+  when a settle is already on record; EnsureEngine then calls
+  `TransferToSettled()` on the new owner (logged as a replay). The
+  owner thread claims, transitions its own state to Claimed, and
+  invokes the context's `OnOwnerClaimed` callback
+  (PendingTransfer/Creating -> Claimed; no-op in Retiring/Retired).
+- `JsExecutionOwner` mirrors the lifecycle in its own volatile
+  state: ctor = Creating, `TransferToSettled` -> PendingTransfer
+  (no-op in Retiring/Retired), claim -> Claimed, `Stop()` ->
+  Retiring and -> Retired only once the loop thread has actually
+  exited (a callback outliving the 2s join keeps the state
+  honestly at Retiring; the thread is background, so nothing is
+  orphaned and process exit is never blocked).
+- Disposal: `PageContext.Dispose` calls `BeginOwnerRetire` before
+  stopping the owner; teardown (`CompleteOwnerRetire`) lands the
+  context in Retired and clears `ExecutionOwner`. A Retired ->
+  Creating transition (recreation) clears the settle flag: a fresh
+  lifecycle carries no state from the retired owner.
+- All transitions are idempotent: repeated settles, repeated
+  creation attempts and repeated transfers in terminal states are
+  no-ops (covered by a dedicated check, below).
+
+### Creation-path coverage
+
+| # | Path | Mechanism | Evidence |
+|---|------|-----------|----------|
+| 1 | Navigation-time creation | EnsureEngine during RunScriptsAsync claims Creating; pipeline settle delivers the transfer; owner claims | §107 pre-existing checks (claim at transfer, 107f) pass unchanged |
+| 2 | Late creation after settle (Report 7 gap) | Settle records PendingTransfer with no owner; first later EnsureEngine (e.g. view Evaluate) creates the owner and replays the transfer | New §107i: PendingTransfer recorded, replay reaches Claimed, timer + host task run on the late owner |
+| 3 | Recreation after disposal | New navigation = new PageContext (fresh Uncreated); within one context object, Retired -> Creating clears the settle flag | §107j cycle set: each navigation's fresh context reaches Claimed after the previous was retired on Publish; §107g new-page-owner-live check |
+| 4 | Child-frame contexts | No owner — see finding below | Inspection (below) |
+| 5 | Navigation while owner is being created | Creation slot is claimed under the context lock before the owner object exists; a racing EnsureEngine sees Creating and does not create a second owner; the settle flag survives the race because it is recorded independently of creation | §107g (navigation while owner busy) passes; slot claim is atomic in TryBeginOwnerCreation |
+| 6 | Shutdown while owner busy | Dispose -> Retiring, Stop signals + joins (bounded), background thread cannot block exit; retired work is discarded by the loop's isRetired checks and the exit drain | §107g engine half (stopped owner executes no retired work) and §114 retired-input discard pass unchanged |
+
+### Child-frame finding (by inspection, current code)
+
+Child frames do NOT need an owner and do NOT get one: they inherit
+the parent's execution boundary. Verified in the current worktree:
+`ChildFrame` (PageContext.cs) carries only Uri, Document, Sheets,
+Styles, Layout and ContentRect — no JsEngine and no
+ExecutionOwner field exists on it, and no code path calls
+EnsureEngine for a child frame (frame collection fetches the
+child document and sheets only; the child's layout and paint are
+computed inside the parent's Relayout/paint). This matches the
+Report 5 statement, re-verified: one engine is one VM — a
+JavaScriptCoreEngine creates its own JSContextGroup and child
+frames run inside their parent's engine — so one owner per
+PageContext is the actual sharing boundary.
+
+### Section 107 extension (late-creation regression)
+
+New checks, all passing:
+
+- 107i: a settle with no owner yet records PendingTransfer, not
+  completion.
+- 107i: the transfer replays to a late-created owner and the
+  context reaches Claimed.
+- 107i: a timer due on a late-created owner executes exactly once,
+  on that owner, with no external pumping.
+- 107i: a posted host task wakes a late-created owner.
+- 107i: repeated transfers are no-ops in the Claimed state.
+- 107j: coverage — all 7 settled contexts reach Claimed across a
+  rapid-navigation cycle set alternating scripted pages
+  (navigation-time creation) and scriptless pages completed by a
+  late Evaluate (late creation). Was 1 of 7 in Report 7; now 7 of 7.
+- 107j: all 7 contexts' timers fire under their owners (7 of 7).
+
+Section 107 count: 11 checks before -> 18 checks after. All 11
+pre-existing §107 checks pass unchanged. Exactly-once, idle CPU
+(107h: 0 loop iterations in 1200ms) and retired-work discard
+(107g, §114) all still hold.
+
+One defect was found and fixed during the first extended run:
+`TryBeginOwnerCreation` initially refused the PendingTransfer
+state, which is precisely the late-creation case; creation is now
+permitted from Uncreated, PendingTransfer and Retired. The first
+run failed at the 107i Claimed check for exactly this reason; the
+corrected run passes in full.
+
+### Gates (explicit worktree paths, C:\dev\nct-integration)
+
+- Checks build (built separately from the run; the run used the
+  freshly built output — Nct.Browser.Rendering.dll rebuilt
+  2026-12-03 20:17:49 after the PendingTransfer fix):
+  `dotnet build src\Nct.Browser.Checks -c Release` — 0 errors.
+- Checks run: exit 0; 1536 ok lines, 0 failures (baseline before
+  this pass: 1529 ok, 0 failures, exit 0 — the +7 is exactly the
+  new §107i/j checks).
+  Exe: C:\dev\nct-integration\src\Nct.Browser.Checks\bin\Release\net10.0\Nct.Browser.Checks.exe
+  SHA-256 10415BBCCE8568C5393D94D58B3E6744E7547D91AB82212B8F2084C534046C96
+- App build: `dotnet build src\Nct.Browser.App -c Release` —
+  0 errors.
+  App exe: C:\dev\nct-integration\src\Nct.Browser.App\bin\Release\net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe
+  SHA-256 C3F2E9C8A385C330792C5D796E542CF6E776A3B9F6A1F34C6CF3DB9BDC73D24F
+  JavaScriptCore.dll (same output directory)
+  SHA-256 55FE02DF8BF69782B795FD80C23B105859025FCEBD650D9FD31B76A57584CF41
+- ParityChecks (external\nct-layout-engine\csharp\ParityChecks):
+  build 0 errors, run exit 0.
+- No flag defaults changed: NCT_OWNER_PUMP remains opt-in at the
+  view level (the Checks harness enables it in-process for §107,
+  as before). The WS1 FragmentIndexEnabled default flip in
+  BrowserPageView.cs is untouched by this pass.
+
+### Still open
+
+- Nothing in WS2's scope failed to hold. Owner + snapshot
+  default-on remains a separate, unauthorised activation step, as
+  before.
+
+## Report 8, WS1 + WS3 (P0/P1) and WS4 status (DRAFT, uncommitted in the integration worktree)
+### WS1 (P0) - Spatial-index DEFAULT-ON activation: ACTIVATED, final checks passed
+
+The flip (kept isolated for its own landing commit):
+BrowserPageView.FragmentIndexEnabled now reads
+`Environment.GetEnvironmentVariable("NCT_FRAG_INDEX") != "0"` -
+on by default, NCT_FRAG_INDEX=0 the diagnostic / rollback
+opt-out, NCT_FRAG_INDEX=1 an explicit on. The >=1,000-fragment
+threshold is unchanged. That hunk (flag + doc comment) is the
+entire activation change.
+
+Activation check set, run IN THE PRODUCTION-DEFAULT environment
+(no NCT_FRAG_INDEX set anywhere) on the final Report 8 tree
+(browser eb76e30 + this pass's uncommitted changes; Checks exe
+C:\dev\nct-integration\src\Nct.Browser.Checks\bin\Release\
+net10.0\Nct.Browser.Checks.exe SHA-256 10415BBC...C534046C96;
+app exe apphost SHA-256 C3F2E9C8...F6E776A3B9F6A1F34C6CF3DB9BDC73D24F -
+the apphost stub does not embed IL; JavaScriptCore.dll
+55FE02DF...57584CF41, custom JSC, unchanged):
+
+- Full Checks, default env: exit 0, 1536 ok / 0 failed (1529 at
+  Report 7 + 7 new section-107 checks from WS2; sections 108,
+  111, 113 all present and passing in the default run - the
+  index's own evidence sections now pass with the index at its
+  production default rather than under an explicit flag).
+- ParityChecks: exit 0 (WS2 gate run, same tree).
+- Pixel equality: section 111's full-bitmap compare (indexed vs
+  non-indexed painter) passes in the default run; section 108's
+  candidate/pixel assertions likewise. (An app-level sampled-
+  signature A/B was attempted three times; the bench script died
+  silently at Start-BenchApp in a fresh hidden shell on the
+  third launch of a sequence and on a later single-launch retry,
+  no manifest written. Recorded as a harness gap, not a product
+  result; the Checks bitmap compare is the stronger evidence and
+  it is green in both configurations.)
+- App-level, production default (many-fragments, Debug app,
+  sb-own): the committed capture logs "band-index gen=1
+  buildMs=28 fragments=73206 entries=79668 always=2 bands=958"
+  (13 ms on the second layout); paints then visit 218 fragments
+  to draw 186. Index construction 13-28 ms against a ~1.6-4.5 s
+  layout; retained entries 79,668 = 1.09x the fragment count.
+- App-level, live Slashdot at production default (WS3 scenario
+  S slice): band-index built for the real page - 5,518 fragments,
+  buildMs 1-3, entries 5,977-6,011 (1.09x), 31-33 bands.
+- Mutation/rebuild correctness: sections 108/111/113 in the
+  default gate (index rebuilt with each committed generation;
+  section 113's post-stress DOM mutation lays out and paints
+  correctly in all four flag combinations).
+- Snapshot composition: WS3 scenario T (snapshot on, index at
+  default) - 12 snapshot paints during the busy-callback window
+  presented committed content; the visual-bands fixture is below
+  the fragment threshold (242 fragments in band), so no index
+  was built there - composition is on the same committed
+  generation by construction (the index is a field of the
+  CommittedState bundle, Report 7 WS1), and on above-threshold
+  pages the indexed path is the committed paint path (above).
+- DISABLE PATH: a full Checks run with NCT_FRAG_INDEX=0: exit 0,
+  1536 ok / 0 failed - identical count. App-level with
+  NCT_FRAG_INDEX=0 on many-fragments: zero band-index lines,
+  paints visit all 73,206 fragments (drawn 186, same as the
+  indexed run), paint 26-29 ms vs 20-23 ms indexed. The opt-out
+  is a working rollback, not a stub.
+
+### WS3 (P1) - Repeated first-pixel latency distributions
+
+Method: the Report 7 fine-cadence visual endpoint (in-process
+captures of a 480x160 patch, one wall clock, per-rep baseline
+signature), repeated. Capture cadence achieved: median 16 ms
+(scenario T) / 14 ms (scenario S) - sampling uncertainty is
+therefore about +/-16 ms on every figure; no rasterisation
+optimisation was attempted in this pass.
+
+Scenario T - controlled timer fixture (visual-bands; scroll
+inputs issued at six points inside the fixture's 10 s owner-busy
+callback, alternating UIA scroll targets). Configuration:
+owner+snapshot+owner-input ON, index at its PRODUCTION DEFAULT
+(NCT_FRAG_INDEX never set). n=6: 58, 35, 34, 35, 18, 34 ms -
+p50 34, p95 35, max 58. Against Report 7's single both-config
+measurement of 53 ms at +/-22 ms cadence: the distribution
+confirms the point estimate and tightens it - during a busy
+callback, first pixel lands within ~60 ms worst case in this
+configuration.
+
+Scenario S - live Slashdot, settled scrolling, PRODUCTION
+DEFAULT configuration (index default-on; owner/snapshot off; no
+feature flags set). 12 successive real wheel notches
+(mouse_event at window centre), per-notch first-changed-capture:
+77, 16, 19, 18, 17, 19, 17, 17, 18, 18, 17, 18 ms - p50 18,
+p95 19, max 77 (the max is the first notch, a warm-up rep; the
+remaining 11 reps span 16-19 ms). Settled production-default
+scrolling is at the capture cadence's floor: the endpoint
+cannot resolve a smaller latency than ~14-16 ms, so these
+figures read as "at or below measurement resolution" rather
+than precise values. Both runs: app exe SHA-256
+C3F2E9C8...4C6CF3DB9BDC73D24F (apphost), JavaScriptCore.dll
+55FE02DF...57584CF41; manifests in C:\dev\sb-results
+(r8-latency-T.json / r8-latency-S.json with full rep lists).
+
+### WS4 (P1) - Layout-scoped intrinsic-measurement cache: NOT RUN - blocked on an execution approval
+
+The investigation was designed and the prototype patch fully
+authored (PassMeasureCache inside DocumentLayout.Layout behind
+NCT_LAYOUT_MEAS_CACHE=1, default off; tuple key (text, fontSize,
+face family/weight/italic) - the exact triples Report 7 counted;
+pass-boundary lifetime; the one mid-pass invalidation channel
+identified as the host web-font registry, covered by a
+registry-epoch check on every ask that clears the cache when
+the epoch moves). Before the patch was applied, an
+execution-risk check fired on the agent-authored apply payload
+and the work stopped for a user go-ahead that had not been
+given when this report was written. Nothing was applied, built
+or benched; the worktree was verified exactly as found
+afterwards. NO verdict on the cache exists: the both-fixtures
+duration rule was never measured. This workstream carries to
+the next pass intact - design, patch and bench plan ready -
+pending the user's explicit approval to run agent-authored
+patch/build/bench scripts on the rig.
+
+### Still open after Report 8
+
+- WS4 (above): blocked on the user's go-ahead, not on evidence.
+- Owner + snapshot default-on: still unauthorised (separate
+  activation decisions; WS2 removes the transfer-ordering gap
+  from the owner readiness list).
+- Carried, unchanged: the user's thumb-drag hand test; the spin
+  incident (no recurrence observed in this pass); 150%
+  display-scale, direction-reversal and diagonal-resize
+  measurements; Report 6/7 residuals (redirect identity for a
+  first dynamic import, data:/blob: module URLs,
+  document.readyState reads null, Tom's items); the D3 shell
+  caveat; WS2-of-Report-7 prototype boundaries (file-picker
+  follow-up unmarshalled; queued input covers clicks only);
+  release publication only on the user's explicit word.
+- Landing note: the WS1 activation hunk (FragmentIndexEnabled
+  default flip + comment) is isolated in BrowserPageView.cs for
+  its own commit, per the advisor's instruction; WS2's changes
+  (JsExecutionOwner.cs, PageContext.cs, the SettleOwnership /
+  EnsureEngine hunks of BrowserPageView.cs, Checks section 107)
+  land separately.
+
