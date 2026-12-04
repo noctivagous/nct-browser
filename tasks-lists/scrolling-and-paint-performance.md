@@ -3873,3 +3873,146 @@ separate authorisation in any case. The "What remains unproven"
 list above is superseded by this section for its first three
 bullets (section 7 harness change: made; comparison suite:
 re-run; per-fixture verdicts: obtained) and stands for the rest.
+
+
+## Gate D completion - disposal fix + candidate-default full-suite run (2026-12-03, after Report 9)
+
+This pass removes the one blocker the Gate D completion pass left:
+the JsExecutionOwner disposal race (a genuine product defect, run
+gd-cand9). No commits or pushes were made; the parent lands. The
+user's main checkout and the Tier-3 checkouts were not touched.
+
+### The fix (product code: src/Nct.Browser.Core/JavaScript/JsExecutionOwner.cs)
+
+Shape chosen: the loop thread owns the signal handle's lifetime,
+plus the loop's two waits treat a disposed signal as an exit
+signal. Dispose() no longer disposes the handle at all when a
+thread exists: Stop() runs as before (flag, signal, bounded 2 s
+join), and the handle is disposed exactly once - arbitrated by an
+Interlocked claim (DisposeSignalOnce) - either by Dispose() when
+no thread was ever started, or by the owner thread itself in
+Loop's finally, as its final act. The loop's finally also moves
+the state to Retired when a stop was requested, so a thread that
+outlived the join leaves the state Retiring (honest) and reaches
+Retired when it actually exits. Both WaitOne calls (phase 1 and
+phase 2) now catch ObjectDisposedException and exit the loop,
+consistent with how the loop already treats disposed engine
+objects; nothing is swallowed more broadly than that.
+
+Why this shape: it makes the invariant hold by construction -
+after Dispose returns, no owner-thread code can touch a disposed
+handle, because the handle is not disposed until the only thread
+that waits on it has finished (a dead thread's finally has run),
+and an owner that outlives the bounded join disposes it itself on
+exit and exits cleanly. The pre-fix code disposed unconditionally
+after the join; the guards alone would have left disposal racing
+a live thread's waits as a design, so the lifetime transfer is
+the primary fix and the guards are the second layer. File
+SHA-256 before C89DEC5E...3A3B, after 2DD45B6B...1CB28
+(+65/-7 lines).
+
+### The regression (Checks section 107k, Checks/Program.cs only)
+
+Deterministic construction, run 3 times per suite run: an owner
+claims, a queued host callback blocks on an event the test holds,
+Dispose() is called while the owner is provably inside the
+callback - the measured Dispose elapsed was 2004/2006/2011 ms
+(the full bounded join) with IsRunning still true and the state
+Retiring - then the callback is released and the owner must exit
+on its own and reach Retired. A 60-cycle rapid-lifecycle stress
+(owners disposed pre-claim, in the phase-1 wait, and in the
+phase-2 wait on a far timer) follows, with an AppDomain
+unhandled-exception recorder asserted empty at the end. 16 new
+ok lines (107k x16). The scenario executed in three full suite
+runs in this pass (gd2-main, gd2-cand2, gd2-main2 below): 9 held
+constructions and 180 stress disposals, no unhandled exception,
+no process death. Final Program.cs SHA-256 925D6855...AF31.
+
+### Section 95 corrections (Checks/Program.cs only)
+
+The first rebuilt-candidate run (gd2-cand) advanced past every
+previously corrected section and stopped at the first flagged
+section 95 site, exactly as the completion pass predicted:
+"95: a page reports its own unhandled rejection" - a fixed
+pump-then-assert; in the claimed regime the pump only signals
+and the owner delivers asynchronously. Both flagged sites (the
+nav-a95 and nav-b95 view-level delivery checks) were corrected
+the same regime-aware way as the completion pass's other sites:
+a bounded poll (300 x 10 ms) on the evaluated outcome, the pump
+retained as signal, the contract and the check count unchanged.
+No product code was touched for these; they were harness
+assumptions, not defects.
+
+### The candidate, rebuilt
+
+C:\dev\nct-r9-candidate was moved from its Gate D base (73c9125 +
+copied files) to the landed main HEAD 9cf93a8 (engine 70b61f4)
+plus exactly two deltas, verified by diff: (1) the fixed
+JsExecutionOwner.cs above (hash-identical to the integration
+worktree's), and the corrected Checks/Program.cs (hash-identical
+in both worktrees, 925D6855...AF31); (2) ONLY the three default
+flips in BrowserPageView.cs (SnapshotPaintEnabled,
+OwnerPumpEnabled, OwnerInputEnabled now read != "0"), with the
+same doc-comment wording as the Gate D candidate. Before the
+move, the old candidate's delta was verified fully contained in
+landed main (MainPage.xaml.cs and Program.cs byte-identical to
+9cf93a8; BrowserPageView.cs differing only by the flips), so
+nothing was lost. Bins were cleaned and rebuilt; the git-ignored
+native set was already in place (JavaScriptCore.dll SHA-256
+55FE02DF...57584CF41).
+
+### The completed Gate D run (candidate, production defaults)
+
+Run gd2-cand2, NCT_* verified unset at User, Machine and Process
+level: App build exit 0, Checks build exit 0, **Checks exit 0 -
+1576 ok / 0 failed**, ParityChecks build + run exit 0. Binaries:
+candidate Checks exe C:\dev\nct-r9-candidate\src\Nct.Browser.
+Checks\bin\Release\net10.0\Nct.Browser.Checks.exe SHA-256
+BC3F6889...C6C3 (apphost stub), Checks DLL 696A0719...5EA5,
+candidate App exe SHA-256 9FC96A15...839, JavaScriptCore.dll
+55FE02DF...57584CF41.
+
+- Sections 94-97 executed in the claimed regime for the first
+  time, at full counts: 94 x43, 95 x58 (including both corrected
+  delivery checks), 96 x16, 97 x30. Section 98 x65.
+- All other sections at their established counts (102 x4, 104 x3,
+  105 x11, 106 x16, 107 x33 incl. 107k x16, 108 x9, 109 x15,
+  110 x3, 111 x10, 112 x10, 113 x30, 114 x27, 115 x17).
+- The total is 1576 against the off regime's 1574 on the same
+  harness: the +2 is section 7, whose claimed-regime branch emits
+  12 ok lines against the off branch's 10 (the three reload-claim
+  scenario checks), verified by per-section counts of both runs;
+  every other probed section is count-identical across regimes.
+
+Companion runs on the same harness: the integration worktree
+(current production defaults, off regime) ran green twice -
+gd2-main and gd2-main2, each Checks exit 0, **1574 ok / 0
+failed**, ParityChecks exit 0 (Checks DLL A77124E2...22FCB) -
+so the fix and the section 95 correction regress neither regime.
+
+### Feature-disable fallback, re-verified on the candidate binaries
+
+Run gd2-fallback (sb-own discipline; candidate App exe
+9FC96A15...839): one launch with NCT_OWNER_PUMP=0,
+NCT_SNAPSHOT_PAINT=0 and NCT_OWNER_INPUT=0 all set, short.html:
+0 owner-started lines, 0 snapshot paints, 0 queued clicks in the
+log slice; the debug /click answered in 49 ms in the synchronous
+shape {"ok":true,"defaultPrevented":false,"followedLink":null}
+with no queued marker; 0 exception lines; instance reaped by the
+manifest discipline. Synchronous behaviour is observably restored
+from the same binaries, per feature, as in Gate D test 9.
+
+### Verdict
+
+**ALL activation conditions are now met.** The Gate D completion
+table stands with Item 1 now closed: the disposal defect is fixed
+in product code with a deterministic regression, and the full
+Checks suite has run green end to end at candidate production
+defaults (1576 ok / 0 failed, ParityChecks 0), with sections
+94-97 exercised in the claimed regime for the first time and the
+disable fallback re-verified on the rebuilt binaries. Items 2-6
+of the completion pass are unchanged. The activation LANDING
+itself - flipping the three defaults on main - remains the
+user's separate authorisation, exactly as before; nothing in
+this pass landed or pushed.
+
