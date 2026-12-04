@@ -4759,14 +4759,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// gate-free instead of blocking the caller. Enabled by
     /// NCT_SNAPSHOT_PAINT=1. Public so the Checks harness can toggle
     /// it in-process.</summary>
-    public static bool SnapshotPaintEnabled = Environment.GetEnvironmentVariable("NCT_SNAPSHOT_PAINT") == "1";
+    public static bool SnapshotPaintEnabled = Environment.GetEnvironmentVariable("NCT_SNAPSHOT_PAINT") != "0";
 
     /// <summary>Document-execution owner prototype (scrolling
     /// programme, Report 5, WS1): when enabled, a per-context owner
     /// thread executes the settled page's task queue and the shell's
     /// pump only signals it. Enabled by NCT_OWNER_PUMP=1. Public so
     /// the Checks harness can toggle it in-process.</summary>
-    public static bool OwnerPumpEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_PUMP") == "1";
+    public static bool OwnerPumpEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_PUMP") != "0";
 
     /// <summary>Owner-queue input dispatch (scrolling programme,
     /// Report 7, WS2 prototype; NCT_OWNER_INPUT=1, effective only
@@ -4787,7 +4787,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// 8 s page callback took 14,907 ms end-to-end because the UI
     /// thread waited ~6.5 s for the gate and then ran the handler
     /// itself for its own 8 s.</summary>
-    public static bool OwnerInputEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_INPUT") == "1";
+    public static bool OwnerInputEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_INPUT") != "0";
 
     private long queuedInputsProcessed;
     private long queuedInputsDiscarded;
