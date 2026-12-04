@@ -162,6 +162,29 @@ public partial class MainPage : ContentPage
         view.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
         view.HistoryChanged += () => MainThread.BeginInvokeOnMainThread(UpdateHistoryUi);
         view.NavigationProgress += info => MainThread.BeginInvokeOnMainThread(() => OnNavigationProgress(info));
+        // Owner-queue input (Report 7, WS2): both events are raised
+        // on the document owner thread; everything they drive is
+        // UI-affine, so they marshal here like the events above.
+        view.LinkNavigationRequested += link => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (Uri.TryCreate(link, UriKind.Absolute, out var queuedUri))
+            {
+                UrlEntry.Text = link;
+                _ = NavigateToAsync(queuedUri);
+            }
+        });
+        view.QueuedInputProcessed += () => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            // The reduced focus follow-up: the synchronous tap
+            // handler's decisions, taken from the settled state the
+            // owner produced. The file-picker follow-up is NOT
+            // marshalled in this prototype slice (recorded as an
+            // open item in the task list).
+            if (view.FocusedIsTextInput) ShowImeHostForFocused();
+            else if (view.FocusedControlId is not null) { HideImeHost(); FocusCanvasForKeys(); }
+            else HideImeHost();
+            Surface.InvalidateSurface();
+        });
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
         Surface.GestureRecognizers.Add(tap);
@@ -637,7 +660,20 @@ public partial class MainPage : ContentPage
         var position = e.GetPosition(Surface);
         if (position is null) return;
         double x = (position.Value.X + Scroller.ScrollX) * Density, y = (position.Value.Y + Scroller.ScrollY) * Density;
-        if (view.DispatchClick(x, y))
+        bool clickPrevented = view.DispatchClick(x, y);
+        if (view.DispatchClickWasQueued)
+        {
+            // Owner-queue input (Report 7, WS2): the click was
+            // posted to the document's owner and has not been
+            // processed yet. Its outcomes (focus, IME host, link
+            // navigation) arrive through the view's events; deciding
+            // anything here from pre-dispatch state would act on a
+            // click the page has not seen - including navigating a
+            // link the page would have prevented.
+            Surface.InvalidateSurface();
+            return;
+        }
+        if (clickPrevented)
         {
             Surface.InvalidateSurface();
             return; // a listener prevented the default action

@@ -42,10 +42,12 @@ public sealed class JsExecutionOwner : IDisposable
     private readonly JavaScriptCoreEngine engine;
     private readonly Func<bool> isRetired;
     private readonly AutoResetEvent signal = new(false);
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Action> hostWork = new();
     private Thread? thread;
     private volatile bool transferred;
     private volatile bool stopped;
     private long loopIterations;
+    private long hostItemsRun;
 
     public JsExecutionOwner(JavaScriptCoreEngine engine, Func<bool> isRetired)
     {
@@ -61,6 +63,26 @@ public sealed class JsExecutionOwner : IDisposable
 
     /// <summary>True after TransferToSettled() and the claim.</summary>
     public bool HasClaimed => engine.OwnershipClaimed;
+
+    /// <summary>Host-work items executed by this owner (Report 7,
+    /// WS2 diagnostics).</summary>
+    public long HostItemsRun => Interlocked.Read(ref hostItemsRun);
+
+    /// <summary>Queues host work for the owner thread (scrolling
+    /// programme, Report 7, WS2): document input posted by the UI
+    /// thread. The post never waits and never executes anything -
+    /// the item runs on the owner thread, under the engine gate,
+    /// through the engine's RunOwnedHostWork. Items are drained
+    /// before each task batch, and once more as the loop exits, so
+    /// input addressed to a retiring document is observed and
+    /// discarded by the item itself rather than executed late or
+    /// dropped silently.</summary>
+    public void PostHostWork(Action work)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        hostWork.Enqueue(work);
+        Signal();
+    }
 
     public void Start()
     {
@@ -110,22 +132,51 @@ public sealed class JsExecutionOwner : IDisposable
         }
         BrowserDebugLog.Log("owner", $"settled ownership claimed by thread {Environment.CurrentManagedThreadId}");
 
-        // Phase 2: the settled loop. Run due work in batches; sleep
-        // until signalled or the next timer comes due.
+        // Phase 2: the settled loop. Host work (queued document
+        // input) drains FIRST each iteration - input is document
+        // work like any task, one item per engine stack so promise
+        // checkpoints drain between items exactly as between tasks.
+        // Then due tasks run in batches; the loop sleeps until
+        // signalled or the next timer comes due.
         while (!stopped && !isRetired())
         {
             Interlocked.Increment(ref loopIterations);
+            var claimLost = false;
+            while (hostWork.TryDequeue(out var item))
+            {
+                if (stopped || isRetired()) { hostWork.Enqueue(item); break; }
+                try { engine.RunOwnedHostWork(item); }
+                catch (ObjectDisposedException) { claimLost = true; break; }
+                catch (InvalidOperationException) { claimLost = true; break; } // claim lost (engine teardown race)
+                Interlocked.Increment(ref hostItemsRun);
+            }
+            if (claimLost) break;
             int ran;
             try { ran = engine.RunTasksOwned(64); }
             catch (ObjectDisposedException) { break; }
             catch (InvalidOperationException) { break; } // claim lost (engine teardown race)
             if (stopped || isRetired()) break;
+            if (!hostWork.IsEmpty) continue; // input arrived during the batch
             var dueIn = engine.NextWorkDueIn();
             if (dueIn == TimeSpan.Zero) continue; // more work already due
             var wait = dueIn is null
                 ? Timeout.InfiniteTimeSpan
                 : dueIn.Value < TimeSpan.Zero ? TimeSpan.Zero : dueIn.Value;
             signal.WaitOne(wait);
+        }
+        // Exit drain: input still queued belongs to a document that
+        // is going away. Run it through the gate one last time so
+        // each item observes the retirement and discards itself
+        // deterministically (the view's items count and drop retired
+        // input; they never touch a retired document's state). If
+        // the engine itself is already gone, RunOwnedHostWork
+        // returns without invoking the item, and whatever remains
+        // dies with the document, unexecuted by design.
+        while (hostWork.TryDequeue(out var item))
+        {
+            try { engine.RunOwnedHostWork(item); }
+            catch { break; }
+            Interlocked.Increment(ref hostItemsRun);
         }
         engine.ReleaseOwnership();
         BrowserDebugLog.Log("owner", "document-execution owner stopped");

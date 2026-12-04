@@ -784,6 +784,31 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    /// <summary>Runs host work ON the owner thread, under the gate
+    /// (scrolling programme, Report 7, WS2): the execution-owner
+    /// contract's input lane. The document owner drains queued
+    /// document input through this method; each work item performs
+    /// target resolution, listener dispatch and default actions
+    /// against the live document with the same task/checkpoint
+    /// semantics as any owner task - JavaScriptCore drains its
+    /// promise-job queue whenever the JS stack empties, so a
+    /// handler's promise reactions complete before the next item
+    /// runs, exactly as between tasks. Throws when the caller is not
+    /// the claimed owner thread, like RunTasksOwned: input processed
+    /// anywhere else would be the Report 6 defect (page JS executing
+    /// on the UI thread under a gate wait) in a new costume.</summary>
+    public void RunOwnedHostWork(Action work)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        lock (gate)
+        {
+            if (disposed) return;
+            if (ownerThreadId == 0 || ownerThreadId != Environment.CurrentManagedThreadId)
+                throw new InvalidOperationException("RunOwnedHostWork called by a thread that does not hold settled ownership.");
+            work();
+        }
+    }
+
     public void RunMicrotaskCheckpoint()
     {
         lock (gate)

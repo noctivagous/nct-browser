@@ -3830,78 +3830,115 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         sheets.AddRange(context.AuthorSheets);
         var layoutTrace = context.Trace.Start("Layout", context.TraceRoot);
         var layoutWatch = System.Diagnostics.Stopwatch.StartNew();
+        context.NoteLayoutEntered();
+        RelayoutEnteredHook?.Invoke(context.Generation);
         try
         {
         var cascadeTrace = context.Trace.Start("Resolve styles", layoutTrace);
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
         context.Trace.End(cascadeTrace);
         var cascadeMs = layoutWatch.ElapsedMilliseconds;
-        context.LaidOutInteraction = interaction;
         // Layout and painting resolve styles by source id; pseudo boxes
         // carry their pseudo key (origin id + "::before"/"::after") as
-        // their source id, so one merged dictionary serves both.
+        // their source id, so one merged dictionary serves both. The
+        // merged styles stay LOCAL until the publication point below
+        // (Report 7, WS1): nothing on the context is written while
+        // the operation is still computing.
         var styles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
         foreach (var (key, value) in pseudoStyles) styles[key] = value;
-        context.Styles = styles;
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);
         var boxes = BoxGeneration.Generate(document, elementStyles, this, this, pseudoStyles);
         context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
         var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
-        context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
-        context.Trace.End(geometryTrace, detail: $"{context.Layout.Fragments.Count} fragments; {context.Layout.Diagnostics.Count} diagnostics");
+        var layout = DocumentLayout.Layout(boxes, styles, viewportWidth, viewportHeight, measurer, bidiResolver);
+        context.Trace.End(geometryTrace, detail: $"{layout.Fragments.Count} fragments; {layout.Diagnostics.Count} diagnostics");
         var geometryMs = layoutWatch.ElapsedMilliseconds - cascadeMs - boxesMs;
         if (layoutWatch.ElapsedMilliseconds >= 100)
         {
             var ct = Cascade.LastTimings;
-            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={context.Layout.Fragments.Count}");
+            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={layout.Fragments.Count}");
         }
-        LayoutChildFrames(context);
+        var childFramesWatch = LayoutProfile.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+        LayoutChildFrames(context, layout);
+        var childFramesMs = childFramesWatch?.ElapsedMilliseconds;
         context.Trace.End(layoutTrace);
+        // ---- Publication (scrolling programme, Report 7, WS1) ----
+        // Everything above computed into locals; nothing on the
+        // context has been written yet. The new state becomes
+        // visible exactly here, in one block, under the layout
+        // gate: styles, layout, the revision record and the
+        // interaction snapshot swap together, and the committed
+        // bundle - built whole from the same locals below -
+        // replaces the previous generation. A failure anywhere
+        // above publishes NOTHING: the previous layout and
+        // committed bundle remain the page's state, and the stale
+        // revision record makes the next caller retry the layout.
+        // (Before Report 7, Styles was assigned before geometry and
+        // Layout before the committed capture, so a failure - or a
+        // racing second layout - left a torn mixture published.)
+        RelayoutPublishingHook?.Invoke(context.Generation);
+        context.Styles = styles;
+        context.Layout = layout;
         context.LaidOutVersion = laidVersion;
         context.LaidOutStyleRevision = laidStyleRevision;
         context.LaidOutImageRevision = laidImageRevision;
         context.LaidOutFrameRevision = laidFrameRevision;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;
-        // Committed paint state for gate-free snapshot paints: capture
-        // the derivations the painter otherwise walks the live document
-        // for, now, while the gate is held (Report 2 prototype).
+        context.LaidOutInteraction = interaction;
+        // Committed paint state for gate-free snapshot paints: the
+        // derivations the painter otherwise walks the live document
+        // for (Report 2 prototype), built from the same locals and
+        // published as one bundle with the rest of the state above.
+        var committedWatch = LayoutProfile.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         if (ReferenceEquals(current, context))
         {
-            context.CommittedLayout = context.Layout;
-            context.CommittedStyles = context.Styles;
             var composeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             var composeAlloc0 = PaintTrace.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
-            context.CommittedTransforms = CssTransform.ComposeMap(document, context.Styles!, context.Layout);
+            var committedTransforms = CssTransform.ComposeMap(document, styles, layout);
             if (composeWatch is not null)
-                BrowserDebugLog.Log("painttrace", $"compose-at-layout gen={context.Generation} ms={composeWatch.ElapsedMilliseconds} entries={context.CommittedTransforms?.Count ?? 0} allocBytes={GC.GetAllocatedBytesForCurrentThread() - composeAlloc0} fragments={context.Layout.Fragments.Count}");
-            context.CommittedBackground = PageBackgroundFor(context);
+                BrowserDebugLog.Log("painttrace", $"compose-at-layout gen={context.Generation} ms={composeWatch.ElapsedMilliseconds} entries={committedTransforms?.Count ?? 0} allocBytes={GC.GetAllocatedBytesForCurrentThread() - composeAlloc0} fragments={layout.Fragments.Count}");
+            var committedBackground = PageBackgroundFor(context, styles);
             // Legend gaps are consumed ONLY by gate-free snapshot
             // paints; computing them on the production path pays a
             // whole-document derivation per layout for data nothing
             // reads (Report 3). The transform map, by contrast, is
             // consumed by production paints and stays unconditional.
-            context.CommittedLegendGaps = SnapshotPaintEnabled
-                ? FragmentPainter.ComputeLegendGaps(context.Layout, document)
+            var committedLegendGaps = SnapshotPaintEnabled
+                ? FragmentPainter.ComputeLegendGaps(layout, document)
                 : null;
             // Band index (Report 5, WS2): built with the committed
             // capture, gated to where traversal costs more than the
             // index (below the threshold the O(N) walk is already
             // cheap) and to the prototype flag. Construction is one
             // O(N) pass; its measured cost is logged per layout.
-            if (FragmentIndexEnabled && context.Layout.Fragments.Count >= FragmentIndexMinFragments)
+            FragmentBandIndex? committedIndex = null;
+            if (FragmentIndexEnabled && layout.Fragments.Count >= FragmentIndexMinFragments)
             {
                 var indexWatch = System.Diagnostics.Stopwatch.StartNew();
-                context.CommittedFragmentIndex = FragmentBandIndex.Build(context.Layout, context.Styles!, context.CommittedTransforms, ShadowNodesFor(context, context.Layout));
+                committedIndex = FragmentBandIndex.Build(layout, styles, committedTransforms, ShadowNodesFor(context, layout));
                 indexWatch.Stop();
-                BrowserDebugLog.Log("painttrace", $"band-index gen={context.Generation} buildMs={indexWatch.ElapsedMilliseconds} fragments={context.Layout.Fragments.Count} entries={context.CommittedFragmentIndex.IndexedEntries} always={context.CommittedFragmentIndex.AlwaysCount} bands={context.CommittedFragmentIndex.BandCount}");
+                BrowserDebugLog.Log("painttrace", $"band-index gen={context.Generation} buildMs={indexWatch.ElapsedMilliseconds} fragments={layout.Fragments.Count} entries={committedIndex.IndexedEntries} always={committedIndex.AlwaysCount} bands={committedIndex.BandCount}");
             }
-            else context.CommittedFragmentIndex = null;
+            context.Committed = new PageContext.CommittedState(layout, styles, committedTransforms, committedBackground, committedLegendGaps, committedIndex);
+        }
+        if (LayoutProfile.Enabled)
+        {
+            // Relayout decomposition (Report 7, WS4): the engine's
+            // per-Layout reports (the parent's first, then any child
+            // frames'), plus this operation's own tail segments. The
+            // cascade/boxes/geometry split is the phase-timings line
+            // above; publication itself is the assignment block -
+            // measured as part of neither, and negligible by
+            // construction (a handful of reference writes).
+            foreach (var profileReport in LayoutProfile.DrainReports())
+                BrowserDebugLog.Log("layout", profileReport);
+            BrowserDebugLog.Log("layout", $"profile segments gen={context.Generation}: childFramesMs={childFramesMs} committedPrepMs={committedWatch?.ElapsedMilliseconds}");
         }
         LastViewportWidth = viewportWidth;
         LastViewportHeight = viewportHeight;
-        BrowserDebugLog.Log("layout", $"viewport {viewportWidth}x{viewportHeight} gen={context.Generation} docVersion={document.Version} fragments={context.Layout.Fragments.Count} contentHeight={context.Layout.ContentHeight:F1}");
+        BrowserDebugLog.Log("layout", $"viewport {viewportWidth}x{viewportHeight} gen={context.Generation} docVersion={document.Version} fragments={layout.Fragments.Count} contentHeight={layout.ContentHeight:F1}");
         // The tail notification posts through the engine's gated
         // QueueTask: a layout that ran gate-free (snapshot path) must
         // not block on it while a script holds the gate — the
@@ -4357,7 +4394,56 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public bool DispatchClick(double x, double y)
     {
         var context = current;
-        if (context?.Layout is not { } layout || context.Document is not { } document) return false;
+        if (context is null) return false;
+        if (OwnerInputEnabled && OwnerPumpEnabled
+            && context.ExecutionOwner is { HasClaimed: true } owner
+            && context.JsEngine is { } queueEngine && queueEngine.OwnerThreadId != Environment.CurrentManagedThreadId)
+        {
+            // Queue, never wait (Report 7, WS2). The return value
+            // cannot carry the handler's preventDefault verdict - it
+            // has not run yet - so queued mode returns false and the
+            // shell reads DispatchClickWasQueued and waits for the
+            // events instead of deciding anything synchronously.
+            DispatchClickWasQueued = true;
+            var queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            owner.PostHostWork(() => ProcessQueuedClick(context, x, y, queuedAt));
+            BrowserDebugLog.Log("input", $"click queued for owner processing gen={context.Generation} at=({x:F0},{y:F0}) thread={Environment.CurrentManagedThreadId}");
+            return false;
+        }
+        DispatchClickWasQueued = false;
+        return DispatchClickCore(context, x, y);
+    }
+
+    /// <summary>Processes one queued click on the document's owner
+    /// thread, under the engine gate (the owner's RunOwnedHostWork).
+    /// Retired-document input is discarded by identity: the context
+    /// captured at queue time must still be the view's live one.</summary>
+    private void ProcessQueuedClick(PageContext context, double x, double y, long queuedAt)
+    {
+        if (context.IsDisposed || !ReferenceEquals(current, context))
+        {
+            System.Threading.Interlocked.Increment(ref queuedInputsDiscarded);
+            BrowserDebugLog.Log("input", $"queued click discarded (retired document) gen={context.Generation} thread={Environment.CurrentManagedThreadId}");
+            return;
+        }
+        LastQueuedInputThreadId = Environment.CurrentManagedThreadId;
+        var prevented = DispatchClickCore(context, x, y);
+        BrowserDebugLog.Log("input", $"queued click processed gen={context.Generation} prevented={prevented} queueWaitMs={System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt).TotalMilliseconds:F1} thread={Environment.CurrentManagedThreadId}");
+        // The link default action is decided HERE, after the page's
+        // handlers ran - the ordering the synchronous path gets for
+        // free, reconstructed for the queued path. The events fire
+        // BEFORE the processed counter moves, so an observer waiting
+        // on the counter sees the click's full outcome, never a
+        // half-published one.
+        if (!prevented && HitTestLink(context, x, y) is { } link)
+            LinkNavigationRequested?.Invoke(link);
+        QueuedInputProcessed?.Invoke();
+        System.Threading.Interlocked.Increment(ref queuedInputsProcessed);
+    }
+
+    private bool DispatchClickCore(PageContext context, double x, double y)
+    {
+        if (context.Layout is not { } layout || context.Document is not { } document) return false;
         if (context.Popup is { } openPopup) return PopupClick(context, openPopup, x, y);
         var fragment = HitFragment(layout, x, y);
         if (fragment?.SourceNodeId is not { } nodeId) return false;
@@ -4577,6 +4663,62 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// pump only signals it. Enabled by NCT_OWNER_PUMP=1. Public so
     /// the Checks harness can toggle it in-process.</summary>
     public static bool OwnerPumpEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_PUMP") == "1";
+
+    /// <summary>Owner-queue input dispatch (scrolling programme,
+    /// Report 7, WS2 prototype; NCT_OWNER_INPUT=1, effective only
+    /// together with the owner pump and a claimed owner): pointer
+    /// input is ENQUEUED to the document's execution owner instead
+    /// of being dispatched synchronously by the UI thread. The UI
+    /// thread posts the input (target coordinates and the document's
+    /// identity - its context) and returns immediately: it never
+    /// waits for the engine gate and never executes page JS. The
+    /// owner thread processes the item - target resolution, control
+    /// activation, listener dispatch, default actions - under the
+    /// engine gate with task/checkpoint semantics, and the outcomes
+    /// the shell acts on (link navigation, focus follow-up) are
+    /// raised as events for the shell to marshal back to the UI
+    /// thread. Input whose document retired before processing is
+    /// discarded by identity check, on the owner thread. This is the
+    /// correction for the Report 6 measurement: a click during an
+    /// 8 s page callback took 14,907 ms end-to-end because the UI
+    /// thread waited ~6.5 s for the gate and then ran the handler
+    /// itself for its own 8 s.</summary>
+    public static bool OwnerInputEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_INPUT") == "1";
+
+    private long queuedInputsProcessed;
+    private long queuedInputsDiscarded;
+
+    /// <summary>Queued clicks the owner processed (Report 7, WS2
+    /// diagnostics).</summary>
+    public long QueuedInputsProcessed => System.Threading.Interlocked.Read(ref queuedInputsProcessed);
+
+    /// <summary>Queued clicks discarded because their document had
+    /// retired before the owner reached them.</summary>
+    public long QueuedInputsDiscarded => System.Threading.Interlocked.Read(ref queuedInputsDiscarded);
+
+    /// <summary>The thread that processed the most recent queued
+    /// click - the acceptance evidence that page callbacks run on
+    /// the owner thread, not the UI thread.</summary>
+    public int LastQueuedInputThreadId { get; private set; }
+
+    /// <summary>True when the most recent DispatchClick call queued
+    /// instead of dispatching. Read by the shell immediately after
+    /// the call, on the calling (UI) thread - the only thread that
+    /// calls DispatchClick in queued mode (the debug endpoint
+    /// marshals onto it), so the flag needs no synchronization of
+    /// its own in this prototype.</summary>
+    public bool DispatchClickWasQueued { get; private set; }
+
+    /// <summary>A queued click's link default action, decided on the
+    /// owner thread AFTER the page's handlers ran (so a prevented
+    /// click raises nothing). The argument is the absolute target
+    /// URI. Raised on the owner thread; the shell marshals.</summary>
+    public event Action<string>? LinkNavigationRequested;
+
+    /// <summary>A queued click finished processing on the owner
+    /// thread (focus and control state are settled). Raised on the
+    /// owner thread; the shell marshals its focus follow-up.</summary>
+    public event Action? QueuedInputProcessed;
 
     /// <summary>Spatial fragment index prototype (scrolling
     /// programme, Report 5, WS2): when enabled, each committed
