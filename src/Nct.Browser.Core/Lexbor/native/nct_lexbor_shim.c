@@ -1,4 +1,4 @@
-/*
+﻿/*
  * nct_lexbor_shim.c — a flat event-stream API over the lexbor HTML parser.
  *
  * Compiled together with the lexbor single-file amalgamation (lexbor_html.h,
@@ -76,9 +76,20 @@ static int nct_walk(lxb_dom_node_t *node, nct_event_cb on_event, nct_attr_cb on_
                             nct_cstr(&nct_scratch_a, &nct_scratch_a_cap, attr_name, attr_name_length),
                             nct_cstr(&nct_scratch_b, &nct_scratch_b_cap, attr_value, attr_value_length))) return 3;
             }
-            /* Template content lives in a separate fragment in lexbor and is
-             * not part of this child list; skipping the descent is a safeguard. */
-            if (!is_template) {
+            if (is_template) {
+                /* Template content lives in a separate fragment in
+                 * lexbor, not in this element's child list. Walk the
+                 * fragment as the element's children so the managed
+                 * builder nests the contents under the template
+                 * event; the import then routes them into the
+                 * template's inert contents fragment (they are NOT
+                 * ordinary children on the managed side either). */
+                lxb_html_template_element_t *tpl = (lxb_html_template_element_t *) element;
+                if (tpl->content != NULL) {
+                    rc = nct_walk((lxb_dom_node_t *) tpl->content, on_event, on_attr, ctx, depth + 1);
+                    if (rc != 0) return rc;
+                }
+            } else {
                 rc = nct_walk(child, on_event, on_attr, ctx, depth + 1);
                 if (rc != 0) return rc;
             }

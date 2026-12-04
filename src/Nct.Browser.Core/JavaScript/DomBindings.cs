@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Nct.Layout.Browser;
@@ -41,6 +41,19 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> datasets = new(StringComparer.Ordinal);
     private IntPtr datasetClass;
     private readonly HashSet<string> fragmentIds = new(StringComparer.Ordinal);
+    // Tranche 2 (Part B): template contents + detached documents.
+    // nodeDocumentKeys maps a facade node id to the key of the
+    // detached document that owns it; absence means the page
+    // document. detachedRoots maps a detached document's root
+    // element id to its state, so ownership resolves by walking
+    // the parent chain as well as by the explicit map.
+    private readonly Dictionary<string, string> nodeDocumentKeys = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DetachedDocumentState> detachedDocuments = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DetachedDocumentState> detachedRoots = new(StringComparer.Ordinal);
+    private IntPtr implementationClass;
+    private IntPtr detachedDocumentClass;
+    private IntPtr documentTypePrototype;
+    private IntPtr mainImplementationObject;
     private readonly record struct ListenerEntry(IntPtr Function, bool Capture, bool Once, bool IsHandlerProp = false);
     private readonly Dictionary<string, Dictionary<string, List<ListenerEntry>>> listeners = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
@@ -542,6 +555,33 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callCreateElement = CallCreateElement;
     private static readonly CallAsFunctionCallback callCreateElementNS = CallCreateElementNS;
     private static readonly CallAsFunctionCallback callCreateTextNode = CallCreateTextNode;
+    private static readonly GetPropertyCallback getTemplateContent = GetTemplateContent;
+    private static readonly GetPropertyCallback getOwnerDocument = GetOwnerDocument;
+    private static readonly GetPropertyCallback getDocumentOwnerDocument = GetDocumentOwnerDocument;
+    private static readonly GetPropertyCallback getImplementation = GetImplementation;
+    private static readonly CallAsFunctionCallback callImportNode = CallImportNode;
+    private static readonly CallAsFunctionCallback callAdoptNode = CallAdoptNode;
+    private static readonly CallAsFunctionCallback callImplHasFeature = CallImplHasFeature;
+    private static readonly CallAsFunctionCallback callImplCreateHTMLDocument = CallImplCreateHTMLDocument;
+    private static readonly CallAsFunctionCallback callImplCreateDocumentType = CallImplCreateDocumentType;
+    private static readonly GetPropertyCallback getDetachedMarker = GetDetachedMarker;
+    private static readonly GetPropertyCallback getDetachedNodeType = GetDetachedNodeType;
+    private static readonly GetPropertyCallback getDetachedNodeName = GetDetachedNodeName;
+    private static readonly GetPropertyCallback getDetachedDocumentElement = GetDetachedDocumentElement;
+    private static readonly GetPropertyCallback getDetachedHead = GetDetachedHead;
+    private static readonly GetPropertyCallback getDetachedBody = GetDetachedBody;
+    private static readonly GetPropertyCallback getDetachedTitle = GetDetachedTitle;
+    private static readonly SetPropertyCallback setDetachedTitle = SetDetachedTitle;
+    private static readonly GetPropertyCallback getDetachedImplementation = GetDetachedImplementation;
+    private static readonly GetPropertyCallback getDetachedDoctype = GetDetachedDoctype;
+    private static readonly CallAsFunctionCallback callDetachedCreateElement = CallDetachedCreateElement;
+    private static readonly CallAsFunctionCallback callDetachedCreateElementNS = CallDetachedCreateElementNS;
+    private static readonly CallAsFunctionCallback callDetachedCreateTextNode = CallDetachedCreateTextNode;
+    private static readonly CallAsFunctionCallback callDetachedCreateComment = CallDetachedCreateComment;
+    private static readonly CallAsFunctionCallback callDetachedCreateDocumentFragment = CallDetachedCreateDocumentFragment;
+    private static readonly CallAsFunctionCallback callDetachedImportNode = CallDetachedImportNode;
+    private static readonly CallAsFunctionCallback callDetachedAdoptNode = CallDetachedAdoptNode;
+    private static readonly CallAsFunctionCallback callDetachedGetElementById = CallDetachedGetElementById;
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
     private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
     private static readonly CallAsFunctionCallback callQuerySelectorAll = CallQuerySelectorAll;
@@ -979,6 +1019,8 @@ internal sealed class DomBindings : IDisposable
         computedStyleClass = CreateComputedStyleClass();
             animationClass = CreateAnimationClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
+        implementationClass = CreateClass("NctDOMImplementation", [], ImplementationFunctions());
+        detachedDocumentClass = CreateClass("NctDetachedDocument", DetachedDocumentValues(), DetachedDocumentFunctions());
         selectionClass = CreateClass("NctSelection",
         [
             ("anchorNode", getSelectionAnchorNode, null, 2),
@@ -4317,6 +4359,12 @@ internal sealed class DomBindings : IDisposable
     {
         if (disposed || node.Kind != BrowserNodeKind.Element || node.Name is null) return;
         if (customizedElements.ContainsKey(node.Id) || upgradingIds.Contains(node.Id)) return;
+        // Template content is inert: its elements are not
+        // upgraded while they sit in a contents fragment (no
+        // constructor, no callbacks). WrapElement re-checks on
+        // every wrap, so the upgrade lands on the first wrap
+        // after the node is stamped into a tree.
+        if (InTemplateContent(node)) return;
         if (customElementRegistry.TryGetValue(node.Name.ToLowerInvariant(), out var definition))
             UpgradeElement(node, definition);
     }
@@ -4446,6 +4494,8 @@ internal sealed class DomBindings : IDisposable
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
         ("shadowRoot", getShadowRoot, null, 2),
+        ("content", getTemplateContent, null, 2),
+        ("ownerDocument", getOwnerDocument, null, 2),
         ("style", getStyle, null, 2)
     ];
 
@@ -5505,6 +5555,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return MakeString(ctx, "");
         var node = target.Node;
         if (node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment) return MakeString(ctx, node.Text);
+        if (target.Bindings.document.TemplateContentOf(node) is { } textContentOfTemplate) node = textContentOfTemplate;
         var builder = new StringBuilder();
         foreach (var descendant in target.Bindings.document.Descendants(node))
             if (descendant.Kind == BrowserNodeKind.Text) builder.Append(descendant.Text);
@@ -5525,6 +5576,7 @@ internal sealed class DomBindings : IDisposable
                 document.SetText(node, ToManagedString(ctx, value));
                 return;
             }
+            if (document.TemplateContentOf(node) is { } textTargetOfTemplate) node = textTargetOfTemplate;
             foreach (var child in node.Children) document.Remove(node, child);
             var text = ToManagedString(ctx, value);
             if (text.Length > 0) document.Insert(node, document.CreateText(text));
@@ -5537,7 +5589,9 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null) return MakeString(ctx, "");
         var builder = new StringBuilder();
-        foreach (var child in target.Node.Children) SerializeNode(builder, child);
+        var node = target.Node;
+        if (target.Bindings.document.TemplateContentOf(node) is { } innerOfTemplate) node = innerOfTemplate;
+        foreach (var child in node.Children) SerializeNode(target.Bindings.document, builder, child);
         return MakeString(ctx, builder.ToString());
     }
 
@@ -5693,7 +5747,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly HashSet<string> VoidElements = new(StringComparer.OrdinalIgnoreCase)
         { "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr" };
 
-    private static void SerializeNode(StringBuilder builder, BrowserDocument.Node node)
+    private static void SerializeNode(BrowserDocument document, StringBuilder builder, BrowserDocument.Node node)
     {
         switch (node.Kind)
         {
@@ -5712,7 +5766,10 @@ internal sealed class DomBindings : IDisposable
                 builder.Append('>');
                 if (!VoidElements.Contains(name))
                 {
-                    foreach (var child in node.Children) SerializeNode(builder, child);
+                    // A template element serializes its CONTENTS
+                    // (which are not its children) between its tags.
+                    var inner = document.TemplateContentOf(node) ?? node;
+                    foreach (var child in inner.Children) SerializeNode(document, builder, child);
                     builder.Append("</").Append(name).Append('>');
                 }
                 break;
@@ -5733,10 +5790,14 @@ internal sealed class DomBindings : IDisposable
         {
             var document = target.Bindings.document;
             var node = target.Node;
-            foreach (var child in node.Children) document.Remove(node, child);
+            // A template's innerHTML is its contents' innerHTML:
+            // clear and fill the contents fragment, parsing in
+            // the template element's context.
+            var fill = document.TemplateContentOf(node) ?? node;
+            foreach (var child in fill.Children) document.Remove(fill, child);
             var html = ToManagedString(ctx, value);
             if (html.Length > 0)
-                InsertFragment(document, node, 0, node, html, "innerHTML");
+                InsertFragment(document, fill, 0, node, html, "innerHTML");
         });
     }
 
@@ -5816,18 +5877,27 @@ internal sealed class DomBindings : IDisposable
     /// #document-fragment whose ids the bindings track.</summary>
     private static void InsertChild(BrowserDocument document, BrowserDocument.Node parent, BrowserDocument.Node child, int? index, DomBindings bindings)
     {
+        // Inserting into a template element inserts into its
+        // contents (the DOM's template insertion behaviour);
+        // the contents are not the element's children.
+        if (document.TemplateContentOf(parent) is { } content) parent = content;
+        var parentKey = bindings.DocumentKeyOf(parent);
         if (bindings.fragmentIds.Contains(child.Id))
         {
             int at = index ?? parent.Children.Count;
             foreach (var grand in child.Children.ToArray())
             {
                 document.Insert(parent, grand, at < parent.Children.Count ? at : null);
+                bindings.SetSubtreeDocumentKey(grand, parentKey);
                 at++;
             }
             return;
         }
         if (index is { } i && i < parent.Children.Count) document.Insert(parent, child, i);
         else document.Insert(parent, child);
+        // Adoption on insertion: the inserted subtree takes the
+        // parent's document (key "" is the page document).
+        bindings.SetSubtreeDocumentKey(child, parentKey);
     }
 
     private static IntPtr CallAppendChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -5918,7 +5988,14 @@ internal sealed class DomBindings : IDisposable
         if (node.Kind == BrowserNodeKind.Element)
             foreach (var (name, value) in node.Attributes) document.SetAttribute(clone, name, value);
         if (deep)
+        {
             foreach (var child in node.Children) document.Insert(clone, CloneNodeTree(document, child, true));
+            // A deep clone of a template clones its contents
+            // into the clone's own contents fragment (the clone
+            // received a fresh fragment from CreateElement).
+            if (document.TemplateContentOf(node) is { } sourceContent && document.TemplateContentOf(clone) is { } cloneContent)
+                foreach (var child in sourceContent.Children) document.Insert(cloneContent, CloneNodeTree(document, child, true));
+        }
         return clone;
     }
 
@@ -5935,6 +6012,518 @@ internal sealed class DomBindings : IDisposable
             if (target.Bindings.fragmentIds.Contains(target.Node.Id)) target.Bindings.fragmentIds.Add(clone.Id);
         });
         return clone is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(clone);
+    }
+
+    // ---- tranche 2: DOMImplementation + detached documents -----------
+    // document.implementation is a stable per-document object;
+    // createHTMLDocument builds an independent detached document
+    // whose nodes live in the SAME facade store as the page (node
+    // ids are unique store-wide and wrappers are shared), with
+    // ownership tracked JS-side: nodeDocumentKeys maps a node id to
+    // its detached document's key (absence = the page document) and
+    // detachedRoots maps each detached root element id to its
+    // state. ownerDocument resolves through DocumentKeyOf, which
+    // walks the parent chain (insertion adopts by structure), the
+    // detached roots and the explicit map. Deviations from a
+    // multi-document engine, recorded honestly: a detached
+    // document's nodes are facade nodes of the page store, so
+    // cross-document identity is at the JS-object level - importNode
+    // clones facade nodes rather than re-parenting foreign ones,
+    // and template contents owned by a template in any document
+    // resolve their ownerDocument through their host.
+
+    private sealed class ImplementationState(DomBindings bindings, string? ownerKey)
+    {
+        public readonly DomBindings Bindings = bindings;
+        public readonly string? OwnerKey = ownerKey;
+    }
+
+    private sealed class DetachedDocumentState(DomBindings bindings, string key, BrowserDocument.Node html, BrowserDocument.Node head, BrowserDocument.Node body)
+    {
+        public readonly DomBindings Bindings = bindings;
+        public readonly string Key = key;
+        public readonly BrowserDocument.Node Html = html;
+        public readonly BrowserDocument.Node Head = head;
+        public readonly BrowserDocument.Node Body = body;
+        public IntPtr Object;
+        public IntPtr ImplementationObject;
+    }
+
+    private static Target? SafeTargetOf(IntPtr obj)
+    {
+        try { return TargetOf(obj); } catch (InvalidCastException) { return null; }
+    }
+
+    private static ImplementationState? ImplementationStateOf(IntPtr obj)
+    {
+        try { var priv = JSObjectGetPrivate(obj); return priv == IntPtr.Zero ? null : (ImplementationState)GCHandle.FromIntPtr(priv).Target!; }
+        catch (InvalidCastException) { return null; }
+    }
+
+    private static DetachedDocumentState? DetachedStateOf(IntPtr obj)
+    {
+        try { var priv = JSObjectGetPrivate(obj); return priv == IntPtr.Zero ? null : (DetachedDocumentState)GCHandle.FromIntPtr(priv).Target!; }
+        catch (InvalidCastException) { return null; }
+    }
+
+    /// <summary>True when the node sits inside a template contents
+    /// fragment (the fragment itself included): the inert zone.</summary>
+    private bool InTemplateContent(BrowserDocument.Node node)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+            if (document.TemplateHostOf(current) is not null) return true;
+        return false;
+    }
+
+    /// <summary>The key of the document owning a node: "" for the
+    /// page document, else the detached document's key.</summary>
+    internal string DocumentKeyOf(BrowserDocument.Node node)
+    {
+        var current = node;
+        while (true)
+        {
+            if (ReferenceEquals(current, document.DocumentNode)) return "";
+            if (detachedRoots.TryGetValue(current.Id, out var state)) return state.Key;
+            if (nodeDocumentKeys.TryGetValue(current.Id, out var key)) return key;
+            if (current.Parent is { } parent) { current = parent; continue; }
+            if (document.TemplateHostOf(current) is { } host) { current = host; continue; }
+            return "";
+        }
+    }
+
+    /// <summary>Re-owns a subtree (template contents included) to a
+    /// document key; "" clears the association (the page document).</summary>
+    internal void SetSubtreeDocumentKey(BrowserDocument.Node node, string key)
+    {
+        void SetOne(BrowserDocument.Node n)
+        {
+            if (key.Length == 0) nodeDocumentKeys.Remove(n.Id); else nodeDocumentKeys[n.Id] = key;
+        }
+        void Apply(BrowserDocument.Node n)
+        {
+            SetOne(n);
+            if (document.TemplateContentOf(n) is { } content)
+            {
+                Apply(content);
+                foreach (var d in document.Descendants(content)) Apply(d);
+            }
+        }
+        Apply(node);
+        foreach (var descendant in document.Descendants(node)) Apply(descendant);
+    }
+
+    /// <summary>The JS document object owning a node: the detached
+    /// document's object, or the page document's wrapper.</summary>
+    internal IntPtr DocumentObjectFor(BrowserDocument.Node node)
+    {
+        var key = DocumentKeyOf(node);
+        if (key.Length > 0 && detachedDocuments.TryGetValue(key, out var state)) return state.Object;
+        return WrapNode(document.DocumentNode);
+    }
+
+    private static IntPtr GetOwnerDocument(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        if (target.Node.Kind == BrowserNodeKind.Document) return JSValueMakeNull(ctx);
+        return target.Bindings.DocumentObjectFor(target.Node);
+    }
+
+    private static IntPtr GetDocumentOwnerDocument(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetTemplateContent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Bindings.document.TemplateContentOf(target.Node) is { } content)
+        {
+            // Registering the contents id makes the wrapper a
+            // DocumentFragment: nodeType 11 and fragment insertion
+            // semantics, so appendChild(content) stamps its
+            // children and leaves it empty.
+            target.Bindings.fragmentIds.Add(content.Id);
+            return target.Bindings.WrapNode(content);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetImplementation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var bindings = target.Bindings;
+        return bindings.mainImplementationObject != IntPtr.Zero
+            ? bindings.mainImplementationObject
+            : bindings.mainImplementationObject = bindings.MakeImplementationObject(null);
+    }
+
+    private IntPtr MakeImplementationObject(string? ownerKey)
+    {
+        var handle = GCHandle.Alloc(new ImplementationState(this, ownerKey));
+        var obj = JSObjectMake(context, implementationClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        return obj;
+    }
+
+    private IntPtr MakeDetachedDocumentObject(DetachedDocumentState state)
+    {
+        var handle = GCHandle.Alloc(state);
+        var obj = JSObjectMake(context, detachedDocumentClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        state.Object = obj;
+        state.ImplementationObject = MakeImplementationObject(state.Key);
+        return obj;
+    }
+
+    private (string, CallAsFunctionCallback, uint)[] ImplementationFunctions() =>
+    [
+        ("hasFeature", callImplHasFeature, 0),
+        ("createHTMLDocument", callImplCreateHTMLDocument, 0),
+        ("createDocumentType", callImplCreateDocumentType, 0)
+    ];
+
+    private static IntPtr CallImplHasFeature(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        // The modern DOM spec: hasFeature always returns true.
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, true);
+    }
+
+    private static IntPtr CallImplCreateDocumentType(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ImplementationStateOf(thisObject);
+        if (state is null) return JSValueMakeNull(ctx);
+        var bindings = state.Bindings;
+        var name = count >= 1 ? ToManagedString(ctx, ReadArg(arguments, 0)) : "";
+        var publicId = count >= 2 ? ToManagedString(ctx, ReadArg(arguments, 1)) : "";
+        var systemId = count >= 3 ? ToManagedString(ctx, ReadArg(arguments, 2)) : "";
+        // The facade has no doctype node kind, so the doctype is a
+        // plain object carrying the DocumentType surface values;
+        // the marker property drives instanceof via hasInstance,
+        // and the prototype is set (safe on a classless object -
+        // the MakeWrapper hazard applies to class objects).
+        var obj = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        if (bindings.documentTypePrototype != IntPtr.Zero) JSObjectSetPrototype(ctx, obj, bindings.documentTypePrototype);
+        SetPropStatic(ctx, obj, "__nctDocumentType", JSValueMakeBoolean(ctx, true));
+        SetPropStatic(ctx, obj, "name", MakeString(ctx, name));
+        SetPropStatic(ctx, obj, "nodeName", MakeString(ctx, name));
+        SetPropStatic(ctx, obj, "publicId", MakeString(ctx, publicId));
+        SetPropStatic(ctx, obj, "systemId", MakeString(ctx, systemId));
+        SetPropStatic(ctx, obj, "nodeType", JSValueMakeNumber(ctx, 10));
+        SetPropStatic(ctx, obj, "nodeValue", JSValueMakeNull(ctx));
+        SetPropStatic(ctx, obj, "ownerDocument",
+            state.OwnerKey is { } key && bindings.detachedDocuments.TryGetValue(key, out var owner)
+                ? owner.Object
+                : bindings.WrapNode(bindings.document.DocumentNode));
+        return obj;
+    }
+
+    private static IntPtr CallImplCreateHTMLDocument(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ImplementationStateOf(thisObject);
+        if (state is null) return JSValueMakeNull(ctx);
+        var bindings = state.Bindings;
+        var document = bindings.document;
+        IntPtr result = JSValueMakeNull(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var html = document.CreateElement("html");
+            var head = document.CreateElement("head");
+            var body = document.CreateElement("body");
+            document.Insert(html, head);
+            document.Insert(html, body);
+            // Spec: a title element exists only when a title is given.
+            if (count >= 1 && !JSValueIsUndefined(ctx, ReadArg(arguments, 0)))
+            {
+                var title = document.CreateElement("title");
+                document.Insert(head, title);
+                var text = ToManagedString(ctx, ReadArg(arguments, 0));
+                if (text.Length > 0) document.Insert(title, document.CreateText(text));
+            }
+            var key = Guid.NewGuid().ToString("N");
+            var detached = new DetachedDocumentState(bindings, key, html, head, body);
+            bindings.detachedDocuments[key] = detached;
+            bindings.detachedRoots[html.Id] = detached;
+            bindings.SetSubtreeDocumentKey(html, key);
+            result = bindings.MakeDetachedDocumentObject(detached);
+        });
+        return result;
+    }
+
+    private IntPtr ImportNodeCore(IntPtr ctx, IntPtr nodeObject, bool deep, string adopterKey, ref IntPtr exception)
+    {
+        var source = SafeTargetOf(nodeObject);
+        if (source is null) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? clone = null;
+        Guard(ctx, ref exception, () =>
+        {
+            clone = CloneNodeTree(document, source.Node, deep);
+            if (fragmentIds.Contains(source.Node.Id) || document.TemplateHostOf(source.Node) is not null)
+                fragmentIds.Add(clone.Id);
+            SetSubtreeDocumentKey(clone, adopterKey);
+        });
+        return clone is null ? JSValueMakeNull(ctx) : WrapNode(clone);
+    }
+
+    private IntPtr AdoptNodeCore(IntPtr ctx, IntPtr nodeObject, string adopterKey, ref IntPtr exception)
+    {
+        var target = SafeTargetOf(nodeObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        var ok = Guard(ctx, ref exception, () =>
+        {
+            if (target.Node.Kind == BrowserNodeKind.Document) throw new InvalidOperationException("adoptNode: a document cannot be adopted.");
+            if (document.HostOf(target.Node) is not null) throw new InvalidOperationException("adoptNode: a shadow root cannot be adopted.");
+            if (target.Node.Parent is { } parent) document.Remove(parent, target.Node);
+            SetSubtreeDocumentKey(target.Node, adopterKey);
+        });
+        return ok ? nodeObject : JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr CallImportNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var deep = count >= 2 && JSValueToBoolean(ctx, ReadArg(arguments, 1));
+        return target.Bindings.ImportNodeCore(ctx, ReadArg(arguments, 0), deep, "", ref exception);
+    }
+
+    private static IntPtr CallAdoptNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        return target.Bindings.AdoptNodeCore(ctx, ReadArg(arguments, 0), "", ref exception);
+    }
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DetachedDocumentValues() =>
+    [
+        ("__nctDetachedDocument", getDetachedMarker, null, 2),
+        ("nodeType", getDetachedNodeType, null, 2),
+        ("nodeName", getDetachedNodeName, null, 2),
+        ("ownerDocument", getDocumentOwnerDocument, null, 2),
+        ("doctype", getDetachedDoctype, null, 2),
+        ("documentElement", getDetachedDocumentElement, null, 2),
+        ("head", getDetachedHead, null, 2),
+        ("body", getDetachedBody, null, 2),
+        ("title", getDetachedTitle, setDetachedTitle, 0),
+        ("implementation", getDetachedImplementation, null, 2)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] DetachedDocumentFunctions() =>
+    [
+        ("createElement", callDetachedCreateElement, 0),
+        ("createElementNS", callDetachedCreateElementNS, 0),
+        ("createTextNode", callDetachedCreateTextNode, 0),
+        ("createComment", callDetachedCreateComment, 0),
+        ("createDocumentFragment", callDetachedCreateDocumentFragment, 0),
+        ("importNode", callDetachedImportNode, 0),
+        ("adoptNode", callDetachedAdoptNode, 0),
+        ("getElementById", callDetachedGetElementById, 0)
+    ];
+
+    private static IntPtr GetDetachedMarker(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, true);
+    }
+
+    private static IntPtr GetDetachedNodeType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, 9);
+    }
+
+    private static IntPtr GetDetachedNodeName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, "#document");
+    }
+
+    private static IntPtr GetDetachedDoctype(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // createHTMLDocument documents carry no doctype node.
+        exception = IntPtr.Zero;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetDetachedDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        return state is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(state.Html);
+    }
+
+    private static IntPtr GetDetachedHead(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        return state is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(state.Head);
+    }
+
+    private static IntPtr GetDetachedBody(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        return state is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(state.Body);
+    }
+
+    private static IntPtr GetDetachedImplementation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        return state is null ? JSValueMakeNull(ctx) : state.ImplementationObject;
+    }
+
+    private static BrowserDocument.Node? DetachedTitleElement(DetachedDocumentState state) =>
+        state.Head.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "title", StringComparison.OrdinalIgnoreCase));
+
+    private static IntPtr GetDetachedTitle(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        if (state is null) return MakeString(ctx, "");
+        var title = DetachedTitleElement(state);
+        if (title is null) return MakeString(ctx, "");
+        var builder = new StringBuilder();
+        foreach (var descendant in state.Bindings.document.Descendants(title))
+            if (descendant.Kind == BrowserNodeKind.Text) builder.Append(descendant.Text);
+        return MakeString(ctx, builder.ToString());
+    }
+
+    private static bool SetDetachedTitle(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        if (state is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            var document = state.Bindings.document;
+            var title = DetachedTitleElement(state);
+            if (title is null)
+            {
+                title = document.CreateElement("title");
+                document.Insert(state.Head, title);
+                state.Bindings.SetSubtreeDocumentKey(title, state.Key);
+            }
+            foreach (var child in title.Children) document.Remove(title, child);
+            var text = ToManagedString(ctx, value);
+            if (text.Length > 0) document.Insert(title, document.CreateText(text));
+        });
+    }
+
+    private static IntPtr CallDetachedCreateElement(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? node = null;
+        Guard(ctx, ref exception, () =>
+        {
+            node = state.Bindings.document.CreateElement(ToManagedString(ctx, ReadArg(arguments, 0)));
+            state.Bindings.SetSubtreeDocumentKey(node, state.Key);
+        });
+        return node is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(node);
+    }
+
+    private static IntPtr CallDetachedCreateElementNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? node = null;
+        Guard(ctx, ref exception, () =>
+        {
+            var ns = ToManagedString(ctx, ReadArg(arguments, 0));
+            node = state.Bindings.document.CreateElement(ToManagedString(ctx, ReadArg(arguments, 1)), ns.Length == 0 ? null : ns);
+            state.Bindings.SetSubtreeDocumentKey(node, state.Key);
+        });
+        return node is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(node);
+    }
+
+    private static IntPtr CallDetachedCreateTextNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? node = null;
+        Guard(ctx, ref exception, () =>
+        {
+            node = state.Bindings.document.CreateText(ToManagedString(ctx, ReadArg(arguments, 0)));
+            state.Bindings.SetSubtreeDocumentKey(node, state.Key);
+        });
+        return node is null ? JSValueMakeNull(ctx) : state.Bindings.WrapNode(node);
+    }
+
+    private static IntPtr CallDetachedCreateComment(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? node = null;
+        Guard(ctx, ref exception, () =>
+        {
+            node = state.Bindings.document.CreateComment(ToManagedString(ctx, ReadArg(arguments, 0)));
+            state.Bindings.SetSubtreeDocumentKey(node, state.Key);
+        });
+        return node is null ? JSValueMakeNull(ctx) : state.Bindings.WrapNode(node);
+    }
+
+    private static IntPtr CallDetachedCreateDocumentFragment(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? node = null;
+        Guard(ctx, ref exception, () =>
+        {
+            node = state.Bindings.document.CreateElement("#document-fragment");
+            state.Bindings.fragmentIds.Add(node.Id);
+            state.Bindings.SetSubtreeDocumentKey(node, state.Key);
+        });
+        return node is null ? JSValueMakeNull(ctx) : state.Bindings.WrapNode(node);
+    }
+
+    private static IntPtr CallDetachedImportNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        var deep = count >= 2 && JSValueToBoolean(ctx, ReadArg(arguments, 1));
+        return state.Bindings.ImportNodeCore(ctx, ReadArg(arguments, 0), deep, state.Key, ref exception);
+    }
+
+    private static IntPtr CallDetachedAdoptNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        return state.Bindings.AdoptNodeCore(ctx, ReadArg(arguments, 0), state.Key, ref exception);
+    }
+
+    private static IntPtr CallDetachedGetElementById(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        var id = ToManagedString(ctx, ReadArg(arguments, 0));
+        var document = state.Bindings.document;
+        BrowserDocument.Node? found = null;
+        Guard(ctx, ref exception, () =>
+        {
+            foreach (var node in new[] { state.Html }.Concat(document.Descendants(state.Html)))
+                if (node.Kind == BrowserNodeKind.Element && node.GetAttribute("id") == id) { found = node; break; }
+        });
+        return found is null ? JSValueMakeNull(ctx) : state.Bindings.WrapNode(found);
     }
 
     private static IntPtr GetLang(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -6083,7 +6672,9 @@ internal sealed class DomBindings : IDisposable
         ("body", getBody, null, 2),
         ("head", getHead, null, 2),
         ("activeElement", getActiveElement, null, 2),
-        ("cookie", getDocumentCookie, setDocumentCookie, 0)
+        ("cookie", getDocumentCookie, setDocumentCookie, 0),
+        ("implementation", getImplementation, null, 2),
+        ("ownerDocument", getDocumentOwnerDocument, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] DocumentFunctions() =>
@@ -6101,7 +6692,9 @@ internal sealed class DomBindings : IDisposable
         ("removeEventListener", callRemoveEventListener, 0),
         ("dispatchEvent", callDispatchEvent, 0),
         ("getSelection", callDocumentGetSelection, 0),
-        ("getAnimations", callDocumentGetAnimations, 0)
+        ("getAnimations", callDocumentGetAnimations, 0),
+        ("importNode", callImportNode, 0),
+        ("adoptNode", callAdoptNode, 0)
     ];
 
     private static IntPtr GetDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -7530,7 +8123,9 @@ internal sealed class DomBindings : IDisposable
         elementPrototype = MakeInterface("Element", nodePrototype, InterfaceKind.Illegal);
         htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.HtmlElement);
         documentPrototype = MakeInterface("Document", nodePrototype, InterfaceKind.Illegal);
-        MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
+        documentTypePrototype = MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
+        MakeInterface("HTMLTemplateElement", htmlElementPrototype, InterfaceKind.Illegal);
+        MakeInterface("DocumentFragment", nodePrototype, InterfaceKind.Illegal);
         MakeInterface("CharacterData", nodePrototype, InterfaceKind.Illegal);
         MakeInterface("Text", nodePrototype, InterfaceKind.Text);
         MakeInterface("Comment", nodePrototype, InterfaceKind.Comment);
@@ -8121,7 +8716,24 @@ internal sealed class DomBindings : IDisposable
         var isConnected = IsEffectivelyConnected(node);
         if (mutation.Kind == "detach" && node.Parent is not null) return;
         if (wasConnected) ForEachInComposedTree(node, FireDisconnected);
-        if (isConnected) ForEachInComposedTree(node, FireConnected);
+        if (isConnected)
+        {
+            // An element can enter the connected tree carrying a
+            // definition it was never upgraded with - the template
+            // case: it sat in inert content while its definition
+            // registered, unreachable by the define sweep and by
+            // upgrade-on-wrap's inert guard. Upgrade such elements
+            // now, on entry; UpgradeElement fires their connected
+            // callback itself, so the pass below skips them.
+            var upgradedOnEntry = new HashSet<string>();
+            ForEachInComposedTree(node, n =>
+            {
+                var wasCustomized = customizedElements.ContainsKey(n.Id);
+                MaybeUpgradeOnWrap(n);
+                if (!wasCustomized && customizedElements.ContainsKey(n.Id)) upgradedOnEntry.Add(n.Id);
+            });
+            ForEachInComposedTree(node, n => { if (!upgradedOnEntry.Contains(n.Id)) FireConnected(n); });
+        }
     }
 
     private IntPtr InterfaceHasInstance(IntPtr ctx, IntPtr thisObject, IntPtr[] args)
@@ -8159,6 +8771,10 @@ internal sealed class DomBindings : IDisposable
             try { live = LiveTargetOf(obj); } catch (InvalidCastException) { }
             return JSValueMakeBoolean(ctx, live is not null);
         }
+        if (name == "DocumentType")
+            return JSValueMakeBoolean(ctx, JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDocumentType")));
+        if (JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDetachedDocument")))
+            return JSValueMakeBoolean(ctx, name is "EventTarget" or "Node" or "Document");
         // Node wrappers carry a Target in their private data and
         // event objects an EventState; both casts are blind, so each
         // is attempted under a guard and the other is tried on a miss.
@@ -8174,6 +8790,8 @@ internal sealed class DomBindings : IDisposable
                 "Element" => node.Kind == BrowserNodeKind.Element,
                 "HTMLElement" => node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node),
                 "ShadowRoot" => node.Kind == BrowserNodeKind.Element && target.Bindings.document.HostOf(node) is not null,
+                "HTMLTemplateElement" => BrowserDocument.IsTemplateElement(node),
+                "DocumentFragment" => target.Bindings.fragmentIds.Contains(node.Id) || target.Bindings.document.TemplateHostOf(node) is not null,
                 "CharacterData" => node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment,
                 "Text" => node.Kind == BrowserNodeKind.Text,
                 "Comment" => node.Kind == BrowserNodeKind.Comment,

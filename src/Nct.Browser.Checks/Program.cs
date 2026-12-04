@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -7446,11 +7446,32 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     // Painter equivalence (Tier-3 reconciliation): the same
     // effect-bearing page rendered by the gated paint, the gate-free
     // snapshot paint (which reads the committed generation's plan)
-    // and the band-index paint must agree pixel for pixel. The page
-    // is generated to clear the band-index fragment threshold, with
-    // a filtered, a clipped, a masked and a content-visibility:hidden
+    // and the culled paint must agree pixel for pixel. The page is
+    // generated to clear the band-index fragment threshold, with a
+    // filtered, a clipped, a masked and a content-visibility:hidden
     // row inside the compared cull region.
+    //
+    // Tranche-2 correction (Part A diagnosis, 2026-12-04): the
+    // presence check used to demand BOTH a committed effects plan
+    // AND a band index, so it failed by construction with
+    // NCT_FRAG_INDEX=0 - even though the effects plan is built
+    // independently of the index (BrowserPageView publishes
+    // committedEffects from UsesEffects(styles) alone; verified on
+    // the landed binary: with the index off the plan is present,
+    // the snapshot path is entered under a proven gate hold, and
+    // every pixel assertion passes). The checks below assert what
+    // each regime actually means: the effects plan is present
+    // whenever effects exist, in every regime; the index is
+    // present exactly when enabled and the threshold is met. The
+    // snapshot renders are also no longer selected by a fixed
+    // delay behind a helper argument nothing used: the gate is
+    // held by a busy evaluation and PROVEN held (a gated paint
+    // blocks) before the snapshot renders run, so Paint can only
+    // take the snapshot path.
     {
+        var savedSnapshot121 = BrowserPageView.SnapshotPaintEnabled;
+        try
+        {
         var eqHtml = new System.Text.StringBuilder();
         eqHtml.Append("<style>body{background:#ffffff} .row{height:25px} .inv{filter:invert(1)} .blur{filter:blur(2px)} .clip{clip-path:inset(50% 0 0 0)} .hid{content-visibility:hidden} .mask{mask-image:linear-gradient(rgba(0,0,0,0) 0%, rgba(0,0,0,1) 100%)}</style>");
         for (var i = 0; i < 200; i++)
@@ -7464,10 +7485,16 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         await eqView.RunScriptsAsync();
         var eqLayout = eqView.Relayout(800, 600)!;
         var eqCapture = eqView.LayoutCaptureSnapshot;
-        Check(eqLayout.Fragments.Count >= 1000 && eqCapture is { } eqCap && eqCap.Committed.Effects is not null && eqCap.Committed.FragmentIndex is not null,
-            $"121: the equivalence page commits an effects plan and a band index ({eqLayout.Fragments.Count} fragments)");
+        Check(eqLayout.Fragments.Count >= 1000 && eqCapture is { } eqCapFx && eqCapFx.Committed.Effects is not null,
+            $"121: the equivalence page commits an effects plan ({eqLayout.Fragments.Count} fragments)");
+        if (BrowserPageView.FragmentIndexEnabled)
+            Check(eqCapture is { } eqCapIx && eqCapIx.Committed.FragmentIndex is not null,
+                "121: the equivalence page commits a band index when the index is enabled");
+        else
+            Check(eqCapture is { } eqCapNoIx && eqCapNoIx.Committed.FragmentIndex is null,
+                "121: the equivalence page commits no band index when the index is opted out (the effects plan above is unaffected)");
         var eqHeight = (int)Math.Ceiling(eqLayout.ContentHeight) + 20;
-        SkiaSharp.SKBitmap RenderEq(bool snapshot, SkiaSharp.SKRect? cull)
+        SkiaSharp.SKBitmap RenderEq(SkiaSharp.SKRect? cull)
         {
             using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, eqHeight));
             eqView.Paint(surface.Canvas, 800, cull);
@@ -7483,20 +7510,105 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
                     if (a.GetPixel(x, y) != b.GetPixel(x, y)) return false;
             return true;
         }
-        using var eqOrdinary = RenderEq(false, null);
-        var eqHold = Task.Run(() => eqView.Evaluate("var __e = Date.now() + 2500; var __x = 0; while (Date.now() < __e) { __x += Math.sqrt(__x + 1); } __x"));
-        await Task.Delay(400);
-        using var eqSnapshot = RenderEq(true, null);
+        using var eqOrdinary = RenderEq(null);
+        BrowserPageView.SnapshotPaintEnabled = false;
+        var eqHold = Task.Run(() => eqView.Evaluate("var __e = Date.now() + 5000; var __x = 0; while (Date.now() < __e) { __x += Math.sqrt(__x + 1); } __x"));
+        var eqViewHoldEstablished = false;
+        for (var attempt = 0; attempt < 40 && !eqViewHoldEstablished; attempt++)
+        {
+            var probe = Task.Run(() => eqView.Evaluate("1"));
+            eqViewHoldEstablished = !probe.Wait(TimeSpan.FromMilliseconds(150));
+        }
+        Check(eqViewHoldEstablished, "121: the busy evaluation takes the engine gate (a trivial evaluation stops returning)");
+        var eqProofPaint = Task.Run(() => RenderEq(null));
+        Check(!eqProofPaint.Wait(TimeSpan.FromMilliseconds(600)),
+            "121: the gate is verifiably held before the snapshot renders (a gated paint blocks behind the busy evaluation)");
+        BrowserPageView.SnapshotPaintEnabled = true;
+        var eqSnapWatch = System.Diagnostics.Stopwatch.StartNew();
+        using var eqSnapshot = RenderEq(null);
+        var eqCull = new SkiaSharp.SKRect(0, 2400, 800, 2700);
+        using var eqSnapshotCulled = RenderEq(eqCull);
+        eqSnapWatch.Stop();
+        Check(eqSnapWatch.ElapsedMilliseconds < 4000,
+            $"121: the snapshot renders complete while the gate is still held ({eqSnapWatch.ElapsedMilliseconds}ms), so they cannot have waited for the gate");
         Check(SameBitmap(eqOrdinary, eqSnapshot),
             "121: the snapshot paint renders the committed effects plan identically to the gated paint");
-        var eqCull = new SkiaSharp.SKRect(0, 2400, 800, 2700);
-        using var eqSnapshotCulled = RenderEq(true, eqCull);
         await eqHold;
-        using var eqIndexed = RenderEq(false, eqCull);
+        using var eqProofBitmap = await eqProofPaint;
+        Check(SameBitmap(eqOrdinary, eqProofBitmap),
+            "121: the gated paint blocked by the hold recovers with identical pixels once the gate releases");
+        using var eqIndexed = RenderEq(eqCull);
         Check(SameRegion(eqOrdinary, eqIndexed, 2400, 2700),
-            "121: the band-index paint renders effects identically inside the cull region");
+            "121: the culled paint (band index when enabled) renders effects identically inside the cull region");
         Check(SameRegion(eqOrdinary, eqSnapshotCulled, 2400, 2700),
-            "121: the snapshot + band-index paint renders effects identically inside the cull region");
+            "121: the snapshot + culled paint renders effects identically inside the cull region");
+        }
+        finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot121; }
+    }
+    // Below-threshold equivalence (tranche 2, Part A): a page far
+    // under the band-index fragment threshold commits an effects
+    // plan but no index in EVERY regime, and its snapshot paint
+    // must still match the gated paint - including a drop-shadow
+    // that lands outside its fragment's border box, which the
+    // culled paint must conservatively retain.
+    {
+        var savedSnapshot121b = BrowserPageView.SnapshotPaintEnabled;
+        try
+        {
+        using var smView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await smView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<style>body{background:#ffffff} .b{filter:blur(3px)} .d{filter:drop-shadow(30px 10px 0 #00cc00)}</style>" +
+            "<div style=\"background:#336699;width:200px;height:60px\"></div>" +
+            "<div class=\"b\" style=\"background:#cc0000;width:200px;height:60px\"></div>" +
+            "<div class=\"d\" style=\"background:#0000cc;width:100px;height:60px\"></div><p>small effects page</p>"));
+        await smView.RunScriptsAsync();
+        var smLayout = smView.Relayout(800, 600)!;
+        var smCapture = smView.LayoutCaptureSnapshot;
+        Check(smLayout.Fragments.Count < 1000 && smCapture is { } smCapFx && smCapFx.Committed.Effects is not null,
+            $"121: the below-threshold page commits an effects plan ({smLayout.Fragments.Count} fragments)");
+        Check(smCapture is { } smCapIx && smCapIx.Committed.FragmentIndex is null,
+            "121: the below-threshold page commits no band index (threshold not met, in either regime)");
+        var smHeight = (int)Math.Ceiling(smLayout.ContentHeight) + 20;
+        SkiaSharp.SKBitmap RenderSm(SkiaSharp.SKRect? cull)
+        {
+            using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, smHeight));
+            smView.Paint(surface.Canvas, 800, cull);
+            using var img = surface.Snapshot();
+            return SkiaSharp.SKBitmap.FromImage(img);
+        }
+        bool SameSm(SkiaSharp.SKBitmap a, SkiaSharp.SKBitmap b) =>
+            a.Width == b.Width && a.Height == b.Height && a.Bytes.SequenceEqual(b.Bytes);
+        using var smOrdinary = RenderSm(null);
+        BrowserPageView.SnapshotPaintEnabled = false;
+        var smHold = Task.Run(() => smView.Evaluate("var __e = Date.now() + 4000; var __x = 0; while (Date.now() < __e) { __x += Math.sqrt(__x + 1); } __x"));
+        var smViewHoldEstablished = false;
+        for (var attempt = 0; attempt < 40 && !smViewHoldEstablished; attempt++)
+        {
+            var probe = Task.Run(() => smView.Evaluate("1"));
+            smViewHoldEstablished = !probe.Wait(TimeSpan.FromMilliseconds(150));
+        }
+        Check(smViewHoldEstablished, "121: the busy evaluation takes the engine gate (a trivial evaluation stops returning)");
+        var smProof = Task.Run(() => RenderSm(null));
+        Check(!smProof.Wait(TimeSpan.FromMilliseconds(600)),
+            "121: the gate is verifiably held before the below-threshold snapshot render (a gated paint blocks)");
+        BrowserPageView.SnapshotPaintEnabled = true;
+        using var smSnapshot = RenderSm(null);
+        var smCull = new SkiaSharp.SKRect(0, 125, 800, 195);
+        using var smSnapshotCulled = RenderSm(smCull);
+        Check(SameSm(smOrdinary, smSnapshot),
+            "121: the below-threshold snapshot paint renders the effects plan identically to the gated paint");
+        await smHold;
+        using var smProofBitmap = await smProof;
+        Check(SameSm(smOrdinary, smProofBitmap),
+            "121: the below-threshold gated paint blocked by the hold recovers with identical pixels");
+        var smShadowOrd = smOrdinary.GetPixel(120, 150);
+        var smShadowSnap = smSnapshotCulled.GetPixel(120, 150);
+        Check(smShadowOrd.Green > 180 && smShadowOrd.Red < 80 && smShadowOrd.Blue < 80,
+            $"121: the drop-shadow paints beyond the border box in the gated paint (pixel {smShadowOrd})");
+        Check(smShadowSnap.Green > 180 && smShadowSnap.Red < 80 && smShadowSnap.Blue < 80,
+            $"121: the drop-shadow beyond the border box survives the culled snapshot paint (pixel {smShadowSnap})");
+        }
+        finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot121b; }
     }
     Console.WriteLine("Browser visual-effects checks passed");
 }
@@ -7645,8 +7757,17 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         return false;
     }
     Check(MB("typeof MessageChannel === 'function' && typeof MessagePort === 'function' ? 'yes' : 'no'"), "125: MessageChannel and MessagePort constructors exist");
-    mcView.Evaluate("window.__mc = []; window.__ch = new MessageChannel(); __ch.port2.onmessage = function (e) { __mc.push('p2:' + e.data); }; __ch.port1.postMessage('hello'); 'ok'");
-    Check(MB("__ch.port1 !== __ch.port2 && __mc.length === 0 ? 'yes' : 'no'"), "125: ports are distinct and delivery is not synchronous");
+    mcView.Evaluate("window.__mc = []; window.__ch = new MessageChannel(); __ch.port2.onmessage = function (e) { __mc.push(\'p2:\' + e.data); }; \'ok\'");
+    // The not-synchronous property is asserted INSIDE one script:
+    // postMessage and the length read happen in the same task, so
+    // a queued delivery cannot interleave. (The previous shape -
+    // post in one Evaluate, assert in the next - raced the
+    // delivery task against the assertion Evaluate itself: on a
+    // cold view the delivery lands first in ANY regime, and the
+    // NCT_FRAG_INDEX=0 suite run resolved the race the other way
+    // deterministically. Tranche-2 harness correction; the
+    // property asserted is unchanged.)
+    Check(MB("(function(){ __ch.port1.postMessage(\'hello\'); return __ch.port1 !== __ch.port2 && __mc.length === 0 ? \'yes\' : \'no\'; })()"), "125: ports are distinct and delivery is not synchronous");
     Check(await MUntil("__mc.length === 1") && MB("__mc[0] === 'p2:hello' ? 'yes' : 'no'"), "125: onmessage assignment implicitly starts the port and delivery arrives as a task");
     mcView.Evaluate("window.__mc2 = []; __ch.port1.addEventListener('message', function (e) { __mc2.push(e.data); }); __ch.port1.start(); __ch.port2.postMessage('back'); 'ok'");
     Check(await MUntil("__mc2.length === 1") && MB("__mc2[0] === 'back' ? 'yes' : 'no'"), "125: delivery runs in the reverse direction after explicit start()");
@@ -7883,6 +8004,88 @@ else Console.WriteLine("127: skipped (no Lexbor)");
         "128: @container still degrades exactly as before - block skipped with its diagnostic, no rules, no misparsing of what follows");
 }
 
+
+
+// ---- 129. HTMLTemplateElement, document.implementation /
+// createHTMLDocument, importNode/adoptNode (tranche 2, Part B).
+// Template contents live in the facade store as an inert
+// fragment that is never a child of the template element, so
+// parsing, script execution, layout and custom-element upgrade
+// all skip them until the content is cloned or stamped into the
+// tree. Detached documents are independent documents over the
+// same store with JS-level ownership (DomBindings).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var tplFetch = new Tpl129Fetcher();
+    using var tplView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), tplFetch), tplFetch, pageCapabilities: networkGrant);
+    await tplView.NavigateAsync(new Uri("https://tpl129.test/page"));
+    await tplView.RunScriptsAsync();
+    string TEv129(string s) => tplView.Evaluate(s) as string ?? "";
+    bool TB129(string s) => TEv129(s) == "yes";
+    Check(TB129("typeof HTMLTemplateElement === 'function' && typeof DocumentFragment === 'function' && document.createElement('template') instanceof HTMLTemplateElement && (document.createElement('div') instanceof HTMLTemplateElement) === false ? 'yes' : 'no'"),
+        "129: HTMLTemplateElement and DocumentFragment are real interfaces (instanceof identity)");
+    Check(TB129("(function(){ var tpl = document.getElementById('tpl'); return tpl instanceof HTMLTemplateElement && tpl.content instanceof DocumentFragment && tpl.content.nodeType === 11 && tpl.content === tpl.content ? 'yes' : 'no'; })()"),
+        "129: a parsed template's content is a stable DocumentFragment (nodeType 11)");
+    Check(TB129("(function(){ var tpl = document.getElementById('tpl'); return tpl.childNodes.length === 0 && tpl.content.childNodes.length === 3 && tpl.content.querySelector('.in').textContent === 'hello' && document.querySelector('.in') === null ? 'yes' : 'no'; })()"),
+        "129: parsed template contents are content, not children (unreachable from the document, reachable from content)");
+    Check(TB129("typeof window.__tplScriptRan === 'undefined' ? 'yes' : 'no'"),
+        "129: a script inside template content does not execute");
+    var tplLayout = tplView.Relayout(800, 600)!;
+    Check(!tplLayout.Fragments.Any(f => f.Text is not null && f.Text.Contains("hello")),
+        "129: template content produces no layout fragments (not rendered)");
+    Check(tplLayout.Fragments.Any(f => f.Text is not null && f.Text.Contains("after")),
+        "129: the ordinary sibling after the templates renders normally");
+    tplView.Evaluate("window.__ctor = 0; window.__conn = 0; window.XTpl = class extends HTMLElement { constructor() { super(); window.__ctor++; } connectedCallback() { window.__conn++; } }; customElements.define('x-tpl', window.XTpl);");
+    Check(TB129("(function(){ var n = document.getElementById('tpl').content.childNodes.length; return n === 3 && window.__ctor === 0 && window.__conn === 0 ? 'yes' : 'no'; })()"),
+        "129: wrapping template content does not upgrade its custom elements (no constructor, no callbacks while inert)");
+    tplView.Evaluate("document.getElementById('host').appendChild(document.getElementById('tpl').content); 'stamped'");
+    Check(TB129("(function(){ var stamped = document.getElementById('host').querySelector('.in'); return stamped !== null && stamped.textContent === 'hello' ? 'yes' : 'no'; })()"),
+        "129: stamping content inserts its children into the host");
+    Check(TB129("document.getElementById('tpl').content.childNodes.length === 0 ? 'yes' : 'no'"),
+        "129: stamping empties the template content");
+    Check(TB129("window.__ctor === 1 && window.__conn === 1 ? 'yes' : 'no'"),
+        "129: the stamped custom element upgrades and connects exactly once, at stamping time");
+    Check(TB129("typeof window.__tplScriptRan === 'undefined' ? 'yes' : 'no'"),
+        "129: the stamped content's script does not run");
+    Check(TB129("(function(){ var t = document.getElementById('tpl2'); var deep = t.cloneNode(true); var shallow = t.cloneNode(false); return deep !== t && deep.content !== t.content && deep.content.querySelector('#p2').textContent === 'second' && shallow.content.childNodes.length === 0 && t.content.childNodes.length === 1 ? 'yes' : 'no'; })()"),
+        "129: cloneNode(true) clones template contents into the clone's own fragment; cloneNode(false) leaves them empty");
+    Check(TB129("(function(){ var t = document.getElementById('tpl2'); var before = t.innerHTML.indexOf('second') >= 0 && t.textContent === 'second' && t.childNodes.length === 0; t.innerHTML = '<b id=\"nb\">new</b>'; return before && t.content.querySelector('#nb') !== null && t.content.childNodes.length === 1 && t.textContent === 'new' && t.childNodes.length === 0 ? 'yes' : 'no'; })()"),
+        "129: a template's innerHTML and textContent operate on its contents");
+    Check(TB129("(function(){ var t = document.getElementById('tpl2'); var i = document.createElement('i'); i.id = 'appended-i'; t.appendChild(i); return t.childNodes.length === 0 && t.content.querySelector('#appended-i') === i ? 'yes' : 'no'; })()"),
+        "129: appendChild on a template inserts into its contents");
+    Check(TB129("document.body.ownerDocument === document && document.getElementById('tpl2').content.ownerDocument === document && document.ownerDocument === null ? 'yes' : 'no'"),
+        "129: ownerDocument resolves to the page document (and null for the document itself)");
+    Check(TB129("document.implementation === document.implementation && typeof document.implementation.createHTMLDocument === 'function' && document.implementation.hasFeature('HTML', '1.0') === true && document.implementation.hasFeature() === true ? 'yes' : 'no'"),
+        "129: document.implementation is a stable document-associated object; hasFeature returns true (modern spec)");
+    Check(TB129("(function(){ var d = document.implementation.createHTMLDocument('My Title'); window.__d129 = d; return d !== document && d.nodeType === 9 && d instanceof Document && d.documentElement.nodeName === 'HTML' && d.head.nodeName === 'HEAD' && d.body.nodeName === 'BODY' && d.title === 'My Title' && d.head.querySelector('title').textContent === 'My Title' && d.ownerDocument === null && d.doctype === null && d.implementation !== document.implementation && d.implementation === d.implementation ? 'yes' : 'no'; })()"),
+        "129: createHTMLDocument returns an independent detached document with html/head/title/body structure");
+    Check(TB129("(function(){ var d = document.implementation.createHTMLDocument(); return d.title === '' && d.head.querySelector('title') === null && d.body !== null ? 'yes' : 'no'; })()"),
+        "129: createHTMLDocument() without a title has no title element");
+    Check(TB129("(function(){ var d = window.__d129; var el = d.createElement('div'); el.id = 'dd129'; d.body.appendChild(el); var before = document.getElementById('dd129') === null && d.getElementById('dd129') === el && el.ownerDocument === d; d.title = 'Retitled'; return before && d.title === 'Retitled' ? 'yes' : 'no'; })()"),
+        "129: a detached document is independent (its ids are invisible to the page document) and its title is settable");
+    Check(TB129("(function(){ var dt = document.implementation.createDocumentType('html', '-//W3C//DTD HTML 4.01//EN', 'http://www.w3.org/TR/html4/strict.dtd'); return dt.name === 'html' && dt.publicId === '-//W3C//DTD HTML 4.01//EN' && dt.systemId === 'http://www.w3.org/TR/html4/strict.dtd' && dt.nodeType === 10 && dt instanceof DocumentType && dt.ownerDocument === document ? 'yes' : 'no'; })()"),
+        "129: createDocumentType returns a DocumentType with name/publicId/systemId (nodeType 10)");
+    Check(TB129("(function(){ var src = document.getElementById('after'); var deep = document.importNode(src, true); var shallow = document.importNode(src, false); return deep !== src && deep.textContent === 'after' && deep.childNodes.length === 1 && shallow.childNodes.length === 0 && deep.ownerDocument === document && src.parentNode === document.body ? 'yes' : 'no'; })()"),
+        "129: importNode clones (deep and shallow) without moving the source");
+    Check(TB129("(function(){ var t = document.getElementById('tpl2'); var imp = document.importNode(t, true); return imp instanceof HTMLTemplateElement && imp.content !== t.content && imp.content.childNodes.length === t.content.childNodes.length && imp.content.querySelector('#nb') !== null ? 'yes' : 'no'; })()"),
+        "129: importNode of a template clones its contents too");
+    Check(TB129("(function(){ var d = window.__d129; var ad = d.adoptNode(document.getElementById('after')); var gone = document.getElementById('after') === null && ad.ownerDocument === d; d.body.appendChild(ad); var there = d.getElementById('after') === ad; var back = document.adoptNode(ad); return gone && there && back.ownerDocument === document && d.getElementById('after') === null ? 'yes' : 'no'; })()"),
+        "129: adoptNode moves a node between documents and re-owns it (both directions)");
+    Check(TB129("(function(){ var d = document.implementation.createHTMLDocument('holder'); window.__d129b = d; var t = d.createElement('template'); t.innerHTML = '<x-tpl id=\"xt3\">D</x-tpl><span id=\"sp3\">detached-span</span>'; window.__t129 = t; return t.ownerDocument === d && t.content.ownerDocument === d && t.content.childNodes.length === 2 && window.__ctor === 1 && window.__conn === 1 ? 'yes' : 'no'; })()"),
+        "129: a template built in a detached document holds its contents inert, owned by that document (no constructor, no connectedCallback)");
+    Check(TB129("(function(){ var imported = document.importNode(window.__t129, true); window.__t129i = imported; return imported.ownerDocument === document && imported.content.childNodes.length === 2 && window.__ctor === 1 && window.__conn === 1 ? 'yes' : 'no'; })()"),
+        "129: importing the detached template into the active document clones its contents, still without lifecycle callbacks");
+    tplView.Evaluate("document.body.appendChild(window.__t129i.content); 'stamped'");
+    Check(TB129("(function(){ var sp = document.getElementById('sp3'); return sp !== null && sp.textContent === 'detached-span' && window.__ctor === 2 && window.__conn === 2 && window.__t129i.content.childNodes.length === 0 ? 'yes' : 'no'; })()"),
+        "129: stamping the imported template's content into the active document fires the lifecycle exactly then");
+    var tplLayout2 = tplView.Relayout(800, 600)!;
+    Check(tplLayout2.Fragments.Any(f => f.Text is not null && f.Text.Contains("detached-span")),
+        "129: the stamped detached-template content renders in the active document");
+    Check(TB129("(function(){ var d = window.__d129b; var t = d.createElement('template'); t.innerHTML = '<span id=\"sp4\">adopted-span</span>'; var adopted = document.adoptNode(t); var owned = adopted.ownerDocument === document && adopted.content.ownerDocument === document; document.body.appendChild(adopted); document.body.appendChild(adopted.content); var sp = document.getElementById('sp4'); return owned && sp !== null && sp.textContent === 'adopted-span' ? 'yes' : 'no'; })()"),
+        "129: adoptNode moves a detached document's template (contents included) into the active document, where it stamps normally");
+    Console.WriteLine("Browser template/detached-document checks passed");
+}
+else Console.WriteLine("129: skipped (no Lexbor/JSC)");
 
 CheckSwitchIsolation("before section 107");
 
@@ -11221,3 +11424,19 @@ sealed class ListSink : IWorkTraceSink
     public void OnWorkEvent(WorkTraceEvent e) { lock (Events) Events.Add(e); }
 }
 
+/// <summary>Section 129's fetcher: a page with two templates -
+/// one holding a span, a script and a custom element, one holding
+/// a paragraph - plus ordinary siblings to stamp into and
+/// compare against.</summary>
+sealed class Tpl129Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"host\"></div>"
+        + "<template id=\"tpl\"><span class=\"in\">hello</span><script>window.__tplScriptRan = (window.__tplScriptRan || 0) + 1;</script><x-tpl id=\"xt\">T</x-tpl></template>"
+        + "<template id=\"tpl2\"><p id=\"p2\">second</p></template>"
+        + "<div id=\"after\">after</div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
