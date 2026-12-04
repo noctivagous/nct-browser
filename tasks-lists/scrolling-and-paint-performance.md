@@ -4016,3 +4016,154 @@ itself - flipping the three defaults on main - remains the
 user's separate authorisation, exactly as before; nothing in
 this pass landed or pushed.
 
+
+## Gate D test-isolation correction (advisor's ruling on the completion report)
+
+The advisor's Gate D completion ruling - the first made from direct
+repository inspection - concurred that every activation condition
+was met, with ONE further correction, verified in the committed
+source at 3fbf0e8: several Checks sections temporarily override the
+static feature switches (BrowserPageView.OwnerPumpEnabled,
+SnapshotPaintEnabled, OwnerInputEnabled) and restore them to a
+HARDCODED false instead of their incoming values (cited: Program.cs
+lines 6406, 6517, 6582, 7276, 7523, 7652). Harmless while the
+features default off; once the defaults flip on, any such site
+silently changes the regime every later section inherits, so an
+unset-environment run would no longer mean the production-default
+regime throughout. This pass makes the correction (Checks harness
+only; no product code, no behavioural assertion changed) and
+re-verifies both regimes.
+
+### Census - every temporary override of mutable global state in Checks/Program.cs
+
+Feature switches (all on BrowserPageView, public static fields,
+env-initialised):
+- Snapshot sections 102, 104, 105, 106: 25 sequential toggles of
+  SnapshotPaintEnabled inside the section bodies (the deliberate
+  on/off comparisons are the tests); each section's exit state was
+  hardcoded false (last assignments at 6020, 6083, 6199, 6406 -
+  6406 is the advisor's cited site).
+- Section 107 view-level block: set true, finally restored false
+  (6517, cited).
+- Section 107i/j block: set true, finally restored false (6582,
+  cited).
+- Section 110 scenario function RunDynScenario110 (runs both
+  configurations): set from its parameter, finally restored false
+  (6899).
+- Section 110 navigation-during-import loop: set from its loop
+  variable, finally restored false (6941).
+- Section 113 phase 3 flag matrix: owner+snapshot set from the
+  cell tuple, finally restored both false (7276, cited).
+- Section 113 phase 4: snapshot set true, finally restored false
+  (7312).
+- Section 114 part B: owner+input set true, finally restored both
+  false (7523, cited).
+- Section 115: owner+input set true, finally restored both false
+  (7652, cited). Its post-finally tail (the owner-off delivery
+  checks) RELIED on the leaked false - see below.
+- FragmentIndexEnabled: never assigned anywhere in the harness
+  (read only, e.g. section 7's regime selection) - no site.
+
+Other mutable global state:
+- Section 113 layout hooks (BrowserPageView.RelayoutEnteredHook /
+  RelayoutPublishingHook, static fields, default null): set at
+  7162, 7204 and (phase 4) 7293/7294; restored to null inline at
+  7182, 7213, 7309/7310.
+- Section 45: process environment variables NCT_WORK_SCHEDULER and
+  NCT_WORK_SCHEDULER_PRIORITY set inside try blocks and restored to
+  null (deleted) in finally (2654-2659) - the incoming value, if
+  any, was discarded.
+- Instance-level hooks (a scheduler's BeforeRegisterHook, a
+  fetcher's MethodResponder, an engine's ModuleSourceProvider) are
+  per-object and discarded with their objects - not global state,
+  no leak, unchanged.
+
+### The correction
+
+Save/restore discipline everywhere, restoration in finally wherever
+the site has (or gains) one:
+- Every finally that restored a switch to false now restores the
+  value saved immediately before the override (sections 107 x2,
+  110 x2, 113 phases 3 and 4, 114, 115).
+- Sections 102/104/105/106 had no try/finally: each now saves the
+  incoming snapshot value at entry and wraps its body in try/finally
+  restoring it at exit. Their internal toggles - the deliberate
+  configuration-specific test steps - are untouched.
+- Section 113's three hook sites save the incoming delegate and
+  restore it (the incoming value is the null default today; the
+  discipline no longer depends on that).
+- Section 45's env vars save the incoming string and restore it in
+  finally (restoring null deletes, which reproduces an absent
+  incoming value exactly).
+- Section 115's tail is the one behavioural subtlety: its owner-off
+  checks must run with owner+input OFF, which the old code obtained
+  from the finally's hardcoded false. The tail now establishes the
+  off configuration explicitly (saving the incoming regime first)
+  and restores it after its last check. In the production-default
+  regime this is the difference between the tail testing what it
+  claims to test and silently testing the queued path.
+
+Guard: the four switches are captured once at suite start
+(suiteStart* values, immediately after the Check helper), and a new
+CheckSwitchIsolation assertion verifies all four still hold those
+values at six ordinary section boundaries after the override-heavy
+sections: before 107, before 108, before 111, before 114, before
+115, and after 115. A future leak now fails loudly at the boundary
+after the section that caused it. The guard adds exactly 6 ok lines
+to each regime's total; no other count changes.
+
+### Verification - both regimes, full suite
+
+Run gd3-int (integration worktree at 3fbf0e8 + this correction;
+current production defaults, NCT_* unset at process/user/machine
+level; Checks exe C:\dev\nct-integration\src\Nct.Browser.Checks\
+bin\Release\net10.0\Nct.Browser.Checks.exe, SHA-256
+FB291C77...5B3F; Checks DLL 53F9B456...5AB9; JavaScriptCore.dll
+55FE02DF...57584CF41): build exit 0, Checks exit 0 in 128.7 s -
+**1580 ok / 0 failed** (the off regime's 1574 + the 6 guard lines),
+ParityChecks exit 0. All six isolation lines pass with the off
+values (owner/snapshot/input False, index True - the index has
+been default-on since Report 8).
+
+Run gd3-cand (candidate worktree C:\dev\nct-r9-candidate updated to
+the corrected tree - Program.cs SHA-256 2DA0E668...5855, identical
+to the integration worktree's corrected file; JsExecutionOwner at
+the landed fix 2DD45B6B...1CB28 - plus ONLY the three default flips
+in BrowserPageView.cs, verified by diff; NCT_* unset): build exit
+0, Checks exit 0 in 134.3 s - **1582 ok / 0 failed** (the candidate
+baseline 1576 + the 6 guard lines), ParityChecks exit 0 (candidate
+Checks exe BC3F6889...C6C3 - the same apphost hash as the Gate D
+run, as expected; Checks DLL 0B49B5B3...152; JavaScriptCore.dll
+55FE02DF...57584CF41). All six isolation lines pass in the claimed
+regime with owner/snapshot/input/index all True/True - the direct
+proof that ordinary sections now run in the intended default regime
+throughout, which the pre-correction candidate run (1576) could not
+claim for the sections after each override site. Sections 94-97
+execute in the claimed regime at full counts (94 x43, 95 x58,
+96 x16, 97 x30); section 107 prefix count 34, section 115 x17, as
+in the off regime. No leftover browser/checks processes after
+either run.
+
+### Found hazard, recorded only (not fixed in this pass)
+
+Per the same ruling: the committed tools/compare/run-wpt-lines.ps1
+still stops processes by name - line 9 is
+`Get-Process Nct.Browser.App -ErrorAction SilentlyContinue | Stop-Process -Force`
+(line 10 does the same for chrome, path-scoped to chrome-for-testing).
+That is the name-based force-stop pattern this programme retired
+after the 2026-12-03 12:00 incident in favour of verified
+PID/path/start-time ownership (sb-own.ps1). Running that script
+while the user's own browser window is open would kill the user's
+session. Recorded here for the user's separate disposition; the
+script is untouched by this pass.
+
+### Verdict
+
+The test-isolation correction is complete and both regimes are
+green end to end with it. **The activation checklist is complete
+again, now including this correction**: the candidate evidence for
+the combined activation (owner + snapshot + owner-input default-on,
+independent opt-outs retained) stands at 1582 ok / 0 failed with
+the regime provably maintained between sections. The activation
+LANDING itself remains the user's separate authorisation; nothing
+in this pass landed or pushed.
