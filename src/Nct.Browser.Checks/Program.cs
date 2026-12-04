@@ -5611,12 +5611,23 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     await mt95NavView.NavigateAsync(new Uri("https://api.test/"));
     mt95NavView.Evaluate("window.__nv95 = []; window.addEventListener('unhandledrejection', function (e) { window.__nv95.push(String(e.reason && e.reason.message || e.reason)); }); Promise.reject(new Error('nav-a95'));");
     mt95NavView.PumpScriptTasks();
-    Check(((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-a95", "95: a page reports its own unhandled rejection");
+    // Regime-aware (Gate D completion, fix pass): in the claimed
+    // regime the pump only signals and the owner delivers the
+    // report asynchronously, so the outcome is awaited (bounded)
+    // rather than asserted off one synchronous pump. The contract
+    // is unchanged: the page reports its own rejection, exactly
+    // "nav-a95", within the bound or the check fails.
+    var nv95a = false;
+    for (var i = 0; i < 300 && !nv95a; i++) { nv95a = ((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-a95"; if (!nv95a) await Task.Delay(10); }
+    Check(nv95a, "95: a page reports its own unhandled rejection");
     await mt95NavView.NavigateAsync(new Uri("https://api.test/"));
     Check((mt95NavView.Evaluate("typeof PromiseRejectionEvent") as string ?? "") == "function", "95: the successor page has PromiseRejectionEvent installed");
     mt95NavView.Evaluate("window.__nv95 = []; window.addEventListener('unhandledrejection', function (e) { window.__nv95.push(String(e.reason && e.reason.message || e.reason)); }); Promise.reject(new Error('nav-b95'));");
     mt95NavView.PumpScriptTasks();
-    Check(((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-b95", "95: the successor page reports its own rejections after navigation");
+    // Same regime-aware correction as the nav-a95 site above.
+    var nv95b = false;
+    for (var i = 0; i < 300 && !nv95b; i++) { nv95b = ((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-b95"; if (!nv95b) await Task.Delay(10); }
+    Check(nv95b, "95: the successor page reports its own rejections after navigation");
     mt95NavView.Dispose();
     Console.WriteLine("Browser promise-rejection (Workstream B) checks passed");
 }
@@ -6569,6 +6580,62 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         Check(fired107j == 7, $"107j: coverage - all 7 contexts' timers fire under their owners ({fired107j} of 7)");
     }
     finally { BrowserPageView.OwnerPumpEnabled = false; }
+
+    // ---- 107k. Disposal-race regression (Gate D completion fix):
+    // Dispose() must never dispose the owner's signal handle while
+    // the owner thread can still wait on it. Deterministic
+    // construction: the owner is held inside a host callback past
+    // Stop's bounded 2 s join, Dispose returns with the thread
+    // provably still alive, and the thread must then exit cleanly
+    // on its own. The pre-fix code disposed the handle
+    // unconditionally after the join; a later wait on it threw an
+    // unhandled ObjectDisposedException on the owner thread and
+    // killed the process (Gate D completion run gd-cand9). The
+    // rapid-lifecycle stress below is the same lottery the cand9
+    // run lost, run deliberately.
+    var unhandled107k = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    AppDomain.CurrentDomain.UnhandledException += (s, e) => unhandled107k.Enqueue(e.ExceptionObject?.ToString() ?? "?");
+    for (var rep107k = 0; rep107k < 3; rep107k++)
+    {
+        var eng107k = new JavaScriptCoreEngine();
+        var doc107k = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:owner disposal"), null).Document;
+        eng107k.BindDocument(doc107k);
+        var retired107k = false;
+        var owner107k = new JsExecutionOwner(eng107k, () => retired107k);
+        owner107k.Start();
+        owner107k.TransferToSettled();
+        for (var i = 0; i < 100 && !eng107k.OwnershipClaimed; i++) await Task.Delay(5);
+        Check(eng107k.OwnershipClaimed, $"107k: the owner claims before the disposal construction (rep {rep107k})");
+        var entered107k = new ManualResetEventSlim();
+        var release107k = new ManualResetEventSlim();
+        eng107k.QueueTask(() => { entered107k.Set(); release107k.Wait(TimeSpan.FromSeconds(60)); });
+        Check(entered107k.Wait(TimeSpan.FromSeconds(5)), $"107k: the owner is held inside a callback past the join bound (rep {rep107k})");
+        var disposeWatch107k = System.Diagnostics.Stopwatch.StartNew();
+        owner107k.Dispose();
+        disposeWatch107k.Stop();
+        Check(disposeWatch107k.ElapsedMilliseconds >= 1500 && owner107k.IsRunning,
+            $"107k: Dispose returns after the bounded join with the owner thread still alive ({disposeWatch107k.ElapsedMilliseconds}ms, rep {rep107k})");
+        Check(owner107k.State == OwnerLifecycleState.Retiring,
+            $"107k: a thread that outlives the join leaves the state Retiring, honestly (rep {rep107k})");
+        release107k.Set();
+        for (var i = 0; i < 100 && owner107k.IsRunning; i++) await Task.Delay(10);
+        Check(!owner107k.IsRunning && owner107k.State == OwnerLifecycleState.Retired,
+            $"107k: the outliving owner exits cleanly on its own once the callback ends (rep {rep107k})");
+        eng107k.Dispose();
+    }
+    for (var s107k = 0; s107k < 60; s107k++)
+    {
+        var engS107k = new JavaScriptCoreEngine();
+        var docS107k = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:owner disposal stress"), null).Document;
+        engS107k.BindDocument(docS107k);
+        var ownerS107k = new JsExecutionOwner(engS107k, () => false);
+        ownerS107k.Start();
+        if (s107k % 3 != 0) ownerS107k.TransferToSettled();
+        if (s107k % 3 == 2) engS107k.Evaluate("setTimeout(() => {}, 60000);");
+        ownerS107k.Dispose();
+        engS107k.Dispose();
+    }
+    Check(unhandled107k.IsEmpty, "107k: no unhandled exception escaped any owner disposal (held-callback x3, rapid-lifecycle x60)");
     Console.WriteLine("Document-execution owner checks passed");
 }
 else Console.WriteLine("107: skipped (no Lexbor/JSC)");
