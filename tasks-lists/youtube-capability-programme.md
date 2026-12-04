@@ -69,6 +69,12 @@ UA pinned identically on both engines (desktop Chrome 158 UA);
 viewport 1280x800, DSF 1; anonymous, fresh Chrome profile.
 Full attempt record: layout-compare.md, phase-5 baseline.
 
+Phase-8 re-attempt (2026-12-04): see the phase-8 close-out
+section at the end of this file - blockers 1-3 no longer
+throw; the new first construction blocker is
+HTMLTemplateElement (script 27); fonts register 135/135;
+DOM/correspondence state unchanged (skeleton, 1 matched).
+
 Served state (both engines): final URL https://www.youtube.com/,
 title "YouTube", NO consent wall, NO bot block. NCT was served
 the same 960,201-byte desktop app document Chrome received;
@@ -98,14 +104,14 @@ layout (see blocker 7).
 
 | # | Blocker | Cluster | First causal evidence | Size | Defect or served-state |
 |---|---|---|---|---|---|
-| 1 | requestAnimationFrame absent (script-visible) | execution platform | homepage script 27 (base-js, the main app bundle) threw ReferenceError: Can't find variable: requestAnimationFrame; bundle execution aborted; ytd-app never upgraded, skeleton never replaced. Source search at f9aaef6: 0 occurrences. Re-confirmed on the audit fixture the same day (#at-raf only-in-Chrome). | small - one API, but its driving semantics (callback cadence vs layout/paint, headless driving) are the bounded phase-4 frame-loop design question | browser defect |
-| 2 | NodeFilter absent; createTreeWalker absent | DOM bindings | homepage + watch script 7 (webcomponents-sd.js, the ShadyDOM polyfill bundle) threw ReferenceError: Can't find variable: NodeFilter, aborting that bundle. Source: 0 occurrences of either name. Whether the dead polyfill matters once blocker 1 is fixed is unverifiable until then (NCT has native shadow roots; the app may take the native path). | small - a constants interface + TreeWalker are bounded, fully specified DOM surface | browser defect |
-| 3 | performance.timing absent (performance exists; .timing is undefined) | execution platform (Performance API) | homepage + watch script 6 (ytcsi timing bootstrap) threw TypeError: undefined is not an object (evaluating 'w.performance.timing.responseStart'). Aborts the timing bootstrap only; not on the construction path. Source: 0 occurrences. | no-design-implication - a data object with the standard fields | browser defect |
-| 4 | MessageChannel absent | execution platform | watch script 35 threw ReferenceError: Can't find variable: MessageChannel. Not reached on the homepage (the bundle died at blocker 1 first). Source: 0 occurrences. | small - a bounded API pair; port delivery rides the existing task/owner model | browser defect |
+| 1 | requestAnimationFrame absent (script-visible) | execution platform | homepage script 27 (base-js, the main app bundle) threw ReferenceError: Can't find variable: requestAnimationFrame; bundle execution aborted; ytd-app never upgraded, skeleton never replaced. Source search at f9aaef6: 0 occurrences. Re-confirmed on the audit fixture the same day (#at-raf only-in-Chrome). | small - one API, but its driving semantics (callback cadence vs layout/paint, headless driving) are the bounded phase-4 frame-loop design question | browser defect - FIXED in phase 8 (see the phase-8 tranche record) |
+| 2 | NodeFilter absent; createTreeWalker absent | DOM bindings | homepage + watch script 7 (webcomponents-sd.js, the ShadyDOM polyfill bundle) threw ReferenceError: Can't find variable: NodeFilter, aborting that bundle. Source: 0 occurrences of either name. Whether the dead polyfill matters once blocker 1 is fixed is unverifiable until then (NCT has native shadow roots; the app may take the native path). | small - a constants interface + TreeWalker are bounded, fully specified DOM surface | browser defect - FIXED in phase 8 (see the phase-8 tranche record) |
+| 3 | performance.timing absent (performance exists; .timing is undefined) | execution platform (Performance API) | homepage + watch script 6 (ytcsi timing bootstrap) threw TypeError: undefined is not an object (evaluating 'w.performance.timing.responseStart'). Aborts the timing bootstrap only; not on the construction path. Source: 0 occurrences. | no-design-implication - a data object with the standard fields | browser defect - FIXED in phase 8 (see the phase-8 tranche record) |
+| 4 | MessageChannel absent | execution platform | watch script 35 threw ReferenceError: Can't find variable: MessageChannel. Not reached on the homepage (the bundle died at blocker 1 first). Source: 0 occurrences. | small - a bounded API pair; port delivery rides the existing task/owner model | browser defect - FIXED in phase 8 (see the phase-8 tranche record) |
 | 5 | Slot distribution absent (assignedNodes 0 source hits; :host/adoptedStyleSheets breadth unbuilt) | custom elements / shadow DOM | phase-5 fixture re-measurement at f9aaef6 (shadow.html): hosts now boxed on both sides and host-closed height matches; host-open is 18px short, and the two slottable light children (light-named, light-default) are ONLY-IN-CHROME - NCT gives them no boxes at all. On the real page this cluster is next in line behind blockers 1-4: it was not exercised because definitions never ran. | cluster-opening - slot assignment, :host/slotted cascade and shadow-tree sizing are one design (phase-7 consultation topic) | browser defect |
-| 6 | WOFF2 webfont decode fails | networking / resources -> fonts | homepage: EVERY @font-face fetch failed "the font data did not decode" - Roboto and YouTube Sans, 135 failure lines across collection passes. Fonts never become usable; all YouTube text would measure/paint in fallback faces. Not on the construction path. | small - the decode path for one format (brotli is already in the tree for other consumers) | browser defect |
-| 7 | Watch-page layout crash: ArgumentException "Available width must be finite and nonnegative (Parameter 'available')" | layout engine robustness | watch attempt produced NO dumps: the compare driver caught the exception and wrote a correct failure report (verdict incomplete, exit 2) - the tooling behaved as designed; the engine/capture path did not. Blocks watch measurement independently of blockers 1-6. Needs reduction to a fixture. | no-design-implication - a guard/reduction task | browser defect |
-| 8 | @container queries not evaluated; @supports blocks skipped wholesale | styling breadth | style diagnostics on both pages: @container at-rules skipped (min/max-width forms incl. YouTube's component breakpoints), @supports skipped (incl. -webkit-line-clamp feature queries), @keyframes skipped. Will distort component layout once construction unblocks; not on the construction path. | small - bounded features; container size queries carry layout-invalidation implications to design once | browser defect |
+| 6 | WOFF2 webfont decode fails | networking / resources -> fonts | homepage: EVERY @font-face fetch failed "the font data did not decode" - Roboto and YouTube Sans, 135 failure lines across collection passes. Fonts never become usable; all YouTube text would measure/paint in fallback faces. Not on the construction path. | small - the decode path for one format (brotli is already in the tree for other consumers) | browser defect - FIXED in phase 8 item 5 (see the phase-8 item-5 record) |
+| 7 | Watch-page layout crash: ArgumentException "Available width must be finite and nonnegative (Parameter 'available')" | layout engine robustness | watch attempt produced NO dumps: the compare driver caught the exception and wrote a correct failure report (verdict incomplete, exit 2) - the tooling behaved as designed; the engine/capture path did not. Blocks watch measurement independently of blockers 1-6. Reduced and FIXED in phase 8 items 6-7 (see the tranche record at the end of this file): the value was external script input - the player script writes width: NaNpx inline styles from its own measurements - and the engine's length parser accepted the .NET NaN/Infinity spellings the CSS number grammar does not have. | no-design-implication - a guard/reduction task | browser defect - FIXED in phase 8 (see the items 6-7 tranche record) |
+| 8 | @container queries not evaluated; @supports blocks skipped wholesale | styling breadth | style diagnostics on both pages: @container at-rules skipped (min/max-width forms incl. YouTube's component breakpoints), @supports skipped (incl. -webkit-line-clamp feature queries), @keyframes skipped. Will distort component layout once construction unblocks; not on the construction path. | small - bounded features; container size queries carry layout-invalidation implications to design once | browser defect - @supports half FIXED in phase 8 items 6-7 (see the tranche record); @container half OPEN (still skipped as not evaluated, degradation pinned by Checks section 128) |
 
 REFUTED as first blockers (checked, not assumed):
 - Workers: NO worker error anywhere in either page's trace
@@ -164,7 +170,7 @@ an empty cell means not yet observed, not "works".
 | Cascade + inheritance | every page | present | | document construction | engine cascade | CSS Cascade | Tier 1/2 | Checks, ParityChecks | recorded residuals (see task lists) |
 | CSS custom properties (var()) | YouTube's theming is var()-driven | present (Tier 3 era) | | cascade | engine cascade | CSS Variables | Tier 3 | Checks | breadth unverified against YouTube's sheets |
 | Scoped styles (shadow) | per-component styles | partial (slice B) | | shadow DOM | engine cascade scopes | CSS Scoping | Tier 3 slice B | Checks | :host/slotted breadth unverified |
-| Container queries (@container) + @supports evaluation | YouTube's component CSS is container-query driven | absent (@container skipped as not evaluated; @supports blocks skipped wholesale) | phase 5 (2026-12-04): style diagnostics on both YouTube pages - every @container at-rule skipped, @supports skipped incl. -webkit-line-clamp queries (blocker 8) | cascade, layout | engine cascade | CSS Conditional / Containment | Tier 3 waves | YouTube diagnostics (phase 5) | size queries carry layout-invalidation implications |
+| Container queries (@container) + @supports evaluation | YouTube's component CSS is container-query driven | PARTIAL (phase 8 items 6-7): @supports evaluated at parse time against the engine's implementation registry (CssSupports) and recorded on each rule; @container still absent (skipped as not evaluated, degradation pinned by Checks section 128) | phase 5 (2026-12-04): style diagnostics on both YouTube pages - every @container at-rule skipped, @supports skipped incl. -webkit-line-clamp queries (blocker 8) | cascade, layout | engine cascade | CSS Conditional / Containment | Tier 3 waves | YouTube diagnostics (phase 5) | size queries carry layout-invalidation implications |
 | Web fonts (@font-face, Font Loading) | YouTube uses Roboto via webfont | present (slice C: FontFace/document.fonts) | phase 5 (2026-12-04): EVERY @font-face on youtube.com failed to decode (WOFF2 - Roboto, YouTube Sans; blocker 6). Earlier: delayed font arrival races capture (a measurement-settle issue, fixed tooling-side) | networking, layout measurement | host font registry + engine measurement | CSS Font Loading | Tier 3 slice C | audit fixtures fonts.html / fonts-slow.html | font-metric drift vs Chrome on some faces (Times standing difference) |
 
 ### Layout
@@ -249,3 +255,466 @@ an empty cell means not yet observed, not "works".
 |---|---|---|---|---|---|---|---|---|---|
 | Same-origin model, site isolation boundaries | every cross-origin interaction | partial (no process isolation) | | browsing contexts | one process; policy gates at the transport | HTML Standard, SOP | — | security inventory 2026-12-02 | cross-origin muted-error handling unimplemented (pre-Release assessment); frame diagnostics must never weaken the page-visible model |
 | CSP/HSTS | server-driven policy | absent | | networking | — | CSP, HSTS | — | — | recorded in the security inventory |
+
+## Phase 8 - DOM-bindings cluster (2026-12-04, worktree C:\dev\nct-yt1, browser fd02d26 base, NO commit)
+
+Blockers 1-4 implemented, fixture-first (Checks written first;
+the first build failed on the new surface - CS1061
+PulseAnimationFrame - and the first full runs failed in turn on
+a walker REJECT-subtree bug, a check-ordering bug and a
+structured-clone premise bug, each fixed before the gates
+passed). New Checks sections: 122 (requestAnimationFrame, 12
+checks), 123 (NodeFilter / TreeWalker / NodeIterator, 14),
+124 (performance.timing, 7), 125 (MessageChannel / MessagePort,
+11) - 44 new checks, no existing assertion changed.
+
+1. requestAnimationFrame / cancelAnimationFrame (blocker 1):
+   callbacks are page tasks posted to the JsTaskScheduler (they
+   run on the execution owner, never synchronously). The frame
+   clock is the view's existing animation clock - the injectable
+   TimeProvider behind PageAnimationState sampling, exposed to
+   the bindings as IAnimationBridge.NowMilliseconds - and the
+   frame pulse is the view's presentation path: the layout pass
+   fires the context's pending frame callback after animation
+   sampling (BrowserPageView.PulseFrameCallback), and
+   IAnimationBridge.RequestFrame is the one-shot registration.
+   No second timer was added; engine-only contexts without a
+   host bridge fall back to a 16 ms scheduler timer (the
+   existing timer machinery). Timestamps are the animation
+   clock's now, shared by one frame's callbacks; registration
+   during a frame defers to the next frame; cancel of an
+   unknown/spent id is a no-op; a retired document's callbacks
+   are dropped by the disposed-bindings guard. Headless driving
+   hook (recorded, minimal): BrowserPageView.PulseAnimationFrame()
+   (internal) fires one pulse for the current page; checks drive
+   it after advancing a ManualClock, so timestamps are exact
+   (50 ms, then 80 ms in section 122).
+2. NodeFilter + createTreeWalker + createNodeIterator
+   (blocker 2): implemented in script over the live node
+   surface (the structuredClone/geometry pattern), so traversal
+   re-reads live accessors and observes DOM mutation as it
+   happens (proven in section 123: an appended node is visited,
+   a removed node is skipped). Standards constants on NodeFilter
+   and on the walker/iterator objects; whatToShow masking;
+   filter as a function or an {acceptNode} object; the walker's
+   FILTER_REJECT prunes the subtree while the iterator's only
+   skips the node. NodeIterator IS included (it fell out of the
+   same traversal helpers). Recorded deviations: attribute /
+   entity / notation nodes never occur in this DOM, so those
+   SHOW_* bits are inert; TreeWalker.nextSibling does not climb
+   to the parent's sibling when a sibling scan exhausts (the
+   core navigation - nextNode / previousNode / parentNode /
+   firstChild / lastChild - follows the spec algorithm).
+3. performance.timing (blocker 3): a live PerformanceTiming
+   object whose fields read the navigation bridge's snapshot
+   of the view's REAL stage milestones - navigationStart =
+   PageContext creation epoch (= performance.timeOrigin, which
+   the bindings now adopt from the snapshot), fetchStart =
+   fetch stage start, responseEnd = fetch stage end,
+   domLoading = parse start, domInteractive = parse end,
+   domContentLoadedEventStart = domInteractive,
+   domContentLoadedEventEnd = domComplete, domComplete =
+   loadEventStart = loadEventEnd = scripts stage end. Fields
+   the pipeline does not produce read 0, recorded here as the
+   standing truth: redirectStart/End, unloadEventStart/End,
+   domainLookupStart/End, connectStart/End,
+   secureConnectionStart, requestStart, responseStart.
+   performance.timeOrigin pre-existed (section 83) and now
+   equals navigationStart exactly.
+4. MessageChannel / MessagePort (blocker 4): entangled pairs
+   in script over ONE new host primitive, __nctPostTask, which
+   posts a page task (owner task) invoking a function - so port
+   delivery is never synchronous and a retired document's
+   queued deliveries are dropped by the disposed guard.
+   postMessage clones through the realm's structuredClone:
+   cycles clone with identity preserved, uncloneables (a
+   function) throw DataCloneError. (Note: window.postMessage
+   itself still uses its legacy JSON path at DomBindings'
+   PostMessage; the ports use structuredClone, the stronger of
+   the two existing paths.) onmessage assignment implicitly
+   starts the port; addEventListener does not; messages posted
+   before start() queue on the receiving port and flush in
+   order; close() drops the queue and delivers nothing
+   further. Recorded limitations: message events are plain
+   objects (type/data/origin/source/ports), not MessageEvent
+   instances; transfer lists are ignored; ports are
+   same-realm only.
+
+Gates (worktree C:\dev\nct-yt1, build exit 0 recorded before
+each run; Checks exe
+src\Nct.Browser.Checks\bin\Debug\net10.0\Nct.Browser.Checks.exe
+SHA-256 69AEC097...DC2AC6 - the apphost, identical across
+builds; JavaScriptCore.dll SHA-256 55FE02DF...84CF41, the
+custom build):
+- Production defaults: 1862 ok / 0 failed, exit 0
+  (baseline 1818 + 44 new).
+- All-opt-out (NCT_OWNER_PUMP=0, NCT_SNAPSHOT_PAINT=0,
+  NCT_OWNER_INPUT=0): 1860 ok / 0 failed, exit 0
+  (baseline 1816 + 44 new).
+- ParityChecks: exit 0.
+- BASELINE DISCREPANCY (pre-existing, not phase 8): with
+  NCT_FRAG_INDEX=0 also set, the suite dies at section 121
+  ("the equivalence page commits an effects plan and a band
+  index") on the PRISTINE fd02d26 tree as well as on the
+  phase-8 tree - identical failure, identical 1627 ok before
+  it. Cause: BrowserPageView only builds the committed
+  fragment index when FragmentIndexEnabled (line ~4204), so
+  the section-121 assertion cannot hold with the index opted
+  out. The recorded 1816/0 all-opt-out baseline therefore
+  does not reproduce at fd02d26 with all four opt-outs set;
+  the three-opt-out run above is the strongest opt-out gate
+  the current tree supports. Sections 122-125 sit after 121
+  in the file, so they have no four-opt-out run; they pass
+  in production defaults and in the three-opt-out regime.
+
+## Phase 8 - item 5: WOFF2 webfont decoding (2026-12-04, worktree C:\dev\nct-yt1, browser fd02d26 base + the uncommitted bindings cluster, NO commit)
+
+Blocker 6 fixed. Mechanism confirmed firsthand before any code:
+SKTypeface.FromData returns null for every real WOFF2 file tried
+(Roboto subsets from fonts.gstatic.com, Ahem, Inter var) - this
+Skia build has no WOFF2 decoder - and, found along the way, for
+every real WOFF1 file too (Ahem, LiebeTest, LinLibertine from the
+WebKit test tree all null), despite the @font-face path's old
+comment claiming woff was handled. Both decode sites now route
+through one entry point, WebFontDecode.TypefaceFromBytes
+(src/Nct.Browser.Rendering/Woff2Decoder.cs), which converts by
+SIGNATURE ('wOF2' / 'wOFF', so a mislabelled source still
+decodes) and hands Skia the reconstructed sfnt:
+
+- Woff2Decoder: full WOFF2 (W3C) reconstruction - 48-byte
+  header, table directory (known-tag table, UIntBase128,
+  transform determination: glyf/loca transformed iff version 0,
+  other tables iff version != 0), the single Brotli stream
+  decompressed with System.IO.Compression.BrotliStream (the
+  .NET runtime's brotli, already available to net10.0 - no new
+  dependency), glyf/loca reconstruction (substream split, bbox
+  bitmap with word-aligned length, triplet decoding per spec
+  5.2, simple glyphs with computed-or-stream bbox, composite
+  glyphs with mandatory stream bbox, overlap-simple bitmap,
+  per-glyph instruction streams, loca rebuilt from 4-aligned
+  glyph offsets), and the hmtx version-1 transform (LSB arrays
+  rebuilt from glyph xMin values). All other tables must carry
+  their null transform and are copied verbatim (so CFF-flavoured
+  'OTTO' fonts work through the same path). Sfnt assembly is
+  shared with the WOFF1 converter: tag-sorted directory,
+  searchRange/entrySelector/rangeShift, per-table checksums
+  with head's checkSumAdjustment zeroed, and the final
+  checkSumAdjustment (0xB1B0AFBA minus the whole-font sum).
+- Woff1Decoder (the sibling defect, fixed in the same pass
+  because section 126(c) was specified against a WOFF1 path
+  that turned out never to have worked): 44-byte header,
+  20-byte directory entries, per-table zlib (ZLibStream) or
+  verbatim storage, same sfnt assembly.
+- Call sites: BrowserPageView's @font-face collection (sources
+  now tried in DECLARATION order - the woff2-last reordering
+  and its stale comment are gone) and PageFontBridge.
+  RegisterBytes (the Font Loading API path).
+
+Fixture-first evidence (real files, decoded on the rig before
+the Checks were written): Roboto latin WOFF2 (43,136 bytes,
+fonts.gstatic.com) reconstructs to an sfnt whose measurements
+match the same family's TTF EXACTLY on every probe (QQQ
+33.023, Hello World 82.430, 1234567890 89.922, eeee 33.938 at
+16px; glyph ids H=44 Q=53 space=4 identical); Ahem WOFF2
+measures exactly 1em per glyph (XX at 16px = 32.000); Inter
+var, GenR102 (Gentium, 1,699 glyphs, 127,850 instruction bytes)
+and Noto Sans Mongolian all decode and are accepted by Skia.
+A sweep of all 299 WOFF2 files in the WPT css/WOFF2 support
+directory: 274 decode to a Skia-accepted typeface, 0 invalid
+files are accepted, and every rejection is a must-reject
+conformance case (fontTools agrees on all but two, below), a
+TTC, or a self-contradictory stream. Two implementation bugs
+were caught by these fixtures, not by inspection: the
+255UInt16 biases for codes 254/255 are +506/+253 (not
++253/+506 - proven byte-for-byte against GenR102's instruction
+lengths), and reconstructed-table lengths legitimately differ
+from origLength (glyf output is 4-aligned), so only the loca
+length is validated, as in the reference decoder.
+
+New Checks section 126 (14 checks, fixtures committed under
+src/Nct.Browser.Checks/Fonts: ahem.woff2 2,188 B, ahem.woff
+2,972 B, ahem.ttf 12,480 B, roboto-latin.woff2 43,136 B,
+roboto-400.ttf 123,720 B; the csproj copies Fonts/** to the
+output): the CSS @font-face path with WOFF2-ONLY sources
+(Ahem pair converges at exactly 32; Roboto pair identical at
+33.0234375), document.fonts statuses (including a source whose
+format() label lies - signature detection), check(), no
+diagnostics on the happy path, the truncated-WOFF2 face
+producing the honest "did not decode" diagnostic and status
+error, and the Font Loading API path (WOFF2 / WOFF1 / TTF
+ArrayBuffer faces load; truncated and garbage bytes settle at
+status error, never a crash or a hang).
+
+Gates (worktree C:\dev\nct-yt1, build exit 0 recorded before
+each run; Checks apphost exe SHA-256 69AEC097...DC2AC6 -
+identical across builds, as recorded for the bindings cluster;
+Nct.Browser.Checks.dll SHA-256 E98B34A1...A2A; JavaScriptCore.dll
+SHA-256 55FE02DF...84CF41, the custom build):
+- Production defaults: 1876 ok / 0 failed, exit 0
+  (baseline 1862 + 14 new).
+- Three-opt-out (NCT_OWNER_PUMP=0, NCT_SNAPSHOT_PAINT=0,
+  NCT_OWNER_INPUT=0): 1874 ok / 0 failed, exit 0
+  (baseline 1860 + 14 new).
+- ParityChecks: build exit 0, run exit 0.
+
+Recorded limitations (each fails CLEAN - the honest "did not
+decode" path - never a partial or corrupt font):
+- TTC-flavoured WOFF2 ('ttcf') is not converted: collections
+  are rejected outright (the WPT available-002 font is one).
+  Web @font-face traffic does not serve collections; supporting
+  them means the per-font table-index directory work, not done
+  here.
+- glyf/loca transform versions other than 0, hmtx transform
+  versions other than 1, and ANY transform on any other table
+  are rejected (no such transforms are defined by the spec for
+  other tables today).
+- An hmtx version-1 stream whose flags byte claims LSB arrays
+  that are not in the stream (WPT tabledata-transform-hmtx-004)
+  is rejected as self-contradictory; fontTools tolerates that
+  one file by ignoring its flags.
+- Two deliberate leniencies versus the reference C++ decoder,
+  both following fontTools and the WPT files themselves: an
+  empty glyph with its bbox bit set has the 8 bbox bytes
+  consumed and cleared (mustClearEmptyBBox) instead of
+  rejecting the font, and the hmtx flags byte's reserved bits
+  2-7 are ignored (transform-hmtx-003/004 set them, 0xFF
+  included) since bits 0-1 fully determine the reconstruction.
+- Metadata and private-data blocks are ignored, as before.
+
+## Phase 8 - items 6-7: watch-page layout crash + @supports (2026-12-04, worktree C:\dev\nct-yt1, browser fd02d26 base + the uncommitted bindings cluster and WOFF2 converter, NO commit)
+
+### Item 6 - blocker 7 FIXED (watch-page layout crash)
+
+Reproduction (phase-5 tooling, UA pinned, 1280x800, --settle stable):
+the attempt re-ran and produced the identical verdict (incomplete,
+exit 2, same message). The compare driver records only the message,
+so the full stack was captured with a harness probe driving the same
+BrowserPageView pipeline (NavigateAsync + Relayout(1280, 800)):
+
+  ArgumentException at IntrinsicWidths.FitContent (IntrinsicSizing.cs:14)
+  <- DocumentLayout LayoutBoxCore shrink-to-fit (DocumentLayout.cs:1264)
+  <- ResolvePositionedCore (the positioned descendant's containing
+     block is its positioned ancestor's padding box)
+  <- plain block ancestors up to the root.
+
+Root-cause chain (measured, not inferred): temporary engine
+diagnostics named the first box whose content width went non-finite:
+a block at a FINITE 806px containing block whose computed width was
+the literal string "NaNpx" and whose margins were NaN. On the live
+page that box is div#player-api, whose inline style - written by
+YouTube's player script from measurements it takes - is
+"style=\"width: NaNpx; height: NaNpx\"" (the <video> element likewise
+carries "top: NaNpx"; in NCT the measurement the script consumes is
+NaN, where Chrome's CSSOM would in any case drop the invalid
+declaration). The value therefore ARRIVES FROM EXTERNAL INPUT
+(script-written inline styles), and the defect is at the value
+boundary: CssLength.Parse used double.TryParse, which accepts the
+.NET spellings "NaN"/"Infinity" (and overflow literals such as
+1e999, which parse to +Infinity) that the CSS number grammar does
+not have. Length() returned NaN instead of null; the NaN width
+poisoned the subtree (a width:100% child resolved NaN, the
+position:relative wrapper's padding box became NaN) until a
+positioned descendant's shrink-to-fit called FitContent(NaN) and
+threw. The homepage does not crash because the served skeleton
+carries no such script-written NaN style.
+
+Reduction fixture (in Checks section 127): an 800px container, a
+child with width/height/margin-left: NaNpx, a width:100% grandchild,
+a position:relative wrapper and a position:absolute descendant -
+throws the identical ArgumentException at the identical site before
+the fix.
+
+Fix (engine, CssValues.cs - the single boundary every length value
+enters layout through, for inline styles, author sheets and hints
+alike; NOT a catch at the throw site and NOT a blanket try/catch):
+- CssLength.Parse rejects non-finite parsed numbers (NaN/Infinity
+  spellings and overflow literals) as invalid lengths, so the
+  declaration is dropped per CSS error handling and the property
+  behaves as unset.
+- CssCalc.Parse's bare-number fallback and CssCalc's number scanner
+  reject non-finite numbers the same way.
+- CssLength.Resolve and CssCalc.ResolveLength report a non-finite
+  RESULT (overflow against a finite base, a percentage of a
+  non-finite base) as unresolvable (null), which every call site
+  already treats as "property unset" - the CSS Values 4
+  invalid-at-computed-value-time outcome.
+FitContent keeps its contract; after the fix no page content can
+carry a non-finite length into layout. Post-fix, the fixture's
+NaN box takes its auto width (fills its 800px containing block,
+NaN margin dropped to 0) and the positioned descendant shrink-wraps
+to a finite fit-content width; the real watch page completes
+NavigateAsync + Relayout(1280, 800) in the probe (45 fragments -
+the skeleton state blockers 1-5 still produce; layout itself no
+longer throws). The stale phase-5 app exe was NOT rebuilt for this
+verification; the probe drives the identical PageContext /
+BrowserPageView pipeline from current source.
+
+### Item 7 - blocker 8, @supports half FIXED (@container half OPEN)
+
+@supports blocks previously fell into the generic skipped-at-rule
+path and their rules never entered the cascade. Now
+CssStylesheetParser parses them into supports-conditioned rules:
+CssSupports.Evaluate runs ONCE at parse time (support truth is
+static per build), the condition text + verdict are recorded on
+each rule (CssRule.Supports, a new optional field mirroring Media),
+an unsatisfied condition leaves a sheet diagnostic, and the cascade
+applies a rule only when its recorded verdict is satisfied. Nested
+@supports AND-combines (CssSupportsCondition.And) exactly the way
+nested @media does, and @supports/@media cross-nesting composes
+because both conditions thread through ParseRuleList independently.
+
+Grammar: (property: value) declarations, not/and/or combinators
+(one combinator per level, per the grammar - a mixed and/or level
+is invalid and answers false), parenthesised groups, selector(...)
+terms answered by BrowserSelector.Parse itself, and
+font-format()/font-tech() terms, which answer FALSE with a
+diagnostic - the recorded choice: this engine's font stack cannot
+answer format/tech queries (the browser layer negotiates formats
+by signature sniffing, not as a queryable capability).
+
+Truth source: the brief assumed the declaration parser drops
+unsupported properties somewhere and that table would be the
+registry. It does not - the cascade carries every parsed
+declaration through, and support knowledge lives in the consumers.
+CssSupports.KnownProperties therefore makes that consumer knowledge
+explicit in one place: the census of properties read via
+ComputedStyle.Get / Length across the engine and the rendering
+layer, plus the shorthand/longhand forms shorthand expansion feeds
+them. Value forms are checked against the same consumers: display
+against box generation's implemented keyword set (flow-root answers
+false), position against the implemented set (sticky answers
+false - it is parsed but never positioned), length properties
+against the engine's own CssCalc parser (so NaNpx answers false,
+tying into item 6), colors against CssColor. Unknown and
+vendor-prefixed properties answer false (-webkit-line-clamp,
+which YouTube's CSS queries, included); custom properties answer
+true (any value is a valid custom-property value); a var() value
+answers true for a known property (substitution is a
+computed-value-time question).
+
+@container: verified unchanged - blocks still degrade through the
+generic skipped-at-rule path with the identical diagnostic
+("at-rule skipped (not evaluated): @container ..."), produce no
+rules and do not disturb following rules; Checks section 128 pins
+this. The container half of blocker 8 stays OPEN.
+
+Checks (inserted after section 126): section 127 covers item 6
+(7 checks: the reduction fixture lays out, the NaN box's auto
+width, the positioned descendant's finite fit-content width, the
+1e999px overflow spelling, parser-level rejections, non-finite-base
+resolution) and section 128 covers item 7 (15 checks: supported /
+unsupported-value / unknown property application, the
+-webkit-line-clamp query, not/and/or, selector(...), nested
+@supports, @supports<->@media composition both directions, the
+recorded condition on the rule, the unsatisfied diagnostic, and
+the @container degradation pin).
+
+Gates (worktree C:\dev\nct-yt1, Checks build exit 0 recorded
+before the runs; Checks exe SHA-256 69AEC097...DC2AC6;
+JavaScriptCore.dll SHA-256 55FE02DF...84CF41, the custom build):
+- Production defaults: 1898 ok / 0 failed, exit 0
+  (baseline 1876 + 22 new).
+- Three-opt-out (NCT_OWNER_PUMP=0, NCT_SNAPSHOT_PAINT=0,
+  NCT_OWNER_INPUT=0): 1896 ok / 0 failed, exit 0
+  (baseline 1874 + 22 new).
+- ParityChecks (the engine submodule's own suite): build exit 0,
+  run exit 0.
+
+## Phase 8 - close-out: phase-5 homepage re-attempt (2026-12-04, worktree C:\dev\nct-yt1, browser fd02d26 base + ALL phase-8 changes uncommitted, NO commit)
+
+Re-run of the phase-5 homepage attempt (identical method:
+yt-attempt tooling, UA pinned identically on both engines to
+the desktop Chrome 158 UA, viewport 1280x800, DSF 1,
+--settle stable 60 s, anonymous fresh profile; plus the
+--dom census run). Run outputs: C:\dev\yt-attempts\home8-stable\
+and home8-dom\ on the rig.
+
+Build identity (fresh, this tree): Release app build exit 0
+immediately before the attempt; app exe
+C:\dev\nct-yt1\src\Nct.Browser.App\bin\Release\net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe
+SHA-256 2572621A...99057E (built 2026-12-04 06:43 local,
+assemblies rebuilt from current source; the attempt tooling
+references exactly this exe path); JavaScriptCore.dll
+SHA-256 55FE02DF...84CF41 (the custom build, unchanged from
+phase 5). The home8-dom report.json build stamp confirms it:
+browser fd02d26, engine 70b61f4, Release, dirty=true,
+builtUtc 2026-12-04T12:42:49Z.
+
+Served state: final URL https://www.youtube.com/, title
+"YouTube" on both engines, NO consent wall, NO bot block -
+the same served state class as phase 5. NCT document size
+954,402 bytes (HTTP 200) vs phase 5's 960,201: a different
+serving of the same desktop app document (normal YouTube
+variance), not a different page state; comparisons below are
+made with that variance in view.
+
+Execution - the phase-5 blockers 1-3 are GONE, and the chain
+advanced exactly one link on each affected bundle:
+- 40 scripts fetched and evaluated (as phase 5); exactly
+  TWO threw (phase 5: three).
+- Script 6 (ytcsi): NO error - performance.timing (blocker 3)
+  no longer throws.
+- Script 7 (webcomponents-sd.js, ShadyDOM polyfill): the
+  NodeFilter ReferenceError (blocker 2) is gone; the bundle
+  now runs further and throws TypeError: undefined is not an
+  object (evaluating 'document.implementation.createHTMLDocument')
+  - document.implementation / DOMImplementation.createHTMLDocument
+  is absent (0 source hits). As in phase 5, whether the dead
+  polyfill matters is unverifiable while the construction
+  bundle also dies (NCT has native shadow roots).
+- Script 27 (base.js, the main app bundle): the
+  requestAnimationFrame ReferenceError (blocker 1) is gone;
+  the bundle now executes past its rAF use and throws
+  ReferenceError: Can't find variable: HTMLTemplateElement.
+  Bundle execution aborted there; construction never started.
+
+Construction / DOM outcome - UNCHANGED state, new cause:
+- ytd-app present with only its served light children
+  (ytd-masthead + skip links); ytd-app NEVER UPGRADED; no
+  ytd-page-manager / ytd-browse / ytd-rich-grid-renderer
+  created; the static #home-page-skeleton was never replaced
+  (179 skeleton-class elements, identical to phase 5).
+- DOM census (--dom run): 417 elements / 471 nodes (phase 5:
+  419 / 473 - the delta tracks the served-document variance
+  above, incl. 39 vs 40 script nodes in the census dump; the
+  compare run itself ran 40 scripts).
+- Boxed / correspondence (compare run): NCT 205 boxed
+  (phase 5: 205), Chrome 200 boxed (phase 5: 201), matched 1
+  (phase 5: 1) - the one matched pair is now ytd-masthead
+  (id:masthead) at identical geometry on both engines
+  (1280x56 at 0,0, IoU 1.0); only-in-NCT 204, only-in-Chrome
+  199 (phase 5: 204 / 200 by the same accounting). Verdict
+  INCOMPARABLE (exit 2), both sides settled - the captures
+  are still different page states (skeleton vs constructed
+  app), not a layout mismatch. Document height 12,234,
+  identical to phase 5.
+
+Fonts - blocker 6 FIXED on the real page: 135 @font-face
+registrations succeeded (Roboto 36, YouTube Sans 99) and ZERO
+"did not decode" failures (phase 5: 135 failures, 0 usable).
+The exact 135 lines that failed in phase 5 now register.
+
+NEW FIRST BLOCKER (construction path): HTMLTemplateElement
+absent - script 27 (base.js) ReferenceError: Can't find
+variable: HTMLTemplateElement; 0 source hits for
+HTMLTemplateElement, createHTMLDocument or DOMImplementation
+in the browser bindings. NOT slot distribution: blocker 5's
+cluster is still next-but-one - it remains unexercised on the
+real page because definitions still never run (the template
+element global is on the construction path before any
+definition/upgrade can happen). The script-7
+createHTMLDocument failure is the polyfill bundle's new stop,
+recorded alongside; which of the two a fix pass takes first
+is a consultation question, NOT decided here. No fix was
+attempted in this close-out (consultation-gated).
+
+Phase 8 tranche status: COMPLETE as a tranche - blockers
+1, 2, 3, 4 (bindings cluster, sections 122-125), 6 (WOFF2/
+WOFF1, section 126) and 7 + the @supports half of 8
+(sections 127-128) are fixed and now verified on the real
+page where the page reaches them; Checks 1898 ok / 0 failed
+at production defaults. Remaining open from the phase-5
+chain: blocker 5 (slot distribution / shadow-DOM cluster,
+consultation-gated), the @container half of blocker 8, and
+the NEW blockers recorded above (HTMLTemplateElement;
+DOMImplementation.createHTMLDocument).

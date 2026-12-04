@@ -638,3 +638,33 @@ at a different size and add no information.
 - Frames: the NCT dump's frames[] is empty although the
   served document contains a body-level iframe element -
   recorded; frame capture is phase-2 scope regardless.
+
+## Phase 8 - homepage re-attempt (2026-12-04) - phase-5 baseline follow-up
+
+Re-run of the phase-5 homepage attempt above on the fixed
+tree (browser fd02d26 + all phase-8 changes uncommitted;
+Release app exe SHA-256 2572621A...99057E, freshly built;
+JavaScriptCore.dll 55FE02DF...84CF41; identical settings -
+UA pinned on both engines, 1280x800, DSF 1, --settle stable).
+Run outputs: C:\dev\yt-attempts\home8-stable\ + home8-dom\.
+Full record: tasks-lists/youtube-capability-programme.md,
+phase-8 close-out section.
+
+- Served: same state class (final URL https://www.youtube.com/,
+  title "YouTube", no consent/bot); NCT document 954,402
+  bytes vs the baseline's 960,201 (serving variance).
+- Verdict INCOMPARABLE (exit 2), as baseline: NCT 205 boxed,
+  Chrome 200 boxed, matched 1 (ytd-masthead, identical
+  1280x56 geometry), only-in-NCT 204 / only-in-Chrome 199;
+  NCT DOM 417 elements, skeleton (179 skeleton-class
+  elements) never replaced, ytd-app never upgraded.
+- BUT the cause moved: scripts threw 2 (baseline 3) -
+  performance.timing, NodeFilter and requestAnimationFrame
+  are all gone; script 27 (base.js) now dies on
+  ReferenceError: Can't find variable: HTMLTemplateElement
+  and script 7 (polyfill) on
+  document.implementation.createHTMLDocument. Fonts: 135
+  @font-face registrations, 0 decode failures (baseline:
+  135 failures). New first blocker = HTMLTemplateElement,
+  NOT slot distribution (still unexercised). No fix
+  attempted - consultation-gated.
