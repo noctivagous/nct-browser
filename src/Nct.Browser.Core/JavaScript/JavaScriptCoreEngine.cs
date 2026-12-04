@@ -58,6 +58,21 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     {
         if (moduleTrace) BrowserDebugLog.Log("module", $"+{moduleClock.ElapsedMilliseconds}ms {message}");
     }
+    // Realm construction (Option E) is a hard capability: the
+    // custom build's NCTJSCCreateRealmContext is the only
+    // construction the realm architecture may use, and its absence
+    // (a stock or stale/partial binary) fails loudly in the engine
+    // constructor rather than falling back to a construction whose
+    // global chain has no Window position.
+    private static readonly Lazy<bool> realmConstructionAvailable = new(() =>
+        IsAvailable
+        && NativeLibrary.TryLoad(Lib, typeof(JavaScriptCoreEngine).Assembly, null, out var realmHandle)
+        && NativeLibrary.TryGetExport(realmHandle, "NCTJSCCreateRealmContext", out _));
+
+    /// <summary>True when the loaded JavaScriptCore exports the
+    /// Option E realm construction entry point.</summary>
+    public static bool RealmConstructionAvailable => realmConstructionAvailable.Value;
+
     private static readonly Lazy<bool> modulesAvailable = new(InitModuleSupport);
     private static bool moduleAliasesAvailable;
 
@@ -263,6 +278,30 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private readonly JsTaskScheduler scheduler = new();
     private IntPtr group;
     private IntPtr context;
+    private static int engineInstanceSeq;
+    internal readonly int EngineInstanceId = System.Threading.Interlocked.Increment(ref engineInstanceSeq);
+    private void TraceMtE(string message)
+    {
+        if (Environment.GetEnvironmentVariable("NCT_MICROTASK_TRACE") == "1")
+            BrowserDebugLog.Log("mttrace", $"e#{EngineInstanceId} ctx=0x{context:X} {message}");
+    }
+    private IntPtr realmGlobalThis;
+    private IntPtr realmWindowPrototype;
+    private IntPtr realmEventTargetPrototype;
+
+    /// <summary>The final globalThis proxy returned by the realm
+    /// construction (NCTJSCCreateRealmContext): the object the
+    /// context's global receiver resolves through.</summary>
+    internal IntPtr RealmGlobalThis => realmGlobalThis;
+
+    /// <summary>The construction-returned Window.prototype: the
+    /// global's own prototype in this realm's chain.</summary>
+    internal IntPtr RealmWindowPrototype => realmWindowPrototype;
+
+    /// <summary>The construction-returned EventTarget.prototype:
+    /// the authoritative EventTarget prototype object for this
+    /// realm, the same object the window chain reaches.</summary>
+    internal IntPtr RealmEventTargetPrototype => realmEventTargetPrototype;
     private DomBindings? dom;
     private BrowserDocument? boundDocument;
     private bool disposed;
@@ -291,7 +330,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             if (dom is not null && ReferenceEquals(boundDocument, document)) return;
             dom?.Dispose();
             boundDocument = document;
-            dom = new DomBindings(context, document, scheduler, controls, layout, network, navigation, cookies, storage, sessionStorage, canvas, blobUrls, animations, fonts);
+            dom = new DomBindings(context, realmGlobalThis, realmWindowPrototype, realmEventTargetPrototype, document, scheduler, controls, layout, network, navigation, cookies, storage, sessionStorage, canvas, blobUrls, animations, fonts);
         }
     }
 
@@ -380,9 +419,25 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         if (!IsAvailable)
             throw new NotSupportedException("The JavaScriptCore native library is not present in this build. See src/Nct.Browser.Core/JavaScript/native/README.md.");
         group = JSContextGroupCreate();
-        context = JSGlobalContextCreateInGroup(group, IntPtr.Zero);
+        // Realm construction (Option E): the custom build's
+        // NCTJSCCreateRealmContext creates the realm with its chain
+        // already built -- global -> Window.prototype ->
+        // EventTarget.prototype -> Object.prototype, all in the new
+        // realm's VM, the global remaining a JSAPIGlobalObject with
+        // the full NCT method table -- and returns the final
+        // globalThis proxy plus the two prototype objects. The
+        // export is REQUIRED (see RealmConstructionAvailable): the
+        // stock JSGlobalContextCreateInGroup cannot produce this
+        // realm (its NULL-class form leaves the global's prototype
+        // as Object.prototype with no Window position; its
+        // custom-class form runs the global on the base method
+        // table and drops the NCT hooks), so there is no fallback.
+        if (!RealmConstructionAvailable)
+            throw new NotSupportedException("The loaded JavaScriptCore build lacks NCTJSCCreateRealmContext (stale or partial native binary); realm construction cannot proceed.");
+        context = NCTJSCCreateRealmContext(group, out realmGlobalThis, out realmWindowPrototype, out realmEventTargetPrototype);
         if (group == IntPtr.Zero || context == IntPtr.Zero)
             throw new InvalidOperationException("JavaScriptCore failed to create a script context.");
+        TraceMtE("context created");
         _ = ModulesAvailable; // registers the process-wide module fetch callback
         _ = UncaughtReportingAvailable; // registers the process-wide uncaught-exception callback
         _ = RejectionReportingAvailable; // registers the process-wide promise-rejection tracker callback (Workstream B: without this, the shim's tracker forward stays unregistered in any process that never evaluates the property — Checks section 95's availability assertion used to be the only evaluation, which is why bare-engine checks passed while real pages never saw a Handle forward)
@@ -903,7 +958,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
                     pending.TrySetResult("the page's script context was disposed");
                 moduleCompletions.Clear();
             }
-            if (context != IntPtr.Zero) JSGlobalContextRelease(context);
+            if (context != IntPtr.Zero) { TraceMtE("context releasing"); JSGlobalContextRelease(context); }
             if (group != IntPtr.Zero) JSContextGroupRelease(group);
             context = group = IntPtr.Zero;
         }
@@ -911,7 +966,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSContextGroupCreate();
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSContextGroupRelease(IntPtr group);
-    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSGlobalContextCreateInGroup(IntPtr group, IntPtr globalObjectClass);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr NCTJSCCreateRealmContext(IntPtr group, out IntPtr globalThis, out IntPtr windowPrototype, out IntPtr eventTargetPrototype);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSGlobalContextRelease(IntPtr ctx);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithUTF8CString([MarshalAs(UnmanagedType.LPUTF8Str)] string str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSStringRelease(IntPtr str);

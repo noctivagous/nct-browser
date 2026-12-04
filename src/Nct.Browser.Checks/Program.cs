@@ -9537,6 +9537,154 @@ else Console.WriteLine("115: skipped (no Lexbor/JSC)");
 
 CheckSwitchIsolation("after section 115");
 
+// ---- 135. Microtask generation lifetimes (YouTube parity
+// programme, reintegration stage 4): the regression set for the
+// private-data handle cross-talk that silently ate a live
+// generation's queueMicrotask callback. Mechanism (ledger, stage
+// 4): the VM delivered a duplicate finalize for one host-function
+// object; the shared OnFinalize freed the GCHandle in its private
+// data a second time, the freed slot reallocated to the next host
+// function created (AbortSignal.abort), and the page's later call
+// to the queueMicrotask object dispatched - by its recycled
+// private-data handle - to the wrong handler, which consumed the
+// callback as an abort reason and returned normally. The promise
+// job (intrinsic) ran alone: __o was [p]. The correction ties a
+// private-data handle's lifetime to exactly-once-per-object
+// finalization (an address-keyed guard in OnFinalize) and
+// validates the receiver object's identity at dispatch, so a
+// stale dispatch can never execute the wrong handler. The checks
+// below pin the generation contract: a callback enqueued while
+// its generation is valid executes; a retired generation's work
+// never executes; rebinds on the same live context lose nothing
+// permanently; promise jobs and native microtasks keep one FIFO;
+// full disposal retires everything.
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    var view135 = new BrowserPageView(new BrowserSession(new FakeParser(), fetcher), fetcher);
+    await view135.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "script:globalThis.__v135 = 'init'; queueMicrotask(() => { __v135 = 'ran'; });"));
+    await view135.RunScriptsAsync();
+    Check((string?)view135.Evaluate("__v135") == "ran",
+        "135: a microtask enqueued while its generation is valid executes at the checkpoint");
+    await view135.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "script:globalThis.__o135 = []; queueMicrotask(() => __o135.push('a')); Promise.resolve().then(() => __o135.push('b')); queueMicrotask(() => __o135.push('c'));"));
+    await view135.RunScriptsAsync();
+    Check((string?)view135.Evaluate("__o135.join(',')") == "a,b,c",
+        "135: after a rebind on the same live context, the new generation's microtasks execute in FIFO with promise jobs");
+    await view135.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "script:setTimeout(() => { queueMicrotask(() => { globalThis.__stale135 = 'ran'; }); globalThis.__staleTimer135 = 'fired'; }, 0);"));
+    await view135.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "script:globalThis.__fresh135 = 'gen'; setTimeout(() => { queueMicrotask(() => { globalThis.__freshTimer135 = 'fired'; }); }, 0);"));
+    await view135.RunScriptsAsync();
+    var freshFired135 = false;
+    for (var i135 = 0; i135 < 200 && !freshFired135; i135++)
+    {
+        view135.PumpScriptTasks();
+        freshFired135 = (string?)view135.Evaluate("typeof __freshTimer135 !== 'undefined' ? 'fired' : 'absent'") == "fired";
+        if (!freshFired135) await Task.Delay(10);
+    }
+    Check((string?)view135.Evaluate("typeof __staleTimer135 !== 'undefined' ? 'fired' : 'absent'") == "absent"
+        && (string?)view135.Evaluate("typeof __stale135 !== 'undefined' ? 'ran' : 'absent'") == "absent",
+        "135: a retired generation's pending timer and the microtask it would enqueue never execute");
+    Check(freshFired135,
+        "135: the fresh generation's timer-enqueued microtask executes (positive control)");
+    var ok135 = true;
+    for (var gen135 = 0; gen135 < 3; gen135++)
+    {
+        await view135.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            $"script:globalThis.__g135 = ''; queueMicrotask(() => {{ __g135 = 'gen{gen135}'; }});"));
+        await view135.RunScriptsAsync();
+        ok135 &= (string?)view135.Evaluate("__g135") == $"gen{gen135}";
+    }
+    Check(ok135, "135: three successive rebinds each schedule and run their generation's microtask (no permanent loss)");
+    JavaScriptCoreEngine? prev135 = null;
+    var loopOk135 = true;
+    for (var cycle135 = 0; cycle135 < 8; cycle135++)
+    {
+        var eng135 = new JavaScriptCoreEngine();
+        var doc135 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:cycle"), null).Document;
+        eng135.BindDocument(doc135);
+        if (prev135 != null) { prev135.Dispose(); prev135 = null; }
+        eng135.Evaluate("globalThis.__c135 = []; for (let i = 0; i < 40; i++) { const ac = new AbortController(); ac.signal.addEventListener('abort', () => {}); } AbortSignal.abort('pressure'); var junk135 = []; for (let i = 0; i < 3000; i++) junk135.push({ a: i, f: function () { return i; } }); queueMicrotask(() => __c135.push('q')); Promise.resolve().then(() => __c135.push('p'));");
+        eng135.RunTasks();
+        loopOk135 &= (string?)eng135.Evaluate("__c135.join(',')") == "q,p";
+        prev135 = eng135;
+    }
+    prev135?.Dispose();
+    Check(loopOk135, "135: eight engine cycles under host-object finalize pressure keep [q,p] (the private-data cross-talk regression)");
+    var dead135 = new JavaScriptCoreEngine();
+    var deadDoc135 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:dead"), null).Document;
+    dead135.BindDocument(deadDoc135);
+    dead135.Evaluate("globalThis.__z135 = 'init'; setTimeout(() => { queueMicrotask(() => { __z135 = 'ran'; }); }, 0);");
+    Check(dead135.PendingWorkCount >= 1, "135: work is pending before disposal");
+    dead135.Dispose();
+    Check(dead135.RunTasks() == 0, "135: a disposed context pumps nothing; its generation's callbacks are retired with it");
+    Check(Throws<ObjectDisposedException>(() => dead135.Evaluate("__z135")), "135: a disposed context refuses evaluation");
+    Console.WriteLine("Browser microtask-lifetime checks passed");
+}
+else Console.WriteLine("135: skipped (no JSC)");
+
+// ---- 134. Realm acceptance (YouTube parity programme,
+// reintegration stage 8; Agenda A, A2 acceptance, asserted against
+// the Option E realm): the construction-returned prototypes are
+// authoritative, a script's save/patch/restore cycle on
+// EventTarget.prototype affects lookup for existing wrappers,
+// future wrappers and the window receiver (the ShadyDOM installer's
+// Gb() read-back and patch pattern), the saved original stays
+// callable, brand validation rejects invalid receivers, and the
+// global's [[Prototype]] stays immutable. The patch assertions are
+// the audit strengthening in lookup-effect form: where earlier
+// sections asserted a patch is STORED on a prototype, these assert
+// the patch is what a member lookup on an instance RESOLVES to.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var view134 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view134.LoadBytesAsync(Encoding.UTF8.GetBytes("<div id='d'></div>"));
+    await view134.RunScriptsAsync();
+    string S134Ev(string s) => view134.Evaluate(s) as string ?? "";
+    bool S134B(string s) => S134Ev(s) == "yes";
+    Check(S134B("Object.getPrototypeOf(window) === Window.prototype && Object.getPrototypeOf(Window.prototype) === EventTarget.prototype ? 'yes' : 'no'"),
+        "134: the global's chain is window -> Window.prototype -> EventTarget.prototype (the construction-returned objects)");
+    Check(S134B("(Object.getPrototypeOf(Node.prototype) === EventTarget.prototype && Object.getPrototypeOf(Node.prototype) === Object.getPrototypeOf(Window.prototype) && (function(){ var o = document; for (var i = 0; i < 12 && o; i++) { if (o === EventTarget.prototype) return true; o = Object.getPrototypeOf(o); } return false; })()) ? 'yes' : 'no'"),
+        "134: the node chain and the window chain reach the SAME construction-returned EventTarget.prototype; the document's chain reaches it too");
+    Check(S134B("(function(){ window.__el134 = document.getElementById('d'); window.__orig134 = EventTarget.prototype.addEventListener; window.__hits134 = 0; EventTarget.prototype.addEventListener = function (t, f, o) { window.__hits134++; return window.__orig134.call(this, t, f, o); }; var fired = 0; window.__el134.addEventListener('x', function () { fired++; }); window.__el134.dispatchEvent(new Event('x')); return (window.__hits134 === 1 && fired === 1) ? 'yes' : 'no'; })()"),
+        "134: a patch on EventTarget.prototype is what an EXISTING wrapper's addEventListener lookup resolves to (and the wrapped original still registers)");
+    Check(S134B("(function(){ var el = document.createElement('div'); var before = window.__hits134; el.addEventListener('x', function () {}); return window.__hits134 === before + 1 ? 'yes' : 'no'; })()"),
+        "134: the patch also governs FUTURE wrappers created after it was installed");
+    Check(S134B("(function(){ var before = window.__hits134; window.addEventListener('x', function () {}); return window.__hits134 === before + 1 ? 'yes' : 'no'; })()"),
+        "134: the window receiver's addEventListener lookup resolves through the same patched prototype");
+    Check(S134B("(function(){ EventTarget.prototype.addEventListener = window.__orig134; return EventTarget.prototype.addEventListener === window.__orig134 ? 'yes' : 'no'; })()"),
+        "134: restoring the saved original restores lookup (the installer's save/patch/restore cycle completes)");
+    Check(S134B("(function(){ var el = document.createElement('div'); var n = 0; window.__orig134.apply(el, ['x', function () { n++; }]); el.dispatchEvent(new Event('x')); return n === 1 ? 'yes' : 'no'; })()"),
+        "134: the saved original is callable via apply on another receiver and registers a working listener");
+    Check(S134B("(function(){ try { EventTarget.prototype.addEventListener.call({}, 'x', function () {}); return 'no'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'no'; } })()"),
+        "134: an invalid receiver is rejected with a TypeError (brand validation)");
+    Check(S134B("(function(){ var t = new EventTarget(); var n = 0; t.addEventListener('x', function () { n++; }); t.dispatchEvent(new Event('x')); return (n === 1 && (t instanceof EventTarget) && Object.getPrototypeOf(t) !== null) ? 'yes' : 'no'; })()"),
+        "134: new EventTarget() constructs a functional standalone target");
+    Check(S134B("(function(){ var el = document.createElement('div'); var n = 0; el.addEventListener = function () { n = 99; }; el.addEventListener('x', function () { n = 1; }); var shadowed = n === 99; delete el.addEventListener; el.addEventListener('x', function () { n = 2; }); el.dispatchEvent(new Event('x')); return (shadowed && n === 2) ? 'yes' : 'no'; })()"),
+        "134: an own property shadows the prototype member for that instance only; deleting it restores prototype lookup");
+    Check(S134B("(function(){ var el = document.createElement('div'); var n = 0; var f = function () { n++; }; el.addEventListener('x', f); el.removeEventListener('x', f); el.dispatchEvent(new Event('x')); return n === 0 ? 'yes' : 'no'; })()"),
+        "134: removeEventListener unregisters (dispatch after removal fires nothing)");
+    Check(S134B("(function(){ var p = document.createElement('div'); var c = document.createElement('span'); p.appendChild(c); document.body.appendChild(p); var order = []; p.addEventListener('x', function () { order.push('p'); }); c.addEventListener('x', function () { order.push('c'); }); c.dispatchEvent(new Event('x', { bubbles: true })); var bubbled = order.join(',') === 'c,p'; var order2 = []; p.addEventListener('y', function () { order2.push('p'); }); c.addEventListener('y', function (e) { order2.push('c'); e.stopPropagation(); }); c.dispatchEvent(new Event('y', { bubbles: true })); var stopped = order2.join(',') === 'c'; var el = document.createElement('div'); el.addEventListener('z', function (e) { e.preventDefault(); }); var ev = new Event('z', { cancelable: true }); var r = el.dispatchEvent(ev); return (bubbled && stopped && r === false && ev.defaultPrevented === true) ? 'yes' : 'no'; })()"),
+        "134: dispatch propagates child -> parent, stopPropagation halts it, preventDefault makes dispatch return false and sets defaultPrevented");
+    Check(S134B("(function(){ var before = Object.getPrototypeOf(window); var r = Reflect.setPrototypeOf(window, {}); return (r === false && Object.getPrototypeOf(window) === before && before === Window.prototype) ? 'yes' : 'no'; })()"),
+        "134: the global's [[Prototype]] is immutable (Reflect.setPrototypeOf reports false; the chain is unchanged)");
+    Check(S134B("(function(){ class MyT extends EventTarget {} var m = new MyT(); var n = 0; m.addEventListener('x', function () { n++; }); m.dispatchEvent(new Event('x')); return ((m instanceof EventTarget) && n === 1 && Object.getPrototypeOf(m) === MyT.prototype) ? 'yes' : 'no'; })()"),
+        "134: a JS subclass of EventTarget constructs instances that resolve as EventTarget with working listeners");
+    using var view134b = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view134b.LoadBytesAsync(Encoding.UTF8.GetBytes("<div id='d'></div>"));
+    await view134b.RunScriptsAsync();
+    Check((view134b.Evaluate("(function(){ var el = document.getElementById('d'); var n = 0; el.addEventListener('x', function () { n++; }); el.dispatchEvent(new Event('x')); return (typeof window.__hits134 === 'undefined' && n === 1 && EventTarget.prototype.addEventListener !== window.__orig134) ? 'yes' : 'no'; })()") as string) == "yes",
+        "134: realm separation - a second realm's EventTarget.prototype is a different object, untouched by the first realm's patch");
+    var probe134 = S134Ev("(function(){ window.__pctor134 = 'unset'; class ProbeEl extends HTMLElement { constructor() { super(); window.__pctor134 = (Object.getPrototypeOf(this) === ProbeEl.prototype) ? 'ctor-visible' : 'ctor-not-visible'; } } customElements.define('x-probe134', ProbeEl); var el = document.createElement('x-probe134'); return window.__pctor134 + '/' + (Object.getPrototypeOf(el) === ProbeEl.prototype ? 'after-proto' : 'after-other'); })()");
+    Check(probe134.StartsWith("ctor-"),
+        $"134: ProbeElement probe (A3 input, recorded not fixed): constructor-time prototype visibility = {probe134}");
+    Console.WriteLine("Browser realm-acceptance checks passed");
+}
+else Console.WriteLine("134: skipped (no Lexbor/JSC)");
+
+
+
 
 
 

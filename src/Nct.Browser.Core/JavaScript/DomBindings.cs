@@ -32,6 +32,16 @@ internal sealed class DomBindings : IDisposable
     private const string Lib = "JavaScriptCore";
 
     private readonly IntPtr context;
+    // The realm construction's returned objects (Option E): the
+    // final globalThis proxy and the realm's Window.prototype /
+    // EventTarget.prototype, handed over by the engine, which
+    // created the realm through NCTJSCCreateRealmContext. The
+    // EventTarget.prototype is authoritative -- the same object the
+    // global's chain reaches -- and is adopted, never re-created,
+    // in InstallRealmInfrastructure.
+    private readonly IntPtr realmGlobalThis;
+    private readonly IntPtr realmWindowPrototype;
+    private readonly IntPtr realmEventTargetPrototype;
     private readonly BrowserDocument document;
     private readonly Dictionary<string, IntPtr> wrappers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BrowserDocument.Node> seenNodes = new(StringComparer.Ordinal);
@@ -110,6 +120,20 @@ internal sealed class DomBindings : IDisposable
     {
         if (RejTraceEnabled) BrowserDebugLog.Log("rejtrace", $"ctx=0x{ctx:X} {message}");
     }
+
+    // Microtask-lifetime trace (NCT_MICROTASK_TRACE=1, inert by
+    // default; the NCT_REJECTION_TRACE pattern): every native
+    // microtask enqueue result, bindings registration and disposal
+    // (with the registry owner at disposal time) is logged under a
+    // process-wide sequence, so the four lifetimes the invalidation
+    // seam conflates -- native context, binding instance, document
+    // generation, queued callback -- can be told apart hop by hop.
+    private static int mtSeq;
+    private static bool MtTraceEnabled => Environment.GetEnvironmentVariable("NCT_MICROTASK_TRACE") == "1";
+    private void TraceMt(string message)
+    {
+        if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"#{System.Threading.Interlocked.Increment(ref mtSeq)} b#{InstanceId} ctx=0x{context:X} {message}");
+    }
     private static readonly Lazy<bool> nativeMicrotaskAvailable = new(ProbeNativeMicrotask);
     internal static bool NativeMicrotaskAvailable => nativeMicrotaskAvailable.Value;
 
@@ -166,7 +190,9 @@ internal sealed class DomBindings : IDisposable
     internal bool EnqueueNativeMicrotask(IntPtr callback)
     {
         if (disposed || !NativeMicrotaskAvailable) return false;
-        return NCTJSCEnqueueMicrotask(context, callback);
+        var enqueued = NCTJSCEnqueueMicrotask(context, callback);
+        TraceMt($"enqueue native -> {(enqueued ? "ok" : "FAIL")}");
+        return enqueued;
     }
 
     // ---- Promise rejection reporting (Workstream B) -----------------
@@ -1051,6 +1077,17 @@ internal sealed class DomBindings : IDisposable
     private IntPtr elementPrototype;
     private IntPtr htmlElementPrototype;
     private IntPtr documentPrototype;
+    // Agenda A realm infrastructure (A1): the EventTarget class,
+    // its JSC-generated prototype object (the ONE authoritative
+    // EventTarget.prototype for this realm, shared by the adopted
+    // Window chain and the DOM wrapper class chains), and the
+    // adopted Window prototype (the global object class's own
+    // prototype object, populated and re-chained in place).
+    private IntPtr eventTargetClass;
+    private IntPtr eventTargetPrototype;
+    private IntPtr windowPrototype;
+    private IntPtr descriptorFixupHelper;
+    private IntPtr interfaceIdentityHelper;
     private readonly List<(string Name, string EntryType, double StartTime, double Duration)> performanceEntries = [];
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
     private readonly double timeOriginMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -1083,10 +1120,13 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null)
+    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
+        this.realmGlobalThis = realmGlobalThis;
+        this.realmWindowPrototype = realmWindowPrototype;
+        this.realmEventTargetPrototype = realmEventTargetPrototype;
         this.document = document;
         this.scheduler = scheduler;
         this.controls = controls;
@@ -1101,15 +1141,17 @@ internal sealed class DomBindings : IDisposable
         this.canvas = canvas;
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         TraceRej("bindings constructed and registered");
+        TraceMt("registered");
         if (navigation?.Timing is { NavigationStart: > 0 } timing0) timeOriginMs = timing0.NavigationStart;
         this.blobUrls = blobUrls;
-        elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
+        InstallRealmInfrastructure();
+        elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions(), eventTargetClass);
         styleClass = CreateStyleClass();
         computedStyleClass = CreateComputedStyleClass();
             animationClass = CreateAnimationClass();
-        documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
+        documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions(), eventTargetClass);
         implementationClass = CreateClass("NctDOMImplementation", [], ImplementationFunctions());
-        detachedDocumentClass = CreateClass("NctDetachedDocument", DetachedDocumentValues(), DetachedDocumentFunctions());
+        detachedDocumentClass = CreateClass("NctDetachedDocument", DetachedDocumentValues(), DetachedDocumentFunctions(), eventTargetClass);
         selectionClass = CreateClass("NctSelection",
         [
             ("anchorNode", getSelectionAnchorNode, null, 2),
@@ -1138,7 +1180,7 @@ internal sealed class DomBindings : IDisposable
         compositionEventClass = CreateClass("NctCompositionEvent", CompositionEventValues(), EventFunctions());
         animationEventClass = CreateClass("NctAnimationEvent", AnimationEventValues(), EventFunctions());
         mediaQueryListEventClass = CreateClass("NctMediaQueryListEvent", MediaQueryListEventValues(), EventFunctions());
-        mediaQueryListClass = CreateClass("NctMediaQueryList", MediaQueryListValues(), MediaQueryListFunctions());
+        mediaQueryListClass = CreateClass("NctMediaQueryList", MediaQueryListValues(), MediaQueryListFunctions(), eventTargetClass);
         attrClass = CreateClass("NctAttr", AttrValues(), []);
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
         var global = JSContextGetGlobalObject(context);
@@ -1171,9 +1213,13 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("parent", global);
         SetGlobal("top", global);
         hostFunctionClass = CreateHostFunctionClass();
-        SetGlobal("addEventListener", MakeHostFunction("windowAddEventListener"));
-        SetGlobal("removeEventListener", MakeHostFunction("windowRemoveEventListener"));
-        SetGlobal("dispatchEvent", MakeHostFunction("windowDispatchEvent"));
+        // No addEventListener / removeEventListener / dispatchEvent
+        // globals (Agenda A, A2): window's copies are the inherited
+        // EventTarget members, reached through the adopted Window
+        // prototype. Installing them as own properties of the global
+        // (the pre-A2 arrangement) shadowed the prototype members,
+        // which is what left the ShadyDOM installer's saved natives
+        // unreachable through window.
         SetGlobal("setTimeout", MakeHostFunction("setTimeout"));
         SetGlobal("clearTimeout", MakeHostFunction("clearTimeout"));
         SetGlobal("setInterval", MakeHostFunction("setInterval"));
@@ -1201,7 +1247,12 @@ internal sealed class DomBindings : IDisposable
     {
         var global = JSContextGetGlobalObject(context);
         var jsName = JSStringCreateWithUTF8CString(name);
-        JSObjectSetProperty(context, global, jsName, value, 0, out _);
+        JSObjectSetProperty(context, global, jsName, value, 0, out var setEx);
+        if (MtTraceEnabled && name == "queueMicrotask")
+        {
+            var readback = JSObjectGetProperty(context, global, jsName, out _);
+            TraceMt($"SetGlobal queueMicrotask value=0x{value:X} readback=0x{readback:X} same={readback == value} setException={setEx != IntPtr.Zero}");
+        }
         JSStringRelease(jsName);
     }
 
@@ -1220,6 +1271,13 @@ internal sealed class DomBindings : IDisposable
         public DomBindings Bindings = bindings;
         public object? State;
         public string Name = name;
+        // The JS object this record was created for, recorded at
+        // creation. CallHostFunction validates it against the called
+        // object: if a private-data handle was ever recycled onto
+        // this record (the stage-4 cross-talk), the resolved record's
+        // Object cannot match the called object, and the call is
+        // dropped instead of dispatching to the wrong handler.
+        public IntPtr Object;
     }
 
     private IntPtr CreateHostFunctionClass()
@@ -1236,8 +1294,11 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr MakeHostFunction(string name, object? state = null)
     {
-        var handle = GCHandle.Alloc(new HostFunction(this, name) { State = state });
+        var hostRecord = new HostFunction(this, name) { State = state };
+        var handle = GCHandle.Alloc(hostRecord);
         var obj = JSObjectMake(context, hostFunctionClass, GCHandle.ToIntPtr(handle));
+        hostRecord.Object = obj;
+        TraceMt($"makehost {name} obj=0x{obj:X} handle=0x{GCHandle.ToIntPtr(handle):X}");
         // A callable class instance does not inherit Function.prototype
         // on this JavaScriptCore build, so .bind/.call/.apply read as
         // undefined on every host function — Tom's Hardware died on
@@ -1255,9 +1316,25 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var priv = JSObjectGetPrivate(function);
-        if (priv == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        if (priv == IntPtr.Zero)
+        {
+            if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"hostcall ENTRY function=0x{function:X} callCtx=0x{ctx:X} PRIVATE-DATA-ZERO (silent return)");
+            return JSValueMakeUndefined(ctx);
+        }
         var host = (HostFunction)GCHandle.FromIntPtr(priv).Target!;
         var bindings = host.Bindings;
+        bindings.TraceMt($"hostcall {host.Name} function=0x{function:X} disposed={bindings.disposed}");
+        if (host.Object != function)
+        {
+            // Private-data cross-talk (stage-4): the handle in this
+            // object's slot resolves to a record created for a
+            // different object. Dropping the call is the safe
+            // failure; dispatching would run the wrong handler with
+            // this call's arguments (a queueMicrotask callback was
+            // consumed as an AbortSignal.abort reason this way).
+            if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"hostcall {host.Name} function=0x{function:X} IDENTITY MISMATCH (record object=0x{host.Object:X}); call dropped");
+            return JSValueMakeUndefined(ctx);
+        }
         if (bindings.disposed) return JSValueMakeUndefined(ctx);
         var args = new IntPtr[count];
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
@@ -1269,9 +1346,7 @@ internal sealed class DomBindings : IDisposable
             return bindings.PlatformDispatch(ctx, host.Name, args, out exception);
         var result = host.Name switch
         {
-            "windowAddEventListener" => bindings.WindowAddListener(ctx, args),
-            "windowRemoveEventListener" => bindings.WindowRemoveListener(ctx, args),
-            "windowDispatchEvent" => bindings.WindowDispatchEvent(ctx, args, out exception),
+            "constructEventTarget" => bindings.ConstructEventTargetFromHost(ctx, args),
             "setTimeout" => bindings.StartTimer(ctx, args, interval: false),
             "setInterval" => bindings.StartTimer(ctx, args, interval: true),
             "clearTimeout" or "clearInterval" => bindings.StopTimer(ctx, args),
@@ -1435,6 +1510,7 @@ internal sealed class DomBindings : IDisposable
     /// realm's native Promise at install time for the fallback path.</summary>
     private IntPtr CreateQueueMicrotaskFunction()
     {
+        TraceMt($"CreateQueueMicrotaskFunction native={NativeMicrotaskAvailable} custom={CustomJscPresent}");
         if (NativeMicrotaskAvailable)
         {
             var fn = MakeHostFunction("queueMicrotask");
@@ -1493,8 +1569,9 @@ internal sealed class DomBindings : IDisposable
     private IntPtr QueueMicrotaskNative(IntPtr ctx, IntPtr[] args, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (args.Length < 1 || !NCTJSCEnqueueMicrotask(context, args[0]))
-
+        var enqueued = args.Length >= 1 && NCTJSCEnqueueMicrotask(context, args[0]);
+        TraceMt($"enqueue queueMicrotask callCtx=0x{ctx:X} -> {(enqueued ? "ok" : "FAIL")}");
+        if (!enqueued)
         {
             exception = MakeNamedError("TypeError", "queueMicrotask requires a function argument.");
             return JSValueMakeUndefined(ctx);
@@ -4528,11 +4605,21 @@ internal sealed class DomBindings : IDisposable
     }
 
     private IntPtr CreateClass(string name, (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] values, (string, CallAsFunctionCallback, uint)[] functions)
+        => CreateClass(name, values, functions, IntPtr.Zero);
+
+    /// <summary>Creates a wrapper class chained to a parent class
+    /// (the A0 spike's candidate B): the child's instances get the
+    /// child class's own prototype object, whose prototype is the
+    /// parent class's prototype object — genuine inheritance with
+    /// each class's static table preserved on its own prototype, no
+    /// per-instance prototype surgery.</summary>
+    private IntPtr CreateClass(string name, (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] values, (string, CallAsFunctionCallback, uint)[] functions, IntPtr parentClass)
     {
         var definition = new JSClassDefinition
         {
             version = 0,
             className = AllocUtf8(name),
+            parentClass = parentClass,
             staticValues = BuildStaticValues(values),
             staticFunctions = BuildStaticFunctions(functions),
             finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback)
@@ -4540,11 +4627,39 @@ internal sealed class DomBindings : IDisposable
         return JSClassCreate(ref definition);
     }
 
+    // Private-data handle lifetime (stage-4 correction): a
+    // GCHandle slot value is recyclable the moment it is freed, and
+    // this JSC build can deliver a duplicate or stale finalize for
+    // one object (measured: the same object finalized twice in one
+    // teardown burst). A second free then lands on a slot that has
+    // already been reallocated to a DIFFERENT live object, whose
+    // private data silently resolves to the wrong handler (the
+    // section-7 queueMicrotask loss: the call dispatched to
+    // AbortSignal.abort through the recycled slot). The guard makes
+    // the free exactly-once per object address: the first finalize
+    // frees the object's own handle (a slot is only ever reallocated
+    // after that free, so no live object can hold the value yet),
+    // and any later finalize for the same address is a no-op. The
+    // failure mode that remains is a leaked handle when a finalized
+    // object's address is reused by a later object (its finalize is
+    // skipped) -- a bounded leak in place of dispatch corruption.
+    private static readonly HashSet<IntPtr> finalizedPrivateData = new();
+    private static readonly object finalizeGate = new();
+
     private static void OnFinalize(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
         if (priv == IntPtr.Zero) return;
+        lock (finalizeGate)
+        {
+            if (!finalizedPrivateData.Add(obj))
+            {
+                if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"FINALIZE obj=0x{obj:X} priv=0x{priv:X} SKIPPED (duplicate finalize; handle left alone)");
+                return;
+            }
+        }
         var handle = GCHandle.FromIntPtr(priv);
+        if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"FINALIZE obj=0x{obj:X} priv=0x{priv:X} allocated={handle.IsAllocated} target={(handle.IsAllocated ? handle.Target?.GetType().Name ?? "?" : "-")}");
         if (handle.IsAllocated) handle.Free();
     }
 
@@ -4638,9 +4753,6 @@ internal sealed class DomBindings : IDisposable
         ("attachShadow", callAttachShadow, 0),
         ("getClientRects", callGetClientRects, 0),
         ("getAnimations", callGetAnimations, 0),
-        ("addEventListener", callAddEventListener, 0),
-        ("removeEventListener", callRemoveEventListener, 0),
-        ("dispatchEvent", callDispatchEvent, 0),
         ("substringData", callSubstringData, 0),
         ("appendData", callAppendData, 0),
         ("insertData", callInsertData, 0),
@@ -6865,9 +6977,6 @@ internal sealed class DomBindings : IDisposable
         ("querySelectorAll", callQuerySelectorAll, 0),
         ("getElementsByTagName", callGetElementsByTagName, 0),
         ("getElementsByClassName", callGetElementsByClassName, 0),
-        ("addEventListener", callAddEventListener, 0),
-        ("removeEventListener", callRemoveEventListener, 0),
-        ("dispatchEvent", callDispatchEvent, 0),
         ("getSelection", callDocumentGetSelection, 0),
         ("getAnimations", callDocumentGetAnimations, 0),
         ("importNode", callImportNode, 0),
@@ -7930,6 +8039,12 @@ internal sealed class DomBindings : IDisposable
         public string Type = "";
         public BrowserDocument.Node? TargetNode;
         public BrowserDocument.Node? CurrentNode;
+        // Non-node targets (Agenda A, A2): a standalone EventTarget
+        // or a detached document has no facade node, so its event
+        // target / currentTarget are the JS receiver objects
+        // themselves. Zero means "read from the node slots".
+        public IntPtr TargetObject;
+        public IntPtr CurrentObject;
         public bool Prevented;
         public bool Stopped;
         public bool StoppedImmediate;
@@ -8063,7 +8178,9 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var state = EventStateOf(obj);
-        if (state?.TargetNode is null) return JSValueMakeNull(ctx);
+        if (state is null) return JSValueMakeNull(ctx);
+        if (state.TargetObject != IntPtr.Zero) return state.TargetObject;
+        if (state.TargetNode is null) return JSValueMakeNull(ctx);
         // The bindings instance is reachable through any wrapper's target; event
         // objects are only created by DispatchEvent, which stores it on the state.
         return state.Bindings!.WrapNode(state.TargetNode);
@@ -8073,7 +8190,9 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var state = EventStateOf(obj);
-        if (state?.CurrentNode is null) return JSValueMakeNull(ctx);
+        if (state is null) return JSValueMakeNull(ctx);
+        if (state.CurrentObject != IntPtr.Zero) return state.CurrentObject;
+        if (state.CurrentNode is null) return JSValueMakeNull(ctx);
         return state.Bindings!.WrapNode(state.CurrentNode);
     }
 
@@ -8091,14 +8210,53 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    /// <summary>A resolved EventTarget receiver: the bindings that
+    /// own it, its listener-bucket key in the one registry, the JS
+    /// receiver object, and its facade node when it has one.</summary>
+    private sealed record EventTargetReceiver(DomBindings Bindings, string Key, IntPtr Self, BrowserDocument.Node? Node);
+
+    /// <summary>Resolves the receiver of a migrated EventTarget
+    /// operation to its bucket in the ONE listener registry (Agenda
+    /// A, A2; advisor Q3 — no second registry, no special
+    /// page-facing dispatch path): the global object reads through
+    /// the same registry as every node, under the window bucket.
+    /// Brand is private data, never the prototype chain (the A0
+    /// brand rule): a node wrapper brands by its Target, a detached
+    /// document by its state, a standalone target by its state, the
+    /// global by identity. Anything else — a plain object, a forged
+    /// Object.create(EventTarget.prototype) — resolves to null and
+    /// the operation throws Illegal invocation.</summary>
+    private static EventTargetReceiver? ResolveEventTargetReceiver(IntPtr ctx, IntPtr thisObject)
+    {
+        if (thisObject == IntPtr.Zero) return null;
+        if (thisObject == JSContextGetGlobalObject(ctx))
+        {
+            var bindings = BindingsForContext(ctx);
+            return bindings is null ? null : new EventTargetReceiver(bindings, WindowListenerKey, thisObject, null);
+        }
+        if (SafeTargetOf(thisObject) is { } target)
+            return new EventTargetReceiver(target.Bindings, target.Node.Id, thisObject, target.Node);
+        if (DetachedStateOf(thisObject) is { } detached)
+            return new EventTargetReceiver(detached.Bindings, "#doc-" + detached.Key, thisObject, null);
+        if (EventTargetStateOf(thisObject) is { } standalone)
+            return new EventTargetReceiver(standalone.Bindings, standalone.Key, thisObject, null);
+        return null;
+    }
+
     private static IntPtr CallAddEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(thisObject);
-        if (target is not null && count >= 2)
+        var receiver = ResolveEventTargetReceiver(ctx, thisObject);
+        if (receiver is null)
+        {
+            if (BindingsForContext(ctx) is { } owner)
+                exception = owner.MakeNamedError("TypeError", "Illegal invocation");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (count >= 2)
         {
             var (capture, once) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
-            target.Bindings.AddListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture, once);
+            receiver.Bindings.AddListener(receiver.Key, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture, once);
         }
         return JSValueMakeUndefined(ctx);
     }
@@ -8106,11 +8264,17 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr CallRemoveEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(thisObject);
-        if (target is not null && count >= 2)
+        var receiver = ResolveEventTargetReceiver(ctx, thisObject);
+        if (receiver is null)
+        {
+            if (BindingsForContext(ctx) is { } owner)
+                exception = owner.MakeNamedError("TypeError", "Illegal invocation");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (count >= 2)
         {
             var (capture, _) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
-            target.Bindings.RemoveListener(target.Node.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture);
+            receiver.Bindings.RemoveListener(receiver.Key, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture);
         }
         return JSValueMakeUndefined(ctx);
     }
@@ -8127,70 +8291,73 @@ internal sealed class DomBindings : IDisposable
                 JSValueToBoolean(ctx, GetNamedProp(ctx, options, "once")));
     }
 
-    // Window listeners live in their own bucket: the window is the
-    // global object, not a node, so TargetOf(this) is null for it and
-    // node-keyed registration cannot see it. Node events do not bubble
-    // to the window in this subset; the page pipeline fires the window
-    // lifecycle events (DOMContentLoaded's window step, load) through
-    // DispatchWindowEvent.
+    // Window listeners live in their own bucket of the one
+    // registry: the window is the global object, not a node, so it
+    // has no node id to key by. Since A2 the bucket is reached
+    // through the same migrated operations as every other target —
+    // the global receiver resolves to it in
+    // ResolveEventTargetReceiver. Node events do not bubble to the
+    // window in this subset; the page pipeline fires the window
+    // lifecycle events (DOMContentLoaded's window step, load)
+    // through DispatchWindowEvent.
     private const string WindowListenerKey = "#window";
 
-    private IntPtr WindowAddListener(IntPtr ctx, IntPtr[] args)
+    /// <summary>Delivers an event object to the window bucket's
+    /// listeners, at-target phase (the migrated dispatchEvent with
+    /// the global as receiver). The event's target reads as the
+    /// document, matching DispatchWindowEvent's lifecycle delivery.
+    /// Returns whether the default was prevented.</summary>
+    private bool DispatchAtWindow(EventState state, IntPtr eventObject)
     {
-        if (args.Length >= 2)
-        {
-            var (capture, once) = ParseListenerOptions(ctx, args.Length >= 3 ? args[2] : IntPtr.Zero);
-            AddListener(WindowListenerKey, ToManagedString(ctx, args[0]), args[1], capture, once);
-        }
-        return JSValueMakeUndefined(ctx);
-    }
-
-    private IntPtr WindowRemoveListener(IntPtr ctx, IntPtr[] args)
-    {
-        if (args.Length >= 2)
-        {
-            var (capture, _) = ParseListenerOptions(ctx, args.Length >= 3 ? args[2] : IntPtr.Zero);
-            RemoveListener(WindowListenerKey, ToManagedString(ctx, args[0]), args[1], capture);
-        }
-        return JSValueMakeUndefined(ctx);
-    }
-
-    /// <summary>window.dispatchEvent for a page-constructed event:
-    /// delivers the event object to the window bucket's listeners for
-    /// its type, at-target phase, and returns false when a cancelable
-    /// event was prevented. The event's target reads as the document,
-    /// matching DispatchWindowEvent's lifecycle delivery.</summary>
-    private IntPtr WindowDispatchEvent(IntPtr ctx, IntPtr[] args, out IntPtr exception)
-    {
-        exception = IntPtr.Zero;
-        EventState? state = null;
-        if (args.Length >= 1 && JSValueIsObject(ctx, args[0]))
-            try { state = EventStateOf(args[0]); } catch (InvalidCastException) { }
-        if (state is null)
-        {
-            exception = MakeNamedError("TypeError", "dispatchEvent requires an Event object.");
-            return JSValueMakeUndefined(ctx);
-        }
         if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue(state.Type, out var list) || list.Count == 0)
-            return JSValueMakeBoolean(ctx, !state.Prevented);
+            return state.Prevented;
         state.TargetNode ??= document.DocumentNode;
         state.CurrentNode = document.DocumentNode;
         state.Phase = 2;
         var callArgs = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
-            Marshal.WriteIntPtr(callArgs, args[0]);
-            var global = JSContextGetGlobalObject(ctx);
+            Marshal.WriteIntPtr(callArgs, eventObject);
+            var global = JSContextGetGlobalObject(context);
             foreach (var entry in list.ToArray())
             {
                 if (entry.Once) RemoveListener(WindowListenerKey, state.Type, entry.Function, entry.Capture);
-                JSObjectCallAsFunction(ctx, entry.Function, global, 1, callArgs, out var ex);
-                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(ctx, ex));
+                JSObjectCallAsFunction(context, entry.Function, global, 1, callArgs, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
                 if (state.StoppedImmediate) break;
             }
         }
         finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentNode = null; }
-        return JSValueMakeBoolean(ctx, !state.Prevented);
+        return state.Prevented;
+    }
+
+    /// <summary>Delivers an event object to a non-node target's own
+    /// listeners (a standalone EventTarget, a detached document):
+    /// at-target phase, every listener in registration order,
+    /// capture and bubble alike — the at-target rule DeliverTo
+    /// applies at a node target. The event's target and
+    /// currentTarget read as the receiver object itself.</summary>
+    private bool DispatchAtSelf(EventState state, IntPtr eventObject, IntPtr self, string key)
+    {
+        if (!listeners.TryGetValue(key, out var byType) || !byType.TryGetValue(state.Type, out var list) || list.Count == 0)
+            return state.Prevented;
+        state.TargetObject = self;
+        state.CurrentObject = self;
+        state.Phase = 2;
+        var callArgs = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(callArgs, eventObject);
+            foreach (var entry in list.ToArray())
+            {
+                if (entry.Once) RemoveListener(key, state.Type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, self, 1, callArgs, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (state.StoppedImmediate) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentObject = IntPtr.Zero; }
+        return state.Prevented;
     }
 
     /// <summary>Fires an event at the window itself (lifecycle events).
@@ -8310,18 +8477,246 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr CallDispatchEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(thisObject);
-        if (target is null || count < 1 || EventStateOf(ReadArg(arguments, 0)) is not { } state)
+        var receiver = ResolveEventTargetReceiver(ctx, thisObject);
+        if (receiver is null)
         {
-            if (target is not null) exception = target.Bindings.MakeNamedError("TypeError", "dispatchEvent requires an Event argument.");
+            if (BindingsForContext(ctx) is { } owner)
+                exception = owner.MakeNamedError("TypeError", "Illegal invocation");
             return JSValueMakeBoolean(ctx, true);
         }
-        state.Bindings ??= target.Bindings;
-        state.TargetNode = target.Node;
-        target.Bindings.DispatchEventObject(state, ReadArg(arguments, 0), honorBubbles: true);
-        return JSValueMakeBoolean(ctx, !(state.Cancelable && state.Prevented));
+        var bindings = receiver.Bindings;
+        if (count < 1 || EventStateOf(ReadArg(arguments, 0)) is not { } state)
+        {
+            exception = bindings.MakeNamedError("TypeError", "dispatchEvent requires an Event argument.");
+            return JSValueMakeBoolean(ctx, true);
+        }
+        state.Bindings ??= bindings;
+        var eventObject = ReadArg(arguments, 0);
+        if (receiver.Node is { } node)
+        {
+            state.TargetNode = node;
+            bindings.DispatchEventObject(state, eventObject, honorBubbles: true);
+            return JSValueMakeBoolean(ctx, !(state.Cancelable && state.Prevented));
+        }
+        if (receiver.Key == WindowListenerKey)
+            return JSValueMakeBoolean(ctx, !bindings.DispatchAtWindow(state, eventObject));
+        var selfPrevented = bindings.DispatchAtSelf(state, eventObject, receiver.Self, receiver.Key);
+        return JSValueMakeBoolean(ctx, !(state.Cancelable && selfPrevented));
     }
 
+
+    // ---- binding registry + realm infrastructure (Agenda A) --------
+    //
+    // The declarative binding registry: an interface entry names
+    // its members (with Web IDL lengths) once, and the install path
+    // builds the interface from a JSC class (candidate B: the
+    // class's own prototype object is the interface prototype,
+    // chained to the parent interface's class by parentClass), a
+    // JS-function constructor returning host-built instances, and a
+    // descriptor correction where the audit shows JSC's generated
+    // descriptors miss the Web IDL contract. The registry grows
+    // per interface as Agenda A migrates them; EventTarget is the
+    // first entry (A1/A2) and the mechanism A3 extends.
+
+    /// <summary>One registered interface member: the Web IDL name
+    /// and the length the descriptor contract requires.</summary>
+    private sealed record RegisteredMember(string Name, int Length);
+
+    /// <summary>EventTarget's registered members, with their Web
+    /// IDL lengths.</summary>
+    private static readonly RegisteredMember[] EventTargetMembers =
+    [
+        new("addEventListener", 2),
+        new("removeEventListener", 2),
+        new("dispatchEvent", 1),
+    ];
+
+    /// <summary>Builds the realm's binding infrastructure before
+    /// any wrapper class or page script exists (A1): the EventTarget
+    /// class and its authoritative prototype, the registered
+    /// members defined on it, and the adoption of the global's own prototype
+    /// object as Window.prototype. Everything here is per-realm
+    /// state on this bindings instance — no process-global
+    /// prototypes — so two contexts never share a prototype object
+    /// (the realm-separation acceptance item).</summary>
+    private void InstallRealmInfrastructure()
+    {
+        // Option E (stage 5): the realm arrived with its chain
+        // already built by NCTJSCCreateRealmContext -- global ->
+        // Window.prototype -> EventTarget.prototype ->
+        // Object.prototype, both prototype objects created in this
+        // realm's VM by the construction itself and returned through
+        // the engine. They are authoritative: the bindings adopt the
+        // returned objects themselves (never a class prototype read
+        // off a throwaway instance, never the global's prototype
+        // adopted in place -- the first A1/A2 attempt's mechanism),
+        // and the chain identity is asserted here, at construction:
+        // the context's global object IS the returned final proxy,
+        // its prototype IS the returned Window.prototype, and that
+        // object's prototype IS the returned EventTarget.prototype.
+        // A mismatch is a construction defect and fails loudly.
+        eventTargetPrototype = realmEventTargetPrototype;
+        windowPrototype = realmWindowPrototype;
+        JSValueProtect(context, eventTargetPrototype);
+        JSValueProtect(context, windowPrototype);
+        var global = JSContextGetGlobalObject(context);
+        if (global != realmGlobalThis)
+            throw new InvalidOperationException("Realm construction mismatch: the context's global object is not the final proxy returned by NCTJSCCreateRealmContext.");
+        if (JSObjectGetPrototype(context, global) != windowPrototype)
+            throw new InvalidOperationException("Realm construction mismatch: the global's prototype is not the construction-returned Window.prototype.");
+        if (JSObjectGetPrototype(context, windowPrototype) != eventTargetPrototype)
+            throw new InvalidOperationException("Realm construction mismatch: Window.prototype's prototype is not the construction-returned EventTarget.prototype.");
+        // The EventTarget class still provides what a plain object
+        // cannot: the private-data brand and finalization for
+        // standalone targets, and the parentClass chain the wrapper
+        // classes hang from. Its own prototype object is spliced
+        // ABOVE the authoritative object, so wrapper instances and
+        // standalone targets alike reach the same
+        // construction-returned EventTarget.prototype through their
+        // chains that the window chain reaches directly.
+        eventTargetClass = CreateClass("NctEventTarget", [], []);
+        var probe = JSObjectMake(context, eventTargetClass, IntPtr.Zero);
+        var classPrototype = JSObjectGetPrototype(context, probe);
+        JSObjectSetPrototype(context, classPrototype, eventTargetPrototype);
+        DefineRegisteredMembers(eventTargetPrototype, EventTargetMembers);
+    }
+
+    /// <summary>Defines a registered interface's members as real
+    /// own properties of its prototype object. The descriptor
+    /// audit (Agenda A, A1/A2), measured against the production
+    /// JSC build, settled why the members cannot ride the class's
+    /// static table: a class static's own descriptor has stable
+    /// function identity, the correct name and configurable:
+    /// true, but writable/enumerable read false and the function
+    /// length reads 0 where Web IDL requires true/true and the
+    /// argument count — and the descriptor is SYNTHESIZED from
+    /// the class definition on every read for a static-table
+    /// name: redefining the property stores a real property that
+    /// governs lookup (a different value reads back and
+    /// dispatches through it) while getOwnPropertyDescriptor
+    /// keeps reporting the class flags, so no in-place correction
+    /// can produce a conforming descriptor read. The class
+    /// therefore contributes the prototype object, the
+    /// parentClass chain, the private-data brand and
+    /// finalization, and each member is explicitly defined on
+    /// the prototype: the value is a real function from
+    /// JSObjectMakeFunctionWithCallback (correct name, native
+    /// code), stored with attribute set 0 (writable/enumerable/
+    /// configurable all true — the Web IDL shape), with only the
+    /// length defined explicitly (a function's length property is
+    /// configurable). JSC supplies everything else; nothing
+    /// overrides what it supplies correctly.</summary>
+    private void DefineRegisteredMembers(IntPtr prototype, RegisteredMember[] members)
+    {
+        foreach (var member in members)
+        {
+            var callback = member.Name switch
+            {
+                "addEventListener" => callAddEventListener,
+                "removeEventListener" => callRemoveEventListener,
+                "dispatchEvent" => callDispatchEvent,
+                _ => throw new InvalidOperationException("unregistered EventTarget member " + member.Name),
+            };
+            SetProp(prototype, member.Name, MakeRegisteredFunction(member.Name, callback, member.Length));
+        }
+    }
+
+    private IntPtr MakeRegisteredFunction(string name, CallAsFunctionCallback callback, int length)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        IntPtr fn;
+        try { fn = JSObjectMakeFunctionWithCallback(context, jsName, callback); }
+        finally { JSStringRelease(jsName); }
+        if (fn == IntPtr.Zero) return fn;
+        JSValueProtect(context, fn);
+        hostFunctionObjects.Add(fn);
+        if (descriptorFixupHelper == IntPtr.Zero)
+            descriptorFixupHelper = EvaluateFunction("((function (fn, len) { Object.defineProperty(fn, 'length', { value: len }); }))");
+        if (descriptorFixupHelper != IntPtr.Zero)
+        {
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            try
+            {
+                Marshal.WriteIntPtr(buffer, 0, fn);
+                Marshal.WriteIntPtr(buffer, IntPtr.Size, JSValueMakeNumber(context, length));
+                JSObjectCallAsFunction(context, descriptorFixupHelper, JSContextGetGlobalObject(context), 2, buffer, out _);
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        return fn;
+    }
+
+    /// <summary>Wires a registered interface's constructor /
+    /// prototype identity: the constructor's "prototype" property
+    /// takes the authoritative prototype object (a JS function's
+    /// own prototype property is writable but not configurable on
+    /// this build, so the value is assigned — the same shape every
+    /// MakeInterface interface has), and the prototype's
+    /// "constructor" is defined with the Web IDL attributes
+    /// (writable, non-enumerable, configurable).</summary>
+    private void InstallInterfaceIdentity(IntPtr ctor, IntPtr prototype)
+    {
+        SetProp(ctor, "prototype", prototype);
+        if (interfaceIdentityHelper == IntPtr.Zero)
+            interfaceIdentityHelper = EvaluateFunction("((function (proto, ctor) { Object.defineProperty(proto, 'constructor', { value: ctor, writable: true, enumerable: false, configurable: true }); }))");
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, prototype);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, ctor);
+            JSObjectCallAsFunction(context, interfaceIdentityHelper, JSContextGetGlobalObject(context), 2, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>A standalone EventTarget (new EventTarget()): its
+    /// only state is its listener-bucket key in the one registry,
+    /// unique per instance.</summary>
+    private sealed class EventTargetState(DomBindings bindings, string key)
+    {
+        public DomBindings Bindings = bindings;
+        public string Key = key;
+        public IntPtr Object;
+    }
+
+    private static EventTargetState? EventTargetStateOf(IntPtr obj)
+    {
+        try { var priv = JSObjectGetPrivate(obj); return priv == IntPtr.Zero ? null : (EventTargetState)GCHandle.FromIntPtr(priv).Target!; }
+        catch (InvalidCastException) { return null; }
+    }
+
+    /// <summary>The host half of the EventTarget constructor: a
+    /// class instance carrying only its listener-bucket identity.
+    /// A derived construction (class X extends EventTarget) passes
+    /// its own constructor as new.target; the instance then takes
+    /// the derived prototype, mirroring native class semantics —
+    /// the derived prototype chains to EventTarget.prototype, so
+    /// the migrated members still resolve through it.</summary>
+    private IntPtr ConstructEventTargetFromHost(IntPtr ctx, IntPtr[] args)
+    {
+        var state = new EventTargetState(this, "#et-" + Guid.NewGuid().ToString("N"));
+        var obj = JSObjectMake(context, eventTargetClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        state.Object = obj;
+        if (args.Length >= 1 && JSValueIsObject(ctx, args[0]))
+        {
+            var own = GetNamedProp(ctx, JSContextGetGlobalObject(ctx), "EventTarget");
+            if (args[0] != own)
+            {
+                var proto = GetNamedProp(ctx, args[0], "prototype");
+                if (proto != IntPtr.Zero && JSValueIsObject(ctx, proto)) JSObjectSetPrototype(context, obj, proto);
+            }
+        }
+        return obj;
+    }
+
+    /// <summary>The bindings instance owning a context, for the
+    /// static native callbacks whose receiver carries no private
+    /// data (the global object above all).</summary>
+    private static DomBindings? BindingsForContext(IntPtr ctx)
+    {
+        lock (microtaskGate)
+            return microtaskBindings.TryGetValue(ctx, out var weak) && weak.TryGetTarget(out var bindings) ? bindings : null;
+    }
 
     // ---- window platform surface (web-platform API programme, slice 1) ------
     //
@@ -8367,7 +8762,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("__nctConstructPromiseRejectionEvent", MakeHostFunction("constructPromiseRejectionEvent"));
         SetGlobal("__nctConstructText", MakeHostFunction("constructTextHost"));
         SetGlobal("__nctConstructComment", MakeHostFunction("constructCommentHost"));
-        var eventTargetPrototype = MakeInterface("EventTarget", IntPtr.Zero, InterfaceKind.Illegal);
+        var eventTargetPrototype = InstallEventTargetInterface();
         nodePrototype = MakeInterface("Node", eventTargetPrototype, InterfaceKind.Illegal);
         elementPrototype = MakeInterface("Element", nodePrototype, InterfaceKind.Illegal);
         htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.HtmlElement);
@@ -8416,6 +8811,30 @@ internal sealed class DomBindings : IDisposable
         InstallDOMException();
         InstallCssNamespace();
         InstallWindowInterface(eventTargetPrototype);
+    }
+
+    /// <summary>Installs the EventTarget interface from the
+    /// registry (Agenda A, A2): the constructor is an evaluated JS
+    /// function — typeof "function", the correct name — returning
+    /// the host-built class instance, the shape the Event family
+    /// already uses; its prototype property IS the authoritative
+    /// class prototype built in InstallRealmInfrastructure. No
+    /// Symbol.hasInstance predicate is installed for EventTarget:
+    /// genuine inheritance covers instanceof for every EventTarget
+    /// in this realm (node, document, detached-document and MQL
+    /// wrappers chain through their classes' parentClass; the
+    /// global chains through the adopted Window prototype;
+    /// standalone instances are made with the class itself). The
+    /// hasInstance compensation remains for the interfaces A3 has
+    /// not migrated yet — the rule is per interface.</summary>
+    private IntPtr InstallEventTargetInterface()
+    {
+        SetGlobal("__nctConstructEventTarget", MakeHostFunction("constructEventTarget"));
+        var ctor = EvaluateFunction("(function EventTarget() { return __nctConstructEventTarget(new.target); })");
+        interfaceNames[ctor] = "EventTarget";
+        InstallInterfaceIdentity(ctor, eventTargetPrototype);
+        SetGlobal("EventTarget", ctor);
+        return eventTargetPrototype;
     }
 
     // ---- tranche 4: census interfaces ----------------------------------
@@ -8534,21 +8953,26 @@ internal sealed class DomBindings : IDisposable
 
     private void InstallWindowInterface(IntPtr eventTargetPrototype)
     {
-        // The Window interface object itself: constructor global,
-        // prototype chained to EventTarget.prototype, and the
-        // hasInstance predicate resolves the global object as a
-        // Window. What this build CANNOT do is place that
-        // prototype in the global object's own chain:
-        // JSObjectSetPrototype on the JSC global object is a
-        // silent no-op and Object.setPrototypeOf(window, ...)
-        // throws 'Cannot set prototype of immutable prototype
-        // object' (both measured, tranche 4) - the C-API global
-        // object's [[Prototype]] is immutable. The ShadyDOM
-        // installer therefore still cannot read its saved
-        // natives back through the window; that is the realm
-        // construction question, recorded in the ledger as this
-        // tranche's closing blocker, not papered over here.
-        MakeInterface("Window", eventTargetPrototype, InterfaceKind.Illegal);
+        // The Window interface object: its prototype IS the adopted
+        // prototype — the global object class's own prototype
+        // object, re-chained to EventTarget.prototype in
+        // InstallRealmInfrastructure (Agenda A, A1). The global's
+        // chain is therefore global -> Window.prototype ->
+        // EventTarget.prototype -> Object.prototype, and natives
+        // saved from EventTarget.prototype read back through
+        // window, which is the read-back the ShadyDOM installer's
+        // Gb() performs. The tranche-4 blocker (an immutable global
+        // [[Prototype]] with no Window position in the chain) is
+        // closed by adoption, not assignment: the prototype object
+        // was never replaced, only populated and re-chained (A0,
+        // candidate A). The hasInstance predicate stays (it also
+        // answers for the global, consistently with the now-genuine
+        // chain); only EventTarget's compensation was retired.
+        var ctor = EvaluateFunction("(function Window() { throw new TypeError('Illegal constructor'); })");
+        interfaceNames[ctor] = "Window";
+        InstallInterfaceIdentity(ctor, windowPrototype);
+        SetGlobal("Window", ctor);
+        InstallHasInstance("Window");
     }
 
     private void InstallDOMException()
@@ -9557,7 +9981,7 @@ internal sealed class DomBindings : IDisposable
         setPrototypeHelper = EvaluateFunction("((function(o,p){Object.setPrototypeOf(o,p);}))");
         repairStaticsHelper = EvaluateFunction("((function(w,t){for(var k in t){if(!(k in w)){try{w[k]=t[k];}catch(e){}}}}))");
         ordinaryInstanceOfHelper = EvaluateFunction("((function(o,c){try{return c.prototype.isPrototypeOf(o);}catch(e){return false;}}))");
-        shadowRootClass = CreateClass("NctShadowRoot", ShadowRootValues(), ShadowRootFunctions());
+        shadowRootClass = CreateClass("NctShadowRoot", ShadowRootValues(), ShadowRootFunctions(), eventTargetClass);
         MakeInterface("ShadowRoot", nodePrototype, InterfaceKind.Illegal);
         // The registry object's prototype IS
         // CustomElementRegistry.prototype: the ShadyDOM bundle
@@ -9598,9 +10022,6 @@ internal sealed class DomBindings : IDisposable
         ("getElementById", callGetElementById, 0),
         ("getElementsByTagName", callGetElementsByTagName, 0),
         ("getElementsByClassName", callGetElementsByClassName, 0),
-        ("addEventListener", callAddEventListener, 0),
-        ("removeEventListener", callRemoveEventListener, 0),
-        ("dispatchEvent", callDispatchEvent, 0),
     ];
 
     private IntPtr WrapShadowRoot(BrowserDocument.Node node) => MakeWrapper(shadowRootClass, node);
@@ -14406,7 +14827,13 @@ internal sealed class DomBindings : IDisposable
         // into a successor page or a torn-down context (the VM queue
         // roots them, so releasing the context alone would not stop
         // them). Also drop the uncaught-exception routing entry.
-        lock (microtaskGate) microtaskBindings.Remove(context);
+        int registeredOwner;
+        lock (microtaskGate)
+        {
+            registeredOwner = microtaskBindings.TryGetValue(context, out var ownerRef) && ownerRef.TryGetTarget(out var owner) ? owner.InstanceId : -1;
+            microtaskBindings.Remove(context);
+        }
+        TraceMt($"dispose: registeredOwner={(registeredOwner < 0 ? "none" : "b#" + registeredOwner)} isSelf={registeredOwner == InstanceId} -> invalidate");
         if (NativeMicrotaskAvailable) NCTJSCInvalidateMicrotaskContext(context);
         if (storage is not null && localStorageMutationHandler is not null) storage.Mutated -= localStorageMutationHandler;
         if (sessionStorage is not null && sessionStorageMutationHandler is not null) sessionStorage.Mutated -= sessionStorageMutationHandler;
@@ -14531,6 +14958,11 @@ internal sealed class DomBindings : IDisposable
         }
         constructedRejectionValues.Clear();
         windowHandlerProps.Clear();
+        if (descriptorFixupHelper != IntPtr.Zero) { JSValueUnprotect(context, descriptorFixupHelper); descriptorFixupHelper = IntPtr.Zero; }
+        if (interfaceIdentityHelper != IntPtr.Zero) { JSValueUnprotect(context, interfaceIdentityHelper); interfaceIdentityHelper = IntPtr.Zero; }
+        if (eventTargetPrototype != IntPtr.Zero) { JSValueUnprotect(context, eventTargetPrototype); eventTargetPrototype = IntPtr.Zero; }
+        if (windowPrototype != IntPtr.Zero) { JSValueUnprotect(context, windowPrototype); windowPrototype = IntPtr.Zero; }
+        if (eventTargetClass != IntPtr.Zero) JSClassRelease(eventTargetClass);
         if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
@@ -14589,6 +15021,7 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSClassCreate(ref JSClassDefinition definition);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSClassRelease(IntPtr jsClass);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMake(IntPtr ctx, IntPtr jsClass, IntPtr data);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeFunctionWithCallback(IntPtr ctx, IntPtr name, CallAsFunctionCallback callAsFunction);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetPrototype(IntPtr ctx, IntPtr obj, IntPtr prototype);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPrototype(IntPtr ctx, IntPtr obj);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithCharacters([MarshalAs(UnmanagedType.LPArray)] ushort[] chars, nuint numChars);
