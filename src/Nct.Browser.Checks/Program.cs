@@ -6700,26 +6700,459 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     var expandLayout112 = expandView112.Relayout(2600, 600)!;
     Check(expandLayout112.ScrollableOverflow.Width >= 2400 && expandLayout112.ScrollableOverflow.Width <= 2600,
         $"112: at a 2600px viewport the 2400px content fits (overflow width {expandLayout112.ScrollableOverflow.Width:0} <= viewport, so no horizontal range)");
-    // Divergence measurements (printed, not asserted).
+    // The three Report 6 divergences, corrected in Report 7 (WS3)
+    // and asserted from here on.
     using var xfView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     await xfView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "<div style=\"width:400px;height:60px;background:#336699;transform:translateX(2000px)\"></div>"));
     await xfView112.RunScriptsAsync();
     var xfLayout112 = xfView112.Relayout(800, 600)!;
+    Check(xfLayout112.ScrollableOverflow.Width >= 2400,
+        $"112: D1 transformed content is scroll-reachable (overflow width {xfLayout112.ScrollableOverflow.Width:0} >= the transformed extent 2400)");
     using var clipView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     await clipView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "<div style=\"overflow:hidden;width:300px;height:100px\"><div style=\"width:2000px;height:50px;background:#336699\"></div></div>"));
     await clipView112.RunScriptsAsync();
     var clipLayout112 = clipView112.Relayout(800, 600)!;
+    Check(clipLayout112.ScrollableOverflow.Width <= 800,
+        $"112: D2 overflow trapped by clipping does not inflate the root range (overflow width {clipLayout112.ScrollableOverflow.Width:0} leaves no horizontal range at an 800 viewport; the pre-correction union reported 2008)");
+    var clipNarrow112 = clipView112.Relayout(250, 600)!;
+    Check(clipNarrow112.ScrollableOverflow.Width > 300 && clipNarrow112.ScrollableOverflow.Width < 400,
+        $"112: D2 at a 250 viewport the range ends at the clipping parent's extent ({clipNarrow112.ScrollableOverflow.Width:0} in (300, 400)), not the child's 2000");
     using var rootView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     await rootView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "<style>html{overflow-x:hidden}</style><div style=\"width:2400px;height:60px;background:#336699\"></div>"));
     await rootView112.RunScriptsAsync();
     var rootLayout112 = rootView112.Relayout(800, 600)!;
-    Console.WriteLine($"112 measurements: transformedExtentOverflowW={xfLayout112.ScrollableOverflow.Width:0} (transformed content reaches 2400) clippedChildRootOverflowW={clipLayout112.ScrollableOverflow.Width:0} (child clipped at 300) rootOverflowXHiddenW={rootLayout112.ScrollableOverflow.Width:0} (root overflow-x hidden, content 2400)");
+    Check(rootLayout112.ScrollableOverflow.Width <= 800 && rootLayout112.UnrestrictedScrollableOverflow.Width >= 2400,
+        $"112: D3 root overflow-x:hidden clamps the user range to the viewport ({rootLayout112.ScrollableOverflow.Width:0} <= 800) while the unrestricted extent keeps the content ({rootLayout112.UnrestrictedScrollableOverflow.Width:0} >= 2400)");
+    // D3's programmatic half: painting at a programmatic offset
+    // outside the clamped user range still presents the content
+    // there - the view's paint path never clamps offsets; the user
+    // range lives in ScrollableOverflow and the shell's extent.
+    SkiaSharp.SKColor RootPixel112(double scrollX, int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        surface.Canvas.Translate((float)-scrollX, 0);
+        rootView112.Paint(surface.Canvas, 800, new SkiaSharp.SKRect((float)scrollX, 0, (float)scrollX + 800, 400));
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    var rootPx112 = RootPixel112(1600, 100, 30);
+    Check(rootPx112.Red is >= 0x30 and <= 0x36 && rootPx112.Green is >= 0x63 and <= 0x69 && rootPx112.Blue is >= 0x96 and <= 0x9c,
+        $"112: D3 a programmatic paint at offset 1600 (outside the clamped user range) still presents the wide bar (got {rootPx112})");
     Console.WriteLine("Horizontal extended checks passed");
 }
 else Console.WriteLine("112: skipped (no Lexbor/JSC)");
+
+// ---- 113. Layout ownership (scrolling programme, Report 7, WS1):
+// the deterministic regression for the Report 6 lifecycle defect -
+// two layouts of one context running concurrently and corrupting
+// the control-state dictionary (InvalidOperationException from
+// Dictionary set_Item/TryGetValue inside box generation). The
+// mechanism, established by source inspection plus the debug log's
+// own stacks: layout had NO serializer of its own. Relayout borrowed
+// the JS engine's gate, resolved from the view's mutable current
+// context at entry, while RelayoutCore re-resolved the context
+// independently - and between Publish() and engine creation the
+// current context has no engine at all, so the borrowed gate did
+// not exist and every layout ran unserialized. The pipeline's
+// pre-script checkpoint (pipeline thread) and a paint (UI thread)
+// interleaved on the fresh context; both drove box generation,
+// whose control-metrics callback mutates the context's plain
+// Dictionary of control states. For a SCRIPTLESS page the window
+// never closes: no engine is ever created. The correction gives
+// every context its own layout gate, taken by every layout path,
+// and publishes layout state at one point (see PageContext.
+// LayoutGate and BrowserPageView.Relayout). This section forces the
+// original overlap deterministically through the layout hooks: a
+// held first layout, a second relayout attempted from another
+// thread. It asserts the MECHANISM (the second layout cannot enter;
+// the per-context concurrency high-water mark stays 1), not merely
+// the absence of the exception.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    var doc113 = new StringBuilder();
+    doc113.Append("<style>body{background:#ffffff}</style>");
+    for (int i = 0; i < 240; i++)
+        doc113.Append($"<div><input type='checkbox' id='c{i}'><input type='text' id='t{i}' value='v{i}'></div>");
+
+    // Phase 1: the forced overlap on a scriptless page (no engine,
+    // the permanent pre-engine window).
+    using var view113 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view113.LoadBytesAsync(Encoding.UTF8.GetBytes(doc113.ToString()));
+    await view113.RunScriptsAsync();
+    var first113 = view113.Relayout(800, 600)!;
+    var context113 = view113.CurrentContext!;
+    Check(first113.Fragments.Count > 400, $"113: the controls fixture laid out ({first113.Fragments.Count} fragments)");
+    var entered113 = 0;
+    var firstEntered113 = new System.Threading.ManualResetEventSlim();
+    var releaseFirst113 = new System.Threading.ManualResetEventSlim();
+    BrowserPageView.RelayoutEnteredHook = gen =>
+    {
+        if (System.Threading.Interlocked.Increment(ref entered113) == 1)
+        {
+            firstEntered113.Set();
+            releaseFirst113.Wait(TimeSpan.FromSeconds(30));
+        }
+    };
+    Exception? errorA113 = null, errorB113 = null;
+    LayoutResult? resultB113 = null;
+    var threadA113 = new System.Threading.Thread(() => { try { view113.Relayout(700, 600); } catch (Exception ex) { errorA113 = ex; } });
+    threadA113.Start();
+    Check(firstEntered113.Wait(TimeSpan.FromSeconds(30)), "113: the first relayout reached the layout operation");
+    var threadB113 = new System.Threading.Thread(() => { try { resultB113 = view113.Relayout(760, 600); } catch (Exception ex) { errorB113 = ex; } });
+    threadB113.Start();
+    var bEntered113 = System.Threading.SpinWait.SpinUntil(() => System.Threading.Volatile.Read(ref entered113) >= 2, TimeSpan.FromMilliseconds(750));
+    Check(!bEntered113 && System.Threading.Volatile.Read(ref entered113) == 1,
+        $"113: while the first layout is held, a second layout of the same context cannot enter (entered={System.Threading.Volatile.Read(ref entered113)}) - layout ownership is per-context, not borrowed from the engine gate");
+    releaseFirst113.Set();
+    Check(threadA113.Join(TimeSpan.FromSeconds(30)) && threadB113.Join(TimeSpan.FromSeconds(30)), "113: both relayouts complete");
+    BrowserPageView.RelayoutEnteredHook = null;
+    Check(errorA113 is null && errorB113 is null,
+        $"113: no layout exception under the forced overlap (A: {errorA113?.GetType().Name} {errorA113?.Message}, B: {errorB113?.GetType().Name} {errorB113?.Message})");
+    Check(context113.MaxConcurrentLayouts == 1,
+        $"113: max concurrent layouts of one context == 1 (observed {context113.MaxConcurrentLayouts})");
+    Check(resultB113 is not null && ReferenceEquals(view113.Relayout(760, 600), resultB113),
+        "113: the second layout is the settled published layout (cache-hit identity)");
+
+    // Phase 2: publication is atomic. A layout held at its
+    // publication point leaves the previously published state -
+    // above all the committed bundle a gate-free paint reads -
+    // fully intact; on release, layout and bundle publish together.
+    using var view113b = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view113b.LoadBytesAsync(Encoding.UTF8.GetBytes(doc113.ToString()));
+    await view113b.RunScriptsAsync();
+    var published113 = view113b.Relayout(800, 600)!;
+    var context113b = view113b.CurrentContext!;
+    var committedBefore113 = context113b.Committed;
+    Check(committedBefore113 is not null && ReferenceEquals(committedBefore113.Layout, published113),
+        "113: the committed bundle is the published layout");
+    var atPublish113 = new System.Threading.ManualResetEventSlim();
+    var releasePublish113 = new System.Threading.ManualResetEventSlim();
+    BrowserPageView.RelayoutPublishingHook = gen => { atPublish113.Set(); releasePublish113.Wait(TimeSpan.FromSeconds(30)); };
+    Exception? errorP113 = null;
+    var threadP113 = new System.Threading.Thread(() => { try { view113b.Relayout(700, 600); } catch (Exception ex) { errorP113 = ex; } });
+    threadP113.Start();
+    Check(atPublish113.Wait(TimeSpan.FromSeconds(30)), "113: the second layout reached its publication point");
+    Check(ReferenceEquals(context113b.Committed, committedBefore113),
+        "113: while a layout is held at publication, the committed bundle remains the previous generation (no partial publication)");
+    releasePublish113.Set();
+    Check(threadP113.Join(TimeSpan.FromSeconds(30)) && errorP113 is null, "113: the held layout completes cleanly on release");
+    BrowserPageView.RelayoutPublishingHook = null;
+    var settled113b = view113b.Relayout(700, 600)!;
+    Check(!ReferenceEquals(settled113b, published113) && ReferenceEquals(context113b.Committed?.Layout, settled113b),
+        "113: after release, the new layout and its committed bundle publish together");
+
+    // Phase 3: the overlap and stress across the flag combinations.
+    // Owner cells need a scripted page (an engine for the owner to
+    // own); the scriptless cells cover the pre-engine window.
+    foreach (var (ownerOn113, snapOn113, scripted113) in new[] { (false, false, false), (false, true, false), (true, false, true), (true, true, true) })
+    {
+        BrowserPageView.OwnerPumpEnabled = ownerOn113;
+        BrowserPageView.SnapshotPaintEnabled = snapOn113;
+        try
+        {
+            using var view113c = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+            await view113c.LoadBytesAsync(Encoding.UTF8.GetBytes(
+                (scripted113 ? "<script>setTimeout(() => { window.__tick113 = 1; }, 50);</script>" : "") + doc113.ToString()));
+            await view113c.RunScriptsAsync();
+            view113c.Relayout(800, 600);
+            var context113c = view113c.CurrentContext!;
+            var errors113 = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            var threads113 = new List<System.Threading.Thread>();
+            for (int t = 0; t < 4; t++)
+            {
+                int width113 = 700 + t * 37;
+                threads113.Add(new System.Threading.Thread(() =>
+                {
+                    for (int i = 0; i < 25; i++)
+                    {
+                        try { view113c.Relayout(width113 + (i % 3) * 11, 600); }
+                        catch (Exception ex) { errors113.Enqueue(ex); }
+                    }
+                }));
+            }
+            threads113.Add(new System.Threading.Thread(() =>
+            {
+                for (int i = 0; i < 25; i++)
+                {
+                    try
+                    {
+                        using var surface113 = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 300));
+                        view113c.Paint(surface113.Canvas, 800);
+                    }
+                    catch (Exception ex) { errors113.Enqueue(ex); }
+                }
+            }));
+            foreach (var th113 in threads113) th113.Start();
+            var joined113 = true;
+            foreach (var th113 in threads113) joined113 &= th113.Join(TimeSpan.FromSeconds(60));
+            Check(joined113, $"113: stress threads complete (owner={ownerOn113}, snapshot={snapOn113}, scripted={scripted113})");
+            Check(errors113.IsEmpty,
+                $"113: zero layout/paint exceptions in the stress (owner={ownerOn113}, snapshot={snapOn113})" +
+                (errors113.TryPeek(out var firstErr113) ? $" - first: {firstErr113.GetType().Name}: {firstErr113.Message}" : ""));
+            Check(context113c.MaxConcurrentLayouts == 1,
+                $"113: layout ownership holds under stress (owner={ownerOn113}, snapshot={snapOn113}; max={context113c.MaxConcurrentLayouts})");
+            if (scripted113)
+            {
+                view113c.Evaluate("document.body.insertAdjacentHTML('beforeend', '<div id=\"late113\" style=\"width:123px;height:45px\"></div>'); 'ok'");
+                view113c.Relayout(800, 600);
+                Check(Math.Abs((double)view113c.Evaluate("document.getElementById('late113').offsetWidth") - 123) < 0.6,
+                    $"113: a mutation after the stress is laid out - no lost invalidation (owner={ownerOn113}, snapshot={snapOn113})");
+            }
+        }
+        finally { BrowserPageView.OwnerPumpEnabled = false; BrowserPageView.SnapshotPaintEnabled = false; }
+    }
+
+    // Phase 4: the correction must not reintroduce gate-blocked
+    // presentation. While a layout is held at publication, a
+    // snapshot paint presents the committed state promptly and does
+    // not itself start another layout.
+    BrowserPageView.SnapshotPaintEnabled = true;
+    try
+    {
+        using var view113d = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await view113d.LoadBytesAsync(Encoding.UTF8.GetBytes(doc113.ToString()));
+        await view113d.RunScriptsAsync();
+        view113d.Relayout(800, 600);
+        var entered113d = 0;
+        var atPublish113d = new System.Threading.ManualResetEventSlim();
+        var releasePublish113d = new System.Threading.ManualResetEventSlim();
+        BrowserPageView.RelayoutEnteredHook = gen => { System.Threading.Interlocked.Increment(ref entered113d); };
+        BrowserPageView.RelayoutPublishingHook = gen => { atPublish113d.Set(); releasePublish113d.Wait(TimeSpan.FromSeconds(30)); };
+        var threadP113d = new System.Threading.Thread(() => { try { view113d.Relayout(700, 600); } catch { } });
+        threadP113d.Start();
+        Check(atPublish113d.Wait(TimeSpan.FromSeconds(30)), "113: a layout is held at publication for the paint-wait measurement");
+        var enteredBeforePaint113 = System.Threading.Volatile.Read(ref entered113d);
+        var paintWatch113 = System.Diagnostics.Stopwatch.StartNew();
+        using (var surface113d = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400)))
+            view113d.Paint(surface113d.Canvas, 800);
+        paintWatch113.Stop();
+        Check(paintWatch113.ElapsedMilliseconds < 1000,
+            $"113: a snapshot paint during a held layout presents the committed state without waiting for the layout ({paintWatch113.ElapsedMilliseconds}ms)");
+        Check(System.Threading.Volatile.Read(ref entered113d) == enteredBeforePaint113,
+            "113: the snapshot paint started no layout of its own while one was held");
+        releasePublish113d.Set();
+        Check(threadP113d.Join(TimeSpan.FromSeconds(30)), "113: the held layout completes after the paint measurement");
+        BrowserPageView.RelayoutEnteredHook = null;
+        BrowserPageView.RelayoutPublishingHook = null;
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = false; }
+    Console.WriteLine("Layout ownership checks passed");
+}
+else Console.WriteLine("113: skipped (no Lexbor/JSC)");
+
+// ---- 114. Owner-queue input dispatch (scrolling programme,
+// Report 7, WS2): the prototype's acceptance section. The Report 6
+// audit measured the synchronous path's failure exactly: a click
+// during an 8 s page callback took 14,907 ms end-to-end - the UI
+// thread waited ~6.5 s for the engine gate, then executed the
+// page's handler itself for the handler's own 8 s. The queued path
+// separates the two latencies the audit could not: the UI's
+// acknowledgement (the post) and the page callback's completion
+// (on the owner). Part A proves the engine contract directly (host
+// work runs on the claimed owner thread, and only there); Part B
+// drives the view: queueing, event/default-action correctness,
+// promise checkpoints between queued items, focus and typing
+// semantics preserved, the busy-owner experiment in miniature, and
+// retired-document discard.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    // Part A: the engine contract.
+    {
+        var eng114 = new JavaScriptCoreEngine();
+        var retired114 = false;
+        using var owner114 = new JsExecutionOwner(eng114, () => retired114);
+        owner114.Start();
+        owner114.TransferToSettled();
+        for (var i = 0; i < 200 && !eng114.OwnershipClaimed; i++) await Task.Delay(5);
+        Check(eng114.OwnershipClaimed, "114: the owner claims the engine for the host-work contract");
+        var itemThread114 = 0;
+        var itemRan114 = new System.Threading.ManualResetEventSlim();
+        owner114.PostHostWork(() => { itemThread114 = Environment.CurrentManagedThreadId; itemRan114.Set(); });
+        Check(itemRan114.Wait(TimeSpan.FromSeconds(10)), "114: posted host work executes");
+        Check(itemThread114 == eng114.OwnerThreadId && itemThread114 != Environment.CurrentManagedThreadId,
+            $"114: host work ran on the owner thread (item={itemThread114}, owner={eng114.OwnerThreadId}, poster={Environment.CurrentManagedThreadId})");
+        Check(owner114.HostItemsRun >= 1, "114: the owner counts the host work it ran");
+        var threw114 = false;
+        try { eng114.RunOwnedHostWork(() => { }); }
+        catch (InvalidOperationException) { threw114 = true; }
+        Check(threw114, "114: RunOwnedHostWork from a non-owner thread throws - input cannot be processed off the owner");
+        retired114 = true;
+        owner114.Stop();
+        eng114.Dispose();
+    }
+
+    // Part B: the view-level prototype.
+    BrowserPageView.OwnerPumpEnabled = true;
+    BrowserPageView.OwnerInputEnabled = true;
+    try
+    {
+        using var view114 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        string? nav114 = null;
+        view114.LinkNavigationRequested += link => nav114 = link;
+        await view114.LoadBytesAsync(Encoding.UTF8.GetBytes("""
+            <script>
+            window.__log = [];
+            document.addEventListener('DOMContentLoaded', () => {
+              document.getElementById('cb').addEventListener('click', e => {
+                window.__log.push('cb-click checked=' + e.target.checked);
+                Promise.resolve().then(() => window.__log.push('cb-promise'));
+              });
+              document.getElementById('cb').addEventListener('input', () => window.__log.push('cb-input'));
+              document.getElementById('cb').addEventListener('change', () => window.__log.push('cb-change'));
+              document.getElementById('lnk').addEventListener('click', () => window.__log.push('lnk-click'));
+              document.getElementById('plnk').addEventListener('click', e => { e.preventDefault(); window.__log.push('plnk-click'); });
+              document.getElementById('txt').addEventListener('input', () => window.__log.push('txt-input'));
+            });
+            </script>
+            <input type='checkbox' id='cb'>
+            <input type='text' id='txt' value=''>
+            <a id='lnk' href='https://example.com/target'>go</a>
+            <a id='plnk' href='https://example.com/nope'>stop</a>
+            """));
+        await view114.RunScriptsAsync();
+        view114.Relayout(800, 600);
+        // Wait until the owner has claimed: probe clicks queue only
+        // in that state (a probe at (1,1) hits nothing and is
+        // otherwise inert).
+        var claimed114 = false;
+        for (var i = 0; i < 200 && !claimed114; i++)
+        {
+            view114.DispatchClick(1, 1);
+            claimed114 = view114.DispatchClickWasQueued;
+            if (!claimed114) await Task.Delay(10);
+        }
+        Check(claimed114, "114: clicks queue once the owner has claimed the document");
+        (double X, double Y) CentreOf114(string id) => (
+            (double)view114.Evaluate($"document.getElementById('{id}').getBoundingClientRect().x") + 6,
+            (double)view114.Evaluate($"document.getElementById('{id}').getBoundingClientRect().y") + 6);
+        async Task<bool> WaitProcessed114(long target)
+        {
+            var poll114 = Task.Run(async () =>
+            {
+                while (view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded < target) await Task.Delay(10);
+                return true;
+            });
+            var done114 = await Task.WhenAny(poll114, Task.Delay(TimeSpan.FromSeconds(15)));
+            return done114 == poll114 && poll114.Result;
+        }
+        var baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+
+        // B1: checkbox activation, event order, promise checkpoint.
+        var (cbX114, cbY114) = CentreOf114("cb");
+        var ackWatch114 = System.Diagnostics.Stopwatch.StartNew();
+        view114.DispatchClick(cbX114, cbY114);
+        ackWatch114.Stop();
+        Check(view114.DispatchClickWasQueued && ackWatch114.ElapsedMilliseconds < 1000,
+            $"114: the UI acknowledgement is the post, not the processing ({ackWatch114.ElapsedMilliseconds}ms)");
+        Check(await WaitProcessed114(baseline114 + 1), "114: the owner processed the queued checkbox click");
+        var log114 = (string?)view114.Evaluate("__log.join(',')") ?? "";
+        Check(log114.Contains("cb-click checked=true") && log114.Contains("cb-input") && log114.Contains("cb-change")
+            && log114.IndexOf("cb-click", StringComparison.Ordinal) < log114.IndexOf("cb-input", StringComparison.Ordinal)
+            && log114.IndexOf("cb-input", StringComparison.Ordinal) < log114.IndexOf("cb-change", StringComparison.Ordinal),
+            $"114: activation, click, input, change in browser order on the owner (log: {log114})");
+        Check(view114.LastQueuedInputThreadId != 0 && view114.LastQueuedInputThreadId != Environment.CurrentManagedThreadId,
+            $"114: the click was processed off the calling thread (thread {view114.LastQueuedInputThreadId} vs caller {Environment.CurrentManagedThreadId})");
+
+        // B2: link default actions are decided after the handlers.
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        var (lnkX114, lnkY114) = CentreOf114("lnk");
+        view114.DispatchClick(lnkX114, lnkY114);
+        Check(await WaitProcessed114(baseline114 + 1), "114: the owner processed the queued link click");
+        Check(nav114 == "https://example.com/target",
+            $"114: an unprevented link click raises the navigation event with the resolved target (got: {nav114})");
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        var (plnkX114, plnkY114) = CentreOf114("plnk");
+        view114.DispatchClick(plnkX114, plnkY114);
+        Check(await WaitProcessed114(baseline114 + 1), "114: the owner processed the queued prevented-link click");
+        Check(nav114 == "https://example.com/target",
+            "114: a prevented link click raises no navigation event");
+
+        // B3: the promise checkpoint between queued items - the
+        // first click's promise reaction completes before the second
+        // queued click's handler runs.
+        view114.Evaluate("__log.length = 0; 'ok'");
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        view114.DispatchClick(cbX114, cbY114);
+        view114.DispatchClick(lnkX114, lnkY114);
+        Check(await WaitProcessed114(baseline114 + 2), "114: both queued clicks processed");
+        log114 = (string?)view114.Evaluate("__log.join(',')") ?? "";
+        Check(log114.IndexOf("cb-promise", StringComparison.Ordinal) >= 0
+            && log114.IndexOf("cb-promise", StringComparison.Ordinal) < log114.IndexOf("lnk-click", StringComparison.Ordinal),
+            $"114: the first click's promise reaction ran before the second click's handler - checkpoint semantics preserved (log: {log114})");
+
+        // B4: focus + the Report 6 typing semantics, through the
+        // queued path.
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        var (txtX114, txtY114) = CentreOf114("txt");
+        view114.DispatchClick(txtX114, txtY114);
+        Check(await WaitProcessed114(baseline114 + 1), "114: the owner processed the queued text-input click");
+        Check(view114.FocusedControlId is not null, "114: the queued click focused the text input");
+        view114.Evaluate("__log.length = 0; 'ok'");
+        view114.InsertText("hi");
+        log114 = (string?)view114.Evaluate("__log.join(',')") ?? "";
+        Check(log114.Split(',').Count(e => e == "txt-input") == 1 && (string?)view114.Evaluate("document.getElementById('txt').value") == "hi",
+            $"114: typing after a queued focus fires exactly one input event and lands the text (log: {log114})");
+        view114.SendKey("Backspace");
+        Check((string?)view114.Evaluate("document.getElementById('txt').value") == "h",
+            "114: Backspace edits the value after a queued focus (Report 6 semantics preserved)");
+
+        // B5: the busy-owner experiment in miniature - the Report 6
+        // long-click, with the two latencies separated. A 2,500 ms
+        // busy timer owns the owner; a click posted into it must
+        // acknowledge immediately and complete only after the busy
+        // callback finishes.
+        view114.Evaluate("setTimeout(() => { const t = Date.now(); while (Date.now() - t < 2500); window.__busyDone = 1; }, 300); 'ok'");
+        await Task.Delay(700); // the owner is inside the busy callback by construction: it is the only due work
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        ackWatch114.Restart();
+        view114.DispatchClick(cbX114, cbY114);
+        ackWatch114.Stop();
+        Check(view114.DispatchClickWasQueued && ackWatch114.ElapsedMilliseconds < 500,
+            $"114: UI acknowledgement during a busy callback is the post ({ackWatch114.ElapsedMilliseconds}ms; Report 6 synchronous equivalent: ~6,500 ms of gate wait alone)");
+        var completionWatch114 = System.Diagnostics.Stopwatch.StartNew();
+        Check(await WaitProcessed114(baseline114 + 1), "114: the busy-owner click eventually processed");
+        completionWatch114.Stop();
+        Check(completionWatch114.ElapsedMilliseconds >= 1200,
+            $"114: callback completion waited for the busy callback to finish ({completionWatch114.ElapsedMilliseconds}ms) - acknowledgement and completion are separate latencies, and the page's work was not pre-empted or duplicated");
+
+        // B6: retired-document input is discarded, by identity.
+        using var view114b = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await view114b.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>window.__page = 'a';</script><p>page a</p>"));
+        await view114b.RunScriptsAsync();
+        view114b.Relayout(800, 600);
+        var claimed114b = false;
+        for (var i = 0; i < 200 && !claimed114b; i++)
+        {
+            view114b.DispatchClick(1, 1);
+            claimed114b = view114b.DispatchClickWasQueued;
+            if (!claimed114b) await Task.Delay(10);
+        }
+        Check(claimed114b, "114: the second fixture's clicks queue after its owner claims");
+        view114b.Evaluate("setTimeout(() => { const t = Date.now(); while (Date.now() - t < 2000); }, 300); 'ok'");
+        await Task.Delay(700); // owner busy
+        view114b.DispatchClick(20, 20);
+        Check(view114b.DispatchClickWasQueued, "114: a click queued behind the busy callback");
+        await view114b.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>window.__page = 'b';</script><p>page b</p>"));
+        await view114b.RunScriptsAsync();
+        var discarded114 = false;
+        for (var i = 0; i < 300 && !discarded114; i++)
+        {
+            discarded114 = view114b.QueuedInputsDiscarded >= 1;
+            if (!discarded114) await Task.Delay(20);
+        }
+        Check(discarded114, "114: input queued for a retired document was discarded, not executed against the new one");
+        Check((string?)view114b.Evaluate("window.__page") == "b", "114: the new document is live after the discard");
+        Console.WriteLine("Owner-queue input checks passed");
+    }
+    finally { BrowserPageView.OwnerPumpEnabled = false; BrowserPageView.OwnerInputEnabled = false; }
+}
+else Console.WriteLine("114: skipped (no Lexbor/JSC)");
 
 
 
