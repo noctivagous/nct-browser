@@ -3009,7 +3009,13 @@ feature flags set). 12 successive real wheel notches
 (mouse_event at window centre), per-notch first-changed-capture:
 77, 16, 19, 18, 17, 19, 17, 17, 18, 18, 17, 18 ms - p50 18,
 p95 19, max 77 (the max is the first notch, a warm-up rep; the
-remaining 11 reps span 16-19 ms). Settled production-default
+remaining 11 reps span 16-19 ms). POPULATION NOTE (Gate D
+completion, 2026-12-03): the p95 figure as reported describes the
+11 post-warm-up observations. Stated for both populations under
+nearest-rank: over ALL 12 observations including the warm-up rep,
+p95 is 77 ms; over the 11 post-warm-up observations, p95 is 19 ms.
+Both populations are now on the record; the original sentence
+above is unchanged. Settled production-default
 scrolling is at the capture cadence's floor: the endpoint
 cannot resolve a smaller latency than ~14-16 ms, so these
 figures read as "at or below measurement resolution" rather
@@ -3583,7 +3589,15 @@ original figures and rep list stand as written in the Report 8
 record; this note corrects the presentation, it does not replace
 the history. (Report 8's scenario S, n=12, is unaffected in
 substance: nearest-rank p95 of its rep list is 19 ms, as
-reported.) Gate D's busy-callback distribution (n=100, p95
+reported.) CORRECTION (Gate D completion,
+2026-12-03): that sentence is itself imprecise and is corrected
+here, with the original left visible. Nearest-rank p95 over all 12
+scenario-S observations INCLUDING the warm-up rep is 77 ms; the
+19 ms figure is the nearest-rank p95 over the 11 post-warm-up
+observations only. Scenario S is therefore not "unaffected" under
+the all-observations population: its all-12 nearest-rank figures
+are p50 18 ms, p95 77 ms, max 77 ms, and its post-warm-up figures
+are p50 18 ms, p95 19 ms, max 19 ms. Gate D's busy-callback distribution (n=100, p95
 35 ms, max 51 ms, Â±16 ms cadence) supersedes the n=6 point as
 the acceptance evidence for that configuration.
 
@@ -3608,3 +3622,254 @@ the acceptance evidence for that configuration.
   these flips â€” remains the user's separate decision; this gate
   only built and measured the candidate.
 
+
+## Gate D completion pass (2026-12-03, after Report 9)
+
+Run under the advisor's ruling on Report 9: combined activation
+conditionally approved; no further advisor round needed once these
+items pass; the activation LANDING awaits the user's separate
+authorisation and was NOT performed in this pass. No commits or
+pushes were made in this pass. Candidate worktree
+C:\dev\nct-r9-candidate (Gate C + the three default flips) stands
+as evidence. Every run below names its executable and hashes;
+feature env vars NCT_* were unset in all Gate D completion runs
+(the candidate's defaults come from the flipped code defaults).
+
+### Item 1 - Section 7 regime-awareness: HARNESS DONE; FULL-GREEN CERTIFICATION BLOCKED BY A GENUINE PRODUCT DEFECT (see below)
+
+Section 7 of src/Nct.Browser.Checks/Program.cs was rewritten to
+assert the behavioural contract in both regimes: both due timers
+execute, each exactly once, applicable ordering preserved, promise
+checkpoints preserved, unexpected exceptions/timeouts fail. Regime
+selection is by ownership ACTUALLY CLAIMED (a bounded poll of
+CurrentContext.OwnerState == Claimed and ExecutionOwner.HasClaimed,
+never the flag alone, never an arbitrary sleep). The owner-disabled
+regime asserts the explicit-pump path (PumpScriptTasks() == 2);
+the claimed regime asserts execution on the owner and that an
+external pump attempt executes nothing (PumpScriptTasks() == 0).
+The section 111 timing flake (Report 9: a 2 ms vs 1 ms assertion on
+whole-millisecond medians) was corrected minimally in the same
+scope: the bound is now indexedMs <= traversalMs + 2 with the
+reason recorded in the check text.
+
+As the advisor warned, the full candidate-default run exposed
+FURTHER synchronous-pumping assumptions beyond section 7. Each was
+exposed by a run, corrected the same way (regime-aware,
+contract-preserving, Checks/Program.cs ONLY - no product change),
+and the run then advanced past it:
+
+1. Section 7 scenario C: the wait condition read a variable before
+   it existed (typeof-guarded).
+2. DispatchClick sites (39 statement sites, sections 9-93) plus
+   section 11's Click helper and the labels section's
+   ClickInside/ClickNode: a queued click's outcome is awaited via
+   the published QueuedInputsProcessed/Discarded counters
+   (InputSettled helper) instead of assumed synchronous.
+3. Section 19b, section 21 (AbortSignal.timeout), and the
+   event-loop section: fixed pump-then-assert sequences converted
+   to bounded condition waits (pumps retained as signal).
+4. Section 85 (history): traversal and hashchange outcomes awaited
+   via a bounded poll (HW).
+5. Section 88 (IntersectionObserver) and section 89 (postMessage):
+   delivery checks converted to bounded polls (GW/PW); section 89's
+   non-delivery check now captures the queue length INSIDE the
+   posting evaluation (run-to-completion), because reading it from
+   a later evaluation races the owner's legitimate delivery.
+6. Section 90 (task/microtask ordering): the equality check on the
+   ordering log races the owner's legitimate early timer; the
+   first check now asserts the deterministic prefix and the timer
+   checks await the full strings (OW).
+7. Section 93b: a prevented link click under queued input cannot
+   report prevention through DispatchClick's return value; the
+   queued branch now subscribes to LinkNavigationRequested,
+   settles the input, and asserts zero navigation requests.
+8. Section 98 (webappapis): timer-effect checks awaited (WW); the
+   "waits for the pump" state is captured at the microtask
+   checkpoint itself (a second queued microtask), which is the
+   only read point that is race-free in both regimes.
+
+Harness certification in the CURRENT production regime (defaults
+off, main worktree 85cc670, run gd-main2, 2026-12-03): Checks exit
+0, 1558 ok / 0 FAIL, all section counts as expected (107x2, 108x9,
+109x15, 110x3, 111x10, 112x10, 113x30, 114x27, 115x17); Checks exe
+SHA-256 38F6E7D7...F714F0D, App exe 4C464DE0...D4FD583,
+JavaScriptCore.dll 55FE02DF...57584CF41. The final harness file
+(main worktree Program.cs, SHA-256 409413AD...B3B5FB) is ready to
+land as its own Checks commit; the parent lands it.
+
+PRODUCT DEFECT - the candidate-default full run is NOT green, and
+the blocker is a product defect, not a harness assumption (run
+gd-cand9, candidate Checks exe 9FEFF2FD...EFE45, App exe
+B68B417B...62F8C3): the Checks process died with an UNHANDLED
+ObjectDisposedException on the JsExecutionOwner thread:
+
+  System.ObjectDisposedException: Cannot access a disposed object.
+  Object name: 'Microsoft.Win32.SafeHandles.SafeWaitHandle'.
+     at System.Threading.WaitHandle.WaitOne(TimeSpan timeout)
+     at Nct.Browser.Core.JavaScript.JsExecutionOwner.Loop()
+       (JsExecutionOwner.cs line 210)
+
+Mechanism, from the source: JsExecutionOwner.Dispose() calls
+Stop() - which sets the stopped flag, signals, and joins the owner
+thread for at most 2 seconds - and then UNCONDITIONALLY disposes
+the signal handle. The loop's two WaitOne calls (phase 1, line
+169; phase 2, line 210) are NOT guarded against
+ObjectDisposedException, although the loop's engine calls are.
+If the owner thread is still alive after the join (inside a long
+callback, or descheduled between the stopped check and the wait),
+it waits on a disposed handle and the unhandled exception
+terminates the process. Trigger observed: a Checks view disposed
+in quick succession after the window.location-assignment section;
+the main thread continued passing sections (MutationObserver,
+modules) while the process was already doomed. The defect is
+intermittent (candidate runs cand3-cand8 passed this point and
+died later on harness checks; cand9 crashed here) and cannot
+occur in the owner-disabled regime (no owner thread). Per the
+gate's own rule, the test was NOT adapted to this: it is reported
+as a genuine product defect in the owner lifecycle (Report 8 WS2's
+state machine). It BLOCKS the Item 1 full-green certification and
+therefore blocks activation until fixed and the candidate-default
+suite re-run green end to end.
+
+Unexposed remainder, flagged honestly: because every
+candidate-default run stopped at or before section 98, sections
+94-97 were never reached in the claimed regime. Two fixed
+pump-then-assert sites in section 95 (the unhandledrejection
+delivery checks, Program.cs lines 5613 and 5618 in the final
+harness file) are the same class by inspection and are expected
+to need the same bounded-wait correction once the product defect
+is fixed and the run can proceed; they were not pre-emptively
+changed, because the gate corrects what runs expose.
+
+### Item 2 - Chrome comparison suite on the candidate: PASS (no new discrepancies)
+
+Candidate build at production defaults (App exe B68B417B...62F8C3),
+harness tools\compare\run-suite.ps1, DSF-1 reference Chrome for
+Testing 158.0.8127.88 on port 9224, testpages server on 8793:
+**25 passed, 1 failed of 26**. The single failure is
+metrics-fixture.html - the standing Times New Roman metrics
+difference (~1 px/line drift) already recorded in
+tasks-lists/responsiveness.md and tasks-lists/layout-compare.md.
+It is a KNOWN difference, not a new failure; no other fixture
+regressed. (The earlier baseline was stated as 24/25 when the
+manifest had 25 rows; the manifest now has 26 rows, with the same
+single known failure.) Evidence: C:\dev\sb-results\
+gd-compare-suite.txt and C:\dev\flight-evidence\
+compare-suite-*.json. A first attempt failed structurally (the
+driver named a wrong app exe path and the app never started;
+26/26 "nct side unreachable") - that attempt is void and is not
+the result reported here.
+
+### Item 3 - Per-fixture scroll verdicts on the candidate: PASS (both fixtures clean)
+
+Driver gd-scroll-fixture.ps1 (sb-own discipline; fresh UIA
+ScrollPattern fetched after settle - the Report 9 test-8 harness
+errors designed out). Candidate App exe B68B417B...62F8C3,
+production defaults, fixtures on port 8079:
+
+- long-text.html: settled in 3,308 ms; UIA vertical reps to
+  40/80/0 percent all read back exactly with a pixel change on
+  every rep (UIA percent = platform state; pixel change = visible
+  movement); 5 real wheel notches, first-changed-capture
+  66/34/34/34/35 ms; UIA percent after wheel 15.35 percent;
+  Responding throughout; 0 exception lines in the log slice.
+- many-fragments.html: settled in 3,306 ms; UIA reps 40/80/0
+  exact with pixel change on every rep; wheel first-pixel
+  33/34/33/35/34 ms; UIA percent after wheel 21.06 percent;
+  Responding throughout; 0 exception lines.
+
+No hang on either fixture. Evidence: C:\dev\sb-results\
+gd-scroll-lt.json / gd-scroll-mf.json.
+
+### Item 4 - Native-UI acknowledgement boundary: PASS (Gate B figure is a debug-endpoint artefact; native UI does not block)
+
+Bench instance ONLY was driven (separate process/window; the
+user's own windows untouched). Candidate at production defaults,
+fixture r9d-busy-long.html (240 s owner-busy loop), driver
+gd-native-ui.ps1:
+
+- Debug mode, same busy window: the debug-server /navigate
+  acknowledgement returned in 77 ms (response ok, started=True),
+  window Responding. In THIS busy regime the Gate B 3.3-3.5 s ack
+  did not reproduce; the figure belongs to Gate B's fixture/regime.
+- Native mode: the bench window's real address bar was clicked and
+  typed into with real key/mouse events DURING the busy callback.
+  The full URL (http://127.0.0.1:8079/tall.html) was accepted and
+  read back via UIA ValuePattern - click + select-all + 30
+  characters + readback in 1,177 ms total (including ~450 ms of
+  deliberate per-key delays). The window stayed Responding.
+- Enter drove a real navigation: the log shows fetch of tall.html
+  at 23:03:54.575, loaded 200 (21,455 bytes), page context
+  published and stage published by 23:03:54.589 - 14 ms - while
+  the busy script still had ~235 s to run. Input acceptance and
+  navigation REQUEST processing are therefore prompt and
+  non-blocking on the native path.
+- What did NOT complete within the 120 s observation bound: the
+  new page's full settle line ("navigation settled" for gen 2).
+  Settle completion is deferred behind the still-executing 240 s
+  script. That is the recorded indefinite-script limitation
+  (Item 6b below), not a synchronous native-UI block: the UI
+  thread never stopped responding, and the harness later stopped
+  the instance cleanly.
+
+Verdict: native interaction does not block synchronously; the
+Gate B acknowledgement finding is a debug-endpoint artefact.
+
+### Item 5 - Engine revision resolvability: PASS
+
+Fresh clone of git@github.com:noctivagous/nct-browser.git in a
+scratch directory (C:\dev\gd-clone-test, HEAD 85cc670) followed
+by the normal git submodule update --init
+external/nct-layout-engine: exit 0; the engine checked out at
+exactly 70b61f471b9e03e4ccfba02b54cf84b7e74dee42 (the recorded
+pointer) from the remote (.gitmodules URL
+git@github.com:noctivagous/nct-layout-engine.git), with no
+local-clone assistance. The pointer resolves through the normal
+checkout procedure; no landing blocker on this item.
+
+### Item 6 - Record corrections
+
+(a) Scenario S populations: amended above at the scenario S
+passage and at the Report 8 methodology-correction passage, with
+the original figures left visible. Nearest-rank p95 over all 12
+observations including the warm-up rep is 77 ms; over the 11
+post-warm-up observations it is 19 ms. The originally reported
+"p95 19" describes the post-warm-up population only.
+(b) INDEFINITE-SCRIPT SHUTDOWN LIMITATION, recorded as an accepted
+limitation for this activation: an indefinitely executing script
+preventing termination is an UNTESTED, UNRESOLVED resilience
+concern. No test in this programme runs a truly indefinite script
+against shutdown, navigation-settle completion, or context
+retirement; the Item 4 observation (a finite 240 s script
+deferring a new page's settle completion while the UI stays
+responsive) is the nearest evidence and does not settle the
+indefinite case. Accepted as a recorded limitation; it is not
+claimed resolved.
+(c) The Gate B residual (+40 MB / +1 thread across the extended
+lifecycle stress) stays recorded as an OBSERVATION, not a blocker,
+exactly as Report 9 left it (see the Gate B table above: the
+no-accumulation row passes with its warm-up note).
+
+### Gate D completion verdict
+
+| Item | Verdict |
+|---|---|
+| 1. Section 7 regime-awareness + full suite at production default | HARNESS DONE (both regimes certified where reached; main regime fully green 1558/0) - FULL-GREEN AT PRODUCTION DEFAULT **BLOCKED by a genuine product defect** (JsExecutionOwner Dispose race, above) |
+| 2. Chrome comparison suite | PASS - 25/26, only the known Times metrics difference |
+| 3. Per-fixture scroll verdicts | PASS - both fixtures clean |
+| 4. Native-UI acknowledgement boundary | PASS - debug-endpoint artefact; native UI prompt; settle deferral = recorded limitation 6(b) |
+| 5. Engine revision resolvability | PASS - 70b61f4 resolves from the remote via the normal procedure |
+| 6. Record corrections | DONE - (a) populations stated, originals visible; (b) limitation recorded; (c) residual stands as observation |
+
+**NOT ALL activation conditions are met.** Five of six items
+pass; Item 1's full-green certification is blocked by the
+JsExecutionOwner disposal defect, which must be fixed in product
+code (outside this pass's change set) and the candidate-default
+suite then re-run green end to end - at which point sections
+94-97 will also be exercised in the claimed regime for the first
+time and the two flagged section-95 sites corrected if the run
+exposes them. The activation landing itself remains the user's
+separate authorisation in any case. The "What remains unproven"
+list above is superseded by this section for its first three
+bullets (section 7 harness change: made; comparison suite:
+re-run; per-fixture verdicts: obtained) and stands for the rest.
