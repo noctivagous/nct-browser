@@ -4720,13 +4720,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// owner thread; the shell marshals its focus follow-up.</summary>
     public event Action? QueuedInputProcessed;
 
-    /// <summary>Spatial fragment index prototype (scrolling
-    /// programme, Report 5, WS2): when enabled, each committed
-    /// layout of at least FragmentIndexMinFragments fragments gets a
-    /// band index that paints pre-filter through. Enabled by
-    /// NCT_FRAG_INDEX=1. Public so the Checks harness can toggle it
-    /// in-process.</summary>
-    public static bool FragmentIndexEnabled = Environment.GetEnvironmentVariable("NCT_FRAG_INDEX") == "1";
+    /// <summary>Spatial fragment index (scrolling programme,
+    /// Report 5, WS2; DEFAULT-ON activation Report 8, WS1): each
+    /// committed layout of at least FragmentIndexMinFragments
+    /// fragments gets a band index that paints pre-filter through.
+    /// Enabled by default; NCT_FRAG_INDEX=0 is the diagnostic /
+    /// rollback opt-out and NCT_FRAG_INDEX=1 an explicit on. Public
+    /// so the Checks harness can toggle it in-process.</summary>
+    public static bool FragmentIndexEnabled = Environment.GetEnvironmentVariable("NCT_FRAG_INDEX") != "0";
 
     /// <summary>Test seams for the layout-ownership regression
     /// (scrolling programme, Report 7, WS1): invoked inside every full
