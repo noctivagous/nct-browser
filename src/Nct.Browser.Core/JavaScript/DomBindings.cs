@@ -67,6 +67,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr wheelEventClass;
     private IntPtr inputEventClass;
     private IntPtr compositionEventClass;
+    private IntPtr animationEventClass;
     private IntPtr mediaQueryListEventClass;
     private IntPtr mediaQueryListClass;
     private IntPtr attrClass;
@@ -568,6 +569,11 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callCreateElementNS = CallCreateElementNS;
     private static readonly CallAsFunctionCallback callCreateTextNode = CallCreateTextNode;
     private static readonly GetPropertyCallback getTemplateContent = GetTemplateContent;
+    private static readonly GetPropertyCallback getSlotName = GetSlotName;
+    private static readonly SetPropertyCallback setSlotName = SetSlotName;
+    private static readonly GetPropertyCallback getAssignedSlot = GetAssignedSlot;
+    private static readonly CallAsFunctionCallback callSlotAssignedNodes = CallSlotAssignedNodes;
+    private static readonly CallAsFunctionCallback callSlotAssignedElements = CallSlotAssignedElements;
     private static readonly GetPropertyCallback getOwnerDocument = GetOwnerDocument;
     private static readonly GetPropertyCallback getDocumentOwnerDocument = GetDocumentOwnerDocument;
     private static readonly GetPropertyCallback getImplementation = GetImplementation;
@@ -847,6 +853,9 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getRepeat = GetRepeat;
     private static readonly GetPropertyCallback getIsComposing = GetIsComposing;
     private static readonly GetPropertyCallback getDeltaX = GetDeltaX;
+    private static readonly GetPropertyCallback getAnimationEventName = GetAnimationEventName;
+    private static readonly GetPropertyCallback getElapsedTime = GetElapsedTime;
+    private static readonly GetPropertyCallback getPseudoElement = GetPseudoElement;
     private static readonly GetPropertyCallback getDeltaY = GetDeltaY;
     private static readonly GetPropertyCallback getDeltaZ = GetDeltaZ;
     private static readonly GetPropertyCallback getDeltaMode = GetDeltaMode;
@@ -1127,6 +1136,7 @@ internal sealed class DomBindings : IDisposable
         wheelEventClass = CreateClass("NctWheelEvent", WheelEventValues(), MouseEventFunctions());
         inputEventClass = CreateClass("NctInputEvent", InputEventValues(), EventFunctions());
         compositionEventClass = CreateClass("NctCompositionEvent", CompositionEventValues(), EventFunctions());
+        animationEventClass = CreateClass("NctAnimationEvent", AnimationEventValues(), EventFunctions());
         mediaQueryListEventClass = CreateClass("NctMediaQueryListEvent", MediaQueryListEventValues(), EventFunctions());
         mediaQueryListClass = CreateClass("NctMediaQueryList", MediaQueryListValues(), MediaQueryListFunctions());
         attrClass = CreateClass("NctAttr", AttrValues(), []);
@@ -4590,6 +4600,8 @@ internal sealed class DomBindings : IDisposable
         ("offsetHeight", getOffsetHeight, null, 2),
         ("shadowRoot", getShadowRoot, null, 2),
         ("content", getTemplateContent, null, 2),
+        ("name", getSlotName, setSlotName, 0),
+        ("assignedSlot", getAssignedSlot, null, 2),
         ("ownerDocument", getOwnerDocument, null, 2),
         ("style", getStyle, null, 2)
     ];
@@ -4597,6 +4609,8 @@ internal sealed class DomBindings : IDisposable
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
     [
         ("getContext", callCanvasGetContext, 0),
+        ("assignedNodes", callSlotAssignedNodes, 0),
+        ("assignedElements", callSlotAssignedElements, 0),
         ("toDataURL", callCanvasToDataUrl, 0),
         ("getAttribute", callGetAttribute, 0),
         ("getAttributeNS", callGetAttributeNS, 0),
@@ -6256,6 +6270,64 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    // ---- slot surface (tranche 4) -------------------------------------
+    // HTMLSlotElement's members, host-dispatched from the flat element
+    // surface the way template.content is: `name` reflects the name
+    // attribute on <slot> elements only (undefined elsewhere - the
+    // pre-tranche behaviour for every other element kind),
+    // assignedNodes / assignedElements answer the HONEST current
+    // state (no distribution is implemented, so the lists are empty),
+    // and assignedSlot is null for every slotable node (Element and
+    // Text). Slot distribution itself is the consultation-gated
+    // cluster and is NOT built here.
+
+    private static bool IsSlotElement(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node)
+        && string.Equals(node.Name, "slot", StringComparison.OrdinalIgnoreCase);
+
+    private static IntPtr GetSlotName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return target is not null && IsSlotElement(target.Node)
+            ? MakeString(ctx, target.Node.GetAttribute("name") ?? "")
+            : JSValueMakeUndefined(ctx);
+    }
+
+    private static bool SetSlotName(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsSlotElement(target.Node)) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "name", ToManagedString(ctx, value)));
+    }
+
+    private static IntPtr GetAssignedSlot(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return target is not null && target.Node.Kind is BrowserNodeKind.Element or BrowserNodeKind.Text
+            ? JSValueMakeNull(ctx) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallSlotAssignedNodes(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        return target is not null && IsSlotElement(target.Node)
+            ? JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _)
+            : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallSlotAssignedElements(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        return target is not null && IsSlotElement(target.Node)
+            ? JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _)
+            : JSValueMakeUndefined(ctx);
+    }
+
     private static IntPtr GetImplementation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -7896,6 +7968,11 @@ internal sealed class DomBindings : IDisposable
         public string InputType = "";
         public string MediaText = "";
         public bool MatchesValue;
+        // AnimationEvent (tranche 4 census amendment): the kevlar
+        // build names the bare global in decorator metadata.
+        public string AnimationName = "";
+        public double ElapsedTime;
+        public string PseudoElement = "";
     }
 
     private sealed class AttrState
@@ -8298,9 +8375,27 @@ internal sealed class DomBindings : IDisposable
         documentTypePrototype = MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
         MakeInterface("HTMLTemplateElement", htmlElementPrototype, InterfaceKind.Illegal);
         MakeInterface("DocumentFragment", nodePrototype, InterfaceKind.Illegal);
-        MakeInterface("CharacterData", nodePrototype, InterfaceKind.Illegal);
-        MakeInterface("Text", nodePrototype, InterfaceKind.Text);
+        var characterDataPrototype = MakeInterface("CharacterData", nodePrototype, InterfaceKind.Illegal);
+        var textPrototype = MakeInterface("Text", nodePrototype, InterfaceKind.Text);
         MakeInterface("Comment", nodePrototype, InterfaceKind.Comment);
+        // Tranche 4 (missing-interface census): the two character-data
+        // kinds the ShadyDOM patch table patches unconditionally. The
+        // DOM model has no CDATA or processing-instruction node kind
+        // (BrowserNodeKind is Document / Element / Text / Comment),
+        // so these are patchable interface shells whose instanceof is
+        // never true for an engine node - recorded in the ledger.
+        MakeInterface("CDATASection", textPrototype, InterfaceKind.Illegal);
+        MakeInterface("ProcessingInstruction", characterDataPrototype, InterfaceKind.Illegal);
+        // Referenced by the kevlar build family: window.Range is
+        // read on a deferred path in the downloaded build, and the
+        // build served in the tranche-4 close-out (dj9j8Ua1l2Y)
+        // references the bare global during evaluation - script 27
+        // died on it after this tranche's first attempt. Shells
+        // only: no createRange and no boundary-point machinery
+        // exist yet (interface-present, range-machinery-absent in
+        // the ledger).
+        var abstractRangePrototype = MakeInterface("AbstractRange", IntPtr.Zero, InterfaceKind.Illegal);
+        MakeInterface("Range", abstractRangePrototype, InterfaceKind.Illegal);
         MakeInterface("NodeList", IntPtr.Zero, InterfaceKind.Illegal);
         MakeInterface("HTMLCollection", IntPtr.Zero, InterfaceKind.Illegal);
         var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
@@ -8314,14 +8409,195 @@ internal sealed class DomBindings : IDisposable
         MakeInterface("WheelEvent", mouseEventPrototype, InterfaceKind.WheelEvent);
         MakeInterface("InputEvent", uiEventPrototype, InterfaceKind.InputEvent);
         MakeInterface("CompositionEvent", uiEventPrototype, InterfaceKind.CompositionEvent);
+        MakeInterface("AnimationEvent", eventPrototype, InterfaceKind.AnimationEvent);
         MakeInterface("MediaQueryList", eventTargetPrototype, InterfaceKind.Illegal);
         MakeInterface("MediaQueryListEvent", eventPrototype, InterfaceKind.MediaQueryListEvent);
+        InstallElementInterfaces();
+        InstallDOMException();
+        InstallCssNamespace();
+        InstallWindowInterface(eventTargetPrototype);
+    }
+
+    // ---- tranche 4: census interfaces ----------------------------------
+    // Everything in this block exists because the Part A census of the
+    // served YouTube bundles showed a reference NCT did not satisfy
+    // (tasks-lists/youtube-capability-programme.md, tranche 4). The
+    // exposure depth per interface follows the census: real tag-backed
+    // interfaces for element kinds the engine creates, shells where a
+    // bundle only patches or names the global, and per-interface
+    // deviations recorded in the ledger.
+
+    /// <summary>The HTML element interface for each tag name the
+    /// engine creates, keyed by interface name. HTMLTemplateElement
+    /// is deliberately absent: it predates the table and its
+    /// instanceof arm resolves through IsTemplateElement.</summary>
+    private static readonly IReadOnlyDictionary<string, string[]> TagInterfaces = new Dictionary<string, string[]>
+    {
+        ["HTMLAnchorElement"] = ["a"],
+        ["HTMLAreaElement"] = ["area"],
+        ["HTMLAudioElement"] = ["audio"],
+        ["HTMLBRElement"] = ["br"],
+        ["HTMLBaseElement"] = ["base"],
+        ["HTMLBodyElement"] = ["body"],
+        ["HTMLButtonElement"] = ["button"],
+        ["HTMLCanvasElement"] = ["canvas"],
+        ["HTMLDListElement"] = ["dl"],
+        ["HTMLDataElement"] = ["data"],
+        ["HTMLDataListElement"] = ["datalist"],
+        ["HTMLDetailsElement"] = ["details"],
+        ["HTMLDialogElement"] = ["dialog"],
+        ["HTMLDivElement"] = ["div"],
+        ["HTMLEmbedElement"] = ["embed"],
+        ["HTMLFieldSetElement"] = ["fieldset"],
+        ["HTMLFormElement"] = ["form"],
+        ["HTMLHRElement"] = ["hr"],
+        ["HTMLHeadElement"] = ["head"],
+        ["HTMLHeadingElement"] = ["h1", "h2", "h3", "h4", "h5", "h6"],
+        ["HTMLHtmlElement"] = ["html"],
+        ["HTMLIFrameElement"] = ["iframe"],
+        ["HTMLImageElement"] = ["img"],
+        ["HTMLInputElement"] = ["input"],
+        ["HTMLLIElement"] = ["li"],
+        ["HTMLLabelElement"] = ["label"],
+        ["HTMLLegendElement"] = ["legend"],
+        ["HTMLLinkElement"] = ["link"],
+        ["HTMLMapElement"] = ["map"],
+        ["HTMLMediaElement"] = ["audio", "video"],
+        ["HTMLMenuElement"] = ["menu"],
+        ["HTMLMetaElement"] = ["meta"],
+        ["HTMLMeterElement"] = ["meter"],
+        ["HTMLModElement"] = ["ins", "del"],
+        ["HTMLOListElement"] = ["ol"],
+        ["HTMLObjectElement"] = ["object"],
+        ["HTMLOptGroupElement"] = ["optgroup"],
+        ["HTMLOptionElement"] = ["option"],
+        ["HTMLOutputElement"] = ["output"],
+        ["HTMLParagraphElement"] = ["p"],
+        ["HTMLParamElement"] = ["param"],
+        ["HTMLPictureElement"] = ["picture"],
+        ["HTMLPreElement"] = ["pre"],
+        ["HTMLProgressElement"] = ["progress"],
+        ["HTMLQuoteElement"] = ["blockquote", "q"],
+        ["HTMLScriptElement"] = ["script"],
+        ["HTMLSelectElement"] = ["select"],
+        ["HTMLSlotElement"] = ["slot"],
+        ["HTMLSourceElement"] = ["source"],
+        ["HTMLSpanElement"] = ["span"],
+        ["HTMLStyleElement"] = ["style"],
+        ["HTMLTableCaptionElement"] = ["caption"],
+        ["HTMLTableCellElement"] = ["td", "th"],
+        ["HTMLTableColElement"] = ["col", "colgroup"],
+        ["HTMLTableElement"] = ["table"],
+        ["HTMLTableRowElement"] = ["tr"],
+        ["HTMLTableSectionElement"] = ["tbody", "thead", "tfoot"],
+        ["HTMLTextAreaElement"] = ["textarea"],
+        ["HTMLTimeElement"] = ["time"],
+        ["HTMLTitleElement"] = ["title"],
+        ["HTMLTrackElement"] = ["track"],
+        ["HTMLUListElement"] = ["ul"],
+        ["HTMLVideoElement"] = ["video"],
+    };
+
+    private static readonly HashSet<string> KnownHtmlTags =
+        new(TagInterfaces.Values.SelectMany(tags => tags).Concat(["template"]));
+
+    private void InstallElementInterfaces()
+    {
+        var mediaPrototype = MakeInterface("HTMLMediaElement", htmlElementPrototype, InterfaceKind.Illegal);
+        foreach (var name in TagInterfaces.Keys)
+        {
+            if (name is "HTMLMediaElement") continue;
+            var parent = name is "HTMLAudioElement" or "HTMLVideoElement" ? mediaPrototype : htmlElementPrototype;
+            MakeInterface(name, parent, InterfaceKind.Illegal);
+        }
+        MakeInterface("HTMLUnknownElement", htmlElementPrototype, InterfaceKind.Illegal);
+        // Referenced by the kevlar build's decorator metadata only;
+        // the engine has no fenced-frame element kind, so this is a
+        // shell: <fencedframe> elements resolve to HTMLUnknownElement
+        // and instanceof HTMLFencedFrameElement is never true.
+        MakeInterface("HTMLFencedFrameElement", htmlElementPrototype, InterfaceKind.Illegal);
+    }
+
+    /// <summary>An element is HTMLUnknownElement when it is an HTML
+    /// element whose tag is in no known interface's tag set and is
+    /// not a valid (actual or potential) custom element name - the
+    /// HTML standard's create-an-element rule.</summary>
+    private bool IsHtmlUnknownElement(BrowserDocument.Node node)
+    {
+        if (node.Kind != BrowserNodeKind.Element || node.Name is null || InSvgSubtree(node)) return false;
+        if (node.Namespace is not (null or "http://www.w3.org/1999/xhtml")) return false;
+        if (KnownHtmlTags.Contains(node.Name)) return false;
+        if (IsValidCustomElementName(node.Name)) return false;
+        if (customizedElements.ContainsKey(node.Id)) return false;
+        return true;
+    }
+
+    private void InstallWindowInterface(IntPtr eventTargetPrototype)
+    {
+        // The Window interface object itself: constructor global,
+        // prototype chained to EventTarget.prototype, and the
+        // hasInstance predicate resolves the global object as a
+        // Window. What this build CANNOT do is place that
+        // prototype in the global object's own chain:
+        // JSObjectSetPrototype on the JSC global object is a
+        // silent no-op and Object.setPrototypeOf(window, ...)
+        // throws 'Cannot set prototype of immutable prototype
+        // object' (both measured, tranche 4) - the C-API global
+        // object's [[Prototype]] is immutable. The ShadyDOM
+        // installer therefore still cannot read its saved
+        // natives back through the window; that is the realm
+        // construction question, recorded in the ledger as this
+        // tranche's closing blocker, not papered over here.
+        MakeInterface("Window", eventTargetPrototype, InterfaceKind.Illegal);
+    }
+
+    private void InstallDOMException()
+    {
+        // A real constructible interface (the kevlar build does
+        // `new DOMException(message, name)` in its abort machinery):
+        // instances are plain objects built on DOMException.prototype,
+        // whose own prototype is Error.prototype, carrying message /
+        // name / legacy code. The 25 legacy code constants sit on
+        // both the constructor and the prototype, per spec.
+        var errorPrototype = EvaluateFunction("(Error.prototype)");
+        var proto = MakeInterface("DOMException", errorPrototype, InterfaceKind.DOMException);
+        var ctor = GetNamedProp(context, JSContextGetGlobalObject(context), "DOMException");
+        (string, double)[] codes =
+        [
+            ("INDEX_SIZE_ERR", 1), ("DOMSTRING_SIZE_ERR", 2), ("HIERARCHY_REQUEST_ERROR", 3),
+            ("WRONG_DOCUMENT_ERR", 4), ("INVALID_CHARACTER_ERR", 5), ("NO_DATA_ALLOWED_ERR", 6),
+            ("NO_MODIFICATION_ALLOWED_ERR", 7), ("NOT_FOUND_ERR", 8), ("NOT_SUPPORTED_ERR", 9),
+            ("INUSE_ATTRIBUTE_ERR", 10), ("INVALID_STATE_ERR", 11), ("SYNTAX_ERR", 12),
+            ("INVALID_MODIFICATION_ERR", 13), ("NAMESPACE_ERR", 14), ("INVALID_ACCESS_ERR", 15),
+            ("VALIDATION_ERR", 16), ("TYPE_MISMATCH_ERR", 17), ("SECURITY_ERR", 18),
+            ("NETWORK_ERR", 19), ("ABORT_ERR", 20), ("URL_MISMATCH_ERR", 21),
+            ("QUOTA_EXCEEDED_ERR", 22), ("TIMEOUT_ERR", 23), ("INVALID_NODE_TYPE_ERR", 24),
+            ("DATA_CLONE_ERR", 25),
+        ];
+        foreach (var (codeName, codeValue) in codes)
+        {
+            var value = JSValueMakeNumber(context, codeValue);
+            SetProp(ctor, codeName, value);
+            SetProp(proto, codeName, value);
+        }
+    }
+
+    private void InstallCssNamespace()
+    {
+        // The CSS namespace object. The served bundles guard on it at
+        // load (typeof CSS / !CSS.supports feature detection), so
+        // `supports` stays ABSENT - that is the answer the guards are
+        // written to handle - plus one deferred unguarded call,
+        // CSS.escape, a pure string function implemented to spec.
+        var css = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(css, "escape", EvaluateFunction("(function escape(ident) { var s = String(ident); var out = ''; for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); if (c === 0) { out += '\\uFFFD'; continue; } if ((c >= 1 && c <= 31) || c === 127 || (i === 0 && c >= 48 && c <= 57) || (i === 1 && c >= 48 && c <= 57 && s.charCodeAt(0) === 45)) { out += '\\\\' + c.toString(16) + ' '; continue; } if (i === 0 && c === 45 && s.length === 1) { out += '\\\\-'; continue; } if (c >= 128 || c === 45 || c === 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { out += s.charAt(i); continue; } out += '\\\\' + s.charAt(i); } return out; })"));
+        SetGlobal("CSS", css);
     }
 
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent }
 
     /// <summary>Creates an interface constructor and its prototype.
     /// The constructor is a real JavaScript function, evaluated from
@@ -8351,6 +8627,8 @@ internal sealed class DomBindings : IDisposable
             InterfaceKind.CompositionEvent => "(function CompositionEvent(type, init) { return __nctConstructEvent(type, init, 'CompositionEvent'); })",
             InterfaceKind.MediaQueryListEvent => "(function MediaQueryListEvent(type, init) { return __nctConstructEvent(type, init, 'MediaQueryListEvent'); })",
             InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
+            InterfaceKind.AnimationEvent => "(function AnimationEvent(type, init) { return __nctConstructEvent(type, init, 'AnimationEvent'); })",
+            InterfaceKind.DOMException => "(function DOMException(message, name) { if (!new.target) throw new TypeError('DOMException constructor: use new.'); var codes = {IndexSizeError:1,DOMStringSizeError:2,HierarchyRequestError:3,WrongDocumentError:4,InvalidCharacterError:5,NoDataAllowedError:6,NoModificationAllowedError:7,NotFoundError:8,NotSupportedError:9,InUseAttributeError:10,InvalidStateError:11,SyntaxError:12,InvalidModificationError:13,NamespaceError:14,InvalidAccessError:15,ValidationError:16,TypeMismatchError:17,SecurityError:18,NetworkError:19,AbortError:20,URLMismatchError:21,QuotaExceededError:22,TimeoutError:23,InvalidNodeTypeError:24,DataCloneError:25}; var o = {}; Object.setPrototypeOf(o, DOMException.prototype); o.message = message === undefined ? '' : String(message); o.name = name === undefined ? 'Error' : String(name); o.code = codes[o.name] || 0; return o; })",
             InterfaceKind.Text => "(function Text(data) { return __nctConstructText(data); })",
             InterfaceKind.Comment => "(function Comment(data) { return __nctConstructComment(data); })",
             _ => $"(function {name}() {{ throw new TypeError('Illegal constructor'); }})",
@@ -8462,6 +8740,12 @@ internal sealed class DomBindings : IDisposable
                 state.MediaText = InitString(ctx, init, "media", "");
                 state.MatchesValue = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "matches"));
             }
+            if (kind == "AnimationEvent")
+            {
+                state.AnimationName = InitString(ctx, init, "animationName", "");
+                state.ElapsedTime = InitNumber(ctx, init, "elapsedTime", 0);
+                state.PseudoElement = InitString(ctx, init, "pseudoElement", "");
+            }
         }
         var cls = kind switch
         {
@@ -8473,6 +8757,7 @@ internal sealed class DomBindings : IDisposable
             "WheelEvent" => wheelEventClass,
             "InputEvent" => inputEventClass,
             "CompositionEvent" => compositionEventClass,
+            "AnimationEvent" => animationEventClass,
             "MediaQueryListEvent" => mediaQueryListEventClass,
             _ => eventClass,
         };
@@ -8611,6 +8896,20 @@ internal sealed class DomBindings : IDisposable
         .. UIEventValues(),
         ("data", getCompositionData, null, 2)
     ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] AnimationEventValues() =>
+    [
+        .. EventValues(),
+        ("animationName", getAnimationEventName, null, 2),
+        ("elapsedTime", getElapsedTime, null, 2),
+        ("pseudoElement", getPseudoElement, null, 2)
+    ];
+
+    private static IntPtr GetAnimationEventName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.AnimationName ?? ""); }
+
+    private static IntPtr GetElapsedTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ElapsedTime ?? 0); }
+
+    private static IntPtr GetPseudoElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.PseudoElement ?? ""); }
 
     private (string, CallAsFunctionCallback, uint)[] MouseEventFunctions() =>
     [
@@ -9260,7 +9559,14 @@ internal sealed class DomBindings : IDisposable
         ordinaryInstanceOfHelper = EvaluateFunction("((function(o,c){try{return c.prototype.isPrototypeOf(o);}catch(e){return false;}}))");
         shadowRootClass = CreateClass("NctShadowRoot", ShadowRootValues(), ShadowRootFunctions());
         MakeInterface("ShadowRoot", nodePrototype, InterfaceKind.Illegal);
+        // The registry object's prototype IS
+        // CustomElementRegistry.prototype: the ShadyDOM bundle
+        // defineProperty()s "define" onto that prototype right
+        // after assigning customElements.define, and the two must
+        // be one method on one chain (tranche 4 census).
+        var registryPrototype = MakeInterface("CustomElementRegistry", IntPtr.Zero, InterfaceKind.Illegal);
         var registry = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        JSObjectSetPrototype(context, registry, registryPrototype);
         SetProp(registry, "define", MakeHostFunction("customElements.define"));
         SetProp(registry, "get", MakeHostFunction("customElements.get"));
         SetProp(registry, "whenDefined", MakeHostFunction("customElements.whenDefined"));
@@ -9723,7 +10029,7 @@ internal sealed class DomBindings : IDisposable
         }
         var obj = args[0];
         if (obj == JSContextGetGlobalObject(ctx))
-            return JSValueMakeBoolean(ctx, name == "EventTarget");
+            return JSValueMakeBoolean(ctx, name is "EventTarget" or "Window");
         if (name == "NodeList")
             return JSValueMakeBoolean(ctx, JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctNodeList")));
         MqlState? mql = null;
@@ -9748,6 +10054,11 @@ internal sealed class DomBindings : IDisposable
         if (target is not null)
         {
             var node = target.Node;
+            if (name == "HTMLUnknownElement")
+                return JSValueMakeBoolean(ctx, target.Bindings.IsHtmlUnknownElement(node));
+            if (TagInterfaces.TryGetValue(name, out var tagSet))
+                return JSValueMakeBoolean(ctx, node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node)
+                    && node.Name is not null && tagSet.Contains(node.Name));
             return JSValueMakeBoolean(ctx, name switch
             {
                 "EventTarget" or "Node" => true,
@@ -9779,9 +10090,28 @@ internal sealed class DomBindings : IDisposable
                 "WheelEvent" => state.Kind == "WheelEvent",
                 "InputEvent" => state.Kind == "InputEvent",
                 "CompositionEvent" => state.Kind == "CompositionEvent",
+                "AnimationEvent" => state.Kind == "AnimationEvent",
                 "MediaQueryListEvent" => state.Kind == "MediaQueryListEvent",
                 _ => false
             });
+        if (name is "DOMException" or "CustomElementRegistry")
+        {
+            // Plain-object interfaces whose instances are not node
+            // wrappers: resolve by the ordinary prototype walk
+            // (DOMException instances are built on
+            // DOMException.prototype; the customElements object is
+            // chained to CustomElementRegistry.prototype).
+            if (ordinaryInstanceOfHelper == IntPtr.Zero) return JSValueMakeBoolean(ctx, false);
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            try
+            {
+                Marshal.WriteIntPtr(buffer, 0, obj);
+                Marshal.WriteIntPtr(buffer, IntPtr.Size, thisObject);
+                var result = JSObjectCallAsFunction(ctx, ordinaryInstanceOfHelper, JSContextGetGlobalObject(ctx), 2, buffer, out _);
+                return JSValueMakeBoolean(ctx, result != IntPtr.Zero && JSValueToBoolean(ctx, result));
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
         return JSValueMakeBoolean(ctx, false);
     }
 

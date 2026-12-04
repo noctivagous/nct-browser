@@ -8216,6 +8216,50 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("132: skipped (no Lexbor/JSC)");
 
+// ---- 133. Missing-interface census exposure (tranche 4).
+// The interfaces the served YouTube bundles reference that
+// the bindings did not expose: the ShadyDOM patch table's
+// CDATASection / ProcessingInstruction / Window /
+// HTMLSlotElement, the CustomElementRegistry identity, the
+// HTML*Element family the kevlar build names in decorator
+// metadata, a constructible DOMException, and the CSS
+// namespace object. Exposure depth follows the census:
+// real tag-backed instanceof for element kinds the engine
+// creates, honest empty slot assignment (no distribution),
+// shells where a bundle only patches or names the global.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var iFetch = new Iface133Fetcher();
+    using var iView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), iFetch), iFetch, pageCapabilities: networkGrant);
+    await iView.NavigateAsync(new Uri("https://iface133.test/page"));
+    await iView.RunScriptsAsync();
+    string IEv(string s) => iView.Evaluate(s) as string ?? "";
+    bool IB(string s) => IEv(s) == "yes";
+    Check(IB("['CDATASection','ProcessingInstruction','Window','CustomElementRegistry','DOMException','HTMLSlotElement','HTMLDivElement','HTMLMediaElement','HTMLVideoElement','HTMLUnknownElement','HTMLFencedFrameElement'].every(function (k) { return typeof window[k] === 'function'; }) && typeof CSS === 'object' ? 'yes' : 'no'"), "133: the census interfaces exist as constructor globals (and CSS as a namespace object)");
+    Check(IB("Object.getPrototypeOf(HTMLSlotElement.prototype) === HTMLElement.prototype && Object.getPrototypeOf(HTMLDivElement.prototype) === HTMLElement.prototype && Object.getPrototypeOf(HTMLHeadingElement.prototype) === HTMLElement.prototype ? 'yes' : 'no'"), "133: element interface prototypes chain to HTMLElement.prototype");
+    Check(IB("Object.getPrototypeOf(HTMLVideoElement.prototype) === HTMLMediaElement.prototype && Object.getPrototypeOf(HTMLAudioElement.prototype) === HTMLMediaElement.prototype && Object.getPrototypeOf(HTMLMediaElement.prototype) === HTMLElement.prototype ? 'yes' : 'no'"), "133: the media interfaces chain through HTMLMediaElement");
+    Check(IB("Object.getPrototypeOf(CDATASection.prototype) === Text.prototype && Object.getPrototypeOf(ProcessingInstruction.prototype) === CharacterData.prototype && Object.getPrototypeOf(Window.prototype) === EventTarget.prototype && Object.getPrototypeOf(DOMException.prototype) === Error.prototype ? 'yes' : 'no'"), "133: CDATASection, ProcessingInstruction, Window and DOMException prototypes chain per spec");
+    Check(IB("Object.getPrototypeOf(customElements) === CustomElementRegistry.prototype && (customElements instanceof CustomElementRegistry) ? 'yes' : 'no'"), "133: the customElements object's prototype is CustomElementRegistry.prototype");
+    Check(IB("(function(){ var d = document.getElementById('d'); return (d instanceof HTMLDivElement) && !(d instanceof HTMLSpanElement) && (d instanceof HTMLElement) && (d instanceof Element) ? 'yes' : 'no'; })()"), "133: a div resolves to HTMLDivElement and not to sibling interfaces");
+    Check(IB("(function(){ var s = document.getElementById('sl'); var v = document.getElementById('v'); var td = document.getElementById('td'); var h = document.getElementById('h'); return (s instanceof HTMLSlotElement) && (v instanceof HTMLVideoElement) && (v instanceof HTMLMediaElement) && !(v instanceof HTMLAudioElement) && (td instanceof HTMLTableCellElement) && (h instanceof HTMLHeadingElement) ? 'yes' : 'no'; })()"), "133: slot, video, table-cell and heading elements resolve to their interfaces");
+    Check(IB("(function(){ var f = document.getElementById('ff'); var w = document.createElement('wibble'); var c = document.createElement('x-t4'); return (f instanceof HTMLUnknownElement) && !(f instanceof HTMLFencedFrameElement) && (w instanceof HTMLUnknownElement) && (c instanceof HTMLElement) && !(c instanceof HTMLUnknownElement) ? 'yes' : 'no'; })()"), "133: unknown tags (incl. fencedframe) resolve to HTMLUnknownElement; custom names resolve to HTMLElement");
+    Check(IB("(function(){ var t = document.createTextNode('x'); return !(t instanceof CDATASection) && (t instanceof Text) && (window instanceof Window) && (window instanceof EventTarget) ? 'yes' : 'no'; })()"), "133: text nodes are not CDATASection; the global object resolves as Window and EventTarget");
+    Check(IB("(function(){ var names = ['HTMLDivElement','HTMLSlotElement','Window','CDATASection','ProcessingInstruction','CustomElementRegistry']; return names.every(function (n) { try { new window[n](); return false; } catch (e) { return e instanceof TypeError; } }) ? 'yes' : 'no'; })()"), "133: the illegal constructors throw TypeError");
+    Check(IB("(function(){ var f = function () { return 'wrapped'; }; HTMLDivElement.prototype.__t4mark = f; var ok = HTMLDivElement.prototype.__t4mark === f && HTMLDivElement.prototype.__t4mark() === 'wrapped'; delete HTMLDivElement.prototype.__t4mark; return ok ? 'yes' : 'no'; })()"), "133: patch tolerance - a script-assigned prototype member is stored and invoked through the prototype");
+    Check(IB("(function(){ Object.defineProperty(Window.prototype, '__t4probe', { value: 42, configurable: true }); var ok = Window.prototype.__t4probe === 42; delete Window.prototype.__t4probe; return ok ? 'yes' : 'no'; })()"), "133: patch tolerance - defineProperty on Window.prototype stores the value on the prototype object");
+    Check(IB("(function(){ var s = document.getElementById('sl'); return s.name === 'hdr' ? 'yes' : 'no'; })()"), "133: slot.name reflects the name attribute");
+    Check(IB("(function(){ var s = document.getElementById('sl'); s.name = 'zz'; var ok = s.getAttribute('name') === 'zz' && s.name === 'zz'; s.name = 'hdr'; return ok && document.createElement('slot').name === '' ? 'yes' : 'no'; })()"), "133: slot.name writes through to the attribute; an unnamed slot reads empty");
+    Check(IB("(function(){ var s = document.getElementById('sl'); var a = s.assignedNodes(); var b = s.assignedElements(); var c = s.assignedNodes({ flatten: true }); return Array.isArray(a) && a.length === 0 && Array.isArray(b) && b.length === 0 && c.length === 0 ? 'yes' : 'no'; })()"), "133: assignedNodes / assignedElements return the honest empty state (no distribution is implemented)");
+    Check(IB("(function(){ var s = document.getElementById('sl'); var d = document.getElementById('d'); var t = document.createTextNode('x'); return s.assignedSlot === null && d.assignedSlot === null && t.assignedSlot === null ? 'yes' : 'no'; })()"), "133: assignedSlot is null for elements and text (nothing is distributed)");
+    Check(IB("(function(){ var e = new DOMException('m', 'AbortError'); return e.name === 'AbortError' && e.message === 'm' && e.code === 20 && (e instanceof DOMException) && (e instanceof Error) ? 'yes' : 'no'; })()"), "133: DOMException constructs with name, message and legacy code, and resolves as an Error");
+    Check(IB("(function(){ var e = new DOMException(); return e.name === 'Error' && e.message === '' && e.code === 0 && DOMException.ABORT_ERR === 20 && DOMException.prototype.QUOTA_EXCEEDED_ERR === 22 ? 'yes' : 'no'; })()"), "133: DOMException defaults and the legacy code constants on constructor and prototype");
+    Check(IB("CSS.escape('a b') === 'a\\\\ b' && CSS.escape('1a') === '\\\\31 a' && CSS.escape('-') === '\\\\-' && CSS.escape('a_b-c') === 'a_b-c' && typeof CSS.supports === 'undefined' ? 'yes' : 'no'"), "133: CSS.escape implements the spec algorithm; CSS.supports stays absent (the guards' handled case)");
+    Check(IB("(function(){ window.__t4ctor = 0; class T4El extends HTMLElement { constructor() { super(); window.__t4ctor++; } } customElements.define('x-t4', T4El); var el = document.createElement('x-t4'); return window.__t4ctor === 1 && customElements.get('x-t4') === T4El && (el instanceof HTMLElement) ? 'yes' : 'no'; })()"), "133: the registry still defines and upgrades after the CustomElementRegistry binding");
+    Check(IB("typeof Range === 'function' && typeof AbstractRange === 'function' && Object.getPrototypeOf(Range.prototype) === AbstractRange.prototype ? 'yes' : 'no'"), "133: the Range shell exists on its AbstractRange chain (kevlar-referenced; no range machinery behind it)");
+    Check(IB("(function(){ var e = new AnimationEvent('animationend', { animationName: 'spin', elapsedTime: 0.5, pseudoElement: '::before' }); return e.animationName === 'spin' && e.elapsedTime === 0.5 && e.pseudoElement === '::before' && (e instanceof AnimationEvent) && (e instanceof Event) && !(e instanceof UIEvent) && Object.getPrototypeOf(AnimationEvent.prototype) === Event.prototype ? 'yes' : 'no'; })()"), "133: AnimationEvent constructs with its init dictionary on the Event chain (kevlar metadata reference)");
+}
+else Console.WriteLine("133: skipped (no Lexbor/JSC)");
+
 CheckSwitchIsolation("before section 107");
 
 // ---- 107. Document-execution owner prototype (scrolling
@@ -9705,6 +9749,23 @@ sealed class Svg132Fetcher : PageFetcher
     private const string Html = "<html><head></head><body>"
         + "<svg id=\"s\" width=\"120\" height=\"120\"><defs><rect id=\"shape\" width=\"30\" height=\"40\"/></defs><use id=\"u\" href=\"#shape\"/></svg>"
         + "<div id=\"plain\"></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 133's fetcher: one element per interface
+/// family the tranche-4 census exposed, plus a named slot and
+/// a fencedframe (an unknown element to this engine).</summary>
+sealed class Iface133Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<slot id=\"sl\" name=\"hdr\">fallback</slot>"
+        + "<div id=\"d\"></div><video id=\"v\"></video><audio id=\"au\"></audio>"
+        + "<img id=\"im\"><input id=\"in\"><h1 id=\"h\">t</h1>"
+        + "<table id=\"t\"><tr><td id=\"td\">c</td></tr></table>"
+        + "<iframe id=\"fr\"></iframe><fencedframe id=\"ff\"></fencedframe>"
         + "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
