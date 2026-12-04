@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -26,6 +26,29 @@ static void Check(bool condition, string name)
     if (!condition) throw new Exception($"CHECK FAILED: {name}");
     Console.WriteLine($"ok: {name}");
 }
+
+// Test isolation (Gate D completion, advisor's ruling on Report 9):
+// the feature switches are process-global statics that individual
+// sections override temporarily. Every override site saves the
+// incoming value and restores it (in a finally where the site has
+// one), so no section can silently change the regime later sections
+// inherit - once the production defaults are on, restoring to a
+// hardcoded false would do exactly that. The values captured here
+// are the suite-start regime; CheckSwitchIsolation asserts it still
+// holds at ordinary section boundaries after the override-heavy
+// sections (102-115).
+var suiteStartOwnerPump = BrowserPageView.OwnerPumpEnabled;
+var suiteStartSnapshotPaint = BrowserPageView.SnapshotPaintEnabled;
+var suiteStartOwnerInput = BrowserPageView.OwnerInputEnabled;
+var suiteStartFragmentIndex = BrowserPageView.FragmentIndexEnabled;
+void CheckSwitchIsolation(string at) => Check(
+    BrowserPageView.OwnerPumpEnabled == suiteStartOwnerPump
+    && BrowserPageView.SnapshotPaintEnabled == suiteStartSnapshotPaint
+    && BrowserPageView.OwnerInputEnabled == suiteStartOwnerInput
+    && BrowserPageView.FragmentIndexEnabled == suiteStartFragmentIndex,
+    $"isolation: feature switches hold their suite-start values {at} " +
+    $"(owner={BrowserPageView.OwnerPumpEnabled}/{suiteStartOwnerPump}, snapshot={BrowserPageView.SnapshotPaintEnabled}/{suiteStartSnapshotPaint}, " +
+    $"input={BrowserPageView.OwnerInputEnabled}/{suiteStartOwnerInput}, index={BrowserPageView.FragmentIndexEnabled}/{suiteStartFragmentIndex})");
 
 var traceCheck = new PipelineTrace(7);
 var traceRoot = traceCheck.Start("navigation");
@@ -232,28 +255,96 @@ Check(layout is not null && view.LayoutSnapshotInfo.Contains($"gen {view.Current
     "layout snapshot identifies generation, document version and viewport");
 
 // ---- 7. The JS scheduling contract (needs the real engine).
+// Regime-aware (Gate D, Report 9): the contract asserted here is
+// behavioural and is the SAME in both execution regimes - both due
+// timers execute, each exactly once, applicable ordering preserved,
+// promise checkpoints preserved, and a timeout or unexpected
+// exception fails the section. What differs by regime is WHO may
+// execute. Owner disabled: the harness's explicit pump is the
+// executor. Owner enabled AND CLAIMED: execution is the owner's
+// alone, and an external pump attempt must execute nothing. The
+// regime is selected from ownership ACTUALLY CLAIMED - the context
+// reaching OwnerLifecycleState.Claimed with the owner reporting
+// HasClaimed, polled against a bound (a completion signal produced
+// by the owner's own claim, not an arbitrary sleep) - never from
+// the enable flag alone.
 if (JavaScriptCoreEngine.IsAvailable)
 {
     var scriptView = new BrowserPageView(new BrowserSession(new FakeParser(), fetcher), fetcher);
+
+    // True when the owner regime applies to the view's CURRENT
+    // context: the flag is on and the owner has actually claimed.
+    // Bounded: an enabled owner that never claims fails the caller.
+    async Task<bool> OwnerClaimed7()
+    {
+        if (!BrowserPageView.OwnerPumpEnabled) return false;
+        for (var i = 0; i < 1000; i++)
+        {
+            if (scriptView.CurrentContext is { } ctx7 && ctx7.OwnerState == OwnerLifecycleState.Claimed && ctx7.ExecutionOwner is { HasClaimed: true })
+                return true;
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    // Bounded wait for a JS-observable condition; false on timeout.
+    async Task<bool> WaitFor7(Func<bool> condition)
+    {
+        for (var i = 0; i < 1000; i++)
+        {
+            if (condition()) return true;
+            await Task.Delay(10);
+        }
+        return condition();
+    }
+
     await scriptView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "script:globalThis.__log = []; setTimeout(() => __log.push('t1'), 0); Promise.resolve().then(() => __log.push('m1')); setTimeout(() => __log.push('t2'), 0); __log.push('sync');" +
         "\ntext:scripted"));
     await scriptView.RunScriptsAsync();
-    Check((string?)scriptView.Evaluate("__log.join(',')") == "sync,m1", "microtask checkpoint drains after the script task; timers not yet run");
-    Check(scriptView.PumpScriptTasks() == 2, "pump runs both due timers");
-    Check((string?)scriptView.Evaluate("__log.join(',')") == "sync,m1,t1,t2", "timers ran in due order after the checkpoint");
+    var claimed7a = await OwnerClaimed7();
+    Check(!BrowserPageView.OwnerPumpEnabled || claimed7a,
+        "7: with the owner enabled, the settled context is claimed by its owner (bounded claim signal, no arbitrary sleep)");
+    var log7a = (string?)scriptView.Evaluate("__log.join(',')") ?? "";
+    Check(log7a.StartsWith("sync,m1"),
+        $"7: the microtask checkpoint drains after the script task, ahead of every timer (log: {log7a})");
+    if (claimed7a)
+        Check(scriptView.PumpScriptTasks() == 0,
+            "7: an external pump attempt executes nothing once the owner has claimed (off-owner pumping is prohibited)");
+    else
+        Check(scriptView.PumpScriptTasks() == 2, "7: pump runs both due timers (owner disabled: the explicit pump is the executor)");
+    Check(await WaitFor7(() => (string?)scriptView.Evaluate("__log.join(',')") == "sync,m1,t1,t2"),
+        "7: both due timers execute, in due order after the checkpoint");
+    await Task.Delay(150);
+    Check((string?)scriptView.Evaluate("__log.join(',')") == "sync,m1,t1,t2",
+        "7: each timer executed exactly once (the completed log is stable)");
 
     await scriptView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "script:globalThis.__x = 0; const id = setTimeout(() => { __x = 1; }, 0); clearTimeout(id); setTimeout(() => { __x = 2; }, 0);"));
     await scriptView.RunScriptsAsync();
-    scriptView.PumpScriptTasks();
-    Check((double?)scriptView.Evaluate("__x") == 2, "clearTimeout cancels; the surviving timer fires");
+    var claimed7b = await OwnerClaimed7();
+    Check(!BrowserPageView.OwnerPumpEnabled || claimed7b,
+        "7: the reloaded context is claimed by its owner (clearTimeout scenario)");
+    if (claimed7b)
+        Check(scriptView.PumpScriptTasks() == 0,
+            "7: an external pump attempt executes nothing in the claimed regime (clearTimeout scenario)");
+    else
+        scriptView.PumpScriptTasks();
+    Check(await WaitFor7(() => (double?)scriptView.Evaluate("__x") == 2),
+        "7: clearTimeout cancels; the surviving timer fires");
 
     await scriptView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "script:setTimeout(() => { Promise.resolve().then(() => { globalThis.__y = 'done'; }); }, 0);"));
     await scriptView.RunScriptsAsync();
-    scriptView.PumpScriptTasks();
-    Check((string?)scriptView.Evaluate("__y") == "done", "microtask checkpoint after a timer task");
+    var claimed7c = await OwnerClaimed7();
+    Check(!BrowserPageView.OwnerPumpEnabled || claimed7c,
+        "7: the reloaded context is claimed by its owner (timer-checkpoint scenario)");
+    if (claimed7c)
+        Check(scriptView.PumpScriptTasks() == 0,
+            "7: an external pump attempt executes nothing in the claimed regime (timer-checkpoint scenario)");
+    else
+        scriptView.PumpScriptTasks();
+    Check(await WaitFor7(() => (string?)scriptView.Evaluate("typeof __y !== 'undefined' ? __y : null") == "done"),
+        "7: microtask checkpoint after a timer task");
 
     Check((bool?)scriptView.Evaluate("typeof window === 'object' && window === globalThis && typeof queueMicrotask === 'function'") == true,
         "window self-reference and queueMicrotask installed");
@@ -265,7 +356,10 @@ if (JavaScriptCoreEngine.IsAvailable)
     await scriptView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "script:globalThis.__n = 0; const iv = setInterval(() => { __n++; if (__n === 3) clearInterval(iv); }, 1);"));
     await scriptView.RunScriptsAsync();
-    for (var i = 0; i < 100 && (double?)scriptView.Evaluate("__n") < 3; i++) { scriptView.PumpScriptTasks(); await Task.Delay(5); }
+    var claimed7d = await OwnerClaimed7();
+    Check(!BrowserPageView.OwnerPumpEnabled || claimed7d,
+        "7: the reloaded context is claimed by its owner (interval scenario)");
+    for (var i = 0; i < 200 && (double?)scriptView.Evaluate("__n") < 3; i++) { if (!claimed7d) scriptView.PumpScriptTasks(); await Task.Delay(5); }
     Check((double?)scriptView.Evaluate("__n") == 3, "setInterval repeats and clearInterval stops it");
 
     // Teardown: a disposed engine runs nothing ever again.
@@ -340,7 +434,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(cInput.Value == "hello" && cButton.Name == "Save", "controls: initial value and button label come from the document");
     Check(cInput.Box is { Width: > 50 } && cButton.Box is { Width: > 24 }, "controls: both controls have measured boxes");
     var cInBox = cInput.Box!.Value;
+    var qBaseGd1 = cView.QueuedInputsProcessed + cView.QueuedInputsDiscarded;
     cView.DispatchClick(cInBox.X + cInBox.Width / 2, cInBox.Y + cInBox.Height / 2);
+    await InputSettled(cView, qBaseGd1);
     Check(cView.FocusedControlId == cInput.NodeId, "controls: clicking the input focuses it");
     Check(cView.Evaluate("document.activeElement === document.querySelector('input')") as bool? == true, "controls: document.activeElement follows the host focus");
     Check(cView.InsertText("!"), "controls: insert text at the caret");
@@ -351,7 +447,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(cView.GetControls().Single(c => c.Kind == "TextInput").Value == "abc", "controls: script writes element.value into the state");
     Check(cView.FocusedControlId == cButton.NodeId, "controls: element.focus() moves the host focus");
     var cBtnBox = cButton.Box!.Value;
+    var qBaseGd2 = cView.QueuedInputsProcessed + cView.QueuedInputsDiscarded;
     cView.DispatchClick(cBtnBox.X + cBtnBox.Width / 2, cBtnBox.Y + cBtnBox.Height / 2);
+    await InputSettled(cView, qBaseGd2);
     Check(cView.Evaluate("document.querySelector('p').textContent") as string == "saved abc", "controls: button activation dispatches the click with the live value");
     Console.WriteLine("Browser control checks passed");
 }
@@ -401,20 +499,20 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(fArea.Value == "note", "families: a textarea's initial value is its text content");
     Check(fSelect.SelectedIndex == 1 && fSelect.Value == "Green", "families: a select starts on its selected option");
     Check(fCheck.Box is { Width: 13 } && fArea.Box is { Width: > 50 } && fSelect.Box is { Width: > 24 }, "families: host metrics size every family's box");
-    void Click(ControlInfo c) { var b = c.Box!.Value; fView.DispatchClick(b.X + b.Width / 2, b.Y + b.Height / 2); }
-    Click(fCheck);
+    async Task Click(ControlInfo c) { var b = c.Box!.Value; var qBase11 = fView.QueuedInputsProcessed + fView.QueuedInputsDiscarded; fView.DispatchClick(b.X + b.Width / 2, b.Y + b.Height / 2); await InputSettled(fView, qBase11); }
+    await Click(fCheck);
     Check(fView.GetControls().Single(c => c.Kind == "Checkbox").Checked == true, "families: clicking a checkbox toggles it");
     Check(fView.Evaluate("document.querySelectorAll('input')[0].checked") as bool? == true, "families: script reads the toggled state through .checked");
-    Click(fRadios[1]);
+    await Click(fRadios[1]);
     var fRadiosAfter = fView.GetControls().Where(c => c.Kind == "Radio").ToArray();
     Check(fRadiosAfter[1].Checked == true && fRadiosAfter[0].Checked == false, "families: checking a radio unchecks its group");
     fView.Evaluate("document.querySelectorAll('input')[0].checked = false;");
     Check(fView.GetControls().Single(c => c.Kind == "Checkbox").Checked == false, "families: script writes .checked into the state");
-    Click(fArea);
+    await Click(fArea);
     Check(fView.InsertText("!"), "families: the textarea takes inserted text");
     Check(fView.SendKey("Enter"), "families: Enter inserts a newline in a textarea");
     Check(fView.Evaluate("document.querySelector('textarea').value") as string == "note!\n", "families: the textarea value carries the edit and the newline");
-    Click(fSelect);
+    await Click(fSelect);
     Check(fView.GetPopup() is { Kind: "Select", Highlight: 1 }, "families: clicking a select opens its drop-down on the current option");
     Check(fView.SendKey("ArrowDown") && fView.GetPopup()?.Highlight == 2, "families: ArrowDown moves the popup highlight");
     Check(fView.SendKey("Enter"), "families: Enter chooses the highlighted option");
@@ -443,7 +541,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     gView.Relayout(400, 300);
     var gSubmit = gView.GetControls().Single(c => c.Kind == "Button");
     var gBox = gSubmit.Box!.Value;
+    var qBaseGd3 = gView.QueuedInputsProcessed + gView.QueuedInputsDiscarded;
     gView.DispatchClick(gBox.X + gBox.Width / 2, gBox.Y + gBox.Height / 2);
+    await InputSettled(gView, qBaseGd3);
     Check(gView.LastSubmissionTask is not null, "submit: clicking a submit button starts a submission");
     await gView.LastSubmissionTask!;
     Check(gFetch.Requests.Count == 1 && gFetch.Requests[0].Url == "https://example.test:443/search?q=hello+world&flag=on&go=Search",
@@ -462,7 +562,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check((vView.Evaluate("document.querySelector('input').validationMessage") as string)?.Length > 0, "validation: a message is provided");
     var vSubmit = vView.GetControls().Single(c => c.Kind == "Button");
     var vBox = vSubmit.Box!.Value;
+    var qBaseGd4 = vView.QueuedInputsProcessed + vView.QueuedInputsDiscarded;
     vView.DispatchClick(vBox.X + vBox.Width / 2, vBox.Y + vBox.Height / 2);
+    await InputSettled(vView, qBaseGd4);
     Check(vView.LastSubmissionTask is null && vFetch.Requests.Count == 0, "validation: an invalid form does not submit");
     Check(vView.Evaluate("document.querySelector('p').textContent") as string == "invalid fired", "validation: the invalid event fired");
     Check(vView.FocusedControlId == vView.GetControls().Single(c => c.Kind == "TextInput").NodeId, "validation: focus moved to the first invalid control");
@@ -490,10 +592,14 @@ if (JavaScriptCoreEngine.IsAvailable)
     pView.Relayout(400, 300);
     var pSubmit = pView.GetControls().Single(c => c.Kind == "Button");
     var pBox = pSubmit.Box!.Value;
+    var qBaseGd5 = pView.QueuedInputsProcessed + pView.QueuedInputsDiscarded;
     pView.DispatchClick(pBox.X + pBox.Width / 2, pBox.Y + pBox.Height / 2);
+    await InputSettled(pView, qBaseGd5);
     Check(pView.LastSubmissionTask is null && pFetch.Requests.Count == 0, "submit: a prevented submit event stops the submission");
     pView.Evaluate("armed = false;");
+    var qBaseGd6 = pView.QueuedInputsProcessed + pView.QueuedInputsDiscarded;
     pView.DispatchClick(pBox.X + pBox.Width / 2, pBox.Y + pBox.Height / 2);
+    await InputSettled(pView, qBaseGd6);
     Check(pView.LastSubmissionTask is not null, "submit: an unprevented submit runs");
     await pView.LastSubmissionTask!;
     Check(pFetch.Requests.Count == 1 && pFetch.Requests[0].Method == "POST" && pFetch.Requests[0].Body == "a=1&b=two+words&s=Save",
@@ -506,7 +612,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     iView.Relayout(400, 300);
     var iInput = iView.GetControls().Single(c => c.Kind == "TextInput");
     var iBox = iInput.Box!.Value;
+    var qBaseGd7 = iView.QueuedInputsProcessed + iView.QueuedInputsDiscarded;
     iView.DispatchClick(iBox.X + iBox.Width / 2, iBox.Y + iBox.Height / 2);
+    await InputSettled(iView, qBaseGd7);
     Check(iView.SendKey("Enter"), "submit: Enter in a lone text control submits implicitly");
     await iView.LastSubmissionTask!;
     Check(iFetch.Requests.Count == 1 && iFetch.Requests[0].Url == "https://example.test:443/one?only=solo", "submit: the implicit submission carried the field");
@@ -517,12 +625,16 @@ if (JavaScriptCoreEngine.IsAvailable)
     rView.Relayout(400, 300);
     var rInput = rView.GetControls().Single(c => c.Kind == "TextInput");
     var rBox = rInput.Box!.Value;
+    var qBaseGd8 = rView.QueuedInputsProcessed + rView.QueuedInputsDiscarded;
     rView.DispatchClick(rBox.X + rBox.Width / 2, rBox.Y + rBox.Height / 2);
+    await InputSettled(rView, qBaseGd8);
     rView.InsertText("!");
     Check(rView.GetControls().Single(c => c.Kind == "TextInput").Value == "default!", "reset: the field was edited");
     var rReset = rView.GetControls().Single(c => c.Kind == "Button");
     var rResetBox = rReset.Box!.Value;
+    var qBaseGd9 = rView.QueuedInputsProcessed + rView.QueuedInputsDiscarded;
     rView.DispatchClick(rResetBox.X + rResetBox.Width / 2, rResetBox.Y + rResetBox.Height / 2);
+    await InputSettled(rView, qBaseGd9);
     Check(rView.GetControls().Single(c => c.Kind == "TextInput").Value == "default", "reset: the reset button restored the default value");
     Console.WriteLine("Browser form checks passed");
 }
@@ -544,14 +656,18 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(tColor.Value == "#ff0000", "types: a color value is normalized to lowercase #rrggbb");
     Check(tDate.Value == "2026-12-01", "types: a date input is a text-editable control carrying its value");
     var tRangeBox = tRange.Box!.Value;
+    var qBaseGd10 = tView.QueuedInputsProcessed + tView.QueuedInputsDiscarded;
     tView.DispatchClick(tRangeBox.X + tRangeBox.Width - 1, tRangeBox.Y + tRangeBox.Height / 2);
+    await InputSettled(tView, qBaseGd10);
     Check(tView.GetControls().Single(c => c.Kind == "Range").Value == "10", "types: clicking a range's right end sets it to max");
     Check(tView.SendKey("ArrowLeft"), "types: ArrowLeft steps a focused range down");
     Check(tView.GetControls().Single(c => c.Kind == "Range").Value == "9", "types: the step landed");
     tView.Evaluate("document.querySelectorAll('input')[0].value = '999';");
     Check(tView.GetControls().Single(c => c.Kind == "Range").Value == "10", "types: a script-set range value is clamped");
     var tColorBox = tColor.Box!.Value;
+    var qBaseGd11 = tView.QueuedInputsProcessed + tView.QueuedInputsDiscarded;
     tView.DispatchClick(tColorBox.X + tColorBox.Width / 2, tColorBox.Y + tColorBox.Height / 2);
+    await InputSettled(tView, qBaseGd11);
     Check(tView.GetPopup() is { Kind: "Color", Highlight: 5 }, "types: clicking a color opens its palette on the current color");
     Check(tView.SendKey("ArrowDown") && tView.GetPopup()?.Highlight == 9, "types: the palette highlight moves by a row");
     Check(tView.SendKey("Enter"), "types: Enter chooses the palette color");
@@ -570,7 +686,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     hView.SetControlFile(hFile.NodeId, "notes.txt");
     var hSubmit = hView.GetControls().Single(c => c.Kind == "Button");
     var hBox = hSubmit.Box!.Value;
+    var qBaseGd12 = hView.QueuedInputsProcessed + hView.QueuedInputsDiscarded;
     hView.DispatchClick(hBox.X + hBox.Width / 2, hBox.Y + hBox.Height / 2);
+    await InputSettled(hView, qBaseGd12);
     await hView.LastSubmissionTask!;
     Check(hFetch.Requests.Count == 1 && hFetch.Requests[0].Url == "https://example.test:443/up?token=s3cret&vol=4&upload=notes.txt&go=Send",
         "types: hidden, range and file values submit (" + (hFetch.Requests.Count > 0 ? hFetch.Requests[0].Url : "no request") + ")");
@@ -588,7 +706,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     double SelEnd(string selector) => (double)(sView.Evaluate($"document.querySelector('{selector}').selectionEnd") ?? -1.0);
     var sInput = sView.GetControls().Single(c => c.Kind == "TextInput");
     var sBox = sInput.Box!.Value;
+    var qBaseGd13 = sView.QueuedInputsProcessed + sView.QueuedInputsDiscarded;
     sView.DispatchClick(sBox.X + sBox.Width / 2, sBox.Y + sBox.Height / 2);
+    await InputSettled(sView, qBaseGd13);
     Check(SelStart("input") == 5 && SelEnd("input") == 5, "selection: focus puts the caret at the end");
     sView.Evaluate("document.querySelector('input').setSelectionRange(1, 4);");
     Check(SelStart("input") == 1 && SelEnd("input") == 4, "selection: setSelectionRange lands");
@@ -607,7 +727,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(SelStart("input") == 2 && SelEnd("input") == 2, "selection: setting selectionStart moves the range");
     var sArea = sView.GetControls().Single(c => c.Kind == "TextArea");
     var sAreaBox = sArea.Box!.Value;
+    var qBaseGd14 = sView.QueuedInputsProcessed + sView.QueuedInputsDiscarded;
     sView.DispatchClick(sAreaBox.X + sAreaBox.Width / 2, sAreaBox.Y + sAreaBox.Height / 2);
+    await InputSettled(sView, qBaseGd14);
     sView.Evaluate("document.querySelector('textarea').setSelectionRange(1, 3);");
     sView.InsertText("Z");
     Check(sView.GetControls().Single(c => c.Kind == "TextArea").Value == "aZd", "selection: a textarea selection is replaced the same way");
@@ -625,7 +747,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     mView.Relayout(400, 300);
     var mInput = mView.GetControls().Single(c => c.Kind == "TextInput");
     var mBox = mInput.Box!.Value;
+    var qBaseGd15 = mView.QueuedInputsProcessed + mView.QueuedInputsDiscarded;
     mView.DispatchClick(mBox.X + mBox.Width / 2, mBox.Y + mBox.Height / 2);
+    await InputSettled(mView, qBaseGd15);
     mView.Evaluate("document.querySelector('input').setSelectionRange(1, 4);");
     Check(mView.BeginComposition(), "ime: a composition begins on the focused input");
     Check(mView.UpdateComposition("XY"), "ime: the composition updates");
@@ -650,7 +774,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     dView.Relayout(400, 300);
     var dInput = dView.GetControls().Single(c => c.Kind == "TextInput");
     var dBox = dInput.Box!.Value;
+    var qBaseGd16 = dView.QueuedInputsProcessed + dView.QueuedInputsDiscarded;
     dView.DispatchClick(dBox.X + dBox.Width / 2, dBox.Y + dBox.Height / 2);
+    await InputSettled(dView, qBaseGd16);
     Check(dView.Evaluate("document.querySelector('input').selectionDirection") as string == "none", "direction: a collapsed caret reads none");
     dView.Evaluate("document.querySelector('input').setSelectionRange(1, 4);");
     Check(dView.Evaluate("document.querySelector('input').selectionDirection") as string == "forward", "direction: anchor before caret reads forward");
@@ -682,7 +808,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     xView.Relayout(400, 300);
     var xSubmit = xView.GetControls().Single(c => c.Kind == "Button");
     var xBox = xSubmit.Box!.Value;
+    var qBaseGd17 = xView.QueuedInputsProcessed + xView.QueuedInputsDiscarded;
     xView.DispatchClick(xBox.X + xBox.Width / 2, xBox.Y + xBox.Height / 2);
+    await InputSettled(xView, qBaseGd17);
     Check(xView.LastSubmissionTask is not null, "form=: clicking the in-form submit submits");
     await xView.LastSubmissionTask!;
     Check(xFetch.Requests.Count == 1 && xFetch.Requests[0].Url == "https://example.test:443/ext?go=Go&ext=outer",
@@ -698,7 +826,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     mView2.SetControlFile(mFile.NodeId, "notes.txt");
     var mSubmit = mView2.GetControls().Single(c => c.Kind == "Button");
     var mBox2 = mSubmit.Box!.Value;
+    var qBaseGd18 = mView2.QueuedInputsProcessed + mView2.QueuedInputsDiscarded;
     mView2.DispatchClick(mBox2.X + mBox2.Width / 2, mBox2.Y + mBox2.Height / 2);
+    await InputSettled(mView2, qBaseGd18);
     await mView2.LastSubmissionTask!;
     var mReq = mFetch.Requests.Single();
     Check(mReq.ContentType is not null && mReq.ContentType.StartsWith("multipart/form-data; boundary=", StringComparison.Ordinal), "multipart: the content type carries a boundary");
@@ -713,7 +843,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     tView2.Relayout(400, 300);
     var tSubmit = tView2.GetControls().Single(c => c.Kind == "Button");
     var tBox2 = tSubmit.Box!.Value;
+    var qBaseGd19 = tView2.QueuedInputsProcessed + tView2.QueuedInputsDiscarded;
     tView2.DispatchClick(tBox2.X + tBox2.Width / 2, tBox2.Y + tBox2.Height / 2);
+    await InputSettled(tView2, qBaseGd19);
     await tView2.LastSubmissionTask!;
     var tReq = tFetch.Requests.Single();
     Check(tReq.ContentType == "text/plain" && tReq.Body == "a=1\r\nb=two words\r\ngo=Send\r\n", "text/plain: name=value lines, unencoded (" + (tReq.Body ?? "null").Replace("\r", "R").Replace("\n", "N") + ")");
@@ -739,7 +871,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     ControlInfo PC(int i) => pView.GetControls().First(c => c.NodeId == pIds[i]);
     var pDate = PC(0);
     var pBox = pDate.Box!.Value;
+    var qBaseGd20 = pView.QueuedInputsProcessed + pView.QueuedInputsDiscarded;
     pView.DispatchClick(pBox.X + pBox.Width / 2, pBox.Y + pBox.Height / 2);
+    await InputSettled(pView, qBaseGd20);
     Check(pView.GetPopup() is { Form: "calendar", Cursor: "2026-12-15" }, "calendar: clicking a date input opens the calendar on its value");
     Check(pView.SendKey("ArrowRight"), "calendar: ArrowRight moves the day");
     Check(pView.GetPopup()?.Cursor == "2026-12-16", "calendar: the cursor is the 16th");
@@ -749,7 +883,9 @@ if (JavaScriptCoreEngine.IsAvailable)
 
     var pMonth = PC(1);
     var pmBox = pMonth.Box!.Value;
+    var qBaseGd21 = pView.QueuedInputsProcessed + pView.QueuedInputsDiscarded;
     pView.DispatchClick(pmBox.X + pmBox.Width / 2, pmBox.Y + pmBox.Height / 2);
+    await InputSettled(pView, qBaseGd21);
     Check(pView.GetPopup() is { Form: "month", Cursor: "2026-06" }, "month: clicking a month input opens the grid");
     pView.SendKey("ArrowDown");
     Check(pView.GetPopup()?.Cursor == "2026-10", "month: ArrowDown moves four months");
@@ -758,7 +894,9 @@ if (JavaScriptCoreEngine.IsAvailable)
 
     var pTime = PC(2);
     var ptBox = pTime.Box!.Value;
+    var qBaseGd22 = pView.QueuedInputsProcessed + pView.QueuedInputsDiscarded;
     pView.DispatchClick(ptBox.X + ptBox.Width / 2, ptBox.Y + ptBox.Height / 2);
+    await InputSettled(pView, qBaseGd22);
     Check(pView.GetPopup() is { Form: "time", Highlight: 18 }, "time: the list opens on the current half hour");
     pView.SendKey("ArrowDown");
     pView.SendKey("Enter");
@@ -766,7 +904,9 @@ if (JavaScriptCoreEngine.IsAvailable)
 
     var pDtl = PC(3);
     var pdBox = pDtl.Box!.Value;
+    var qBaseGd23 = pView.QueuedInputsProcessed + pView.QueuedInputsDiscarded;
     pView.DispatchClick(pdBox.X + pdBox.Width / 2, pdBox.Y + pdBox.Height / 2);
+    await InputSettled(pView, qBaseGd23);
     Check(pView.GetPopup() is { Form: "calendar" }, "datetime-local: the calendar opens");
     pView.SendKey("ArrowRight");
     pView.SendKey("Enter");
@@ -775,7 +915,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     // a calendar CELL CLICK chooses that day (geometry shared with painting)
     var pDate2 = PC(0);
     var pBox2 = pDate2.Box!.Value;
+    var qBaseGd24 = pView.QueuedInputsProcessed + pView.QueuedInputsDiscarded;
     pView.DispatchClick(pBox2.X + pBox2.Width / 2, pBox2.Y + pBox2.Height / 2);
+    await InputSettled(pView, qBaseGd24);
     var pPopup = pView.GetPopup()!;
     var pCursor = DateOnly.ParseExact(pPopup.Cursor!, "yyyy-MM-dd", CultureInfo.InvariantCulture);
     var pPaint = new PopupPaintInfo(pPopup.NodeId, ControlKind.TextInput, pBox2, [], 0, 0, 16, new FontFace("Arial"), 0, "calendar", 400, pPopup.Cursor);
@@ -785,7 +927,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     int pIndex = (pTarget.DayNumber - FragmentPainter.CalendarFirstCell(pCursor).DayNumber);
     double pClickX = pRect.X + m.Pad + m.Cell * (pIndex % 7) + m.Cell / 2;
     double pClickY = pRect.Y + m.Pad + m.Header + m.Weekday + m.Row * (pIndex / 7) + m.Row / 2;
+    var qBaseGd25 = pView.QueuedInputsProcessed + pView.QueuedInputsDiscarded;
     pView.DispatchClick(pClickX, pClickY);
+    await InputSettled(pView, qBaseGd25);
     Check(PC(0).Value == "2026-12-19", "calendar: clicking a cell chooses that day (got " + PC(0).Value + ")");
     Console.WriteLine("Browser date/time popup checks passed");
 }
@@ -800,17 +944,23 @@ if (JavaScriptCoreEngine.IsAvailable)
     var wIds = wView.GetControls().Select(c => c.NodeId).ToArray();
     ControlInfo WC(int i) => wView.GetControls().First(c => c.NodeId == wIds[i]);
     var wBox = WC(0).Box!.Value;
+    var qBaseGd26 = wView.QueuedInputsProcessed + wView.QueuedInputsDiscarded;
     wView.DispatchClick(wBox.X + wBox.Width / 2, wBox.Y + wBox.Height / 2);
+    await InputSettled(wView, qBaseGd26);
     Check(wView.GetPopup() is { Form: "week", Cursor: "2026-12-16" }, "week: the calendar opens on the Wednesday of the value's week (cursor " + (wView.GetPopup()?.Cursor ?? "none") + ")");
     wView.SendKey("Enter");
     Check(WC(0).Value == "2026-W51", "week: choosing the cursor week round-trips the value");
     var wBox2 = WC(0).Box!.Value;
+    var qBaseGd27 = wView.QueuedInputsProcessed + wView.QueuedInputsDiscarded;
     wView.DispatchClick(wBox2.X + wBox2.Width / 2, wBox2.Y + wBox2.Height / 2);
+    await InputSettled(wView, qBaseGd27);
     wView.SendKey("ArrowDown"); // +7 days -> the next ISO week
     wView.SendKey("Enter");
     Check(WC(0).Value == "2026-W52", "week: a week later applies W52 (got " + WC(0).Value + ")");
     var nBox = WC(1).Box!.Value;
+    var qBaseGd28 = wView.QueuedInputsProcessed + wView.QueuedInputsDiscarded;
     wView.DispatchClick(nBox.X + nBox.Width / 2, nBox.Y + nBox.Height / 2);
+    await InputSettled(wView, qBaseGd28);
     Check(wView.GetPopup() is { Form: "week", Cursor: "2027-01-06" }, "week: 2027-W01's Wednesday is 2027-01-06, the week of Jan 4 (cursor " + (wView.GetPopup()?.Cursor ?? "none") + ")");
     wView.SendKey("Enter");
     Check(WC(1).Value == "2027-W01", "week: the ISO week-year survives the round trip");
@@ -824,7 +974,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     fView.SetControlFile(fFile.NodeId, "notes.txt", Encoding.UTF8.GetBytes("hello file contents"), "text/plain");
     var fSubmit = fView.GetControls().Single(c => c.Kind == "Button");
     var fBox = fSubmit.Box!.Value;
+    var qBaseGd29 = fView.QueuedInputsProcessed + fView.QueuedInputsDiscarded;
     fView.DispatchClick(fBox.X + fBox.Width / 2, fBox.Y + fBox.Height / 2);
+    await InputSettled(fView, qBaseGd29);
     await fView.LastSubmissionTask!;
     var fReq = fFetch.Requests.Single();
     Check(fReq.Body is not null && fReq.Body.Contains("filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nhello file contents\r\n"),
@@ -865,9 +1017,16 @@ if (JavaScriptCoreEngine.IsAvailable)
     await wView.NavigateAsync(new Uri("https://f.test/"));
     await wView.RunScriptsAsync();
     wView.Evaluate("window.__log = []; setTimeout(() => { throw new Error('task boom'); }, 0); setTimeout(() => window.__log.push('second'), 0); setTimeout(() => { window.__log.push('outer'); setTimeout(() => window.__log.push('nested'), 0); }, 0);");
+    // Regime-aware (Gate D completion, Report 9): with the owner
+    // claimed, the pump only signals it and the task runs on the
+    // owner asynchronously; in the synchronous regime the pump is
+    // the executor. Either way, wait (bounded) for the observable
+    // outcome before asserting it.
     wView.PumpScriptTasks();
     wView.PumpScriptTasks();
-    Check(Equals(wView.Evaluate("window.__log.join(',')"), "second,outer,nested"), "w: JS task exception isolated; nested timer runs");
+    var wLog19b = false;
+    for (var i = 0; i < 300 && !wLog19b; i++) { wLog19b = Equals(wView.Evaluate("window.__log.join(',')"), "second,outer,nested"); if (!wLog19b) await Task.Delay(10); }
+    Check(wLog19b, "w: JS task exception isolated; nested timer runs");
 
     // ---- 20b. Teardown: a replaced page's pending timer never fires.
     using var tView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
@@ -895,8 +1054,15 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(Equals(aView.Evaluate("AbortSignal.abort().aborted"), true), "a: AbortSignal.abort() is born aborted");
     aView.Evaluate("window.__ts = AbortSignal.timeout(0);");
     Check(Equals(aView.Evaluate("window.__ts.aborted"), false), "a: timeout signal is not aborted synchronously");
+    // Regime-aware (Gate D completion, Report 9): with the owner
+    // claimed, the pump only signals it and the task runs on the
+    // owner asynchronously; in the synchronous regime the pump is
+    // the executor. Either way, wait (bounded) for the observable
+    // outcome before asserting it.
     aView.PumpScriptTasks();
-    Check(Equals(aView.Evaluate("window.__ts.aborted && window.__ts.reason.name"), "TimeoutError"), "a: timeout aborts on the task queue with a TimeoutError");
+    var aTs21 = false;
+    for (var i = 0; i < 300 && !aTs21; i++) { aTs21 = Equals(aView.Evaluate("window.__ts.aborted && window.__ts.reason.name"), "TimeoutError"); if (!aTs21) await Task.Delay(10); }
+    Check(aTs21, "a: timeout aborts on the task queue with a TimeoutError");
     Console.WriteLine("Browser scheduling/teardown/abort checks passed");
 
     // ---- 22. fetch(): the minimal Fetch-facing slice over the
@@ -1020,8 +1186,15 @@ if (JavaScriptCoreEngine.IsAvailable)
     await mView.NavigateAsync(new Uri("https://f.test/"));
     mView.Evaluate("window.__o = []; Promise.resolve().then(() => { window.__o.push('m1'); queueMicrotask(() => window.__o.push('m2')); Promise.resolve().then(() => window.__o.push('m3')); }); setTimeout(() => window.__o.push('t'), 0);");
     Check(mView.Evaluate("window.__o.join(',')") as string == "m1,m2,m3", "event loop: nested microtasks drain at the checkpoint, before timers");
+    // Regime-aware (Gate D completion, Report 9): with the owner
+    // claimed, the pump only signals it and the task runs on the
+    // owner asynchronously; in the synchronous regime the pump is
+    // the executor. Either way, wait (bounded) for the observable
+    // outcome before asserting it.
     mView.PumpScriptTasks();
-    Check(mView.Evaluate("window.__o.join(',')") as string == "m1,m2,m3,t", "event loop: the timer runs after the checkpoint");
+    var mT = false;
+    for (var i = 0; i < 300 && !mT; i++) { mT = mView.Evaluate("window.__o.join(',')") as string == "m1,m2,m3,t"; if (!mT) await Task.Delay(10); }
+    Check(mT, "event loop: the timer runs after the checkpoint");
     Check(mView.Evaluate("Promise.reject(new Error('boom')); 1") is double one && one == 1, "event loop: an unhandled rejection does not throw out of evaluation");
     Check(mView.Evaluate("1 + 1") is double two && two == 2, "event loop: the engine still works after an unhandled rejection");
 }
@@ -1182,7 +1355,9 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     dLayout = dView.Relayout(800);
     Check(HeightOf(dLayout, dLink.Id) < 24, "dynamic state: the :hover rule clears when the pointer leaves");
     var dInputFrag = dLayout!.Fragments.First(f => f.SourceNodeId == dInput.Id);
+    var qBaseGd30 = dView.QueuedInputsProcessed + dView.QueuedInputsDiscarded;
     dView.DispatchClick(dInputFrag.BorderBox.X + 2, dInputFrag.BorderBox.Y + 2);
+    await InputSettled(dView, qBaseGd30);
     dLayout = dView.Relayout(800);
     Check(HeightOf(dLayout, dInput.Id) > 45, "dynamic state: clicking the input focuses it and the :focus rule applies (h=" + HeightOf(dLayout, dInput.Id) + ")");
     Console.WriteLine("Browser dynamic-state checks passed");
@@ -1647,18 +1822,22 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     var lDoc = lView.Document!;
     BrowserDocument.Node ById(string id) => lDoc.Descendants(lDoc.DocumentNode).First(n => n.GetAttribute("id") == id);
     BrowserDocument.Node LabelAt(int i) => lDoc.Descendants(lDoc.DocumentNode).Where(n => n.Name == "label").ElementAt(i);
-    void ClickInside(BrowserDocument.Node node)
+    async Task ClickInside(BrowserDocument.Node node)
     {
         var lay = lView.Relayout(800, 600)!;
         var ids = new HashSet<string>(lDoc.Descendants(node).Select(d => d.Id)) { node.Id };
         var f = lay.Fragments.First(fr => fr.SourceNodeId is not null && ids.Contains(fr.SourceNodeId));
+        var qBaseGd31 = lView.QueuedInputsProcessed + lView.QueuedInputsDiscarded;
         lView.DispatchClick(f.BorderBox.X + f.BorderBox.Width / 2, f.BorderBox.Y + f.BorderBox.Height / 2);
+        await InputSettled(lView, qBaseGd31);
     }
-    void ClickNode(BrowserDocument.Node node)
+    async Task ClickNode(BrowserDocument.Node node)
     {
         var lay = lView.Relayout(800, 600)!;
         var f = lay.Fragments.First(fr => fr.SourceNodeId == node.Id);
+        var qBaseGd32 = lView.QueuedInputsProcessed + lView.QueuedInputsDiscarded;
         lView.DispatchClick(f.BorderBox.X + f.BorderBox.Width / 2, f.BorderBox.Y + f.BorderBox.Height / 2);
+        await InputSettled(lView, qBaseGd32);
     }
     string NameOf(string id) => lView.GetControls().Single(c => c.NodeId == ById(id).Id).Name;
     bool CheckedOf(string id) => lView.Evaluate($"document.getElementById('{id}').checked") as bool? == true;
@@ -1687,32 +1866,32 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Check(NameOf("lb") == "Ref Name", "labels: aria-labelledby beats the label element");
 
     // Activation forwarding: click the label, the control activates.
-    ClickInside(ById("lab1"));
+    await ClickInside(ById("lab1"));
     Check(CheckedOf("cb1"), "labels: clicking the label toggles the checkbox");
     Check(lView.FocusedControlId == ById("cb1").Id, "labels: clicking the label focuses the control");
     Check(lView.Evaluate("window.__log.join(',')") as string == "click@lab1,click@cb1,input@cb1,change@cb1",
         "labels: event order is the label's click, the control's click, then input/change");
-    ClickInside(ById("lab1"));
+    await ClickInside(ById("lab1"));
     Check(!CheckedOf("cb1"), "labels: a second label click toggles back");
 
     // Implicit forwarding, and no duplication on a direct click.
-    ClickInside(LabelAt(1));
+    await ClickInside(LabelAt(1));
     Check(CheckedOf("cb2"), "labels: clicking an implicit label's text toggles its checkbox");
-    ClickNode(ById("cb2"));
+    await ClickNode(ById("cb2"));
     Check(!CheckedOf("cb2"), "labels: clicking the control itself activates exactly once");
 
     // Implicit label focuses a text control.
-    ClickInside(LabelAt(6));
+    await ClickInside(LabelAt(6));
     Check(lView.FocusedControlId == ById("tx1").Id, "labels: clicking a text control's label focuses it");
 
     // preventDefault on the label's click stops the forwarding.
-    ClickInside(ById("pdl"));
+    await ClickInside(ById("pdl"));
     Check(!CheckedOf("cb6"), "labels: a prevented label click does not forward");
 
     // A disabled control takes no forwarding and no focus (the
     // click itself still lands on the label and clears control
     // focus, as a click on non-focusable content does).
-    ClickInside(LabelAt(7));
+    await ClickInside(LabelAt(7));
     Check(lView.FocusedControlId != ById("dcb").Id && !CheckedOf("dcb"),
         "labels: a disabled control's label click activates and focuses nothing");
 
@@ -1720,7 +1899,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     lView.Evaluate("document.getElementById('lab1').setAttribute('for', 'cb3')");
     Check(lView.Evaluate("document.getElementById('lab1').control === document.getElementById('cb3')") as bool? == true,
         "labels: a changed for retargets the association");
-    ClickInside(ById("lab1"));
+    await ClickInside(ById("lab1"));
     Check(CheckedOf("cb3"), "labels: activation follows the retargeted for");
     lView.Evaluate("document.getElementById('cb3').setAttribute('id', 'cb3x')");
     Check(lView.Evaluate("document.getElementById('lab1').control === null") as bool? == true,
@@ -1816,10 +1995,14 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         return (box.X + box.Width / 2, box.Y + box.Height / 2);
     }
     var (px, py) = FCenter("plain");
+    var qBaseGd33 = fView.QueuedInputsProcessed + fView.QueuedInputsDiscarded;
     fView.DispatchClick(px, py);
+    await InputSettled(fView, qBaseGd33);
     Check(fView.Evaluate("document.activeElement.id") as string != "plain", "fieldset: clicking a fieldset-disabled control does not focus it");
     var (lx, ly) = FCenter("inLegend");
+    var qBaseGd34 = fView.QueuedInputsProcessed + fView.QueuedInputsDiscarded;
     fView.DispatchClick(lx, ly);
+    await InputSettled(fView, qBaseGd34);
     Check(fView.Evaluate("document.activeElement.id") as string == "inLegend", "fieldset: clicking the legend's control focuses it");
     // Validation: the required empty control inside is barred (valid).
     Check(fView.Evaluate("document.getElementById('req').validity.valid") as bool? == true,
@@ -1942,7 +2125,9 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         $"gauge: default boxes are 10em and 5em wide, 1em tall (progress {pg1.Box?.Width}x{pg1.Box?.Height}, meter {mt1.Box?.Width}x{mt1.Box?.Height})");
     // A label click reaches the gauge but never focuses it.
     gView.Evaluate("window.__log=[]; document.getElementById('pg1').addEventListener('click', e => window.__log.push('click'))");
+    var qBaseGd35 = gView.QueuedInputsProcessed + gView.QueuedInputsDiscarded;
     gView.DispatchClick(20, (pg1.Box?.Y ?? 0) + 8);
+    await InputSettled(gView, qBaseGd35);
     Check(gView.Evaluate("window.__log.join(',')") as string == "click" && gView.FocusedControlId is null,
         "gauge: clicking the label fires the gauge's click without focusing it");
     // Submission excludes both gauges.
@@ -1984,7 +2169,9 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     // toggle event fires, and the summary holds the focus.
     dView.Evaluate("window.__toggles = 0; document.getElementById('d1').addEventListener('toggle', () => window.__toggles++)");
     var s1Box = dView.Layout!.Fragments.First(f => f.SourceNodeId == DNode("s1").Id).BorderBox;
+    var qBaseGd36 = dView.QueuedInputsProcessed + dView.QueuedInputsDiscarded;
     dView.DispatchClick(s1Box.X + s1Box.Width / 2, s1Box.Y + s1Box.Height / 2);
+    await InputSettled(dView, qBaseGd36);
     Check(dView.Evaluate("document.getElementById('d1').hasAttribute('open')") as bool? == true
         && Convert.ToInt32(dView.Evaluate("window.__toggles")) == 1,
         "disclosure: clicking the summary opens the details and fires toggle");
@@ -1999,7 +2186,9 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     // A prevented click does not toggle.
     dView.Evaluate("document.getElementById('s2').addEventListener('click', e => e.preventDefault())");
     var s2Box = dView.Layout!.Fragments.First(f => f.SourceNodeId == DNode("s2").Id).BorderBox;
+    var qBaseGd37 = dView.QueuedInputsProcessed + dView.QueuedInputsDiscarded;
     dView.DispatchClick(s2Box.X + s2Box.Width / 2, s2Box.Y + s2Box.Height / 2);
+    await InputSettled(dView, qBaseGd37);
     Check(dView.Evaluate("document.getElementById('d2').hasAttribute('open')") as bool? == true,
         "disclosure: a prevented summary click leaves the state alone");
     // The open IDL property reflects the attribute both ways.
@@ -2026,7 +2215,9 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     // Datalist: click opens the suggestions, keys choose, typing
     // filters.
     var inpBox = dView.GetControls().First(c => c.NodeId == DNode("inp").Id).Box!.Value;
+    var qBaseGd38 = dView.QueuedInputsProcessed + dView.QueuedInputsDiscarded;
     dView.DispatchClick(inpBox.X + inpBox.Width / 2, inpBox.Y + inpBox.Height / 2);
+    await InputSettled(dView, qBaseGd38);
     var popup = dView.GetPopup();
     Check(popup is not null && popup.Form == "suggestions" && string.Join(",", popup.Options) == "apple,apricot,banana",
         $"datalist: clicking the input opens all suggestions (got: {(popup is null ? "none" : string.Join(",", popup.Options))})");
@@ -2126,7 +2317,9 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     // Control isolation: clicking the input and shift-selecting in
     // it uses the control's own selection, never the page's.
     var inpBox = sView.GetControls().First(c => c.NodeId == sView.Document.Descendants(sView.Document.DocumentNode).First(n => n.GetAttribute("id") == "inp").Id).Box!.Value;
+    var qBaseGd39 = sView.QueuedInputsProcessed + sView.QueuedInputsDiscarded;
     sView.DispatchClick(inpBox.X + inpBox.Width / 2, inpBox.Y + inpBox.Height / 2);
+    await InputSettled(sView, qBaseGd39);
     sView.SendKey("Shift+ArrowLeft");
     Check(sView.GetSelectedText() == ""
         && sView.Evaluate("document.getElementById('inp').selectionStart") is double ss && ss == "control text".Length - 1,
@@ -2481,12 +2674,14 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
         for (int i = 0; i < 100 && view.ImageCount == 0; i++) await Task.Delay(50);
         Check(view.ImageCount == 1, $"{label}: the gated image lands after release");
     }
+    var savedWorkScheduler45 = Environment.GetEnvironmentVariable("NCT_WORK_SCHEDULER");
     Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER", "0");
     try { await GatedLands("legacy path (NCT_WORK_SCHEDULER=0)"); }
-    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER", null); }
+    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER", savedWorkScheduler45); }
+    var savedWorkSchedulerPriority45 = Environment.GetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY");
     Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", "1");
     try { await GatedLands("priority experiment (NCT_WORK_SCHEDULER_PRIORITY=1)"); }
-    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", null); }
+    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", savedWorkSchedulerPriority45); }
     Console.WriteLine("Browser section-5 switch checks passed");
 }
 
@@ -3450,7 +3645,9 @@ else Console.WriteLine("skip: lexbor or JSC unavailable - MutationObserver check
 // and executed by the engine's own module loader — cycles, live
 // bindings, top-level await and import.meta are native semantics.
 // A runtime dynamic import resolves when its target is in the
-// discovered graph and rejects when it is not. Non-JS MIME types,
+// discovered graph or fetchable on demand through the checked
+// transport (Report 6, WS1); it rejects when the fetch fails.
+// Non-JS MIME types,
 // ungranted cross-origin responses and bare specifiers fail closed
 // with diagnostics; nothing executes as a classic script.
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScriptCoreEngine.ModulesAvailable)
@@ -3481,7 +3678,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScri
     Check((double?)modView.Evaluate("__dynNs") == 42,
         "modules: a dynamic import of a module in the discovered graph resolves to its namespace");
     Check((string?)modView.Evaluate("__ghost") == "rejected" && (bool?)modView.Evaluate("__ghostEntry === true") == true,
-        "modules: a dynamic import outside the discovered graph rejects (its source was never fetched)");
+        "modules: a dynamic import whose on-demand fetch fails (404) rejects");
     Check((bool?)modView.Evaluate("window.__notjs === undefined && window.__nocors === undefined && window.__bare === undefined") == true,
         "modules: wrong-MIME, ungranted-CORS and bare-specifier modules never execute");
     Check(modDiagnostics.Any(d => d.Contains("bare specifier")),
@@ -4099,6 +4296,17 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     string HEv(string script) => histView.Evaluate(script) as string ?? "";
     bool HB(string script) => HEv(script) == "yes";
     string HProbe(string expr) => HEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+    // Regime-aware (Gate D completion, Report 9): a history
+    // traversal is a queued task - with the owner claimed it
+    // completes on the owner asynchronously, not inside
+    // PumpScriptTasks. Poll the asserted condition (bounded); the
+    // pump calls remain as the synchronous regime's executor and
+    // the claimed regime's signal.
+    async Task<bool> HW(string script)
+    {
+        for (int i = 0; i < 300; i++) { if (HB(script)) return true; histView.PumpScriptTasks(); await Task.Delay(10); }
+        return HB(script);
+    }
 
     Check(HB("history.length === 1 && history.state === null ? 'yes' : 'no'"), "85: a fresh document has one entry and null state");
     histView.Evaluate("history.pushState({ n: 1 }, '', '/a2');");
@@ -4110,22 +4318,24 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 
     histView.Evaluate("window.__pop = 'unset'; window.addEventListener('popstate', e => { window.__pop = JSON.stringify(e.state); }); history.back();");
     histView.PumpScriptTasks();
-    Check(HB("location.pathname === '/a' && window.__pop === 'null' ? 'yes' : 'no'"), "85: back() traverses in place and fires popstate with the entry state");
+    Check(await HW("location.pathname === '/a' && window.__pop === 'null' ? 'yes' : 'no'"), "85: back() traverses in place and fires popstate with the entry state");
     histView.Evaluate("history.forward();");
     histView.PumpScriptTasks();
-    Check(HB("location.pathname === '/a3' && window.__pop === '{\"n\":2}' ? 'yes' : 'no'"), "85: forward() restores the pushed state");
+    Check(await HW("location.pathname === '/a3' && window.__pop === '{\"n\":2}' ? 'yes' : 'no'"), "85: forward() restores the pushed state");
     histView.Evaluate("history.go(-1);");
     histView.PumpScriptTasks();
-    Check(HB("location.pathname === '/a' ? 'yes' : 'no'"), "85: go(-1) traverses by delta");
+    Check(await HW("location.pathname === '/a' ? 'yes' : 'no'"), "85: go(-1) traverses by delta");
     histView.Evaluate("history.go(10);");
     histView.PumpScriptTasks();
-    Check(HB("location.pathname === '/a' && history.length === 2 ? 'yes' : 'no'"), "85: an out-of-range go() is a no-op");
+    Check(await HW("location.pathname === '/a' && history.length === 2 ? 'yes' : 'no'"), "85: an out-of-range go() is a no-op");
 
     histView.Evaluate("history.pushState(null, '', '/a#frag'); history.replaceState({ n: 7 }, '', '/a#frag');");
     Check(HB("history.length === 2 && location.hash === '#frag' && history.state.n === 7 ? 'yes' : 'no'"), "85: pushState truncates the forward entries");
     histView.Evaluate("history.back();");
     histView.PumpScriptTasks();
-    Check(HEv("localStorage.getItem('hist-hash') || ''") == "https://hist.test/a", "85: traversing off a fragment entry fires hashchange with the new URL");
+    var hHash85 = false;
+    for (int i = 0; i < 300 && !hHash85; i++) { hHash85 = HEv("localStorage.getItem('hist-hash') || ''") == "https://hist.test/a"; if (!hHash85) { histView.PumpScriptTasks(); await Task.Delay(10); } }
+    Check(hHash85, "85: traversing off a fragment entry fires hashchange with the new URL");
 
     histView.Evaluate("history.forward();");
     histView.PumpScriptTasks();
@@ -4245,6 +4455,16 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     geoView.Relayout(1024, 768);
     string GEv(string script) => geoView.Evaluate(script) as string ?? "";
     bool GB(string script) => GEv(script) == "yes";
+    // Regime-aware (Gate D completion, Report 9): observer/message
+    // delivery is a queued task - with the owner claimed it lands
+    // on the owner asynchronously, not inside PumpScriptTasks.
+    // Poll the asserted outcome (bounded); the pump calls remain
+    // as the synchronous regime's executor / claimed signal.
+    async Task<bool> GW(string script, string expected)
+    {
+        for (int i = 0; i < 300; i++) { if (GEv(script) == expected) return true; geoView.PumpScriptTasks(); await Task.Delay(10); }
+        return GEv(script) == expected;
+    }
 
     Check(GB("(function(){ var r = document.getElementById('vis').getBoundingClientRect(); return (r.x === 0 && r.y === 0 && r.width === 120 && r.height === 40 && r.right === 120 && r.bottom === 40) ? 'yes' : 'no'; })()"), "88: getBoundingClientRect reads the laid-out border box");
     Check(GB("document.getElementById('far').getBoundingClientRect().y === 2040 ? 'yes' : 'no'"), "88: a below-fold element reports its document position");
@@ -4253,22 +4473,22 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 
     geoView.Evaluate("window.__io = {}; var io = new IntersectionObserver(es => { for (var e of es) window.__io[e.target.id] = e.isIntersecting + '/' + e.intersectionRatio; }, { threshold: [0, 0.5, 1] }); io.observe(document.getElementById('vis')); io.observe(document.getElementById('far'));");
     geoView.PumpScriptTasks();
-    Check(GEv("window.__io.vis + '|' + window.__io.far") == "true/1|false/0", "88: initial IntersectionObserver delivery separates visible from below-fold");
+    Check(await GW("window.__io.vis + '|' + window.__io.far", "true/1|false/0"), "88: initial IntersectionObserver delivery separates visible from below-fold");
     geoView.SetScrollOffset(0, 2000);
     geoView.PumpScriptTasks();
-    Check(GEv("window.__io.vis + '|' + window.__io.far") == "false/0|true/1", "88: scrolling re-delivers with flipped intersections");
+    Check(await GW("window.__io.vis + '|' + window.__io.far", "false/0|true/1"), "88: scrolling re-delivers with flipped intersections");
     Check(GB("scrollY === 2000 && document.getElementById('far').getBoundingClientRect().y === 40 ? 'yes' : 'no'"), "88: client rects and scrollY follow the shell-reported offset");
     geoView.SetScrollOffset(0, 2090);
     geoView.PumpScriptTasks();
-    Check(GEv("window.__io.far") == "true/0.5", "88: a half-visible target reports ratio 0.5");
+    Check(await GW("window.__io.far", "true/0.5"), "88: a half-visible target reports ratio 0.5");
 
     geoView.Evaluate("window.__ro = []; var ro = new ResizeObserver(es => { for (var e of es) window.__ro.push(e.contentRect.width + 'x' + e.contentRect.height); }); ro.observe(document.getElementById('vis'));");
     geoView.PumpScriptTasks();
-    Check(GEv("window.__ro.join(',')") == "120x40", "88: ResizeObserver delivers the initial size");
+    Check(await GW("window.__ro.join(',')", "120x40"), "88: ResizeObserver delivers the initial size");
     geoView.Evaluate("document.getElementById('vis').style.width = '200px';");
     geoView.Relayout(1024, 768);
     geoView.PumpScriptTasks();
-    Check(GEv("window.__ro.join(',')") == "120x40,200x40", "88: a relayout after a size change delivers the new size");
+    Check(await GW("window.__ro.join(',')", "120x40,200x40"), "88: a relayout after a size change delivers the new size");
     geoView.Dispose();
 }
 else Console.WriteLine("88: skipped (no Lexbor/JSC)");
@@ -4285,15 +4505,25 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     await pmView.NavigateAsync(new Uri("https://api.test/"));
     string PEv(string script) => pmView.Evaluate(script) as string ?? "";
     bool PB(string script) => PEv(script) == "yes";
+    // Regime-aware (Gate D completion, Report 9): observer/message
+    // delivery is a queued task - with the owner claimed it lands
+    // on the owner asynchronously, not inside PumpScriptTasks.
+    // Poll the asserted outcome (bounded); the pump calls remain
+    // as the synchronous regime's executor / claimed signal.
+    async Task<bool> PW(string script, string expected)
+    {
+        for (int i = 0; i < 300; i++) { if (PEv(script) == expected) return true; pmView.PumpScriptTasks(); await Task.Delay(10); }
+        return PEv(script) == expected;
+    }
     string PProbe(string expr) => PEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
 
-    pmView.Evaluate("window.__msg = []; window.addEventListener('message', e => window.__msg.push(e.data && e.data.n + '@' + e.origin + '@' + (e.source === window))); postMessage({ n: 42 }, '*');");
-    Check(PB("window.__msg.length === 0 ? 'yes' : 'no'"), "89: postMessage does not deliver synchronously");
+    pmView.Evaluate("window.__msg = []; window.addEventListener('message', e => window.__msg.push(e.data && e.data.n + '@' + e.origin + '@' + (e.source === window))); postMessage({ n: 42 }, '*'); window.__syncLen = window.__msg.length;");
+    Check(PB("window.__syncLen === 0 ? 'yes' : 'no'"), "89: postMessage does not deliver synchronously");
     pmView.PumpScriptTasks();
-    Check(PEv("window.__msg.join(',')") == "42@https://api.test@true", "89: the message task delivers data, origin and source");
+    Check(await PW("window.__msg.join(',')", "42@https://api.test@true"), "89: the message task delivers data, origin and source");
     pmView.Evaluate("postMessage({ n: 1 }, 'https://other.test'); postMessage({ n: 2 }, '/');");
     pmView.PumpScriptTasks();
-    Check(PEv("window.__msg.join(',')") == "42@https://api.test@true,2@https://api.test@true", "89: a mismatched targetOrigin drops silently; '/' delivers");
+    Check(await PW("window.__msg.join(',')", "42@https://api.test@true,2@https://api.test@true"), "89: a mismatched targetOrigin drops silently; '/' delivers");
     Check(PProbe("postMessage({}, 'not a url')") == "ERR:SyntaxError", "89: a malformed targetOrigin is a SyntaxError");
     Check(PProbe("(function(){ var o = {}; o.self = o; postMessage(o, '*'); })()") == "ERR:DataCloneError", "89: cyclic data is a DataCloneError");
     pmView.Dispose();
@@ -4311,15 +4541,26 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     var ordView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ordFetcher), ordFetcher, pageCapabilities: networkGrant);
     await ordView.NavigateAsync(new Uri("https://api.test/"));
     string OEv(string script) => ordView.Evaluate(script) as string ?? "";
+    // Regime-aware (Gate D completion, Report 9): the timer is a
+    // later task - with the owner claimed it may run at any point
+    // after the script task, including before a later evaluation
+    // reads the log. The microtask ORDER is therefore asserted as
+    // the log's prefix, and the timer's arrival is awaited
+    // (bounded) rather than assumed inside PumpScriptTasks.
+    async Task<bool> OW(string script, string expected)
+    {
+        for (int i = 0; i < 300; i++) { if (OEv(script) == expected) return true; ordView.PumpScriptTasks(); await Task.Delay(10); }
+        return OEv(script) == expected;
+    }
 
     ordView.Evaluate("window.__ord = []; Promise.resolve().then(() => window.__ord.push('promise')); queueMicrotask(() => window.__ord.push('micro')); setTimeout(() => window.__ord.push('timer'), 0); new MutationObserver(() => window.__ord.push('mo')).observe(document.body, { childList: true }); document.body.appendChild(document.createElement('i')); window.__ord.push('sync');");
-    Check(OEv("window.__ord.join(',')") == "sync,promise,micro,mo", "90: microtasks (promises, queueMicrotask, observer delivery) drain in order after the task");
+    Check(OEv("window.__ord.join(',')").StartsWith("sync,promise,micro,mo"), "90: microtasks (promises, queueMicrotask, observer delivery) drain in order after the task");
     ordView.PumpScriptTasks();
-    Check(OEv("window.__ord.join(',')") == "sync,promise,micro,mo,timer", "90: the timer runs as a later task, after the microtask checkpoint");
+    Check(await OW("window.__ord.join(',')", "sync,promise,micro,mo,timer"), "90: the timer runs as a later task, after the microtask checkpoint");
 
     ordView.Evaluate("window.__ord2 = []; setTimeout(() => { window.__ord2.push('t1'); Promise.resolve().then(() => window.__ord2.push('t1-micro')); }, 0); setTimeout(() => window.__ord2.push('t2'), 0);");
     ordView.PumpScriptTasks();
-    Check(OEv("window.__ord2.join(',')") == "t1,t1-micro,t2", "90: each task gets its own microtask checkpoint before the next task");
+    Check(await OW("window.__ord2.join(',')", "t1,t1-micro,t2"), "90: each task gets its own microtask checkpoint before the next task");
     ordView.Dispose();
 }
 else Console.WriteLine("90: skipped (no Lexbor/JSC)");
@@ -4554,7 +4795,23 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     var guardedFrag = jsView.Layout!.Fragments.First(f => f.SourceNodeId is not null && guardedIds.Contains(f.SourceNodeId)
         && f.BorderBox.Width > 0 && f.BorderBox.Height > 0);
     var (guardedX, guardedY) = (guardedFrag.BorderBox.X + guardedFrag.BorderBox.Width / 2, guardedFrag.BorderBox.Y + guardedFrag.BorderBox.Height / 2);
-    Check(jsView.DispatchClick(guardedX, guardedY), "93: a prevented link click reports prevention");
+    // Regime-aware (Gate D completion, Report 9): the synchronous
+    // dispatch RETURNS the prevention verdict; a queued dispatch
+    // cannot - the verdict is published when the owner processes
+    // the click, as the ABSENCE of a link-navigation request (the
+    // product fires LinkNavigationRequested only for an
+    // unprevented click, before the processed counter moves).
+    var linkNavRequests93 = 0;
+    jsView.LinkNavigationRequested += _ => linkNavRequests93++;
+    var qBase93 = jsView.QueuedInputsProcessed + jsView.QueuedInputsDiscarded;
+    var prevented93 = jsView.DispatchClick(guardedX, guardedY);
+    if (jsView.DispatchClickWasQueued)
+    {
+        await InputSettled(jsView, qBase93);
+        Check(linkNavRequests93 == 0, "93: a prevented link click reports prevention (queued regime: the processed click requested no navigation)");
+    }
+    else
+        Check(prevented93, "93: a prevented link click reports prevention");
     Check(jsView.HitTestLink(guardedX, guardedY) == "https://navhist.test/page2", "93: the guarded link still resolves its target");
     Check(jsView.CurrentUri?.AbsolutePath == "/guarded" && jsView.SessionHistoryCount == 2 && jsView.SessionHistoryIndex == 1, "93: the prevented click starts no navigation and adds no entry");
 
@@ -4808,6 +5065,14 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     var wapiView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), wapiFetcher), wapiFetcher, pageCapabilities: networkGrant);
     await wapiView.NavigateAsync(new Uri("https://wapi.test/"));
     string WEv(string script) => wapiView.Evaluate(script) as string ?? "";
+    // Regime-aware (Gate D completion, Report 9): timer effects are
+    // awaited (bounded) on their observable outcome; the pump calls
+    // remain as the synchronous regime's executor / claimed signal.
+    async Task<bool> WW(string script, string expected)
+    {
+        for (int i = 0; i < 300; i++) { if (WEv(script) == expected) return true; wapiView.PumpScriptTasks(); await Task.Delay(10); }
+        return WEv(script) == expected;
+    }
     bool WB(string script) => WEv($"({script}) ? 'yes' : 'no'") == "yes";
     string WProbe(string expr) => WEv($"(function(){{ try {{ var r = ({expr}); return (r === undefined) ? 'undef' : String(r); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
 
@@ -4826,15 +5091,15 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 
     wapiView.Evaluate("window.__a = null; setTimeout(function(){ window.__a = Array.prototype.join.call(arguments, '|'); }, 0, 1, 'two', null);");
     wapiView.PumpScriptTasks();
-    Check(WEv("window.__a") == "1|two|", "98: extra timer arguments are forwarded to the callback");
+    Check(await WW("window.__a", "1|two|"), "98: extra timer arguments are forwarded to the callback");
     wapiView.Evaluate("window.__d = []; setTimeout(() => window.__d.push('neg'), -100); setTimeout(() => window.__d.push('missing')); setTimeout(() => window.__d.push('wrapped'), Math.pow(2, 32));");
     wapiView.PumpScriptTasks();
-    Check(WEv("window.__d.join(',')") == "neg,missing,wrapped", "98: negative, missing and 2^32 delays all fire as 0 ms");
+    Check(await WW("window.__d.join(',')", "neg,missing,wrapped"), "98: negative, missing and 2^32 delays all fire as 0 ms");
 
-    wapiView.Evaluate("window.__m = 'pending'; queueMicrotask(() => { setTimeout(() => { window.__m = 'fired'; }, 0); });");
-    Check(WEv("window.__m") == "pending", "98: a timer scheduled from a microtask waits for the pump");
+    wapiView.Evaluate("window.__m = 'pending'; queueMicrotask(() => { setTimeout(() => { window.__m = 'fired'; }, 0); }); queueMicrotask(() => { window.__mCp = window.__m; });");
+    Check(WEv("window.__mCp") == "pending", "98: a timer scheduled from a microtask waits for the pump");
     wapiView.PumpScriptTasks();
-    Check(WEv("window.__m") == "fired", "98: the microtask-scheduled timer fires on the pump");
+    Check(await WW("window.__m", "fired"), "98: the microtask-scheduled timer fires on the pump");
 
     wapiView.Evaluate("window.__qm = []; [undefined, null, 0, {}, 'x'].forEach(v => { try { queueMicrotask(v); window.__qm.push('no-throw'); } catch (e) { window.__qm.push(e.name); } }); try { queueMicrotask(); } catch (e) { window.__qm.push(e.name); }");
     Check(WEv("window.__qm.join(',')") == "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError", "98: queueMicrotask throws TypeError for non-functions");
@@ -5371,12 +5636,23 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     await mt95NavView.NavigateAsync(new Uri("https://api.test/"));
     mt95NavView.Evaluate("window.__nv95 = []; window.addEventListener('unhandledrejection', function (e) { window.__nv95.push(String(e.reason && e.reason.message || e.reason)); }); Promise.reject(new Error('nav-a95'));");
     mt95NavView.PumpScriptTasks();
-    Check(((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-a95", "95: a page reports its own unhandled rejection");
+    // Regime-aware (Gate D completion, fix pass): in the claimed
+    // regime the pump only signals and the owner delivers the
+    // report asynchronously, so the outcome is awaited (bounded)
+    // rather than asserted off one synchronous pump. The contract
+    // is unchanged: the page reports its own rejection, exactly
+    // "nav-a95", within the bound or the check fails.
+    var nv95a = false;
+    for (var i = 0; i < 300 && !nv95a; i++) { nv95a = ((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-a95"; if (!nv95a) await Task.Delay(10); }
+    Check(nv95a, "95: a page reports its own unhandled rejection");
     await mt95NavView.NavigateAsync(new Uri("https://api.test/"));
     Check((mt95NavView.Evaluate("typeof PromiseRejectionEvent") as string ?? "") == "function", "95: the successor page has PromiseRejectionEvent installed");
     mt95NavView.Evaluate("window.__nv95 = []; window.addEventListener('unhandledrejection', function (e) { window.__nv95.push(String(e.reason && e.reason.message || e.reason)); }); Promise.reject(new Error('nav-b95'));");
     mt95NavView.PumpScriptTasks();
-    Check(((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-b95", "95: the successor page reports its own rejections after navigation");
+    // Same regime-aware correction as the nav-a95 site above.
+    var nv95b = false;
+    for (var i = 0; i < 300 && !nv95b; i++) { nv95b = ((mt95NavView.Evaluate("window.__nv95.join(',')") as string) ?? "") == "nav-b95"; if (!nv95b) await Task.Delay(10); }
+    Check(nv95b, "95: the successor page reports its own rejections after navigation");
     mt95NavView.Dispose();
     Console.WriteLine("Browser promise-rejection (Workstream B) checks passed");
 }
@@ -5731,7 +6007,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser Blob/File checks passed");
 }
 else Console.WriteLine("101: skipped (no Lexbor/JSC)");
-// ---- 107. CSS animations and transitions (Tier-3 rendering slice).
+// ---- 116. CSS animations and transitions (Tier-3 rendering slice).
 // The WPT css-animations / css-transitions suites are the behavior
 // spec, not runnable gates (no testharness here); each behavior below
 // is pinned by a local deterministic check instead — a ManualClock
@@ -5743,108 +6019,108 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     Check(kf.Count == 1 && kf[0].Name == "s" && kf[0].Stops.Count == 3
         && kf[0].Stops[0].Offset == 0 && kf[0].Stops[1].Offset == 0.5 && kf[0].Stops[2].Offset == 1
         && kf[0].Stops[0].Declarations["opacity"] == "0" && kf[0].Stops[1].Declarations["opacity"] == "0.5" && kf[0].Stops[2].Declarations["opacity"] == "1",
-        "107: @keyframes parses from/to/percent stops in order");
+        "116: @keyframes parses from/to/percent stops in order");
     var merge = KeyframesParser.Parse("@keyframes m { 0%, 100% { left: 0px; } 100% { left: 10px; } }");
     Check(merge.Count == 1 && merge[0].Stops.Count == 2 && merge[0].Stops[1].Declarations["left"] == "10px",
-        "107: multi-selector stops merge with later declarations winning");
+        "116: multi-selector stops merge with later declarations winning");
     var empty = KeyframesParser.Parse("@keyframes empty { }");
     Check(empty.Count == 1 && empty[0].Name == "empty" && empty[0].Stops.Count == 0,
-        "107: an empty @keyframes rule still names a rule");
+        "116: an empty @keyframes rule still names a rule");
     var tolerant = KeyframesParser.Parse("@keyframes t { foo { opacity: 0; } from { opacity: 0; bad } to { opacity: 1; } }");
     Check(tolerant.Count == 1 && tolerant[0].Stops.Count == 2 && tolerant[0].Stops[0].Declarations["opacity"] == "0",
-        "107: unknown keyframe selectors and bad declarations are dropped tolerantly");
+        "116: unknown keyframe selectors and bad declarations are dropped tolerantly");
     var prefixed = KeyframesParser.Parse("@-webkit-keyframes v { to { opacity: 1; } }");
-    Check(prefixed.Count == 1 && prefixed[0].Name == "v", "107: vendor-prefixed @keyframes carries under its unprefixed name");
+    Check(prefixed.Count == 1 && prefixed[0].Name == "v", "116: vendor-prefixed @keyframes carries under its unprefixed name");
 
     // Shorthand parsing: the animation and transition shorthands.
     var single = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "sample 5s" });
     Check(single.Count == 1 && single[0].Name == "sample" && single[0].Duration == TimeSpan.FromSeconds(5) && single[0].Delay == TimeSpan.Zero,
-        "107: 'animation: sample 5s' names the animation with a 5 s duration");
+        "116: 'animation: sample 5s' names the animation with a 5 s duration");
     var orderFree = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "1s 2s width" });
     Check(orderFree.Count == 1 && orderFree[0].Name == "width" && orderFree[0].Duration == TimeSpan.FromSeconds(1) && orderFree[0].Delay == TimeSpan.FromSeconds(2),
-        "107: the first time sets duration, the second delay, the identifier the name");
+        "116: the first time sets duration, the second delay, the identifier the name");
     var full = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "slide 2s ease-in 1s infinite alternate both paused" });
     Check(full.Count == 1 && full[0].Name == "slide" && full[0].Duration == TimeSpan.FromSeconds(2) && full[0].Delay == TimeSpan.FromSeconds(1)
         && double.IsPositiveInfinity(full[0].Iterations) && full[0].Direction == AnimationDirection.Alternate
         && full[0].Fill == AnimationFillMode.Both && full[0].Paused,
-        "107: the full animation shorthand resolves every longhand");
+        "116: the full animation shorthand resolves every longhand");
     var longhandWins = AnimationSpecParser.Parse(new Dictionary<string, string>
     {
         ["animation"] = "foo 1s",
         ["animation-duration"] = "5s",
     });
     Check(longhandWins.Count == 1 && longhandWins[0].Name == "foo" && longhandWins[0].Duration == TimeSpan.FromSeconds(5),
-        "107: an explicit longhand wins over the shorthand");
+        "116: an explicit longhand wins over the shorthand");
     var cycling = AnimationSpecParser.Parse(new Dictionary<string, string>
     {
         ["animation-name"] = "a, b",
         ["animation-duration"] = "3s",
     });
     Check(cycling.Count == 2 && cycling[1].Name == "b" && cycling[1].Duration == TimeSpan.FromSeconds(3),
-        "107: shorter longhand lists cycle across the animation list");
+        "116: shorter longhand lists cycle across the animation list");
     var tr = TransitionSpecParser.Parse(new Dictionary<string, string> { ["transition"] = "width .1s ease-in .2s" });
     Check(tr.Count == 1 && tr[0].Property == "width" && tr[0].Duration == TimeSpan.FromMilliseconds(100)
         && tr[0].Delay == TimeSpan.FromMilliseconds(200),
-        "107: 'transition: width .1s ease-in .2s' parses property, duration, timing and delay");
+        "116: 'transition: width .1s ease-in .2s' parses property, duration, timing and delay");
     var trAll = TransitionSpecParser.Parse(new Dictionary<string, string> { ["transition"] = "1s 2s" });
     Check(trAll.Count == 1 && trAll[0].Property == "all" && trAll[0].Duration == TimeSpan.FromSeconds(1) && trAll[0].Delay == TimeSpan.FromSeconds(2),
-        "107: a bare two-time transition defaults to all with duration then delay");
+        "116: a bare two-time transition defaults to all with duration then delay");
 
     // Timing math: delay/fill, direction, zero-duration, easing.
     var fillBoth = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5), 1,
         AnimationDirection.Normal, AnimationFillMode.Both, TimingFunction.Identity, false);
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(2)) is { Phase: AnimationPhase.Before, Progress: 0 },
-        "107: before the delay with backwards fill the animation holds its start");
+        "116: before the delay with backwards fill the animation holds its start");
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0 },
-        "107: at the delay point the animation starts");
+        "116: at the delay point the animation starts");
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.After, Progress: 1 },
-        "107: at the end with forwards fill the animation holds its end");
+        "116: at the end with forwards fill the animation holds its end");
     var fillNone = fillBoth with { Fill = AnimationFillMode.None };
     Check(AnimationClock.Sample(fillNone, TimeSpan.FromSeconds(2)).Phase == AnimationPhase.None
         && AnimationClock.Sample(fillNone, TimeSpan.FromSeconds(15)).Phase == AnimationPhase.None,
-        "107: fill none has no effect outside the active phase");
+        "116: fill none has no effect outside the active phase");
     var alternate = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.Zero, 2,
         AnimationDirection.Alternate, AnimationFillMode.None, TimingFunction.Identity, false);
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
-        "107: the first alternate iteration runs forwards");
+        "116: the first alternate iteration runs forwards");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
-        "107: the second alternate iteration runs backwards");
+        "116: the second alternate iteration runs backwards");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(20)).Phase == AnimationPhase.None,
-        "107: after the last iteration a non-filling animation has no effect");
+        "116: after the last iteration a non-filling animation has no effect");
     var zeroDur = new AnimationSpec("s", TimeSpan.Zero, TimeSpan.Zero, 1,
         AnimationDirection.Normal, AnimationFillMode.Forwards, TimingFunction.Identity, false);
     Check(AnimationClock.Sample(zeroDur, TimeSpan.Zero) is { Phase: AnimationPhase.After, Progress: 1 },
-        "107: a zero-duration forwards animation applies its end value immediately");
+        "116: a zero-duration forwards animation applies its end value immediately");
     var easeIn = TimingFunction.Parse("ease-in");
     var eased = easeIn.Evaluate(0.5);
     Check(easeIn.Evaluate(0) == 0 && easeIn.Evaluate(1) == 1 && eased > 0.30 && eased < 0.33,
-        "107: cubic-bezier ease-in eases the midpoint to ~0.315 (saw " + eased + ")");
+        "116: cubic-bezier ease-in eases the midpoint to ~0.315 (saw " + eased + ")");
     var steps = TimingFunction.Parse("steps(2, end)");
     Check(steps.Evaluate(0.24) == 0 && steps.Evaluate(0.5) == 0.5 && steps.Evaluate(1) == 1,
-        "107: steps(2, end) holds each step to its end");
+        "116: steps(2, end) holds each step to its end");
     var stepStart = TimingFunction.Parse("step-start");
     Check(stepStart.Evaluate(0) == 1 && stepStart.Evaluate(0.5) == 1 && stepStart.Evaluate(1) == 1,
-        "107: step-start jumps to the end immediately");
+        "116: step-start jumps to the end immediately");
 
     // Interpolation: lengths, colors, numbers, transforms, discrete.
     Check(ValueInterpolator.Interpolate("width", "0px", "100px", 0.25) == "25px",
-        "107: lengths interpolate in specified units");
+        "116: lengths interpolate in specified units");
     Check(ValueInterpolator.Interpolate("width", "0%", "50%", 0.5) == "25%",
-        "107: percentages interpolate in percentage space");
+        "116: percentages interpolate in percentage space");
     Check(ValueInterpolator.Interpolate("width", "0px", "100%", 0.25) == "0px"
         && ValueInterpolator.Interpolate("width", "0px", "100%", 0.75) == "100%",
-        "107: mixed length units fall back to a discrete flip");
+        "116: mixed length units fall back to a discrete flip");
     Check(ValueInterpolator.Interpolate("background-color", "black", "white", 0.5) == "rgba(128, 128, 128, 1)",
-        "107: colors interpolate in sRGB");
+        "116: colors interpolate in sRGB");
     Check(ValueInterpolator.Interpolate("opacity", "0", "1", 0.3) == "0.3",
-        "107: numbers interpolate");
+        "116: numbers interpolate");
     Check(ValueInterpolator.Interpolate("transform", "translateX(0px)", "translateX(100px)", 0.5) == "translatex(50px)",
-        "107: matching transform lists interpolate per function");
+        "116: matching transform lists interpolate per function");
     Check(ValueInterpolator.Interpolate("transform", "translateX(0px)", "scale(2)", 0.25) == "translateX(0px)"
         && ValueInterpolator.Interpolate("transform", "translateX(0px)", "scale(2)", 0.75) == "scale(2)",
-        "107: mismatched transform lists flip discretely at mid-progress");
+        "116: mismatched transform lists flip discretely at mid-progress");
     Check(ValueInterpolator.Interpolate("width", "auto", "100px", 0.25) == "auto",
-        "107: unresolvable lengths stay discrete");
+        "116: unresolvable lengths stay discrete");
     Console.WriteLine("Browser animation timing-model checks passed");
 }
 
@@ -5860,23 +6136,23 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     animView.Relayout(400, 300);
     var bNode = animView.Document!.GetElementById("b")!;
     string W(string property) => animView.GetAnimatedProperty(bNode.Id, property) ?? "<missing>";
-    Check(W("width") == "100px", "107: the animation overrides the base width with its start value (saw " + W("width") + ")");
-    Check(animView.GetPageAnimations(bNode.Id, false).Count == 1, "107: the running animation is listed");
+    Check(W("width") == "100px", "116: the animation overrides the base width with its start value (saw " + W("width") + ")");
+    Check(animView.GetPageAnimations(bNode.Id, false).Count == 1, "116: the running animation is listed");
     animClock.Advance(TimeSpan.FromSeconds(5));
     animView.Relayout(400, 300);
-    Check(W("width") == "150px", "107: halfway through, the animated width interpolates (saw " + W("width") + ")");
+    Check(W("width") == "150px", "116: halfway through, the animated width interpolates (saw " + W("width") + ")");
     var mid = animView.GetPageAnimations(bNode.Id, false)[0];
     Check(mid.PlayState == "running" && mid.Kind == "CSSAnimation" && mid.Name == "grow"
         && mid.CurrentTimeMs >= 5000 && mid.StartTimeMs <= mid.CurrentTimeMs,
-        "107: the snapshot carries kind, name, play state and clock times");
+        "116: the snapshot carries kind, name, play state and clock times");
     animClock.Advance(TimeSpan.FromSeconds(5));
     animView.Relayout(400, 300);
     Check(W("width") == "50px" && animView.GetPageAnimations(bNode.Id, false).Count == 0,
-        "107: at the exact end a non-filling animation is in its after phase: base value, unlisted (saw " + W("width") + ")");
+        "116: at the exact end a non-filling animation is in its after phase: base value, unlisted (saw " + W("width") + ")");
     animClock.Advance(TimeSpan.FromMilliseconds(1));
     animView.Relayout(400, 300);
     Check(W("width") == "50px" && animView.GetPageAnimations(bNode.Id, false).Count == 0,
-        "107: a finished non-filling animation releases the base value and unlists (saw " + W("width") + ")");
+        "116: a finished non-filling animation releases the base value and unlists (saw " + W("width") + ")");
 
     // fill forwards: the end value persists and stays listed.
     using var fillView = new BrowserPageView(new BrowserSession(new FakeParser()));
@@ -5888,9 +6164,9 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     string F(string property) => fillView.GetAnimatedProperty(fNode.Id, property) ?? "<missing>";
     animClock.Advance(TimeSpan.FromSeconds(30));
     fillView.Relayout(400, 300);
-    Check(F("width") == "200px", "107: fill forwards holds the end value after the finish (saw " + F("width") + ")");
+    Check(F("width") == "200px", "116: fill forwards holds the end value after the finish (saw " + F("width") + ")");
     var filled = fillView.GetPageAnimations(fNode.Id, false);
-    Check(filled.Count == 1 && filled[0].PlayState == "finished", "107: a forwards-filling finished animation stays listed as finished");
+    Check(filled.Count == 1 && filled[0].PlayState == "finished", "116: a forwards-filling finished animation stays listed as finished");
 
     // delay with backwards fill: the start value shows during the delay.
     using var delayView = new BrowserPageView(new BrowserSession(new FakeParser()));
@@ -5902,10 +6178,10 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     var dNode = delayView.Document!.GetElementById("b")!;
     string D(string property) => delayView.GetAnimatedProperty(dNode.Id, property) ?? "<missing>";
     Check(D("width") == "100px" && delayView.GetPageAnimations(dNode.Id, false).Count == 1,
-        "107: backwards fill applies the start value during the delay (saw " + D("width") + ")");
+        "116: backwards fill applies the start value during the delay (saw " + D("width") + ")");
     delayClock.Advance(TimeSpan.FromSeconds(10));
     delayView.Relayout(400, 300);
-    Check(D("width") == "150px", "107: five seconds into the active phase the delay-shifted animation interpolates");
+    Check(D("width") == "150px", "116: five seconds into the active phase the delay-shifted animation interpolates");
 
     // direction alternate, iterations, and play-state.
     using var altView = new BrowserPageView(new BrowserSession(new FakeParser()));
@@ -5918,13 +6194,13 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     string A(string property) => altView.GetAnimatedProperty(aNode.Id, property) ?? "<missing>";
     altClock.Advance(TimeSpan.FromSeconds(7.5));
     altView.Relayout(400, 300);
-    Check(A("width") == "175px", "107: the first alternate iteration runs forwards (saw " + A("width") + ")");
+    Check(A("width") == "175px", "116: the first alternate iteration runs forwards (saw " + A("width") + ")");
     altClock.Advance(TimeSpan.FromSeconds(10));
     altView.Relayout(400, 300);
-    Check(A("width") == "125px", "107: the second alternate iteration runs backwards (saw " + A("width") + ")");
+    Check(A("width") == "125px", "116: the second alternate iteration runs backwards (saw " + A("width") + ")");
     altClock.Advance(TimeSpan.FromSeconds(100));
     altView.Relayout(400, 300);
-    Check(altView.GetPageAnimations(aNode.Id, false).Count == 1, "107: an infinite animation never finishes");
+    Check(altView.GetPageAnimations(aNode.Id, false).Count == 1, "116: an infinite animation never finishes");
 
     // play-state paused freezes the animation on the style clock.
     using var pausedView = new BrowserPageView(new BrowserSession(new FakeParser()));
@@ -5938,7 +6214,7 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     pausedClock.Advance(TimeSpan.FromSeconds(9));
     pausedView.Relayout(400, 300);
     Check(P("width") == "100px" && pausedView.GetPageAnimations(pNode.Id, false)[0].PlayState == "paused",
-        "107: animation-play-state paused freezes the start value (saw " + P("width") + ")");
+        "116: animation-play-state paused freezes the start value (saw " + P("width") + ")");
 
     // Script-level control through the view seam: pause/play/cancel/seek.
     using var ctlView = new BrowserPageView(new BrowserSession(new FakeParser()));
@@ -5949,27 +6225,27 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     ctlView.Relayout(400, 300);
     var cNode = ctlView.Document!.GetElementById("b")!;
     var ctlId = ctlView.GetPageAnimations(cNode.Id, false)[0].Id;
-    Check(ctlView.PausePageAnimation(ctlId), "107: pausing a running animation succeeds");
+    Check(ctlView.PausePageAnimation(ctlId), "116: pausing a running animation succeeds");
     ctlClock.Advance(TimeSpan.FromSeconds(4));
     Check(ctlView.GetPageAnimations(cNode.Id, false)[0] is { PlayState: "paused", CurrentTimeMs: 0 },
-        "107: a script-paused animation freezes its current time");
-    Check(ctlView.PlayPageAnimation(ctlId), "107: resuming a paused animation succeeds");
+        "116: a script-paused animation freezes its current time");
+    Check(ctlView.PlayPageAnimation(ctlId), "116: resuming a paused animation succeeds");
     ctlClock.Advance(TimeSpan.FromSeconds(4));
     ctlView.Relayout(400, 300);
     Check((ctlView.GetAnimatedProperty(cNode.Id, "width") ?? "") == "140px",
-        "107: a resumed animation continues from its frozen time (saw " + ctlView.GetAnimatedProperty(cNode.Id, "width") + ")");
-    Check(ctlView.SeekPageAnimation(ctlId, 9000), "107: seeking sets the current time");
+        "116: a resumed animation continues from its frozen time (saw " + ctlView.GetAnimatedProperty(cNode.Id, "width") + ")");
+    Check(ctlView.SeekPageAnimation(ctlId, 9000), "116: seeking sets the current time");
     ctlView.Relayout(400, 300);
     Check((ctlView.GetAnimatedProperty(cNode.Id, "width") ?? "") == "190px",
-        "107: the seeked time samples immediately (saw " + ctlView.GetAnimatedProperty(cNode.Id, "width") + ")");
+        "116: the seeked time samples immediately (saw " + ctlView.GetAnimatedProperty(cNode.Id, "width") + ")");
     Check(ctlView.CancelPageAnimation(ctlId) && ctlView.GetPageAnimations(cNode.Id, false).Count == 0,
-        "107: cancelling drops the animation");
+        "116: cancelling drops the animation");
     ctlClock.Advance(TimeSpan.FromSeconds(1));
     ctlView.Relayout(400, 300);
     Check(ctlView.GetPageAnimations(cNode.Id, false).Count == 0,
-        "107: a script-cancelled animation stays gone across style passes");
+        "116: a script-cancelled animation stays gone across style passes");
     Check(ctlView.PlayPageAnimation(ctlId) && ctlView.GetPageAnimations(cNode.Id, false).Count == 1,
-        "107: play() restarts a cancelled animation");
+        "116: play() restarts a cancelled animation");
 
     // Missing and none names create no animations; a zero-duration
     // forwards animation applies its end value at once.
@@ -5981,14 +6257,14 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     var mNode = missView.Document!.GetElementById("b")!;
     Check(missView.GetPageAnimations(mNode.Id, false).Count == 0
         && (missView.GetAnimatedProperty(mNode.Id, "width") ?? "") == "50px",
-        "107: an animation naming missing @keyframes has no effect");
+        "116: an animation naming missing @keyframes has no effect");
     using var noneView = new BrowserPageView(new BrowserSession(new FakeParser()));
     noneView.SetAnimationClock(new ManualClock());
     await noneView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: none 10s; width: 50px; }\nbox:b:hi"));
     noneView.Relayout(400, 300);
     var nNode = noneView.Document!.GetElementById("b")!;
-    Check(noneView.GetPageAnimations(nNode.Id, false).Count == 0, "107: animation-name none creates no animations");
+    Check(noneView.GetPageAnimations(nNode.Id, false).Count == 0, "116: animation-name none creates no animations");
     using var zeroView = new BrowserPageView(new BrowserSession(new FakeParser()));
     zeroView.SetAnimationClock(new ManualClock());
     await zeroView.LoadBytesAsync(Encoding.UTF8.GetBytes(
@@ -5996,7 +6272,7 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     zeroView.Relayout(400, 300);
     var zNode = zeroView.Document!.GetElementById("b")!;
     Check((zeroView.GetAnimatedProperty(zNode.Id, "width") ?? "") == "200px",
-        "107: a zero-duration forwards animation applies its end value at once");
+        "116: a zero-duration forwards animation applies its end value at once");
     Console.WriteLine("Browser CSS animation checks passed");
 }
 
@@ -6012,16 +6288,16 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     var tNode = trView.Document!.GetElementById("b")!;
     string T(string property) => trView.GetAnimatedProperty(tNode.Id, property) ?? "<missing>";
     Check(T("width") == "100px" && trView.GetPageAnimations(tNode.Id, false).Count == 0,
-        "107: before any change there is no transition (saw " + T("width") + ")");
+        "116: before any change there is no transition (saw " + T("width") + ")");
     trView.Document.SetAttribute(tNode, "style", "width: 200px");
     trView.Relayout(400, 300);
-    Check(T("width") == "100px", "107: a transition starts from the old value (saw " + T("width") + ")");
+    Check(T("width") == "100px", "116: a transition starts from the old value (saw " + T("width") + ")");
     var started = trView.GetPageAnimations(tNode.Id, false);
     Check(started.Count == 1 && started[0].Kind == "CSSTransition" && started[0].Name == "width" && started[0].PlayState == "running",
-        "107: the transition lists as a running CSSTransition on width");
+        "116: the transition lists as a running CSSTransition on width");
     trClock.Advance(TimeSpan.FromSeconds(5));
     trView.Relayout(400, 300);
-    Check(T("width") == "150px", "107: halfway through, the transition interpolates (saw " + T("width") + ")");
+    Check(T("width") == "150px", "116: halfway through, the transition interpolates (saw " + T("width") + ")");
 
     // Exact reversal mid-flight (back to the running transition's
     // start): the new transition keeps the specified timing but runs
@@ -6030,14 +6306,14 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     trView.Relayout(400, 300);
     var retargeted = trView.GetPageAnimations(tNode.Id, false);
     Check(retargeted.Count == 1 && retargeted[0].Id != started[0].Id,
-        "107: retargeting replaces the transition with a new animation");
+        "116: retargeting replaces the transition with a new animation");
     trClock.Advance(TimeSpan.FromSeconds(2.5));
     trView.Relayout(400, 300);
-    Check(T("width") == "125px", "107: the reversed transition runs from the mid value on the shortened duration (saw " + T("width") + ")");
+    Check(T("width") == "125px", "116: the reversed transition runs from the mid value on the shortened duration (saw " + T("width") + ")");
     trClock.Advance(TimeSpan.FromSeconds(2.5));
     trView.Relayout(400, 300);
     Check(T("width") == "100px" && trView.GetPageAnimations(tNode.Id, false).Count == 0,
-        "107: the reversed transition lands on its start and drops (saw " + T("width") + ")");
+        "116: the reversed transition lands on its start and drops (saw " + T("width") + ")");
 
     // A non-swap retarget restarts at the full specified duration.
     using var rtView = new BrowserPageView(new BrowserSession(new FakeParser()));
@@ -6057,7 +6333,7 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     rtClock.Advance(TimeSpan.FromSeconds(3.75));
     rtView.Relayout(400, 300);
     Check(RT("width") == "206.25px",
-        "107: a non-swap retarget restarts at the full duration from the mid value (saw " + RT("width") + ")");
+        "116: a non-swap retarget restarts at the full duration from the mid value (saw " + RT("width") + ")");
 
     // Transition delay: the old value holds through the delay.
     using var trdView = new BrowserPageView(new BrowserSession(new FakeParser()));
@@ -6072,11 +6348,11 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     trdView.Relayout(400, 300);
     trdClock.Advance(TimeSpan.FromSeconds(4));
     trdView.Relayout(400, 300);
-    Check(TD("width") == "100px", "107: during the transition delay the old value holds (saw " + TD("width") + ")");
+    Check(TD("width") == "100px", "116: during the transition delay the old value holds (saw " + TD("width") + ")");
     trdClock.Advance(TimeSpan.FromSeconds(11));
     trdView.Relayout(400, 300);
     Check(TD("width") == "200px" && trdView.GetPageAnimations(tdNode.Id, false).Count == 0,
-        "107: delay plus duration lands on the target (saw " + TD("width") + ")");
+        "116: delay plus duration lands on the target (saw " + TD("width") + ")");
 
     // transition-property all covers colors; zero-duration jumps;
     // non-animatable properties and removed transitions cancel.
@@ -6093,14 +6369,14 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     allClock.Advance(TimeSpan.FromSeconds(5));
     allView.Relayout(400, 300);
     Check(AL("background-color") == "rgba(128, 128, 128, 1)" && AL("width") == "150px",
-        "107: transition-property all animates colors and lengths (saw " + AL("background-color") + " / " + AL("width") + ")");
+        "116: transition-property all animates colors and lengths (saw " + AL("background-color") + " / " + AL("width") + ")");
     var both = allView.GetPageAnimations(alNode.Id, false);
     Check(both.Count == 2 && both[0].Kind == "CSSTransition",
-        "107: one transition runs per changed property (saw " + both.Count + ")");
+        "116: one transition runs per changed property (saw " + both.Count + ")");
     allView.Document.SetAttribute(alNode, "style", "background-color: white; width: 200px");
     allView.Relayout(400, 300);
     Check(allView.GetPageAnimations(alNode.Id, false).Count == 0 && AL("width") == "200px",
-        "107: removing the transition list cancels the running transitions");
+        "116: removing the transition list cancels the running transitions");
     using var zeroTView = new BrowserPageView(new BrowserSession(new FakeParser()));
     zeroTView.SetAnimationClock(new ManualClock());
     await zeroTView.LoadBytesAsync(Encoding.UTF8.GetBytes(
@@ -6111,7 +6387,7 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     zeroTView.Relayout(400, 300);
     Check(zeroTView.GetPageAnimations(ztNode.Id, false).Count == 0
         && (zeroTView.GetAnimatedProperty(ztNode.Id, "width") ?? "") == "200px",
-        "107: a zero-duration transition jumps to the target with no entry");
+        "116: a zero-duration transition jumps to the target with no entry");
     using var dispView = new BrowserPageView(new BrowserSession(new FakeParser()));
     dispView.SetAnimationClock(new ManualClock());
     await dispView.LoadBytesAsync(Encoding.UTF8.GetBytes(
@@ -6121,7 +6397,7 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     dispView.Document.SetAttribute(dpNode, "style", "display: none");
     dispView.Relayout(400, 300);
     Check(dispView.GetPageAnimations(dpNode.Id, false).Count == 0,
-        "107: a non-animatable property change creates no transition");
+        "116: a non-animatable property change creates no transition");
     Console.WriteLine("Browser CSS transition checks passed");
 }
 
@@ -6139,11 +6415,11 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable)
     lexClock.Advance(TimeSpan.FromSeconds(5));
     lexView.Relayout(400, 300);
     Check((lexView.GetAnimatedProperty(lbNode.Id, "width") ?? "") == "150px",
-        "107: the animation overlay applies through the real parser (saw " + lexView.GetAnimatedProperty(lbNode.Id, "width") + ")");
-    Check(lexView.GetPageAnimations(lbNode.Id, false).Count == 1, "107: the real-parser animation is listed");
+        "116: the animation overlay applies through the real parser (saw " + lexView.GetAnimatedProperty(lbNode.Id, "width") + ")");
+    Check(lexView.GetPageAnimations(lbNode.Id, false).Count == 1, "116: the real-parser animation is listed");
     lexView.Dispose();
 }
-else Console.WriteLine("107: skipped (no Lexbor - real-parser animation checks not run)");
+else Console.WriteLine("116: skipped (no Lexbor - real-parser animation checks not run)");
 
 if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
@@ -6160,47 +6436,47 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     string JEv(string script) => jsView.Evaluate(script) as string ?? "";
     double JNum(string script) => (double?)jsView.Evaluate(script) ?? double.NaN;
     Check(JEv("getComputedStyle(document.getElementById('b')).width") == "100px",
-        "107: getComputedStyle reads the animated value (saw " + JEv("getComputedStyle(document.getElementById('b')).width") + ")");
+        "116: getComputedStyle reads the animated value (saw " + JEv("getComputedStyle(document.getElementById('b')).width") + ")");
     Check(JEv("getComputedStyle(document.getElementById('b')).getPropertyValue('width')") == "100px",
-        "107: getPropertyValue reads the animated value");
+        "116: getPropertyValue reads the animated value");
     Check(JNum("document.getElementById('b').getAnimations().length") == 1
         && JEv("document.getElementById('b').getAnimations()[0].playState") == "running"
         && JEv("document.getElementById('b').getAnimations()[0].animationName") == "grow",
-        "107: getAnimations lists the CSS animation as running");
-    Check(JNum("document.getAnimations().length") == 1, "107: document.getAnimations aggregates the page");
+        "116: getAnimations lists the CSS animation as running");
+    Check(JNum("document.getAnimations().length") == 1, "116: document.getAnimations aggregates the page");
     jsClock.Advance(TimeSpan.FromSeconds(5));
     Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 5000,
-        "107: currentTime follows the page clock (saw " + JNum("document.getElementById('b').getAnimations()[0].currentTime") + ")");
+        "116: currentTime follows the page clock (saw " + JNum("document.getElementById('b').getAnimations()[0].currentTime") + ")");
     jsView.Evaluate("document.getElementById('b').getAnimations()[0].pause()");
     jsClock.Advance(TimeSpan.FromSeconds(5));
     Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 5000
         && JEv("document.getElementById('b').getAnimations()[0].playState") == "paused",
-        "107: pause() freezes currentTime");
+        "116: pause() freezes currentTime");
     jsView.Evaluate("document.getElementById('b').getAnimations()[0].play()");
     jsClock.Advance(TimeSpan.FromSeconds(2));
     Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 7000,
-        "107: play() resumes from the frozen time");
+        "116: play() resumes from the frozen time");
     jsView.Evaluate("document.getElementById('b').getAnimations()[0].currentTime = 1000");
     Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 1000,
-        "107: currentTime is seekable from script");
+        "116: currentTime is seekable from script");
     jsView.Evaluate("document.getElementById('b').getAnimations()[0].cancel()");
     Check(JNum("document.getElementById('b').getAnimations().length") == 0,
-        "107: cancel() drops the animation");
+        "116: cancel() drops the animation");
     jsClock.Advance(TimeSpan.FromSeconds(1));
     jsView.Relayout(400, 300);
     Check(JNum("document.getElementById('b').getAnimations().length") == 0,
-        "107: a cancelled animation stays gone across style passes");
+        "116: a cancelled animation stays gone across style passes");
     jsView.Evaluate("document.getElementById('b').style.opacity = '1'");
     jsView.Relayout(400, 300);
     Check(JNum("document.getElementById('b').getAnimations().length") == 1
         && JEv("document.getElementById('b').getAnimations()[0].transitionProperty") == "opacity",
-        "107: a style change starts a CSSTransition visible to script");
+        "116: a style change starts a CSSTransition visible to script");
     jsView.Dispose();
     Console.WriteLine("Browser animation script-surface checks passed");
 }
-else Console.WriteLine("107: skipped (no Lexbor/JSC - animation script-surface checks not run)");
+else Console.WriteLine("116: skipped (no Lexbor/JSC - animation script-surface checks not run)");
 
-// ---- 108. CSS Color 4/5 forms (Tier-3 slice A): hsl()/hsla() in
+// ---- 117. CSS Color 4/5 forms (Tier-3 slice A): hsl()/hsla() in
 // both syntaxes, modern rgb(), lab()/lch(), oklab()/oklch(),
 // color-mix() and #rgba. Report 4's rendered-content endpoint found
 // hsl() colours painting NOTHING (CssColor knew no hsl at all, so
@@ -6209,12 +6485,12 @@ else Console.WriteLine("107: skipped (no Lexbor/JSC - animation script-surface c
 {
     bool Near(Nct.Layout.Browser.CssColor c, double r, double g, double b, double a = 1, double tol = 0.01) =>
         Math.Abs(c.R - r) < tol && Math.Abs(c.G - g) < tol && Math.Abs(c.B - b) < tol && Math.Abs(c.A - a) < tol;
-    Check(Near(Nct.Layout.Browser.CssColor.Parse("hsl(120, 100%, 50%)"), 0, 1, 0), "108: hsl legacy comma syntax");
-    Check(Near(Nct.Layout.Browser.CssColor.Parse("hsl(240 100% 50% / 0.5)"), 0, 0, 1, 0.5), "108: hsl modern space/slash syntax");
-    Check(Near(Nct.Layout.Browser.CssColor.Parse("lab(100% 0 0)"), 1, 1, 1), "108: lab white");
-    Check(Near(Nct.Layout.Browser.CssColor.Parse("oklch(0% 0 0)"), 0, 0, 0), "108: oklch black");
-    Check(Near(Nct.Layout.Browser.CssColor.Parse("color-mix(in srgb, red, blue)"), 0.5, 0, 0.5), "108: color-mix srgb midpoint");
-    Check(Nct.Layout.Browser.CssColor.TryParse("hsl(120, 100%, 50%)", out _), "108: hsl is a valid colour for shorthand classification");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("hsl(120, 100%, 50%)"), 0, 1, 0), "117: hsl legacy comma syntax");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("hsl(240 100% 50% / 0.5)"), 0, 0, 1, 0.5), "117: hsl modern space/slash syntax");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("lab(100% 0 0)"), 1, 1, 1), "117: lab white");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("oklch(0% 0 0)"), 0, 0, 0), "117: oklch black");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("color-mix(in srgb, red, blue)"), 0.5, 0, 0.5), "117: color-mix srgb midpoint");
+    Check(Nct.Layout.Browser.CssColor.TryParse("hsl(120, 100%, 50%)", out _), "117: hsl is a valid colour for shorthand classification");
 }
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
@@ -6235,20 +6511,20 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         return (px.Red, px.Green, px.Blue);
     }
     var hslPx = SampleColor("hslbox");
-    Check(hslPx.G > 200 && hslPx.R < 60 && hslPx.B < 60, $"108: hsl() background paints (pixel {hslPx})");
+    Check(hslPx.G > 200 && hslPx.R < 60 && hslPx.B < 60, $"117: hsl() background paints (pixel {hslPx})");
     var modernPx = SampleColor("modernbox");
-    Check(modernPx.B > 200 && modernPx.R < 60 && modernPx.G < 60, $"108: modern hsl space syntax paints (pixel {modernPx})");
+    Check(modernPx.B > 200 && modernPx.R < 60 && modernPx.G < 60, $"117: modern hsl space syntax paints (pixel {modernPx})");
     var alphaPx = SampleColor("alphabox");
-    Check(alphaPx.R > 240 && alphaPx.G > 100 && alphaPx.G < 160 && alphaPx.B > 100 && alphaPx.B < 160, $"108: hsla() blends over the page (pixel {alphaPx})");
+    Check(alphaPx.R > 240 && alphaPx.G > 100 && alphaPx.G < 160 && alphaPx.B > 100 && alphaPx.B < 160, $"117: hsla() blends over the page (pixel {alphaPx})");
     var mixPx = SampleColor("mixbox");
-    Check(Math.Abs(mixPx.R - 128) <= 4 && mixPx.G < 10 && Math.Abs(mixPx.B - 128) <= 4, $"108: color-mix() background paints (pixel {mixPx})");
+    Check(Math.Abs(mixPx.R - 128) <= 4 && mixPx.G < 10 && Math.Abs(mixPx.B - 128) <= 4, $"117: color-mix() background paints (pixel {mixPx})");
     var okPx = SampleColor("okbox");
-    Check(okPx.R > 240 && okPx.G > 240 && okPx.B > 240, $"108: oklch() background paints (pixel {okPx})");
+    Check(okPx.R > 240 && okPx.G > 240 && okPx.B > 240, $"117: oklch() background paints (pixel {okPx})");
     var shortPx = SampleColor("shortbox");
-    Check(shortPx.R > 200 && shortPx.G > 200 && shortPx.B < 60, $"108: background shorthand with hsl() paints (pixel {shortPx})");
+    Check(shortPx.R > 200 && shortPx.G > 200 && shortPx.B < 60, $"117: background shorthand with hsl() paints (pixel {shortPx})");
     Console.WriteLine("Browser CSS color checks passed");
 }
-else Console.WriteLine("108: skipped (no Lexbor/JSC - color paint checks not run)");
+else Console.WriteLine("117: skipped (no Lexbor/JSC - color paint checks not run)");
 
 
 // ---- 102. Snapshot paint prototype (scrolling programme, Report 2):
@@ -6258,6 +6534,9 @@ else Console.WriteLine("108: skipped (no Lexbor/JSC - color paint checks not run
 // gate releases, the gated paint recovers with the same pixels.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedSnapshot102 = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
     using var snapView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     await snapView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "<style>body{background:#ffffff}</style><div style=\"background:#336699;width:300px;height:120px\"></div><p>snapshot probe</p>"));
@@ -6290,6 +6569,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Check(blockedPaint.Result == gatedPixel,
         "102: the blocked gated paint recovers with the same pixels once the gate releases");
     Console.WriteLine("Browser snapshot-paint checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot102; }
 }
 else Console.WriteLine("102: skipped (no Lexbor/JSC)");
 
@@ -6314,6 +6595,9 @@ else Console.WriteLine("102: skipped (no Lexbor/JSC)");
 // (which derives them live) pixel for pixel.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedSnapshot104 = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
     BrowserPageView.SnapshotPaintEnabled = false;
     using var heavyView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     var heavy = new StringBuilder();
@@ -6356,6 +6640,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
                 if (gatedBmp.GetPixel(x, y) != snapBmp.GetPixel(x, y)) { fsEqual = false; break; }
     Check(fsEqual, "104: snapshot paint of a fieldset page matches the gated paint (captured legend gaps equivalent)");
     Console.WriteLine("Heavy-document layout regression checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot104; }
 }
 else Console.WriteLine("104: skipped (no Lexbor/JSC)");
 
@@ -6376,6 +6662,9 @@ else Console.WriteLine("104: skipped (no Lexbor/JSC)");
 //     the new width exactly.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedSnapshot105 = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
     SkiaSharp.SKColor PaintPixel105(BrowserPageView v, int width, int x, int y)
     {
         using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(width, 200));
@@ -6466,6 +6755,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     await imgHold2;
     BrowserPageView.SnapshotPaintEnabled = false;
     Console.WriteLine("Snapshot coverage tranche-1 checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot105; }
 }
 else Console.WriteLine("105: skipped (no Lexbor/JSC)");
 
@@ -6500,6 +6791,9 @@ else Console.WriteLine("105: skipped (no Lexbor/JSC)");
 // fixed/sticky behaviour for a snapshot paint to preserve.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedSnapshot106 = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
     SkiaSharp.SKColor PaintPixel106(BrowserPageView v, int width, int x, int y, double translateY = 0, SkiaSharp.SKRect? visible = null)
     {
         using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(width, 400));
@@ -6688,10 +6982,12 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         Console.WriteLine("Snapshot coverage tranche-2 checks passed");
     }
     else Console.WriteLine("106e: skipped (no system font fixtures)");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot106; }
 }
 else Console.WriteLine("106: skipped (no Lexbor/JSC)");
 
-// ---- 109. Custom Elements + Shadow DOM: define/upgrade (parser,
+// ---- 118. Custom Elements + Shadow DOM: define/upgrade (parser,
 // createElement), constructor invocation and prototype adoption,
 // connected/disconnected/attributeChanged callbacks,
 // customElements.get/whenDefined, name validation, attachShadow
@@ -6706,76 +7002,76 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     using var sView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), shadowFetch), shadowFetch, networkGrant);
     await sView.NavigateAsync(new Uri("https://shadow.test/"));
     sView.Evaluate("window.__log = []; window.__constructed = 0; window.MyPanel = class extends HTMLElement { constructor() { super(); window.__constructed++; var root = this.attachShadow({mode: 'open'}); var style = document.createElement('style'); style.textContent = '.tint { color: #ff0000; }'; root.appendChild(style); var s = document.createElement('span'); s.setAttribute('class', 'tint'); s.setAttribute('id', 'shadows1'); s.textContent = 'shadow-hi'; root.appendChild(s); } myMethod() { return 'proto-ok'; } connectedCallback() { window.__log.push('connected:' + this.id); } disconnectedCallback() { window.__log.push('disconnected:' + this.id); } attributeChangedCallback(n,o,v) { window.__log.push('attr:' + this.id + ':' + n + ':' + o + ':' + v); } }; window.MyPanel.observedAttributes = ['data-level']; customElements.define('x-panel', window.MyPanel);");
-    Check((double?)sView.Evaluate("window.__constructed") == 1, "109: define upgrades the parser-created element (constructor ran)");
-    Check((string?)sView.Evaluate("document.getElementById('p1').myMethod()") == "proto-ok", "109: the upgraded wrapper gains the constructor prototype (custom method callable)");
-    Check((bool?)sView.Evaluate("document.getElementById('p1') instanceof window.MyPanel") == true, "109: the upgraded wrapper passes instanceof against the constructor");
-    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("connected:p1") == true, "109: connectedCallback fires on upgrade while connected");
-    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:null:3") == true, "109: observed attributes present at upgrade replay attributeChangedCallback");
+    Check((double?)sView.Evaluate("window.__constructed") == 1, "118: define upgrades the parser-created element (constructor ran)");
+    Check((string?)sView.Evaluate("document.getElementById('p1').myMethod()") == "proto-ok", "118: the upgraded wrapper gains the constructor prototype (custom method callable)");
+    Check((bool?)sView.Evaluate("document.getElementById('p1') instanceof window.MyPanel") == true, "118: the upgraded wrapper passes instanceof against the constructor");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("connected:p1") == true, "118: connectedCallback fires on upgrade while connected");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:null:3") == true, "118: observed attributes present at upgrade replay attributeChangedCallback");
     sView.Evaluate("document.getElementById('p1').setAttribute('data-level', '4');");
-    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:3:4") == true, "109: setAttribute fires attributeChangedCallback for an observed attribute");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:3:4") == true, "118: setAttribute fires attributeChangedCallback for an observed attribute");
     sView.Evaluate("document.getElementById('p1').removeAttribute('data-level');");
-    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:4:null") == true, "109: removeAttribute fires attributeChangedCallback with null");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:4:null") == true, "118: removeAttribute fires attributeChangedCallback with null");
     sView.Evaluate("window.__el2 = document.createElement('x-panel'); window.__el2.id = 'p2'; document.body.appendChild(window.__el2);");
-    Check((double?)sView.Evaluate("window.__constructed") == 2, "109: createElement after define upgrades the new element");
-    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("connected:p2") == true, "109: connectedCallback fires when a customized element is inserted into the connected tree");
+    Check((double?)sView.Evaluate("window.__constructed") == 2, "118: createElement after define upgrades the new element");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("connected:p2") == true, "118: connectedCallback fires when a customized element is inserted into the connected tree");
     sView.Evaluate("document.body.removeChild(window.__el2);");
-    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("disconnected:p2") == true, "109: disconnectedCallback fires on removal from the connected tree");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("disconnected:p2") == true, "118: disconnectedCallback fires on removal from the connected tree");
     sView.Evaluate("document.getElementById('p1').appendChild(document.createElement('b'));");
-    Check((bool?)sView.Evaluate("document.getElementById('p1').querySelector('b') !== null") == true, "109: element statics survive prototype adoption (appendChild/querySelector on the upgraded wrapper)");
-    Check((bool?)sView.Evaluate("customElements.get('x-panel') === window.MyPanel") == true, "109: customElements.get returns the constructor");
-    Check((bool?)sView.Evaluate("customElements.get('x-nope') === undefined") == true, "109: customElements.get is undefined for an unknown name");
-    Check((bool?)sView.Evaluate("customElements.whenDefined('x-panel') instanceof Promise") == true, "109: whenDefined returns a Promise, resolved immediately when already defined");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').querySelector('b') !== null") == true, "118: element statics survive prototype adoption (appendChild/querySelector on the upgraded wrapper)");
+    Check((bool?)sView.Evaluate("customElements.get('x-panel') === window.MyPanel") == true, "118: customElements.get returns the constructor");
+    Check((bool?)sView.Evaluate("customElements.get('x-nope') === undefined") == true, "118: customElements.get is undefined for an unknown name");
+    Check((bool?)sView.Evaluate("customElements.whenDefined('x-panel') instanceof Promise") == true, "118: whenDefined returns a Promise, resolved immediately when already defined");
     sView.Evaluate("window.__wdSettled = false; customElements.whenDefined('x-late').then(function(){ window.__wdSettled = true; });");
-    Check((bool?)sView.Evaluate("customElements.whenDefined('x-late') instanceof Promise") == true, "109: whenDefined returns a Promise before the definition exists");
+    Check((bool?)sView.Evaluate("customElements.whenDefined('x-late') instanceof Promise") == true, "118: whenDefined returns a Promise before the definition exists");
     sView.Evaluate("window.LateCtor = class extends HTMLElement {}; customElements.define('x-late', window.LateCtor);");
     var wdSettled = false;
     for (int i = 0; i < 20 && !wdSettled; i++) wdSettled = (bool?)sView.Evaluate("window.__wdSettled") == true;
-    Check(wdSettled, "109: whenDefined resolves when the name is defined");
+    Check(wdSettled, "118: whenDefined resolves when the name is defined");
     sView.Evaluate("window.__rejName = null; customElements.whenDefined('novalidname').then(function(){ window.__rejName = 'resolved'; }, function(e){ window.__rejName = e.name; });");
     string? rejName = null;
     for (int i = 0; i < 20 && rejName is null; i++) rejName = sView.Evaluate("window.__rejName") as string;
-    Check(rejName == "SyntaxError", "109: whenDefined rejects with SyntaxError for an invalid name (got " + rejName + ")");
-    Check((string?)sView.Evaluate("(function(){ try { customElements.define('foo', class extends HTMLElement {}); return 'none'; } catch (e) { return e.name; } })()") == "SyntaxError", "109: defining an invalid name throws SyntaxError");
-    Check((string?)sView.Evaluate("(function(){ try { customElements.define('x-panel', class extends HTMLElement {}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "109: redefining a name throws NotSupportedError");
-    Check((string?)sView.Evaluate("(function(){ try { customElements.define('x-other', window.MyPanel); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "109: reusing a constructor throws NotSupportedError");
-    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot !== null") == true, "109: an open shadow root is visible via .shadowRoot");
-    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.host === document.getElementById('p1')") == true, "109: shadowRoot.host reaches the host element");
+    Check(rejName == "SyntaxError", "118: whenDefined rejects with SyntaxError for an invalid name (got " + rejName + ")");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('foo', class extends HTMLElement {}); return 'none'; } catch (e) { return e.name; } })()") == "SyntaxError", "118: defining an invalid name throws SyntaxError");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('x-panel', class extends HTMLElement {}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "118: redefining a name throws NotSupportedError");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('x-other', window.MyPanel); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "118: reusing a constructor throws NotSupportedError");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot !== null") == true, "118: an open shadow root is visible via .shadowRoot");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.host === document.getElementById('p1')") == true, "118: shadowRoot.host reaches the host element");
     sView.Evaluate("window.__closedBuilt = 0; window.ClosedCtor = class extends HTMLElement { constructor() { super(); window.__closedBuilt++; var r = this.attachShadow({mode: 'closed'}); var s = document.createElement('span'); s.textContent = 'closed-hi'; r.appendChild(s); } }; customElements.define('x-closed', window.ClosedCtor);");
-    Check((double?)sView.Evaluate("window.__closedBuilt") == 1, "109: a closed host upgrades (constructor ran)");
-    Check((bool?)sView.Evaluate("document.getElementById('c1').shadowRoot === null") == true, "109: a closed shadow root reads as null from script");
-    Check((string?)sView.Evaluate("(function(){ try { document.getElementById('p1').attachShadow({mode: 'open'}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "109: a second attachShadow throws NotSupportedError");
+    Check((double?)sView.Evaluate("window.__closedBuilt") == 1, "118: a closed host upgrades (constructor ran)");
+    Check((bool?)sView.Evaluate("document.getElementById('c1').shadowRoot === null") == true, "118: a closed shadow root reads as null from script");
+    Check((string?)sView.Evaluate("(function(){ try { document.getElementById('p1').attachShadow({mode: 'open'}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "118: a second attachShadow throws NotSupportedError");
     sView.Evaluate("window.BadCtor = class extends HTMLElement { constructor() { super(); throw new Error('boom'); } }; customElements.define('x-bad', window.BadCtor);");
-    Check((bool?)sView.Evaluate("document.createElement('x-bad') instanceof window.BadCtor") == false, "109: a throwing constructor leaves the element uncustomized");
+    Check((bool?)sView.Evaluate("document.createElement('x-bad') instanceof window.BadCtor") == false, "118: a throwing constructor leaves the element uncustomized");
     sView.Relayout(800, 600);
     var sDoc = sView.Document!;
     var p1Host = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "p1");
     var p1Shadow = sDoc.ShadowRootOf(p1Host);
-    Check(p1Shadow is not null, "109: the engine holds the shadow root for the upgraded host");
+    Check(p1Shadow is not null, "118: the engine holds the shadow root for the upgraded host");
     var shadowTextId = sDoc.Descendants(p1Shadow!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "shadow-hi").Id;
-    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == shadowTextId), "109: shadow content renders (layout fragment exists for the shadow child)");
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == shadowTextId), "118: shadow content renders (layout fragment exists for the shadow child)");
     var lightTextId = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "light").Id;
-    Check(!sView.Layout!.Fragments.Any(f => f.SourceNodeId == lightTextId), "109: a light child without a slot produces no fragment");
-    Check(string.Equals(sView.Layout!.Fragments.First(f => f.SourceNodeId == shadowTextId).Color, "#ff0000", StringComparison.OrdinalIgnoreCase), "109: a shadow <style> styles the shadow child");
+    Check(!sView.Layout!.Fragments.Any(f => f.SourceNodeId == lightTextId), "118: a light child without a slot produces no fragment");
+    Check(string.Equals(sView.Layout!.Fragments.First(f => f.SourceNodeId == shadowTextId).Color, "#ff0000", StringComparison.OrdinalIgnoreCase), "118: a shadow <style> styles the shadow child");
     var lightTintId = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "light-tint").Id;
-    Check(string.Equals(sView.Layout!.Fragments.First(f => f.SourceNodeId == lightTintId).Color, "#0000ff", StringComparison.OrdinalIgnoreCase), "109: the same document-level rule still styles light content (and does not reach the shadow child)");
+    Check(string.Equals(sView.Layout!.Fragments.First(f => f.SourceNodeId == lightTintId).Color, "#0000ff", StringComparison.OrdinalIgnoreCase), "118: the same document-level rule still styles light content (and does not reach the shadow child)");
     var c1Host = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "c1");
     var closedTextId = sDoc.Descendants(sDoc.ShadowRootOf(c1Host)!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "closed-hi").Id;
-    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == closedTextId), "109: closed shadow content renders (mode gates script visibility, not rendering)");
-    Check((bool?)sView.Evaluate("document.querySelector('#shadows1') === null") == true, "109: document.querySelector does not find shadow content");
-    Check((bool?)sView.Evaluate("document.querySelector('.tint').id === 'lighttint'") == true, "109: document selectors match light content only");
-    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.querySelector('#shadows1') !== null") == true, "109: shadowRoot.querySelector finds shadow content");
-    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.getElementById('shadows1') !== null") == true, "109: shadowRoot.getElementById finds shadow content");
-    Check((bool?)sView.Evaluate("document.getElementById('shadows1') === null") == true, "109: document.getElementById does not find shadow content");
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == closedTextId), "118: closed shadow content renders (mode gates script visibility, not rendering)");
+    Check((bool?)sView.Evaluate("document.querySelector('#shadows1') === null") == true, "118: document.querySelector does not find shadow content");
+    Check((bool?)sView.Evaluate("document.querySelector('.tint').id === 'lighttint'") == true, "118: document selectors match light content only");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.querySelector('#shadows1') !== null") == true, "118: shadowRoot.querySelector finds shadow content");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.getElementById('shadows1') !== null") == true, "118: shadowRoot.getElementById finds shadow content");
+    Check((bool?)sView.Evaluate("document.getElementById('shadows1') === null") == true, "118: document.getElementById does not find shadow content");
     sView.Evaluate("document.getElementById('p1').shadowRoot.innerHTML = '<b id=\"innerb\">bold</b>';");
-    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.querySelector('#innerb') !== null") == true, "109: innerHTML on a shadow root replaces its children");
-    Check(((string?)sView.Evaluate("document.getElementById('p1').shadowRoot.innerHTML"))?.Contains("innerb") == true, "109: shadowRoot.innerHTML serializes its children");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.querySelector('#innerb') !== null") == true, "118: innerHTML on a shadow root replaces its children");
+    Check(((string?)sView.Evaluate("document.getElementById('p1').shadowRoot.innerHTML"))?.Contains("innerb") == true, "118: shadowRoot.innerHTML serializes its children");
     sView.Relayout(800, 600);
     var innerTextId = sDoc.Descendants(p1Shadow!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "bold").Id;
-    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == innerTextId), "109: shadow innerHTML content renders");
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == innerTextId), "118: shadow innerHTML content renders");
     Console.WriteLine("Browser shadow-dom checks passed");
 }
 
-// ---- 110. Font Loading API: FontFace + document.fonts. The
+// ---- 119. Font Loading API: FontFace + document.fonts. The
 // per-context set is seeded from @font-face rules at style
 // collection and settled by the same completion the background
 // fetch uses; script faces load through the checked script
@@ -6785,7 +7081,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 // standing in for a redistributable test font, the §55 pattern).
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exists(@"C:\Windows\Fonts\arial.ttf"))
 {
-    var font110Fetch = new FontFace110Fetcher(@"C:\Windows\Fonts\arial.ttf");
+    var font110Fetch = new FontFace119Fetcher(@"C:\Windows\Fonts\arial.ttf");
     using var f110View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), font110Fetch), font110Fetch, networkGrant);
     await f110View.NavigateAsync(new Uri("https://font110.test/"));
     double FNum(string script) => (double?)f110View.Evaluate(script) ?? double.NaN;
@@ -6814,21 +7110,21 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exi
         && (string?)f110View.Evaluate("typeof document.fonts.load") == "function"
         && (string?)f110View.Evaluate("typeof document.fonts.check") == "function"
         && (string?)f110View.Evaluate("(function(){ try { new FontFace(); return 'none'; } catch (e) { return e.name; } })()") == "TypeError",
-        "110: document.fonts and the FontFace constructor exist");
+        "119: document.fonts and the FontFace constructor exist");
     Check(FNum("document.fonts.size") == 1,
-        "110: the page @font-face rule appears in document.fonts (size 1)");
+        "119: the page @font-face rule appears in document.fonts (size 1)");
     Check((bool?)f110View.Evaluate("document.fonts.ready instanceof Promise") == true
         && (bool?)f110View.Evaluate("document.fonts.ready !== document.fonts.ready") == true,
-        "110: ready is a fresh Promise every access");
+        "119: ready is a fresh Promise every access");
     Check((bool?)f110View.Evaluate("window.__readyEarly") == false,
-        "110: the inline script's ready promise was still pending before the font landed (scripts gate on it)");
+        "119: the inline script's ready promise was still pending before the font landed (scripts gate on it)");
     Check(await PBool("window.__readyFired", true),
-        "110: document.fonts.ready resolves after the page @font-face font lands");
+        "119: document.fonts.ready resolves after the page @font-face font lands");
     f110View.Evaluate("window.__seen = ''; document.fonts.forEach(function(f){ window.__seen += f.family + ':' + f.status + ';'; });");
     Check(await PStr("window.__seen") == "TestFace110:loaded;",
-        "110: the @font-face entry reaches status loaded");
+        "119: the @font-face entry reaches status loaded");
     Check((bool?)f110View.Evaluate("document.fonts.check('16px TestFace110')") == true,
-        "110: check() is true for the loaded @font-face family");
+        "119: check() is true for the loaded @font-face family");
     // add/delete/has/size on a script-constructed face.
     f110View.Evaluate("window.__buf = new FontFace('BufFace110', 'bufsrc.ttf');");
     Check(FNum("document.fonts.size") == 2
@@ -6837,52 +7133,52 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exi
         && (string?)f110View.Evaluate("window.__buf.family") == "BufFace110"
         && (string?)f110View.Evaluate("window.__buf.weight") == "400"
         && (string?)f110View.Evaluate("window.__buf.style") == "normal",
-        "110: new FontFace adds to the set with descriptor defaults");
+        "119: new FontFace adds to the set with descriptor defaults");
     Check((bool?)f110View.Evaluate("document.fonts.check('16px BufFace110')") == false,
-        "110: check() is false before the script face loads");
+        "119: check() is false before the script face loads");
     Check((bool?)f110View.Evaluate("document.fonts.delete(window.__buf)") == true
         && FNum("document.fonts.size") == 1,
-        "110: delete() removes the face");
+        "119: delete() removes the face");
     Check((bool?)f110View.Evaluate("document.fonts.has(window.__buf)") == false
         && (bool?)f110View.Evaluate("document.fonts.add(window.__buf) === document.fonts") == true
         && FNum("document.fonts.size") == 2,
-        "110: add() returns the set and restores membership");
+        "119: add() returns the set and restores membership");
     f110View.Evaluate("window.__loadLen = -1; window.__bufLoaded = null; window.__buf.load().then(function(f){ window.__bufLoaded = f.status; }); window.__ready2 = false; document.fonts.ready.then(function(){ window.__ready2 = true; }); document.fonts.load('16px BufFace110').then(function(a){ window.__loadLen = a.length; });");
     Check(await PStr("window.__bufLoaded") == "loaded",
-        "110: FontFace.load() fetches through the checked path and settles loaded with the face");
+        "119: FontFace.load() fetches through the checked path and settles loaded with the face");
     Check(font110Fetch.Requests.Contains("/bufsrc.ttf"),
-        "110: the script load arrived as a checked script-transport request");
+        "119: the script load arrived as a checked script-transport request");
     Check(await PBool("window.__ready2", true),
-        "110: a ready captured while a script load is pending resolves when it lands");
+        "119: a ready captured while a script load is pending resolves when it lands");
     Check((bool?)f110View.Evaluate("document.fonts.check('16px BufFace110')") == true
         && FNum("window.__loadLen") == 1,
-        "110: fonts.load('16px <family>') resolves with the loaded faces and check() flips true");
+        "119: fonts.load('16px <family>') resolves with the loaded faces and check() flips true");
     // url() source form plus descriptor echo, from an ArrayBuffer.
     f110View.Evaluate("window.__abState = null; window.__wWeight = null; fetch('bufsrc.ttf').then(function(r){ return r.arrayBuffer(); }).then(function(buf){ window.__ab = new FontFace('AbFace110', buf, { weight: '100 900', style: 'italic', display: 'swap', stretch: 'condensed' }); window.__wWeight = window.__ab.weight + '|' + window.__ab.style + '|' + window.__ab.display + '|' + window.__ab.stretch; return window.__ab.load(); }).then(function(f){ window.__abState = f.status; }, function(e){ window.__abState = 'rejected:' + e.name; });");
-    Check(await PStr("window.__abState") == "loaded", "110: an ArrayBuffer-sourced FontFace loads and registers");
+    Check(await PStr("window.__abState") == "loaded", "119: an ArrayBuffer-sourced FontFace loads and registers");
     Check(await PStr("window.__wWeight") == "100 900|italic|swap|condensed",
-        "110: weight/style/display/stretch echo the descriptors");
+        "119: weight/style/display/stretch echo the descriptors");
     Check((bool?)f110View.Evaluate("document.fonts.check('italic 16px AbFace110')") == true,
-        "110: check() covers the ArrayBuffer face");
+        "119: check() covers the ArrayBuffer face");
     f110View.Evaluate("window.__urlState = null; window.__url = new FontFace('UrlForm110', 'url(bufsrc.ttf)'); window.__url.load().then(function(f){ window.__urlState = f.status; }, function(e){ window.__urlState = 'rejected:' + e.name; });");
-    Check(await PStr("window.__urlState") == "loaded", "110: the CSS url(...) source form loads");
+    Check(await PStr("window.__urlState") == "loaded", "119: the CSS url(...) source form loads");
     // Error paths: a missing URL rejects with NetworkError; a
     // non-string non-buffer source throws a TypeError.
     f110View.Evaluate("window.__missState = null; window.__miss = new FontFace('Missing110', 'nope.ttf'); window.__miss.load().then(function(){ window.__missState = 'resolved'; }, function(e){ window.__missState = 'rejected:' + e.name + ':' + window.__miss.status; });");
     Check(await PStr("window.__missState") == "rejected:NetworkError:error",
-        "110: a 404 font rejects load() with NetworkError and status error");
+        "119: a 404 font rejects load() with NetworkError and status error");
     Check((bool?)f110View.Evaluate("document.fonts.check('16px Missing110')") == false,
-        "110: check() is false for the failed face");
+        "119: check() is false for the failed face");
     Check((string?)f110View.Evaluate("(function(){ try { new FontFace('Bad110', 123); return 'none'; } catch (e) { return e.name; } })()") == "TypeError",
-        "110: a non-string non-buffer source throws TypeError");
+        "119: a non-string non-buffer source throws TypeError");
     // Set iteration: keys/values/entries plus for..of over the set.
     Check((string?)f110View.Evaluate("document.fonts.values().next().value.family") == "TestFace110"
         && (string?)f110View.Evaluate("document.fonts.keys().next().value.family") == "TestFace110"
         && (string?)f110View.Evaluate("document.fonts.entries().next().value[0].family") == "TestFace110",
-        "110: keys/values/entries iterate faces in insertion order");
+        "119: keys/values/entries iterate faces in insertion order");
     f110View.Evaluate("window.__ofCount = 0; for (var f of document.fonts) window.__ofCount++;");
     Check(FNum("window.__ofCount") == FNum("document.fonts.size") && FNum("document.fonts.size") == 5,
-        "110: for..of walks the whole set");
+        "119: for..of walks the whole set");
     // The loaded face resolves through FontResolver: text set in
     // BufFace110 measures like its Arial bytes (the §55 QQ probe).
     double WebWidth110(int idx)
@@ -6898,14 +7194,14 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exi
         f110View.PumpScriptTasks();
     }
     Check(Math.Abs(WebWidth110(2) - WebWidth110(1)) < 0.01,
-        $"110: text in the script-loaded face measures like its source typeface (web {WebWidth110(2)} vs Arial {WebWidth110(1)})");
+        $"119: text in the script-loaded face measures like its source typeface (web {WebWidth110(2)} vs Arial {WebWidth110(1)})");
     Check(!f110View.StyleDiagnostics.Any(d => d.Contains("@font-face")),
-        "110: no font diagnostics on the happy path");
+        "119: no font diagnostics on the happy path");
     Console.WriteLine("Browser font-loading checks passed");
 }
-else Console.WriteLine("110: skipped (no Lexbor/JSC or no system font fixture)");
+else Console.WriteLine("119: skipped (no Lexbor/JSC or no system font fixture)");
 
-// ---- 111. CSS Geometry Interfaces: DOMPoint/DOMRect/DOMQuad/DOMMatrix.
+// ---- 120. CSS Geometry Interfaces: DOMPoint/DOMRect/DOMQuad/DOMMatrix.
 // The script-visible geometry types (Geometry Interfaces spec): the
 // constructors live as real JS classes installed by the bindings'
 // evaluated setup code, so prototype/constructor names and instanceof
@@ -6925,53 +7221,53 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     bool B111(string script) => E111(script) == "yes";
     string Probe111(string expr) => E111("(function(){ try { return String(" + expr + "); } catch (e) { return 'ERR:' + e.name; } })()");
     Check(B111("(function(){ return ['DOMPoint','DOMPointReadOnly','DOMRect','DOMRectReadOnly','DOMQuad','DOMMatrix','DOMMatrixReadOnly'].every(function(n){ return typeof window[n] === 'function' && window[n] === globalThis[n]; }) ? 'yes' : 'no'; })()"),
-        "111: window exposes all seven geometry constructors as globals");
+        "120: window exposes all seven geometry constructors as globals");
     Check(Probe111("DOMPoint.name + '|' + DOMRect.name + '|' + DOMQuad.name + '|' + DOMMatrix.name") == "DOMPoint|DOMRect|DOMQuad|DOMMatrix",
-        "111: the constructor functions carry the spec names");
+        "120: the constructor functions carry the spec names");
     Check(B111("(function(){ return (new DOMPoint() instanceof DOMPoint) && (new DOMPoint() instanceof DOMPointReadOnly) && !(new DOMPointReadOnly() instanceof DOMPoint) && (new DOMRect() instanceof DOMRectReadOnly) && !(new DOMRectReadOnly() instanceof DOMRect) && (new DOMMatrix() instanceof DOMMatrixReadOnly) ? 'yes' : 'no'; })()"),
-        "111: mutable/readonly pairs chain by prototype with no upcast");
+        "120: mutable/readonly pairs chain by prototype with no upcast");
     Check(Probe111("Object.prototype.toString.call(new DOMPoint()) + '|' + Object.prototype.toString.call(new DOMRect()) + '|' + Object.prototype.toString.call(new DOMQuad()) + '|' + Object.prototype.toString.call(new DOMMatrix())") == "[object DOMPoint]|[object DOMRect]|[object DOMQuad]|[object DOMMatrix]",
-        "111: instances report the spec tag strings");
+        "120: instances report the spec tag strings");
     Check(Probe111("[new DOMPoint().x, new DOMPoint().y, new DOMPoint().z, new DOMPoint().w].join(',')") == "0,0,0,1"
         && Probe111("[new DOMRect().x, new DOMRect().y, new DOMRect().width, new DOMRect().height, new DOMRect().top, new DOMRect().right, new DOMRect().bottom, new DOMRect().left].join(',')") == "0,0,0,0,0,0,0,0"
         && Probe111("new DOMMatrix().toString()") == "matrix(1, 0, 0, 1, 0, 0)",
-        "111: constructor defaults are zero (w 1, identity matrix)");
+        "120: constructor defaults are zero (w 1, identity matrix)");
     Check(Probe111("(function(){ var q = new DOMQuad(); return [q.p1.x, q.p1.y, q.p1.z, q.p1.w, q.p4.x, q.p4.y, q.p4.z, q.p4.w].join(','); })()") == "0,0,0,1,0,0,0,1",
-        "111: a default DOMQuad carries four default points");
+        "120: a default DOMQuad carries four default points");
     Check(Probe111("JSON.stringify(new DOMPoint(1, 2, 3, 4).toJSON())") == "{\"x\":1,\"y\":2,\"z\":3,\"w\":4}",
-        "111: DOMPoint keeps its four components and serialises them");
+        "120: DOMPoint keeps its four components and serialises them");
     Check(Probe111("JSON.stringify(new DOMPoint(1, 2).toJSON())") == "{\"x\":1,\"y\":2,\"z\":0,\"w\":1}",
-        "111: DOMPoint fills missing z with 0 and w with 1");
+        "120: DOMPoint fills missing z with 0 and w with 1");
     Check(B111("(function(){ var p = new DOMPoint(); p.x = 5; p.w = 6; return (p.x === 5 && p.w === 6) ? 'yes' : 'no'; })()"),
-        "111: DOMPoint components are settable");
+        "120: DOMPoint components are settable");
     Check(Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMPointReadOnly.prototype, 'x'); return (d.get && !d.set) ? 'getonly' : 'other'; })()") == "getonly"
         && Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMMatrixReadOnly.prototype, 'a'); return (d.get && !d.set) ? 'getonly' : 'other'; })()") == "getonly"
         && Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMRect.prototype, 'x'); return (d.get && d.set) ? 'both' : 'other'; })()") == "both",
-        "111: readonly components expose getters only; mutable ones add setters");
+        "120: readonly components expose getters only; mutable ones add setters");
     Check(Probe111("JSON.stringify(DOMPoint.fromPoint({ x: 1, y: 2 }).toJSON())") == "{\"x\":1,\"y\":2,\"z\":0,\"w\":1}"
         && Probe111("JSON.stringify(DOMPoint.fromPoint().toJSON())") == "{\"x\":0,\"y\":0,\"z\":0,\"w\":1}"
         && Probe111("(function(){ var p = DOMPoint.fromPoint(new DOMPoint(1, 2, 3, 4)); return (p instanceof DOMPoint) && p.w === 4 ? 'yes' : 'no'; })()") == "yes",
-        "111: DOMPoint.fromPoint copies dicts and points with defaults");
+        "120: DOMPoint.fromPoint copies dicts and points with defaults");
     Check(Probe111("JSON.stringify(new DOMRect(10, 20, 30, 40).toJSON())") == "{\"x\":10,\"y\":20,\"width\":30,\"height\":40,\"top\":20,\"right\":40,\"bottom\":60,\"left\":10}",
-        "111: DOMRect derives its edges from x/y/width/height");
+        "120: DOMRect derives its edges from x/y/width/height");
     Check(Probe111("JSON.stringify(new DOMRect(10, 20, -30, -40).toJSON())") == "{\"x\":10,\"y\":20,\"width\":-30,\"height\":-40,\"top\":-20,\"right\":10,\"bottom\":20,\"left\":-20}",
-        "111: negative sizes flip the derived edges by the min/max rules");
+        "120: negative sizes flip the derived edges by the min/max rules");
     Check(Probe111("(function(){ var r = new DOMRect(10, 20, 30, 40); r.x = 0; r.width = 100; return JSON.stringify(r.toJSON()); })()") == "{\"x\":0,\"y\":20,\"width\":100,\"height\":40,\"top\":20,\"right\":100,\"bottom\":60,\"left\":0}",
-        "111: DOMRect setters move the box while the edges stay derived");
+        "120: DOMRect setters move the box while the edges stay derived");
     Check(Probe111("(function(){ var r = DOMRect.fromRect({ x: 1, y: 2, width: 3, height: 4 }); return (r instanceof DOMRect) + '|' + JSON.stringify(r.toJSON()); })()") == "true|{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"top\":2,\"right\":4,\"bottom\":6,\"left\":1}"
         && Probe111("(function(){ var r = DOMRectReadOnly.fromRect(); return (r instanceof DOMRectReadOnly) + '|' + (r instanceof DOMRect) + '|' + r.x + ',' + r.width; })()") == "true|false|0,0",
-        "111: fromRect builds each flavour with zero defaults");
+        "120: fromRect builds each flavour with zero defaults");
     Check(B111("(function(){ var r = document.getElementById('vis').getBoundingClientRect(); return (r instanceof DOMRect) && (r instanceof DOMRectReadOnly) && r.constructor === DOMRect && r.x === 0 && r.y === 0 && r.width === 120 && r.height === 40 && r.top === 0 && r.left === 0 && r.right === 120 && r.bottom === 40 ? 'yes' : 'no'; })()"),
-        "111: getBoundingClientRect returns a DOMRect with the laid-out border box");
+        "120: getBoundingClientRect returns a DOMRect with the laid-out border box");
     Check(Probe111("JSON.stringify(document.getElementById('vis').getBoundingClientRect().toJSON())") == "{\"x\":0,\"y\":0,\"width\":120,\"height\":40,\"top\":0,\"right\":120,\"bottom\":40,\"left\":0}",
-        "111: the fixture rect serialises with all eight properties");
+        "120: the fixture rect serialises with all eight properties");
     Check(B111("(function(){ var rs = document.getElementById('vis').getClientRects(); return rs.length === 1 && (rs[0] instanceof DOMRect) && rs[0].width === 120 && document.getElementById('hidden').getClientRects().length === 0 ? 'yes' : 'no'; })()"),
-        "111: getClientRects returns one DOMRect per box, none for display:none");
+        "120: getClientRects returns one DOMRect per box, none for display:none");
     Check(B111("document.getElementById('far').getBoundingClientRect().y === 2040 ? 'yes' : 'no'"),
-        "111: rects keep reporting document-space positions below the fold");
+        "120: rects keep reporting document-space positions below the fold");
     Check(Probe111("JSON.stringify(new DOMPoint(1, 2, 3).matrixTransform(new DOMMatrix().translate(10, 20)).toJSON())") == "{\"x\":11,\"y\":22,\"z\":3,\"w\":1}"
         && Probe111("JSON.stringify(new DOMPoint(1, 2, 3, 4).matrixTransform(new DOMMatrix().translate(10, 20)).toJSON())") == "{\"x\":10.25,\"y\":20.5,\"z\":0.75,\"w\":4}",
-        "111: DOMPoint.matrixTransform applies the matrix (homogeneous w divides)");
+        "120: DOMPoint.matrixTransform applies the matrix (homogeneous w divides)");
     Check(Probe111("new DOMPoint().matrixTransform({})") == "ERR:TypeError"
         && Probe111("new DOMMatrix().multiply({})") == "ERR:TypeError"
         && Probe111("new DOMMatrix(5)") == "ERR:TypeError"
@@ -6980,63 +7276,63 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         && Probe111("new DOMQuad(5)") == "ERR:TypeError"
         && Probe111("DOMPoint.fromPoint(null)") == "ERR:TypeError"
         && Probe111("DOMMatrix.fromFloat32Array(new Float32Array(3))") == "ERR:TypeError",
-        "111: invalid geometry arguments throw TypeErrors");
+        "120: invalid geometry arguments throw TypeErrors");
     Check(Probe111("new DOMMatrix().translate(10, 20).scale(2, 3).toString()") == "matrix(2, 0, 0, 3, 20, 60)"
         && Probe111("new DOMMatrix().scale(2).toString()") == "matrix(2, 0, 0, 2, 0, 0)",
-        "111: translate-then-scale post-multiplies (the translation scales too)");
+        "120: translate-then-scale post-multiplies (the translation scales too)");
     Check(Probe111("(function(){ var a = new DOMMatrix().translate(1, 2); var b = new DOMMatrix().scale(2, 3); return a.multiply(b).toString() + '|' + b.multiply(a).toString(); })()") == "matrix(2, 0, 0, 3, 2, 6)|matrix(2, 0, 0, 3, 1, 2)",
-        "111: multiply composes in order (the operands do not commute)");
+        "120: multiply composes in order (the operands do not commute)");
     Check(B111("(function(){ var m = new DOMMatrix().rotate(90); return Math.abs(m.a) < 1e-9 && Math.abs(m.b - 1) < 1e-9 && Math.abs(m.c + 1) < 1e-9 && Math.abs(m.d) < 1e-9 && m.e === 0 && m.f === 0 ? 'yes' : 'no'; })()"),
-        "111: rotate(90) matches the hand-computed quarter turn");
+        "120: rotate(90) matches the hand-computed quarter turn");
     Check(Probe111("new DOMMatrix().translate(5, 0).flipX().toString()") == "matrix(-1, 0, 0, 1, -5, 0)"
         && Probe111("new DOMMatrix().flipY().toString()") == "matrix(1, 0, 0, -1, 0, 0)",
-        "111: flipX/flipY mirror the axes (a translated flip moves the translation)");
+        "120: flipX/flipY mirror the axes (a translated flip moves the translation)");
     Check(B111("(function(){ var m = new DOMMatrix().skewX(45); var n = new DOMMatrix().skewY(45); return Math.abs(m.c - 1) < 1e-12 && Math.abs(n.b - 1) < 1e-12 ? 'yes' : 'no'; })()"),
-        "111: skewX/skewY shear by the tangent of the angle");
+        "120: skewX/skewY shear by the tangent of the angle");
     Check(Probe111("new DOMMatrix().scale(2, 2, 1, 5, 5, 0).toString()") == "matrix(2, 0, 0, 2, 5, 5)",
-        "111: scale about an origin keeps the origin fixed");
+        "120: scale about an origin keeps the origin fixed");
     Check(Probe111("JSON.stringify(new DOMMatrix([1, 0, 0, 1, 10, 20]).transformPoint({ x: 1, y: 2 }).toJSON())") == "{\"x\":11,\"y\":22,\"z\":0,\"w\":1}",
-        "111: transformPoint maps a point through the matrix");
+        "120: transformPoint maps a point through the matrix");
     Check(B111("(function(){ var m = new DOMMatrix().translate(5, -3).rotate(30).scale(2); var q = m.transformPoint(new DOMPoint(7, 11)); var r = m.inverse().transformPoint(q); return Math.abs(r.x - 7) < 1e-9 && Math.abs(r.y - 11) < 1e-9 && Math.abs(r.z) < 1e-9 && r.w === 1 ? 'yes' : 'no'; })()"),
-        "111: transformPoint round-trips through the inverse");
+        "120: transformPoint round-trips through the inverse");
     Check(B111("(function(){ var m = new DOMMatrix().translate(5, -3).rotate(30).scale(2); var p = m.multiply(m.inverse()); var d = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; var a = Array.from(p.toFloat64Array()); for (var i = 0; i < 16; i++) if (Math.abs(a[i] - d[i]) > 1e-9) return 'no'; return 'yes'; })()"),
-        "111: a matrix times its inverse is the identity (full 4x4 multiply)");
+        "120: a matrix times its inverse is the identity (full 4x4 multiply)");
     Check(B111("(function(){ var m = new DOMMatrix().scale(0); var i = m.inverse(); return isNaN(i.a) && !i.isIdentity ? 'yes' : 'no'; })()"),
-        "111: a singular matrix inverts to NaN components");
+        "120: a singular matrix inverts to NaN components");
     Check(B111("(function(){ var m = new DOMMatrix(); var i = m.inverse(); return (i !== m && m.isIdentity && i.isIdentity) ? 'yes' : 'no'; })()")
         && B111("(function(){ var m = new DOMMatrix().translate(10, 20); var n = m.invertSelf(); return (n === m && m.e === -10 && m.f === -20) ? 'yes' : 'no'; })()"),
-        "111: inverse returns a new matrix; invertSelf rewrites in place");
+        "120: inverse returns a new matrix; invertSelf rewrites in place");
     Check(Probe111("(function(){ var m = new DOMMatrix(); return m.isIdentity + '|' + m.is2D; })()") == "true|true"
         && Probe111("(function(){ var m = new DOMMatrix().translate(0, 0, 5); return m.isIdentity + '|' + m.is2D + '|' + m.toString().slice(0, 9); })()") == "false|false|matrix3d("
         && Probe111("(function(){ var m = new DOMMatrix(); m.e = 5; m.m11 = 2; return m.e + ',' + m.a; })()") == "5,2",
-        "111: isIdentity/is2D track the components; a..f and m11..m44 are settable");
+        "120: isIdentity/is2D track the components; a..f and m11..m44 are settable");
     Check(B111("(function(){ var m = new DOMMatrix(); return (m.translateSelf(1, 2) === m && m.e === 1 && m.f === 2 && m.multiplySelf(new DOMMatrix().scale(2)) === m && m.a === 2 && m.e === 2) ? 'yes' : 'no'; })()")
         && B111("(function(){ var m = new DOMMatrix(); var n = m.skewXSelf(45); var o = new DOMMatrix().rotateSelf(90); return (n === m && Math.abs(m.c - 1) < 1e-12 && Math.abs(o.b - 1) < 1e-9) ? 'yes' : 'no'; })()"),
-        "111: the Self variants mutate in place and return the same matrix");
+        "120: the Self variants mutate in place and return the same matrix");
     Check(Probe111("new DOMMatrix([1, 2, 3, 4, 5, 6]).toString()") == "matrix(1, 2, 3, 4, 5, 6)"
         && Probe111("new DOMMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1]).toString()") == "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1)"
         && Probe111("new DOMMatrix('translate(10px, 20px)').toString()") == "matrix(1, 0, 0, 1, 10, 20)"
         && Probe111("new DOMMatrix('translateX(10px) scale(2)').toString()") == "matrix(2, 0, 0, 2, 20, 0)"
         && Probe111("new DOMMatrix('none').toString()") == "matrix(1, 0, 0, 1, 0, 0)",
-        "111: the constructor reads 6/16-sequences and transform strings");
+        "120: the constructor reads 6/16-sequences and transform strings");
     Check(Probe111("(function(){ var c = new DOMMatrix().translate(1, 2); var d = new DOMMatrix(c); return (d instanceof DOMMatrix) + '|' + (d.toString() === c.toString()) + '|' + new DOMMatrix({ a: 2, e: 5 }).toString(); })()") == "true|true|matrix(2, 0, 0, 1, 5, 0)"
         && Probe111("DOMMatrix.fromMatrix({ a: 3 }).toString()") == "matrix(3, 0, 0, 1, 0, 0)",
-        "111: the constructor and fromMatrix copy matrices and read dicts");
+        "120: the constructor and fromMatrix copy matrices and read dicts");
     Check(Probe111("Array.from(new DOMMatrix().translate(10, 20).toFloat64Array()).join(',')") == "1,0,0,0,0,1,0,0,0,0,1,0,10,20,0,1"
         && Probe111("(function(){ var t = new DOMMatrix().translate(10, 20); return (t.toFloat32Array() instanceof Float32Array) + '|' + t.toFloat32Array().length + '|' + DOMMatrix.fromFloat64Array(t.toFloat64Array()).toString(); })()") == "true|16|matrix(1, 0, 0, 1, 10, 20)",
-        "111: float arrays serialise column-major and fromFloat*Array restores them");
+        "120: float arrays serialise column-major and fromFloat*Array restores them");
     Check(Probe111("(function(){ var q = DOMQuad.fromRect({ x: 10, y: 20, width: 30, height: 40 }); return JSON.stringify(q.bounds.toJSON()) + '|' + (q.bounds instanceof DOMRectReadOnly) + '|' + (q.bounds instanceof DOMRect) + '|' + (typeof q.getBounds === 'function'); })()") == "{\"x\":10,\"y\":20,\"width\":30,\"height\":40,\"top\":20,\"right\":40,\"bottom\":60,\"left\":10}|true|false|true",
-        "111: DOMQuad.fromRect spans the rect; bounds is a DOMRectReadOnly (getBounds alias kept)");
+        "120: DOMQuad.fromRect spans the rect; bounds is a DOMRectReadOnly (getBounds alias kept)");
     Check(Probe111("(function(){ var q = DOMQuad.fromRect({ x: 10, y: 20, width: 30, height: 40 }); return [q.p1.x, q.p1.y, q.p3.x, q.p3.y].join(',') + '|' + (q.p1 instanceof DOMPoint) + '|' + (q.p1 !== q.p1); })()") == "10,20,40,60|true|true",
-        "111: quad corners read as fresh DOMPoint instances");
+        "120: quad corners read as fresh DOMPoint instances");
     Check(Probe111("(function(){ var b = DOMQuad.fromQuad(DOMQuad.fromRect({ x: 1, y: 2, width: 3, height: 4 })).bounds; return JSON.stringify(b.toJSON()); })()") == "{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"top\":2,\"right\":4,\"bottom\":6,\"left\":1}"
         && Probe111("JSON.stringify(new DOMQuad().toJSON())") == "{\"p1\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p2\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p3\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p4\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1}}",
-        "111: fromQuad round-trips through bounds; quads serialise per point");
+        "120: fromQuad round-trips through bounds; quads serialise per point");
     Console.WriteLine("Browser geometry checks passed");
 }
-else Console.WriteLine("111: skipped (no Lexbor/JSC)");
+else Console.WriteLine("120: skipped (no Lexbor/JSC)");
 
-// ---- 112. Visual effects: css-masking, css-filter-effects,
+// ---- 121. Visual effects: css-masking, css-filter-effects,
 // content-visibility (Tier-3 slice E). Filters paint through a
 // per-element saveLayer group (never per-fragment); clip-path clips
 // at paint and excludes hit-testing; content-visibility:hidden
@@ -7045,9 +7341,9 @@ else Console.WriteLine("111: skipped (no Lexbor/JSC)");
 // clip-path:url(), non-gradient masks (see the slice record).
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
-    var fxFetch = new VisualEffects112Fetcher();
+    var fxFetch = new VisualEffects121Fetcher();
     using var fxView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fxFetch), fxFetch, networkGrant);
-    await fxView.NavigateAsync(new Uri("https://fx112.test/"));
+    await fxView.NavigateAsync(new Uri("https://fx121.test/"));
     fxView.Relayout(800, 600);
     var fxLayout = fxView.Layout!;
     Nct.Layout.Rect BoxOf(string id)
@@ -7071,72 +7367,1370 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         return PixelAt(b.X + b.Width / 2, b.Y + b.Height / 2);
     }
     var brightPx = Centre("bright");
-    Check(brightPx.Red < 30 && brightPx.Green < 30 && brightPx.Blue < 30, $"112: filter brightness(0) paints black (pixel {brightPx})");
+    Check(brightPx.Red < 30 && brightPx.Green < 30 && brightPx.Blue < 30, $"121: filter brightness(0) paints black (pixel {brightPx})");
     var invertPx = Centre("invert");
-    Check(Math.Abs(invertPx.Red - 204) <= 6 && Math.Abs(invertPx.Green - 153) <= 6 && Math.Abs(invertPx.Blue - 102) <= 6, $"112: filter invert() complements #336699 (pixel {invertPx})");
+    Check(Math.Abs(invertPx.Red - 204) <= 6 && Math.Abs(invertPx.Green - 153) <= 6 && Math.Abs(invertPx.Blue - 102) <= 6, $"121: filter invert() complements #336699 (pixel {invertPx})");
     var grayPx = Centre("gray");
     Check(grayPx.Red is >= 40 and <= 70 && grayPx.Green is >= 40 and <= 70 && grayPx.Blue is >= 40 and <= 70
-        && Math.Max(grayPx.Red, Math.Max(grayPx.Green, grayPx.Blue)) - Math.Min(grayPx.Red, Math.Min(grayPx.Green, grayPx.Blue)) <= 8, $"112: filter grayscale() desaturates red (pixel {grayPx})");
+        && Math.Max(grayPx.Red, Math.Max(grayPx.Green, grayPx.Blue)) - Math.Min(grayPx.Red, Math.Min(grayPx.Green, grayPx.Blue)) <= 8, $"121: filter grayscale() desaturates red (pixel {grayPx})");
     var fopPx = Centre("fop");
-    Check(fopPx.Red > 240 && fopPx.Green is >= 100 and <= 160 && fopPx.Blue is >= 100 and <= 160, $"112: filter opacity() blends red over the page (pixel {fopPx})");
+    Check(fopPx.Red > 240 && fopPx.Green is >= 100 and <= 160 && fopPx.Blue is >= 100 and <= 160, $"121: filter opacity() blends red over the page (pixel {fopPx})");
     var huePx = Centre("hue");
-    Check(huePx.Red < 30 && huePx.Green is >= 95 and <= 125 && huePx.Blue is >= 95 and <= 125, $"112: filter hue-rotate(180deg) turns red toward teal (pixel {huePx})");
+    Check(huePx.Red < 30 && huePx.Green is >= 95 and <= 125 && huePx.Blue is >= 95 and <= 125, $"121: filter hue-rotate(180deg) turns red toward teal (pixel {huePx})");
     var sepiaPx = Centre("sepia");
-    Check(Math.Abs(sepiaPx.Red - 100) <= 12 && Math.Abs(sepiaPx.Green - 89) <= 12 && Math.Abs(sepiaPx.Blue - 69) <= 12, $"112: filter sepia() warms red (pixel {sepiaPx})");
+    Check(Math.Abs(sepiaPx.Red - 100) <= 12 && Math.Abs(sepiaPx.Green - 89) <= 12 && Math.Abs(sepiaPx.Blue - 69) <= 12, $"121: filter sepia() warms red (pixel {sepiaPx})");
     var contrastPx = Centre("contrast");
-    Check(contrastPx.Red is >= 110 and <= 146 && contrastPx.Green is >= 110 and <= 146 && contrastPx.Blue is >= 110 and <= 146, $"112: filter contrast(0) paints mid grey (pixel {contrastPx})");
+    Check(contrastPx.Red is >= 110 and <= 146 && contrastPx.Green is >= 110 and <= 146 && contrastPx.Blue is >= 110 and <= 146, $"121: filter contrast(0) paints mid grey (pixel {contrastPx})");
     var dropBox = BoxOf("drop");
     var dropPx = Centre("drop");
     var dropShadowPx = PixelAt(dropBox.X + dropBox.Width + 5, dropBox.Y + dropBox.Height / 2);
-    Check(dropPx.Red > 200 && dropPx.Green < 80 && dropPx.Blue < 80, $"112: the drop-shadow source keeps its colour (pixel {dropPx})");
-    Check(dropShadowPx.Green > 200 && dropShadowPx.Red < 80 && dropShadowPx.Blue < 80, $"112: filter drop-shadow() paints the offset silhouette (pixel {dropShadowPx})");
+    Check(dropPx.Red > 200 && dropPx.Green < 80 && dropPx.Blue < 80, $"121: the drop-shadow source keeps its colour (pixel {dropPx})");
+    Check(dropShadowPx.Green > 200 && dropShadowPx.Red < 80 && dropShadowPx.Blue < 80, $"121: filter drop-shadow() paints the offset silhouette (pixel {dropShadowPx})");
     var blurPx = Centre("blur");
-    Check(blurPx.Red > 200, $"112: filter blur() keeps the group's content (pixel {blurPx})");
+    Check(blurPx.Red > 200, $"121: filter blur() keeps the group's content (pixel {blurPx})");
     var clipBox = BoxOf("clip25");
     var clipInPx = Centre("clip25");
     var clipOutPx = PixelAt(clipBox.X + 5, clipBox.Y + clipBox.Height / 2);
-    Check(clipOutPx.Red > 200 && clipOutPx.Green > 200 && clipOutPx.Blue > 200, $"112: clip-path inset(25%) leaves the outer ring unpainted (pixel {clipOutPx})");
-    Check(clipInPx.Green > 140 && clipInPx.Red < 60 && clipInPx.Blue < 60, $"112: clip-path inset(25%) keeps the middle (pixel {clipInPx})");
+    Check(clipOutPx.Red > 200 && clipOutPx.Green > 200 && clipOutPx.Blue > 200, $"121: clip-path inset(25%) leaves the outer ring unpainted (pixel {clipOutPx})");
+    Check(clipInPx.Green > 140 && clipInPx.Red < 60 && clipInPx.Blue < 60, $"121: clip-path inset(25%) keeps the middle (pixel {clipInPx})");
     var clip50Px = Centre("clip50");
-    Check(clip50Px.Red > 200 && clip50Px.Green > 200 && clip50Px.Blue > 200, $"112: clip-path inset(50%) clips the whole box (pixel {clip50Px})");
+    Check(clip50Px.Red > 200 && clip50Px.Green > 200 && clip50Px.Blue > 200, $"121: clip-path inset(50%) clips the whole box (pixel {clip50Px})");
     var polyBox = BoxOf("poly");
     var polyInPx = PixelAt(polyBox.X + 10, polyBox.Y + 30);
     var polyOutPx = PixelAt(polyBox.X + 90, polyBox.Y + 35);
-    Check(polyInPx.Blue > 200 && polyInPx.Red < 60 && polyInPx.Green < 60, $"112: clip-path polygon() keeps the triangle (pixel {polyInPx})");
-    Check(polyOutPx.Red > 200 && polyOutPx.Green > 200 && polyOutPx.Blue > 200, $"112: clip-path polygon() cuts outside the triangle (pixel {polyOutPx})");
+    Check(polyInPx.Blue > 200 && polyInPx.Red < 60 && polyInPx.Green < 60, $"121: clip-path polygon() keeps the triangle (pixel {polyInPx})");
+    Check(polyOutPx.Red > 200 && polyOutPx.Green > 200 && polyOutPx.Blue > 200, $"121: clip-path polygon() cuts outside the triangle (pixel {polyOutPx})");
     var cvHiddenBox = BoxOf("cvhidden");
     var cvHiddenPx = PixelAt(cvHiddenBox.X + cvHiddenBox.Width / 2, cvHiddenBox.Y + cvHiddenBox.Height / 2);
-    Check(cvHiddenPx.Red > 200 && cvHiddenPx.Green > 200 && cvHiddenPx.Blue > 200, $"112: content-visibility:hidden paints nothing (pixel {cvHiddenPx})");
+    Check(cvHiddenPx.Red > 200 && cvHiddenPx.Green > 200 && cvHiddenPx.Blue > 200, $"121: content-visibility:hidden paints nothing (pixel {cvHiddenPx})");
     var hiddenNodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == "cvhidden").Id;
-    Check(fxLayout.Fragments.Any(f => f.SourceNodeId == hiddenNodeId && f.Text is null), "112: content-visibility:hidden keeps its layout box (layout cost unchanged)");
+    Check(fxLayout.Fragments.Any(f => f.SourceNodeId == hiddenNodeId && f.Text is null), "121: content-visibility:hidden keeps its layout box (layout cost unchanged)");
     var cvAutoPx = Centre("cvauto");
-    Check(Math.Abs(cvAutoPx.Red - 0x12) <= 6 && Math.Abs(cvAutoPx.Green - 0x34) <= 6 && Math.Abs(cvAutoPx.Blue - 0x56) <= 6, $"112: content-visibility:auto paints normally (pixel {cvAutoPx})");
+    Check(Math.Abs(cvAutoPx.Red - 0x12) <= 6 && Math.Abs(cvAutoPx.Green - 0x34) <= 6 && Math.Abs(cvAutoPx.Blue - 0x56) <= 6, $"121: content-visibility:auto paints normally (pixel {cvAutoPx})");
     var underBox = BoxOf("under");
     var clipHitBox = BoxOf("cliphit");
-    Check(Math.Abs(clipHitBox.X - underBox.X) < 1 && Math.Abs(clipHitBox.Y - underBox.Y) < 1, "112: the clip hit-test overlay overlaps its link");
-    Check(fxView.HitTestLink(underBox.X + 25, underBox.Y + 20) is null, "112: hit testing the kept half of a clipped box finds no link");
-    Check(fxView.HitTestLink(underBox.X + 75, underBox.Y + 20) == "https://fx112.test/under", "112: hit testing the clipped-away half falls through to the link below");
+    Check(Math.Abs(clipHitBox.X - underBox.X) < 1 && Math.Abs(clipHitBox.Y - underBox.Y) < 1, "121: the clip hit-test overlay overlaps its link");
+    Check(fxView.HitTestLink(underBox.X + 25, underBox.Y + 20) is null, "121: hit testing the kept half of a clipped box finds no link");
+    Check(fxView.HitTestLink(underBox.X + 75, underBox.Y + 20) == "https://fx121.test/under", "121: hit testing the clipped-away half falls through to the link below");
     var under2Box = BoxOf("under2");
     var cvHitBox = BoxOf("cvhithide");
-    Check(Math.Abs(cvHitBox.X - under2Box.X) < 1 && Math.Abs(cvHitBox.Y - under2Box.Y) < 1, "112: the hidden hit-test overlay overlaps its link");
-    Check(fxView.HitTestLink(under2Box.X + 50, under2Box.Y + 20) == "https://fx112.test/under2", "112: hit testing a content-visibility:hidden box falls through to the link below");
+    Check(Math.Abs(cvHitBox.X - under2Box.X) < 1 && Math.Abs(cvHitBox.Y - under2Box.Y) < 1, "121: the hidden hit-test overlay overlaps its link");
+    Check(fxView.HitTestLink(under2Box.X + 50, under2Box.Y + 20) == "https://fx121.test/under2", "121: hit testing a content-visibility:hidden box falls through to the link below");
     var flinkBox = BoxOf("flink");
-    Check(fxView.HitTestLink(flinkBox.X + 50, flinkBox.Y + 20) == "https://fx112.test/flink", "112: a filtered link still resolves its target");
+    Check(fxView.HitTestLink(flinkBox.X + 50, flinkBox.Y + 20) == "https://fx121.test/flink", "121: a filtered link still resolves its target");
     var maskBox = BoxOf("maskbox");
     var maskLeftPx = PixelAt(maskBox.X + 10, maskBox.Y + 20);
     var maskRightPx = PixelAt(maskBox.X + 90, maskBox.Y + 20);
-    Check(maskLeftPx.Red > 200 && maskLeftPx.Green < 80 && maskLeftPx.Blue < 80, $"112: mask-image gradient keeps the opaque end (pixel {maskLeftPx})");
-    Check(maskRightPx.Red > 200 && maskRightPx.Green > 200 && maskRightPx.Blue > 200, $"112: mask-image gradient clears the transparent end (pixel {maskRightPx})");
+    Check(maskLeftPx.Red > 200 && maskLeftPx.Green < 80 && maskLeftPx.Blue < 80, $"121: mask-image gradient keeps the opaque end (pixel {maskLeftPx})");
+    Check(maskRightPx.Red > 200 && maskRightPx.Green > 200 && maskRightPx.Blue > 200, $"121: mask-image gradient clears the transparent end (pixel {maskRightPx})");
     var maskLumBox = BoxOf("masklum");
     var maskLumLeftPx = PixelAt(maskLumBox.X + 10, maskLumBox.Y + 20);
     var maskLumRightPx = PixelAt(maskLumBox.X + 90, maskLumBox.Y + 20);
-    Check(maskLumLeftPx.Red > 200 && maskLumLeftPx.Green < 80 && maskLumLeftPx.Blue < 80, $"112: luminance masking keeps the white end (pixel {maskLumLeftPx})");
-    Check(maskLumRightPx.Red > 200 && maskLumRightPx.Green > 200 && maskLumRightPx.Blue > 200, $"112: luminance masking clears the black end (pixel {maskLumRightPx})");
+    Check(maskLumLeftPx.Red > 200 && maskLumLeftPx.Green < 80 && maskLumLeftPx.Blue < 80, $"121: luminance masking keeps the white end (pixel {maskLumLeftPx})");
+    Check(maskLumRightPx.Red > 200 && maskLumRightPx.Green > 200 && maskLumRightPx.Blue > 200, $"121: luminance masking clears the black end (pixel {maskLumRightPx})");
     var visNodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == "vishide").Id;
-    Check(fxLayout.Fragments.Any(f => f.SourceNodeId == visNodeId && f.Text is null), "112: visibility:hidden keeps its layout fragment (behaviour unchanged)");
+    Check(fxLayout.Fragments.Any(f => f.SourceNodeId == visNodeId && f.Text is null), "121: visibility:hidden keeps its layout fragment (behaviour unchanged)");
     Console.WriteLine("Browser visual-effects checks passed");
 }
+else Console.WriteLine("121: skipped (no Lexbor/JSC)");
+CheckSwitchIsolation("before section 107");
+
+// ---- 107. Document-execution owner prototype (scrolling
+// programme, Report 5, WS1): the FIRST ACCEPTANCE GATE — exclusive
+// ownership + idle liveness — proven before any responsiveness
+// measurement. Engine level first (attribution is exact there),
+// then view level (navigation while the owner is busy).
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    var eng107 = new JavaScriptCoreEngine();
+    var doc107 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:owner gate"), null).Document;
+    eng107.BindDocument(doc107);
+    var retired107 = false;
+    using var owner107 = new JsExecutionOwner(eng107, () => retired107);
+    owner107.Start();
+    // Navigation phase: before the transfer, pumps execute as today
+    // (this is the no-overlap/no-gap contract's first half).
+    eng107.Evaluate("globalThis.__nav = 0; setTimeout(() => { __nav = 1; }, 0);");
+    for (var i = 0; i < 50 && (double)eng107.Evaluate("__nav") == 0; i++) { eng107.RunTasks(); await Task.Delay(5); }
+    Check((double)eng107.Evaluate("__nav") == 1 && eng107.TasksRunOffOwner >= 1,
+        "107: before the transfer, navigation-time pumps execute (no gap at the transfer's near side)");
+    eng107.Evaluate("globalThis.__log = []; setTimeout(() => { __log.push('t1'); setTimeout(() => { __log.push('t2'); }, 40); Promise.resolve().then(() => __log.push('p')); }, 60);");
+    owner107.TransferToSettled();
+    for (var i = 0; i < 100 && !eng107.OwnershipClaimed; i++) await Task.Delay(5);
+    Check(eng107.OwnershipClaimed, "107: the owner claims at the transfer");
+    var offAtClaim107 = eng107.TasksRunOffOwner;
+    // (a) an idle settled page's timer fires with NO pump, paint or
+    // navigation activity from this thread — the owner alone runs it.
+    // (d) the nested timer preserves ordering; (e) the promise
+    // reaction scheduled inside the timer callback runs at the
+    // checkpoint, before the nested timer.
+    for (var i = 0; i < 200 && (string?)eng107.Evaluate("__log.join(',')") != "t1,p,t2"; i++) await Task.Delay(10);
+    Check((string?)eng107.Evaluate("__log.join(',')") == "t1,p,t2",
+        "107a/d/e: idle timer executes on the owner alone; nested timer ordering and promise checkpoint preserved");
+    Check(eng107.TasksRunByOwner >= 2 && eng107.TasksRunOffOwner == offAtClaim107,
+        "107c: settled execution is exclusively the owner's (thread-attributed counters)");
+    Check(eng107.RunTasks() == 0 && !eng107.TryRunTasks(8, out var refused107) && refused107 == 0,
+        "107c: competing pumps refuse in settled owner mode (exactly-once: they cannot run a callback at all)");
+    // (b) a posted host task wakes the owner and runs ON the owner.
+    var hostThread107 = 0;
+    string? hostThreadName107 = null;
+    var hostRan107 = new TaskCompletionSource();
+    eng107.QueueTask(() => { hostThread107 = Environment.CurrentManagedThreadId; hostThreadName107 = System.Threading.Thread.CurrentThread.Name; hostRan107.TrySetResult(); });
+    var hostDone107 = await Task.WhenAny(hostRan107.Task, Task.Delay(3000)) == hostRan107.Task;
+    // Attribution is by the owner thread's identity (id + the name
+    // the owner loop thread carries), NOT by inequality with the
+    // calling thread: this harness's async continuations migrate
+    // across threadpool threads, so "not the caller" is not a
+    // stable predicate here — the first run of this section proved
+    // exactly that (the continuation landed on a thread whose id
+    // matched, while the task itself ran on the named owner).
+    Check(hostDone107 && hostThread107 == eng107.OwnerThreadId && hostThreadName107 == "nct-document-owner",
+        "107b: a posted host task wakes the owner and executes on the owner thread");
+    // (h) idle: with the next timer 60s out, the loop must not poll.
+    eng107.Evaluate("setTimeout(() => { globalThis.__far = 1; }, 60000);");
+    await Task.Delay(300); // let the owner settle into its wait
+    var iter107 = owner107.LoopIterations;
+    await Task.Delay(1200);
+    Check(owner107.LoopIterations - iter107 <= 3,
+        $"107h: idle owner does not poll ({owner107.LoopIterations - iter107} loop iterations in 1200ms)");
+    // (g, engine half) after Stop, retired work never executes.
+    eng107.Evaluate("globalThis.__ret = 0; setTimeout(() => { __ret = 1; }, 120);");
+    owner107.Stop();
+    await Task.Delay(450);
+    Check((double)eng107.Evaluate("__ret") == 0,
+        "107g: a stopped owner executes no retired-document work");
+    eng107.Dispose();
+
+    // View level: (f) a timer set during navigation completion is
+    // not lost — it fires under the owner with no shell pump at all;
+    // (g) navigation while the owner is busy completes (no deadlock)
+    // and the new page's owner is live afterwards.
+    var savedOwner107f = BrowserPageView.OwnerPumpEnabled;
+    BrowserPageView.OwnerPumpEnabled = true;
+    try
+    {
+        using var view107 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await view107.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>setTimeout(() => { window.__f = 'fired'; }, 500);</script><p>page A</p>"));
+        for (var i = 0; i < 200 && (string?)view107.Evaluate("window.__f") != "fired"; i++) await Task.Delay(10);
+        Check((string?)view107.Evaluate("window.__f") == "fired",
+            "107f: a timer becoming due around navigation completion fires under its one owner, unpumped");
+        await view107.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>setTimeout(() => { var e = Date.now() + 2500; var x = 0; while (Date.now() < e) { x += Math.sqrt(x + 1); } window.__busyDone = x; }, 100);</script><p>busy A</p>"));
+        await Task.Delay(500); // the owner is now inside the busy callback
+        var navWatch107 = System.Diagnostics.Stopwatch.StartNew();
+        var nav107 = view107.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>setTimeout(() => { window.__b = 'alive'; }, 300);</script><p>page B</p>"));
+        Check(await Task.WhenAny(nav107, Task.Delay(15000)) == nav107,
+            $"107g: navigation while the owner is busy completes without deadlock ({navWatch107.ElapsedMilliseconds}ms)");
+        for (var i = 0; i < 200 && (string?)view107.Evaluate("window.__b") != "alive"; i++) await Task.Delay(10);
+        Check((string?)view107.Evaluate("window.__b") == "alive",
+            "107g: the new page's owner is live after the busy-owner navigation");
+    }
+    finally { BrowserPageView.OwnerPumpEnabled = savedOwner107f; }
+
+    // ---- 107i/j. Late-creation regression (Report 8, WS2): the
+    // Report 7 WS5 defect - a settle that ran before the owner
+    // existed was never replayed (1 of 7 contexts ever claimed).
+    var savedOwner107ij = BrowserPageView.OwnerPumpEnabled;
+    BrowserPageView.OwnerPumpEnabled = true;
+    try
+    {
+        // 107i: settle BEFORE any engine/owner exists. A scriptless
+        // page never creates an engine during its pipeline, so its
+        // settle must be recorded as PendingTransfer, not complete.
+        using var view107i = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await view107i.LoadBytesAsync(Encoding.UTF8.GetBytes("<p>scriptless</p>"));
+        var ctx107i = view107i.CurrentContext!;
+        Check(ctx107i.ExecutionOwner is null && ctx107i.OwnerSettleRequested
+            && ctx107i.OwnerState == OwnerLifecycleState.PendingTransfer,
+            "107i: a settle with no owner yet records PendingTransfer, not completion");
+        // Late creation: the first engine use AFTER the settle.
+        view107i.Evaluate("globalThis.__lateCount = 0; setTimeout(() => { __lateCount++; }, 150);");
+        for (var i = 0; i < 200 && ctx107i.OwnerState != OwnerLifecycleState.Claimed; i++) await Task.Delay(10);
+        Check(ctx107i.OwnerState == OwnerLifecycleState.Claimed && ctx107i.ExecutionOwner is { HasClaimed: true },
+            "107i: the transfer replays to a late-created owner and the context reaches Claimed");
+        for (var i = 0; i < 200 && (double)view107i.Evaluate("__lateCount") == 0; i++) await Task.Delay(10);
+        await Task.Delay(400);
+        Check((double)view107i.Evaluate("__lateCount") == 1,
+            "107i: a timer due on a late-created owner executes exactly once, on that owner, with no external pumping");
+        // A posted host task wakes the late-created owner.
+        var hostLate107 = new TaskCompletionSource<int>();
+        ctx107i.ExecutionOwner!.PostHostWork(() => hostLate107.TrySetResult(Environment.CurrentManagedThreadId));
+        var hostLateDone107 = await Task.WhenAny(hostLate107.Task, Task.Delay(3000)) == hostLate107.Task;
+        Check(hostLateDone107 && hostLate107.Task.Result != 0,
+            "107i: a posted host task wakes a late-created owner");
+        // Idempotence: repeated transfers in Claimed are no-ops.
+        ctx107i.ExecutionOwner!.TransferToSettled();
+        ctx107i.ExecutionOwner!.TransferToSettled();
+        Check(ctx107i.OwnerState == OwnerLifecycleState.Claimed,
+            "107i: repeated transfers are no-ops in the Claimed state");
+
+        // 107j: coverage across a rapid-navigation cycle set (the
+        // Report 7 1-of-7 reproduction shape): alternate scripted
+        // pages (navigation-time creation) and scriptless pages
+        // completed by a late Evaluate (late creation). EVERY
+        // settled context must reach Claimed and fire its timer.
+        using var view107j = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        var claimed107j = 0;
+        var fired107j = 0;
+        for (var n = 0; n < 7; n++)
+        {
+            if (n % 2 == 0)
+                await view107j.LoadBytesAsync(Encoding.UTF8.GetBytes(
+                    "<script>globalThis.__cyc = 0; setTimeout(() => { __cyc = 1; }, 120);</script><p>scripted</p>"));
+            else
+            {
+                await view107j.LoadBytesAsync(Encoding.UTF8.GetBytes("<p>scriptless</p>"));
+                view107j.Evaluate("globalThis.__cyc = 0; setTimeout(() => { __cyc = 1; }, 120);");
+            }
+            var ctx107j = view107j.CurrentContext!;
+            for (var i = 0; i < 200 && ctx107j.OwnerState != OwnerLifecycleState.Claimed; i++) await Task.Delay(10);
+            if (ctx107j.OwnerState == OwnerLifecycleState.Claimed) claimed107j++;
+            for (var i = 0; i < 200 && (double)view107j.Evaluate("__cyc") == 0; i++) await Task.Delay(10);
+            if ((double)view107j.Evaluate("__cyc") == 1) fired107j++;
+        }
+        Check(claimed107j == 7, $"107j: coverage - all 7 settled contexts reach Claimed (was 1 of 7 in Report 7; now {claimed107j} of 7)");
+        Check(fired107j == 7, $"107j: coverage - all 7 contexts' timers fire under their owners ({fired107j} of 7)");
+    }
+    finally { BrowserPageView.OwnerPumpEnabled = savedOwner107ij; }
+
+    // ---- 107k. Disposal-race regression (Gate D completion fix):
+    // Dispose() must never dispose the owner's signal handle while
+    // the owner thread can still wait on it. Deterministic
+    // construction: the owner is held inside a host callback past
+    // Stop's bounded 2 s join, Dispose returns with the thread
+    // provably still alive, and the thread must then exit cleanly
+    // on its own. The pre-fix code disposed the handle
+    // unconditionally after the join; a later wait on it threw an
+    // unhandled ObjectDisposedException on the owner thread and
+    // killed the process (Gate D completion run gd-cand9). The
+    // rapid-lifecycle stress below is the same lottery the cand9
+    // run lost, run deliberately.
+    var unhandled107k = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    AppDomain.CurrentDomain.UnhandledException += (s, e) => unhandled107k.Enqueue(e.ExceptionObject?.ToString() ?? "?");
+    for (var rep107k = 0; rep107k < 3; rep107k++)
+    {
+        var eng107k = new JavaScriptCoreEngine();
+        var doc107k = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:owner disposal"), null).Document;
+        eng107k.BindDocument(doc107k);
+        var retired107k = false;
+        var owner107k = new JsExecutionOwner(eng107k, () => retired107k);
+        owner107k.Start();
+        owner107k.TransferToSettled();
+        for (var i = 0; i < 100 && !eng107k.OwnershipClaimed; i++) await Task.Delay(5);
+        Check(eng107k.OwnershipClaimed, $"107k: the owner claims before the disposal construction (rep {rep107k})");
+        var entered107k = new ManualResetEventSlim();
+        var release107k = new ManualResetEventSlim();
+        eng107k.QueueTask(() => { entered107k.Set(); release107k.Wait(TimeSpan.FromSeconds(60)); });
+        Check(entered107k.Wait(TimeSpan.FromSeconds(5)), $"107k: the owner is held inside a callback past the join bound (rep {rep107k})");
+        var disposeWatch107k = System.Diagnostics.Stopwatch.StartNew();
+        owner107k.Dispose();
+        disposeWatch107k.Stop();
+        Check(disposeWatch107k.ElapsedMilliseconds >= 1500 && owner107k.IsRunning,
+            $"107k: Dispose returns after the bounded join with the owner thread still alive ({disposeWatch107k.ElapsedMilliseconds}ms, rep {rep107k})");
+        Check(owner107k.State == OwnerLifecycleState.Retiring,
+            $"107k: a thread that outlives the join leaves the state Retiring, honestly (rep {rep107k})");
+        release107k.Set();
+        for (var i = 0; i < 100 && owner107k.IsRunning; i++) await Task.Delay(10);
+        Check(!owner107k.IsRunning && owner107k.State == OwnerLifecycleState.Retired,
+            $"107k: the outliving owner exits cleanly on its own once the callback ends (rep {rep107k})");
+        eng107k.Dispose();
+    }
+    for (var s107k = 0; s107k < 60; s107k++)
+    {
+        var engS107k = new JavaScriptCoreEngine();
+        var docS107k = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:owner disposal stress"), null).Document;
+        engS107k.BindDocument(docS107k);
+        var ownerS107k = new JsExecutionOwner(engS107k, () => false);
+        ownerS107k.Start();
+        if (s107k % 3 != 0) ownerS107k.TransferToSettled();
+        if (s107k % 3 == 2) engS107k.Evaluate("setTimeout(() => {}, 60000);");
+        ownerS107k.Dispose();
+        engS107k.Dispose();
+    }
+    Check(unhandled107k.IsEmpty, "107k: no unhandled exception escaped any owner disposal (held-callback x3, rapid-lifecycle x60)");
+    Console.WriteLine("Document-execution owner checks passed");
+}
+else Console.WriteLine("107: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("before section 108");
+
+// ---- 108. Spatial fragment index prototype (scrolling programme,
+// Report 5, WS2): candidates in paint order, pixel equality against
+// the un-indexed painter (the gate), visited-count reduction,
+// construction cost and spanning behaviour.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var idxView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var heavy108 = new StringBuilder();
+    heavy108.Append("<style>.row{display:block}.cell{display:inline-block;width:120px}</style>");
+    for (int i = 0; i < 6500; i++)
+        heavy108.Append($"<div class='row'><span class='cell'>Item {i}-1</span><span class='cell'>{(i * 37) % 997}</span><span class='cell'>tag{i % 7}</span></div>");
+    await idxView.LoadBytesAsync(Encoding.UTF8.GetBytes(heavy108.ToString()));
+    await idxView.RunScriptsAsync();
+    var layoutWatch108 = System.Diagnostics.Stopwatch.StartNew();
+    var idxLayout = idxView.Relayout(1084, 768)!;
+    layoutWatch108.Stop();
+    var idxStyles = idxView.Styles!;
+    var index108 = FragmentBandIndex.Build(idxLayout, idxStyles, null, FragmentPainter.ComputeShadowNodes(idxStyles));
+    Check(idxLayout.Fragments.Count > 40000, "108: heavy document lays out (fragment count)");
+    Check(index108.BuildMilliseconds < layoutWatch108.ElapsedMilliseconds,
+        $"108: index construction ({index108.BuildMilliseconds}ms) is small relative to layout ({layoutWatch108.ElapsedMilliseconds}ms)");
+    Check(index108.IndexedEntries < idxLayout.Fragments.Count * 3,
+        $"108: spanning duplication is bounded (entries={index108.IndexedEntries} for {idxLayout.Fragments.Count} fragments)");
+    var band108 = new SkiaSharp.SKRect(0, 20000, 1084, 20768);
+    var candidates108 = index108.Candidates(band108);
+    Check(candidates108.Count * 10 < idxLayout.Fragments.Count,
+        $"108: a viewport band visits {candidates108.Count} of {idxLayout.Fragments.Count} fragments (>90% reduction)");
+    var ascending108 = true;
+    for (int i = 1; i < candidates108.Count; i++) if (candidates108[i] <= candidates108[i - 1]) ascending108 = false;
+    Check(ascending108, "108: candidates are in original paint order, deduplicated");
+    // Pixel equality, three bands, indexed vs traversal painter.
+    SkiaSharp.SKBitmap Paint108(SkiaSharp.SKRect cull, bool useIndex)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1084, 768));
+        surface.Canvas.Translate(0, -cull.Top);
+        FragmentPainter.Paint(surface.Canvas, idxLayout, idxStyles, cullRect: cull, bandIndex: useIndex ? index108 : null);
+        using var img = surface.Snapshot();
+        return SkiaSharp.SKBitmap.FromImage(img);
+    }
+    foreach (var top108 in new[] { 0f, 20000f, 60000f })
+    {
+        using var plain108 = Paint108(new SkiaSharp.SKRect(0, top108, 1084, top108 + 768), false);
+        using var indexed108 = Paint108(new SkiaSharp.SKRect(0, top108, 1084, top108 + 768), true);
+        var equal108 = plain108.Width == indexed108.Width && plain108.Height == indexed108.Height;
+        if (equal108)
+            for (int y = 0; y < plain108.Height && equal108; y++)
+                for (int x = 0; x < plain108.Width; x++)
+                    if (plain108.GetPixel(x, y) != indexed108.GetPixel(x, y)) { equal108 = false; break; }
+        Check(equal108, $"108: indexed paint is pixel-identical to traversal paint at band y={top108}");
+    }
+    // Exclusive paint duration, same band, median of 5.
+    long TimePaint108(bool useIndex)
+    {
+        var times = new List<long>();
+        for (int i = 0; i < 5; i++)
+        {
+            using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1084, 768));
+            surface.Canvas.Translate(0, -20000);
+            var w = System.Diagnostics.Stopwatch.StartNew();
+            FragmentPainter.Paint(surface.Canvas, idxLayout, idxStyles, cullRect: band108, bandIndex: useIndex ? index108 : null);
+            w.Stop();
+            times.Add(w.ElapsedMilliseconds);
+        }
+        times.Sort();
+        return times[2];
+    }
+    var traversalMs108 = TimePaint108(false);
+    var indexedMs108 = TimePaint108(true);
+    Check(indexedMs108 <= traversalMs108,
+        $"108: indexed exclusive paint ({indexedMs108}ms) does not lose to traversal ({traversalMs108}ms) on the heavy fixture");
+    Console.WriteLine($"108 measurements: fragments={idxLayout.Fragments.Count} candidates={candidates108.Count} buildMs={index108.BuildMilliseconds} layoutMs={layoutWatch108.ElapsedMilliseconds} traversalPaintMs={traversalMs108} indexedPaintMs={indexedMs108} entries={index108.IndexedEntries} always={index108.AlwaysCount}");
+    Console.WriteLine("Spatial fragment index checks passed");
+}
+else Console.WriteLine("108: skipped (no Lexbor/JSC)");
+
+// ---- 109. hsl() correctness (Report 5, WS4) and the horizontal
+// scrolling slice (WS3): the shared CSS colour parser gains hsl in
+// both grammars; layout exposes a scrollable-overflow rect that ink
+// overflow cannot enlarge; a wide page paints and hit-tests
+// correctly at a horizontal offset.
+{
+    static bool Near109(CssColor c, double r, double g, double b, double a = 1) =>
+        Math.Abs(c.R - r) < 0.01 && Math.Abs(c.G - g) < 0.01 && Math.Abs(c.B - b) < 0.01 && Math.Abs(c.A - a) < 0.01;
+    Check(Near109(CssColor.Parse("hsl(120, 100%, 25%)"), 0, 0.5, 0), "109: hsl legacy comma syntax");
+    Check(Near109(CssColor.Parse("hsl(120 100% 25%)"), 0, 0.5, 0), "109: hsl modern space syntax");
+    Check(Near109(CssColor.Parse("hsla(240, 100%, 50%, 0.5)"), 0, 0, 1, 0.5), "109: hsla legacy alpha");
+    Check(Near109(CssColor.Parse("hsl(240 100% 50% / 50%)"), 0, 0, 1, 0.5), "109: hsl modern alpha (slash, percentage)");
+    Check(Near109(CssColor.Parse("hsl(480, 100%, 50%)"), 0, 1, 0) && Near109(CssColor.Parse("hsl(-120, 100%, 50%)"), 0, 0, 1),
+        "109: hue normalisation wraps past 360 and below 0");
+    Check(Near109(CssColor.Parse("hsl(0.5turn 100% 50%)"), 0, 1, 1), "109: hue angle units (turn)");
+    Check(Throws<FormatException>(() => CssColor.Parse("hsl(120, 100, 50)")) && Throws<FormatException>(() => CssColor.Parse("hsl(abc, 100%, 50%)")) && !CssColor.TryParse("hsl(1, 2, 3)", out _),
+        "109: invalid hsl values are rejected (missing %, non-numeric hue)");
+}
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var hslView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await hslView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style>" +
+        "<div style=\"background:hsl(120, 100%, 25%);width:200px;height:100px\"></div>" +
+        "<div style=\"background:hsl(240 100% 50%);width:200px;height:100px\"></div>" +
+        "<p style=\"color:hsl(0, 100%, 50%)\">red text</p>"));
+    await hslView.RunScriptsAsync();
+    SkiaSharp.SKColor HslPixel(int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        hslView.Paint(surface.Canvas, 800);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    var hslBg = HslPixel(100, 50);
+    Check(Math.Abs(hslBg.Green - 128) <= 12 && hslBg.Red <= 30 && hslBg.Blue <= 30,
+        "109: hsl() background paints (legacy syntax, pixel-verified)");
+    var hslBg2 = HslPixel(100, 150);
+    Check(hslBg2.Blue >= 240 && hslBg2.Red <= 30 && hslBg2.Green <= 30,
+        "109: hsl() background paints (modern syntax, pixel-verified)");
+    // Foreground: the hsl-coloured text must actually render red
+    // glyphs in its row (scan the text band for a red-dominant
+    // pixel — antialiasing keeps some channel headroom).
+    var hslTextFound = false;
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        hslView.Paint(surface.Canvas, 800);
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        for (int y = 195; y < 240 && !hslTextFound; y++)
+            for (int x = 0; x < 300; x++)
+            {
+                var px = bmp.GetPixel(x, y);
+                if (px.Red >= 170 && px.Green <= 110 && px.Blue <= 110) { hslTextFound = true; break; }
+            }
+    }
+    Check(hslTextFound, "109: hsl() foreground (text colour) paints (pixel-verified)");
+
+    // WS3: the wide fixture.
+    using var wideView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await wideView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{background:#ffffff}</style>" +
+        "<div style=\"width:2400px;height:60px;background:#336699\"></div>" +
+        "<a href=\"https://example.com/wide\" style=\"display:block;width:200px;height:50px;background:#cc0000;margin-left:1800px\">wide link</a>"));
+    await wideView.RunScriptsAsync();
+    var wideLayout = wideView.Relayout(800, 600)!;
+    Check(wideLayout.ScrollableOverflow.Width >= 2400,
+        $"109: layout exposes the scrollable-overflow width ({wideLayout.ScrollableOverflow.Width:0} >= 2400) independently of the 800px layout width");
+    Check(wideView.HitTestLink(1900, 80) == "https://example.com/wide",
+        "109: hit testing finds the wide link at its document position");
+    SkiaSharp.SKColor WidePixel(double scrollX, int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        surface.Canvas.Translate((float)-scrollX, 0);
+        wideView.Paint(surface.Canvas, 800, new SkiaSharp.SKRect((float)scrollX, 0, (float)scrollX + 800, 400));
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    var wideAt0 = WidePixel(0, 300, 80);
+    Check(!(wideAt0.Red >= 180 && wideAt0.Green <= 60),
+        "109: the wide link is not painted in the unscrolled band");
+    var wideAt1600 = WidePixel(1600, 300, 80);
+    Check(wideAt1600.Red >= 180 && wideAt1600.Green <= 60,
+        "109: after a 1600px horizontal scroll the wide link paints at the shifted position (pixel-verified)");
+    // Ink overflow must NOT enlarge the scroll range: a 700px box
+    // with a 300px-offset shadow on an 800px viewport.
+    using var inkView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await inkView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"width:700px;height:40px;background:#eeeeee;box-shadow:300px 0 0 #000000\"></div>"));
+    await inkView.RunScriptsAsync();
+    var inkLayout = inkView.Relayout(800, 600)!;
+    Check(inkLayout.ScrollableOverflow.Width <= 801,
+        $"109: box-shadow ink overflow does not enlarge the scrollable overflow ({inkLayout.ScrollableOverflow.Width:0} <= viewport)");
+    Console.WriteLine("hsl + horizontal checks passed");
+}
+else Console.WriteLine("109: skipped (no Lexbor/JSC)");
+
+// ---- 110. Settled dynamic import (scrolling programme, Report 6,
+// WS1): before this fix a settled page's import() of a module
+// outside the navigation-time discovered graph always rejected -
+// classic scripts were evaluated anonymously, so the loader kept
+// the raw relative specifier as the module key, and the engine's
+// source map was closed (populated only by graph discovery). The
+// fix evaluates classic scripts with their source URL and serves
+// graph misses on demand through the same checked module
+// transport, on the evaluating thread (the document owner in
+// owner mode, the settled pump otherwise). Proven in BOTH
+// configurations below, plus an engine-level referrer check and a
+// navigation-during-import check.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScriptCoreEngine.ModulesAvailable)
+{
+    // Engine level: the provider is asked for the canonical
+    // absolute key (the classic script's source URL is the
+    // referrer), once; a graph hit never consults it.
+    var eng110 = new JavaScriptCoreEngine();
+    var doc110 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:dyn import"), null).Document;
+    eng110.BindDocument(doc110);
+    var providerKeys110 = new List<string>();
+    eng110.ModuleSourceProvider = key =>
+    {
+        lock (providerKeys110) providerKeys110.Add(key);
+        return key == "https://eng.test/dir/rel.js"
+            ? new JavaScriptCoreEngine.ModuleFetchResult("export const v = 'rel-ok';", key)
+            : null;
+    };
+    eng110.Evaluate("globalThis.__eng = 'unset'; import('./rel.js').then(ns => { globalThis.__eng = ns.v; }, () => { globalThis.__eng = 'rejected'; });", "https://eng.test/dir/page.html");
+    for (var i = 0; i < 100 && (string?)eng110.Evaluate("__eng") == "unset"; i++) { eng110.RunTasks(); await Task.Delay(5); }
+    Check((string?)eng110.Evaluate("__eng") == "rel-ok",
+        "110: engine-level dynamic import resolves through the on-demand provider");
+    Check(providerKeys110.Count == 1 && providerKeys110[0] == "https://eng.test/dir/rel.js",
+        "110: the provider is asked for the canonical absolute key, exactly once (source URL as referrer)");
+    eng110.SetModuleSources(new Dictionary<string, string> { ["https://eng.test/dir/graph.js"] = "export const v = 'graph-ok';" });
+    eng110.Evaluate("import('./graph.js').then(ns => { globalThis.__engg = ns.v; }, () => { globalThis.__engg = 'rejected'; });", "https://eng.test/dir/page.html");
+    for (var i = 0; i < 100 && (string?)eng110.Evaluate("__engg") is null; i++) { eng110.RunTasks(); await Task.Delay(5); }
+    Check((string?)eng110.Evaluate("__engg") == "graph-ok" && providerKeys110.Count == 1,
+        "110: a module in the registered graph resolves without consulting the provider");
+    eng110.Dispose();
+
+    async Task RunDynScenario110(bool ownerOn)
+    {
+        var tag110 = ownerOn ? "110-on" : "110-off";
+        var fetcher110 = new DynImportFetcher();
+        var savedOwner110 = BrowserPageView.OwnerPumpEnabled;
+        BrowserPageView.OwnerPumpEnabled = ownerOn;
+        try
+        {
+            using var view110 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher110), pageCapabilities: networkGrant);
+            await view110.NavigateAsync(new Uri("https://dyn.test/"));
+            await view110.RunScriptsAsync();
+            async Task<bool> Until110(string expr, int timeoutMs = 15000)
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < timeoutMs)
+                {
+                    if (!ownerOn) view110.PumpScriptTasks();
+                    bool ok110;
+                    try { ok110 = (bool?)view110.Evaluate(expr) == true; } catch { ok110 = false; }
+                    if (ok110) return true;
+                    await Task.Delay(10);
+                }
+                return false;
+            }
+            Check(await Until110("window.__results.late === 'late:deep'"),
+                $"{tag110}: a settled page's timer-initiated import of an undiscovered module settles; its transitive dependency evaluates (late:deep)");
+            Check(await Until110("window.__results.identity === true") && (double?)view110.Evaluate("window.__sharedEvals") == 1 && fetcher110.Count("/shared.js") == 1,
+                $"{tag110}: an already-loaded module keeps its identity - same namespace, evaluated once, never refetched");
+            Check(await Until110("window.__concDone === true") && (double?)view110.Evaluate("window.__concEvals") == 1 && fetcher110.Count("/conc.js") == 1,
+                $"{tag110}: concurrent imports of the same undiscovered module share one fetch and one evaluation");
+            Check(await Until110("window.__results.tla === 'tla-done'"),
+                $"{tag110}: a dynamically imported module's top-level await progresses on the settled execution path");
+            Check(await Until110("window.__results.missing === 'rejected' && window.__results.throws === 'rejected' && window.__results.parse === 'rejected'"),
+                $"{tag110}: fetch failure (404), evaluation failure and parse failure each reject the import");
+            Check((string?)view110.Evaluate("window.__ord.join(',')") == "t0,micro,timer",
+                $"{tag110}: microtask checkpoint order around the importing task is undisturbed (t0,micro,timer)");
+            Check(fetcher110.Count("/late.js") == 1 && fetcher110.Count("/deep.js") == 1,
+                $"{tag110}: each undiscovered module is fetched on demand exactly once");
+            view110.Evaluate("document.getElementById('btn').dispatchEvent(new Event('click'))");
+            Check(await Until110("window.__results.clicked === 'clicked'"),
+                $"{tag110}: an import initiated from an input (click) handler settles");
+        }
+        finally { BrowserPageView.OwnerPumpEnabled = savedOwner110; }
+    }
+    await RunDynScenario110(false);
+    await RunDynScenario110(true);
+
+    // Navigation while an on-demand import fetch is in flight: the
+    // old page's owner is blocked inside the fetch; navigation must
+    // still complete and the new page must be fully alive.
+    foreach (var ownerOn110 in new[] { true, false })
+    {
+        var tagH110 = ownerOn110 ? "110h-on" : "110h-off";
+        var fetcherH110 = new DynImportFetcher();
+        var savedOwner110h = BrowserPageView.OwnerPumpEnabled;
+        BrowserPageView.OwnerPumpEnabled = ownerOn110;
+        try
+        {
+            using var viewH110 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcherH110), pageCapabilities: networkGrant);
+            await viewH110.NavigateAsync(new Uri("https://dyn.test/page-slow"));
+            await viewH110.RunScriptsAsync();
+            var waitSw110 = System.Diagnostics.Stopwatch.StartNew();
+            while (!fetcherH110.SlowStarted && waitSw110.ElapsedMilliseconds < 10000)
+            {
+                if (!ownerOn110) viewH110.PumpScriptTasks();
+                await Task.Delay(10);
+            }
+            Check(fetcherH110.SlowStarted, $"{tagH110}: the slow on-demand import fetch is in flight before navigation");
+            var navSw110 = System.Diagnostics.Stopwatch.StartNew();
+            var navH110 = viewH110.NavigateAsync(new Uri("https://dyn.test/page-b"));
+            Check(await Task.WhenAny(navH110, Task.Delay(15000)) == navH110,
+                $"{tagH110}: navigation during an in-flight on-demand import completes ({navSw110.ElapsedMilliseconds}ms)");
+            await viewH110.RunScriptsAsync();
+            var bSw110 = System.Diagnostics.Stopwatch.StartNew();
+            var bAlive110 = false;
+            while (bSw110.ElapsedMilliseconds < 10000 && !bAlive110)
+            {
+                if (!ownerOn110) viewH110.PumpScriptTasks();
+                try { bAlive110 = (string?)viewH110.Evaluate("window.__bTimer") == "bt"; } catch { }
+                if (!bAlive110) await Task.Delay(10);
+            }
+            Check(bAlive110, $"{tagH110}: the new page is fully alive after the interrupted import (its own timer fires)");
+            Check((string?)viewH110.Evaluate("window.__slowDone ?? 'absent'") == "absent",
+                $"{tagH110}: no retired-document import continuation lands on the new page");
+        }
+        finally { BrowserPageView.OwnerPumpEnabled = savedOwner110h; }
+    }
+    Console.WriteLine("Settled dynamic-import checks passed");
+}
+else Console.WriteLine("110: skipped (no Lexbor/JSC or no module shim)");
+
+CheckSwitchIsolation("before section 111");
+
+// ---- 111. Spatial index extended acceptance (scrolling programme,
+// Report 6, WS4): pixel equality beyond section 108's plain bands -
+// a shadow that lands in a band its caster does not occupy, a
+// transformed element, a clipped child, a document-spanning element
+// (always set), horizontal and diagonal cull rects - plus the
+// always-set composition and the vertical-only candidate behaviour.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var idxView111 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var doc111 = new StringBuilder();
+    doc111.Append("<style>.row{display:block}.cell{display:inline-block;width:120px}</style>");
+    doc111.Append("<div style=\"width:200px;height:100px;background:#336699;box-shadow:0 900px 0 #cc0000\"></div>");
+    doc111.Append("<div style=\"width:200px;height:200px;background:#00aa00;transform:translate(500px,3000px)\"></div>");
+    doc111.Append("<div style=\"overflow:hidden;width:300px;height:150px\"><div style=\"width:900px;height:900px;background:#ff00ff\"></div></div>");
+    for (int i = 0; i < 300; i++)
+        doc111.Append($"<div class='row'><span class='cell'>Item {i}-1</span><span class='cell'>{(i * 37) % 997}</span><span class='cell'>tag{i % 7}</span></div>");
+    doc111.Append("<div style=\"width:100px;height:20000px;background:#dddddd\"></div>");
+    await idxView111.LoadBytesAsync(Encoding.UTF8.GetBytes(doc111.ToString()));
+    await idxView111.RunScriptsAsync();
+    var layout111 = idxView111.Relayout(1084, 768)!;
+    var styles111 = idxView111.Styles!;
+    var transforms111 = CssTransform.ComposeMap(idxView111.Document!, styles111, layout111);
+    var shadows111 = FragmentPainter.ComputeShadowNodes(styles111);
+    var index111 = FragmentBandIndex.Build(layout111, styles111, transforms111, shadows111);
+    Check(shadows111.Count >= 1, $"111: the shadow caster is detected ({shadows111.Count} shadow node(s))");
+    Check(index111.AlwaysCount >= shadows111.Count + 1,
+        $"111: always set holds the shadow carrier(s) and the spanning element (always={index111.AlwaysCount}, shadows={shadows111.Count})");
+    SkiaSharp.SKBitmap Paint111(SkiaSharp.SKRect cull, bool useIndex)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1084, 768));
+        surface.Canvas.Translate(-cull.Left, -cull.Top);
+        FragmentPainter.Paint(surface.Canvas, layout111, styles111, cullRect: cull, shadowNodes: shadows111, composedTransforms: transforms111, bandIndex: useIndex ? index111 : null);
+        using var img = surface.Snapshot();
+        return SkiaSharp.SKBitmap.FromImage(img);
+    }
+    bool Equal111(SkiaSharp.SKRect cull)
+    {
+        using var plain = Paint111(cull, false);
+        using var indexed = Paint111(cull, true);
+        if (plain.Width != indexed.Width || plain.Height != indexed.Height) return false;
+        for (int y = 0; y < plain.Height; y++)
+            for (int x = 0; x < plain.Width; x++)
+                if (plain.GetPixel(x, y) != indexed.GetPixel(x, y)) return false;
+        return true;
+    }
+    Check(Equal111(new SkiaSharp.SKRect(0, 0, 1084, 768)), "111: pixel-identical at the top band (shadow caster box)");
+    Check(Equal111(new SkiaSharp.SKRect(0, 900, 1084, 1668)), "111: pixel-identical at the shadow-only band (the caster is an always-candidate)");
+    Check(Equal111(new SkiaSharp.SKRect(0, 300, 1084, 1068)), "111: pixel-identical at the clipped-child band");
+    Check(Equal111(new SkiaSharp.SKRect(0, 3100, 1084, 3868)), "111: pixel-identical at the transformed element's painted band");
+    Check(Equal111(new SkiaSharp.SKRect(500, 3100, 1584, 3868)), "111: pixel-identical at a diagonal (x+y offset) cull rect");
+    Check(Equal111(new SkiaSharp.SKRect(0, 15000, 1084, 15768)), "111: pixel-identical inside the spanning element");
+    var candV111 = index111.Candidates(new SkiaSharp.SKRect(0, 900, 1084, 1668));
+    var candH111 = index111.Candidates(new SkiaSharp.SKRect(4000, 900, 5084, 1668));
+    Check(candV111.Count == candH111.Count,
+        $"111: a purely horizontal cull shift changes no candidates (vertical banding; the painter culls horizontally per candidate): {candV111.Count} == {candH111.Count}");
+    long TimePaint111(bool useIndex)
+    {
+        var times = new List<long>();
+        var band = new SkiaSharp.SKRect(0, 900, 1084, 1668);
+        for (int i = 0; i < 5; i++)
+        {
+            using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1084, 768));
+            surface.Canvas.Translate(0, -900);
+            var w = System.Diagnostics.Stopwatch.StartNew();
+            FragmentPainter.Paint(surface.Canvas, layout111, styles111, cullRect: band, shadowNodes: shadows111, composedTransforms: transforms111, bandIndex: useIndex ? index111 : null);
+            w.Stop();
+            times.Add(w.ElapsedMilliseconds);
+        }
+        times.Sort();
+        return times[2];
+    }
+    var traversalMs111 = TimePaint111(false);
+    var indexedMs111 = TimePaint111(true);
+    Check(indexedMs111 <= traversalMs111 + 2,
+        $"111: indexed exclusive paint ({indexedMs111}ms) does not lose to traversal ({traversalMs111}ms) on the mixed fixture (2ms allowance: both figures are whole-millisecond medians - Report 9's 2ms-vs-1ms flake was timer resolution, not a performance signal)");
+    Console.WriteLine($"111 measurements: fragments={layout111.Fragments.Count} always={index111.AlwaysCount} entries={index111.IndexedEntries} buildMs={index111.BuildMilliseconds} candidatesAt900={candV111.Count} traversalPaintMs={traversalMs111} indexedPaintMs={indexedMs111}");
+    Console.WriteLine("Spatial index extended checks passed");
+}
+else Console.WriteLine("111: skipped (no Lexbor/JSC)");
+
+// ---- 112. Horizontal scrolling extended correctness (scrolling
+// programme, Report 6, WS5): both axes overflowing together,
+// combined-offset paint and hit testing, content shrink and
+// viewport expansion. The border-box union's known divergences
+// from CSS scrollable overflow (transformed extent, clipped
+// descendants, root overflow restrictions) are MEASURED and
+// printed below, not asserted: they are recorded as explicit
+// open items in the programme record.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var bothView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var bothDoc112 = new StringBuilder();
+    bothDoc112.Append("<style>body{background:#ffffff}</style>");
+    bothDoc112.Append("<div id='wide112' style=\"width:2400px;height:60px;background:#336699\"></div>");
+    for (int i = 0; i < 50; i++) bothDoc112.Append("<div style=\"height:50px\">row</div>");
+    bothDoc112.Append("<a href=\"https://example.com/both\" style=\"display:block;width:200px;height:50px;background:#cc0000;margin-left:1800px\">both link</a>");
+    await bothView112.LoadBytesAsync(Encoding.UTF8.GetBytes(bothDoc112.ToString()));
+    await bothView112.RunScriptsAsync();
+    var bothLayout112 = bothView112.Relayout(800, 600)!;
+    Check(bothLayout112.ScrollableOverflow.Width >= 2400 && bothLayout112.ScrollableOverflow.Height >= 2500,
+        $"112: both axes overflow together (w={bothLayout112.ScrollableOverflow.Width:0} >= 2400, h={bothLayout112.ScrollableOverflow.Height:0} >= 2500)");
+    Check(bothView112.HitTestLink(1900, 2580) == "https://example.com/both",
+        "112: hit testing finds the link at a combined nonzero X and Y document position");
+    SkiaSharp.SKColor BothPixel112(double scrollX, double scrollY, int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        surface.Canvas.Translate((float)-scrollX, (float)-scrollY);
+        bothView112.Paint(surface.Canvas, 800, new SkiaSharp.SKRect((float)scrollX, (float)scrollY, (float)scrollX + 800, (float)scrollY + 400));
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    var bothPx112 = BothPixel112(1600, 2400, 300, 180);
+    Check(bothPx112.Red >= 180 && bothPx112.Green <= 60,
+        "112: after a combined (1600, 2400) scroll the link paints at the shifted position (pixel-verified)");
+    bothView112.Evaluate("document.getElementById('wide112').remove(); 'removed'");
+    var shrunk112 = bothView112.Relayout(800, 600)!;
+    Check(shrunk112.ScrollableOverflow.Width >= 2000 && shrunk112.ScrollableOverflow.Width < 2400,
+        $"112: after the wide bar is removed the horizontal range shrinks to the link's extent ({shrunk112.ScrollableOverflow.Width:0} in [2000, 2400))");
+    using var expandView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await expandView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"width:2400px;height:60px;background:#336699\"></div>"));
+    await expandView112.RunScriptsAsync();
+    var expandLayout112 = expandView112.Relayout(2600, 600)!;
+    Check(expandLayout112.ScrollableOverflow.Width >= 2400 && expandLayout112.ScrollableOverflow.Width <= 2600,
+        $"112: at a 2600px viewport the 2400px content fits (overflow width {expandLayout112.ScrollableOverflow.Width:0} <= viewport, so no horizontal range)");
+    // The three Report 6 divergences, corrected in Report 7 (WS3)
+    // and asserted from here on.
+    using var xfView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await xfView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"width:400px;height:60px;background:#336699;transform:translateX(2000px)\"></div>"));
+    await xfView112.RunScriptsAsync();
+    var xfLayout112 = xfView112.Relayout(800, 600)!;
+    Check(xfLayout112.ScrollableOverflow.Width >= 2400,
+        $"112: D1 transformed content is scroll-reachable (overflow width {xfLayout112.ScrollableOverflow.Width:0} >= the transformed extent 2400)");
+    using var clipView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await clipView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"overflow:hidden;width:300px;height:100px\"><div style=\"width:2000px;height:50px;background:#336699\"></div></div>"));
+    await clipView112.RunScriptsAsync();
+    var clipLayout112 = clipView112.Relayout(800, 600)!;
+    Check(clipLayout112.ScrollableOverflow.Width <= 800,
+        $"112: D2 overflow trapped by clipping does not inflate the root range (overflow width {clipLayout112.ScrollableOverflow.Width:0} leaves no horizontal range at an 800 viewport; the pre-correction union reported 2008)");
+    var clipNarrow112 = clipView112.Relayout(250, 600)!;
+    Check(clipNarrow112.ScrollableOverflow.Width > 300 && clipNarrow112.ScrollableOverflow.Width < 400,
+        $"112: D2 at a 250 viewport the range ends at the clipping parent's extent ({clipNarrow112.ScrollableOverflow.Width:0} in (300, 400)), not the child's 2000");
+    using var rootView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await rootView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>html{overflow-x:hidden}</style><div style=\"width:2400px;height:60px;background:#336699\"></div>"));
+    await rootView112.RunScriptsAsync();
+    var rootLayout112 = rootView112.Relayout(800, 600)!;
+    Check(rootLayout112.ScrollableOverflow.Width <= 800 && rootLayout112.UnrestrictedScrollableOverflow.Width >= 2400,
+        $"112: D3 root overflow-x:hidden clamps the user range to the viewport ({rootLayout112.ScrollableOverflow.Width:0} <= 800) while the unrestricted extent keeps the content ({rootLayout112.UnrestrictedScrollableOverflow.Width:0} >= 2400)");
+    // D3's programmatic half: painting at a programmatic offset
+    // outside the clamped user range still presents the content
+    // there - the view's paint path never clamps offsets; the user
+    // range lives in ScrollableOverflow and the shell's extent.
+    SkiaSharp.SKColor RootPixel112(double scrollX, int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        surface.Canvas.Translate((float)-scrollX, 0);
+        rootView112.Paint(surface.Canvas, 800, new SkiaSharp.SKRect((float)scrollX, 0, (float)scrollX + 800, 400));
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    var rootPx112 = RootPixel112(1600, 100, 30);
+    Check(rootPx112.Red is >= 0x30 and <= 0x36 && rootPx112.Green is >= 0x63 and <= 0x69 && rootPx112.Blue is >= 0x96 and <= 0x9c,
+        $"112: D3 a programmatic paint at offset 1600 (outside the clamped user range) still presents the wide bar (got {rootPx112})");
+    Console.WriteLine("Horizontal extended checks passed");
+}
 else Console.WriteLine("112: skipped (no Lexbor/JSC)");
+
+// ---- 113. Layout ownership (scrolling programme, Report 7, WS1):
+// the deterministic regression for the Report 6 lifecycle defect -
+// two layouts of one context running concurrently and corrupting
+// the control-state dictionary (InvalidOperationException from
+// Dictionary set_Item/TryGetValue inside box generation). The
+// mechanism, established by source inspection plus the debug log's
+// own stacks: layout had NO serializer of its own. Relayout borrowed
+// the JS engine's gate, resolved from the view's mutable current
+// context at entry, while RelayoutCore re-resolved the context
+// independently - and between Publish() and engine creation the
+// current context has no engine at all, so the borrowed gate did
+// not exist and every layout ran unserialized. The pipeline's
+// pre-script checkpoint (pipeline thread) and a paint (UI thread)
+// interleaved on the fresh context; both drove box generation,
+// whose control-metrics callback mutates the context's plain
+// Dictionary of control states. For a SCRIPTLESS page the window
+// never closes: no engine is ever created. The correction gives
+// every context its own layout gate, taken by every layout path,
+// and publishes layout state at one point (see PageContext.
+// LayoutGate and BrowserPageView.Relayout). This section forces the
+// original overlap deterministically through the layout hooks: a
+// held first layout, a second relayout attempted from another
+// thread. It asserts the MECHANISM (the second layout cannot enter;
+// the per-context concurrency high-water mark stays 1), not merely
+// the absence of the exception.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    var doc113 = new StringBuilder();
+    doc113.Append("<style>body{background:#ffffff}</style>");
+    for (int i = 0; i < 240; i++)
+        doc113.Append($"<div><input type='checkbox' id='c{i}'><input type='text' id='t{i}' value='v{i}'></div>");
+
+    // Phase 1: the forced overlap on a scriptless page (no engine,
+    // the permanent pre-engine window).
+    using var view113 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view113.LoadBytesAsync(Encoding.UTF8.GetBytes(doc113.ToString()));
+    await view113.RunScriptsAsync();
+    var first113 = view113.Relayout(800, 600)!;
+    var context113 = view113.CurrentContext!;
+    Check(first113.Fragments.Count > 400, $"113: the controls fixture laid out ({first113.Fragments.Count} fragments)");
+    var entered113 = 0;
+    var firstEntered113 = new System.Threading.ManualResetEventSlim();
+    var releaseFirst113 = new System.Threading.ManualResetEventSlim();
+    var savedEnteredHook113 = BrowserPageView.RelayoutEnteredHook;
+    BrowserPageView.RelayoutEnteredHook = gen =>
+    {
+        if (System.Threading.Interlocked.Increment(ref entered113) == 1)
+        {
+            firstEntered113.Set();
+            releaseFirst113.Wait(TimeSpan.FromSeconds(30));
+        }
+    };
+    Exception? errorA113 = null, errorB113 = null;
+    LayoutResult? resultB113 = null;
+    var threadA113 = new System.Threading.Thread(() => { try { view113.Relayout(700, 600); } catch (Exception ex) { errorA113 = ex; } });
+    threadA113.Start();
+    Check(firstEntered113.Wait(TimeSpan.FromSeconds(30)), "113: the first relayout reached the layout operation");
+    var threadB113 = new System.Threading.Thread(() => { try { resultB113 = view113.Relayout(760, 600); } catch (Exception ex) { errorB113 = ex; } });
+    threadB113.Start();
+    var bEntered113 = System.Threading.SpinWait.SpinUntil(() => System.Threading.Volatile.Read(ref entered113) >= 2, TimeSpan.FromMilliseconds(750));
+    Check(!bEntered113 && System.Threading.Volatile.Read(ref entered113) == 1,
+        $"113: while the first layout is held, a second layout of the same context cannot enter (entered={System.Threading.Volatile.Read(ref entered113)}) - layout ownership is per-context, not borrowed from the engine gate");
+    releaseFirst113.Set();
+    Check(threadA113.Join(TimeSpan.FromSeconds(30)) && threadB113.Join(TimeSpan.FromSeconds(30)), "113: both relayouts complete");
+    BrowserPageView.RelayoutEnteredHook = savedEnteredHook113;
+    Check(errorA113 is null && errorB113 is null,
+        $"113: no layout exception under the forced overlap (A: {errorA113?.GetType().Name} {errorA113?.Message}, B: {errorB113?.GetType().Name} {errorB113?.Message})");
+    Check(context113.MaxConcurrentLayouts == 1,
+        $"113: max concurrent layouts of one context == 1 (observed {context113.MaxConcurrentLayouts})");
+    Check(resultB113 is not null && ReferenceEquals(view113.Relayout(760, 600), resultB113),
+        "113: the second layout is the settled published layout (cache-hit identity)");
+
+    // Phase 2: publication is atomic. A layout held at its
+    // publication point leaves the previously published state -
+    // above all the committed bundle a gate-free paint reads -
+    // fully intact; on release, layout and bundle publish together.
+    using var view113b = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view113b.LoadBytesAsync(Encoding.UTF8.GetBytes(doc113.ToString()));
+    await view113b.RunScriptsAsync();
+    var published113 = view113b.Relayout(800, 600)!;
+    var context113b = view113b.CurrentContext!;
+    var committedBefore113 = context113b.Committed;
+    Check(committedBefore113 is not null && ReferenceEquals(committedBefore113.Layout, published113),
+        "113: the committed bundle is the published layout");
+    var atPublish113 = new System.Threading.ManualResetEventSlim();
+    var releasePublish113 = new System.Threading.ManualResetEventSlim();
+    var savedPublishingHook113 = BrowserPageView.RelayoutPublishingHook;
+    BrowserPageView.RelayoutPublishingHook = gen => { atPublish113.Set(); releasePublish113.Wait(TimeSpan.FromSeconds(30)); };
+    Exception? errorP113 = null;
+    var threadP113 = new System.Threading.Thread(() => { try { view113b.Relayout(700, 600); } catch (Exception ex) { errorP113 = ex; } });
+    threadP113.Start();
+    Check(atPublish113.Wait(TimeSpan.FromSeconds(30)), "113: the second layout reached its publication point");
+    Check(ReferenceEquals(context113b.Committed, committedBefore113),
+        "113: while a layout is held at publication, the committed bundle remains the previous generation (no partial publication)");
+    releasePublish113.Set();
+    Check(threadP113.Join(TimeSpan.FromSeconds(30)) && errorP113 is null, "113: the held layout completes cleanly on release");
+    BrowserPageView.RelayoutPublishingHook = savedPublishingHook113;
+    var settled113b = view113b.Relayout(700, 600)!;
+    Check(!ReferenceEquals(settled113b, published113) && ReferenceEquals(context113b.Committed?.Layout, settled113b),
+        "113: after release, the new layout and its committed bundle publish together");
+
+    // Phase 3: the overlap and stress across the flag combinations.
+    // Owner cells need a scripted page (an engine for the owner to
+    // own); the scriptless cells cover the pre-engine window.
+    foreach (var (ownerOn113, snapOn113, scripted113) in new[] { (false, false, false), (false, true, false), (true, false, true), (true, true, true) })
+    {
+        var savedOwner113 = BrowserPageView.OwnerPumpEnabled;
+        var savedSnapshot113 = BrowserPageView.SnapshotPaintEnabled;
+        BrowserPageView.OwnerPumpEnabled = ownerOn113;
+        BrowserPageView.SnapshotPaintEnabled = snapOn113;
+        try
+        {
+            using var view113c = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+            await view113c.LoadBytesAsync(Encoding.UTF8.GetBytes(
+                (scripted113 ? "<script>setTimeout(() => { window.__tick113 = 1; }, 50);</script>" : "") + doc113.ToString()));
+            await view113c.RunScriptsAsync();
+            view113c.Relayout(800, 600);
+            var context113c = view113c.CurrentContext!;
+            var errors113 = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            var threads113 = new List<System.Threading.Thread>();
+            for (int t = 0; t < 4; t++)
+            {
+                int width113 = 700 + t * 37;
+                threads113.Add(new System.Threading.Thread(() =>
+                {
+                    for (int i = 0; i < 25; i++)
+                    {
+                        try { view113c.Relayout(width113 + (i % 3) * 11, 600); }
+                        catch (Exception ex) { errors113.Enqueue(ex); }
+                    }
+                }));
+            }
+            threads113.Add(new System.Threading.Thread(() =>
+            {
+                for (int i = 0; i < 25; i++)
+                {
+                    try
+                    {
+                        using var surface113 = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 300));
+                        view113c.Paint(surface113.Canvas, 800);
+                    }
+                    catch (Exception ex) { errors113.Enqueue(ex); }
+                }
+            }));
+            foreach (var th113 in threads113) th113.Start();
+            var joined113 = true;
+            foreach (var th113 in threads113) joined113 &= th113.Join(TimeSpan.FromSeconds(60));
+            Check(joined113, $"113: stress threads complete (owner={ownerOn113}, snapshot={snapOn113}, scripted={scripted113})");
+            Check(errors113.IsEmpty,
+                $"113: zero layout/paint exceptions in the stress (owner={ownerOn113}, snapshot={snapOn113})" +
+                (errors113.TryPeek(out var firstErr113) ? $" - first: {firstErr113.GetType().Name}: {firstErr113.Message}" : ""));
+            Check(context113c.MaxConcurrentLayouts == 1,
+                $"113: layout ownership holds under stress (owner={ownerOn113}, snapshot={snapOn113}; max={context113c.MaxConcurrentLayouts})");
+            if (scripted113)
+            {
+                view113c.Evaluate("document.body.insertAdjacentHTML('beforeend', '<div id=\"late113\" style=\"width:123px;height:45px\"></div>'); 'ok'");
+                view113c.Relayout(800, 600);
+                Check(Math.Abs((double)view113c.Evaluate("document.getElementById('late113').offsetWidth") - 123) < 0.6,
+                    $"113: a mutation after the stress is laid out - no lost invalidation (owner={ownerOn113}, snapshot={snapOn113})");
+            }
+        }
+        finally { BrowserPageView.OwnerPumpEnabled = savedOwner113; BrowserPageView.SnapshotPaintEnabled = savedSnapshot113; }
+    }
+
+    // Phase 4: the correction must not reintroduce gate-blocked
+    // presentation. While a layout is held at publication, a
+    // snapshot paint presents the committed state promptly and does
+    // not itself start another layout.
+    var savedSnapshot113d = BrowserPageView.SnapshotPaintEnabled;
+    BrowserPageView.SnapshotPaintEnabled = true;
+    try
+    {
+        using var view113d = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await view113d.LoadBytesAsync(Encoding.UTF8.GetBytes(doc113.ToString()));
+        await view113d.RunScriptsAsync();
+        view113d.Relayout(800, 600);
+        var entered113d = 0;
+        var atPublish113d = new System.Threading.ManualResetEventSlim();
+        var releasePublish113d = new System.Threading.ManualResetEventSlim();
+        var savedEnteredHook113d = BrowserPageView.RelayoutEnteredHook;
+        var savedPublishingHook113d = BrowserPageView.RelayoutPublishingHook;
+        BrowserPageView.RelayoutEnteredHook = gen => { System.Threading.Interlocked.Increment(ref entered113d); };
+        BrowserPageView.RelayoutPublishingHook = gen => { atPublish113d.Set(); releasePublish113d.Wait(TimeSpan.FromSeconds(30)); };
+        var threadP113d = new System.Threading.Thread(() => { try { view113d.Relayout(700, 600); } catch { } });
+        threadP113d.Start();
+        Check(atPublish113d.Wait(TimeSpan.FromSeconds(30)), "113: a layout is held at publication for the paint-wait measurement");
+        var enteredBeforePaint113 = System.Threading.Volatile.Read(ref entered113d);
+        var paintWatch113 = System.Diagnostics.Stopwatch.StartNew();
+        using (var surface113d = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400)))
+            view113d.Paint(surface113d.Canvas, 800);
+        paintWatch113.Stop();
+        Check(paintWatch113.ElapsedMilliseconds < 1000,
+            $"113: a snapshot paint during a held layout presents the committed state without waiting for the layout ({paintWatch113.ElapsedMilliseconds}ms)");
+        Check(System.Threading.Volatile.Read(ref entered113d) == enteredBeforePaint113,
+            "113: the snapshot paint started no layout of its own while one was held");
+        releasePublish113d.Set();
+        Check(threadP113d.Join(TimeSpan.FromSeconds(30)), "113: the held layout completes after the paint measurement");
+        BrowserPageView.RelayoutEnteredHook = savedEnteredHook113d;
+        BrowserPageView.RelayoutPublishingHook = savedPublishingHook113d;
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot113d; }
+    Console.WriteLine("Layout ownership checks passed");
+}
+else Console.WriteLine("113: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("before section 114");
+
+// ---- 114. Owner-queue input dispatch (scrolling programme,
+// Report 7, WS2): the prototype's acceptance section. The Report 6
+// audit measured the synchronous path's failure exactly: a click
+// during an 8 s page callback took 14,907 ms end-to-end - the UI
+// thread waited ~6.5 s for the engine gate, then executed the
+// page's handler itself for the handler's own 8 s. The queued path
+// separates the two latencies the audit could not: the UI's
+// acknowledgement (the post) and the page callback's completion
+// (on the owner). Part A proves the engine contract directly (host
+// work runs on the claimed owner thread, and only there); Part B
+// drives the view: queueing, event/default-action correctness,
+// promise checkpoints between queued items, focus and typing
+// semantics preserved, the busy-owner experiment in miniature, and
+// retired-document discard.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    // Part A: the engine contract.
+    {
+        var eng114 = new JavaScriptCoreEngine();
+        var retired114 = false;
+        using var owner114 = new JsExecutionOwner(eng114, () => retired114);
+        owner114.Start();
+        owner114.TransferToSettled();
+        for (var i = 0; i < 200 && !eng114.OwnershipClaimed; i++) await Task.Delay(5);
+        Check(eng114.OwnershipClaimed, "114: the owner claims the engine for the host-work contract");
+        var itemThread114 = 0;
+        var itemRan114 = new System.Threading.ManualResetEventSlim();
+        owner114.PostHostWork(() => { itemThread114 = Environment.CurrentManagedThreadId; itemRan114.Set(); });
+        Check(itemRan114.Wait(TimeSpan.FromSeconds(10)), "114: posted host work executes");
+        Check(itemThread114 == eng114.OwnerThreadId && itemThread114 != Environment.CurrentManagedThreadId,
+            $"114: host work ran on the owner thread (item={itemThread114}, owner={eng114.OwnerThreadId}, poster={Environment.CurrentManagedThreadId})");
+        Check(owner114.HostItemsRun >= 1, "114: the owner counts the host work it ran");
+        var threw114 = false;
+        try { eng114.RunOwnedHostWork(() => { }); }
+        catch (InvalidOperationException) { threw114 = true; }
+        Check(threw114, "114: RunOwnedHostWork from a non-owner thread throws - input cannot be processed off the owner");
+        retired114 = true;
+        owner114.Stop();
+        eng114.Dispose();
+    }
+
+    // Part B: the view-level prototype.
+    var savedOwner114 = BrowserPageView.OwnerPumpEnabled;
+    var savedInput114 = BrowserPageView.OwnerInputEnabled;
+    BrowserPageView.OwnerPumpEnabled = true;
+    BrowserPageView.OwnerInputEnabled = true;
+    try
+    {
+        using var view114 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        string? nav114 = null;
+        view114.LinkNavigationRequested += link => nav114 = link;
+        await view114.LoadBytesAsync(Encoding.UTF8.GetBytes("""
+            <script>
+            window.__log = [];
+            document.addEventListener('DOMContentLoaded', () => {
+              document.getElementById('cb').addEventListener('click', e => {
+                window.__log.push('cb-click checked=' + e.target.checked);
+                Promise.resolve().then(() => window.__log.push('cb-promise'));
+              });
+              document.getElementById('cb').addEventListener('input', () => window.__log.push('cb-input'));
+              document.getElementById('cb').addEventListener('change', () => window.__log.push('cb-change'));
+              document.getElementById('lnk').addEventListener('click', () => window.__log.push('lnk-click'));
+              document.getElementById('plnk').addEventListener('click', e => { e.preventDefault(); window.__log.push('plnk-click'); });
+              document.getElementById('txt').addEventListener('input', () => window.__log.push('txt-input'));
+            });
+            </script>
+            <input type='checkbox' id='cb'>
+            <input type='text' id='txt' value=''>
+            <a id='lnk' href='https://example.com/target'>go</a>
+            <a id='plnk' href='https://example.com/nope'>stop</a>
+            """));
+        await view114.RunScriptsAsync();
+        view114.Relayout(800, 600);
+        // Wait until the owner has claimed: probe clicks queue only
+        // in that state (a probe at (1,1) hits nothing and is
+        // otherwise inert).
+        var claimed114 = false;
+        for (var i = 0; i < 200 && !claimed114; i++)
+        {
+            view114.DispatchClick(1, 1);
+            claimed114 = view114.DispatchClickWasQueued;
+            if (!claimed114) await Task.Delay(10);
+        }
+        Check(claimed114, "114: clicks queue once the owner has claimed the document");
+        (double X, double Y) CentreOf114(string id) => (
+            (double)view114.Evaluate($"document.getElementById('{id}').getBoundingClientRect().x") + 6,
+            (double)view114.Evaluate($"document.getElementById('{id}').getBoundingClientRect().y") + 6);
+        async Task<bool> WaitProcessed114(long target)
+        {
+            var poll114 = Task.Run(async () =>
+            {
+                while (view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded < target) await Task.Delay(10);
+                return true;
+            });
+            var done114 = await Task.WhenAny(poll114, Task.Delay(TimeSpan.FromSeconds(15)));
+            return done114 == poll114 && poll114.Result;
+        }
+        var baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+
+        // B1: checkbox activation, event order, promise checkpoint.
+        var (cbX114, cbY114) = CentreOf114("cb");
+        var ackWatch114 = System.Diagnostics.Stopwatch.StartNew();
+        view114.DispatchClick(cbX114, cbY114);
+        ackWatch114.Stop();
+        Check(view114.DispatchClickWasQueued && ackWatch114.ElapsedMilliseconds < 1000,
+            $"114: the UI acknowledgement is the post, not the processing ({ackWatch114.ElapsedMilliseconds}ms)");
+        Check(await WaitProcessed114(baseline114 + 1), "114: the owner processed the queued checkbox click");
+        var log114 = (string?)view114.Evaluate("__log.join(',')") ?? "";
+        Check(log114.Contains("cb-click checked=true") && log114.Contains("cb-input") && log114.Contains("cb-change")
+            && log114.IndexOf("cb-click", StringComparison.Ordinal) < log114.IndexOf("cb-input", StringComparison.Ordinal)
+            && log114.IndexOf("cb-input", StringComparison.Ordinal) < log114.IndexOf("cb-change", StringComparison.Ordinal),
+            $"114: activation, click, input, change in browser order on the owner (log: {log114})");
+        Check(view114.LastQueuedInputThreadId != 0 && view114.LastQueuedInputThreadId != Environment.CurrentManagedThreadId,
+            $"114: the click was processed off the calling thread (thread {view114.LastQueuedInputThreadId} vs caller {Environment.CurrentManagedThreadId})");
+
+        // B2: link default actions are decided after the handlers.
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        var (lnkX114, lnkY114) = CentreOf114("lnk");
+        view114.DispatchClick(lnkX114, lnkY114);
+        Check(await WaitProcessed114(baseline114 + 1), "114: the owner processed the queued link click");
+        Check(nav114 == "https://example.com/target",
+            $"114: an unprevented link click raises the navigation event with the resolved target (got: {nav114})");
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        var (plnkX114, plnkY114) = CentreOf114("plnk");
+        view114.DispatchClick(plnkX114, plnkY114);
+        Check(await WaitProcessed114(baseline114 + 1), "114: the owner processed the queued prevented-link click");
+        Check(nav114 == "https://example.com/target",
+            "114: a prevented link click raises no navigation event");
+
+        // B3: the promise checkpoint between queued items - the
+        // first click's promise reaction completes before the second
+        // queued click's handler runs.
+        view114.Evaluate("__log.length = 0; 'ok'");
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        view114.DispatchClick(cbX114, cbY114);
+        view114.DispatchClick(lnkX114, lnkY114);
+        Check(await WaitProcessed114(baseline114 + 2), "114: both queued clicks processed");
+        log114 = (string?)view114.Evaluate("__log.join(',')") ?? "";
+        Check(log114.IndexOf("cb-promise", StringComparison.Ordinal) >= 0
+            && log114.IndexOf("cb-promise", StringComparison.Ordinal) < log114.IndexOf("lnk-click", StringComparison.Ordinal),
+            $"114: the first click's promise reaction ran before the second click's handler - checkpoint semantics preserved (log: {log114})");
+
+        // B4: focus + the Report 6 typing semantics, through the
+        // queued path.
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        var (txtX114, txtY114) = CentreOf114("txt");
+        view114.DispatchClick(txtX114, txtY114);
+        Check(await WaitProcessed114(baseline114 + 1), "114: the owner processed the queued text-input click");
+        Check(view114.FocusedControlId is not null, "114: the queued click focused the text input");
+        view114.Evaluate("__log.length = 0; 'ok'");
+        view114.InsertText("hi");
+        log114 = (string?)view114.Evaluate("__log.join(',')") ?? "";
+        Check(log114.Split(',').Count(e => e == "txt-input") == 1 && (string?)view114.Evaluate("document.getElementById('txt').value") == "hi",
+            $"114: typing after a queued focus fires exactly one input event and lands the text (log: {log114})");
+        view114.SendKey("Backspace");
+        Check((string?)view114.Evaluate("document.getElementById('txt').value") == "h",
+            "114: Backspace edits the value after a queued focus (Report 6 semantics preserved)");
+
+        // B5: the busy-owner experiment in miniature - the Report 6
+        // long-click, with the two latencies separated. A 2,500 ms
+        // busy timer owns the owner; a click posted into it must
+        // acknowledge immediately and complete only after the busy
+        // callback finishes.
+        view114.Evaluate("setTimeout(() => { const t = Date.now(); while (Date.now() - t < 2500); window.__busyDone = 1; }, 300); 'ok'");
+        await Task.Delay(700); // the owner is inside the busy callback by construction: it is the only due work
+        baseline114 = view114.QueuedInputsProcessed + view114.QueuedInputsDiscarded;
+        ackWatch114.Restart();
+        view114.DispatchClick(cbX114, cbY114);
+        ackWatch114.Stop();
+        Check(view114.DispatchClickWasQueued && ackWatch114.ElapsedMilliseconds < 500,
+            $"114: UI acknowledgement during a busy callback is the post ({ackWatch114.ElapsedMilliseconds}ms; Report 6 synchronous equivalent: ~6,500 ms of gate wait alone)");
+        var completionWatch114 = System.Diagnostics.Stopwatch.StartNew();
+        Check(await WaitProcessed114(baseline114 + 1), "114: the busy-owner click eventually processed");
+        completionWatch114.Stop();
+        Check(completionWatch114.ElapsedMilliseconds >= 1200,
+            $"114: callback completion waited for the busy callback to finish ({completionWatch114.ElapsedMilliseconds}ms) - acknowledgement and completion are separate latencies, and the page's work was not pre-empted or duplicated");
+
+        // B6: retired-document input is discarded, by identity.
+        using var view114b = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await view114b.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>window.__page = 'a';</script><p>page a</p>"));
+        await view114b.RunScriptsAsync();
+        view114b.Relayout(800, 600);
+        var claimed114b = false;
+        for (var i = 0; i < 200 && !claimed114b; i++)
+        {
+            view114b.DispatchClick(1, 1);
+            claimed114b = view114b.DispatchClickWasQueued;
+            if (!claimed114b) await Task.Delay(10);
+        }
+        Check(claimed114b, "114: the second fixture's clicks queue after its owner claims");
+        view114b.Evaluate("setTimeout(() => { const t = Date.now(); while (Date.now() - t < 2000); }, 300); 'ok'");
+        await Task.Delay(700); // owner busy
+        view114b.DispatchClick(20, 20);
+        Check(view114b.DispatchClickWasQueued, "114: a click queued behind the busy callback");
+        await view114b.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<script>window.__page = 'b';</script><p>page b</p>"));
+        await view114b.RunScriptsAsync();
+        var discarded114 = false;
+        for (var i = 0; i < 300 && !discarded114; i++)
+        {
+            discarded114 = view114b.QueuedInputsDiscarded >= 1;
+            if (!discarded114) await Task.Delay(20);
+        }
+        Check(discarded114, "114: input queued for a retired document was discarded, not executed against the new one");
+        Check((string?)view114b.Evaluate("window.__page") == "b", "114: the new document is live after the discard");
+        Console.WriteLine("Owner-queue input checks passed");
+    }
+    finally { BrowserPageView.OwnerPumpEnabled = savedOwner114; BrowserPageView.OwnerInputEnabled = savedInput114; }
+}
+else Console.WriteLine("114: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("before section 115");
+
+// ---- 115. File-picker marshalling (scrolling programme, Report 9,
+// Gate C): the correction for the Report 7/8 open item "the
+// file-picker follow-up is not marshalled". A queued click that
+// activates a file control records the intent on the owner thread
+// (FilePickerRequested) and returns - the owner never shows or
+// waits for the native picker; the shell shows it on the UI
+// thread; the result is posted back as host work
+// (SetControlFileFromPicker) and its input/change events run on
+// the owner thread, in click -> input -> change order. Outside
+// owner-input mode the delivery is the direct synchronous call.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    var savedOwner115 = BrowserPageView.OwnerPumpEnabled;
+    var savedInput115 = BrowserPageView.OwnerInputEnabled;
+    BrowserPageView.OwnerPumpEnabled = true;
+    BrowserPageView.OwnerInputEnabled = true;
+    try
+    {
+        using var view115 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        string? pickerNode115 = null;
+        var pickerEventThread115 = 0;
+        var pickerEvents115 = 0;
+        view115.FilePickerRequested += nodeId =>
+        {
+            pickerNode115 = nodeId;
+            pickerEventThread115 = Environment.CurrentManagedThreadId;
+            System.Threading.Interlocked.Increment(ref pickerEvents115);
+        };
+        await view115.LoadBytesAsync(Encoding.UTF8.GetBytes("""
+            <script>
+            window.__log = [];
+            document.addEventListener('DOMContentLoaded', () => {
+              var up = document.getElementById('up');
+              up.addEventListener('click', () => window.__log.push('up-click'));
+              up.addEventListener('input', () => window.__log.push('up-input'));
+              up.addEventListener('change', () => window.__log.push('up-change'));
+            });
+            </script>
+            <input type='file' id='up'>
+            """));
+        await view115.RunScriptsAsync();
+        view115.Relayout(800, 600);
+        var claimed115 = false;
+        for (var i = 0; i < 200 && !claimed115; i++)
+        {
+            view115.DispatchClick(1, 1);
+            claimed115 = view115.DispatchClickWasQueued;
+            if (!claimed115) await Task.Delay(10);
+        }
+        Check(claimed115, "115: clicks queue once the owner has claimed the document");
+        var fileControl115 = view115.GetControls().Single(c => c.Kind == "File");
+        (double X, double Y) CentreOf115(string id) => (
+            (double)view115.Evaluate($"document.getElementById('{id}').getBoundingClientRect().x") + 6,
+            (double)view115.Evaluate($"document.getElementById('{id}').getBoundingClientRect().y") + 6);
+        async Task<bool> WaitProcessed115(long target)
+        {
+            var poll115 = Task.Run(async () =>
+            {
+                while (view115.QueuedInputsProcessed + view115.QueuedInputsDiscarded < target) await Task.Delay(10);
+                return true;
+            });
+            var done115 = await Task.WhenAny(poll115, Task.Delay(TimeSpan.FromSeconds(15)));
+            return done115 == poll115 && poll115.Result;
+        }
+        var baseline115 = view115.QueuedInputsProcessed + view115.QueuedInputsDiscarded;
+        var (upX115, upY115) = CentreOf115("up");
+        var ack115 = System.Diagnostics.Stopwatch.StartNew();
+        view115.DispatchClick(upX115, upY115);
+        ack115.Stop();
+        Check(view115.DispatchClickWasQueued && ack115.ElapsedMilliseconds < 1000,
+            $"115: the file click's acknowledgement is the post ({ack115.ElapsedMilliseconds}ms)");
+        Check(await WaitProcessed115(baseline115 + 1), "115: the owner processed the queued file click");
+        Check(pickerEvents115 == 1 && pickerNode115 == fileControl115.NodeId,
+            $"115: the picker intent was recorded exactly once, for the file control (events={pickerEvents115}, node={pickerNode115})");
+        Check(pickerEventThread115 != 0 && pickerEventThread115 == view115.LastQueuedInputThreadId && pickerEventThread115 != Environment.CurrentManagedThreadId,
+            $"115: the intent was recorded on the owner thread (event={pickerEventThread115}, owner={view115.LastQueuedInputThreadId}, caller={Environment.CurrentManagedThreadId}) - the owner did not show or wait for UI");
+        Check(view115.FilePickerRequests == 1, "115: the view counts the recorded intent");
+        var log115 = (string?)view115.Evaluate("__log.join(',')") ?? "";
+        Check(log115 == "up-click",
+            $"115: no input/change before a result exists - a cancelled picker would end here (log: {log115})");
+        // Deliver a result the way the shell does after the picker
+        // closes: from a non-owner (UI) thread. The call must post,
+        // not apply.
+        var post115 = System.Diagnostics.Stopwatch.StartNew();
+        var posted115 = view115.SetControlFileFromPicker(fileControl115.NodeId, "notes.txt", Encoding.UTF8.GetBytes("hello"), "text/plain");
+        post115.Stop();
+        Check(posted115 && post115.ElapsedMilliseconds < 1000,
+            $"115: the result delivery is a post, not a wait ({post115.ElapsedMilliseconds}ms)");
+        var delivered115 = false;
+        for (var i = 0; i < 300 && !delivered115; i++)
+        {
+            delivered115 = view115.FilePickerResultsProcessed >= 1;
+            if (!delivered115) await Task.Delay(10);
+        }
+        Check(delivered115, "115: the posted result was applied by the owner");
+        Check(view115.LastFilePickerResultThreadId == view115.LastQueuedInputThreadId && view115.LastFilePickerResultThreadId != Environment.CurrentManagedThreadId,
+            $"115: the result was applied on the owner thread (result={view115.LastFilePickerResultThreadId}, owner={view115.LastQueuedInputThreadId})");
+        log115 = (string?)view115.Evaluate("__log.join(',')") ?? "";
+        Check(log115 == "up-click,up-input,up-change",
+            $"115: click -> input -> change in browser order, all on the owner (log: {log115})");
+        Check((string?)view115.Evaluate("document.getElementById('up').value") == "C:\\fakepath\\notes.txt",
+            "115: the control carries the chosen file (fakepath value)");
+        // Delivery during a busy callback: the post returns at
+        // once and the result waits for the callback - no UI block,
+        // no pre-emption, no circular wait.
+        view115.Evaluate("setTimeout(() => { const t = Date.now(); while (Date.now() - t < 2500); window.__busyDone115 = 1; }, 300); 'ok'");
+        await Task.Delay(700);
+        var busyPost115 = System.Diagnostics.Stopwatch.StartNew();
+        view115.SetControlFileFromPicker(fileControl115.NodeId, "busy.txt");
+        busyPost115.Stop();
+        Check(busyPost115.ElapsedMilliseconds < 500,
+            $"115: a result posted during a busy callback returns immediately ({busyPost115.ElapsedMilliseconds}ms) - the UI never blocks on the owner");
+        var busyDelivered115 = false;
+        var busyWait115 = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 400 && !busyDelivered115; i++)
+        {
+            busyDelivered115 = view115.FilePickerResultsProcessed >= 2;
+            if (!busyDelivered115) await Task.Delay(10);
+        }
+        busyWait115.Stop();
+        Check(busyDelivered115 && busyWait115.ElapsedMilliseconds >= 1000,
+            $"115: the busy-window result applied only after the callback finished ({busyWait115.ElapsedMilliseconds}ms) - acknowledgement and completion stay separate");
+        log115 = (string?)view115.Evaluate("__log.join(',')") ?? "";
+        Check(log115 == "up-click,up-input,up-change,up-input,up-change",
+            $"115: the second delivery repeats input -> change in order (log: {log115})");
+        Console.WriteLine("File-picker marshalling checks passed");
+    }
+    finally { BrowserPageView.OwnerPumpEnabled = savedOwner115; BrowserPageView.OwnerInputEnabled = savedInput115; }
+    // Owner mode off: the delivery is the direct synchronous call -
+    // the pre-Gate-C behaviour, unchanged. The off configuration is
+    // established explicitly here (it must not be inherited from the
+    // finally above, which restores the incoming regime) and the
+    // incoming regime is restored again afterwards.
+    var savedOwner115b = BrowserPageView.OwnerPumpEnabled;
+    var savedInput115b = BrowserPageView.OwnerInputEnabled;
+    BrowserPageView.OwnerPumpEnabled = false;
+    BrowserPageView.OwnerInputEnabled = false;
+    using var view115b = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view115b.LoadBytesAsync(Encoding.UTF8.GetBytes("<input type='file' id='up2'>"));
+    await view115b.RunScriptsAsync();
+    view115b.Relayout(800, 600);
+    var fileControl115b = view115b.GetControls().Single(c => c.Kind == "File");
+    Check(view115b.SetControlFileFromPicker(fileControl115b.NodeId, "direct.txt"),
+        "115: with owner-input off, the delivery applies directly (no queueing)");
+    Check(view115b.GetControls().Single(c => c.Kind == "File").Value == "C:\\fakepath\\direct.txt",
+        "115: with owner-input off, the chosen file is visible immediately after the call");
+    BrowserPageView.OwnerPumpEnabled = savedOwner115b;
+    BrowserPageView.OwnerInputEnabled = savedInput115b;
+}
+else Console.WriteLine("115: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("after section 115");
+
+
+
+
+// Regime-aware input settle (Gate D completion, Report 9): in
+// owner-input mode a dispatched click is QUEUED - its effects land
+// when the document's owner processes it, and the product publishes
+// the click's full outcome before the processed counter moves, so
+// waiting on that counter observes settled state. Outside that mode
+// the dispatch was synchronous and this returns at once. Bounded:
+// on timeout the caller's own assertion on the click's effect fails
+// on its own terms.
+static async Task<bool> InputSettled(BrowserPageView view, long baseline)
+{
+    if (!view.DispatchClickWasQueued) return true;
+    for (var i = 0; i < 300; i++)
+    {
+        if (view.QueuedInputsProcessed + view.QueuedInputsDiscarded > baseline) return true;
+        await Task.Delay(10);
+    }
+    return view.QueuedInputsProcessed + view.QueuedInputsDiscarded > baseline;
+}
 
 static bool Throws<T>(Action action) where T : Exception
 {
@@ -7282,9 +8876,9 @@ sealed class FlexColumnFetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
-/// <summary>Serves the section-108 fixture: one box per CSS Color
+/// <summary>Serves the section-117 fixture: one box per CSS Color
 /// 4/5 form, each a distinct saturated colour.</summary>
-/// <summary>Serves the section-109 fixture: a parser-created custom
+/// <summary>Serves the section-118 fixture: a parser-created custom
 /// element (upgraded at define), a closed host, and light controls
 /// proving document rules still apply to light content.</summary>
 sealed class ShadowDomFetcher : PageFetcher
@@ -7301,11 +8895,11 @@ sealed class ShadowDomFetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
-/// <summary>Serves the section-112 fixture: one box per visual
+/// <summary>Serves the section-121 fixture: one box per visual
 /// effect — nine filters, three clip-path shapes, hidden/auto
 /// content-visibility, link-under-overlay hit-test pairs, two
 /// gradient masks, and a visibility:hidden no-regress box.</summary>
-sealed class VisualEffects112Fetcher : PageFetcher
+sealed class VisualEffects121Fetcher : PageFetcher
 {
     private const string Html = "<html><head><style>"
         + "html, body { margin: 0; padding: 0; background: #ffffff; }"
@@ -7490,12 +9084,12 @@ sealed class FontFaceFetcher(string fontFile) : PageFetcher
     }
 }
 
-/// <summary>Section 110: the Font Loading page — one @font-face
+/// <summary>Section 119: the Font Loading page — one @font-face
 /// rule plus an inline script that captures document.fonts.ready
 /// before the font lands (gating) and records when it fires. The
 /// @font-face bytes are delayed 300ms so the pending-then-settled
 /// order is deterministic; script-driven URLs serve immediately.</summary>
-sealed class FontFace110Fetcher(string fontFile) : PageFetcher
+sealed class FontFace119Fetcher(string fontFile) : PageFetcher
 {
     private const string Html = "<html><head><style>"
         + "@font-face { font-family: 'TestFace110'; src: url('https://font110.test/testface.ttf') format('truetype'); }"
@@ -8152,6 +9746,81 @@ sealed class ModuleFetcher : PageFetcher
         return Task.FromResult(Js(uri, "window.__nocors = true; export const v = 1;"));
     }
 }
+
+/// <summary>Section 110's fetcher: a page whose classic script
+/// dynamically imports modules the navigation-time graph never
+/// discovers (plus one module entry for the identity case), a slow
+/// module for the navigation-during-import case, and a second
+/// page. Fetch counts are recorded per path.</summary>
+sealed class DynImportFetcher : PageFetcher
+{
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> counts = new(StringComparer.Ordinal);
+    public volatile bool SlowStarted;
+    public int Count(string path) => counts.TryGetValue(path, out var n) ? n : 0;
+
+    private const string PageA = "<html><body><button id=\"btn\">b</button>"
+        + "<script type=\"module\" src=\"https://dyn.test/entry.js\"></script>"
+        + "<script>"
+        + "window.__results = {}; window.__ord = []; window.__conc = [];"
+        + "setTimeout(() => { window.__ord.push('t0'); Promise.resolve().then(() => window.__ord.push('micro')); setTimeout(() => window.__ord.push('timer'), 0); }, 20);"
+        + "setTimeout(() => { import('./late.js').then(ns => { window.__results.late = ns.value; }, () => { window.__results.late = 'rejected'; }); }, 30);"
+        + "setTimeout(() => { import('./conc.js').then(() => { window.__conc.push('a'); if (window.__conc.length === 2) window.__concDone = true; }); import('./conc.js').then(() => { window.__conc.push('b'); if (window.__conc.length === 2) window.__concDone = true; }); }, 40);"
+        + "setTimeout(() => { import('./tla-late.js').then(ns => { window.__results.tla = ns.value; }, () => { window.__results.tla = 'rejected'; }); }, 50);"
+        + "setTimeout(() => { import('./missing.js').then(() => { window.__results.missing = 'loaded'; }, () => { window.__results.missing = 'rejected'; }); }, 60);"
+        + "setTimeout(() => { import('./throws.js').then(() => { window.__results.throws = 'loaded'; }, () => { window.__results.throws = 'rejected'; }); }, 70);"
+        + "setTimeout(() => { import('./parse-error.js').then(() => { window.__results.parse = 'loaded'; }, () => { window.__results.parse = 'rejected'; }); }, 80);"
+        + "setTimeout(() => { import('./shared.js').then(ns => { window.__results.identity = (ns === window.__sharedNs); }, () => { window.__results.identity = 'rejected'; }); }, 90);"
+        + "document.getElementById('btn').addEventListener('click', () => { import('./clicked.js').then(ns => { window.__results.clicked = ns.value; }, () => { window.__results.clicked = 'rejected'; }); });"
+        + "</script></body></html>";
+
+    private const string PageSlow = "<html><body><script>"
+        + "setTimeout(() => { import('./slow.js').then(ns => { window.__slowDone = ns.value; }, () => { window.__slowDone = 'rejected'; }); }, 30);"
+        + "</script></body></html>";
+
+    private const string PageB = "<html><body><script>"
+        + "window.__b = 'B'; setTimeout(() => { window.__bTimer = 'bt'; }, 50);"
+        + "</script><p>page B</p></body></html>";
+
+    private static FetchedPage Js(Uri uri, string source) =>
+        new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(source));
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes(uri.AbsolutePath switch { "/page-b" => PageB, "/page-slow" => PageSlow, _ => PageA })));
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        counts.AddOrUpdate(uri.AbsolutePath, 1, (_, n) => n + 1);
+        if (uri.AbsolutePath == "/slow.js")
+        {
+            SlowStarted = true;
+            await Task.Delay(900, cancellationToken);
+        }
+        return uri.AbsolutePath switch
+        {
+            "/entry.js" => Js(uri, "import * as ns from './shared.js'; window.__sharedNs = ns;"),
+            "/shared.js" => Js(uri, "window.__sharedEvals = (window.__sharedEvals || 0) + 1; export const tag = 'shared';"),
+            "/late.js" => Js(uri, "import { deep } from './deep.js'; export const value = 'late:' + deep;"),
+            "/deep.js" => Js(uri, "export const deep = 'deep';"),
+            "/clicked.js" => Js(uri, "export const value = 'clicked';"),
+            "/conc.js" => Js(uri, "window.__concEvals = (window.__concEvals || 0) + 1; export const value = 'conc';"),
+            "/tla-late.js" => Js(uri, "export const value = await new Promise(r => setTimeout(() => r('tla-done'), 80));"),
+            "/throws.js" => Js(uri, "throw new Error('eval boom');"),
+            "/parse-error.js" => Js(uri, "export const x = ;"),
+            "/slow.js" => Js(uri, "export const value = 'slow-done';"),
+            _ => new FetchedPage(uri, 404, "text/javascript", "utf-8", Array.Empty<byte>()),
+        };
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        if (!isCrossOrigin(uri)) return FetchCheckedAsync(uri, check, cancellationToken);
+        return Task.FromResult(new FetchedPage(uri, 404, "text/javascript", "utf-8", Array.Empty<byte>()));
+    }
+}
+
 
 /// <summary>Section 74's fetcher: the Tom's-shaped layer fixture —
 /// a nav carrying a utility class whose display:none lives inside

@@ -186,6 +186,19 @@ public static class DebugServer
                     var x = double.Parse(request.QueryString["x"] ?? "0");
                     var y = double.Parse(request.QueryString["y"] ?? "0");
                     var prevented = await OnUiAsync(() => DebugBridge.Current.View?.DispatchClick(x, y) ?? false);
+                    // Owner-queue input (Report 7, WS2): the click
+                    // was posted to the document's owner; the
+                    // response acknowledges the POST, not the
+                    // processing. The link follow-up, if the page
+                    // does not prevent it, arrives through the
+                    // view's LinkNavigationRequested event (the
+                    // shell's subscription navigates), so the
+                    // endpoint must not hit-test anything itself.
+                    if (DebugBridge.Current.View is { DispatchClickWasQueued: true })
+                    {
+                        await WriteJsonAsync(context, new { ok = true, queued = true });
+                        break;
+                    }
                     // Mirror the shell's tap: an unprevented click on a
                     // link navigates (through the shell's delegate, so
                     // history and status stay consistent).

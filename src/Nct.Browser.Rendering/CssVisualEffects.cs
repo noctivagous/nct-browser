@@ -60,11 +60,11 @@ namespace Nct.Browser.Rendering;
 ///   slice: such boxes still paint and hit-test normally); this slice
 ///   does not change that.
 /// </summary>
-internal static class CssVisualEffects
+public static class CssVisualEffects
 {
-    internal enum EffectKind { Filter, Clip, Mask }
+    public enum EffectKind { Filter, Clip, Mask }
 
-    internal enum FilterKind
+    public enum FilterKind
     {
         Brightness, Contrast, Saturate, Grayscale, Sepia, Invert, Opacity,
         HueRotate, Blur, DropShadow,
@@ -74,7 +74,7 @@ internal static class CssVisualEffects
     /// matrix kinds carry A = amount; HueRotate carries A = radians;
     /// Blur carries A = sigma; DropShadow carries A = dx, B = dy,
     /// C = sigma plus Color.</summary>
-    internal sealed record FilterFn(FilterKind Kind, float A, float B, float C, SKColor Color)
+    public sealed record FilterFn(FilterKind Kind, float A, float B, float C, SKColor Color)
     {
         public SKPaint ToPaint() => Kind switch
         {
@@ -139,7 +139,7 @@ internal static class CssVisualEffects
         }
     }
 
-    internal abstract record ClipShape
+    public abstract record ClipShape
     {
         public abstract SKPath ToPath();
         public abstract bool Contains(double x, double y);
@@ -241,7 +241,7 @@ internal static class CssVisualEffects
     /// stop alphas (stop alpha in alpha mode; luminance times alpha in
     /// luminance mode), and the local box. Repeating gradients store
     /// one period as Start..End with Repeat set.</summary>
-    internal sealed record MaskSpec(SKPoint Start, SKPoint End, float[] Fractions, float[] Alphas, Rect Box, bool Repeat)
+    public sealed record MaskSpec(SKPoint Start, SKPoint End, float[] Fractions, float[] Alphas, Rect Box, bool Repeat)
     {
         public float AlphaAt(double x, double y)
         {
@@ -278,7 +278,7 @@ internal static class CssVisualEffects
                 (float)(Box.X + Box.Width), (float)(Box.Y + Box.Height)));
     }
 
-    internal readonly record struct EffectOp(
+    public readonly record struct EffectOp(
         EffectKind Kind, string NodeId, int Ordinal,
         FilterFn? Filter, ClipShape? Clip, MaskSpec? Mask, SKMatrix Matrix);
 
@@ -287,7 +287,7 @@ internal static class CssVisualEffects
         public static readonly NodeChain Empty = new([], false);
     }
 
-    internal sealed class Plan
+    public sealed class Plan
     {
         public required bool[] Skip;
         public required EffectOp[][] Chains;
@@ -469,7 +469,7 @@ internal static class CssVisualEffects
     /// <summary>Per-hit-test memo: parsed clips/masks and own boxes.
     /// Boxes build lazily on the first clipped/masked candidate, so
     /// points over plain content cost only the ancestor walk.</summary>
-    internal sealed class HitContext
+    public sealed class HitContext
     {
         public HitContext(
             BrowserDocument document,

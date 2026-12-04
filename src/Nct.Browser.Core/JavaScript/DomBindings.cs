@@ -4244,7 +4244,7 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr GetNavigatorUserAgent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        return MakeString(ctx, PageFetcher.UserAgentString);
+        return MakeString(ctx, PageFetcher.EffectiveUserAgent);
     }
 
     private static IntPtr GetNavigatorLanguages(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)

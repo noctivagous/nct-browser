@@ -22,6 +22,8 @@ public partial class MainPage : ContentPage
     private readonly BrowserPageView view;
     private double appliedContentHeight = -1;
     private double appliedSurfaceHeight = -1;
+    private double appliedContentWidth = -1;
+    private double appliedSurfaceWidth = -1;
 
     /// <summary>The surface is viewport-sized: it covers the visible band
     /// (or the whole document when the document is shorter). The host grid
@@ -32,9 +34,11 @@ public partial class MainPage : ContentPage
     // nonzero — MAUI's ScrollBarVisibility.Always would show one even
     // when the content fits, so visibility is driven from the measured
     // overflow and refreshed whenever the layout or the viewport
-    // changes. Horizontal overflow is the widest fragment's right edge
-    // (the layout result carries no content width), recomputed only
-    // when the layout object changes.
+    // changes. Horizontal overflow is the layout's SCROLLABLE
+    // overflow rect (Report 5, WS3): computed by layout from border
+    // boxes, so ink overflow (shadows, outlines) cannot create a
+    // scroll range. Layouts that predate the field fall back to the
+    // widest fragment's right edge, as before.
     private object? scrollBarLayoutSeen;
     private double contentWidthDips;
 
@@ -44,13 +48,20 @@ public partial class MainPage : ContentPage
         if (!ReferenceEquals(scrollBarLayoutSeen, layout))
         {
             scrollBarLayoutSeen = layout;
-            double maxRight = 0;
-            foreach (var fragment in layout.Fragments)
+            if (layout.ScrollableOverflow.Width > 0)
             {
-                var right = fragment.BorderBox.X + fragment.BorderBox.Width;
-                if (right > maxRight) maxRight = right;
+                contentWidthDips = layout.ScrollableOverflow.Width / Density;
             }
-            contentWidthDips = maxRight / Density;
+            else
+            {
+                double maxRight = 0;
+                foreach (var fragment in layout.Fragments)
+                {
+                    var right = fragment.BorderBox.X + fragment.BorderBox.Width;
+                    if (right > maxRight) maxRight = right;
+                }
+                contentWidthDips = maxRight / Density;
+            }
         }
         var wantV = layout.ContentHeight / Density > Scroller.Height + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
         var wantH = contentWidthDips > Scroller.Width + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
@@ -79,6 +90,24 @@ public partial class MainPage : ContentPage
             BrowserDebugLog.Log("surface", $"surface height {appliedSurfaceHeight:F0} -> {want:F0} dips reason={reason} viewport={viewport:F0} content={appliedContentHeight:F0} gen={view.CurrentGeneration}");
             appliedSurfaceHeight = want;
             Surface.HeightRequest = want;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>The horizontal mirror of ApplySurfaceHeight (Report 5,
+    /// WS3): the surface stays viewport-wide (or document-wide when
+    /// the document is narrower); the host grid carries the full
+    /// scrollable width so the ScrollView gets a horizontal range.</summary>
+    private bool ApplySurfaceWidth(string reason = "paint")
+    {
+        double viewport = Scroller.Width > 0 ? Scroller.Width : 800;
+        double want = appliedContentWidth > 0 ? Math.Min(viewport, appliedContentWidth) : viewport;
+        if (Math.Abs(want - appliedSurfaceWidth) > 1)
+        {
+            BrowserDebugLog.Log("surface", $"surface width {appliedSurfaceWidth:F0} -> {want:F0} dips reason={reason} viewport={viewport:F0} content={appliedContentWidth:F0} gen={view.CurrentGeneration}");
+            appliedSurfaceWidth = want;
+            Surface.WidthRequest = want;
             return true;
         }
         return false;
@@ -133,6 +162,35 @@ public partial class MainPage : ContentPage
         view.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
         view.HistoryChanged += () => MainThread.BeginInvokeOnMainThread(UpdateHistoryUi);
         view.NavigationProgress += info => MainThread.BeginInvokeOnMainThread(() => OnNavigationProgress(info));
+        // Owner-queue input (Report 7, WS2): both events are raised
+        // on the document owner thread; everything they drive is
+        // UI-affine, so they marshal here like the events above.
+        view.LinkNavigationRequested += link => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (Uri.TryCreate(link, UriKind.Absolute, out var queuedUri))
+            {
+                UrlEntry.Text = link;
+                _ = NavigateToAsync(queuedUri);
+            }
+        });
+        // Gate C (Report 9): the file-picker follow-up IS marshalled
+        // now, through its own event - the owner records the intent
+        // and returns; the picker is shown here, on the UI thread;
+        // PickFileAsync posts the result back to the owner.
+        view.FilePickerRequested += nodeId => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            _ = PickFileAsync(nodeId);
+        });
+        view.QueuedInputProcessed += () => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            // The reduced focus follow-up: the synchronous tap
+            // handler's decisions, taken from the settled state the
+            // owner produced.
+            if (view.FocusedIsTextInput) ShowImeHostForFocused();
+            else if (view.FocusedControlId is not null) { HideImeHost(); FocusCanvasForKeys(); }
+            else HideImeHost();
+            Surface.InvalidateSurface();
+        });
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
         Surface.GestureRecognizers.Add(tap);
@@ -140,8 +198,8 @@ public partial class MainPage : ContentPage
         // :active): the view hit-tests the position and re-runs the
         // cascade when the hovered or pressed element changes.
         var pointer = new PointerGestureRecognizer();
-        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
-        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
+        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X + Scroller.ScrollX, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
+        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X + Scroller.ScrollX, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
         pointer.PointerReleased += (_, _) => { if (view.PointerReleased()) Surface.InvalidateSurface(); };
         pointer.PointerExited += (_, _) => { if (view.PointerExited()) Surface.InvalidateSurface(); };
         Surface.GestureRecognizers.Add(pointer);
@@ -153,8 +211,8 @@ public partial class MainPage : ContentPage
         ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
-        Scroller.Scrolled += (_, e) => { WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
-        Scroller.SizeChanged += (_, _) => { UpdateScrollBarVisibility(); if (ApplySurfaceHeight("scroller-resize")) Surface.InvalidateSurface(); };
+        Scroller.Scrolled += (_, e) => { WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; Surface.TranslationX = e.ScrollX; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
+        Scroller.SizeChanged += (_, _) => { UpdateScrollBarVisibility(); if (ApplySurfaceHeight("scroller-resize") | ApplySurfaceWidth("scroller-resize")) Surface.InvalidateSurface(); };
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
         WheelTrace.Log("ui thread (main page ctor)");
@@ -520,6 +578,8 @@ public partial class MainPage : ContentPage
         UpdateHistoryUi();
         appliedContentHeight = -1;
         appliedSurfaceHeight = -1;
+        appliedContentWidth = -1;
+        appliedSurfaceWidth = -1;
         scrollBarLayoutSeen = null;
         // Invalidate FIRST and scroll unawaited: ScrollToAsync(0, 0) never
         // completes when the view is already at the origin (observed live —
@@ -550,8 +610,9 @@ public partial class MainPage : ContentPage
             // translating the canvas, and let the painter cull everything
             // outside the band.
             float scrollYPx = (float)(Scroller.ScrollY * Density);
-            e.Surface.Canvas.Translate(0, -scrollYPx);
-            var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, e.Info.Width, scrollYPx + e.Info.Height);
+            float scrollXPx = (float)(Scroller.ScrollX * Density);
+            e.Surface.Canvas.Translate(-scrollXPx, -scrollYPx);
+            var visibleRect = new SkiaSharp.SKRect(scrollXPx, scrollYPx, scrollXPx + e.Info.Width, scrollYPx + e.Info.Height);
             view.Paint(e.Surface.Canvas, e.Info.Width, visibleRect);
             paintWatch.Stop();
             if (paintWatch.ElapsedMilliseconds >= 16)
@@ -574,6 +635,19 @@ public partial class MainPage : ContentPage
                     SurfaceHost.HeightRequest = heightDips;
                     ApplySurfaceHeight("content-height");
                 }
+                // Horizontal mirror (Report 5, WS3): the host carries
+                // the scrollable-overflow width; the surface itself
+                // stays viewport-wide and sticks via TranslationX.
+                var widthDips = layout.ScrollableOverflow.Width > 0
+                    ? Math.Ceiling(layout.ScrollableOverflow.Width / Density)
+                    : Math.Ceiling(Scroller.Width);
+                if (Math.Abs(widthDips - appliedContentWidth) > 1)
+                {
+                    BrowserDebugLog.Log("surface", $"host width {appliedContentWidth:F0} -> {widthDips:F0} dips reason=content gen={view.CurrentGeneration} viewport={Scroller.Width:F0}");
+                    appliedContentWidth = widthDips;
+                    SurfaceHost.WidthRequest = widthDips;
+                    ApplySurfaceWidth("content-width");
+                }
                 UpdateScrollBarVisibility();
             }
             else BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} — no layout yet");
@@ -591,8 +665,21 @@ public partial class MainPage : ContentPage
     {
         var position = e.GetPosition(Surface);
         if (position is null) return;
-        double x = position.Value.X * Density, y = (position.Value.Y + Scroller.ScrollY) * Density;
-        if (view.DispatchClick(x, y))
+        double x = (position.Value.X + Scroller.ScrollX) * Density, y = (position.Value.Y + Scroller.ScrollY) * Density;
+        bool clickPrevented = view.DispatchClick(x, y);
+        if (view.DispatchClickWasQueued)
+        {
+            // Owner-queue input (Report 7, WS2): the click was
+            // posted to the document's owner and has not been
+            // processed yet. Its outcomes (focus, IME host, link
+            // navigation) arrive through the view's events; deciding
+            // anything here from pre-dispatch state would act on a
+            // click the page has not seen - including navigating a
+            // link the page would have prevented.
+            Surface.InvalidateSurface();
+            return;
+        }
+        if (clickPrevented)
         {
             Surface.InvalidateSurface();
             return; // a listener prevented the default action
@@ -724,7 +811,11 @@ public partial class MainPage : ContentPage
                 }
             }
             catch (Exception ex) { BrowserDebugLog.LogException("filepicker-read", ex); }
-            if (view.SetControlFile(nodeId, picked.FileName, bytes, MediaTypeFor(picked.FileName)))
+            // Gate C: in owner-input mode this posts the result to
+            // the document's owner (its input/change events run
+            // there); outside it, it is the direct SetControlFile
+            // call this always was.
+            if (view.SetControlFileFromPicker(nodeId, picked.FileName, bytes, MediaTypeFor(picked.FileName)))
                 Surface.InvalidateSurface();
         }
         catch (Exception ex)

@@ -1,4 +1,4 @@
-using Nct.Browser.Core.JavaScript;
+﻿using Nct.Browser.Core.JavaScript;
 using Nct.Layout.Browser;
 using SkiaSharp;
 
@@ -64,6 +64,44 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// completes on background tasks while layout and paint read
     /// intrinsic sizes and bitmaps on the caller's thread.</summary>
     internal object ResourceGate { get; } = new();
+
+    /// <summary>The layout serializer (scrolling programme, Report 7,
+    /// WS1): the one lock that orders every layout operation against
+    /// this context. The engine gate serializes layout against SCRIPT
+    /// mutation of the document, but it is resolved from whichever
+    /// engine the view's current context happens to have - and in the
+    /// window between publication and engine creation there is no
+    /// engine and therefore no gate at all, which is how two layouts
+    /// of one page used to interleave and corrupt the control-state
+    /// dictionary below (the Report 6 lifecycle defect; the same
+    /// exception signature recurs in the debug log across months).
+    /// This gate belongs to the context itself: it exists from
+    /// construction, is never replaced, and every layout of this
+    /// context runs under it, whatever thread calls and whatever the
+    /// engine state. Where both are taken, the lock order is engine
+    /// gate outer, LayoutGate inner.</summary>
+    internal object LayoutGate { get; } = new();
+
+    private int activeLayouts;
+    private int maxConcurrentLayouts;
+
+    /// <summary>Layouts of this context executing right now (Report 7
+    /// WS1 diagnostics). The ownership invariant is that this never
+    /// exceeds 1; MaxConcurrentLayouts is the high-water mark the
+    /// regression asserts on - the mechanism made observable, not
+    /// merely the absence of an exception.</summary>
+    public int ActiveLayouts => System.Threading.Volatile.Read(ref activeLayouts);
+    public int MaxConcurrentLayouts => System.Threading.Volatile.Read(ref maxConcurrentLayouts);
+
+    internal void NoteLayoutEntered()
+    {
+        var now = System.Threading.Interlocked.Increment(ref activeLayouts);
+        int observed;
+        while (now > (observed = System.Threading.Volatile.Read(ref maxConcurrentLayouts)))
+            System.Threading.Interlocked.CompareExchange(ref maxConcurrentLayouts, now, observed);
+    }
+
+    internal void NoteLayoutExited() => System.Threading.Interlocked.Decrement(ref activeLayouts);
 
     /// <summary>The URI the navigation was started for.</summary>
     public Uri? RequestedUri { get; }
@@ -270,6 +308,128 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// the document is untouched.</summary>
     internal long LaidOutAnimationRevision { get; set; } = -1;
     internal long AnimationRevision { get; set; }
+    /// <summary>The document-execution owner (scrolling programme
+    /// Report 5, WS1): created by the view when owner mode is on,
+    /// once this context's engine exists; stopped at disposal so no
+    /// retired-document work executes after the context dies.</summary>
+    public JsExecutionOwner? ExecutionOwner { get; internal set; }
+
+    // ---- Owner lifecycle state machine (Report 8, WS2) ----
+    // The state lives HERE, per context, not in the view and not
+    // only in the owner: the defect this fixes was a settle that ran
+    // before the owner existed and was silently forgotten. The
+    // context remembers a settle from the moment it happens, in
+    // every state, so a late-created owner can replay it.
+    private readonly object ownerGate = new();
+    private int ownerState = (int)OwnerLifecycleState.Uncreated;
+    private bool ownerSettleRequested;
+
+    /// <summary>The context's owner lifecycle state.</summary>
+    public OwnerLifecycleState OwnerState
+    {
+        get { lock (ownerGate) return (OwnerLifecycleState)ownerState; }
+    }
+
+    /// <summary>True once the pipeline's settle ran for this context,
+    /// whether or not an owner existed at the time.</summary>
+    public bool OwnerSettleRequested
+    {
+        get { lock (ownerGate) return ownerSettleRequested; }
+    }
+
+    /// <summary>Claims the single creation slot: Uncreated (or a
+    /// Retired previous lifecycle) -&gt; Creating. Returns false when a
+    /// creation is already in flight or an owner is live, so
+    /// concurrent / repeated creation attempts never produce a
+    /// duplicate owner. A Retired -&gt; Creating transition clears the
+    /// settle flag: recreation is a fresh lifecycle, no state leaks
+    /// from the retired owner.</summary>
+    internal bool TryBeginOwnerCreation()
+    {
+        lock (ownerGate)
+        {
+            var cur = (OwnerLifecycleState)ownerState;
+            if (cur is not (OwnerLifecycleState.Uncreated or OwnerLifecycleState.PendingTransfer or OwnerLifecycleState.Retired)) return false;
+            if (cur == OwnerLifecycleState.Retired) ownerSettleRequested = false;
+            ownerState = (int)OwnerLifecycleState.Creating;
+            return true;
+        }
+    }
+
+    /// <summary>Creation failed before an owner existed: release the
+    /// slot so a later attempt may retry.</summary>
+    internal void AbandonOwnerCreation()
+    {
+        lock (ownerGate)
+        {
+            if ((OwnerLifecycleState)ownerState == OwnerLifecycleState.Creating)
+                ownerState = (int)(ownerSettleRequested ? OwnerLifecycleState.PendingTransfer : OwnerLifecycleState.Uncreated);
+        }
+    }
+
+    /// <summary>Records the pipeline's settle. NEVER reports the
+    /// settle complete for a context whose owner does not exist yet:
+    /// with no owner (or one still being created) it records
+    /// PendingTransfer instead. Idempotent: repeated settles in
+    /// Claimed / Retiring / Retired change nothing beyond the flag.
+    /// Returns true when an owner exists to receive the transfer.</summary>
+    internal bool RecordSettleOwnership()
+    {
+        lock (ownerGate)
+        {
+            ownerSettleRequested = true;
+            var cur = (OwnerLifecycleState)ownerState;
+            if (cur is OwnerLifecycleState.Uncreated or OwnerLifecycleState.Creating)
+                ownerState = (int)OwnerLifecycleState.PendingTransfer;
+            return ExecutionOwner is not null;
+        }
+    }
+
+    /// <summary>Called once a newly created owner has started.
+    /// Returns true when a settle is already on record, in which
+    /// case the caller MUST replay the transfer to the new owner
+    /// (the Report 7 late-creation gap).</summary>
+    internal bool OnOwnerCreated()
+    {
+        lock (ownerGate)
+        {
+            if (ownerSettleRequested)
+            {
+                if ((OwnerLifecycleState)ownerState != OwnerLifecycleState.Retired)
+                    ownerState = (int)OwnerLifecycleState.PendingTransfer;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>The owner thread claimed the engine: PendingTransfer
+    /// (or Creating) -&gt; Claimed. No-op in Retiring / Retired.</summary>
+    internal void OnOwnerClaimed()
+    {
+        lock (ownerGate)
+        {
+            var cur = (OwnerLifecycleState)ownerState;
+            if (cur is OwnerLifecycleState.PendingTransfer or OwnerLifecycleState.Creating)
+                ownerState = (int)OwnerLifecycleState.Claimed;
+        }
+    }
+
+    /// <summary>Disposal began: -&gt; Retiring (sticky towards Retired).</summary>
+    internal void BeginOwnerRetire()
+    {
+        lock (ownerGate)
+        {
+            if ((OwnerLifecycleState)ownerState != OwnerLifecycleState.Retired)
+                ownerState = (int)OwnerLifecycleState.Retiring;
+        }
+    }
+
+    /// <summary>The owner was disposed during teardown: -&gt; Retired.</summary>
+    internal void CompleteOwnerRetire()
+    {
+        lock (ownerGate) ownerState = (int)OwnerLifecycleState.Retired;
+    }
 
     // ---- Layout snapshot ----
 
@@ -289,11 +449,38 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     // script holds the engine gate. The revision counters above remain
     // the pending-invalidation record: the next gated paint relayouts
     // if anything moved while the gate was held.
-    internal LayoutResult? CommittedLayout { get; set; }
-    internal IReadOnlyDictionary<string, ComputedStyle>? CommittedStyles { get; set; }
-    internal IReadOnlyDictionary<string, SKMatrix>? CommittedTransforms { get; set; }
-    internal SKColor CommittedBackground { get; set; }
-    internal IReadOnlyDictionary<string, Nct.Layout.Rect>? CommittedLegendGaps { get; set; }
+    /// <summary>The committed rendering state as ONE immutable bundle
+    /// (scrolling programme, Report 7, WS1): the layout, the styles
+    /// and every derivation a gate-free snapshot paint reads (the
+    /// composed transform map, the page background, the fieldset
+    /// legend gaps, and the band index over the committed layout -
+    /// Report 5, WS2: built in the same capture, belonging to the
+    /// committed generation, replaced with it - and, since the
+    /// Tier-3 reconciliation, the visual-effects plan (slice E),
+    /// built from the same locals so gate-free paints render the
+    /// committed generation's filters, clips and masks). Before Report 7 these
+    /// were six separate fields assigned one by one during the layout
+    /// operation, so a gate-free paint could observe a torn mixture
+    /// (a new layout read with the previous layout's transforms) and
+    /// a layout that failed mid-capture left a partially published
+    /// state behind. The bundle is constructed whole at the layout's
+    /// single publication point and swapped in with one reference
+    /// assignment; a reader takes the bundle reference once and reads
+    /// a consistent generation from it.</summary>
+    public sealed record CommittedState(
+        LayoutResult Layout,
+        IReadOnlyDictionary<string, ComputedStyle> Styles,
+        IReadOnlyDictionary<string, SKMatrix>? Transforms,
+        SKColor Background,
+        IReadOnlyDictionary<string, Nct.Layout.Rect>? LegendGaps,
+        FragmentBandIndex? FragmentIndex,
+        CssVisualEffects.Plan? Effects);
+
+    private volatile CommittedState? committed;
+
+    /// <summary>The latest committed rendering state, or null before
+    /// the first successful layout publishes one.</summary>
+    public CommittedState? Committed { get => committed; internal set => committed = value; }
 
     // ---- Gate-free paint leases ----
     // A snapshot paint holds no engine gate, so Publish() can dispose
@@ -359,6 +546,11 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     public void Dispose()
     {
+        BeginOwnerRetire();
+        // Stop the execution owner first: it must not be mid-batch
+        // against the engine while teardown proceeds, and after this
+        // it accepts no further retired-document work (Report 5 WS1).
+        ExecutionOwner?.Stop();
         bool teardown;
         lock (leaseGate)
         {
@@ -377,6 +569,9 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// deferred until the last gate-free paint lease drains.</summary>
     private void Teardown()
     {
+        ExecutionOwner?.Dispose();
+        ExecutionOwner = null;
+        CompleteOwnerRetire();
         JsEngine?.Dispose();
         JsEngine = null;
         CanvasStore.Dispose();

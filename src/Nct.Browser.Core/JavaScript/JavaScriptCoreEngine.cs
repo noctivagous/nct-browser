@@ -205,10 +205,39 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             lock (engine.gate)
             {
                 if (engine.disposed) return IntPtr.Zero;
-                source = engine.moduleSources.TryGetValue(key, out var s) ? s : null;
+                source = engine.moduleSources.TryGetValue(key, out var s) ? s
+                    : engine.ondemandModuleSources.TryGetValue(key, out var od) ? od
+                    : null;
+                if (source is null && engine.ModuleSourceProvider is { } provider)
+                {
+                    // On-demand fetch (Report 6, WS1): the native
+                    // loader's fetch contract is synchronous - the
+                    // shim resolves or rejects the fetch promise
+                    // inline - so a runtime module request can only
+                    // be served by obtaining the source here, on the
+                    // evaluating thread, inside the gate the
+                    // evaluation already holds. The provider runs the
+                    // checked module transport; any failure returns
+                    // null and the import rejects, the browser
+                    // outcome for a failed module fetch.
+                    ModuleFetchResult? provided = null;
+                    try { provided = provider(key); }
+                    catch { provided = null; }
+                    if (provided is not null)
+                    {
+                        engine.ondemandModuleSources[provided.FinalKey] = provided.Source;
+                        if (!string.Equals(provided.FinalKey, key, StringComparison.Ordinal))
+                        {
+                            engine.ondemandModuleSources[key] = provided.Source;
+                            engine.moduleAliases[key] = provided.FinalKey;
+                        }
+                        source = provided.Source;
+                        TraceModule($"fetch key={key} referrer={referrer} -> on-demand {source.Length} chars (final={provided.FinalKey})");
+                    }
+                }
             }
             TraceModule(source is null
-                ? $"fetch key={key} referrer={referrer} -> MISS (not in the registered graph)"
+                ? $"fetch key={key} referrer={referrer} -> MISS (not in the registered graph, no on-demand source)"
                 : $"fetch key={key} referrer={referrer} -> {source.Length} chars");
             if (source is null) return IntPtr.Zero;
             // The shim frees the returned buffer with the CRT free();
@@ -239,6 +268,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private bool disposed;
     private readonly Dictionary<string, string> moduleSources = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> moduleAliases = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> ondemandModuleSources = new(StringComparer.Ordinal);
     private readonly Dictionary<int, TaskCompletionSource<string?>> moduleCompletions = new();
     private int moduleCompletionSeq;
     private ModuleSettleCallback? settleDelegate;
@@ -413,8 +443,31 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     /// serves for this context: resolved absolute URL → source text.
     /// The view fills it from the checked transport (graph discovery)
     /// before kicking any module entry; a key absent from the map
-    /// fails its fetch, so an undiscovered module (e.g. a dynamic
-    /// import outside the discovered graph) rejects.</summary>
+    /// falls back to ModuleSourceProvider (an on-demand fetch) and
+    /// fails its fetch only when no provider answers.</summary>
+    /// <summary>One module source obtained on demand: the source
+    /// text and the final URL it came from (the transport's
+    /// response URL, after any redirects).</summary>
+    public sealed record ModuleFetchResult(string Source, string FinalKey);
+
+    /// <summary>Host hook for module fetches the registered graph
+    /// cannot answer (scrolling programme, Report 6, WS1). The view
+    /// installs it: it runs the same checked module transport graph
+    /// discovery uses and returns null when the fetch fails
+    /// (transport error, non-2xx status, non-JavaScript MIME, CORS
+    /// refusal, page replaced), which rejects the import. Returned
+    /// sources are cached in a page-lifetime map that graph
+    /// registration never clears, so a module is fetched on demand
+    /// at most once per page and later imports share the one
+    /// module record. The hook runs under the engine gate on the
+    /// evaluating thread - in settled owner mode that is the owner
+    /// thread, so module work is part of the owner's work
+    /// processing; in the settled pumping path it is the pump
+    /// thread. No additional thread executes page code for module
+    /// work, and there is no settlement loop: the loader drives
+    /// the graph itself, one fetch callback per module.</summary>
+    public Func<string, ModuleFetchResult?>? ModuleSourceProvider { get; set; }
+
     public void SetModuleSources(IReadOnlyDictionary<string, string> sources)
     {
         ArgumentNullException.ThrowIfNull(sources);
@@ -487,7 +540,15 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         finally { lock (gate) moduleCompletions.Remove(id); }
     }
 
-    public object? Evaluate(string script)
+    public object? Evaluate(string script) => Evaluate(script, null);
+
+    /// <summary>Evaluate with a source URL: the script's source
+    /// origin becomes that URL, so a dynamic import() the script
+    /// issues resolves against it (Report 6, WS1 - a classic script
+    /// evaluated anonymously gives import() an empty referrer, the
+    /// loader then keeps the raw relative specifier as the module
+    /// key, and no registered source can ever match it).</summary>
+    public object? Evaluate(string script, string? sourceUrl)
     {
         ArgumentNullException.ThrowIfNull(script);
         var waitWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
@@ -496,7 +557,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             ObjectDisposedException.ThrowIf(disposed, this);
             var waited = waitWatch?.ElapsedMilliseconds ?? 0;
             var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
-            var result = EvaluateCore(script, null);
+            var result = EvaluateCore(script, sourceUrl);
             if (WheelTrace.Enabled) WheelTrace.Log($"engine Evaluate wait={waited}ms hold={holdWatch!.ElapsedMilliseconds}ms");
             return result;
         }
@@ -583,6 +644,11 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     public bool TryRunTasks(int maxTasks, out int ran)
     {
         ran = 0;
+        if (OwnerRefusesExecution())
+        {
+            if (WheelTrace.Enabled) WheelTrace.Log("engine TryRunTasks refused: settled owner mode, caller is not the owner");
+            return false;
+        }
         if (!System.Threading.Monitor.TryEnter(gate, 0))
         {
             // Report 4: a skipped pump is itself trace evidence —
@@ -599,6 +665,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             if (disposed) return false;
             var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            RecordTaskRun(ran);
             if (WheelTrace.Enabled) WheelTrace.Log($"engine TryRunTasks wait=0ms hold={holdWatch!.ElapsedMilliseconds}ms ran={ran}");
             return true;
         }
@@ -611,11 +678,152 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         lock (gate)
         {
             if (disposed) return 0;
+            if (OwnerRefusesExecution())
+            {
+                if (WheelTrace.Enabled) WheelTrace.Log("engine RunTasks refused: settled owner mode, caller is not the owner");
+                return 0;
+            }
             var waited = waitWatch?.ElapsedMilliseconds ?? 0;
             var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             var ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            RecordTaskRun(ran);
             if (WheelTrace.Enabled) WheelTrace.Log($"engine RunTasks wait={waited}ms hold={holdWatch!.ElapsedMilliseconds}ms ran={ran}");
             return ran;
+        }
+    }
+
+    // ---- document-execution ownership (scrolling programme,
+    // Report 5, WS1) ----
+    // When the view enables owner mode for a page (NCT_OWNER_PUMP=1),
+    // a per-context JsExecutionOwner thread becomes the ONLY thread
+    // allowed to run the task queue once it has claimed ownership at
+    // the navigation->settled transfer. Before the claim, navigation-
+    // time processing (the pipeline's script stage and module settle
+    // loop) pumps as today — the claim is the transfer point: atomic
+    // under the gate, so there is no overlap and no gap (work queued
+    // before the claim simply waits in the scheduler for the owner).
+    // After the claim, RunTasks/TryRunTasks from any other thread
+    // refuse (return 0/false) instead of executing page callbacks;
+    // host APIs (Evaluate, QueueTask) are unaffected — QueueTask only
+    // posts and signals, Evaluate is a host-initiated synchronous
+    // evaluation serialized by the same gate, as before.
+    private bool ownerMode;
+    private int ownerThreadId;
+    private long tasksRunByOwner;
+    private long tasksRunOffOwner;
+
+    /// <summary>Arms owner mode. Idempotent; called by the owner
+    /// object when it starts, before any claim.</summary>
+    public void EnableOwnerMode() { lock (gate) ownerMode = true; }
+
+    public bool OwnerModeEnabled { get { lock (gate) return ownerMode; } }
+
+    /// <summary>The managed thread id that claimed settled ownership,
+    /// or 0 while unclaimed (navigation-time processing).</summary>
+    public int OwnerThreadId => System.Threading.Volatile.Read(ref ownerThreadId);
+
+    /// <summary>True once the settled owner has claimed.</summary>
+    public bool OwnershipClaimed => ownerMode && OwnerThreadId != 0;
+
+    /// <summary>Claims settled ownership for the calling thread.
+    /// False when disposed or already claimed by another thread.</summary>
+    public bool TryClaimOwnership()
+    {
+        lock (gate)
+        {
+            if (disposed) return false;
+            var me = Environment.CurrentManagedThreadId;
+            if (ownerThreadId == 0) { ownerThreadId = me; return true; }
+            return ownerThreadId == me;
+        }
+    }
+
+    /// <summary>Releases the calling thread's claim, if it holds it.</summary>
+    public void ReleaseOwnership()
+    {
+        lock (gate)
+        {
+            if (ownerThreadId == Environment.CurrentManagedThreadId) ownerThreadId = 0;
+        }
+    }
+
+    private bool OwnerRefusesExecution() =>
+        ownerMode && ownerThreadId != 0 && ownerThreadId != Environment.CurrentManagedThreadId;
+
+    private void RecordTaskRun(int ran)
+    {
+        if (ran <= 0) return;
+        if (ownerThreadId != 0 && ownerThreadId == Environment.CurrentManagedThreadId)
+            System.Threading.Interlocked.Add(ref tasksRunByOwner, ran);
+        else
+            System.Threading.Interlocked.Add(ref tasksRunOffOwner, ran);
+    }
+
+    /// <summary>Tasks executed by the claimed owner thread since the
+    /// claim (diagnostics / acceptance evidence).</summary>
+    public long TasksRunByOwner => System.Threading.Interlocked.Read(ref tasksRunByOwner);
+
+    /// <summary>Tasks executed by any non-owner thread. In settled
+    /// owner mode this must stay at its pre-claim value — the
+    /// exactly-once / exclusive-ownership evidence.</summary>
+    public long TasksRunOffOwner => System.Threading.Interlocked.Read(ref tasksRunOffOwner);
+
+    /// <summary>The owner's wake-up hook: forwarded to the
+    /// scheduler's work-added signal. Set once by the owner object;
+    /// the hook only signals, never runs work.</summary>
+    public Action? WorkAddedHook
+    {
+        get => scheduler.OnWorkAdded;
+        set => scheduler.OnWorkAdded = value;
+    }
+
+    /// <summary>Time until the next queued task or timer is due
+    /// (zero when work is already due, null when the queue is
+    /// empty) — the owner's event-driven wait interval.</summary>
+    public TimeSpan? NextWorkDueIn()
+    {
+        lock (gate) return disposed ? null : scheduler.NextDueIn;
+    }
+
+    /// <summary>Runs due tasks as the claimed owner. Throws when the
+    /// caller is not the owner thread — a programming error, unlike
+    /// the pump paths which refuse quietly.</summary>
+    public int RunTasksOwned(int maxTasks = 32)
+    {
+        lock (gate)
+        {
+            if (disposed) return 0;
+            if (ownerThreadId == 0 || ownerThreadId != Environment.CurrentManagedThreadId)
+                throw new InvalidOperationException("RunTasksOwned called by a thread that does not hold settled ownership.");
+            var ran = scheduler.RunDue(maxTasks, RunMicrotaskCheckpointCore);
+            RecordTaskRun(ran);
+            if (WheelTrace.Enabled) WheelTrace.Log($"engine RunTasksOwned ran={ran} thread={Environment.CurrentManagedThreadId}");
+            return ran;
+        }
+    }
+
+    /// <summary>Runs host work ON the owner thread, under the gate
+    /// (scrolling programme, Report 7, WS2): the execution-owner
+    /// contract's input lane. The document owner drains queued
+    /// document input through this method; each work item performs
+    /// target resolution, listener dispatch and default actions
+    /// against the live document with the same task/checkpoint
+    /// semantics as any owner task - JavaScriptCore drains its
+    /// promise-job queue whenever the JS stack empties, so a
+    /// handler's promise reactions complete before the next item
+    /// runs, exactly as between tasks. Throws when the caller is not
+    /// the claimed owner thread, like RunTasksOwned: input processed
+    /// anywhere else would be the Report 6 defect (page JS executing
+    /// on the UI thread under a gate wait) in a new costume.</summary>
+    public void RunOwnedHostWork(Action work)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        lock (gate)
+        {
+            if (disposed) return;
+            if (ownerThreadId == 0 || ownerThreadId != Environment.CurrentManagedThreadId)
+                throw new InvalidOperationException("RunOwnedHostWork called by a thread that does not hold settled ownership.");
+            work();
         }
     }
 

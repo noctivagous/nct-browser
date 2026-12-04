@@ -330,6 +330,48 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public Uri? CurrentUri => current?.Uri;
     public BrowserDocument? Document => current?.Document;
     public LayoutResult? Layout => current?.Layout;
+
+    /// <summary>One coherent layout-capture generation for headless
+    /// tooling (the layout-compare flags): the current context's
+    /// document, its committed bundle (layout + styles + composed
+    /// transforms as ONE immutable unit, published by a single
+    /// reference swap) and the document version that layout was
+    /// computed from. Null when no page is published or no layout
+    /// has committed yet. The caller brackets its walk with
+    /// Document.Version reads: if the version moves during the
+    /// walk, or differs from the returned layout version, the
+    /// capture is not one generation and must be discarded, never
+    /// compared - reading Document and Layout as separate
+    /// properties can pair a mutating document with a layout from
+    /// a different version (the owner architecture mutates the
+    /// document on its own thread).</summary>
+    public (BrowserDocument Document, PageContext.CommittedState Committed, long LayoutDocumentVersion)? LayoutCaptureSnapshot
+    {
+        get
+        {
+            var context = current;
+            if (context?.Document is not { } document || context.Committed is not { } committed) return null;
+            return (document, committed, context.LaidOutVersion);
+        }
+    }
+    /// <summary>True while resource collection for the current
+    /// page (images, fonts, child frames) is still in flight on
+    /// its background tasks. A capture that must represent a
+    /// settled page (the headless layout compare) polls this:
+    /// arriving resources change layout, so a page with
+    /// collection in flight is not settled however quiet its
+    /// script queue looks.</summary>
+    public bool ResourcesPending
+    {
+        get
+        {
+            var context = current;
+            if (context is null) return false;
+            static bool Pending(Task? task) => task is { IsCompleted: false };
+            return Pending(context.ImagesTask) || Pending(context.FontsTask) || Pending(context.FramesTask);
+        }
+    }
+
     public IReadOnlyDictionary<string, ComputedStyle>? Styles => current?.Styles;
     /// <summary>Diagnostics from the current page's stylesheet collection.</summary>
     public List<string> StyleDiagnostics => current?.StyleDiagnostics ?? EmptyDiagnostics;
@@ -499,6 +541,51 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return fetched;
     }
 
+    /// <summary>The settled dynamic-import driver (scrolling
+    /// programme, Report 6, WS1): serves one module the discovered
+    /// graph did not register, through the same checked CORS-mode
+    /// transport navigation-time discovery uses (FetchModuleAsync).
+    /// The native loader's fetch callback is synchronous, so the
+    /// fetch completes on the evaluating thread - the document
+    /// owner in owner mode, the settled pump otherwise; the async
+    /// transport itself runs on a pool thread, so no continuation
+    /// can demand the evaluating thread back. Any failure
+    /// (transport error, non-2xx status, non-JavaScript MIME, CORS
+    /// refusal, the page replaced mid-fetch) returns null and the
+    /// import rejects - the browser outcome for a failed module
+    /// fetch. The honest cost, recorded: in the non-owner
+    /// configuration the evaluating thread can be the shell's pump
+    /// thread, so a slow module fetch stalls that pump for the
+    /// fetch duration; in owner mode only the page's own event
+    /// loop waits, as it waits for any long task.</summary>
+    private JavaScriptCoreEngine.ModuleFetchResult? FetchModuleSourceOnDemand(PageContext context, string key)
+    {
+        if (context.IsDisposed || !ReferenceEquals(current, context)) return null;
+        if (!Uri.TryCreate(key, UriKind.Absolute, out var target)) return null;
+        FetchedPage fetched;
+        try
+        {
+            fetched = Task.Run(() => FetchModuleAsync(context, target, context.Cancellation.Token)).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.Log("module", $"on-demand fetch failed for {key}: {ex.Message}");
+            return null;
+        }
+        if (fetched.StatusCode is < 200 or > 299)
+        {
+            BrowserDebugLog.Log("module", $"on-demand fetch for {key}: HTTP {fetched.StatusCode}; the import rejects");
+            return null;
+        }
+        if (fetched.ContentType is { } contentType && !IsJavaScriptMime(contentType))
+        {
+            BrowserDebugLog.Log("module", $"on-demand fetch for {key}: MIME '{contentType}' is not JavaScript; the import rejects");
+            return null;
+        }
+        if (context.IsDisposed || !ReferenceEquals(current, context)) return null;
+        return new JavaScriptCoreEngine.ModuleFetchResult(Decode(fetched), fetched.FinalUri.AbsoluteUri);
+    }
+
     private static bool IsJavaScriptMime(string contentType) =>
         contentType.Trim().ToLowerInvariant() is
             "text/javascript" or "application/javascript" or
@@ -553,6 +640,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
             catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            SettleOwnership(context);
             Stage(context, "scripts");
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
@@ -602,6 +690,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
             catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            SettleOwnership(context);
             Stage(context, "scripts");
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
@@ -679,7 +768,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 throw new OperationCanceledException("Navigation was superseded by a newer one.");
             old = current;
             current = context;
-            committedControlPaint.Clear();
+            lock (committedControlPaintGate) committedControlPaint.Clear();
             if (ReferenceEquals(building, context)) building = null;
         }
         BrowserDebugLog.Log("nav", $"published page context gen={context.Generation} uri={context.Uri}");
@@ -1027,14 +1116,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// context of the content box (a frame's viewport is its own
     /// box), then its layout is computed at that size. Called from
     /// Relayout with the parent's fresh layout in place.</summary>
-    private void LayoutChildFrames(PageContext context)
+    private void LayoutChildFrames(PageContext context, LayoutResult parentLayout)
     {
-        if (context.Layout is null) return;
         List<KeyValuePair<string, ChildFrame>> frames;
         lock (context.ResourceGate) frames = context.ChildFrames.ToList();
         foreach (var (nodeId, frame) in frames)
         {
-            var fragment = context.Layout.Fragments.FirstOrDefault(f => f.SourceNodeId == nodeId && f.Text is null);
+            var fragment = parentLayout.Fragments.FirstOrDefault(f => f.SourceNodeId == nodeId && f.Text is null);
             if (fragment is null) { frame.Layout = null; continue; }
             var rect = fragment.ContentBox;
             frame.ContentRect = rect;
@@ -1045,9 +1133,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(frame.Document, sheets, new CssMediaContext(rect.Width, rect.Height));
                 var styles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
                 foreach (var (key, value) in pseudoStyles) styles[key] = value;
-                frame.Styles = styles;
                 var boxes = BoxGeneration.Generate(frame.Document, elementStyles, null, null, pseudoStyles);
-                frame.Layout = DocumentLayout.Layout(boxes, styles, rect.Width, rect.Height, measurer, bidiResolver);
+                var childLayout = DocumentLayout.Layout(boxes, styles, rect.Width, rect.Height, measurer, bidiResolver);
+                // The child's state publishes as a pair (Report 7,
+                // WS1): styles and layout swap together, only once
+                // both have computed.
+                frame.Styles = styles;
+                frame.Layout = childLayout;
             }
             catch (Exception ex)
             {
@@ -1549,11 +1641,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// element's attributes and content.</summary>
     private static ControlState GetOrCreateControlState(PageContext context, BrowserDocument document, BrowserDocument.Node node, ControlKind kind)
     {
-        if (context.Controls.TryGetValue(node.Id, out var state)) return state;
-        state = new ControlState { NodeId = node.Id, Kind = kind };
-        InitializeState(context, state, document, node);
-        context.Controls[node.Id] = state;
-        return state;
+        // The control-state dictionary is layout-owned state
+        // (scrolling programme, Report 7, WS1): it is created here,
+        // only here, and always under the context's LayoutGate -
+        // the discipline whose absence let two concurrent layouts
+        // corrupt it (Dictionary set_Item racing TryGetValue inside
+        // box generation). Callers inside a layout already hold the
+        // gate (Monitor is re-entrant); callers on the form and
+        // dispatch paths take it here, so the dictionary's
+        // structural mutation has one owner discipline on every
+        // path.
+        lock (context.LayoutGate)
+        {
+            if (context.Controls.TryGetValue(node.Id, out var state)) return state;
+            state = new ControlState { NodeId = node.Id, Kind = kind };
+            InitializeState(context, state, document, node);
+            context.Controls[node.Id] = state;
+            return state;
+        }
     }
 
     private static void InitializeState(PageContext context, ControlState state, BrowserDocument document, BrowserDocument.Node node)
@@ -1704,6 +1809,72 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return true;
     }
 
+    private long filePickerRequests;
+    private long filePickerResultsProcessed;
+    private long filePickerResultsDiscarded;
+
+    /// <summary>File-picker intents recorded on the owner thread
+    /// (Gate C diagnostics).</summary>
+    public long FilePickerRequests => System.Threading.Interlocked.Read(ref filePickerRequests);
+
+    /// <summary>Picker results delivered back and applied on the
+    /// owner thread (Gate C diagnostics).</summary>
+    public long FilePickerResultsProcessed => System.Threading.Interlocked.Read(ref filePickerResultsProcessed);
+
+    /// <summary>Picker results discarded because their document
+    /// retired before delivery (Gate C diagnostics).</summary>
+    public long FilePickerResultsDiscarded => System.Threading.Interlocked.Read(ref filePickerResultsDiscarded);
+
+    /// <summary>The thread that applied the most recent picker
+    /// result - the acceptance evidence that the result's input /
+    /// change events ran on the owner thread, not the UI thread.</summary>
+    public int LastFilePickerResultThreadId { get; private set; }
+
+    /// <summary>A queued (owner-thread) click focused a file
+    /// control: the picker intent, recorded on the owner thread.
+    /// The argument is the control's node id. The shell marshals
+    /// this to the UI thread and shows the native picker there;
+    /// the owner does not wait for it.</summary>
+    public event Action<string>? FilePickerRequested;
+
+    /// <summary>Delivers a native picker's result (Gate C,
+    /// Report 9). In owner-input mode the caller (the shell, on
+    /// the UI thread, after the picker closes) does NOT touch the
+    /// control or fire its events itself: the result is posted to
+    /// the document's owner as host work and applied there by
+    /// SetControlFile, so the input/change dispatch runs on the
+    /// owner thread under the engine gate, in click -> input ->
+    /// change order. The post never waits, so there is no circular
+    /// wait in either direction (owner -> UI is the non-blocking
+    /// FilePickerRequested event; UI -> owner is this post). A
+    /// result whose document retired in the meantime is discarded
+    /// by identity. Outside owner-input mode this is exactly
+    /// SetControlFile, synchronously - the pre-Gate-C behaviour.</summary>
+    public bool SetControlFileFromPicker(string nodeId, string fileName, byte[]? contents = null, string? contentType = null)
+    {
+        var context = current;
+        if (OwnerInputEnabled && OwnerPumpEnabled && context is not null
+            && context.ExecutionOwner is { HasClaimed: true } owner
+            && context.JsEngine is { } deliveryEngine && deliveryEngine.OwnerThreadId != Environment.CurrentManagedThreadId)
+        {
+            owner.PostHostWork(() =>
+            {
+                if (context.IsDisposed || !ReferenceEquals(current, context))
+                {
+                    System.Threading.Interlocked.Increment(ref filePickerResultsDiscarded);
+                    BrowserDebugLog.Log("input", $"file-picker result discarded (retired document) node={nodeId} gen={context.Generation} thread={Environment.CurrentManagedThreadId}");
+                    return;
+                }
+                LastFilePickerResultThreadId = Environment.CurrentManagedThreadId;
+                if (SetControlFile(nodeId, fileName, contents, contentType))
+                    System.Threading.Interlocked.Increment(ref filePickerResultsProcessed);
+                BrowserDebugLog.Log("input", $"file-picker result applied node={nodeId} name={fileName} thread={Environment.CurrentManagedThreadId}");
+            });
+            return true;
+        }
+        return SetControlFile(nodeId, fileName, contents, contentType);
+    }
+
     /// <summary>Text mirrored from the shell's native edit host (the
     /// platform IME surface): the value, caret and anchor take the
     /// host's text and caret, and an input event fires. The host
@@ -1727,9 +1898,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Document is not { } document) return [];
-        RefreshDisabledStates(context, document);
+        // Refresh + enumeration under the layout gate, over a
+        // snapshot (Report 7, WS1): the control-state dictionary is
+        // layout-owned, and this host-sync read must not enumerate
+        // it while a layout is mutating it.
+        List<ControlState> states;
+        lock (context.LayoutGate)
+        {
+            RefreshDisabledStates(context, document);
+            states = [.. context.Controls.Values];
+        }
         var result = new List<ControlInfo>();
-        foreach (var state in context.Controls.Values)
+        foreach (var state in states)
         {
             var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == state.NodeId);
             var box = context.Layout?.Fragments.FirstOrDefault(f => f.SourceNodeId == state.NodeId)?.BorderBox;
@@ -2538,7 +2718,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         // Executes one fetched/inline source. Returns false when the
         // run must stop (the page's context was disposed mid-flight).
-        bool ExecuteSource(int idx, string source, string label = "inline")
+        bool ExecuteSource(int idx, string source, string label = "inline", string? sourceUrl = null)
         {
             var scriptTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
             if (string.IsNullOrWhiteSpace(source)) { context.Trace.End(scriptTrace, TraceState.Skipped, "Empty script"); return true; }
@@ -2546,7 +2726,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var evalWatch = System.Diagnostics.Stopwatch.StartNew();
             if (Environment.GetEnvironmentVariable("NCT_SPIN_TRACE") == "1")
                 BrowserDebugLog.Log("spin", $"script {idx} ({label}) evaluate start");
-            try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
+            try { engine.Evaluate(source, sourceUrl); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
             catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
             catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {idx}: the page's script context was disposed (page replaced)"); return false; }
         }
@@ -2561,7 +2741,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // itself — cycles, live bindings, top-level await and
         // import.meta are the engine's real semantics. A module the
         // discovery did not reach (a runtime dynamic import outside
-        // the graph) fails its fetch in the engine and rejects.
+        // the graph) is fetched on demand through the same checked
+        // transport (the engine's ModuleSourceProvider, Report 6
+        // WS1) and rejects only when that fetch fails.
         //
         // Module identity is the FINAL response URL (the HTML rule:
         // a module script's base URL is its response URL): sources
@@ -2732,7 +2914,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var (idx, src, source, error) = await t;
                     if (!ReferenceEquals(current, context)) { diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded"); return false; }
                     if (error is not null) { diagnostics.Add($"script {idx}: fetch failed ({src}): {error}"); continue; }
-                    if (!ExecuteSource(idx, source!, src)) return false;
+                    if (!ExecuteSource(idx, source!, src, context.Uri is null ? null : new Uri(context.Uri, src).AbsoluteUri)) return false;
                 }
             }
             return true;
@@ -2745,6 +2927,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         async Task<bool> FetchAndExecuteInOrder(BrowserDocument.Node script, int idx)
         {
             string source;
+            string? sourceUrl = context.Uri?.AbsoluteUri;
             if (script.GetAttribute("src") is { Length: > 0 } src)
             {
                 if (context.Uri is null) { diagnostics.Add($"script {idx}: src not fetched (no base URI): {src}"); return true; }
@@ -2753,6 +2936,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 try
                 {
                     var target = new Uri(context.Uri, src);
+                    sourceUrl = target.AbsoluteUri;
                     var fetchTask = FetchCheckedForContextAsync(context, target, cancellationToken);
                     while (!fetchTask.IsCompleted && pendingAsync.Count > 0)
                     {
@@ -2771,7 +2955,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
             }
             else source = TextOf(script);
-            return ExecuteSource(idx, source, script.GetAttribute("src") ?? "inline");
+            return ExecuteSource(idx, source, script.GetAttribute("src") ?? "inline", sourceUrl);
         }
 
         int index = 0;
@@ -2854,6 +3038,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context is null) return 0;
+        // Owner mode (Report 5, WS1): the pump posts/signals, never
+        // executes. The owner thread runs the queue; this call only
+        // wakes it and does the view-level image-discovery tail.
+        if (OwnerPumpEnabled && context.ExecutionOwner is { } owner)
+        {
+            owner.Signal();
+            if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } ownerDoc && ownerDoc.Version != context.ImageDiscoveryVersion)
+                StartImageCollection(context, context.Uri, postScript: true);
+            return 0;
+        }
         var pumpWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         var count = context.JsEngine?.RunTasks(maxTasks) ?? 0;
         if (pumpWatch is not null) WheelTrace.Log($"pump ran {count} task(s) in {pumpWatch.ElapsedMilliseconds}ms");
@@ -2872,6 +3066,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context is null) return 0;
+        if (OwnerPumpEnabled && context.ExecutionOwner is { } ownerSignal)
+        {
+            ownerSignal.Signal();
+            return 0;
+        }
         if (context.JsEngine is not { } engine) return 0;
         if (!engine.TryRunTasks(maxTasks, out var count))
         {
@@ -2895,7 +3094,43 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.JsEngine is null)
         {
             context.JsEngine = new JavaScriptCoreEngine();
+            // Settled dynamic-import driver (Report 6, WS1): module
+            // fetches the navigation-time graph cannot answer are
+            // served on demand through the same checked transport,
+            // on the evaluating thread (the document owner, in
+            // owner mode; the settled pump otherwise).
+            context.JsEngine.ModuleSourceProvider = key => FetchModuleSourceOnDemand(context, key);
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
+        }
+        // Owner prototype (Report 5, WS1): the owner starts with the
+        // engine, in its pre-transfer phase — navigation-time
+        // processing still executes; the claim happens at
+        // SettleOwnership, after the script stage completes.
+        // (Report 8, WS2: the state machine replaces the old
+        // ReferenceEquals(current, context) + null-check guard. The
+        // context claims the single creation slot atomically, so
+        // navigation-time creation, late creation after the settle,
+        // recreation after disposal, and a navigation racing the
+        // creation all funnel through here with no duplicate owner
+        // and no synchronous wait: creation is a thread start, the
+        // claim itself happens on the owner thread.)
+        if (OwnerPumpEnabled && !context.IsDisposed && context.TryBeginOwnerCreation())
+        {
+            try
+            {
+                var newOwner = new JsExecutionOwner(context.JsEngine, () => context.IsDisposed, context.OnOwnerClaimed);
+                context.ExecutionOwner = newOwner;
+                newOwner.Start();
+                // Transfer replay: if this context's pipeline already
+                // settled before the owner existed, the recorded
+                // settle replays now and the owner will claim.
+                if (context.OnOwnerCreated())
+                {
+                    newOwner.TransferToSettled();
+                    BrowserDebugLog.Log("owner", $"ownership transfer replayed to late-created owner (gen={context.Generation})");
+                }
+            }
+            catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
         context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this), new PageFontBridge(context));
         return context.JsEngine;
@@ -3745,12 +3980,33 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
     {
-        // Layout reads the live document and styles; scripts mutate
-        // both under the engine gate. Take the same gate so a layout
-        // never enumerates a collection mid-mutation (observed live
-        // on slashdot.org: a paint-time relayout racing the script
-        // stage corrupted a child list and latched the surface).
-        if (current?.JsEngine?.SyncRoot is { } sync)
+        // Layout ownership (scrolling programme, Report 7, WS1).
+        // Two serializers, two distinct jobs, always taken in this
+        // order:
+        //   1. The engine gate, when the context has an engine:
+        //      layout reads the live document and styles; scripts
+        //      mutate both under this gate, so a layout holds it to
+        //      never enumerate a collection mid-mutation (observed
+        //      live on slashdot.org: a paint-time relayout racing
+        //      the script stage corrupted a child list and latched
+        //      the surface).
+        //   2. The context's own LayoutGate: the per-context layout
+        //      serializer. It exists from the context's
+        //      construction - crucially, also in the window between
+        //      publication and engine creation, and for scriptless
+        //      pages, where serializer 1 does not exist at all.
+        //      Before Report 7 that window is where two layouts of
+        //      one page interleaved and corrupted the control-state
+        //      dictionary (the Report 6 lifecycle defect).
+        // The context is captured ONCE: the layout below is of this
+        // context, under this context's gates, whatever navigation
+        // does meanwhile. Before Report 7 the gate was resolved from
+        // the view's mutable current at entry and the context
+        // re-resolved inside the operation, so a caller could lay
+        // out one page while holding another page's gate - or none.
+        var context = current;
+        if (context is null) return null;
+        if (context.JsEngine?.SyncRoot is { } sync)
         {
             if (WheelTrace.Enabled)
             {
@@ -3758,19 +4014,37 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 lock (sync)
                 {
                     var waited = waitWatch.ElapsedMilliseconds;
-                    var result = RelayoutCore(viewportWidth, viewportHeight);
+                    var result = RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: true);
                     WheelTrace.Log($"relayout gateWait={waited}ms total={waitWatch.ElapsedMilliseconds}ms");
                     return result;
                 }
             }
-            lock (sync) return RelayoutCore(viewportWidth, viewportHeight);
+            lock (sync) return RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: true);
         }
-        return RelayoutCore(viewportWidth, viewportHeight);
+        return RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: false);
     }
 
-    private LayoutResult? RelayoutCore(double viewportWidth, double viewportHeight = 768, bool ungated = false)
+    /// <summary>Runs the layout operation under the context's
+    /// LayoutGate. The single funnel every blocking layout path uses
+    /// (Relayout above; the paint path's TryPaintRelayout performs
+    /// the same discipline with TryEnter semantics instead).</summary>
+    private LayoutResult? RelayoutLocked(PageContext context, double viewportWidth, double viewportHeight, bool engineGateHeld)
     {
-        var context = current;
+        lock (context.LayoutGate) return RelayoutCore(context, viewportWidth, viewportHeight, ungated: !engineGateHeld);
+    }
+
+    /// <summary>The layout operation itself. The caller holds the
+    /// context's LayoutGate (and the engine gate too, when the
+    /// context has an engine and the caller took it) - see Relayout,
+    /// RelayoutLocked and TryPaintRelayout, the only callers.
+    /// Everything is computed into locals and published at one point
+    /// near the end; a failure anywhere before that point publishes
+    /// nothing. `ungated` records that the caller does NOT hold the
+    /// engine gate, so the tail notification must use the
+    /// non-blocking post (a caller holding no engine gate must never
+    /// block on one while holding the LayoutGate).</summary>
+    private LayoutResult? RelayoutCore(PageContext context, double viewportWidth, double viewportHeight = 768, bool ungated = false)
+    {
         var rcWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         WheelTrace.Log($"relayoutcore enter gen={context?.Generation} width={viewportWidth:F0}");
         if (context?.Document is not { } document) return null;
@@ -3808,16 +4082,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         sheets.AddRange(context.AuthorSheets);
         var layoutTrace = context.Trace.Start("Layout", context.TraceRoot);
         var layoutWatch = System.Diagnostics.Stopwatch.StartNew();
+        context.NoteLayoutEntered();
+        RelayoutEnteredHook?.Invoke(context.Generation);
         try
         {
         var cascadeTrace = context.Trace.Start("Resolve styles", layoutTrace);
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
         context.Trace.End(cascadeTrace);
         var cascadeMs = layoutWatch.ElapsedMilliseconds;
-        context.LaidOutInteraction = interaction;
         // Layout and painting resolve styles by source id; pseudo boxes
         // carry their pseudo key (origin id + "::before"/"::after") as
-        // their source id, so one merged dictionary serves both.
+        // their source id, so one merged dictionary serves both. The
+        // merged styles stay LOCAL until the publication point below
+        // (Report 7, WS1): nothing on the context is written while
+        // the operation is still computing.
         var styles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
         foreach (var (key, value) in pseudoStyles) styles[key] = value;
         // CSS animations and transitions apply as an overlay on the
@@ -3832,7 +4110,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             styles[nodeId] = new ComputedStyle(merged);
         }
         if (context.Animations.HasRunning) context.AnimationRevision++;
-        context.Styles = styles;
         // Shadow DOM (slice 109): each shadow root cascades its own
         // <style> children (direct children only) over its subtree,
         // seeded with the host's computed style for inheritance, and
@@ -3854,23 +4131,41 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var shadowStyles = Cascade.ComputeShadowSubtree(document, shadowSheets,
                 new CssMediaContext(viewportWidth, viewportHeight), shadowRoot, hostStyle, interaction: interaction);
             foreach (var (id, shadowStyle) in shadowStyles) { styles[id] = shadowStyle; boxStyles[id] = shadowStyle; }
-            context.Styles = styles;
         }
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);
         var boxes = BoxGeneration.Generate(document, boxStyles, this, this, pseudoStyles);
         context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
         var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
-        context.Layout = DocumentLayout.Layout(boxes, context.Styles, viewportWidth, viewportHeight, measurer, bidiResolver);
-        context.Trace.End(geometryTrace, detail: $"{context.Layout.Fragments.Count} fragments; {context.Layout.Diagnostics.Count} diagnostics");
+        var layout = DocumentLayout.Layout(boxes, styles, viewportWidth, viewportHeight, measurer, bidiResolver);
+        context.Trace.End(geometryTrace, detail: $"{layout.Fragments.Count} fragments; {layout.Diagnostics.Count} diagnostics");
         var geometryMs = layoutWatch.ElapsedMilliseconds - cascadeMs - boxesMs;
         if (layoutWatch.ElapsedMilliseconds >= 100)
         {
             var ct = Cascade.LastTimings;
-            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={context.Layout.Fragments.Count}");
+            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={layout.Fragments.Count}");
         }
-        LayoutChildFrames(context);
+        var childFramesWatch = LayoutProfile.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+        LayoutChildFrames(context, layout);
+        var childFramesMs = childFramesWatch?.ElapsedMilliseconds;
         context.Trace.End(layoutTrace);
+        // ---- Publication (scrolling programme, Report 7, WS1) ----
+        // Everything above computed into locals; nothing on the
+        // context has been written yet. The new state becomes
+        // visible exactly here, in one block, under the layout
+        // gate: styles, layout, the revision record and the
+        // interaction snapshot swap together, and the committed
+        // bundle - built whole from the same locals below -
+        // replaces the previous generation. A failure anywhere
+        // above publishes NOTHING: the previous layout and
+        // committed bundle remain the page's state, and the stale
+        // revision record makes the next caller retry the layout.
+        // (Before Report 7, Styles was assigned before geometry and
+        // Layout before the committed capture, so a failure - or a
+        // racing second layout - left a torn mixture published.)
+        RelayoutPublishingHook?.Invoke(context.Generation);
+        context.Styles = styles;
+        context.Layout = layout;
         context.LaidOutVersion = laidVersion;
         context.LaidOutStyleRevision = laidStyleRevision;
         context.LaidOutImageRevision = laidImageRevision;
@@ -3878,31 +4173,69 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.LaidOutAnimationRevision = context.AnimationRevision;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;
-        // Committed paint state for gate-free snapshot paints: capture
-        // the derivations the painter otherwise walks the live document
-        // for, now, while the gate is held (Report 2 prototype).
+        context.LaidOutInteraction = interaction;
+        // Committed paint state for gate-free snapshot paints: the
+        // derivations the painter otherwise walks the live document
+        // for (Report 2 prototype), built from the same locals and
+        // published as one bundle with the rest of the state above.
+        var committedWatch = LayoutProfile.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         if (ReferenceEquals(current, context))
         {
-            context.CommittedLayout = context.Layout;
-            context.CommittedStyles = context.Styles;
             var composeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             var composeAlloc0 = PaintTrace.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
-            context.CommittedTransforms = CssTransform.ComposeMap(document, context.Styles!, context.Layout);
+            var committedTransforms = CssTransform.ComposeMap(document, styles, layout);
             if (composeWatch is not null)
-                BrowserDebugLog.Log("painttrace", $"compose-at-layout gen={context.Generation} ms={composeWatch.ElapsedMilliseconds} entries={context.CommittedTransforms?.Count ?? 0} allocBytes={GC.GetAllocatedBytesForCurrentThread() - composeAlloc0} fragments={context.Layout.Fragments.Count}");
-            context.CommittedBackground = PageBackgroundFor(context);
+                BrowserDebugLog.Log("painttrace", $"compose-at-layout gen={context.Generation} ms={composeWatch.ElapsedMilliseconds} entries={committedTransforms?.Count ?? 0} allocBytes={GC.GetAllocatedBytesForCurrentThread() - composeAlloc0} fragments={layout.Fragments.Count}");
+            var committedBackground = PageBackgroundFor(context, styles);
             // Legend gaps are consumed ONLY by gate-free snapshot
             // paints; computing them on the production path pays a
             // whole-document derivation per layout for data nothing
             // reads (Report 3). The transform map, by contrast, is
             // consumed by production paints and stays unconditional.
-            context.CommittedLegendGaps = SnapshotPaintEnabled
-                ? FragmentPainter.ComputeLegendGaps(context.Layout, document)
+            var committedLegendGaps = SnapshotPaintEnabled
+                ? FragmentPainter.ComputeLegendGaps(layout, document)
                 : null;
+            // Band index (Report 5, WS2): built with the committed
+            // capture, gated to where traversal costs more than the
+            // index (below the threshold the O(N) walk is already
+            // cheap) and to the prototype flag. Construction is one
+            // O(N) pass; its measured cost is logged per layout.
+            FragmentBandIndex? committedIndex = null;
+            if (FragmentIndexEnabled && layout.Fragments.Count >= FragmentIndexMinFragments)
+            {
+                var indexWatch = System.Diagnostics.Stopwatch.StartNew();
+                committedIndex = FragmentBandIndex.Build(layout, styles, committedTransforms, ShadowNodesFor(context, layout));
+                indexWatch.Stop();
+                BrowserDebugLog.Log("painttrace", $"band-index gen={context.Generation} buildMs={indexWatch.ElapsedMilliseconds} fragments={layout.Fragments.Count} entries={committedIndex.IndexedEntries} always={committedIndex.AlwaysCount} bands={committedIndex.BandCount}");
+            }
+            // Visual-effects plan (Tier-3 slice E, Checks section
+            // 121), generation-bound like the band index: built
+            // from the same locals and published in the same
+            // bundle, so a gate-free snapshot paint renders the
+            // committed generation's filters, clips and masks
+            // instead of skipping them (the Tier-3 branch's
+            // recorded divergence, closed by this reconciliation).
+            var committedEffects = CssVisualEffects.UsesEffects(styles)
+                ? CssVisualEffects.BuildPlan(document, styles, layout, committedTransforms)
+                : null;
+            context.Committed = new PageContext.CommittedState(layout, styles, committedTransforms, committedBackground, committedLegendGaps, committedIndex, committedEffects);
+        }
+        if (LayoutProfile.Enabled)
+        {
+            // Relayout decomposition (Report 7, WS4): the engine's
+            // per-Layout reports (the parent's first, then any child
+            // frames'), plus this operation's own tail segments. The
+            // cascade/boxes/geometry split is the phase-timings line
+            // above; publication itself is the assignment block -
+            // measured as part of neither, and negligible by
+            // construction (a handful of reference writes).
+            foreach (var profileReport in LayoutProfile.DrainReports())
+                BrowserDebugLog.Log("layout", profileReport);
+            BrowserDebugLog.Log("layout", $"profile segments gen={context.Generation}: childFramesMs={childFramesMs} committedPrepMs={committedWatch?.ElapsedMilliseconds}");
         }
         LastViewportWidth = viewportWidth;
         LastViewportHeight = viewportHeight;
-        BrowserDebugLog.Log("layout", $"viewport {viewportWidth}x{viewportHeight} gen={context.Generation} docVersion={document.Version} fragments={context.Layout.Fragments.Count} contentHeight={context.Layout.ContentHeight:F1}");
+        BrowserDebugLog.Log("layout", $"viewport {viewportWidth}x{viewportHeight} gen={context.Generation} docVersion={document.Version} fragments={layout.Fragments.Count} contentHeight={layout.ContentHeight:F1}");
         // The tail notification posts through the engine's gated
         // QueueTask: a layout that ran gate-free (snapshot path) must
         // not block on it while a script holds the gate — the
@@ -3911,9 +4244,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (ungated) QueueLayoutNotificationUngated();
         else QueueLayoutNotification();
         foreach (var diagnostic in boxes.Diagnostics) BrowserDebugLog.Log("layout", $"box: {diagnostic}");
-        foreach (var diagnostic in context.Layout.Diagnostics) BrowserDebugLog.Log("layout", diagnostic);
+        foreach (var diagnostic in layout.Diagnostics) BrowserDebugLog.Log("layout", diagnostic);
         WheelTrace.Log($"relayoutcore full exit gen={context.Generation} ms={rcWatch?.ElapsedMilliseconds}");
-        return context.Layout;
+        return layout;
         }
         catch (Exception ex)
         {
@@ -3922,6 +4255,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Trace.End(layoutTrace, TraceState.Failed, ex.Message);
             throw;
         }
+        finally { context.NoteLayoutExited(); }
     }
 
     /// <summary>Dispatches a click at a layout point: hit-tests the published
@@ -4364,7 +4698,73 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public bool DispatchClick(double x, double y)
     {
         var context = current;
-        if (context?.Layout is not { } layout || context.Document is not { } document) return false;
+        if (context is null) return false;
+        if (OwnerInputEnabled && OwnerPumpEnabled
+            && context.ExecutionOwner is { HasClaimed: true } owner
+            && context.JsEngine is { } queueEngine && queueEngine.OwnerThreadId != Environment.CurrentManagedThreadId)
+        {
+            // Queue, never wait (Report 7, WS2). The return value
+            // cannot carry the handler's preventDefault verdict - it
+            // has not run yet - so queued mode returns false and the
+            // shell reads DispatchClickWasQueued and waits for the
+            // events instead of deciding anything synchronously.
+            DispatchClickWasQueued = true;
+            var queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            owner.PostHostWork(() => ProcessQueuedClick(context, x, y, queuedAt));
+            BrowserDebugLog.Log("input", $"click queued for owner processing gen={context.Generation} at=({x:F0},{y:F0}) thread={Environment.CurrentManagedThreadId}");
+            return false;
+        }
+        DispatchClickWasQueued = false;
+        return DispatchClickCore(context, x, y);
+    }
+
+    /// <summary>Processes one queued click on the document's owner
+    /// thread, under the engine gate (the owner's RunOwnedHostWork).
+    /// Retired-document input is discarded by identity: the context
+    /// captured at queue time must still be the view's live one.</summary>
+    private void ProcessQueuedClick(PageContext context, double x, double y, long queuedAt)
+    {
+        if (context.IsDisposed || !ReferenceEquals(current, context))
+        {
+            System.Threading.Interlocked.Increment(ref queuedInputsDiscarded);
+            BrowserDebugLog.Log("input", $"queued click discarded (retired document) gen={context.Generation} thread={Environment.CurrentManagedThreadId}");
+            return;
+        }
+        LastQueuedInputThreadId = Environment.CurrentManagedThreadId;
+        var prevented = DispatchClickCore(context, x, y);
+        BrowserDebugLog.Log("input", $"queued click processed gen={context.Generation} prevented={prevented} queueWaitMs={System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt).TotalMilliseconds:F1} thread={Environment.CurrentManagedThreadId}");
+        // The link default action is decided HERE, after the page's
+        // handlers ran - the ordering the synchronous path gets for
+        // free, reconstructed for the queued path. The events fire
+        // BEFORE the processed counter moves, so an observer waiting
+        // on the counter sees the click's full outcome, never a
+        // half-published one.
+        if (!prevented && HitTestLink(context, x, y) is { } link)
+            LinkNavigationRequested?.Invoke(link);
+        // File activation (Gate C, Report 9): a queued click that
+        // focused a file control records the picker INTENT here, on
+        // the owner thread, and returns - the owner never shows and
+        // never waits for the native picker. The shell marshals the
+        // intent to the UI thread (FilePickerRequested), shows the
+        // picker there, and posts the result back as host work
+        // (SetControlFileFromPicker). Raised before the processed
+        // event, like the link event above, so an observer waiting
+        // on that event sees the intent already recorded.
+        if (!prevented && context.FocusedControlId is { } pickerNodeId
+            && context.Controls.TryGetValue(pickerNodeId, out var pickerState)
+            && pickerState.Kind == ControlKind.File)
+        {
+            System.Threading.Interlocked.Increment(ref filePickerRequests);
+            BrowserDebugLog.Log("input", $"queued click recorded file-picker intent node={pickerNodeId} gen={context.Generation} thread={Environment.CurrentManagedThreadId}");
+            FilePickerRequested?.Invoke(pickerNodeId);
+        }
+        QueuedInputProcessed?.Invoke();
+        System.Threading.Interlocked.Increment(ref queuedInputsProcessed);
+    }
+
+    private bool DispatchClickCore(PageContext context, double x, double y)
+    {
+        if (context.Layout is not { } layout || context.Document is not { } document) return false;
         if (context.Popup is { } openPopup) return PopupClick(context, openPopup, x, y);
         var fragment = HitFragment(layout, x, y);
         if (fragment?.SourceNodeId is not { } nodeId) return false;
@@ -4531,9 +4931,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// when html has none), white when the page sets neither.</summary>
     public SKColor PageBackground() => PageBackgroundFor(current);
 
-    private SKColor PageBackgroundFor(PageContext? context)
+    private SKColor PageBackgroundFor(PageContext? context) => PageBackgroundFor(context, context?.Styles);
+
+    private SKColor PageBackgroundFor(PageContext? context, IReadOnlyDictionary<string, ComputedStyle>? styles)
     {
-        if (context?.Document is not { } document || context.Styles is not { } styles) return SKColors.White;
+        if (context?.Document is not { } document || styles is null) return SKColors.White;
         var root = document.DocumentNode.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
         if (root is not null && ColorOf(root) is { } rootColor) return rootColor;
         var body = document.Descendants(document.DocumentNode)
@@ -4574,12 +4976,122 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// gate-free instead of blocking the caller. Enabled by
     /// NCT_SNAPSHOT_PAINT=1. Public so the Checks harness can toggle
     /// it in-process.</summary>
-    public static bool SnapshotPaintEnabled = Environment.GetEnvironmentVariable("NCT_SNAPSHOT_PAINT") == "1";
+    public static bool SnapshotPaintEnabled = Environment.GetEnvironmentVariable("NCT_SNAPSHOT_PAINT") != "0";
+
+    /// <summary>Document-execution owner prototype (scrolling
+    /// programme, Report 5, WS1): when enabled, a per-context owner
+    /// thread executes the settled page's task queue and the shell's
+    /// pump only signals it. Enabled by NCT_OWNER_PUMP=1. Public so
+    /// the Checks harness can toggle it in-process.</summary>
+    public static bool OwnerPumpEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_PUMP") != "0";
+
+    /// <summary>Owner-queue input dispatch (scrolling programme,
+    /// Report 7, WS2 prototype; NCT_OWNER_INPUT=1, effective only
+    /// together with the owner pump and a claimed owner): pointer
+    /// input is ENQUEUED to the document's execution owner instead
+    /// of being dispatched synchronously by the UI thread. The UI
+    /// thread posts the input (target coordinates and the document's
+    /// identity - its context) and returns immediately: it never
+    /// waits for the engine gate and never executes page JS. The
+    /// owner thread processes the item - target resolution, control
+    /// activation, listener dispatch, default actions - under the
+    /// engine gate with task/checkpoint semantics, and the outcomes
+    /// the shell acts on (link navigation, focus follow-up) are
+    /// raised as events for the shell to marshal back to the UI
+    /// thread. Input whose document retired before processing is
+    /// discarded by identity check, on the owner thread. This is the
+    /// correction for the Report 6 measurement: a click during an
+    /// 8 s page callback took 14,907 ms end-to-end because the UI
+    /// thread waited ~6.5 s for the gate and then ran the handler
+    /// itself for its own 8 s.</summary>
+    public static bool OwnerInputEnabled = Environment.GetEnvironmentVariable("NCT_OWNER_INPUT") != "0";
+
+    private long queuedInputsProcessed;
+    private long queuedInputsDiscarded;
+
+    /// <summary>Queued clicks the owner processed (Report 7, WS2
+    /// diagnostics).</summary>
+    public long QueuedInputsProcessed => System.Threading.Interlocked.Read(ref queuedInputsProcessed);
+
+    /// <summary>Queued clicks discarded because their document had
+    /// retired before the owner reached them.</summary>
+    public long QueuedInputsDiscarded => System.Threading.Interlocked.Read(ref queuedInputsDiscarded);
+
+    /// <summary>The thread that processed the most recent queued
+    /// click - the acceptance evidence that page callbacks run on
+    /// the owner thread, not the UI thread.</summary>
+    public int LastQueuedInputThreadId { get; private set; }
+
+    /// <summary>True when the most recent DispatchClick call queued
+    /// instead of dispatching. Read by the shell immediately after
+    /// the call, on the calling (UI) thread - the only thread that
+    /// calls DispatchClick in queued mode (the debug endpoint
+    /// marshals onto it), so the flag needs no synchronization of
+    /// its own in this prototype.</summary>
+    public bool DispatchClickWasQueued { get; private set; }
+
+    /// <summary>A queued click's link default action, decided on the
+    /// owner thread AFTER the page's handlers ran (so a prevented
+    /// click raises nothing). The argument is the absolute target
+    /// URI. Raised on the owner thread; the shell marshals.</summary>
+    public event Action<string>? LinkNavigationRequested;
+
+    /// <summary>A queued click finished processing on the owner
+    /// thread (focus and control state are settled). Raised on the
+    /// owner thread; the shell marshals its focus follow-up.</summary>
+    public event Action? QueuedInputProcessed;
+
+    /// <summary>Spatial fragment index (scrolling programme,
+    /// Report 5, WS2; DEFAULT-ON activation Report 8, WS1): each
+    /// committed layout of at least FragmentIndexMinFragments
+    /// fragments gets a band index that paints pre-filter through.
+    /// Enabled by default; NCT_FRAG_INDEX=0 is the diagnostic /
+    /// rollback opt-out and NCT_FRAG_INDEX=1 an explicit on. Public
+    /// so the Checks harness can toggle it in-process.</summary>
+    public static bool FragmentIndexEnabled = Environment.GetEnvironmentVariable("NCT_FRAG_INDEX") != "0";
+
+    /// <summary>Test seams for the layout-ownership regression
+    /// (scrolling programme, Report 7, WS1): invoked inside every full
+    /// layout - at entry, after the cache check, and at the
+    /// publication point, just before the new state is published.
+    /// Null in production; the Checks harness installs them to force
+    /// the exact interleavings the Report 6 lifecycle run hit by
+    /// chance, deterministically.</summary>
+    public static Action<int>? RelayoutEnteredHook;
+    public static Action<int>? RelayoutPublishingHook;
+
+    /// <summary>The current page context (diagnostics/tests: the
+    /// layout-ownership counters and the committed-state bundle).</summary>
+    public PageContext? CurrentContext => current;
+
+    /// <summary>Below this fragment count the traversal is already
+    /// cheap and the index does not pay for its construction.</summary>
+    public const int FragmentIndexMinFragments = 1000;
+
+    /// <summary>The navigation -&gt; settled ownership transfer: called
+    /// by the pipeline when a navigation's script stage completes.
+    /// No-op when owner mode is off or the page never created an
+    /// engine (a scriptless page has no task queue to own).</summary>
+    private void SettleOwnership(PageContext context)
+    {
+        if (!OwnerPumpEnabled) return;
+        // Record FIRST, on the context, unconditionally: a settle
+        // for a context whose owner does not exist yet is NOT
+        // complete - it is PendingTransfer, and the transfer replays
+        // when the owner is created (Report 8, WS2). When an owner
+        // does exist the transfer is delivered as before (and the
+        // owner's own transition is idempotent).
+        var hadOwner = context.RecordSettleOwnership();
+        if (context.ExecutionOwner is { } owner) owner.TransferToSettled();
+        else if (!hadOwner)
+            BrowserDebugLog.Log("owner", $"settle recorded as PendingTransfer: no owner yet (gen={context.Generation})");
+    }
 
     /// <summary>Control paint info captured during gated paints of the
     /// current context's committed layout; snapshot paints read it
     /// instead of walking the live document. Cleared on publish.</summary>
     private readonly Dictionary<string, ControlPaintInfo> committedControlPaint = new();
+    private readonly object committedControlPaintGate = new();
 
     private sealed record SnapshotPaintState(
         PageContext Context,
@@ -4640,23 +5152,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private void PaintSnapshot(SKCanvas canvas, double viewportWidth, SKRect? visibleRect)
     {
         var context = current;
-        WheelTrace.Log($"snapshot paint attempt gen={context?.Generation} committed={context?.CommittedLayout is not null}");
-        if (context?.CommittedLayout is not { } layout || context.CommittedStyles is not { } styles) return;
+        WheelTrace.Log($"snapshot paint attempt gen={context?.Generation} committed={context?.Committed is not null}");
+        if (context?.Committed is not { } committed) return;
         using var lease = context.AcquirePaintLease();
         if (lease is null) return;
         WheelTrace.Log($"snapshot paint gen={context.Generation}");
-        var state = new SnapshotPaintState(context, layout, styles, context.CommittedTransforms,
-            context.CommittedBackground, context.CommittedLegendGaps);
+        var state = new SnapshotPaintState(context, committed.Layout, committed.Styles, committed.Transforms,
+            committed.Background, committed.LegendGaps);
         PaintCore(canvas, viewportWidth, visibleRect, state);
     }
 
     private ControlPaintInfo? ControlPaintFor(PageContext context, string nodeId, LayoutResult paintedLayout, SnapshotPaintState? snapshot)
     {
         if (snapshot is not null)
-            return committedControlPaint.TryGetValue(nodeId, out var cached) ? cached : null;
+        {
+            lock (committedControlPaintGate) return committedControlPaint.TryGetValue(nodeId, out var cached) ? cached : null;
+        }
         var info = ControlPaintOf(context, nodeId);
-        if (info is not null && ReferenceEquals(paintedLayout, context.CommittedLayout))
-            committedControlPaint[nodeId] = info;
+        if (info is not null && ReferenceEquals(paintedLayout, context.Committed?.Layout))
+            lock (committedControlPaintGate) committedControlPaint[nodeId] = info;
         return info;
     }
 
@@ -4669,16 +5183,32 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private bool TryPaintRelayout(double viewportWidth, out LayoutResult? layout)
     {
         layout = null;
-        if (current?.JsEngine?.SyncRoot is { } sync)
+        var context = current;
+        if (context is null) return false;
+        if (context.JsEngine?.SyncRoot is { } sync)
         {
             if (!Monitor.TryEnter(sync, 0)) { WheelTrace.Log("paint relayout: gate busy, snapshot fallback"); return false; }
-            WheelTrace.Log("paint relayout: gate acquired");
-            try { layout = RelayoutCore(viewportWidth); }
+            try
+            {
+                if (!Monitor.TryEnter(context.LayoutGate, 0)) { WheelTrace.Log("paint relayout: layout in progress, snapshot fallback"); return false; }
+                WheelTrace.Log("paint relayout: gate acquired");
+                try { layout = RelayoutCore(context, viewportWidth, 768, ungated: false); }
+                finally { Monitor.Exit(context.LayoutGate); }
+            }
             finally { Monitor.Exit(sync); }
             return true;
         }
-        WheelTrace.Log("paint relayout: no engine yet, ungated layout");
-        layout = RelayoutCore(viewportWidth, 768, ungated: true);
+        // No engine yet (or a scriptless page): the LayoutGate is
+        // the only serializer, and it is TRIED, never waited on. A
+        // layout already in progress makes this paint fall back to
+        // the committed state instead of running a second,
+        // unserialized layout - the pre-Report-7 behaviour in this
+        // branch was exactly the Report 6 defect's shape (two
+        // layouts, no lock at all, one shared control dictionary).
+        if (!Monitor.TryEnter(context.LayoutGate, 0)) { WheelTrace.Log("paint relayout: layout in progress, snapshot fallback"); return false; }
+        WheelTrace.Log("paint relayout: no engine yet, layout gate acquired");
+        try { layout = RelayoutCore(context, viewportWidth, 768, ungated: true); }
+        finally { Monitor.Exit(context.LayoutGate); }
         return true;
     }
 
@@ -4708,7 +5238,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 FragmentPainter.Paint(canvas, laidOut, styles, images: ImageLookupFor(context), background: snapshot?.Background ?? PageBackground(), svgRoots: snapshot is null ? context.SvgRoots : null, document: snapshot is null ? context.Document : null, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, snapshot), popup: snapshot is null ? PopupPaintOf(context) : null,
                     selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
                     cullRect: visibleRect, shadowNodes: snapshot is null ? ShadowNodesFor(context, laidOut) : null,
-                    composedTransforms: snapshot?.Transforms ?? context.CommittedTransforms, legendGaps: snapshot?.LegendGaps);
+                    composedTransforms: snapshot?.Transforms ?? context.Committed?.Transforms, legendGaps: snapshot?.LegendGaps,
+                    bandIndex: context.Committed is { } committedForPaint && ReferenceEquals(laidOut, committedForPaint.Layout) ? committedForPaint.FragmentIndex : null,
+                    effectsPlan: context.Committed is { } committedForFx && ReferenceEquals(laidOut, committedForFx.Layout) ? committedForFx.Effects : null);
                 WheelTrace.Log("paintcore fragments painted");
                 if (PaintTrace.Enabled)
                     BrowserDebugLog.Log("painttrace", $"gen={context.Generation} snapshot={snapshot is not null} visited={PaintTrace.Visited} drawn={PaintTrace.Drawn} culled={PaintTrace.Culled} textFrag={PaintTrace.TextFragments} segments={PaintTrace.Segments} glyphs={PaintTrace.Glyphs} textMs={PaintTrace.TextMs} shapeMs={PaintTrace.ShapeMs} drawMs={PaintTrace.DrawMs} composeMs={PaintTrace.ComposeMs} composeEntries={PaintTrace.ComposeEntries} composeAlloc={PaintTrace.ComposeAllocBytes} images={PaintTrace.Images} controls={PaintTrace.Controls}");
@@ -4759,7 +5291,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public string? HitTestLink(double x, double y)
     {
         var context = current;
-        if (context?.Layout is not { } layout || context.Document is not { } document) return null;
+        return context is null ? null : HitTestLink(context, x, y);
+    }
+
+    internal string? HitTestLink(PageContext context, double x, double y)
+    {
+        if (context.Layout is not { } layout || context.Document is not { } document) return null;
         var fragment = HitFragment(layout, x, y);
         if (fragment is null) return null;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == fragment.SourceNodeId)

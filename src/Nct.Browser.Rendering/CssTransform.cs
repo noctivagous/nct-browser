@@ -16,8 +16,12 @@ namespace Nct.Browser.Rendering;
 /// skew, matrix(), and transform-origin as keywords, percentages or
 /// lengths (default 50% 50%). A value containing a 3D or unknown
 /// function is invalid as a whole and treated as `none`, as the spec
-/// requires. Scrollable overflow does not grow for transformed
-/// bounds in this slice.
+/// requires. Scrollable overflow DOES account for transformed
+/// bounds since Report 7 (WS3): the engine's overflow derivation
+/// runs a parallel port of this composition (same semantics, double
+/// precision, over the box tree) - see DocumentLayout's
+/// ComputeScrollableOverflow. This map remains the paint/hit-test
+/// authority.
 /// </summary>
 internal static class CssTransform
 {
