@@ -533,3 +533,108 @@ Runner: `scratch-audit\accept-run.ps1`; per-case reports in
   the capability ledger tracks. This is the phase-5 baseline:
   the measurement now says exactly where the programme stands
   instead of reporting a spurious box mismatch.
+
+---
+
+## Phase 5 - first instrumented YouTube attempt (2026-12-04) - BASELINE
+
+Worktree `C:\dev\nct-yt1` at browser `f9aaef6` / engine
+`70b61f4` (the recorded pointer; the object was fetched from
+the sibling parity checkout after the direct-SHA fetch was
+refused as unadvertised - hash-verified, same object the
+Gate D fresh-checkout verification resolved). Release build:
+app exe SHA-256 7D0CC064...CCC6B, JavaScriptCore.dll
+55FE02DF...84CF41 (custom build). All runs: UA pinned
+identically on both engines to one desktop-Chrome UA
+("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
+(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"), viewport
+1280x800, DSF 1, anonymous, fresh Chrome profile per capture.
+Run outputs: `C:\dev\yt-attempts\` on the rig.
+
+### Attempt 1 - homepage, --settle stable (60 s)
+
+- Verdict INCOMPARABLE (exit 2): "only 1 of 201 elements on
+  the smaller side correspond; the captures are different page
+  states, not a layout mismatch". Both sides settled (NCT
+  settle detail: "resources drained; layout hash stable across
+  two probes after the load milestone", 612 ms).
+- Page states identical as served: final URL
+  https://www.youtube.com/ on both, title "YouTube" on both,
+  presented UA identical, NO consent wall, NO bot response.
+  NCT received the same 960,201-byte document (HTTP 200).
+- NCT state: 205 boxed elements (BODY + 202 DIV + YTD-MASTHEAD
+  + SVG), document height 12,234 - the served skeleton
+  (#home-page-skeleton) plus the masthead's light content.
+  DOM census (separate --dom run): 419 elements; ytd-app
+  present with only its served light children (ytd-masthead +
+  11 skip links); no ytd-page-manager / ytd-browse /
+  ytd-rich-grid-renderer ever created.
+- Chrome state: 201 boxed elements - the constructed app
+  (ytd-app, ytd-page-manager, ytd-browse,
+  ytd-rich-grid-renderer, ytd-two-column-browse-results-
+  renderer, mini-guide, topbar renderers).
+- NCT execution trace: 40 scripts, exactly 3 threw (document
+  order, 1-based): script 6 performance.timing, script 7
+  NodeFilter, script 27 (base-js) requestAnimationFrame -
+  the app bundle aborted; construction never started. The
+  causal chain is analysed in
+  tasks-lists/youtube-capability-programme.md (phase 5).
+
+### Attempt 2 - homepage, --settle marker css:ytd-rich-item-renderer (60 s)
+
+- Verdict INCOMPLETE (exit 2): settle TIMED OUT ON BOTH
+  ENGINES. The landmark is not valid for the served homepage
+  state (Chrome's constructed app does not produce a stable
+  ytd-rich-item-renderer state within the window either).
+  Recorded as a measurement note: landmark choice, not an
+  NCT-specific failure. Stable mode remains the homepage
+  discipline until a landmark that fires on Chrome is found.
+
+### Attempt 3 - watch page (watch?v=aqz-KE-bpKQ), --settle stable
+
+- Verdict INCOMPLETE (exit 2), NO dumps: NCT's capture threw
+  ArgumentException "Available width must be finite and
+  nonnegative. (Parameter 'available')" and the driver wrote
+  the designed failure report. The tooling behaved per
+  contract; the engine layout path did not (blocker 7 in the
+  capability ledger - reduction to a fixture is owed).
+- Before the crash the page loaded (HTTP 200, 1,417,191
+  bytes) and 48 scripts ran: script 6 performance.timing,
+  script 7 NodeFilter (as homepage), script 24 threw from
+  inside the player base.js (minified throw site
+  base.js:349:38, cause unattributed), script 35
+  MessageChannel (blocker 4). No rAF error on this page -
+  the watch bundle's first observed execution failure is
+  script 24's, not rAF.
+
+### Second viewport - NOT RUN
+
+The brief's condition (a comparable state at 1280x800 first)
+was not met: the homepage verdict is INCOMPARABLE. A second
+viewport would measure the same skeleton-vs-app divergence
+at a different size and add no information.
+
+### Fixture re-measurement at f9aaef6 (same day, audit fixtures)
+
+- shadow.html: mismatch - hosts boxed on BOTH sides now
+  (the phase-1 "closed host unboxed" state is gone);
+  host-closed height matches Chrome; host-open 18 px short;
+  the slottable light children (light-named, light-default)
+  are only-in-Chrome: slot distribution is an observed
+  failure at this main (capability blocker 5).
+- script-heavy.html (--settle stable): #at-raf only-in-Chrome
+  re-confirmed at this main; remaining deltas are the known
+  transferred defect (class selectors do not style
+  script-created elements) and its knock-ons.
+
+### Resource failures recorded (homepage)
+
+- Fonts: every @font-face fetch failed to decode - Roboto
+  and YouTube Sans (WOFF2), 135 failure lines across
+  collection passes (capability blocker 6).
+- Images: the pipeline collected 0 <img> elements on the
+  homepage document (the served state's imagery is not
+  <img>-based at this stage) - an observation, not a failure.
+- Frames: the NCT dump's frames[] is empty although the
+  served document contains a body-level iframe element -
+  recorded; frame capture is phase-2 scope regardless.

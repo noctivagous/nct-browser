@@ -48,7 +48,10 @@ inventory is deliberately wider than the work queue.
    script-visible frame loop remains absent (see Execution
    inventory) - the animation integration landed is the
    CSS/WAAPI sampling + committed-state side.
-5. First instrumented YouTube attempt.
+5. First instrumented YouTube attempt. DONE 2026-12-04
+   (phase 5, main f9aaef6): homepage verdict INCOMPARABLE -
+   the causal blocker chain is recorded in the phase-5
+   section below and in layout-compare.md (phase-5 baseline).
 6. Capability ledger from observed evidence (this file, seeded
    as a planning inventory in phase 1, becomes evidence-driven).
 7. Browsing-context + Shadow DOM architecture consultations.
@@ -56,6 +59,66 @@ inventory is deliberately wider than the work queue.
 9. Continuous parity + behaviour measurement.
 10. Expanded verified page states.
 11. Acceptance.
+
+## Phase 5 - first instrumented YouTube attempt (2026-12-04, main f9aaef6)
+
+Build: worktree C:\dev\nct-yt1 at browser f9aaef6 / engine
+70b61f4 (recorded pointer), Release app exe SHA-256
+7D0CC064...CCC6B, custom JavaScriptCore 55FE02DF...84CF41.
+UA pinned identically on both engines (desktop Chrome 158 UA);
+viewport 1280x800, DSF 1; anonymous, fresh Chrome profile.
+Full attempt record: layout-compare.md, phase-5 baseline.
+
+Served state (both engines): final URL https://www.youtube.com/,
+title "YouTube", NO consent wall, NO bot block. NCT was served
+the same 960,201-byte desktop app document Chrome received;
+NCT's resulting DOM is exactly that document's initial state
+(ytd-app with only its served light children - ytd-masthead +
+skip links - and the static #home-page-skeleton, 179
+skeleton-class elements; 419 DOM elements, 205 boxed). Chrome
+constructed the app from the same document (ytd-app,
+ytd-page-manager, ytd-browse, ytd-rich-grid-renderer...).
+The divergence is execution, not serving: no served-state
+difference explains any blocker below.
+
+NCT execution trace (homepage, 40 scripts in document order,
+1-based as logged): scripts 1-40 all fetched and evaluated;
+exactly three threw - script 6 (ytcsi) performance.timing,
+script 7 (webcomponents-sd.js) NodeFilter, script 27 (base-js,
+the main app bundle) requestAnimationFrame. After script 27
+threw, no further script error occurred and no construction
+followed: the bundle's execution had aborted. Watch page
+(watch?v=aqz-KE-bpKQ, 48 scripts): the same script 6/7
+failures, an exception thrown from inside the player base.js
+at script 24 (minified throw site, cause unattributed), and
+script 35 MessageChannel; the NCT capture then crashed in
+layout (see blocker 7).
+
+### The causal blocker chain (dependency order)
+
+| # | Blocker | Cluster | First causal evidence | Size | Defect or served-state |
+|---|---|---|---|---|---|
+| 1 | requestAnimationFrame absent (script-visible) | execution platform | homepage script 27 (base-js, the main app bundle) threw ReferenceError: Can't find variable: requestAnimationFrame; bundle execution aborted; ytd-app never upgraded, skeleton never replaced. Source search at f9aaef6: 0 occurrences. Re-confirmed on the audit fixture the same day (#at-raf only-in-Chrome). | small - one API, but its driving semantics (callback cadence vs layout/paint, headless driving) are the bounded phase-4 frame-loop design question | browser defect |
+| 2 | NodeFilter absent; createTreeWalker absent | DOM bindings | homepage + watch script 7 (webcomponents-sd.js, the ShadyDOM polyfill bundle) threw ReferenceError: Can't find variable: NodeFilter, aborting that bundle. Source: 0 occurrences of either name. Whether the dead polyfill matters once blocker 1 is fixed is unverifiable until then (NCT has native shadow roots; the app may take the native path). | small - a constants interface + TreeWalker are bounded, fully specified DOM surface | browser defect |
+| 3 | performance.timing absent (performance exists; .timing is undefined) | execution platform (Performance API) | homepage + watch script 6 (ytcsi timing bootstrap) threw TypeError: undefined is not an object (evaluating 'w.performance.timing.responseStart'). Aborts the timing bootstrap only; not on the construction path. Source: 0 occurrences. | no-design-implication - a data object with the standard fields | browser defect |
+| 4 | MessageChannel absent | execution platform | watch script 35 threw ReferenceError: Can't find variable: MessageChannel. Not reached on the homepage (the bundle died at blocker 1 first). Source: 0 occurrences. | small - a bounded API pair; port delivery rides the existing task/owner model | browser defect |
+| 5 | Slot distribution absent (assignedNodes 0 source hits; :host/adoptedStyleSheets breadth unbuilt) | custom elements / shadow DOM | phase-5 fixture re-measurement at f9aaef6 (shadow.html): hosts now boxed on both sides and host-closed height matches; host-open is 18px short, and the two slottable light children (light-named, light-default) are ONLY-IN-CHROME - NCT gives them no boxes at all. On the real page this cluster is next in line behind blockers 1-4: it was not exercised because definitions never ran. | cluster-opening - slot assignment, :host/slotted cascade and shadow-tree sizing are one design (phase-7 consultation topic) | browser defect |
+| 6 | WOFF2 webfont decode fails | networking / resources -> fonts | homepage: EVERY @font-face fetch failed "the font data did not decode" - Roboto and YouTube Sans, 135 failure lines across collection passes. Fonts never become usable; all YouTube text would measure/paint in fallback faces. Not on the construction path. | small - the decode path for one format (brotli is already in the tree for other consumers) | browser defect |
+| 7 | Watch-page layout crash: ArgumentException "Available width must be finite and nonnegative (Parameter 'available')" | layout engine robustness | watch attempt produced NO dumps: the compare driver caught the exception and wrote a correct failure report (verdict incomplete, exit 2) - the tooling behaved as designed; the engine/capture path did not. Blocks watch measurement independently of blockers 1-6. Needs reduction to a fixture. | no-design-implication - a guard/reduction task | browser defect |
+| 8 | @container queries not evaluated; @supports blocks skipped wholesale | styling breadth | style diagnostics on both pages: @container at-rules skipped (min/max-width forms incl. YouTube's component breakpoints), @supports skipped (incl. -webkit-line-clamp feature queries), @keyframes skipped. Will distort component layout once construction unblocks; not on the construction path. | small - bounded features; container size queries carry layout-invalidation implications to design once | browser defect |
+
+REFUTED as first blockers (checked, not assumed):
+- Workers: NO worker error anywhere in either page's trace
+  and no worker was reached - homepage construction stalls
+  three blockers earlier. Workers remain unverified, NOT a
+  homepage first blocker.
+- adoptedStyleSheets / :host as OBSERVED failures: not
+  observed - execution never reached a definition that could
+  exercise them. They stay source-absent, below blocker 5.
+- Serving/consent/bot state: none (see served state above).
+- The landmark marker css:ytd-rich-item-renderer timed out
+  on BOTH engines (60s): not a valid landmark for the served
+  homepage state - a measurement note, not a defect.
 
 ## Standing design guidance
 
@@ -90,8 +153,8 @@ an empty cell means not yet observed, not "works".
 | Capability | Observed use | Existing implementation | First causal failure | Dependencies | Architecture | Standards reference | WPT coverage | Application verification | Remaining limitations |
 |---|---|---|---|---|---|---|---|---|---|
 | HTML parsing (Lexbor) + DOM store | every page | present | | — | Lexbor import into the document store | HTML Standard (parsing) | Tier 1/2 baselines | Checks + comparison suite | quirks modes not represented (observed in headless diagnostics) |
-| Custom elements (define, upgrade, reactions) | YouTube's ytd-* elements are custom elements | present on main (Tier 3 slice B, integrated 2026-12-04) | | DOM store, execution | engine document store + JS bindings | Custom Elements | Tier 3 slice B files | Checks §118 (renumbered at integration) | slots NOT built; observed 2026-12-04: NCT reaches YouTube's skeleton state only |
-| Shadow DOM (open/closed, encapsulation) | all YouTube app content lives in shadow trees | present on main (integrated 2026-12-04: shadow roots, scoped cascade, shadow layout + hit testing, Checks §118) | hosts receive no shadow-driven size (audit fixture: closed-shadow host unboxed; open host 30px short) | custom elements, cascade scoping | shadow roots are detached store nodes, never light-tree children | DOM Standard (shadow trees) | Tier 3 slice B | audit fixture shadow.html + Checks §118 | slot assignment absent (slots NOT built in slice B); audit-fixture host sizing to re-measure in phase 5 |
+| Custom elements (define, upgrade, reactions) | YouTube's ytd-* elements are custom elements | present on main (Tier 3 slice B, integrated 2026-12-04) | phase 5 (2026-12-04): ytd-app parsed with its served light children but NEVER UPGRADED on the real page - the constructing bundle aborted upstream (blocker 1, rAF); upgrade machinery itself not yet exercised by a real app | DOM store, execution | engine document store + JS bindings | Custom Elements | Tier 3 slice B files | Checks §118 (renumbered at integration) | slots NOT built; observed 2026-12-04: NCT reaches YouTube's skeleton state only |
+| Shadow DOM (open/closed, encapsulation) | all YouTube app content lives in shadow trees | present on main (integrated 2026-12-04: shadow roots, scoped cascade, shadow layout + hit testing, Checks §118) | phase 5 fixture re-measurement at f9aaef6: hosts boxed on both sides, closed-host height matches; open host 18px short and the slottable light children get NO boxes in NCT (slot distribution, blocker 5) | custom elements, cascade scoping | shadow roots are detached store nodes, never light-tree children | DOM Standard (shadow trees) | Tier 3 slice B | audit fixture shadow.html + Checks §118 | slot assignment absent (slots NOT built in slice B) - now an OBSERVED failure (phase 5, above); real-page shadow sizing still unexercised (blockers 1-4 precede it) |
 | Templates, declarative content | app frameworks | unverified | | parsing | — | HTML Standard | — | — | |
 
 ### Styling
@@ -101,7 +164,8 @@ an empty cell means not yet observed, not "works".
 | Cascade + inheritance | every page | present | | document construction | engine cascade | CSS Cascade | Tier 1/2 | Checks, ParityChecks | recorded residuals (see task lists) |
 | CSS custom properties (var()) | YouTube's theming is var()-driven | present (Tier 3 era) | | cascade | engine cascade | CSS Variables | Tier 3 | Checks | breadth unverified against YouTube's sheets |
 | Scoped styles (shadow) | per-component styles | partial (slice B) | | shadow DOM | engine cascade scopes | CSS Scoping | Tier 3 slice B | Checks | :host/slotted breadth unverified |
-| Web fonts (@font-face, Font Loading) | YouTube uses Roboto via webfont | present (slice C: FontFace/document.fonts) | delayed font arrival races capture (a measurement-settle issue, fixed tooling-side) | networking, layout measurement | host font registry + engine measurement | CSS Font Loading | Tier 3 slice C | audit fixtures fonts.html / fonts-slow.html | font-metric drift vs Chrome on some faces (Times standing difference) |
+| Container queries (@container) + @supports evaluation | YouTube's component CSS is container-query driven | absent (@container skipped as not evaluated; @supports blocks skipped wholesale) | phase 5 (2026-12-04): style diagnostics on both YouTube pages - every @container at-rule skipped, @supports skipped incl. -webkit-line-clamp queries (blocker 8) | cascade, layout | engine cascade | CSS Conditional / Containment | Tier 3 waves | YouTube diagnostics (phase 5) | size queries carry layout-invalidation implications |
+| Web fonts (@font-face, Font Loading) | YouTube uses Roboto via webfont | present (slice C: FontFace/document.fonts) | phase 5 (2026-12-04): EVERY @font-face on youtube.com failed to decode (WOFF2 - Roboto, YouTube Sans; blocker 6). Earlier: delayed font arrival races capture (a measurement-settle issue, fixed tooling-side) | networking, layout measurement | host font registry + engine measurement | CSS Font Loading | Tier 3 slice C | audit fixtures fonts.html / fonts-slow.html | font-metric drift vs Chrome on some faces (Times standing difference) |
 
 ### Layout
 
@@ -119,9 +183,11 @@ an empty cell means not yet observed, not "works".
 | Classic + module scripts | YouTube's app bundle is module-heavy | present | bare specifiers need import maps (unsupported — recorded in pipeline) | networking (checked transport) | custom JavaScriptCore + module shim | HTML Standard, ECMAScript | Tier 1/2, §110 dynamic import | Checks | import maps absent; data:/blob: module URLs reject |
 | Task/microtask scheduling, timers | app bootstrap | present | | execution owners | execution-owner architecture (scrolling programme) | HTML Standard (event loops) | webappapis | Checks §§94–98 | — |
 | Promises, fetch, XHR | app data loading | present (fetch same-origin for scripts; CORS implemented) | | networking | host Promise + checked transport | Fetch Standard | Tier 3 fetch slice | Checks §§33–34, §97 | — |
-| Workers (dedicated/shared/service) | YouTube uses workers for playback/ABR | unverified | | browsing contexts (realms, VM groups) | NOT designed yet — early consultation topic (phase 7) | HTML Standard (workers) | Tier 3 workers slice exists | — | no worker realm exists |
-| DOM/BOM bindings breadth (events, observers, geometry APIs) | app frameworks depend on them | partial | keyboard/wheel/pointer JS events absent (platform programme) | execution | DomBindings | DOM, UI Events | dom/, uievents/ | Checks | MutationObserver present; IntersectionObserver/ResizeObserver breadth unverified |
-| Animation frame callbacks (requestAnimationFrame) | app animation and bootstrap sequencing | absent — no implementation anywhere in the source tree (verified by search, 2026-12-04) | audit fixture script-heavy.html (2026-12-04): the rAF callback never runs; #at-raf is never created and the ReferenceError aborts the enclosing promise continuation | execution; a presentation/frame loop to hang callbacks on | not designed — phase 4 (animation / visual-effects / committed-state integration) owns the design | HTML Standard (animation frames) | webappapis, html | audit fixture via the layout-compare tool | the headless settle cannot drive frames until a frame loop exists; Chrome fires rAF during its settle, so rAF-driven page states currently diverge by construction |
+| Workers (dedicated/shared/service) | YouTube uses workers for playback/ABR | unverified | phase 5 (2026-12-04): REFUTED as a homepage first blocker - no worker error in either page's trace; construction stalls three blockers earlier | browsing contexts (realms, VM groups) | NOT designed yet — early consultation topic (phase 7) | HTML Standard (workers) | Tier 3 workers slice exists | — | no worker realm exists |
+| DOM/BOM bindings breadth (events, observers, geometry APIs) | app frameworks depend on them | partial | phase 5 (2026-12-04): NodeFilter absent (script 7, both pages; createTreeWalker also 0 source hits) - blocker 2. Also: keyboard/wheel/pointer JS events absent (platform programme) | execution | DomBindings | DOM, UI Events | dom/, uievents/ | Checks | MutationObserver present; IntersectionObserver/ResizeObserver breadth unverified |
+| Animation frame callbacks (requestAnimationFrame) | app animation and bootstrap sequencing | absent — no implementation anywhere in the source tree (verified by search, 2026-12-04) | phase 5 (2026-12-04): homepage script 27 - base-js, the main app bundle - threw ReferenceError: Can't find variable: requestAnimationFrame and its execution aborted; the app never constructed (blocker 1, the first causal failure of the attempt). Earlier the same day, audit fixture script-heavy.html: the rAF callback never runs; #at-raf is never created and the ReferenceError aborts the enclosing promise continuation | execution; a presentation/frame loop to hang callbacks on | not designed — phase 4 (animation / visual-effects / committed-state integration) owns the design | HTML Standard (animation frames) | webappapis, html | audit fixture via the layout-compare tool | the headless settle cannot drive frames until a frame loop exists; Chrome fires rAF during its settle, so rAF-driven page states currently diverge by construction |
+| Performance timing (performance.timing) | ytcsi + app telemetry | absent (performance exists; .timing undefined; 0 source hits) | phase 5 (2026-12-04): script 6 on both pages threw TypeError on w.performance.timing.responseStart (blocker 3) | execution | DomBindings performance object | Navigation Timing | webappapis | YouTube (phase 5) | responseStart etc. are data fields; no design implication |
+| Channel messaging (MessageChannel / MessagePort) | player + app messaging | absent (0 source hits) | phase 5 (2026-12-04): watch script 35 threw ReferenceError: Can't find variable: MessageChannel (blocker 4) | execution, task scheduling | not designed - port delivery rides the task/owner model | HTML Standard (channel messaging) | html | YouTube watch (phase 5) | not reached on the homepage (blocker 1 precedes it) |
 
 ### Browsing contexts
 
