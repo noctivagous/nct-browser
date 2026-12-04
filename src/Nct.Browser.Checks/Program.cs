@@ -1185,7 +1185,20 @@ if (JavaScriptCoreEngine.IsAvailable)
     using var mView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
     await mView.NavigateAsync(new Uri("https://f.test/"));
     mView.Evaluate("window.__o = []; Promise.resolve().then(() => { window.__o.push('m1'); queueMicrotask(() => window.__o.push('m2')); Promise.resolve().then(() => window.__o.push('m3')); }); setTimeout(() => window.__o.push('t'), 0);");
-    Check(mView.Evaluate("window.__o.join(',')") as string == "m1,m2,m3", "event loop: nested microtasks drain at the checkpoint, before timers");
+    // Regime-aware (Tier-3 reconciliation): the instantaneous
+    // readback assumed the microtask checkpoint drains inside
+    // Evaluate; with the owner claimed the drain runs on the owner
+    // and a readback can beat it. Wait (bounded) for the drained
+    // state, asserting the order contract throughout: m1,m2,m3
+    // first - a timer entry anywhere before them fails the wait.
+    var mDrained = false;
+    for (var i = 0; i < 300 && !mDrained; i++)
+    {
+        var mJoined = mView.Evaluate("window.__o.join(',')") as string;
+        mDrained = mJoined == "m1,m2,m3" || (mJoined is not null && mJoined.StartsWith("m1,m2,m3,", StringComparison.Ordinal));
+        if (!mDrained) await Task.Delay(10);
+    }
+    Check(mDrained, "event loop: nested microtasks drain at the checkpoint, before timers");
     // Regime-aware (Gate D completion, Report 9): with the owner
     // claimed, the pump only signals it and the task runs on the
     // owner asynchronously; in the synchronous regime the pump is
@@ -7430,6 +7443,61 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(maskLumRightPx.Red > 200 && maskLumRightPx.Green > 200 && maskLumRightPx.Blue > 200, $"121: luminance masking clears the black end (pixel {maskLumRightPx})");
     var visNodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == "vishide").Id;
     Check(fxLayout.Fragments.Any(f => f.SourceNodeId == visNodeId && f.Text is null), "121: visibility:hidden keeps its layout fragment (behaviour unchanged)");
+    // Painter equivalence (Tier-3 reconciliation): the same
+    // effect-bearing page rendered by the gated paint, the gate-free
+    // snapshot paint (which reads the committed generation's plan)
+    // and the band-index paint must agree pixel for pixel. The page
+    // is generated to clear the band-index fragment threshold, with
+    // a filtered, a clipped, a masked and a content-visibility:hidden
+    // row inside the compared cull region.
+    {
+        var eqHtml = new System.Text.StringBuilder();
+        eqHtml.Append("<style>body{background:#ffffff} .row{height:25px} .inv{filter:invert(1)} .blur{filter:blur(2px)} .clip{clip-path:inset(50% 0 0 0)} .hid{content-visibility:hidden} .mask{mask-image:linear-gradient(rgba(0,0,0,0) 0%, rgba(0,0,0,1) 100%)}</style>");
+        for (var i = 0; i < 200; i++)
+        {
+            var cls = i == 100 ? "row blur" : i == 105 ? "row mask"
+                : i % 10 == 3 ? "row inv" : i % 10 == 5 ? "row clip" : i % 10 == 7 ? "row hid" : "row";
+            eqHtml.Append($"<div class=\"{cls}\" style=\"background:#336699\"><span>a</span><span>b</span><span>c{i}</span></div>");
+        }
+        using var eqView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await eqView.LoadBytesAsync(Encoding.UTF8.GetBytes(eqHtml.ToString()));
+        await eqView.RunScriptsAsync();
+        var eqLayout = eqView.Relayout(800, 600)!;
+        var eqCapture = eqView.LayoutCaptureSnapshot;
+        Check(eqLayout.Fragments.Count >= 1000 && eqCapture is { } eqCap && eqCap.Committed.Effects is not null && eqCap.Committed.FragmentIndex is not null,
+            $"121: the equivalence page commits an effects plan and a band index ({eqLayout.Fragments.Count} fragments)");
+        var eqHeight = (int)Math.Ceiling(eqLayout.ContentHeight) + 20;
+        SkiaSharp.SKBitmap RenderEq(bool snapshot, SkiaSharp.SKRect? cull)
+        {
+            using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, eqHeight));
+            eqView.Paint(surface.Canvas, 800, cull);
+            using var img = surface.Snapshot();
+            return SkiaSharp.SKBitmap.FromImage(img);
+        }
+        bool SameBitmap(SkiaSharp.SKBitmap a, SkiaSharp.SKBitmap b) =>
+            a.Width == b.Width && a.Height == b.Height && a.Bytes.SequenceEqual(b.Bytes);
+        bool SameRegion(SkiaSharp.SKBitmap a, SkiaSharp.SKBitmap b, int y0, int y1)
+        {
+            for (var y = y0; y < y1; y++)
+                for (var x = 0; x < a.Width; x++)
+                    if (a.GetPixel(x, y) != b.GetPixel(x, y)) return false;
+            return true;
+        }
+        using var eqOrdinary = RenderEq(false, null);
+        var eqHold = Task.Run(() => eqView.Evaluate("var __e = Date.now() + 2500; var __x = 0; while (Date.now() < __e) { __x += Math.sqrt(__x + 1); } __x"));
+        await Task.Delay(400);
+        using var eqSnapshot = RenderEq(true, null);
+        Check(SameBitmap(eqOrdinary, eqSnapshot),
+            "121: the snapshot paint renders the committed effects plan identically to the gated paint");
+        var eqCull = new SkiaSharp.SKRect(0, 2400, 800, 2700);
+        using var eqSnapshotCulled = RenderEq(true, eqCull);
+        await eqHold;
+        using var eqIndexed = RenderEq(false, eqCull);
+        Check(SameRegion(eqOrdinary, eqIndexed, 2400, 2700),
+            "121: the band-index paint renders effects identically inside the cull region");
+        Check(SameRegion(eqOrdinary, eqSnapshotCulled, 2400, 2700),
+            "121: the snapshot + band-index paint renders effects identically inside the cull region");
+    }
     Console.WriteLine("Browser visual-effects checks passed");
 }
 else Console.WriteLine("121: skipped (no Lexbor/JSC)");
