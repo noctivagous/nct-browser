@@ -30,16 +30,16 @@ public enum OwnerLifecycleState
 /// transfer, is the only thread executing that page's task queue.
 ///
 /// Lifecycle, mirroring the navigation pipeline:
-///   1. Start() — called when the context publishes. The thread
+///   1. Start() - called when the context publishes. The thread
 ///      exists but does NOT claim: navigation-time processing (the
 ///      pipeline's script stage, including the module settle loop)
 ///      still owns execution and pumps as before.
-///   2. TransferToSettled() — called by the pipeline when the script
+///   2. TransferToSettled() - called by the pipeline when the script
 ///      stage completes. The owner claims the engine (atomically
 ///      under the engine gate) and from then on every other pump
 ///      refuses. Work queued before the transfer stays queued in
 ///      the scheduler, so the transfer has no overlap and no gap.
-///   3. Stop() — called when the context is disposed. The owner
+///   3. Stop() - called when the context is disposed. The owner
 ///      stops accepting work: the signal hook is detached, the loop
 ///      exits after its current batch, and the engine's own Dispose
 ///      clears whatever remains queued, so retired-document work
@@ -55,7 +55,7 @@ public enum OwnerLifecycleState
 /// One engine is one VM: a JavaScriptCoreEngine creates its own
 /// JSContextGroup, and child frames run inside their parent's
 /// engine (ChildFrame carries no engine of its own), so one owner
-/// per PageContext matches the actual sharing boundary — related
+/// per PageContext matches the actual sharing boundary - related
 /// contexts never share an event loop in this codebase.
 /// </summary>
 public sealed class JsExecutionOwner : IDisposable
@@ -71,6 +71,12 @@ public sealed class JsExecutionOwner : IDisposable
     private volatile bool stopped;
     private long loopIterations;
     private long hostItemsRun;
+    // Signal-handle lifetime (Gate D completion fix): the handle is
+    // disposed exactly once, and never while the owner thread can
+    // still wait on it. DisposeSignalOnce arbitrates the claim; if
+    // the thread outlives Stop's bounded join, the loop thread
+    // itself disposes the handle as its final act (see Dispose).
+    private int signalDisposeClaimed;
 
     public JsExecutionOwner(JavaScriptCoreEngine engine, Func<bool> isRetired, Action? onClaimed = null)
     {
@@ -162,11 +168,38 @@ public sealed class JsExecutionOwner : IDisposable
 
     private void Loop()
     {
+        try
+        {
+            LoopCore();
+        }
+        finally
+        {
+            // The loop thread is the signal handle's lifetime owner
+            // once Start() has run: disposing it here, as the loop's
+            // final act, is what makes Dispose() safe by
+            // construction - after this point no thread can wait on
+            // the handle, and before this point Dispose() never
+            // disposes it (see Dispose).
+            DisposeSignalOnce();
+            if (stopped) TransitionTo(OwnerLifecycleState.Retired);
+        }
+    }
+
+    private void LoopCore()
+    {
         // Phase 1: wait for the transfer. Navigation-time processing
         // owns the engine until then; this thread must not execute
         // or even claim. Woken by TransferToSettled or Stop.
         while (!stopped && !transferred && !isRetired())
-            signal.WaitOne();
+        {
+            // A disposed signal is an exit signal, exactly as a
+            // disposed engine object is in phase 2 below. Disposal
+            // is safe by construction (see Dispose); this guard
+            // keeps any future early-disposal path from turning
+            // into an unhandled exception on this thread.
+            try { signal.WaitOne(); }
+            catch (ObjectDisposedException) { return; }
+        }
         if (stopped || isRetired()) return;
         if (!engine.TryClaimOwnership())
         {
@@ -207,7 +240,8 @@ public sealed class JsExecutionOwner : IDisposable
             var wait = dueIn is null
                 ? Timeout.InfiniteTimeSpan
                 : dueIn.Value < TimeSpan.Zero ? TimeSpan.Zero : dueIn.Value;
-            signal.WaitOne(wait);
+            try { signal.WaitOne(wait); }
+            catch (ObjectDisposedException) { break; } // disposed signal = exit (see phase 1)
         }
         // Exit drain: input still queued belongs to a document that
         // is going away. Run it through the gate one last time so
@@ -246,9 +280,33 @@ public sealed class JsExecutionOwner : IDisposable
         if (thread is null || !thread.IsAlive) TransitionTo(OwnerLifecycleState.Retired);
     }
 
+    /// <summary>Stops the owner and releases the signal handle -
+    /// exactly once, and never while the owner thread can still
+    /// wait on it. If no thread was ever started, the handle is
+    /// disposed here. If a thread exists, ITS loop disposes the
+    /// handle as its final act (Loop's finally): a thread that is
+    /// still alive - inside a callback longer than Stop's bounded
+    /// 2 s join - therefore can never touch a disposed handle, and
+    /// a thread that has exited has already disposed it (a dead
+    /// thread's finally has run by construction). The pre-fix code
+    /// disposed the handle unconditionally after the join, and a
+    /// still-alive owner thread then waited on the disposed handle:
+    /// the unhandled ObjectDisposedException that killed the Checks
+    /// process in the Gate D completion pass (run gd-cand9).</summary>
     public void Dispose()
     {
         Stop();
-        signal.Dispose();
+        if (thread is null) DisposeSignalOnce();
+        // Otherwise the loop thread owns the handle (see above);
+        // disposing it here could race a live thread's waits, which
+        // is exactly the defect this shape removes.
+    }
+
+    private void DisposeSignalOnce()
+    {
+        if (Interlocked.Exchange(ref signalDisposeClaimed, 1) == 0)
+            signal.Dispose();
     }
 }
+
+
