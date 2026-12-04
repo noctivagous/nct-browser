@@ -1936,3 +1936,414 @@ checks above are the gate.
   none of its files, and Checks section numbers 107–109 here
   will need the same renumbering care at landing time that
   the Report-4 record describes for the slice's own sections.
+
+## Report 6 (2026-12-03, advisor ruling on Report 5 executed: production-hardening)
+
+All work in the integration worktree (browser e969b19 / engine
+337ad84 at the start). No commits or pushes in this pass; the
+parent lands. Every bench/gate run records its exe path and the
+exe + JavaScriptCore.dll SHA-256 (app exe for all Report 6 runs:
+69095AE8...DDA3BA7, the post-WS1 build; JavaScriptCore.dll
+55FE02DF...57584CF41, unchanged). Benches ran under sb-own.ps1
+discipline only. Gate: **Checks 1467 ok / 0 failed** (1425 at
+Report 5 + 27 in section 110 + 10 in section 111 + 5 in section
+112), ParityChecks exit 0, app build 0 errors.
+
+### WS1 (P0) - Post-settle dynamic import: DIAGNOSED, FIXED, gated
+
+Diagnosis (probe on gate-module-8000.html, NCT_MODULE_TRACE=1):
+the timer's import('./busy-8000.js') produced "resolve
+specifier=./busy-8000.js referrer= -> (no opinion)" then "fetch
+key=./busy-8000.js -> MISS". Two stacked defects:
+
+- D1: classic scripts were evaluated with no source URL
+  (EvaluateCore(script, null)), so import() from classic code
+  has an empty referrer; the managed resolve callback returns
+  "no opinion"; the native shim keeps the raw relative
+  specifier as the module key, which no registered source can
+  match.
+- D2: the engine's module source map is closed - populated only
+  by the navigation-time statically-discovered graph
+  (SetModuleSources from DiscoverModuleAsync); any runtime
+  import outside it MISSes.
+
+The shim's fetch contract is synchronous (module-shim.patch
+resolves/rejects the fetch promise inline by calling the host
+callback), so a deferred/async driver is impossible without a
+native contract change. Report 5's "no evaluation driver"
+framing was imprecise; the missing piece was an on-demand
+source path plus the referrer. JSC drains its own job queue at
+stack unwind (RunMicrotaskCheckpointCore is a deliberate
+no-op), so evaluation completes inside the initiating task's
+checkpoint once the source exists. No competing module-pumping
+thread and no nested settlement loop were needed, and none was
+built; the fwcdn programme stays closed (this was a missing
+source path, not the circular-dependency defect).
+
+Fix:
+
+- JavaScriptCoreEngine.cs: new ModuleFetchResult record and a
+  ModuleSourceProvider property; a page-lifetime
+  ondemandModuleSources cache (never cleared by
+  SetModuleSources); OnModuleFetch lookup chain = graph map ->
+  on-demand cache -> provider. The provider is invoked under
+  the engine gate on the evaluating thread; on success the
+  source registers under its final (post-redirect) key, with
+  the requested key aliased to it. New public
+  Evaluate(string, string? sourceUrl) overload (the old
+  signature forwards with null).
+- BrowserPageView.cs: EnsureEngine installs the provider; it
+  runs the same checked CORS-mode transport as discovery
+  (FetchModuleAsync) synchronously on the evaluating thread
+  and returns null on any failure (non-2xx, non-JavaScript
+  MIME, transport error), which rejects the import.
+  ExecuteSource now passes a source URL (an external classic
+  script's own absolute URL; the page URL for inline code).
+
+Design note: in owner mode the evaluating thread is the owner;
+otherwise it is the pump thread - in non-owner mode a slow
+module fetch therefore stalls that pump for the fetch
+duration. That cost is recorded in the code, not hidden.
+
+Verification: app probe after the fix - resolve carries
+referrer=http://127.0.0.1:8079/gate-module-8000.html, the fetch
+is served "on-demand 262 chars", the second loader fetch is
+served from the cache, the module evaluates. Checks section
+110 (27 checks, both configurations): a timer-initiated import
+of an undiscovered module settles with its transitive
+dependency; an already-loaded module keeps namespace identity,
+is evaluated once and never refetched (fetcher counts
+asserted); concurrent imports share one fetch/evaluation;
+top-level await progresses; 404, evaluation and parse failures
+each reject; microtask order undisturbed; a click-handler-
+initiated import settles; navigation during a slow import
+completes (906 ms owner-on / 9 ms owner-off) with the new page
+fully alive and no retired continuation landing. Section 70's
+"ghost" module case now exercises a real on-demand 404 (its
+assertion is unchanged; the comment records the mechanism).
+Residual divergences, recorded: a module record first created
+by a dynamic import is keyed by the requested URL, so redirect
+identity differs from a graph-loaded module (aliases govern
+later imports); data:/blob: module URLs remain unsupported
+(they reject, as before).
+
+### WS2 (P0) - Input-dispatch audit: MEASURED (no redesign)
+
+Method note: the rig's foreground belonged to the user's own
+window for parts of this pass (SetForegroundWindow is denied
+to the bench; WindowFromPoint at the target point returned the
+user's window), so NO OS input was injected at any point.
+Stimuli went through the debug server, whose endpoints marshal
+onto the app's UI thread and call the same view methods the
+shell's real handlers call (DispatchClick, InsertText, SendKey,
+Evaluate); UIA SetScrollPercent (an accessibility call, not
+input injection) covered the native-scroll corollary. Only the
+OS delivery link (message queue -> tap handler) is unmeasured;
+the dispatch code measured is the shell's own. Fixture:
+input-audit.html (8 s busy listeners of each kind; the fixture
+was rebuilt with static bands after the script-created bands
+exposed the cascade gap recorded below). Three runs (owner on
+x2, owner off x1) agree within noise; numbers below are the
+final owner-on run with the owner-off run in brackets.
+
+Measured map:
+
+- Click: DispatchClick runs synchronously on the UI thread
+  under the engine gate. Issued 0.7 s into an 8 s owner-busy
+  timer callback, the click round trip was 14,907 ms
+  [14,855]: ~6.5 s waiting for the gate, then the handler's own
+  8 s on the UI thread. With owner off the decomposition is
+  the same numbers by a different mechanism (the timer busy
+  runs on the UI thread, so the dispatch queues behind it).
+- /eval probe (UI-marshalled, then gate): 7,474 ms [7,407]
+  during the owner busy - the UI thread blocks acquiring the
+  gate while the owner holds it. Chrome that initiates a gated
+  call inherits this wait.
+- Navigation acknowledgement: issued 2.3 s into the click
+  handler's UI-thread busy, ack took 5,612 ms [5,643] -
+  approximately the handler remainder; completion followed
+  ~0.2-0.3 s after the ack. Issued during owner-only activity
+  (WS6 run 2), ack was 34 ms: the ack is immediate unless the
+  UI thread itself is busy or gate-blocked.
+- Windows' own verdict: 15 hung-window samples (~3 s at the
+  sampler's cadence) in the owner-on run.
+- Focus/keyboard semantics (verified, both configs): click
+  focuses the input (activeElement); typing through the
+  control host inserts text and fires exactly one input event
+  per insertion; Backspace edits (hello -> hell); the keydown
+  listener count stayed 0 throughout - there is no keydown/
+  keyup JS dispatch anywhere; keys route to the control host
+  only.
+- Wheel: no wheel event implementation exists in the shell,
+  view or bindings. Native MAUI scrolling works (UIA jump
+  0 -> 50% verified), the wheel listener count stayed 0, and
+  preventDefault on wheel is impossible today - a page cannot
+  cancel scrolling. Platform gap, not a dispatch-path issue.
+- Pointermove/mousemove: the pointer handler updates
+  hover/selection state only and dispatches no JS; the
+  pointermove listener count stayed 0 through the run.
+  Platform gap.
+- Control/lifecycle events (input/change/submit/...):
+  synchronous DispatchControlEvent under the gate, on
+  whichever thread drives the host action - the same class as
+  click.
+
+Dispositions (proposals; WS2 was measure-only):
+
+- Click + control-event dispatch: the one remaining measured
+  UI-thread JS path. LEAVE for now, with the reason recorded:
+  moving dispatch to the owner does not shorten the page's own
+  busy time; it unfreezes chrome and the navigation ack
+  (measured value: ack 5,612 ms -> ~34 ms) at the price of
+  event-ordering semantics against paints/selection that need
+  their own design pass. Proposed as the next slice for the
+  advisor's/user's decision, not built here.
+- Gate-blocked UI thread during owner activity: inherent to
+  the shared-engine lock; snapshot paint is the mitigation for
+  visuals. No change proposed.
+- Wheel / keyboard / pointermove JS events: platform gaps,
+  independent of the dispatch question; wheel's missing
+  preventDefault is the semantically load-bearing one.
+  Feature decisions, not hardening fixes.
+
+Incidental finding (platform, outside this programme's scope,
+recorded for the owning programme): class-selector styles do
+not reach elements created from script - by className,
+setAttribute('class') or classList (all three probed; boxes
+lay out at height 0 where a static twin gets its class
+height). ID-selector styles on static elements work. This is
+a cascade-invalidation gap on DOM mutation; it also means
+script-built fixtures must use static markup or inline styles.
+
+Incidental tooling note: the debug server's /text endpoint
+takes the text as the POST body (the bench's first phase-A
+run sent it as a query value and inserted nothing while still
+firing the input event - a bench defect, found and fixed;
+the endpoint itself is correct).
+
+### WS3 (P0) - Full matrix, pixel endpoint: COMPLETE
+
+Paint-entry matrix (sb-gate2's evidence shape, gathered with
+UIA scroll provocations instead of OS wheel input for the
+reason in WS2; counts are paint entries strictly inside the
+busy window's interior [start+1 s, start+7 s] from timestamped
+log lines, so queued paints landing after the busy cannot
+inflate a cell). All 16 cells (4 fixtures x 4 configurations)
+ran clean; the pattern is identical across timer, fetch,
+mutate and module fixtures:
+
+| config  | paint entries in busy | snapshot paints in busy |
+|---------|-----------------------|-------------------------|
+| base    | 0                     | 0                       |
+| snap    | 0                     | 0                       |
+| owner   | 0                     | 0                       |
+| both    | 2                     | 4                       |
+
+The module fixture's busy now executes in every configuration
+(the WS1 fix; its log shows the on-demand fetch with the page
+referrer). Snapshot-only paints nothing during the busy
+because the settled callback occupies the UI thread;
+owner-only paints nothing because paint dispatch waits for
+the gate; only the two together paint.
+
+Rendered-content endpoint (sb-r4-visual2.ps1; the visual
+method, sanity-gated - one timer-both attempt voided on an
+insane baseline and was rerun), decisive cells:
+
+| fixture | config | first pixel movement | UIA ack | presented updates during the 10 s busy |
+|---------|--------|----------------------|---------|----------------------------------------|
+| timer   | base   | 9,045 ms             | 8,821 ms (the accessibility call itself waits out the busy) | 0 - one update, after the busy |
+| timer   | both   | 209 ms               | 6 ms    | the scroll presented at +209 ms |
+| fetch   | base   | 9,283 ms             | 9,090 ms | 0 - one update, after the busy |
+| fetch   | both   | 199 ms               | 1 ms    | the scroll presented at +199 ms |
+
+Final scroll position converges to the requested 50% in every
+cell (base reads back 49.88%, both exactly 50%). On the
+advisor's 43-entries question: entries are provocations
+answered; what was PRESENTED is now established - in the both
+configuration the scrolled frame reaches the screen ~0.2 s
+after the input, mid-busy; in every other configuration
+nothing is presented until the busy ends. (A discrete jump
+has exactly one new frame to present; the longest
+visual-update gap equals the first-movement latency in these
+cells.) Snap-only and owner-only pixel cells were not run:
+their interior paint-entry counts are 0, and Report 4's
+endpoint runs already established snap-only presentation
+behaviour.
+
+### WS4 (P1) - Spatial index extended acceptance: PASSED
+
+App-level runs (NCT_FRAG_INDEX, NCT_PAINT_TRACE; visited =
+fragments the painter walked per paint):
+
+| fixture | index | visited | drawn | build | entries | always |
+|---------|-------|---------|-------|-------|---------|--------|
+| long-text (156,006) | off | 156,006 | ~330 | - | - | - |
+| long-text | on | 368-494 | identical | 22-26 ms | 168,990 (1.08x) | 2 |
+| long-text + snapshot | on | 368-494 | identical | 20-26 ms | 168,990 | 2 |
+| many-fragments (73,206) | off | 73,206 | 208 | - | - | - |
+| many-fragments | on | 319 | 208 | 17-22 ms | 79,668 (1.09x) | 2 |
+| shadow-heavy (30,002; 10,000 shadowed divs) | off | 30,002 | 10,042 | - | - | - |
+| shadow-heavy | on | 10,060 | 10,042 | 9-13 ms | 31,564 | 10,002 |
+| Slashdot captured (5,959) | off | 5,959 | 410 | - | - | - |
+| Slashdot captured | on | 463 | 410 | 2-3 ms | 6,523 | 1 |
+| Slashdot live (5,693) | on | 641 | 438 | 0-3 ms | 6,282 | 1 |
+
+- Benefit: 99.7% visited reduction on long-text, 99.6% on
+  many-fragments, 92% on captured Slashdot; drawn counts are
+  identical with and without the index in every cell.
+- Snapshot + index compose: the snapshot paints walk the same
+  indexed candidate counts (the snapshot paints from the same
+  committed state the index was built on).
+- Shadow-heavy worst case, measured: the always set is 10,002
+  (10,000 shadow carriers + the root chain) and visited is
+  10,060 - the benefit collapses to ~3x from ~300x, exactly
+  the always-set bound the design predicts. Pages dense with
+  box-shadow are the index's weak case; the number is now on
+  record.
+- Threshold: an 882-fragment document builds NO index (no
+  band-index log line; visited = 882); a 1,122-fragment
+  document builds one (visited 466). The 1,000-fragment gate
+  behaves as designed.
+- Mutation: after an innerHTML append grew the document
+  1,604 -> 3,204 fragments, the index was rebuilt for the new
+  layout (entries 1,832 -> 3,523) and the next paint visited
+  191 - generation replacement is correct (the band-index
+  gen= label is the navigation generation; replacement happens
+  within it).
+- Live Slashdot rebuilt the index across a dozen layout
+  generations as content streamed in, 0-3 ms each; no
+  regression observed.
+- Memory (process private bytes after settle, index off ->
+  on): long-text 289.4 -> 295.4 MB (+6.0), many-fragments
+  349.3 -> 355.3 MB (+6.0), shadow-heavy 222.0 -> 230.7 MB
+  (+8.7), Slashdot captured 180.8 -> 181.4 MB (+0.6). The
+  deltas are the same order as process noise between
+  launches; the index structures themselves are ~1-5 MB by
+  entry count (169k entries worst case).
+- Pixel equivalence beyond section 108's bands: Checks
+  section 111 (all passing) - shadow-only band, clipped
+  child, transformed element, diagonal (x+y) cull rect,
+  inside the spanning element; candidates are provably
+  vertical-only (a horizontal cull shift changes no
+  candidates; the painter culls horizontally per candidate).
+  The app-level wide-tall cell (602 fragments) is below the
+  index threshold, so diagonal candidate behaviour rests on
+  section 111, recorded as such.
+- Surface-rewrite/presentation cost with the indexed painter
+  (long-text, steady-state surface paints): 15-20 ms -> 5-8 ms
+  per paint. The residual is drawing the ~330 visible
+  fragments themselves. Per the ruling, the retained-raster
+  question stays closed: no clear residual cost remains for
+  it to attack. The number is reported either way, as
+  instructed.
+
+The index is the first activation candidate and this pass
+found no blocker: benefit proven at every scale tested,
+correctness pixel-gated, build cost 0-26 ms, retained cost a
+few MB.
+
+### WS5 (P1) - Horizontal extended correctness: COVERED, 3 divergences recorded
+
+Checks section 112 (all passing): both axes overflow
+together (w >= 2400, h >= 2500 on an 800x600 viewport); the
+link paints at a combined (1600, 2400) scroll offset
+(pixel-verified) and hit-tests at the combined document
+position; removing the wide element shrinks the horizontal
+range to the next-widest content (2,000 <= w < 2,400); at a
+2,600 px viewport the 2,400 px content no longer overflows.
+Navigation reset verified live: scrolled to (50%, 50%) on
+wide-tall, navigate away and back - both offsets read 0.
+
+Divergences of the border-box union from CSS scrollable
+overflow, measured in section 112 (printed, not asserted -
+explicit open items, no scope expansion):
+
+- D1 transformed extent: a 400 px element translated
+  +2,000 px reports overflow width 800 (the viewport floor);
+  its painted content reaches 2,400 and is NOT reachable by
+  scrolling.
+- D2 clipped descendants: a 2,000 px child inside a 300 px
+  overflow:hidden parent reports root overflow width 2,008 -
+  clipped content inflates the root scroll range.
+- D3 root overflow restrictions: html{overflow-x:hidden}
+  with 2,400 px content still reports 2,408 - the root
+  restriction is not respected by the range computation.
+
+Display scaling (150%): NOT RUN. Changing the rig's display
+scale mid-session would disrupt the user's desktop; per the
+brief this is recorded as not-run with that reason. Extent/
+paint/pointer conversion at 150% remains unverified.
+
+### WS6 (P1) - Lifecycle stress + feature-disable: PASSED, one defect found
+
+- Navigation cycles under owner+snapshot: 6 cycles (tall,
+  gate-timer-3000, short, wide, Slashdot captured, short) -
+  all completed, acks 1-235 ms, every new page eval-live.
+  Process threads 62 -> 75 across the run (the step is at the
+  Slashdot cycle - image/network threads; no per-cycle
+  growth).
+- Navigation during owner activity (extends section 107g to
+  the app shell): issued mid-busy on gate-timer-8000 - ack
+  34 ms, navigation completed, new page eval-live.
+- Queued host completion across navigation: navigate away
+  mid-fetch on gate-fetch-8000 - ack 36 ms, completed, new
+  page live, no exceptions.
+- Shutdown with pending work: stop issued against a settled
+  page with the owner armed and a timer pending - clean exit
+  in 436 ms. (A literal mid-callback shutdown was not
+  captured; the stop landed before the 8 s callback started.
+  Recorded as a partial.)
+- Feature-disable: a subsequent flags-off launch of the same
+  exe shows zero [owner] log lines, zero snapshot paint
+  lines, settles and evaluates normally, 60 threads (vs
+  62-75 flags-on) - no active owner and no stale snapshot
+  generation are observable after disable.
+- DEFECT FOUND by the cycles run (gen=6, the Slashdot
+  navigation): two relayouts ran concurrently (tid 2 and
+  tid 12) and one threw InvalidOperationException -
+  "Operations that change non-concurrent collections must
+  have exclusive access. A concurrent update was performed
+  on this collection and corrupted its state." The paint
+  caught it, the app recovered, and every subsequent cycle
+  and run was clean; it did not recur in runs 2-5. This is a
+  real relayout-concurrency defect on the snapshot+owner
+  surface and is a default-on blocker until diagnosed; it is
+  recorded here as an open item, not fixed in this pass
+  (diagnosis is its own slice).
+- Layout-cost decomposition (the if-time item; from the WS4
+  runs' logs): Slashdot captured - cascade (styles stage)
+  186 ms, full relayout 647-970 ms, transform compose
+  4-12 ms. Many-fragments - cascade 35 ms, relayout
+  5,334 ms. The binding cost is the relayout core (boxes +
+  geometry), not the cascade and not composition. Memo and
+  latest-wins were not revisited (closed).
+
+### Still open after Report 6
+
+- Relayout-concurrency defect (WS6): concurrent relayout
+  under owner+snapshot can corrupt a shared non-concurrent
+  collection. Diagnose before any default-on decision.
+- Default-on for owner + snapshot remains unauthorised; the
+  evidence now says "both" is the only configuration that
+  presents during a busy callback, and the defect above is
+  the standing blocker.
+- Input dispatch stays on the UI thread (WS2 disposition):
+  the proposed owner-queue dispatch slice awaits a decision.
+  Wheel/keyboard/pointermove JS events remain platform gaps.
+- Horizontal divergences D1-D3 (WS5) recorded with numbers;
+  150% display-scale verification still not run (session
+  disruption).
+- Class selectors do not style script-created elements
+  (incidental finding, WS2) - for the owning programme.
+- Carried, unchanged: the user's thumb-drag hand test; the
+  spin incident (no recurrence in this pass's ~40 bench
+  launches; still unresolved); PresentMon still absent from
+  the rig, so presentation timing rests on the visual
+  method; redirect identity for a first dynamic import and
+  data:/blob: module URLs (WS1 residuals).
+- Checks sections 110-112 are new in this pass and will need
+  the same landing care as 107-109 (the Tier 3 merge on
+  integration/next has its own sections; numbering must be
+  reconciled at landing, as the Report-5 record describes).
+
