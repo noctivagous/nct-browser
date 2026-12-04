@@ -1186,3 +1186,382 @@ against our DOM, which remains the consultation-gated
 cluster-opening item (slot distribution). The
 blocker itself is not the cluster; it is the door
 to it.
+
+## Phase 8 - tranche 4: missing-interface census + exposure (2026-12-04, worktree C:\dev\nct-yt1, browser 9a12c1c base, NO commit - parent lands)
+
+### Part A - census (evidence first)
+
+Method: (1) the patch table and global references were
+extracted from the served bundles themselves
+(C:\dev\yt4-bundles\: webcomponents-sd.js desktop build
+83407742, base.js POLYMER build ytmainappweb
+.base_module_set.en_US.wxh6OQFZMuo, kevlar-base.js
+ytmainappweb.kevlar_base.en_US.0b7WYLmuZlQ - YouTube
+serves BOTH base builds across runs, so every bisection
+result names its build; scheduler.js, spf.js,
+network.js and the two large inline bundles were also
+swept); (2) every candidate was probed against NCT's
+window in a harness page (typeof === 'undefined');
+(3) script 7's death order and script 26's failure were
+established by stub progression - exposing candidates
+one at a time in a harness context and observing which
+throw surfaces next.
+
+CORRECTION to the tranche-3 close-out: its attribution
+of script 7's death to HTMLSlotElement alone was the
+bundle-source read; the stub progression on the
+downloaded build shows the FIRST hard deaths are
+CDATASection, then Window, with HTMLSlotElement behind
+them. All three are unguarded patch-table entries and
+all three were blockers; the tranche-3 identification
+of the family and its size judgement stand.
+
+Script 7 (webcomponents-sd.js) - the patch table M,
+read from the bundle: EventTarget, Node, Text, Comment,
+CDATASection, ProcessingInstruction, Element,
+HTMLElement, HTMLSlotElement, DocumentFragment,
+Document, Window, CharacterData, XMLHttpRequest. Of
+these NCT already exposed all but four. Missing,
+load-time, UNGUARDED, in death order:
+
+1. CDATASection - REFERENCED (patch target: the
+   install loop does Object.create(b.prototype) over
+   ["Text","Comment","CDATASection",
+   "ProcessingInstruction"] with no guard). Death 1:
+   TypeError: undefined is not an object (evaluating
+   'b.prototype') - the exact error the real page
+   reported in tranche 3.
+2. ProcessingInstruction - REFERENCED (same loop).
+   Death 2, same shape.
+3. Window - REFERENCED (patch target: the installer
+   calls E(Window.prototype, ["dispatchEvent",
+   "addEventListener","removeEventListener"]) and the
+   capture-listener installer Gb() reads the saved
+   natives back as window.__shady_native_addEventListener
+   etc.). Death 3: ReferenceError: Can't find variable:
+   Window. Stub evidence adds a binding constraint: a
+   FAKE Window object is not enough - with one, install
+   proceeded and then died at 'window.__shady_native_
+   addEventListener is not a function', because the
+   polyfill saves the natives onto the prototype it
+   patches and reads them back through the window.
+   Window.prototype must therefore be the real global
+   object's prototype (in window's own chain).
+4. HTMLSlotElement - REFERENCED (patch target
+   M.HTMLSlotElement, applied by the table walker).
+   Behind deaths 1-3 in this build; the tranche-3
+   record stands as the same family's identification.
+5. CustomElementRegistry - REFERENCED, unguarded:
+   the bundle ends its define-wrap with
+   Object.defineProperty(window.CustomElementRegistry
+   .prototype, "define", {value: bd, configurable:
+   true}) immediately after assigning
+   window.customElements.define = bd. Existence is
+   required; coherence requires the registry object's
+   prototype to BE CustomElementRegistry.prototype, so
+   the two assignments describe one method.
+
+Guarded in script 7 (absence SAFE, not blockers):
+window.CSS (feature detection: !window.CSS ||
+!CSS.supports || ... selects the no-native-CSS path).
+
+Kevlar build (the other served base variant) -
+class definitions carry decorator metadata
+_.K("design:type", HTMLDivElement) as BARE identifier
+references evaluated at definition time: a missing
+global is a ReferenceError during script evaluation,
+not a deferred failure. CONFIRMED by run: with only
+CDATASection/ProcessingInstruction stubbed, the kevlar
+run died 'script 27: ReferenceError: Can't find
+variable: HTMLDivElement' after partial construction
+(element census 433 -> 596). REFERENCED (metadata
+values; not instantiated, not subclassed) counts in
+kevlar-base.js: HTMLDivElement 21, HTMLImageElement
+21, HTMLInputElement 10, HTMLTemplateElement 7
+(already exposed), HTMLButtonElement 5,
+HTMLAnchorElement 5, HTMLIFrameElement 5,
+HTMLTextAreaElement 5, HTMLCanvasElement 4,
+HTMLSelectElement 3, HTMLFormElement 2,
+HTMLFencedFrameElement 2, HTMLVideoElement 1,
+HTMLOptionElement 1, HTMLUnknownElement 1,
+HTMLStyleElement 1, HTMLLinkElement 1.
+
+Kevlar also: DOMException INSTANTIATED on a deferred
+path (new DOMException(message, name) in the abort
+machinery); CSS guard-referenced at load (typeof CSS
+!== "undefined" && CSS.supports?.(...); !window.CSS
+|| !CSS.supports || ...) with ONE deferred unguarded
+call, CSS.escape(id) inside a query helper.
+
+Polymer build (base.js): NO HTMLSlotElement reference
+in any spelling, and no load-time bare interface
+references at all. Its missing-interface references
+are DEFERRED only: instanceof HTMLIFrameElement (3x)
+and instanceof HTMLScriptElement (1x) inside
+functions; instanceof DOMException inside a catch in
+the storage-availability probe.
+
+Script 26 - CONCLUSION: there is no distinct missing
+interface in base.js. Its failure is the bundle's
+polyfill-availability / retry complex: the registry
+tests webcomponents availability as
+typeof ShadyDOM?.Wrapper === "function" (plus the
+custom-elements es5 adapter, Element.prototype
+.animate, fetch, IntersectionObserver); on failure it
+retries by re-loading webcomponents-sd.js through a
+dynamically inserted script element and eventually
+raises 'Required polyfill unavailable after retry'. A
+harness run with an unhandledrejection listener
+captured a rejection whose stack is confined to that
+machinery (KT6/lVX/GJ6 in the polymer build), and in
+stub runs where script 7 progressed past its first
+deaths, script 26 threw nothing. The synchronous
+'e.prototype' diagnostic appears and disappears
+between runs - reporting variance of the same failure,
+not a second missing global. Residual uncertainty,
+recorded honestly: the exact minified throw site
+inside the retry path was not isolated; the
+conclusion rests on the rejection-stack evidence, the
+source read of the availability test, and the stub
+runs.
+
+scheduler.js / network.js: no interface references.
+spf.js: globalThis.trustedTypes, guarded
+(if (!ma) return null) - absence safe. The two large
+inline bundles: no references to any missing
+interface.
+
+Probed ABSENT in NCT but NOT referenced by any served
+bundle (out of this tranche's scope by the census
+rule; recorded so the absence is a decision, not an
+oversight): Attr, NamedNodeMap, DOMTokenList,
+CSSStyleDeclaration (all exist as host classes
+internally; no global constructor), SVGElement and
+the SVG interface family, Range, Selection, DOMParser,
+XMLSerializer, the XPath family, indexedDB /
+IDBKeyRange, MediaSource / ManagedMediaSource,
+Worker, PerformanceObserver, ErrorEvent.
+
+Architectural facts the exposure had to fit (measured
+in the harness, not assumed): NCT's node wrappers are
+JSClass objects whose JS prototype is Object.prototype
+directly - Object.getPrototypeOf(element) is NOT any
+interface prototype, and Element.prototype carries no
+own appendChild. Interface prototype objects are
+identity shells: instanceof resolves through a
+name-based Symbol.hasInstance predicate, and members
+are host-dispatched from the wrapper class's static
+tables. 'Expose the real interface' in these bindings
+therefore means: the constructor global exists with
+the correct prototype chain AMONG the interface
+objects, instanceof resolves for real nodes, members
+page code calls are host-dispatched per node kind
+(the template.content pattern), and the prototype
+objects tolerate assignment/wrapping. Recorded
+standing deviation (pre-existing, NOT introduced or
+fixed here): because wrappers do not inherit the
+interface prototypes, a script's patch ON a prototype
+(e.g. the polyfill's wrapped appendChild) is stored
+and readable but is not in any wrapper's lookup chain;
+the polyfill's prototype patches are tolerated, not
+yet effective. That is the wrapper-inheritance
+question, separate from interface existence, and it
+bounds what Part C can show.
+
+### Part B - exposure (Checks section 133, 22 checks)
+
+All in DomBindings.cs (browser repo only; no engine
+change). The bindings' interface pattern is followed
+throughout: MakeInterface for the constructor global +
+prototype shell, the name-based Symbol.hasInstance
+predicate for instanceof, host dispatch for members.
+
+- CDATASection (parent Text.prototype) and
+  ProcessingInstruction (parent CharacterData.prototype):
+  patchable shells, Illegal constructors. instanceof is
+  never true for an engine node - the DOM model has no
+  such node kinds. Deviation recorded per Part A.
+- Window (parent EventTarget.prototype): constructor
+  global + prototype chain among the interface objects;
+  the hasInstance predicate resolves the global object
+  as a Window. The prototype CANNOT be placed in the
+  global object's own chain on this JSC build - measured,
+  not assumed: JSObjectSetPrototype on the global object
+  is a silent no-op and Object.setPrototypeOf(window, ...)
+  throws 'Cannot set prototype of immutable prototype
+  object'. Consequence in Part C.
+- HTMLSlotElement (parent HTMLElement.prototype) with
+  real members, host-dispatched like template.content:
+  `name` get/set reflects the name attribute (slot
+  elements only; every other element kind keeps its
+  pre-tranche undefined, so nothing else moved);
+  assignedNodes() / assignedElements() return empty
+  arrays; assignedSlot reads null on Element and Text
+  wrappers. Interface-present, distribution-absent -
+  distribution remains the consultation-gated cluster
+  and was NOT built.
+- The HTML*Element family for every element kind the
+  engine creates (a tag->interface table of 65
+  interfaces, HTMLMediaElement parenting Audio/Video):
+  instanceof resolves per tag for real elements;
+  HTMLUnknownElement implements the standard's
+  create-an-element rule (HTML-namespace element, tag
+  in no known set, not a valid custom element name,
+  not customized). HTMLFencedFrameElement is a shell
+  (kevlar metadata reference; no fenced-frame element
+  kind exists - <fencedframe> resolves to
+  HTMLUnknownElement, and the checks assert exactly
+  that).
+- CustomElementRegistry (Illegal): the registry
+  object's prototype is set to
+  CustomElementRegistry.prototype, so the bundle's two
+  assignments (customElements.define = bd and
+  defineProperty(CustomElementRegistry.prototype,
+  'define')) describe one method on one chain;
+  customElements instanceof CustomElementRegistry
+  resolves by the ordinary prototype walk. The registry
+  still defines and upgrades (checks).
+- DOMException: a REAL constructible - the one census
+  interface page code instantiates. Instances are
+  objects built on DOMException.prototype (whose
+  prototype is Error.prototype) carrying message /
+  name / legacy code; the 25 legacy code constants sit
+  on constructor and prototype; instanceof resolves
+  against both DOMException and Error. Recorded
+  deviation: instances carry no Error stack, and
+  NCT's own host-thrown named errors are separate
+  objects that do not resolve as DOMException.
+- CSS namespace object: `escape` implemented to the
+  CSSOM algorithm (a pure function - real semantics);
+  `supports` deliberately ABSENT: every load-path use
+  in the bundles is a feature-detection guard written
+  to handle exactly that absence, and a fabricated
+  supports would assert cascade knowledge the engine
+  does not have in that form. The one deferred
+  unguarded call (CSS.escape in a query helper) now
+  works.
+- Census amendments found by the close-out attempts
+  and exposed in the same tranche: AbstractRange +
+  Range (shells on the Object chain; no createRange,
+  no boundary-point machinery - interface-present,
+  range-machinery-absent) after home-t4's kevlar build
+  (dj9j8Ua1l2Y) died evaluating a bare Range reference;
+  AnimationEvent as a REAL event interface on the
+  tranche-3 pattern (EventState kind, init dictionary
+  animationName / elapsedTime / pseudoElement, parent
+  Event.prototype per spec; construction-only - NCT
+  fires no CSS animation events) after home-t4b and
+  watch-t4 died on its bare metadata reference. A
+  family sweep for other event interfaces
+  (TransitionEvent, ErrorEvent, MessageEvent,
+  ProgressEvent, PopStateEvent) found no other bare
+  references in the downloaded bundles.
+
+Checks section 133 (22 checks): per exposed interface -
+existence, prototype chain, instanceof on real
+elements, illegal-constructor throws, patch tolerance
+(a script-assigned prototype member is stored and
+invoked through the prototype; defineProperty on
+Window.prototype stores on the prototype object),
+slot name reflection + honest assigned* emptiness,
+DOMException construction, CSS.escape cases, the
+registry still upgrading, the Range chain, and
+AnimationEvent construction.
+
+Gates (final tree; Checks exe
+C:\dev\nct-yt1\src\Nct.Browser.Checks\bin\Debug\net10.0\
+Nct.Browser.Checks.exe, apphost SHA-256 939D9768...A73375;
+JavaScriptCore.dll 55FE02DF...57584CF41):
+
+- Production defaults: 2001 ok / 0 failed (1979
+  tranche-3 baseline + 22 new, all in section 133).
+- Three-opt-out (OWNER_PUMP / SNAPSHOT_PAINT /
+  OWNER_INPUT = 0): 1999 ok / 0 failed (the standing
+  -2 regime delta).
+- ParityChecks: exit 0 (exe SHA-256 C3DD9785...8E7).
+
+### Part C - close-out (instrumented re-attempts,
+Release app freshly built from the tranche-4 tree;
+app apphost SHA-256 5DF5F03D...B72ED, Nct.Browser.Core.dll
+F6202FE7...2E6FC in the app output; UA pinned,
+1280x800, stable settle; outputs
+C:\dev\yt-attempts\home-t4*, watch-t4*)
+
+Homepage (three runs - home-t4, home-t4b, home-t4c -
+because YouTube served different builds across them):
+
+- Script 7 (webcomponents-sd.js): the patch table now
+  PASSES - no throw at CDATASection, Processing
+  Instruction, Window or HTMLSlotElement in any run.
+  The bundle dies one step later, inside its own
+  installer: Gb() calls
+  window.__shady_native_addEventListener(...) and it
+  is not a function. The polyfill does NOT install.
+- The base bundle's interface deaths are GONE in the
+  final run: home-t4 (kevlar dj9j8Ua1l2Y) died on
+  Range, home-t4b on AnimationEvent - both exposed
+  under Part B's amendments - and home-t4c threw
+  NOTHING outside script 7. The missing-interface
+  family the census defined is closed for every build
+  served during the tranche.
+- Construction outcome UNCHANGED, and the reason is
+  now precise: with the polyfill dead at Gb, ytd-app
+  never upgrades and the DOM census still finds 0
+  ytd-* renderers. home-t4c correspondence: NCT 205
+  boxed, Chrome 200, matched 1, only-in-NCT 204 /
+  only-in-Chrome 199, verdict INCOMPARABLE (home-t4's
+  kevlar run boxed 249 NCT elements - partial class
+  evaluation before the Range death; the variance is
+  serving-side, recorded per run in the attempt dirs).
+
+Watch (aqz-KE-bpKQ; watch-t4, watch-t4b):
+
+- Script 7 dies at Gb, as on the homepage. Script 36's
+  AnimationEvent death (watch-t4) is gone in watch-t4b.
+  The player bundle (script 25) still throws the
+  stack-only error (V7a, player_es6 build 05692067,
+  base.js:5670:42; tranche 3 saw the same shape as
+  yAa at 6016 in its build) - the harness's exception
+  stringification surfaces no message, so no interface
+  is evidenced there; it is NOT a census item.
+- Correspondence (watch-t4b): NCT 85 boxed (tranche
+  3: 41), Chrome 3302, matched 6 with 4 ambiguous,
+  verdict INCOMPARABLE. The player bootstrap's DOM
+  growth continues; 0 ytd-* renderers.
+
+NEW FIRST BLOCKER: the polyfill installer's Gb step -
+an ENGINE-EMBEDDING item, not an interface item. Its
+anatomy, all measured in this tranche: (1) the
+installer saves natives only from own descriptors on
+the interface prototypes (E reads
+Object.getOwnPropertyDescriptor(proto, name) and
+tolerates absence); NCT's EventTarget.prototype
+carries no descriptors - the methods are
+host-dispatched from the wrapper classes and the
+global's own properties - so nothing is saved even
+onto the prototype; (2) Gb then reads the saved
+native through `window`, and this JavaScriptCore
+build's global object has an immutable [[Prototype]]
+(setPrototypeOf throws; the C-API call no-ops), so
+window can never inherit EventTarget.prototype or
+Window.prototype and the read can never resolve.
+What the polyfill itself would call next is also
+known from its source: its distribution machinery
+runs in JS over document.createTreeWalker, Mutation
+Observer and createHTMLDocument (all present since
+tranches 1-2) - but its patched prototype methods
+only take effect if NCT's wrappers actually inherit
+the interface prototypes, which today they do not
+(the standing deviation recorded in Part A).
+Size judgement: LARGE and cluster-opening. The fix
+is realm construction in the JSC embedding (a global
+object born with the Window -> EventTarget chain)
+together with the wrapper-inheritance question -
+the same architectural ground the slot-distribution
+consultation was already circling, since patched
+prototypes that no object inherits cannot distribute
+anything. Under the proportionate-consultation rule
+this is a full-design-discussion item BEFORE any
+building; it is recorded here as the door the
+programme now stands at, and nothing in this tranche
+pre-empts it.

@@ -726,3 +726,40 @@ section.
   (HTMLSlotElement identified; small surface item,
   door to the consultation-gated slot-distribution
   cluster).
+
+## Phase 8 - tranche 4 re-attempts (2026-12-04) - missing-interface census close-out
+
+Re-runs of the homepage and watch attempts on the
+tranche-4 tree (browser 9a12c1c + tranche-4 changes
+uncommitted; Release app freshly built, Nct.Browser.Core.dll
+F6202FE7...2E6FC in the app output; JavaScriptCore.dll
+55FE02DF...84CF41; UA pinned on both engines, 1280x800,
+DSF 1, --settle stable). Run outputs:
+C:\dev\yt-attempts\home-t4\, home-t4b\, home-t4c\,
+watch-t4\, watch-t4b\. Full record:
+tasks-lists/youtube-capability-programme.md, tranche 4.
+
+- Homepage: verdict INCOMPARABLE (exit 2) in every run.
+  Final run (home-t4c): NCT 205 boxed, Chrome 200,
+  matched 1, only-in-NCT 204 / only-in-Chrome 199 -
+  the served skeleton vs the constructed app, as
+  since phase 5. Script throws fell to exactly ONE:
+  script 7's installer dies at its Gb step
+  (window.__shady_native_addEventListener is not a
+  function) AFTER passing the whole patch table; the
+  base bundle threw nothing in the final run (earlier
+  tranche-4 runs caught and closed its Range and
+  AnimationEvent deaths). Construction still does
+  not begin: 0 ytd-* renderers, ytd-app never upgraded.
+- Watch (aqz-KE-bpKQ): verdict INCOMPARABLE.
+  NCT 85 boxed (tranche 3: 41), Chrome 3302, matched 6
+  (4 ambiguous), only-in-NCT 74 / only-in-Chrome 3291.
+  Throws: script 7 (Gb, as homepage) and the player
+  bundle's stack-only throw (message not surfaced by
+  the harness; no interface evidenced).
+- The correspondence question is unchanged because the
+  page-state question is unchanged; what changed is
+  that the blocker is no longer an interface at all -
+  it is the JSC embedding's immutable global prototype
+  plus wrapper non-inheritance, recorded with its
+  anatomy and size judgement in the capability ledger.
