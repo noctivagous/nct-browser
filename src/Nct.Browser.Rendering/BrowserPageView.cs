@@ -4209,20 +4209,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             map = CssTransform.ComposeMap(document, styles, layout);
             transformHitCache = (layout, map);
         }
-        if (map.Count == 0) return layout.HitTest(x, y);
+        // CSS visual effects (slice E, §112): content-visibility skips
+        // and clip-path/mask exclusions apply here, on the page point
+        // (each clip owner maps through its own transform). Without
+        // effects this walk is the layout hit test with the same box
+        // rule; without a document or styles it is the layout test.
+        var effects = new CssVisualEffects.HitContext(document, styles, layout,
+            map.Count == 0 ? null : map);
         for (int i = layout.Fragments.Count - 1; i >= 0; i--)
         {
             var fragment = layout.Fragments[i];
             if (fragment.HitTestTransparent) continue;
             double px = x, py = y;
-            if (fragment.SourceNodeId is { } id && map.TryGetValue(id, out var matrix))
+            if (map.Count > 0 && fragment.SourceNodeId is { } id && map.TryGetValue(id, out var matrix))
             {
                 if (!matrix.TryInvert(out var inverse)) continue;
                 var point = inverse.MapPoint(new SKPoint((float)x, (float)y));
                 px = point.X; py = point.Y;
             }
             var r = fragment.BorderBox;
-            if (px >= r.X && px < r.X + r.Width && py >= r.Y && py < r.Y + r.Height) return fragment;
+            if (px >= r.X && px < r.X + r.Width && py >= r.Y && py < r.Y + r.Height
+                && CssVisualEffects.HitKept(effects, fragment, x, y)) return fragment;
         }
         return null;
     }

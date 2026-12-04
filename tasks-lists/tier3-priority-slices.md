@@ -168,3 +168,67 @@ hand-computed matrix compositions, inverse round trip,
 serialisation, TypeError probes). Full gate after the slice:
 Browser Checks 1,593 ok / 0 failed, ParityChecks exit 0.
 No engine changes in this slice.
+
+## Slice E — Visual effects: filter, clip-path, mask, content-visibility (§112)
+
+Built in the paint layer (Rendering/CssVisualEffects.cs, consumed
+by FragmentPainter.Paint and BrowserPageView.HitFragment; no
+cascade or layout-engine changes — the properties already flow
+through the generic computed-style string map).
+
+Paint seam: one open effect stack across the fragment loop, synced
+to each fragment's chain by common prefix. An element's group is
+its subtree (found by walking BrowserDocument parents); a filter
+applies to the whole rendered group through one saveLayer per
+function, never per fragment. Order inside one element,
+outermost first: mask, clip, then filter functions in reverse CSS
+order, so sequential saveLayers compose exactly left-to-right and
+a same-element blur is cut by its own clip (filter, then clip,
+then mask). Clip geometry is baked to device space with the
+owner's composed transform; hit-testing inverse-maps the page
+point through each clip/mask owner's own transform.
+
+Built: filter brightness/contrast/saturate/grayscale/sepia/invert/
+opacity/hue-rotate (SKColorFilter colour matrices; the hue-rotate
+row-1 coefficients were corrected against the normative SVG
+matrix in Filter Effects 1 §13 — the first draft had the wrong
+middle row, caught by review, not by a failing check), blur and
+drop-shadow (SKImageFilter saveLayer groups; an invalid function
+voids the whole declaration, identity functions skip the layer);
+clip-path inset (plain, percentages against the border box),
+circle/ellipse (length/percentage/closest-side/farthest-side,
+at-position) and polygon (nonzero/evenodd), painted via
+canvas.ClipPath and excluded from hit-testing; mask-image and
+bare-gradient mask shorthand limited to linear/repeating-linear
+gradients (stop alpha, or stop luminance via mask-mode:luminance,
+precomputed into a DstIn alpha ramp), applied at paint and
+excluded from hit-testing below 0.5 alpha; content-visibility:
+hidden (whole subtree neither paints nor hit-tests; layout still
+generates and sizes the boxes, so layout cost is unchanged),
+auto (renders normally). visibility:hidden for HTML boxes is
+unimplemented, as before this slice (still paints and hit-tests
+normally); the slice changes nothing there.
+
+NOT BUILT (recorded, not faked): backdrop-filter (no cheap
+backdrop snapshot at this seam); clip-path:url() (SvgPainter has
+no clip-path machinery, so a parallel clipPath-unit mapping would
+be a second slice); inset() round, geometry-box-only and unknown
+clip shapes (drop to no clipping); non-gradient masks, mask layer
+lists, unknown mask-modes (mask ignored); content-visibility:auto
+off-screen skipping (content is never lost); filter url() (voids
+the declaration); positioned descendants filter in their own
+layer rather than their ancestor's group run; snapshot (gate-free,
+document-less) paints skip effects; a host's filter/clip does not
+extend into its shadow content; blur under a non-uniform transform
+filters in device pixels.
+
+Checks §112: 29 checks (per-function painted pixels incl.
+invert #336699→#cc9966, contrast(0)→mid-grey pinning the 0..1
+colour-matrix offset scale, drop-shadow silhouette pixel,
+sepia exact (100,89,69); inset 25%/50%, polygon in/out; hidden
+paints nothing while keeping its layout box, auto normal;
+clip/hidden overlays falling through to under-links via
+HitTestLink with overlap guards, filtered link still resolving;
+alpha and luminance gradient masks). Full gate after the slice:
+Browser Checks 1,622 ok / 0 failed (exit 0). No engine changes
+in this slice.

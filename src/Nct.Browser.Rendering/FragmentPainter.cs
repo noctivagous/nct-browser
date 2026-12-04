@@ -102,9 +102,22 @@ public static class FragmentPainter
         if (PaintTrace.Enabled) PaintTrace.ComposeEntries = transforms?.Count ?? 0;
         if (transforms is { Count: 0 }) transforms = null;
 
-        foreach (var fragment in layout.Fragments)
+        // CSS visual effects (slice E, §112): per-fragment effect
+        // chains for filter/clip/mask groups and content-visibility
+        // skips. Needs the document for ancestry; snapshot paints pass
+        // none and skip effects (see CssVisualEffects).
+        CssVisualEffects.Plan? effects = null;
+        if (document is not null && CssVisualEffects.UsesEffects(styles))
+            effects = CssVisualEffects.BuildPlan(document, styles, layout, transforms);
+        var effectOpen = new List<CssVisualEffects.EffectOp>();
+
+        for (int fi = 0; fi < layout.Fragments.Count; fi++)
         {
+            var fragment = layout.Fragments[fi];
             if (PaintTrace.Enabled) PaintTrace.Visited++;
+            // content-visibility: hidden — neither paint nor hit-test;
+            // the layout (and its cost) is unchanged.
+            if (effects is not null && effects.Skip[fi]) { if (PaintTrace.Enabled) PaintTrace.Culled++; continue; }
             var rect = fragment.BorderBox;
             if (rect.Width <= 0 || rect.Height <= 0) continue;
             var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
@@ -130,6 +143,10 @@ public static class FragmentPainter
                 bool neverCull = shadowNodes is not null
                     ? fragment.SourceNodeId is { } shadowId && shadowNodes.Contains(shadowId)
                     : HasBoxShadow(fragment.SourceNodeId is { } probeId && styles.TryGetValue(probeId, out var probeStyle) ? probeStyle : null);
+                // A filter spreads pixels past the border box (blur,
+                // drop-shadow), so a filtered group's fragments are
+                // never culled — the same rule shadows follow.
+                if (effects is not null && effects.InFiltered[fi]) neverCull = true;
                 if (!neverCull)
                 {
                     var test = hasMatrix ? matrix.MapRect(skRect) : skRect;
@@ -149,6 +166,9 @@ public static class FragmentPainter
                 canvas.Concat(matrix);
                 transformed = true;
             }
+            // Group effects span fragments, so they sync outside the
+            // per-fragment transform save (which stays innermost).
+            if (effects is not null) CssVisualEffects.SyncPaint(canvas, effectOpen, effects.Chains[fi]);
             if (fragment.Text is null)
             {
                 // Outer shadows paint below the element's own
@@ -265,6 +285,9 @@ public static class FragmentPainter
             if (transformed) canvas.Restore();
             if (PaintTrace.Enabled) PaintTrace.Drawn++;
         }
+        // Effect layers close before the popup: popups are page UI and
+        // never inherit element effects.
+        if (effects is not null) CssVisualEffects.PopAll(canvas, effectOpen);
         // An open control popup paints last, above the page.
         if (popup is not null) PaintPopup(canvas, popup);
     }

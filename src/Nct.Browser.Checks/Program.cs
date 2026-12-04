@@ -7036,6 +7036,108 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("111: skipped (no Lexbor/JSC)");
 
+// ---- 112. Visual effects: css-masking, css-filter-effects,
+// content-visibility (Tier-3 slice E). Filters paint through a
+// per-element saveLayer group (never per-fragment); clip-path clips
+// at paint and excludes hit-testing; content-visibility:hidden
+// paints and hit-tests nothing while keeping its layout box;
+// auto renders normally. Recorded NOT BUILT: backdrop-filter,
+// clip-path:url(), non-gradient masks (see the slice record).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fxFetch = new VisualEffects112Fetcher();
+    using var fxView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fxFetch), fxFetch, networkGrant);
+    await fxView.NavigateAsync(new Uri("https://fx112.test/"));
+    fxView.Relayout(800, 600);
+    var fxLayout = fxView.Layout!;
+    Nct.Layout.Rect BoxOf(string id)
+    {
+        var nodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == id).Id;
+        return fxLayout.Fragments.First(f => f.SourceNodeId == nodeId && f.Text is null).BorderBox;
+    }
+    int fxHeight = Math.Max(600, (int)Math.Ceiling(fxLayout.ContentHeight) + 20);
+    SkiaSharp.SKColor PixelAt(double x, double y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, fxHeight));
+        fxView.Paint(surface.Canvas, 800);
+        surface.Canvas.Flush();
+        using var snapshot = surface.Snapshot();
+        using var bitmap = SkiaSharp.SKBitmap.FromImage(snapshot);
+        return bitmap.GetPixel((int)x, (int)y);
+    }
+    SkiaSharp.SKColor Centre(string id)
+    {
+        var b = BoxOf(id);
+        return PixelAt(b.X + b.Width / 2, b.Y + b.Height / 2);
+    }
+    var brightPx = Centre("bright");
+    Check(brightPx.Red < 30 && brightPx.Green < 30 && brightPx.Blue < 30, $"112: filter brightness(0) paints black (pixel {brightPx})");
+    var invertPx = Centre("invert");
+    Check(Math.Abs(invertPx.Red - 204) <= 6 && Math.Abs(invertPx.Green - 153) <= 6 && Math.Abs(invertPx.Blue - 102) <= 6, $"112: filter invert() complements #336699 (pixel {invertPx})");
+    var grayPx = Centre("gray");
+    Check(grayPx.Red is >= 40 and <= 70 && grayPx.Green is >= 40 and <= 70 && grayPx.Blue is >= 40 and <= 70
+        && Math.Max(grayPx.Red, Math.Max(grayPx.Green, grayPx.Blue)) - Math.Min(grayPx.Red, Math.Min(grayPx.Green, grayPx.Blue)) <= 8, $"112: filter grayscale() desaturates red (pixel {grayPx})");
+    var fopPx = Centre("fop");
+    Check(fopPx.Red > 240 && fopPx.Green is >= 100 and <= 160 && fopPx.Blue is >= 100 and <= 160, $"112: filter opacity() blends red over the page (pixel {fopPx})");
+    var huePx = Centre("hue");
+    Check(huePx.Red < 30 && huePx.Green is >= 95 and <= 125 && huePx.Blue is >= 95 and <= 125, $"112: filter hue-rotate(180deg) turns red toward teal (pixel {huePx})");
+    var sepiaPx = Centre("sepia");
+    Check(Math.Abs(sepiaPx.Red - 100) <= 12 && Math.Abs(sepiaPx.Green - 89) <= 12 && Math.Abs(sepiaPx.Blue - 69) <= 12, $"112: filter sepia() warms red (pixel {sepiaPx})");
+    var contrastPx = Centre("contrast");
+    Check(contrastPx.Red is >= 110 and <= 146 && contrastPx.Green is >= 110 and <= 146 && contrastPx.Blue is >= 110 and <= 146, $"112: filter contrast(0) paints mid grey (pixel {contrastPx})");
+    var dropBox = BoxOf("drop");
+    var dropPx = Centre("drop");
+    var dropShadowPx = PixelAt(dropBox.X + dropBox.Width + 5, dropBox.Y + dropBox.Height / 2);
+    Check(dropPx.Red > 200 && dropPx.Green < 80 && dropPx.Blue < 80, $"112: the drop-shadow source keeps its colour (pixel {dropPx})");
+    Check(dropShadowPx.Green > 200 && dropShadowPx.Red < 80 && dropShadowPx.Blue < 80, $"112: filter drop-shadow() paints the offset silhouette (pixel {dropShadowPx})");
+    var blurPx = Centre("blur");
+    Check(blurPx.Red > 200, $"112: filter blur() keeps the group's content (pixel {blurPx})");
+    var clipBox = BoxOf("clip25");
+    var clipInPx = Centre("clip25");
+    var clipOutPx = PixelAt(clipBox.X + 5, clipBox.Y + clipBox.Height / 2);
+    Check(clipOutPx.Red > 200 && clipOutPx.Green > 200 && clipOutPx.Blue > 200, $"112: clip-path inset(25%) leaves the outer ring unpainted (pixel {clipOutPx})");
+    Check(clipInPx.Green > 140 && clipInPx.Red < 60 && clipInPx.Blue < 60, $"112: clip-path inset(25%) keeps the middle (pixel {clipInPx})");
+    var clip50Px = Centre("clip50");
+    Check(clip50Px.Red > 200 && clip50Px.Green > 200 && clip50Px.Blue > 200, $"112: clip-path inset(50%) clips the whole box (pixel {clip50Px})");
+    var polyBox = BoxOf("poly");
+    var polyInPx = PixelAt(polyBox.X + 10, polyBox.Y + 30);
+    var polyOutPx = PixelAt(polyBox.X + 90, polyBox.Y + 35);
+    Check(polyInPx.Blue > 200 && polyInPx.Red < 60 && polyInPx.Green < 60, $"112: clip-path polygon() keeps the triangle (pixel {polyInPx})");
+    Check(polyOutPx.Red > 200 && polyOutPx.Green > 200 && polyOutPx.Blue > 200, $"112: clip-path polygon() cuts outside the triangle (pixel {polyOutPx})");
+    var cvHiddenBox = BoxOf("cvhidden");
+    var cvHiddenPx = PixelAt(cvHiddenBox.X + cvHiddenBox.Width / 2, cvHiddenBox.Y + cvHiddenBox.Height / 2);
+    Check(cvHiddenPx.Red > 200 && cvHiddenPx.Green > 200 && cvHiddenPx.Blue > 200, $"112: content-visibility:hidden paints nothing (pixel {cvHiddenPx})");
+    var hiddenNodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == "cvhidden").Id;
+    Check(fxLayout.Fragments.Any(f => f.SourceNodeId == hiddenNodeId && f.Text is null), "112: content-visibility:hidden keeps its layout box (layout cost unchanged)");
+    var cvAutoPx = Centre("cvauto");
+    Check(Math.Abs(cvAutoPx.Red - 0x12) <= 6 && Math.Abs(cvAutoPx.Green - 0x34) <= 6 && Math.Abs(cvAutoPx.Blue - 0x56) <= 6, $"112: content-visibility:auto paints normally (pixel {cvAutoPx})");
+    var underBox = BoxOf("under");
+    var clipHitBox = BoxOf("cliphit");
+    Check(Math.Abs(clipHitBox.X - underBox.X) < 1 && Math.Abs(clipHitBox.Y - underBox.Y) < 1, "112: the clip hit-test overlay overlaps its link");
+    Check(fxView.HitTestLink(underBox.X + 25, underBox.Y + 20) is null, "112: hit testing the kept half of a clipped box finds no link");
+    Check(fxView.HitTestLink(underBox.X + 75, underBox.Y + 20) == "https://fx112.test/under", "112: hit testing the clipped-away half falls through to the link below");
+    var under2Box = BoxOf("under2");
+    var cvHitBox = BoxOf("cvhithide");
+    Check(Math.Abs(cvHitBox.X - under2Box.X) < 1 && Math.Abs(cvHitBox.Y - under2Box.Y) < 1, "112: the hidden hit-test overlay overlaps its link");
+    Check(fxView.HitTestLink(under2Box.X + 50, under2Box.Y + 20) == "https://fx112.test/under2", "112: hit testing a content-visibility:hidden box falls through to the link below");
+    var flinkBox = BoxOf("flink");
+    Check(fxView.HitTestLink(flinkBox.X + 50, flinkBox.Y + 20) == "https://fx112.test/flink", "112: a filtered link still resolves its target");
+    var maskBox = BoxOf("maskbox");
+    var maskLeftPx = PixelAt(maskBox.X + 10, maskBox.Y + 20);
+    var maskRightPx = PixelAt(maskBox.X + 90, maskBox.Y + 20);
+    Check(maskLeftPx.Red > 200 && maskLeftPx.Green < 80 && maskLeftPx.Blue < 80, $"112: mask-image gradient keeps the opaque end (pixel {maskLeftPx})");
+    Check(maskRightPx.Red > 200 && maskRightPx.Green > 200 && maskRightPx.Blue > 200, $"112: mask-image gradient clears the transparent end (pixel {maskRightPx})");
+    var maskLumBox = BoxOf("masklum");
+    var maskLumLeftPx = PixelAt(maskLumBox.X + 10, maskLumBox.Y + 20);
+    var maskLumRightPx = PixelAt(maskLumBox.X + 90, maskLumBox.Y + 20);
+    Check(maskLumLeftPx.Red > 200 && maskLumLeftPx.Green < 80 && maskLumLeftPx.Blue < 80, $"112: luminance masking keeps the white end (pixel {maskLumLeftPx})");
+    Check(maskLumRightPx.Red > 200 && maskLumRightPx.Green > 200 && maskLumRightPx.Blue > 200, $"112: luminance masking clears the black end (pixel {maskLumRightPx})");
+    var visNodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == "vishide").Id;
+    Check(fxLayout.Fragments.Any(f => f.SourceNodeId == visNodeId && f.Text is null), "112: visibility:hidden keeps its layout fragment (behaviour unchanged)");
+    Console.WriteLine("Browser visual-effects checks passed");
+}
+else Console.WriteLine("112: skipped (no Lexbor/JSC)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -7193,6 +7295,52 @@ sealed class ShadowDomFetcher : PageFetcher
         + "<x-panel id=\"p1\" data-level=\"3\"><span id=\"light1\">light</span></x-panel>"
         + "<x-closed id=\"c1\"></x-closed>"
         + "<span class=\"tint\" id=\"lighttint\">light-tint</span>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section-112 fixture: one box per visual
+/// effect — nine filters, three clip-path shapes, hidden/auto
+/// content-visibility, link-under-overlay hit-test pairs, two
+/// gradient masks, and a visibility:hidden no-regress box.</summary>
+sealed class VisualEffects112Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "html, body { margin: 0; padding: 0; background: #ffffff; }"
+        + "div { width: 100px; height: 40px; }"
+        + "a { display: block; width: 100px; height: 40px; }"
+        + "#bright { filter: brightness(0); background-color: #ff0000; }"
+        + "#invert { filter: invert(100%); background-color: #336699; }"
+        + "#gray { filter: grayscale(100%); background-color: #ff0000; }"
+        + "#fop { filter: opacity(50%); background-color: #ff0000; }"
+        + "#hue { filter: hue-rotate(180deg); background-color: #ff0000; }"
+        + "#sepia { filter: sepia(100%); background-color: #ff0000; }"
+        + "#contrast { filter: contrast(0); background-color: #ff0000; }"
+        + "#drop { filter: drop-shadow(10px 0px 0px #00ff00); background-color: #ff0000; }"
+        + "#blur { filter: blur(2px); background-color: #ff0000; }"
+        + "#clip25 { clip-path: inset(25%); background-color: #00aa00; }"
+        + "#clip50 { clip-path: inset(50%); background-color: #00aa00; }"
+        + "#poly { clip-path: polygon(0 0, 100px 0, 0 40px); background-color: #0000ff; }"
+        + "#cvhidden { content-visibility: hidden; background-color: #ff00ff; }"
+        + "#cvauto { content-visibility: auto; background-color: #123456; }"
+        + "#cliphit { clip-path: inset(0 50% 0 0); background-color: #00aa00; margin-top: -40px; }"
+        + "#cvhithide { content-visibility: hidden; background-color: #ff00ff; margin-top: -40px; }"
+        + "#flink { filter: brightness(1.5); }"
+        + "#maskbox { mask-image: linear-gradient(to right, black, transparent); background-color: #ff0000; }"
+        + "#masklum { mask-mode: luminance; mask-image: linear-gradient(to right, white, black); background-color: #ff0000; }"
+        + "#vishide { visibility: hidden; background-color: #ff0000; }"
+        + "</style></head><body>"
+        + "<div id=\"bright\"></div><div id=\"invert\"></div><div id=\"gray\"></div>"
+        + "<div id=\"fop\"></div><div id=\"hue\"></div><div id=\"sepia\"></div>"
+        + "<div id=\"contrast\"></div><div id=\"drop\"></div><div id=\"blur\"></div>"
+        + "<div id=\"clip25\"></div><div id=\"clip50\"></div><div id=\"poly\"></div>"
+        + "<div id=\"cvhidden\"></div><div id=\"cvauto\"></div>"
+        + "<a id=\"under\" href=\"/under\"></a><div id=\"cliphit\"></div>"
+        + "<a id=\"under2\" href=\"/under2\"></a><div id=\"cvhithide\"></div>"
+        + "<a id=\"flink\" href=\"/flink\"></a>"
+        + "<div id=\"maskbox\"></div><div id=\"masklum\"></div><div id=\"vishide\"></div>"
         + "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
