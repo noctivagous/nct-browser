@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Nct.Layout.Browser;
@@ -59,6 +59,18 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
     private IntPtr eventClass;
+    private IntPtr uiEventClass;
+    private IntPtr mouseEventClass;
+    private IntPtr pointerEventClass;
+    private IntPtr keyboardEventClass;
+    private IntPtr focusEventClass;
+    private IntPtr wheelEventClass;
+    private IntPtr inputEventClass;
+    private IntPtr compositionEventClass;
+    private IntPtr mediaQueryListEventClass;
+    private IntPtr mediaQueryListClass;
+    private IntPtr attrClass;
+    private readonly List<MqlState> mediaQueryLists = [];
     private readonly List<IntPtr> allocations = [];
     private readonly JsTaskScheduler scheduler;
     private readonly IControlBridge? controls;
@@ -805,6 +817,74 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getEventPhase = GetEventPhase;
     private static readonly GetPropertyCallback getEventTarget = GetEventTarget;
     private static readonly GetPropertyCallback getEventDetail = GetEventDetail;
+    private static readonly GetPropertyCallback getUIEventDetail = GetUIEventDetail;
+    private static readonly GetPropertyCallback getEventView = GetEventView;
+    private static readonly GetPropertyCallback getClientX = GetClientX;
+    private static readonly GetPropertyCallback getClientY = GetClientY;
+    private static readonly GetPropertyCallback getScreenX = GetScreenX;
+    private static readonly GetPropertyCallback getScreenY = GetScreenY;
+    private static readonly GetPropertyCallback getButton = GetButton;
+    private static readonly GetPropertyCallback getButtons = GetButtons;
+    private static readonly GetPropertyCallback getCtrlKey = GetCtrlKey;
+    private static readonly GetPropertyCallback getShiftKey = GetShiftKey;
+    private static readonly GetPropertyCallback getAltKey = GetAltKey;
+    private static readonly GetPropertyCallback getMetaKey = GetMetaKey;
+    private static readonly GetPropertyCallback getRelatedTarget = GetRelatedTarget;
+    private static readonly CallAsFunctionCallback callGetModifierState = CallGetModifierState;
+    private static readonly GetPropertyCallback getPointerId = GetPointerId;
+    private static readonly GetPropertyCallback getPointerWidth = GetPointerWidth;
+    private static readonly GetPropertyCallback getPointerHeight = GetPointerHeight;
+    private static readonly GetPropertyCallback getPressure = GetPressure;
+    private static readonly GetPropertyCallback getTangentialPressure = GetTangentialPressure;
+    private static readonly GetPropertyCallback getTiltX = GetTiltX;
+    private static readonly GetPropertyCallback getTiltY = GetTiltY;
+    private static readonly GetPropertyCallback getTwist = GetTwist;
+    private static readonly GetPropertyCallback getPointerType = GetPointerType;
+    private static readonly GetPropertyCallback getIsPrimary = GetIsPrimary;
+    private static readonly GetPropertyCallback getKey = GetKey;
+    private static readonly GetPropertyCallback getCode = GetCode;
+    private static readonly GetPropertyCallback getLocation = GetLocation;
+    private static readonly GetPropertyCallback getRepeat = GetRepeat;
+    private static readonly GetPropertyCallback getIsComposing = GetIsComposing;
+    private static readonly GetPropertyCallback getDeltaX = GetDeltaX;
+    private static readonly GetPropertyCallback getDeltaY = GetDeltaY;
+    private static readonly GetPropertyCallback getDeltaZ = GetDeltaZ;
+    private static readonly GetPropertyCallback getDeltaMode = GetDeltaMode;
+    private static readonly GetPropertyCallback getInputData = GetInputData;
+    private static readonly GetPropertyCallback getInputType = GetInputType;
+    private static readonly GetPropertyCallback getCompositionData = GetCompositionData;
+    private static readonly GetPropertyCallback getMqlEventMedia = GetMqlEventMedia;
+    private static readonly GetPropertyCallback getMqlEventMatches = GetMqlEventMatches;
+    private static readonly GetPropertyCallback getMqlMatches = GetMqlMatches;
+    private static readonly GetPropertyCallback getMqlMedia = GetMqlMedia;
+    private static readonly GetPropertyCallback getMqlOnchange = GetMqlOnchange;
+    private static readonly SetPropertyCallback setMqlOnchange = SetMqlOnchange;
+    private static readonly CallAsFunctionCallback callMqlAddEventListener = CallMqlAddEventListener;
+    private static readonly CallAsFunctionCallback callMqlAddListener = CallMqlAddListener;
+    private static readonly CallAsFunctionCallback callMqlRemoveListener = CallMqlRemoveListener;
+    private static readonly CallAsFunctionCallback callMqlRemoveEventListener = CallMqlRemoveEventListener;
+    private static readonly CallAsFunctionCallback callMqlDispatchEvent = CallMqlDispatchEvent;
+    private static readonly GetPropertyCallback getAttrName = GetAttrName;
+    private static readonly GetPropertyCallback getAttrValue = GetAttrValue;
+    private static readonly SetPropertyCallback setAttrValue = SetAttrValue;
+    private static readonly GetPropertyCallback getAttrNamespaceURI = GetAttrNamespaceURI;
+    private static readonly GetPropertyCallback getAttrPrefix = GetAttrPrefix;
+    private static readonly GetPropertyCallback getAttrLocalName = GetAttrLocalName;
+    private static readonly GetPropertyCallback getAttrOwnerElement = GetAttrOwnerElement;
+    private static readonly GetPropertyCallback getAttrSpecified = GetAttrSpecified;
+    private static readonly GetPropertyCallback getNamespaceURI = GetNamespaceURI;
+    private static readonly GetPropertyCallback getPrefix = GetPrefix;
+    private static readonly GetPropertyCallback getLocalName = GetLocalName;
+    private static readonly CallAsFunctionCallback callGetAttributeNS = CallGetAttributeNS;
+    private static readonly CallAsFunctionCallback callSetAttributeNS = CallSetAttributeNS;
+    private static readonly CallAsFunctionCallback callHasAttributeNS = CallHasAttributeNS;
+    private static readonly CallAsFunctionCallback callRemoveAttributeNS = CallRemoveAttributeNS;
+    private static readonly CallAsFunctionCallback callGetAttributeNode = CallGetAttributeNode;
+    private static readonly CallAsFunctionCallback callGetAttributeNodeNS = CallGetAttributeNodeNS;
+    private static readonly CallAsFunctionCallback callSetAttributeNode = CallSetAttributeNode;
+    private static readonly CallAsFunctionCallback callSetAttributeNodeNS = CallSetAttributeNodeNS;
+    private static readonly CallAsFunctionCallback callCreateAttribute = CallCreateAttribute;
+    private static readonly CallAsFunctionCallback callCreateAttributeNS = CallCreateAttributeNS;
     private static readonly GetPropertyCallback getEventBubbles = GetEventBubbles;
     private static readonly GetPropertyCallback getEventCancelable = GetEventCancelable;
     private static readonly GetPropertyCallback getEventDefaultPrevented = GetEventDefaultPrevented;
@@ -1039,6 +1119,17 @@ internal sealed class DomBindings : IDisposable
         liveCollectionClass = CreateLiveCollectionClass();
         datasetClass = CreateDatasetClass();
         eventClass = CreateClass("NctEvent", EventValues(), EventFunctions());
+        uiEventClass = CreateClass("NctUIEvent", UIEventValues(), EventFunctions());
+        mouseEventClass = CreateClass("NctMouseEvent", MouseEventValues(), MouseEventFunctions());
+        pointerEventClass = CreateClass("NctPointerEvent", PointerEventValues(), MouseEventFunctions());
+        keyboardEventClass = CreateClass("NctKeyboardEvent", KeyboardEventValues(), KeyboardEventFunctions());
+        focusEventClass = CreateClass("NctFocusEvent", FocusEventValues(), EventFunctions());
+        wheelEventClass = CreateClass("NctWheelEvent", WheelEventValues(), MouseEventFunctions());
+        inputEventClass = CreateClass("NctInputEvent", InputEventValues(), EventFunctions());
+        compositionEventClass = CreateClass("NctCompositionEvent", CompositionEventValues(), EventFunctions());
+        mediaQueryListEventClass = CreateClass("NctMediaQueryListEvent", MediaQueryListEventValues(), EventFunctions());
+        mediaQueryListClass = CreateClass("NctMediaQueryList", MediaQueryListValues(), MediaQueryListFunctions());
+        attrClass = CreateClass("NctAttr", AttrValues(), []);
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
         var global = JSContextGetGlobalObject(context);
         var name = JSStringCreateWithUTF8CString("document");
@@ -1182,6 +1273,7 @@ internal sealed class DomBindings : IDisposable
             "mutationDeliver" => bindings.DeliverMutations(ctx, host),
             "interfaceHasInstance" => bindings.InterfaceHasInstance(ctx, thisObject, args),
             "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
+            "matchMedia" => bindings.MatchMedia(ctx, args),
             "constructPromiseRejectionEvent" => bindings.ConstructPromiseRejectionEventFromHost(ctx, args),
             "unhandledRejectionNotify" => bindings.UnhandledRejectionNotify(ctx, args),
             "windowHandlerGet" => bindings.WindowHandlerGet(ctx, args),
@@ -4451,6 +4543,9 @@ internal sealed class DomBindings : IDisposable
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ElementValues() =>
     [
         ("tagName", getTagName, null, 2),
+        ("namespaceURI", getNamespaceURI, null, 2),
+        ("prefix", getPrefix, null, 2),
+        ("localName", getLocalName, null, 2),
         ("contentDocument", getIframeRealm, null, 2),
         ("contentWindow", getIframeRealm, null, 2),
         ("id", getId, setId, 0),
@@ -4504,6 +4599,14 @@ internal sealed class DomBindings : IDisposable
         ("getContext", callCanvasGetContext, 0),
         ("toDataURL", callCanvasToDataUrl, 0),
         ("getAttribute", callGetAttribute, 0),
+        ("getAttributeNS", callGetAttributeNS, 0),
+        ("setAttributeNS", callSetAttributeNS, 0),
+        ("hasAttributeNS", callHasAttributeNS, 0),
+        ("removeAttributeNS", callRemoveAttributeNS, 0),
+        ("getAttributeNode", callGetAttributeNode, 0),
+        ("getAttributeNodeNS", callGetAttributeNodeNS, 0),
+        ("setAttributeNode", callSetAttributeNode, 0),
+        ("setAttributeNodeNS", callSetAttributeNodeNS, 0),
         ("getBBox", callGetBBox, 0),
         ("setAttribute", callSetAttribute, 0),
         ("removeAttribute", callRemoveAttribute, 0),
@@ -6683,6 +6786,8 @@ internal sealed class DomBindings : IDisposable
         ("createElement", callCreateElement, 0),
         ("createDocumentFragment", callCreateDocumentFragment, 0),
         ("createElementNS", callCreateElementNS, 0),
+        ("createAttribute", callCreateAttribute, 0),
+        ("createAttributeNS", callCreateAttributeNS, 0),
         ("createTextNode", callCreateTextNode, 0),
         ("querySelector", callQuerySelector, 0),
         ("querySelectorAll", callQuerySelectorAll, 0),
@@ -7765,6 +7870,72 @@ internal sealed class DomBindings : IDisposable
         public bool IsPromiseRejection;
         public IntPtr PromiseValue;
         public IntPtr ReasonValue;
+        // UI event family (tranche 3): Kind is the interface name
+        // ("Event", "CustomEvent", "UIEvent", "MouseEvent",
+        // "PointerEvent", "KeyboardEvent", "FocusEvent",
+        // "WheelEvent", "InputEvent", "CompositionEvent",
+        // "MediaQueryListEvent"); the remaining fields are the
+        // per-kind init state, read by the kind classes' getters.
+        public string Kind = "Event";
+        public double DetailNumber;
+        public double ClientX, ClientY, ScreenX, ScreenY;
+        public int Button, Buttons;
+        public bool CtrlKey, ShiftKey, AltKey, MetaKey;
+        public readonly HashSet<string> Modifiers = [];
+        public IntPtr RelatedTargetValue;
+        public double PointerId, PointerWidth = 1, PointerHeight = 1, Pressure, TangentialPressure;
+        public int TiltX, TiltY, Twist;
+        public string PointerType = "";
+        public bool IsPrimary;
+        public string Key = "", Code = "";
+        public int Location;
+        public bool Repeat, IsComposing;
+        public double DeltaX, DeltaY, DeltaZ;
+        public int DeltaMode;
+        public string? Data;
+        public string InputType = "";
+        public string MediaText = "";
+        public bool MatchesValue;
+    }
+
+    private sealed class AttrState
+    {
+        public DomBindings? Bindings;
+        public string Name = "";
+        public string? NamespaceURI;
+        public string? Prefix;
+        public string LocalName = "";
+        public string Value = "";
+        public BrowserDocument.Node? OwnerNode;
+    }
+
+    private sealed class AttrHolder(AttrState state) { public AttrState State = state; }
+
+    private static AttrState? AttrStateOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as AttrHolder)?.State;
+    }
+
+    private sealed class MqlState
+    {
+        public DomBindings? Bindings;
+        public string Media = "";
+        public CssMediaCondition? Condition;
+        public bool LastMatches;
+        public IntPtr Self;
+        // One ordered handler list: the onchange IDL handler is an
+        // entry with OnChange set, positioned at its set time, so
+        // delivery order is registration order across both kinds.
+        public readonly List<(string Type, IntPtr Callback, bool OnChange)> Listeners = [];
+    }
+
+    private sealed class MqlHolder(MqlState state) { public MqlState State = state; }
+
+    private static MqlState? MqlOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as MqlHolder)?.State;
     }
 
     private static EventState? EventStateOf(IntPtr obj)
@@ -8114,6 +8285,7 @@ internal sealed class DomBindings : IDisposable
     private void InstallInterfaces()
     {
         SetGlobal("postMessage", MakeHostFunction("windowPostMessage"));
+        SetGlobal("matchMedia", MakeHostFunction("matchMedia"));
         SetGlobal("__nctConstructEvent", MakeHostFunction("constructEventHost"));
         SetGlobal("__nctConstructPromiseRejectionEvent", MakeHostFunction("constructPromiseRejectionEvent"));
         SetGlobal("__nctConstructText", MakeHostFunction("constructTextHost"));
@@ -8134,12 +8306,22 @@ internal sealed class DomBindings : IDisposable
         var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
         MakeInterface("CustomEvent", eventPrototype, InterfaceKind.CustomEvent);
         MakeInterface("PromiseRejectionEvent", eventPrototype, InterfaceKind.PromiseRejectionEvent);
+        var uiEventPrototype = MakeInterface("UIEvent", eventPrototype, InterfaceKind.UIEvent);
+        var mouseEventPrototype = MakeInterface("MouseEvent", uiEventPrototype, InterfaceKind.MouseEvent);
+        MakeInterface("PointerEvent", mouseEventPrototype, InterfaceKind.PointerEvent);
+        MakeInterface("KeyboardEvent", uiEventPrototype, InterfaceKind.KeyboardEvent);
+        MakeInterface("FocusEvent", uiEventPrototype, InterfaceKind.FocusEvent);
+        MakeInterface("WheelEvent", mouseEventPrototype, InterfaceKind.WheelEvent);
+        MakeInterface("InputEvent", uiEventPrototype, InterfaceKind.InputEvent);
+        MakeInterface("CompositionEvent", uiEventPrototype, InterfaceKind.CompositionEvent);
+        MakeInterface("MediaQueryList", eventTargetPrototype, InterfaceKind.Illegal);
+        MakeInterface("MediaQueryListEvent", eventPrototype, InterfaceKind.MediaQueryListEvent);
     }
 
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent }
 
     /// <summary>Creates an interface constructor and its prototype.
     /// The constructor is a real JavaScript function, evaluated from
@@ -8156,9 +8338,18 @@ internal sealed class DomBindings : IDisposable
         if (parentPrototype != IntPtr.Zero) JSObjectSetPrototype(context, proto, parentPrototype);
         var ctor = EvaluateFunction(kind switch
         {
-            InterfaceKind.Event => "(function Event(type, init) { return __nctConstructEvent(type, init, false); })",
+            InterfaceKind.Event => "(function Event(type, init) { return __nctConstructEvent(type, init, 'Event'); })",
             InterfaceKind.HtmlElement => "(function HTMLElement() { return __nctConstructHTMLElement(new.target); })",
-            InterfaceKind.CustomEvent => "(function CustomEvent(type, init) { return __nctConstructEvent(type, init, true); })",
+            InterfaceKind.CustomEvent => "(function CustomEvent(type, init) { return __nctConstructEvent(type, init, 'CustomEvent'); })",
+            InterfaceKind.UIEvent => "(function UIEvent(type, init) { return __nctConstructEvent(type, init, 'UIEvent'); })",
+            InterfaceKind.MouseEvent => "(function MouseEvent(type, init) { return __nctConstructEvent(type, init, 'MouseEvent'); })",
+            InterfaceKind.PointerEvent => "(function PointerEvent(type, init) { return __nctConstructEvent(type, init, 'PointerEvent'); })",
+            InterfaceKind.KeyboardEvent => "(function KeyboardEvent(type, init) { return __nctConstructEvent(type, init, 'KeyboardEvent'); })",
+            InterfaceKind.FocusEvent => "(function FocusEvent(type, init) { return __nctConstructEvent(type, init, 'FocusEvent'); })",
+            InterfaceKind.WheelEvent => "(function WheelEvent(type, init) { return __nctConstructEvent(type, init, 'WheelEvent'); })",
+            InterfaceKind.InputEvent => "(function InputEvent(type, init) { return __nctConstructEvent(type, init, 'InputEvent'); })",
+            InterfaceKind.CompositionEvent => "(function CompositionEvent(type, init) { return __nctConstructEvent(type, init, 'CompositionEvent'); })",
+            InterfaceKind.MediaQueryListEvent => "(function MediaQueryListEvent(type, init) { return __nctConstructEvent(type, init, 'MediaQueryListEvent'); })",
             InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
             InterfaceKind.Text => "(function Text(data) { return __nctConstructText(data); })",
             InterfaceKind.Comment => "(function Comment(data) { return __nctConstructComment(data); })",
@@ -8189,23 +8380,793 @@ internal sealed class DomBindings : IDisposable
     /// (type, init, custom) arguments the JS constructor forwards.</summary>
     private IntPtr ConstructEventFromHost(IntPtr ctx, IntPtr[] args)
     {
-        var custom = args.Length >= 3 && JSValueToBoolean(ctx, args[2]);
-        var state = new EventState { Type = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "", Bindings = this, IsCustom = custom };
+        // The third argument is the interface kind tag the JS
+        // constructor forwards ('Event', 'CustomEvent', 'UIEvent',
+        // 'MouseEvent', ...). A boolean is still accepted for the
+        // legacy call shape (true meant CustomEvent).
+        var kind = "Event";
+        if (args.Length >= 3)
+            kind = JSValueIsBoolean(ctx, args[2])
+                ? (JSValueToBoolean(ctx, args[2]) ? "CustomEvent" : "Event")
+                : ToManagedString(ctx, args[2]);
+        var state = new EventState { Type = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "", Bindings = this, IsCustom = kind == "CustomEvent", Kind = kind };
         if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
         {
             var init = args[1];
             state.Bubbles = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "bubbles"));
             state.Cancelable = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "cancelable"));
             state.Composed = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "composed"));
-            if (custom)
+            if (kind == "CustomEvent")
             {
                 state.Detail = GetNamedProp(ctx, init, "detail");
                 if (state.Detail != IntPtr.Zero) JSValueProtect(ctx, state.Detail);
             }
+            if (kind is "UIEvent" or "MouseEvent" or "PointerEvent" or "KeyboardEvent" or "FocusEvent" or "WheelEvent" or "InputEvent" or "CompositionEvent")
+                state.DetailNumber = InitNumber(ctx, init, "detail", 0);
+            if (kind is "MouseEvent" or "PointerEvent" or "WheelEvent")
+            {
+                state.ClientX = InitNumber(ctx, init, "clientX", 0);
+                state.ClientY = InitNumber(ctx, init, "clientY", 0);
+                state.ScreenX = InitNumber(ctx, init, "screenX", 0);
+                state.ScreenY = InitNumber(ctx, init, "screenY", 0);
+                state.Button = (int)InitNumber(ctx, init, "button", 0);
+                state.Buttons = (int)InitNumber(ctx, init, "buttons", 0);
+                ReadModifiers(ctx, init, state);
+                state.RelatedTargetValue = InitObjectValue(ctx, init, "relatedTarget");
+            }
+            if (kind == "PointerEvent")
+            {
+                state.PointerId = InitNumber(ctx, init, "pointerId", 0);
+                state.PointerWidth = InitNumber(ctx, init, "width", 1);
+                state.PointerHeight = InitNumber(ctx, init, "height", 1);
+                state.Pressure = InitNumber(ctx, init, "pressure", 0);
+                state.TangentialPressure = InitNumber(ctx, init, "tangentialPressure", 0);
+                state.TiltX = (int)InitNumber(ctx, init, "tiltX", 0);
+                state.TiltY = (int)InitNumber(ctx, init, "tiltY", 0);
+                state.Twist = (int)InitNumber(ctx, init, "twist", 0);
+                state.PointerType = InitString(ctx, init, "pointerType", "");
+                state.IsPrimary = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "isPrimary"));
+            }
+            if (kind == "KeyboardEvent")
+            {
+                state.Key = InitString(ctx, init, "key", "");
+                state.Code = InitString(ctx, init, "code", "");
+                state.Location = (int)InitNumber(ctx, init, "location", 0);
+                state.Repeat = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "repeat"));
+                state.IsComposing = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "isComposing"));
+                ReadModifiers(ctx, init, state);
+            }
+            if (kind == "FocusEvent")
+                state.RelatedTargetValue = InitObjectValue(ctx, init, "relatedTarget");
+            if (kind == "WheelEvent")
+            {
+                state.DeltaX = InitNumber(ctx, init, "deltaX", 0);
+                state.DeltaY = InitNumber(ctx, init, "deltaY", 0);
+                state.DeltaZ = InitNumber(ctx, init, "deltaZ", 0);
+                state.DeltaMode = (int)InitNumber(ctx, init, "deltaMode", 0);
+            }
+            if (kind == "InputEvent")
+            {
+                var data = GetNamedProp(ctx, init, "data");
+                state.Data = data == IntPtr.Zero || JSValueIsUndefined(ctx, data) || JSValueIsNull(ctx, data) ? null : ToManagedString(ctx, data);
+                state.InputType = InitString(ctx, init, "inputType", "");
+                state.IsComposing = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "isComposing"));
+            }
+            if (kind == "CompositionEvent")
+            {
+                var data = GetNamedProp(ctx, init, "data");
+                state.Data = data == IntPtr.Zero || JSValueIsUndefined(ctx, data) || JSValueIsNull(ctx, data) ? "" : ToManagedString(ctx, data);
+            }
+            if (kind == "MediaQueryListEvent")
+            {
+                state.MediaText = InitString(ctx, init, "media", "");
+                state.MatchesValue = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "matches"));
+            }
         }
-        var obj = JSObjectMake(ctx, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        var cls = kind switch
+        {
+            "UIEvent" => uiEventClass,
+            "MouseEvent" => mouseEventClass,
+            "PointerEvent" => pointerEventClass,
+            "KeyboardEvent" => keyboardEventClass,
+            "FocusEvent" => focusEventClass,
+            "WheelEvent" => wheelEventClass,
+            "InputEvent" => inputEventClass,
+            "CompositionEvent" => compositionEventClass,
+            "MediaQueryListEvent" => mediaQueryListEventClass,
+            _ => eventClass,
+        };
+        var obj = JSObjectMake(ctx, cls, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
         JSValueProtect(ctx, obj);
         return obj;
+    }
+
+    private static double InitNumber(IntPtr ctx, IntPtr init, string name, double fallback)
+    {
+        var value = GetNamedProp(ctx, init, name);
+        if (value == IntPtr.Zero || JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value)) return fallback;
+        var number = JSValueToNumber(ctx, value, out _);
+        return double.IsFinite(number) ? number : fallback;
+    }
+
+    private static string InitString(IntPtr ctx, IntPtr init, string name, string fallback)
+    {
+        var value = GetNamedProp(ctx, init, name);
+        return value == IntPtr.Zero || JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value) ? fallback : ToManagedString(ctx, value);
+    }
+
+    private static IntPtr InitObjectValue(IntPtr ctx, IntPtr init, string name)
+    {
+        var value = GetNamedProp(ctx, init, name);
+        if (value == IntPtr.Zero || JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value)) return IntPtr.Zero;
+        JSValueProtect(ctx, value);
+        return value;
+    }
+
+    private static void ReadModifiers(IntPtr ctx, IntPtr init, EventState state)
+    {
+        state.CtrlKey = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "ctrlKey"));
+        state.ShiftKey = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "shiftKey"));
+        state.AltKey = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "altKey"));
+        state.MetaKey = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "metaKey"));
+        if (state.CtrlKey) state.Modifiers.Add("Control");
+        if (state.ShiftKey) state.Modifiers.Add("Shift");
+        if (state.AltKey) state.Modifiers.Add("Alt");
+        if (state.MetaKey) state.Modifiers.Add("Meta");
+    }
+
+    // ---- UI event family (tranche 3, item 1) ----------------------
+    //
+    // Per-kind host classes over the shared EventState: each class
+    // carries the base event values plus its kind's fields, so a
+    // constructed MouseEvent reads clientX/button/modifiers while
+    // a plain Event does not grow them. UIEvent.detail is the
+    // numeric detail (CustomEvent keeps the value detail on the
+    // base class). getModifierState answers from the modifier set
+    // the init dictionary's four booleans seed.
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] UIEventValues() =>
+    [
+        ("type", getEventType, null, 2),
+        ("target", getEventTarget, null, 2),
+        ("currentTarget", getEventCurrentTarget, null, 2),
+        ("detail", getUIEventDetail, null, 2),
+        ("view", getEventView, null, 2),
+        ("eventPhase", getEventPhase, null, 2),
+        ("bubbles", getEventBubbles, null, 2),
+        ("cancelable", getEventCancelable, null, 2),
+        ("defaultPrevented", getEventDefaultPrevented, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MouseEventValues() =>
+    [
+        .. UIEventValues(),
+        ("clientX", getClientX, null, 2),
+        ("clientY", getClientY, null, 2),
+        ("screenX", getScreenX, null, 2),
+        ("screenY", getScreenY, null, 2),
+        ("button", getButton, null, 2),
+        ("buttons", getButtons, null, 2),
+        ("ctrlKey", getCtrlKey, null, 2),
+        ("shiftKey", getShiftKey, null, 2),
+        ("altKey", getAltKey, null, 2),
+        ("metaKey", getMetaKey, null, 2),
+        ("relatedTarget", getRelatedTarget, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] PointerEventValues() =>
+    [
+        .. MouseEventValues(),
+        ("pointerId", getPointerId, null, 2),
+        ("width", getPointerWidth, null, 2),
+        ("height", getPointerHeight, null, 2),
+        ("pressure", getPressure, null, 2),
+        ("tangentialPressure", getTangentialPressure, null, 2),
+        ("tiltX", getTiltX, null, 2),
+        ("tiltY", getTiltY, null, 2),
+        ("twist", getTwist, null, 2),
+        ("pointerType", getPointerType, null, 2),
+        ("isPrimary", getIsPrimary, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] KeyboardEventValues() =>
+    [
+        .. UIEventValues(),
+        ("key", getKey, null, 2),
+        ("code", getCode, null, 2),
+        ("location", getLocation, null, 2),
+        ("repeat", getRepeat, null, 2),
+        ("isComposing", getIsComposing, null, 2),
+        ("ctrlKey", getCtrlKey, null, 2),
+        ("shiftKey", getShiftKey, null, 2),
+        ("altKey", getAltKey, null, 2),
+        ("metaKey", getMetaKey, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] FocusEventValues() =>
+    [
+        .. UIEventValues(),
+        ("relatedTarget", getRelatedTarget, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] WheelEventValues() =>
+    [
+        .. MouseEventValues(),
+        ("deltaX", getDeltaX, null, 2),
+        ("deltaY", getDeltaY, null, 2),
+        ("deltaZ", getDeltaZ, null, 2),
+        ("deltaMode", getDeltaMode, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] InputEventValues() =>
+    [
+        .. UIEventValues(),
+        ("data", getInputData, null, 2),
+        ("inputType", getInputType, null, 2),
+        ("isComposing", getIsComposing, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CompositionEventValues() =>
+    [
+        .. UIEventValues(),
+        ("data", getCompositionData, null, 2)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] MouseEventFunctions() =>
+    [
+        .. EventFunctions(),
+        ("getModifierState", callGetModifierState, 0)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] KeyboardEventFunctions() =>
+    [
+        .. EventFunctions(),
+        ("getModifierState", callGetModifierState, 0)
+    ];
+
+    private static IntPtr GetUIEventDetail(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, EventStateOf(obj)?.DetailNumber ?? 0);
+    }
+
+    private static IntPtr GetEventView(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSContextGetGlobalObject(ctx);
+    }
+
+    private static IntPtr GetClientX(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ClientX ?? 0); }
+    private static IntPtr GetClientY(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ClientY ?? 0); }
+    private static IntPtr GetScreenX(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ScreenX ?? 0); }
+    private static IntPtr GetScreenY(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ScreenY ?? 0); }
+    private static IntPtr GetButton(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Button ?? 0); }
+    private static IntPtr GetButtons(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Buttons ?? 0); }
+    private static IntPtr GetCtrlKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.CtrlKey ?? false); }
+    private static IntPtr GetShiftKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.ShiftKey ?? false); }
+    private static IntPtr GetAltKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.AltKey ?? false); }
+    private static IntPtr GetMetaKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.MetaKey ?? false); }
+
+    private static IntPtr GetRelatedTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        return state is null || state.RelatedTargetValue == IntPtr.Zero ? JSValueMakeNull(ctx) : state.RelatedTargetValue;
+    }
+
+    private static IntPtr CallGetModifierState(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, state.Modifiers.Contains(ToManagedString(ctx, ReadArg(arguments, 0))));
+    }
+
+    private static IntPtr GetPointerId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.PointerId ?? 0); }
+    private static IntPtr GetPointerWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.PointerWidth ?? 1); }
+    private static IntPtr GetPointerHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.PointerHeight ?? 1); }
+    private static IntPtr GetPressure(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Pressure ?? 0); }
+    private static IntPtr GetTangentialPressure(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.TangentialPressure ?? 0); }
+    private static IntPtr GetTiltX(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.TiltX ?? 0); }
+    private static IntPtr GetTiltY(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.TiltY ?? 0); }
+    private static IntPtr GetTwist(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Twist ?? 0); }
+    private static IntPtr GetPointerType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.PointerType ?? ""); }
+    private static IntPtr GetIsPrimary(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.IsPrimary ?? false); }
+    private static IntPtr GetKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.Key ?? ""); }
+    private static IntPtr GetCode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.Code ?? ""); }
+    private static IntPtr GetLocation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Location ?? 0); }
+    private static IntPtr GetRepeat(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.Repeat ?? false); }
+    private static IntPtr GetIsComposing(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.IsComposing ?? false); }
+    private static IntPtr GetDeltaX(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.DeltaX ?? 0); }
+    private static IntPtr GetDeltaY(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.DeltaY ?? 0); }
+    private static IntPtr GetDeltaZ(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.DeltaZ ?? 0); }
+    private static IntPtr GetDeltaMode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.DeltaMode ?? 0); }
+
+    private static IntPtr GetInputData(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        return state?.Data is { } data ? MakeString(ctx, data) : JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetInputType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.InputType ?? ""); }
+    private static IntPtr GetCompositionData(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.Data ?? ""); }
+
+    // ---- matchMedia (tranche 3, item 2) ---------------------------
+    //
+    // One media evaluator, two consumers: the query is parsed by
+    // the engine's CssStylesheetParser.TryParseMediaCondition and
+    // evaluated by CssMediaContext against the live viewport -
+    // the same code the cascade's @media uses. `matches` is read
+    // live on every access; change events are delivered from
+    // NotifyLayoutChanged when an evaluation flips.
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MediaQueryListValues() =>
+    [
+        ("matches", getMqlMatches, null, 2),
+        ("media", getMqlMedia, null, 2),
+        ("onchange", getMqlOnchange, setMqlOnchange, 0)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] MediaQueryListFunctions() =>
+    [
+        ("addEventListener", callMqlAddEventListener, 0),
+        ("removeEventListener", callMqlRemoveEventListener, 0),
+        ("addListener", callMqlAddListener, 0),
+        ("removeListener", callMqlRemoveListener, 0),
+        ("dispatchEvent", callMqlDispatchEvent, 0)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MediaQueryListEventValues() =>
+    [
+        .. EventValues(),
+        ("media", getMqlEventMedia, null, 2),
+        ("matches", getMqlEventMatches, null, 2)
+    ];
+
+    private static IntPtr GetMqlEventMedia(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.MediaText ?? ""); }
+    private static IntPtr GetMqlEventMatches(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.MatchesValue ?? false); }
+
+    private IntPtr MatchMedia(IntPtr ctx, IntPtr[] args)
+    {
+        var query = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "";
+        var state = new MqlState { Bindings = this, Media = query, Condition = CssStylesheetParser.TryParseMediaCondition(query) };
+        state.LastMatches = EvaluateMql(state);
+        var obj = JSObjectMake(ctx, mediaQueryListClass, GCHandle.ToIntPtr(GCHandle.Alloc(new MqlHolder(state))));
+        state.Self = obj;
+        JSValueProtect(ctx, obj);
+        mediaQueryLists.Add(state);
+        return obj;
+    }
+
+    private bool EvaluateMql(MqlState state)
+    {
+        if (state.Condition is null) return false;
+        var viewport = layout?.GetViewportRect() ?? (0, 0, 1024, 768);
+        return new CssMediaContext(viewport.Item3, viewport.Item4, "screen").Matches(state.Condition);
+    }
+
+    private void DeliverMediaQueryChanges()
+    {
+        if (mediaQueryLists.Count == 0) return;
+        foreach (var state in mediaQueryLists.ToArray())
+        {
+            var now = EvaluateMql(state);
+            if (now == state.LastMatches) continue;
+            state.LastMatches = now;
+            var evState = new EventState { Bindings = this, Type = "change", Kind = "MediaQueryListEvent", MediaText = state.Media, MatchesValue = now };
+            var evObj = JSObjectMake(context, mediaQueryListEventClass, GCHandle.ToIntPtr(GCHandle.Alloc(evState)));
+            JSValueProtect(context, evObj);
+            foreach (var (type, callback, _) in state.Listeners.ToArray())
+                if (type == "change") InvokeMqlListener(callback, state.Self, evObj);
+        }
+    }
+
+    private void InvokeMqlListener(IntPtr callback, IntPtr self, IntPtr evObj)
+    {
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, evObj);
+            JSObjectCallAsFunction(context, callback, self, 1, args, out var ex);
+            if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private static IntPtr GetMqlMatches(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = MqlOf(obj);
+        return JSValueMakeBoolean(ctx, state is not null && state.Bindings!.EvaluateMql(state));
+    }
+
+    private static IntPtr GetMqlMedia(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, MqlOf(obj)?.Media ?? "");
+    }
+
+    private static IntPtr GetMqlOnchange(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = MqlOf(obj);
+        if (state is null) return JSValueMakeNull(ctx);
+        foreach (var (type, callback, onChange) in state.Listeners)
+            if (onChange) return callback;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static bool SetMqlOnchange(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = MqlOf(obj);
+        if (state is null) return true;
+        state.Listeners.RemoveAll(e => e.OnChange);
+        if (JSObjectIsFunction(ctx, value)) { JSValueProtect(ctx, value); state.Listeners.Add(("change", value, true)); }
+        return true;
+    }
+
+    private static IntPtr CallMqlAddEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = MqlOf(thisObject);
+        if (state is not null && count >= 2)
+        {
+            var type = ToManagedString(ctx, ReadArg(arguments, 0));
+            var callback = ReadArg(arguments, 1);
+            if (JSObjectIsFunction(ctx, callback) && !state.Listeners.Any(e => e.Type == type && e.Callback == callback && !e.OnChange))
+            {
+                JSValueProtect(ctx, callback);
+                state.Listeners.Add((type, callback, false));
+            }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    // Legacy addListener/removeListener take ONLY the callback;
+    // the type is implicitly "change".
+    private static IntPtr CallMqlAddListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = MqlOf(thisObject);
+        if (state is not null && count >= 1)
+        {
+            var callback = ReadArg(arguments, 0);
+            if (JSObjectIsFunction(ctx, callback) && !state.Listeners.Any(e => e.Type == "change" && e.Callback == callback && !e.OnChange))
+            {
+                JSValueProtect(ctx, callback);
+                state.Listeners.Add(("change", callback, false));
+            }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallMqlRemoveListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = MqlOf(thisObject);
+        if (state is not null && count >= 1)
+        {
+            var callback = ReadArg(arguments, 0);
+            state.Listeners.RemoveAll(e => e.Type == "change" && e.Callback == callback && !e.OnChange);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallMqlRemoveEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = MqlOf(thisObject);
+        if (state is not null && count >= 2)
+        {
+            var type = ToManagedString(ctx, ReadArg(arguments, 0));
+            var callback = ReadArg(arguments, 1);
+            state.Listeners.RemoveAll(e => e.Type == type && e.Callback == callback && !e.OnChange);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallMqlDispatchEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = MqlOf(thisObject);
+        var evState = count >= 1 ? EventStateOf(ReadArg(arguments, 0)) : null;
+        if (state is null || evState is null)
+        {
+            if (state is not null) exception = state.Bindings!.MakeNamedError("TypeError", "dispatchEvent requires an Event object.");
+            return JSValueMakeBoolean(ctx, false);
+        }
+        // Delivered to this list's own listeners only; the event's
+        // target/currentTarget are node-shaped in this bindings
+        // design and are not set for a MediaQueryList dispatch
+        // (recorded deviation).
+        foreach (var (type, callback, _) in state.Listeners.ToArray())
+            if (type == evState.Type) state.Bindings!.InvokeMqlListener(callback, state.Self, ReadArg(arguments, 0));
+        return JSValueMakeBoolean(ctx, !evState.Prevented);
+    }
+
+    // ---- Attr + namespace attribute surface (tranche 3, item 3) ---
+    //
+    // Attr objects are host objects over an AttrState; an owned
+    // Attr writes through to the engine store on value assignment.
+    // Namespaced storage lives in the engine (BrowserDocument's
+    // NS accessors); the bindings own the spec's qualified-name
+    // validation and the null-namespace equivalence (a null or
+    // empty namespace is the plain attribute path).
+
+    private const string XmlNamespace = "http://www.w3.org/XML/1998/namespace";
+    private const string XmlnsNamespace = "http://www.w3.org/2000/xmlns/";
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] AttrValues() =>
+    [
+        ("name", getAttrName, null, 2),
+        ("value", getAttrValue, setAttrValue, 0),
+        ("namespaceURI", getAttrNamespaceURI, null, 2),
+        ("prefix", getAttrPrefix, null, 2),
+        ("localName", getAttrLocalName, null, 2),
+        ("ownerElement", getAttrOwnerElement, null, 2),
+        ("specified", getAttrSpecified, null, 2)
+    ];
+
+    private IntPtr MakeAttr(AttrState state)
+    {
+        state.Bindings = this;
+        var obj = JSObjectMake(context, attrClass, GCHandle.ToIntPtr(GCHandle.Alloc(new AttrHolder(state))));
+        JSValueProtect(context, obj);
+        return obj;
+    }
+
+    private static IntPtr GetAttrName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, AttrStateOf(obj)?.Name ?? ""); }
+    private static IntPtr GetAttrValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, AttrStateOf(obj)?.Value ?? ""); }
+    private static IntPtr GetAttrNamespaceURI(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = AttrStateOf(obj);
+        return state?.NamespaceURI is { } ns ? MakeString(ctx, ns) : JSValueMakeNull(ctx);
+    }
+    private static IntPtr GetAttrPrefix(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = AttrStateOf(obj);
+        return state?.Prefix is { } prefix ? MakeString(ctx, prefix) : JSValueMakeNull(ctx);
+    }
+    private static IntPtr GetAttrLocalName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, AttrStateOf(obj)?.LocalName ?? ""); }
+    private static IntPtr GetAttrSpecified(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, true); }
+
+    private static IntPtr GetAttrOwnerElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = AttrStateOf(obj);
+        return state?.OwnerNode is { } owner ? state.Bindings!.WrapElement(owner) : JSValueMakeNull(ctx);
+    }
+
+    private static bool SetAttrValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = AttrStateOf(obj);
+        if (state is null) return true;
+        var text = ToManagedString(ctx, value);
+        state.Value = text;
+        if (state.OwnerNode is { } owner)
+        {
+            if (state.NamespaceURI is { } ns) state.Bindings!.document.SetAttributeNS(owner, ns, state.Name, text);
+            else state.Bindings!.document.SetAttribute(owner, state.Name, text);
+        }
+        return true;
+    }
+
+    private static IntPtr GetNamespaceURI(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        // Script-created HTML elements carry no store namespace;
+        // their namespace is the HTML namespace of their document.
+        return MakeString(ctx, target.Node.Namespace ?? "http://www.w3.org/1999/xhtml");
+    }
+
+    private static IntPtr GetPrefix(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // The store keeps local names only (createElementNS strips
+        // the prefix at creation; parsed foreign names arrive
+        // prefix-free), so an element's prefix reads null -
+        // recorded deviation in the capability ledger.
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetLocalName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var name = target.Node.Name ?? "";
+        return MakeString(ctx, target.Node.Namespace is null or "http://www.w3.org/1999/xhtml" ? name.ToLowerInvariant() : name);
+    }
+
+    /// <summary>The DOM spec's "validate and extract" for a
+    /// qualified name against a namespace: returns an error name
+    /// ("InvalidCharacterError" / "NamespaceError") or null, and
+    /// splits the qualified name into prefix and local name.</summary>
+    private static string? ValidateQualifiedName(string? ns, string qname, out string? prefix, out string local)
+    {
+        prefix = null;
+        local = qname;
+        if (qname.Length == 0) return "InvalidCharacterError";
+        foreach (var c in qname)
+            if (char.IsWhiteSpace(c) || c is '/' or '>' or '=' or '<' or '\'' or '"' or '\0') return "InvalidCharacterError";
+        var colon = qname.IndexOf(':');
+        if (colon == 0 || colon == qname.Length - 1 || (colon > 0 && qname.IndexOf(':', colon + 1) >= 0)) return "InvalidCharacterError";
+        if (colon > 0) { prefix = qname[..colon]; local = qname[(colon + 1)..]; }
+        if (prefix is not null && string.IsNullOrEmpty(ns)) return "NamespaceError";
+        if (prefix == "xml" && ns != XmlNamespace) return "NamespaceError";
+        if ((prefix == "xmlns" || (prefix is null && local == "xmlns")) && ns != XmlnsNamespace) return "NamespaceError";
+        if (ns == XmlnsNamespace && prefix != "xmlns" && local != "xmlns") return "NamespaceError";
+        return null;
+    }
+
+    private static string? NsArg(IntPtr ctx, IntPtr value) =>
+        value == IntPtr.Zero || JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value) ? null : ToManagedString(ctx, value);
+
+    private static IntPtr CallSetAttributeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 3) return JSValueMakeUndefined(ctx);
+        var ns = NsArg(ctx, ReadArg(arguments, 0));
+        var qname = ToManagedString(ctx, ReadArg(arguments, 1));
+        var value = ToManagedString(ctx, ReadArg(arguments, 2));
+        if (ValidateQualifiedName(ns, qname, out _, out _) is { } error)
+        {
+            exception = target.Bindings.MakeNamedError(error, $"Invalid qualified name '{qname}' for namespace '{ns}'.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (string.IsNullOrEmpty(ns)) target.Bindings.document.SetAttribute(target.Node, qname, value);
+        else target.Bindings.document.SetAttributeNS(target.Node, ns, qname, value);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallGetAttributeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeNull(ctx);
+        var ns = NsArg(ctx, ReadArg(arguments, 0));
+        var local = ToManagedString(ctx, ReadArg(arguments, 1));
+        var value = string.IsNullOrEmpty(ns)
+            ? target.Node.GetAttribute(local)
+            : target.Bindings.document.GetAttributeNS(target.Node, ns, local);
+        return value is null ? JSValueMakeNull(ctx) : MakeString(ctx, value);
+    }
+
+    private static IntPtr CallHasAttributeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeBoolean(ctx, false);
+        var ns = NsArg(ctx, ReadArg(arguments, 0));
+        var local = ToManagedString(ctx, ReadArg(arguments, 1));
+        return JSValueMakeBoolean(ctx, string.IsNullOrEmpty(ns)
+            ? target.Node.GetAttribute(local) is not null
+            : target.Bindings.document.GetAttributeNS(target.Node, ns, local) is not null);
+    }
+
+    private static IntPtr CallRemoveAttributeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeUndefined(ctx);
+        var ns = NsArg(ctx, ReadArg(arguments, 0));
+        var local = ToManagedString(ctx, ReadArg(arguments, 1));
+        if (string.IsNullOrEmpty(ns)) target.Bindings.document.RemoveAttribute(target.Node, local);
+        else target.Bindings.document.RemoveAttributeNS(target.Node, ns, local);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallGetAttributeNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var found = target.Bindings.document.FindAttribute(target.Node, ToManagedString(ctx, ReadArg(arguments, 0)));
+        if (found is null) return JSValueMakeNull(ctx);
+        var (ns, prefix, local, value) = found.Value;
+        return target.Bindings.MakeAttr(new AttrState { Name = ns is null ? local : (prefix is null ? local : prefix + ":" + local), NamespaceURI = ns, Prefix = prefix, LocalName = local, Value = value, OwnerNode = target.Node });
+    }
+
+    private static IntPtr CallGetAttributeNodeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeNull(ctx);
+        var ns = NsArg(ctx, ReadArg(arguments, 0));
+        var local = ToManagedString(ctx, ReadArg(arguments, 1));
+        if (string.IsNullOrEmpty(ns))
+        {
+            var plain = target.Node.GetAttribute(local);
+            return plain is null ? JSValueMakeNull(ctx) : target.Bindings.MakeAttr(new AttrState { Name = local, LocalName = local, Value = plain, OwnerNode = target.Node });
+        }
+        var found = target.Bindings.document.GetAttributeNodeNS(target.Node, ns, local);
+        if (found is null) return JSValueMakeNull(ctx);
+        var (prefix, qname, value) = found.Value;
+        return target.Bindings.MakeAttr(new AttrState { Name = qname, NamespaceURI = ns, Prefix = prefix, LocalName = local, Value = value, OwnerNode = target.Node });
+    }
+
+    private static IntPtr SetAttributeNodeCore(IntPtr ctx, Target target, IntPtr attrObj, ref IntPtr exception)
+    {
+        var attr = AttrStateOf(attrObj);
+        if (attr is null) { exception = target.Bindings.MakeNamedError("TypeError", "setAttributeNode requires an Attr node."); return JSValueMakeNull(ctx); }
+        if (attr.OwnerNode is { } owner && !ReferenceEquals(owner, target.Node))
+        {
+            exception = target.Bindings.MakeNamedError("InUseAttributeError", "The attribute is already in use on another element.");
+            return JSValueMakeNull(ctx);
+        }
+        IntPtr replaced = JSValueMakeNull(ctx);
+        if (attr.NamespaceURI is { } ns)
+        {
+            var old = target.Bindings.document.GetAttributeNodeNS(target.Node, ns, attr.LocalName);
+            if (old is not null)
+            {
+                var (oldPrefix, oldQName, oldValue) = old.Value;
+                replaced = target.Bindings.MakeAttr(new AttrState { Name = oldQName, NamespaceURI = ns, Prefix = oldPrefix, LocalName = attr.LocalName, Value = oldValue });
+            }
+            target.Bindings.document.SetAttributeNS(target.Node, ns, attr.Name, attr.Value);
+        }
+        else
+        {
+            var oldValue = target.Node.GetAttribute(attr.Name);
+            if (oldValue is not null && !ReferenceEquals(attr.OwnerNode, target.Node))
+                replaced = target.Bindings.MakeAttr(new AttrState { Name = attr.Name, LocalName = attr.LocalName, Value = oldValue });
+            target.Bindings.document.SetAttribute(target.Node, attr.Name, attr.Value);
+        }
+        attr.OwnerNode = target.Node;
+        return replaced;
+    }
+
+    private static IntPtr CallSetAttributeNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        return SetAttributeNodeCore(ctx, target, ReadArg(arguments, 0), ref exception);
+    }
+
+    private static IntPtr CallSetAttributeNodeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        return SetAttributeNodeCore(ctx, target, ReadArg(arguments, 0), ref exception);
+    }
+
+    private static IntPtr CallCreateAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        if (ValidateQualifiedName(null, name, out _, out _) is { } error)
+        {
+            exception = target.Bindings.MakeNamedError(error, $"Invalid attribute name '{name}'.");
+            return JSValueMakeNull(ctx);
+        }
+        return target.Bindings.MakeAttr(new AttrState { Name = name, LocalName = name });
+    }
+
+    private static IntPtr CallCreateAttributeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeNull(ctx);
+        var ns = NsArg(ctx, ReadArg(arguments, 0));
+        var qname = ToManagedString(ctx, ReadArg(arguments, 1));
+        if (ValidateQualifiedName(ns, qname, out var prefix, out var local) is { } error)
+        {
+            exception = target.Bindings.MakeNamedError(error, $"Invalid qualified name '{qname}' for namespace '{ns}'.");
+            return JSValueMakeNull(ctx);
+        }
+        return target.Bindings.MakeAttr(new AttrState { Name = qname, NamespaceURI = string.IsNullOrEmpty(ns) ? null : ns, Prefix = prefix, LocalName = local });
     }
 
     /// <summary>The host halves of the Text/Comment constructors:
@@ -8765,6 +9726,10 @@ internal sealed class DomBindings : IDisposable
             return JSValueMakeBoolean(ctx, name == "EventTarget");
         if (name == "NodeList")
             return JSValueMakeBoolean(ctx, JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctNodeList")));
+        MqlState? mql = null;
+        try { mql = MqlOf(obj); } catch (InvalidCastException) { }
+        if (mql is not null)
+            return JSValueMakeBoolean(ctx, name is "MediaQueryList" or "EventTarget");
         if (name == "HTMLCollection")
         {
             LiveCollectionTarget? live = null;
@@ -8801,7 +9766,22 @@ internal sealed class DomBindings : IDisposable
         EventState? state = null;
         try { state = EventStateOf(obj); } catch (InvalidCastException) { }
         if (state is not null)
-            return JSValueMakeBoolean(ctx, name switch { "Event" => true, "CustomEvent" => state.IsCustom, "PromiseRejectionEvent" => state.IsPromiseRejection, _ => false });
+            return JSValueMakeBoolean(ctx, name switch
+            {
+                "Event" => true,
+                "CustomEvent" => state.IsCustom,
+                "PromiseRejectionEvent" => state.IsPromiseRejection,
+                "UIEvent" => state.Kind is "UIEvent" or "MouseEvent" or "PointerEvent" or "KeyboardEvent" or "FocusEvent" or "WheelEvent" or "InputEvent" or "CompositionEvent",
+                "MouseEvent" => state.Kind is "MouseEvent" or "PointerEvent" or "WheelEvent",
+                "PointerEvent" => state.Kind == "PointerEvent",
+                "KeyboardEvent" => state.Kind == "KeyboardEvent",
+                "FocusEvent" => state.Kind == "FocusEvent",
+                "WheelEvent" => state.Kind == "WheelEvent",
+                "InputEvent" => state.Kind == "InputEvent",
+                "CompositionEvent" => state.Kind == "CompositionEvent",
+                "MediaQueryListEvent" => state.Kind == "MediaQueryListEvent",
+                _ => false
+            });
         return JSValueMakeBoolean(ctx, false);
     }
 
@@ -12384,6 +13364,7 @@ internal sealed class DomBindings : IDisposable
         if (disposed) return;
         foreach (var state in intersectionObservers.ToArray()) DeliverIntersection(state);
         foreach (var state in resizeObservers.ToArray()) DeliverResize(state);
+        DeliverMediaQueryChanges();
     }
 
     private void InvokeObserverCallback(IntPtr callback, IntPtr observerSelf, List<IntPtr> entries)
@@ -13312,6 +14293,7 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPropertyAtIndex(IntPtr ctx, IntPtr obj, uint index, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeConstructor(IntPtr ctx, IntPtr jsClass, CallAsConstructorCallback constructor);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsNumber(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsBoolean(IntPtr ctx, IntPtr value);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsObject(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsString(IntPtr ctx, IntPtr value);

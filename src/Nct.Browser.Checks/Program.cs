@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -8087,6 +8087,135 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("129: skipped (no Lexbor/JSC)");
 
+// ---- 130. UI event constructors (YouTube parity programme,
+// tranche 3, item 1). Event/CustomEvent existed; MouseEvent was
+// the homepage polyfill bundle's abort. The family is built as
+// real interfaces over the existing event machinery: per-kind
+// host classes share EventState, construction flows through
+// __nctConstructEvent with a kind tag, and constructed events
+// dispatch through the same DispatchEventObject path as
+// host-created ones. Prototype chains are the interfaces'
+// prototype objects (MouseEvent -> UIEvent -> Event), and
+// instanceof is answered by the constructors' Symbol.hasInstance
+// from the event's kind.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var evFetch = new Dom8Fetcher();
+    using var evView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), evFetch), evFetch, pageCapabilities: networkGrant);
+    await evView.NavigateAsync(new Uri("https://dom8.test/events"));
+    await evView.RunScriptsAsync();
+    string EEv(string s) => evView.Evaluate(s) as string ?? "";
+    bool EB(string s) => EEv(s) == "yes";
+    Check(EB("typeof UIEvent === 'function' && typeof MouseEvent === 'function' && typeof KeyboardEvent === 'function' && typeof WheelEvent === 'function' && typeof FocusEvent === 'function' && typeof PointerEvent === 'function' && typeof InputEvent === 'function' && typeof CompositionEvent === 'function' ? 'yes' : 'no'"), "130: the UI event constructor family exists");
+    Check(EB("(function(){ var e = new MouseEvent('click'); return e instanceof MouseEvent && e instanceof UIEvent && e instanceof Event && !(e instanceof KeyboardEvent) && !(e instanceof CustomEvent) ? 'yes' : 'no'; })()"), "130: MouseEvent instanceof follows the UIEvent -> Event chain");
+    Check(EB("(function(){ var k = new KeyboardEvent('keydown'); var w = new WheelEvent('wheel'); var p = new PointerEvent('pointerdown'); return k instanceof UIEvent && !(k instanceof MouseEvent) && w instanceof MouseEvent && p instanceof MouseEvent && !(p instanceof WheelEvent) ? 'yes' : 'no'; })()"), "130: KeyboardEvent/WheelEvent/PointerEvent instanceof shapes are distinct and correct");
+    Check(EB("Object.getPrototypeOf(MouseEvent.prototype) === UIEvent.prototype && Object.getPrototypeOf(UIEvent.prototype) === Event.prototype && Object.getPrototypeOf(WheelEvent.prototype) === MouseEvent.prototype && Object.getPrototypeOf(PointerEvent.prototype) === MouseEvent.prototype && Object.getPrototypeOf(KeyboardEvent.prototype) === UIEvent.prototype && Object.getPrototypeOf(FocusEvent.prototype) === UIEvent.prototype ? 'yes' : 'no'"), "130: interface prototype objects chain MouseEvent -> UIEvent -> Event");
+    Check(EB("(function(){ var e = new MouseEvent('click', { clientX: 10, clientY: 20, screenX: 1, screenY: 2, button: 1, buttons: 3, ctrlKey: true, shiftKey: true }); return e.clientX === 10 && e.clientY === 20 && e.screenX === 1 && e.screenY === 2 && e.button === 1 && e.buttons === 3 && e.ctrlKey === true && e.shiftKey === true && e.altKey === false && e.metaKey === false ? 'yes' : 'no'; })()"), "130: MouseEvent init dictionary fields read back");
+    Check(EB("(function(){ var e = new MouseEvent('x'); return e.clientX === 0 && e.clientY === 0 && e.button === 0 && e.buttons === 0 && e.bubbles === false && e.cancelable === false && e.detail === 0 && e.relatedTarget === null ? 'yes' : 'no'; })()"), "130: MouseEvent defaults (0 coordinates, no buttons, Event init defaults)");
+    Check(EB("(function(){ var e = new MouseEvent('click', { ctrlKey: true, shiftKey: true }); return e.getModifierState('Control') === true && e.getModifierState('Shift') === true && e.getModifierState('Alt') === false && e.getModifierState('Meta') === false ? 'yes' : 'no'; })()"), "130: getModifierState reflects the init modifier keys");
+    Check(EB("(function(){ var e = new MouseEvent('mouseout', { relatedTarget: document.getElementById('second') }); return e.relatedTarget !== null && e.relatedTarget.id === 'second' ? 'yes' : 'no'; })()"), "130: MouseEvent relatedTarget carries the given target");
+    Check(EB("(function(){ var seen = []; var a = document.getElementById('a'); a.addEventListener('click', function (ev) { seen.push(ev.type + ':' + ev.clientX + ':' + (ev.target === a) + ':' + (ev instanceof MouseEvent)); }); a.dispatchEvent(new MouseEvent('click', { clientX: 42 })); return seen.join(',') === 'click:42:true:true' ? 'yes' : 'no'; })()"), "130: a constructed MouseEvent dispatches through the existing path with its fields");
+    Check(EB("(function(){ var hits = []; document.getElementById('root').addEventListener('click', function () { hits.push('root'); }); var a = document.getElementById('a'); a.dispatchEvent(new MouseEvent('click', { bubbles: false })); var n = hits.length; a.dispatchEvent(new MouseEvent('click', { bubbles: true })); return n === 0 && hits.length === 1 ? 'yes' : 'no'; })()"), "130: constructed events honour the bubbles flag in dispatch");
+    Check(EB("(function(){ var e = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', location: 1, repeat: true, altKey: true }); return e.key === 'Enter' && e.code === 'Enter' && e.location === 1 && e.repeat === true && e.isComposing === false && e.altKey === true && e.getModifierState('Alt') === true && e.getModifierState('Control') === false ? 'yes' : 'no'; })()"), "130: KeyboardEvent init fields and modifiers");
+    Check(EB("(function(){ var e = new WheelEvent('wheel', { deltaX: 0, deltaY: 120, deltaZ: 0, deltaMode: 1, clientX: 5 }); return e.deltaX === 0 && e.deltaY === 120 && e.deltaMode === 1 && e.clientX === 5 ? 'yes' : 'no'; })()"), "130: WheelEvent delta fields (construction only; dispatch integration is the DOM-events programme's)");
+    Check(EB("(function(){ var e = new FocusEvent('focus', { relatedTarget: document.getElementById('second') }); return e instanceof UIEvent && !(e instanceof MouseEvent) && e.relatedTarget !== null && e.relatedTarget.id === 'second' ? 'yes' : 'no'; })()"), "130: FocusEvent relatedTarget and chain");
+    Check(EB("(function(){ var e = new PointerEvent('pointerdown', { pointerId: 7, pointerType: 'pen', isPrimary: true, pressure: 0.5, clientX: 3 }); return e.pointerId === 7 && e.pointerType === 'pen' && e.isPrimary === true && e.pressure === 0.5 && e.clientX === 3 && e.width === 1 && e.height === 1 ? 'yes' : 'no'; })()"), "130: PointerEvent fields over the MouseEvent shape");
+    Check(EB("(function(){ var e = new InputEvent('input', { data: 'x', inputType: 'insertText', isComposing: false }); return e.data === 'x' && e.inputType === 'insertText' && e.isComposing === false && e instanceof UIEvent ? 'yes' : 'no'; })()"), "130: InputEvent fields");
+    Check(EB("(function(){ var e = new CompositionEvent('compositionstart', { data: 'abc' }); return e.data === 'abc' && e instanceof UIEvent ? 'yes' : 'no'; })()"), "130: CompositionEvent data");
+    Check(EB("(function(){ var e = new UIEvent('scroll', { detail: 3 }); return e.detail === 3 && e.view === window && e instanceof Event && !(e instanceof MouseEvent) ? 'yes' : 'no'; })()"), "130: UIEvent detail and view (the realm window)");
+    Check(EB("(function(){ var e = new MouseEvent('click', { cancelable: true }); e.preventDefault(); return e.defaultPrevented === true ? 'yes' : 'no'; })()"), "130: constructed events carry the working preventDefault state");
+}
+else Console.WriteLine("130: skipped (no Lexbor/JSC)");
+
+// ---- 131. window.matchMedia (tranche 3, item 2). One media
+// evaluator, two consumers: matchMedia parses with the engine's
+// CssStylesheetParser.TryParseMediaCondition and evaluates with
+// CssMediaContext against the live viewport - the same code the
+// cascade's @media uses. Change events are delivered from
+// NotifyLayoutChanged (the view queues one after each layout),
+// only on an actual flip, to listeners registered at flip time.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var mmFetch = new Dom8Fetcher();
+    using var mmView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mmFetch), mmFetch, pageCapabilities: networkGrant);
+    await mmView.NavigateAsync(new Uri("https://dom8.test/matchmedia"));
+    await mmView.RunScriptsAsync();
+    string MEv(string s) => mmView.Evaluate(s) as string ?? "";
+    bool MB(string s) => MEv(s) == "yes";
+    async Task<bool> MUntil(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)mmView.Evaluate(expr) == true) return true; } catch { }
+            mmView.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    mmView.Relayout(1024, 768);
+    Check(MB("typeof window.matchMedia === 'function' && typeof MediaQueryList === 'function' ? 'yes' : 'no'"), "131: matchMedia and MediaQueryList exist");
+    Check(MB("(function(){ var m = window.matchMedia('(min-width: 800px)'); return m.media === '(min-width: 800px)' && m.matches === true && (m instanceof MediaQueryList) && (m instanceof EventTarget) ? 'yes' : 'no'; })()"), "131: a min-width query matches at 1024 and the result is a MediaQueryList");
+    Check(MB("window.matchMedia('(max-width: 800px)').matches === false && window.matchMedia('(min-width: 800px) and (max-width: 1200px)').matches === true && window.matchMedia('screen').matches === true && window.matchMedia('print').matches === false ? 'yes' : 'no'"), "131: max-width, and-chains and media types evaluate against the live viewport");
+    Check(MB("window.matchMedia('(max-width: 100px), (min-width: 800px)').matches === true && window.matchMedia('not screen and (min-width: 800px)').matches === false ? 'yes' : 'no'"), "131: comma alternatives OR and 'not' negates");
+    Check(MB("(function(){ try { var m = window.matchMedia('((('); return m.matches === false ? 'yes' : 'no'; } catch (e) { return 'threw'; } })()"), "131: an unparseable query matches nothing and does not throw");
+    mmView.Evaluate("window.__mq = []; window.__mql = window.matchMedia('(min-width: 800px)'); window.__mqFn = function (e) { window.__mq.push(e.matches + ':' + e.media + ':' + (e instanceof MediaQueryListEvent)); }; window.__mql.addEventListener('change', window.__mqFn); 'ok'");
+    mmView.Relayout(500, 768);
+    Check(await MUntil("window.__mq.length === 1") && MB("window.__mq[0] === 'false:(min-width: 800px):true' && window.__mql.matches === false ? 'yes' : 'no'"), "131: crossing the boundary fires exactly one change event carrying the new state");
+    mmView.Relayout(400, 768);
+    for (var i = 0; i < 30; i++) { mmView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB("window.__mq.length === 1 ? 'yes' : 'no'"), "131: a resize that does not cross the boundary fires nothing");
+    mmView.Evaluate("window.__mql.removeEventListener('change', window.__mqFn); 'ok'");
+    mmView.Relayout(1024, 768);
+    for (var i = 0; i < 30; i++) { mmView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB("window.__mq.length === 1 && window.__mql.matches === true ? 'yes' : 'no'"), "131: a removed listener receives nothing (matches still tracks the viewport)");
+    mmView.Evaluate("window.__mq2 = []; window.__mql2 = window.matchMedia('(max-width: 600px)'); window.__mql2.onchange = function (e) { window.__mq2.push(e.matches); }; window.__mql2.addListener(function (e) { window.__mq2.push('legacy'); }); 'ok'");
+    mmView.Relayout(500, 768);
+    Check(await MUntil("window.__mq2.length === 2") && MB("window.__mq2[0] === true && window.__mq2[1] === 'legacy' ? 'yes' : 'no'"), "131: onchange and the legacy addListener both fire on a flip");
+}
+else Console.WriteLine("131: skipped (no Lexbor/JSC)");
+
+// ---- 132. Namespace attribute surface (tranche 3, item 3;
+// the watch player bundle's blocker). The engine store keeps
+// plain attributes under their qualified name and namespaced
+// ones under a control-character key encoding
+// (namespace, localName, prefix), so the two never collide;
+// plain getAttribute(qualifiedName) still finds a namespaced
+// attribute (the SVG painter's xlink:href lookup depends on
+// it). Element namespaceURI/prefix/localName read from the
+// node's store namespace and name.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var nsFetch = new Svg132Fetcher();
+    using var nsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), nsFetch), nsFetch, pageCapabilities: networkGrant);
+    await nsView.NavigateAsync(new Uri("https://ns132.test/page"));
+    await nsView.RunScriptsAsync();
+    string NEv(string s) => nsView.Evaluate(s) as string ?? "";
+    bool NB(string s) => NEv(s) == "yes";
+    string NProbe(string expr) => NEv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+    Check(NB("(function(){ var el = document.getElementById('plain'); return ['setAttributeNS','getAttributeNS','hasAttributeNS','removeAttributeNS','getAttributeNodeNS','setAttributeNodeNS','getAttributeNode','setAttributeNode'].every(function (k) { return typeof el[k] === 'function'; }) ? 'yes' : 'no'; })()"), "132: the namespace attribute surface exists on Element");
+    Check(NB("(function(){ var svg = document.getElementById('s'); var rect = document.getElementById('shape'); return svg.namespaceURI === 'http://www.w3.org/2000/svg' && svg.localName === 'svg' && svg.prefix === null && rect.namespaceURI === 'http://www.w3.org/2000/svg' && rect.localName === 'rect' ? 'yes' : 'no'; })()"), "132: parsed SVG elements carry their namespace, localName and null prefix");
+    Check(NB("(function(){ var d = document.getElementById('plain'); return d.namespaceURI === 'http://www.w3.org/1999/xhtml' && d.localName === 'div' && d.prefix === null ? 'yes' : 'no'; })()"), "132: parsed HTML elements read the XHTML namespace");
+    Check(NB("(function(){ var u = document.createElementNS('http://www.w3.org/2000/svg', 'use'); return u.namespaceURI === 'http://www.w3.org/2000/svg' && u.localName === 'use' ? 'yes' : 'no'; })()"), "132: createElementNS elements carry their namespace and local name");
+    Check(NB("(function(){ var u = document.getElementById('u'); u.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#shape'); return u.getAttributeNS('http://www.w3.org/1999/xlink', 'href') === '#shape' && u.getAttribute('xlink:href') === '#shape' && u.hasAttributeNS('http://www.w3.org/1999/xlink', 'href') === true && u.hasAttribute('xlink:href') === true ? 'yes' : 'no'; })()"), "132: setAttributeNS is readable through getAttributeNS and plain getAttribute(qualifiedName)");
+    Check(NB("(function(){ var u = document.getElementById('u'); return u.getAttributeNS('http://www.w3.org/1999/xlink', 'title') === null && u.getAttributeNS('urn:other', 'href') === null && u.hasAttributeNS('urn:other', 'href') === false ? 'yes' : 'no'; })()"), "132: absent (namespace, localName) pairs read null / false");
+    Check(NB("(function(){ var u = document.getElementById('u'); var a = u.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href'); return a !== null && a.value === '#shape' && a.name === 'xlink:href' && a.localName === 'href' && a.prefix === 'xlink' && a.namespaceURI === 'http://www.w3.org/1999/xlink' && a.ownerElement === u && a.specified === true ? 'yes' : 'no'; })()"), "132: getAttributeNodeNS returns an Attr with the full namespace identity");
+    Check(NB("(function(){ var u = document.getElementById('u'); u.removeAttributeNS('http://www.w3.org/1999/xlink', 'href'); return u.getAttributeNS('http://www.w3.org/1999/xlink', 'href') === null && u.getAttribute('xlink:href') === null ? 'yes' : 'no'; })()"), "132: removeAttributeNS removes it from both lookup paths");
+    Check(NB("(function(){ var el = document.getElementById('plain'); var at = document.createAttributeNS('urn:test', 't:flag'); at.value = 'on'; var old = el.setAttributeNodeNS(at); return old === null && el.getAttributeNS('urn:test', 'flag') === 'on' && at.ownerElement === el ? 'yes' : 'no'; })()"), "132: setAttributeNodeNS attaches a created Attr and reports no replaced node");
+    Check(NB("(function(){ var el = document.getElementById('plain'); el.setAttributeNS(null, 'data-ns', 'v'); return el.getAttribute('data-ns') === 'v' && el.getAttributeNS(null, 'data-ns') === 'v' && el.getAttributeNS('', 'data-ns') === 'v' ? 'yes' : 'no'; })()"), "132: a null namespace is the empty namespace (plain attribute semantics)");
+    Check(NProbe("(function(){ var el = document.getElementById('plain'); el.setAttributeNS(null, 'p:bad', 'v'); return 'no-throw'; })()").StartsWith("ERR"), "132: a prefixed qualified name with a null namespace throws");
+    Check(NProbe("(function(){ var el = document.getElementById('plain'); el.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:foo', 'urn:x'); return el.getAttributeNS('http://www.w3.org/2000/xmlns/', 'foo'); })()") == "urn:x", "132: the XMLNS namespace accepts xmlns-prefixed declarations");
+    // End to end: an SVG <use> built entirely through the NS
+    // surface joins the document, lays out as the svg replaced
+    // leaf, and its xlink:href resolves through the painter's
+    // plain-name lookup at the engine level.
+    var before132 = nsView.Layout!.Fragments.Count;
+    nsView.Evaluate("(function(){ var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('width', '120'); svg.setAttribute('height', '120'); var use = document.createElementNS('http://www.w3.org/2000/svg', 'use'); use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#shape'); svg.appendChild(use); document.body.appendChild(svg); return 'ok'; })()");
+    nsView.Relayout(1024, 768);
+    var useNode = nsView.Document!.Descendants(nsView.Document.DocumentNode).FirstOrDefault(n => n.Name == "use" && n.GetAttribute("xlink:href") == "#shape");
+    Check(useNode is not null && nsView.Layout!.Fragments.Count > before132, "132: an NS-built svg <use> joins the tree, lays out, and its xlink:href resolves by plain name");
+}
+else Console.WriteLine("132: skipped (no Lexbor/JSC)");
+
 CheckSwitchIsolation("before section 107");
 
 // ---- 107. Document-execution owner prototype (scrolling
@@ -9563,6 +9692,19 @@ sealed class Dom8Fetcher : PageFetcher
     private const string Html = "<html><head></head><body>"
         + "<div id=\"root\"><p id=\"a\">one<b id=\"b\">bold</b>two</p><!--note--><p id=\"c\">three</p><span id=\"d\"></span></div>"
         + "<div id=\"second\">x</div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+/// <summary>Section 132's fetcher: an inline SVG sprite (a defs
+/// rect and a parsed use) plus a plain HTML div, for the
+/// namespace attribute surface checks.</summary>
+sealed class Svg132Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<svg id=\"s\" width=\"120\" height=\"120\"><defs><rect id=\"shape\" width=\"30\" height=\"40\"/></defs><use id=\"u\" href=\"#shape\"/></svg>"
+        + "<div id=\"plain\"></div>"
         + "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
