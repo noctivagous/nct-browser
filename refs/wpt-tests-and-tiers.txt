@@ -1,3 +1,5 @@
+turn into a tree
+
 > what actual tests should I use from WPT to make a usable browser?  They seem to have a testing framework they use automatically at wpt.fyi
 
 ## Test Types (the 6 kinds wptrunner runs)
@@ -43,6 +45,9 @@ Think in tiers. You don't need all ~100 top-level directories on day one:
 | `html/webappapis/` | Timers, queueMicrotask, atob/btoa, structuredClone |
 | `FileAPI/` | Blob, File, FileReader |
 | `xhr/` | XMLHttpRequest |
+
+
+ok, let’s do this for integrating Tier 3. 
 
 ### Tier 3 — "It's a real browser" (month 2–4)
 
@@ -129,7 +134,10 @@ Think in tiers. You don't need all ~100 top-level directories on day one:
 
 ### Tier 4 — "It's competitive" (month 4+)
 
-`webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`, `webtransport/`, `mediacapture/`, `mediarecorder/`, `payment/`, `webauthn/`, `webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`, `webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`, `webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`
+`webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`, `webtransport/`, `mediacapture/`, 
+`mediarecorder/`, `payment/`, `webauthn/`, `webtransport/`, `webcodecs/`, `webnn/`, 
+`webgpu/`, `webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`, `webtransport/`, `webcodecs/`, `webnn/`, `webgpu/`
+
 
 ## How the Framework Works
 

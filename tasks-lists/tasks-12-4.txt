@@ -1,0 +1,48 @@
+
+questions
+-- optimize for CSS and JS scenarios represented by libraries
+like shadcn, tailwind?  scenarios, not specific libs
+-- built-in support for TypeScript + React, etc.?
+
+-- do we need a page construction software architecture
+review to make sure we aren't just rendering and interacting
+with pages but have a satisfactory number of modules in place?
+architecture of the renderer: how are z-indexes of the page
+stored (keep)?   are we keeping track of the rendering stack
+sufficiently, both in front-facing (z-index) and internally?
+-- separate, deliberate architectures for WebGL, canvas,
+as their own projects, that tie into a browser module for
+these types of slots in the page?  page elements might be tagged
+as www/css/html/js and then these external things like video,
+audio, webgl, canvas, etc., called page-slots-- so that there is an understanding
+of separation, the pages can render and function even if these slots
+don't work, there is extensibility.  these are things the base renderer
+doesn't handle but provides slots for and then their level in the z-index,
+the layers of the browser page, are tracked  now here is an interesting
+thing. the canvas calls might just be translated to calls to the same
+renderer (e.g. skia) in a separate thread process from what
+renders the page.
+
+tasks 
+a) top websites like wikipedia
+
+1) website-analyzer --> web page
+
+breaks down websites by html, js, css file sizes,
+count, tree, resulting DOM, DOM demands, 
+DOM changes by end of page ready.
+
+2) browser-shell  - features a browser shell
+will need, in a separate directory, for linking
+features of the browser engine to a browser
+application.
+
+3) CDP compatibility + NDP extras for controlling
+the browser shell (window, address bar, etc.)
+
+4) model-generated LUTs, Q-tables,
+at locations for routing, decisions, efficiency
+and optimization, for layout engine, rendering,
+page rebuild for resizing, etc.
+
+
