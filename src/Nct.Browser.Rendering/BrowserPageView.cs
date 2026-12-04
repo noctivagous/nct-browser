@@ -605,15 +605,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, context.Token);
             Stage(context, "fetch-start");
+            context.Timing.FetchStartMs = context.Clock.ElapsedMilliseconds;
             BrowserDebugLog.Log("nav", $"fetch {uri} (gen {context.Generation})");
             var page = await fetch(linked.Token);
             ThrowIfSuperseded(context);
             Stage(context, "fetch");
+            context.Timing.ResponseEndMs = context.Clock.ElapsedMilliseconds;
             Stage(context, "parse-start");
+            context.Timing.DomLoadingMs = context.Clock.ElapsedMilliseconds;
             var result = new BrowserDocumentSlot().Load(session.Parser, page.Bytes, page.CharacterSet);
             context.Document = result.Document;
             context.Uri = page.FinalUri;
             Stage(context, "parse");
+            context.Timing.DomInteractiveMs = context.Clock.ElapsedMilliseconds;
             BrowserDebugLog.Log("nav", $"loaded {page.FinalUri} status={page.StatusCode} bytes={page.Bytes.Length} charset={page.CharacterSet ?? "-"} diagnostics={result.Diagnostics.Count}");
             foreach (var diagnostic in result.Diagnostics) BrowserDebugLog.Log("import", diagnostic);
             Stage(context, "styles-start");
@@ -642,6 +646,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
             SettleOwnership(context);
             Stage(context, "scripts");
+            context.Timing.DomCompleteMs = context.Clock.ElapsedMilliseconds;
+            context.Timing.LoadEventStartMs = context.Clock.ElapsedMilliseconds;
+            context.Timing.LoadEventEndMs = context.Clock.ElapsedMilliseconds;
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
         }
@@ -670,9 +677,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         try
         {
             Stage(context, "parse-start");
+            context.Timing.FetchStartMs = context.Clock.ElapsedMilliseconds;
+            context.Timing.ResponseEndMs = context.Clock.ElapsedMilliseconds;
+            context.Timing.DomLoadingMs = context.Clock.ElapsedMilliseconds;
             var result = new BrowserDocumentSlot().Load(session.Parser, bytes, encodingOverride);
             context.Document = result.Document;
             Stage(context, "parse");
+            context.Timing.DomInteractiveMs = context.Clock.ElapsedMilliseconds;
             Stage(context, "styles-start");
             await CollectAuthorStylesAsync(context, null, context.Token, includeFonts: false);
             ThrowIfSuperseded(context);
@@ -692,6 +703,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
             SettleOwnership(context);
             Stage(context, "scripts");
+            context.Timing.DomCompleteMs = context.Clock.ElapsedMilliseconds;
+            context.Timing.LoadEventStartMs = context.Clock.ElapsedMilliseconds;
+            context.Timing.LoadEventEndMs = context.Clock.ElapsedMilliseconds;
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
         }
@@ -2554,23 +2568,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 SKTypeface? typeface = null;
                 string? usedUrl = null;
                 string? lastError = null;
-                // Source order within a face: formats the platform
-                // decoder handles (truetype, opentype, woff) before
-                // woff2, which this Skia build does not decode —
-                // measured on nvidia.com, where every woff2 face
-                // (JetBrains Mono, Source Han Sans) downloaded in
-                // full and failed after ~10s while a usable source
-                // sat later in the same src list. A face offering
-                // only woff2 still tries it.
-                var orderedSources = face.Sources
-                    .OrderBy(s => string.Equals(s.Format, "woff2", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
-                foreach (var (url, _) in orderedSources)
+                // Sources are tried in declaration order (the CSS
+                // Fonts rule: the first source that loads wins).
+                // WOFF2 and WOFF1 bytes are converted to sfnt by
+                // WebFontDecode - this Skia build's FromData
+                // decodes neither, which is why every @font-face
+                // fetch on youtube.com failed "did not decode" in
+                // the phase-5 evidence (Roboto, YouTube Sans).
+                foreach (var (url, _) in face.Sources)
                 {
                     try
                     {
                         var fetched = await FetchCheckedForContextAsync(context, new Uri(context.Uri, url), cancellationToken);
                         if (fetched.StatusCode != 200) { lastError = $"HTTP {fetched.StatusCode}"; continue; }
-                        typeface = SKTypeface.FromData(SKData.CreateCopy(fetched.Bytes));
+                        typeface = WebFontDecode.TypefaceFromBytes(fetched.Bytes);
                         if (typeface is null) { lastError = "the font data did not decode"; continue; }
                         usedUrl = url;
                         break;
@@ -3132,7 +3143,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this), new PageFontBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this, context), new PageFontBridge(context));
         return context.JsEngine;
     }
 
@@ -3529,6 +3540,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public void TraverseHistory(int delta) => view.TraverseHistoryFrom(context, delta);
 
+        public NavigationTimingSnapshot? Timing
+        {
+            get
+            {
+                var t = context.Timing;
+                long Abs(long offset) => offset < 0 ? 0 : t.NavigationStartEpochMs + offset;
+                return new NavigationTimingSnapshot(
+                    t.NavigationStartEpochMs, 0, 0, 0, 0,
+                    Abs(t.FetchStartMs), 0, 0, 0, 0, 0, 0, 0,
+                    Abs(t.ResponseEndMs), Abs(t.DomLoadingMs), Abs(t.DomInteractiveMs),
+                    Abs(t.DomInteractiveMs), Abs(t.DomCompleteMs), Abs(t.DomCompleteMs),
+                    Abs(t.LoadEventStartMs), Abs(t.LoadEventEndMs));
+            }
+        }
+
         public void Navigate(string url)
         {
             if (!ReferenceEquals(view.current, context) && !ReferenceEquals(view.building, context)) return;
@@ -3917,8 +3943,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>The animation bridge script reads computed styles and
     /// animations through: the current snapshot's animated values and
     /// the page animation state's live records.</summary>
-    private sealed class AnimationBridge(BrowserPageView view) : IAnimationBridge
+    /// <summary>Fires (and clears) the context's pending
+    /// animation-frame callback. The presentation pulse: called
+    /// from the layout path at every animation sampling, and
+    /// directly by checks through PulseAnimationFrame.</summary>
+    private static void PulseFrameCallback(PageContext context)
     {
+        var callback = context.FrameCallback;
+        context.FrameCallback = null;
+        callback?.Invoke();
+    }
+
+    /// <summary>Drives one animation frame for the current page
+    /// (the headless/capture driving hook for the presentation
+    /// pulse; production frames pulse through the layout path).</summary>
+    internal void PulseAnimationFrame()
+    {
+        if (current is { } context) PulseFrameCallback(context);
+    }
+
+    private sealed class AnimationBridge(BrowserPageView view, PageContext context) : IAnimationBridge
+    {
+        public double NowMilliseconds => view.AnimationNow.TotalMilliseconds;
+
+        public void RequestFrame(Action callback) => context.FrameCallback = callback;
+
         public string? GetComputedProperty(string nodeId, string property) => view.GetAnimatedProperty(nodeId, property);
 
         public IReadOnlyList<AnimationSnapshot> GetAnimations(string? nodeId, bool subtree) =>
@@ -4102,6 +4151,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // cascaded element styles (pseudo-element animations are out
         // of scope: their keys never enter the animation state).
         var animationOverlay = context.Animations.Update(elementStyles, AnimationNow);
+        PulseFrameCallback(context);
         foreach (var (nodeId, animated) in animationOverlay)
         {
             if (!styles.TryGetValue(nodeId, out var baseStyle)) continue;

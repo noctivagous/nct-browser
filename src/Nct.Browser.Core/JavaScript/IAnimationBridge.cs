@@ -29,6 +29,17 @@ public interface IAnimationBridge
     bool PlayAnimation(string animationId);
     bool CancelAnimation(string animationId);
     bool SetAnimationCurrentTime(string animationId, double milliseconds);
+
+    /// <summary>The host animation clock's current time in
+    /// milliseconds (the same clock CSS/WAAPI sampling reads).
+    /// requestAnimationFrame timestamps come from here.</summary>
+    double NowMilliseconds { get; }
+
+    /// <summary>Registers a one-shot frame callback the host
+    /// invokes at its next presentation pulse (the cadence that
+    /// samples animations). The callback must only post work to
+    /// the page's task queue, never run script itself.</summary>
+    void RequestFrame(Action callback);
 }
 
 /// <summary>The script-visible snapshot of one running animation or

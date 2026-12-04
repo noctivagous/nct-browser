@@ -7501,6 +7501,389 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser visual-effects checks passed");
 }
 else Console.WriteLine("121: skipped (no Lexbor/JSC)");
+
+// ---- 122. requestAnimationFrame / cancelAnimationFrame
+// (YouTube parity programme, phase 8, DOM-bindings cluster).
+// Callbacks are page tasks on the execution owner; the frame
+// clock is the view's animation clock (the same injectable
+// TimeProvider that samples CSS/WAAPI animations), and a frame
+// is driven by the view's presentation pulse - in checks the
+// pulse is fired explicitly (PulseAnimationFrame) after the
+// ManualClock advances, so no real time is involved.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var rafFetch = new Dom8Fetcher();
+    using var rafView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), rafFetch), rafFetch, pageCapabilities: networkGrant);
+    var rafClock = new ManualClock();
+    rafView.SetAnimationClock(rafClock);
+    await rafView.NavigateAsync(new Uri("https://dom8.test/raf"));
+    await rafView.RunScriptsAsync();
+    string REv(string s) => rafView.Evaluate(s) as string ?? "";
+    bool RB(string s) => REv(s) == "yes";
+    string RProbe(string expr) => REv($"(function(){{ try {{ return String({expr}); }} catch (e) {{ return 'ERR:' + e.name; }} }})()");
+    async Task<bool> RUntil(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)rafView.Evaluate(expr) == true) return true; } catch { }
+            rafView.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    Check(RB("typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function' ? 'yes' : 'no'"), "122: requestAnimationFrame and cancelAnimationFrame exist");
+    rafView.Evaluate("window.__raf = []; window.__ts = []; window.__id1 = requestAnimationFrame(function (t) { __raf.push('a'); __ts.push(t); }); window.__id2 = requestAnimationFrame(function (t) { __raf.push('b'); __ts.push(t); }); 'ok'");
+    Check(RB("typeof __id1 === 'number' && __id1 > 0 && __id2 > __id1 ? 'yes' : 'no'"), "122: rAF returns increasing numeric ids");
+    Check(RB("__raf.length === 0 ? 'yes' : 'no'"), "122: callbacks do not run synchronously or without a frame");
+    rafClock.Advance(TimeSpan.FromMilliseconds(50));
+    rafView.PulseAnimationFrame();
+    Check(await RUntil("__raf.length === 2"), "122: callbacks run when the frame pulses");
+    Check(RB("__raf.join(',') === 'a,b' ? 'yes' : 'no'"), "122: callbacks run in registration order");
+    Check(RB("__ts.length === 2 && __ts[0] === 50 && __ts[1] === 50 ? 'yes' : 'no'"), "122: one frame shares one timestamp, taken from the animation clock");
+    rafView.Evaluate("window.__ts2 = 0; requestAnimationFrame(function (t) { __ts2 = t; __raf.push('c'); }); 'ok'");
+    rafClock.Advance(TimeSpan.FromMilliseconds(30));
+    rafView.PulseAnimationFrame();
+    Check(await RUntil("__raf.length === 3") && RB("__ts2 === 80 ? 'yes' : 'no'"), "122: frame timestamps are monotonic with the animation clock");
+    rafView.Evaluate("window.__defer = []; requestAnimationFrame(function () { __defer.push('outer'); requestAnimationFrame(function () { __defer.push('inner'); }); }); 'ok'");
+    rafView.PulseAnimationFrame();
+    Check(await RUntil("__defer.length === 1") && RB("__defer.join(',') === 'outer' ? 'yes' : 'no'"), "122: a callback registered during a frame defers to the next frame");
+    rafView.PulseAnimationFrame();
+    Check(await RUntil("__defer.length === 2"), "122: the deferred callback runs on the next frame");
+    rafView.Evaluate("window.__cx = []; window.__cxId = requestAnimationFrame(function () { __cx.push('x'); }); cancelAnimationFrame(__cxId); requestAnimationFrame(function () { __cx.push('y'); }); 'ok'");
+    rafView.PulseAnimationFrame();
+    Check(await RUntil("__cx.length === 1") && RB("__cx[0] === 'y' ? 'yes' : 'no'"), "122: a cancelled callback never runs");
+    Check(RProbe("cancelAnimationFrame(999999)") != "ERR:TypeError" && RProbe("cancelAnimationFrame(__id1)") != "ERR:TypeError", "122: cancelling an unknown or spent id is a no-op");
+    // Retirement: a callback registered by a document that is then
+    // replaced must never fire, and delivery must not crash.
+    rafView.Evaluate("localStorage.removeItem('rafRetired'); requestAnimationFrame(function () { localStorage.setItem('rafRetired', 'fired'); }); 'ok'");
+    await rafView.NavigateAsync(new Uri("https://dom8.test/raf-b"));
+    await rafView.RunScriptsAsync();
+    rafView.PulseAnimationFrame();
+    for (var i = 0; i < 30; i++) { rafView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(REv("localStorage.getItem('rafRetired')") is var retired && retired is null or "", "122: no delivery to a retired document (and no crash)");
+}
+else Console.WriteLine("122: skipped (no Lexbor/JSC)");
+
+// ---- 123. NodeFilter, document.createTreeWalker and
+// document.createNodeIterator (phase 8). Implemented over the
+// live DOM surface, so traversal observes mutations as they
+// happen; the walker's REJECT prunes a subtree while the
+// iterator's REJECT only skips the node (the spec difference).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var twFetch = new Dom8Fetcher();
+    using var twView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), twFetch), twFetch, pageCapabilities: networkGrant);
+    await twView.NavigateAsync(new Uri("https://dom8.test/walk"));
+    await twView.RunScriptsAsync();
+    string TEv(string s) => twView.Evaluate(s) as string ?? "";
+    bool TB(string s) => TEv(s) == "yes";
+    Check(TB("typeof NodeFilter === 'object' && NodeFilter.FILTER_ACCEPT === 1 && NodeFilter.FILTER_REJECT === 2 && NodeFilter.FILTER_SKIP === 3 ? 'yes' : 'no'"), "123: NodeFilter result constants");
+    Check(TB("NodeFilter.SHOW_ELEMENT === 1 && NodeFilter.SHOW_ATTRIBUTE === 2 && NodeFilter.SHOW_TEXT === 4 && NodeFilter.SHOW_COMMENT === 128 && NodeFilter.SHOW_DOCUMENT === 256 && NodeFilter.SHOW_DOCUMENT_FRAGMENT === 1024 && NodeFilter.SHOW_ALL === 4294967295 ? 'yes' : 'no'"), "123: NodeFilter SHOW_* constants");
+    Check(TB("typeof document.createTreeWalker === 'function' && typeof document.createNodeIterator === 'function' ? 'yes' : 'no'"), "123: createTreeWalker and createNodeIterator exist");
+    Check(TB("(function(){ var w = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_ELEMENT); var ids = []; var n; while ((n = w.nextNode())) ids.push(n.id); return ids.join(',') === 'root,a,b,c,d' ? 'yes' : 'no'; })()"), "123: walker visits elements in document order, root included");
+    Check(TB("(function(){ var w = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_ALL); var names = []; var n; while ((n = w.nextNode())) names.push(n.nodeName); return names.join(',') === 'DIV,P,#text,B,#text,#text,#comment,P,#text,SPAN' ? 'yes' : 'no'; })()"), "123: SHOW_ALL walker visits text and comment nodes in order");
+    Check(TB("(function(){ var w = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_TEXT); var texts = []; var n; while ((n = w.nextNode())) texts.push(n.data); return texts.join(',') === 'one,bold,two,three' ? 'yes' : 'no'; })()"), "123: whatToShow masks node types (SHOW_TEXT)");
+    Check(TB("(function(){ var w = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_ELEMENT, function (n) { return n.id === 'a' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; }); var ids = []; var n; while ((n = w.nextNode())) ids.push(n.id); return ids.join(',') === 'root,c,d' ? 'yes' : 'no'; })()"), "123: a function filter's FILTER_REJECT prunes the subtree");
+    Check(TB("(function(){ var w = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_ELEMENT, { acceptNode: function (n) { return n.id === 'b' ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT; } }); var ids = []; var n; while ((n = w.nextNode())) ids.push(n.id); return ids.join(',') === 'root,a,c,d' ? 'yes' : 'no'; })()"), "123: an {acceptNode} object filter's FILTER_SKIP skips one node");
+    Check(TB("(function(){ var w = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_ELEMENT); var first = w.nextNode(); var a = w.nextNode(); var fc = w.firstChild(); var back = w.parentNode(); return first.id === 'root' && a.id === 'a' && fc.id === 'b' && back.id === 'a' && w.currentNode.id === 'a' ? 'yes' : 'no'; })()"), "123: walker firstChild/parentNode navigation and currentNode");
+    Check(TB("(function(){ var w = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_ELEMENT); var n; while ((n = w.nextNode())) {} var prev = w.previousNode(); var prev2 = w.previousNode(); return prev.id === 'c' && prev2.id === 'b' ? 'yes' : 'no'; })()"), "123: walker previousNode walks back from the end");
+    Check(TB("(function(){ var it = document.createNodeIterator(document.getElementById('root'), NodeFilter.SHOW_ELEMENT); var ids = []; var n; while ((n = it.nextNode())) ids.push(n.id); return ids.join(',') === 'root,a,b,c,d' ? 'yes' : 'no'; })()"), "123: NodeIterator visits elements in document order");
+    Check(TB("(function(){ var it = document.createNodeIterator(document.getElementById('root'), NodeFilter.SHOW_ELEMENT, function (n) { return n.id === 'a' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; }); var ids = []; var n; while ((n = it.nextNode())) ids.push(n.id); return ids.join(',') === 'root,b,c,d' ? 'yes' : 'no'; })()"), "123: NodeIterator FILTER_REJECT skips the node only, not its subtree");
+    Check(TB("(function(){ var it = document.createNodeIterator(document.getElementById('root'), NodeFilter.SHOW_ELEMENT); it.nextNode(); it.nextNode(); var back = it.previousNode(); return back.id === 'root' && it.referenceNode.id === 'root' ? 'yes' : 'no'; })()"), "123: NodeIterator previousNode and referenceNode");
+    Check(TB("(function(){ var w = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_ELEMENT); w.nextNode(); w.nextNode(); var extra = document.createElement('i'); extra.id = 'e'; document.getElementById('root').appendChild(extra); document.getElementById('c').remove(); var ids = []; var n; while ((n = w.nextNode())) ids.push(n.id); return ids.join(',') === 'b,d,e' ? 'yes' : 'no'; })()"), "123: walker is live against DOM mutation (append seen, removal skipped)");
+}
+else Console.WriteLine("123: skipped (no Lexbor/JSC)");
+
+// ---- 124. performance.timing (phase 8; the performance object
+// itself is section 83's). The legacy PerformanceTiming fields
+// are populated from the navigation pipeline's real stage
+// milestones (fetch start/end, parse start/end, scripts end);
+// milestones the pipeline does not produce (redirect, DNS,
+// connect, request start, response start, unload) read 0 - see
+// the phase-8 ledger record. Epoch milliseconds, integers.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ptFetch = new Dom8Fetcher();
+    using var ptView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ptFetch), ptFetch, pageCapabilities: networkGrant);
+    await ptView.NavigateAsync(new Uri("https://dom8.test/timing"));
+    await ptView.RunScriptsAsync();
+    string PEv(string s) => ptView.Evaluate(s) as string ?? "";
+    bool PB(string s) => PEv(s) == "yes";
+    Check(PB("typeof performance.timing === 'object' && performance.timing !== null ? 'yes' : 'no'"), "124: performance.timing exists");
+    Check(PB("performance.timing.navigationStart > 0 && performance.timing.navigationStart === performance.timeOrigin ? 'yes' : 'no'"), "124: navigationStart is the epoch timeOrigin");
+    Check(PB("performance.timing.fetchStart >= performance.timing.navigationStart && performance.timing.responseEnd >= performance.timing.fetchStart ? 'yes' : 'no'"), "124: fetch milestones are ordered and populated");
+    Check(PB("performance.timing.domLoading >= performance.timing.responseEnd && performance.timing.domInteractive >= performance.timing.domLoading && performance.timing.domComplete >= performance.timing.domInteractive ? 'yes' : 'no'"), "124: DOM milestones are ordered and populated");
+    Check(PB("performance.timing.loadEventStart >= performance.timing.domComplete && performance.timing.loadEventEnd >= performance.timing.loadEventStart && performance.timing.loadEventEnd > 0 ? 'yes' : 'no'"), "124: load-event milestones close the chain");
+    Check(PB("performance.timing.redirectStart === 0 && performance.timing.redirectEnd === 0 && performance.timing.domainLookupStart === 0 && performance.timing.domainLookupEnd === 0 && performance.timing.connectStart === 0 && performance.timing.connectEnd === 0 && performance.timing.secureConnectionStart === 0 && performance.timing.requestStart === 0 && performance.timing.responseStart === 0 && performance.timing.unloadEventStart === 0 && performance.timing.unloadEventEnd === 0 ? 'yes' : 'no'"), "124: milestones the pipeline does not produce read 0 (no fabricated values)");
+    Check(PB("(function(){ var t = performance.timing; var f = ['navigationStart','fetchStart','responseEnd','domLoading','domInteractive','domComplete','loadEventStart','loadEventEnd']; return f.every(function (k) { return Number.isInteger(t[k]); }) ? 'yes' : 'no'; })()"), "124: timing values are integer epoch milliseconds");
+}
+else Console.WriteLine("124: skipped (no Lexbor/JSC)");
+
+// ---- 125. MessageChannel / MessagePort (phase 8). Ports are
+// entangled pairs; postMessage clones through the realm's
+// structuredClone (DataCloneError on cycles) and delivers a
+// message event to the other port as a page task - never
+// synchronously. onmessage assignment implicitly starts the
+// port; messages posted before start() are queued, not lost;
+// a closed port delivers nothing further.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var mcFetch = new Dom8Fetcher();
+    using var mcView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mcFetch), mcFetch, pageCapabilities: networkGrant);
+    await mcView.NavigateAsync(new Uri("https://dom8.test/channel"));
+    await mcView.RunScriptsAsync();
+    string MEv(string s) => mcView.Evaluate(s) as string ?? "";
+    bool MB(string s) => MEv(s) == "yes";
+    async Task<bool> MUntil(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)mcView.Evaluate(expr) == true) return true; } catch { }
+            mcView.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    Check(MB("typeof MessageChannel === 'function' && typeof MessagePort === 'function' ? 'yes' : 'no'"), "125: MessageChannel and MessagePort constructors exist");
+    mcView.Evaluate("window.__mc = []; window.__ch = new MessageChannel(); __ch.port2.onmessage = function (e) { __mc.push('p2:' + e.data); }; __ch.port1.postMessage('hello'); 'ok'");
+    Check(MB("__ch.port1 !== __ch.port2 && __mc.length === 0 ? 'yes' : 'no'"), "125: ports are distinct and delivery is not synchronous");
+    Check(await MUntil("__mc.length === 1") && MB("__mc[0] === 'p2:hello' ? 'yes' : 'no'"), "125: onmessage assignment implicitly starts the port and delivery arrives as a task");
+    mcView.Evaluate("window.__mc2 = []; __ch.port1.addEventListener('message', function (e) { __mc2.push(e.data); }); __ch.port1.start(); __ch.port2.postMessage('back'); 'ok'");
+    Check(await MUntil("__mc2.length === 1") && MB("__mc2[0] === 'back' ? 'yes' : 'no'"), "125: delivery runs in the reverse direction after explicit start()");
+    mcView.Evaluate("window.__mc3 = []; window.__ch3 = new MessageChannel(); __ch3.port2.addEventListener('message', function (e) { __mc3.push(e.data); }); __ch3.port1.postMessage(1); __ch3.port1.postMessage(2); __ch3.port1.postMessage(3); 'ok'");
+    for (var i = 0; i < 20; i++) { mcView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB("__mc3.length === 0 ? 'yes' : 'no'"), "125: messages posted before start() are queued, not delivered");
+    mcView.Evaluate("__ch3.port2.start(); 'ok'");
+    Check(await MUntil("__mc3.length === 3") && MB("__mc3.join(',') === '1,2,3' ? 'yes' : 'no'"), "125: queued messages flush in order on start()");
+    mcView.Evaluate("window.__mc4 = null; window.__sent4 = { list: [1, 2], nested: { s: 'v' } }; window.__ch4 = new MessageChannel(); __ch4.port2.onmessage = function (e) { __mc4 = e.data; }; __ch4.port1.postMessage(__sent4); 'ok'");
+    Check(await MUntil("__mc4 !== null") && MB("__mc4.list.join(',') === '1,2' && __mc4.nested.s === 'v' && __mc4 !== __sent4 && __mc4.list !== __sent4.list ? 'yes' : 'no'"), "125: message data is structured-cloned, not shared");
+    mcView.Evaluate("window.__mcCyc = null; window.__chCyc = new MessageChannel(); __chCyc.port2.onmessage = function (e) { __mcCyc = e.data; }; var cyc = { n: 7 }; cyc.self = cyc; __chCyc.port1.postMessage(cyc); 'ok'");
+    Check(await MUntil("__mcCyc !== null") && MB("__mcCyc.n === 7 && __mcCyc.self === __mcCyc ? 'yes' : 'no'"), "125: a cyclic value clones with its cycle preserved");
+    Check(MB("(function(){ try { __ch4.port1.postMessage(function () {}); return 'no-throw'; } catch (e) { return e.name; } })() === 'DataCloneError' ? 'yes' : 'no'"), "125: posting an uncloneable value (a function) throws DataCloneError");
+    mcView.Evaluate("window.__mc5 = []; window.__ch5 = new MessageChannel(); __ch5.port2.onmessage = function (e) { __mc5.push(e.data); }; __ch5.port2.close(); __ch5.port1.postMessage('lost'); 'ok'");
+    for (var i = 0; i < 20; i++) { mcView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB("__mc5.length === 0 ? 'yes' : 'no'"), "125: a closed port delivers nothing further");
+    // Retirement: delivery queued for a document that is then
+    // replaced must not crash and must not arrive.
+    mcView.Evaluate("localStorage.removeItem('mcRetired'); window.__ch6 = new MessageChannel(); __ch6.port2.addEventListener('message', function () { localStorage.setItem('mcRetired', 'fired'); }); __ch6.port1.postMessage('x'); 'ok'");
+    await mcView.NavigateAsync(new Uri("https://dom8.test/channel-b"));
+    await mcView.RunScriptsAsync();
+    for (var i = 0; i < 30; i++) { mcView.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MEv("localStorage.getItem('mcRetired')") is var mcRetired && mcRetired is null or "", "125: delivery after document retirement does not crash or arrive");
+}
+else Console.WriteLine("125: skipped (no Lexbor/JSC)");
+
+// ---- 126. WOFF2 webfont decoding (YouTube parity programme,
+// phase 8, item 5). This Skia build's SKTypeface.FromData decodes
+// neither WOFF2 nor WOFF1 (phase 5: every @font-face fetch on
+// youtube.com failed "the font data did not decode" - Roboto and
+// YouTube Sans, 135 failure lines), so WebFontDecode converts
+// both to sfnt first (Woff2Decoder: full glyf/loca triplet
+// reconstruction + hmtx transform; Woff1Decoder: per-table
+// zlib), detected by signature, at both decode sites (the
+// @font-face collection in BrowserPageView and PageFontBridge
+// for the Font Loading API). Fixtures are REAL fonts in the
+// Checks project's Fonts folder: Ahem (WOFF2 2188 bytes, WOFF1,
+// TTF - Ahem's metric is definitional: every glyph advances
+// exactly 1em) and Roboto latin (WOFF2 from fonts.gstatic.com
+// plus the same family's full TTF, whose measurements the
+// decoded WOFF2 must match exactly).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var w2Fetch = new Woff2126Fetcher();
+    using var w2View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w2Fetch), w2Fetch, networkGrant);
+    await w2View.NavigateAsync(new Uri("https://woff2.test/"));
+    await w2View.RunScriptsAsync();
+    async Task<bool> WUntil(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)w2View.Evaluate(expr) == true) return true; } catch { }
+            w2View.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    async Task<string?> WStr(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            w2View.PumpScriptTasks();
+            if (w2View.Evaluate(expr) is string s) return s;
+            await Task.Delay(10);
+        }
+        return null;
+    }
+    // The CSS @font-face faces land in the background: wait
+    // until document.fonts reports the WOFF2 faces loaded BEFORE
+    // measuring (both paragraphs of a pair share the same
+    // fallback face until then, so width convergence alone
+    // cannot prove registration).
+    var w2Landed = await WUntil("(function(){ var m = {}; document.fonts.forEach(function(f){ m[f.family] = f.status; }); return m['AhemW2'] === 'loaded' && m['RobotoW2'] === 'loaded' && m['MisW2'] === 'loaded'; })()");
+    var w2Layout = w2View.Relayout(600, 300)!;
+    double WWidth(int idx)
+    {
+        var ps = w2View.Document!.Descendants(w2View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+        var tid = ps[idx].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+        return w2Layout.Fragments.First(f => f.SourceNodeId == tid).BorderBox.Width;
+    }
+    Check(Math.Abs(WWidth(0) - WWidth(1)) < 0.01, $"126: a WOFF2-only @font-face registers through the CSS path and measures like its TTF twin (woff2 {WWidth(0)} vs ttf {WWidth(1)})");
+    Check(Math.Abs(WWidth(0) - 32) < 0.01, $"126: the decoded Ahem face keeps its known metric - 'XX' at 16px measures exactly 32 (got {WWidth(0)})");
+    Check(Math.Abs(WWidth(2) - WWidth(3)) < 0.01, $"126: decoded Roboto (WOFF2) measures exactly like the same family's TTF (woff2 {WWidth(2)} vs ttf {WWidth(3)})");
+    Check(w2Landed,
+        "126: document.fonts reports the WOFF2 faces loaded, including one whose format() label lies (signature detection)");
+    Check((bool?)w2View.Evaluate("document.fonts.check('16px RobotoW2')") == true, "126: document.fonts.check() is true for the decoded Roboto face");
+    Check(!w2View.StyleDiagnostics.Any(d => d.Contains("@font-face") && (d.Contains("AhemW2") || d.Contains("RobotoW2") || d.Contains("MisW2"))),
+        "126: no @font-face diagnostics for the decodable WOFF2 faces");
+    Check(w2View.StyleDiagnostics.Any(d => d.Contains("BrokenW2") && d.Contains("did not decode")),
+        "126: a truncated WOFF2 @font-face produces the honest 'did not decode' diagnostic");
+    Check(await WUntil("(function(){ var m = {}; document.fonts.forEach(function(f){ m[f.family] = f.status; }); return m['BrokenW2'] === 'error'; })()"),
+        "126: the truncated WOFF2 face settles to status error (no crash, page intact)");
+    // Font Loading API paths (PageFontBridge decode site).
+    w2View.Evaluate("window.__api = {}; fetch('ahem.woff2').then(function(r){ return r.arrayBuffer(); }).then(function(buf){ var f = new FontFace('ApiW2', buf); document.fonts.add(f); return f.load(); }).then(function(f){ window.__api.w2 = f.status; }, function(e){ window.__api.w2 = 'rejected:' + e.name; }); fetch('ahem.woff').then(function(r){ return r.arrayBuffer(); }).then(function(buf){ var f = new FontFace('ApiW1', buf); document.fonts.add(f); return f.load(); }).then(function(f){ window.__api.w1 = f.status; }, function(e){ window.__api.w1 = 'rejected:' + e.name; }); fetch('ahem.ttf').then(function(r){ return r.arrayBuffer(); }).then(function(buf){ var f = new FontFace('ApiTtf', buf); document.fonts.add(f); return f.load(); }).then(function(f){ window.__api.ttf = f.status; }, function(e){ window.__api.ttf = 'rejected:' + e.name; }); 'ok'");
+    Check(await WStr("window.__api.w2") == "loaded", "126: a FontFace built from WOFF2 bytes reaches status loaded via the Font Loading API");
+    Check((bool?)w2View.Evaluate("document.fonts.check('16px ApiW2')") == true, "126: check() is true for the API-loaded WOFF2 face");
+    Check(await WStr("window.__api.w1") == "loaded", "126: a FontFace built from WOFF1 bytes loads (WOFF1 converts too - this Skia build decodes neither natively)");
+    Check(await WStr("window.__api.ttf") == "loaded", "126: a FontFace built from plain TTF bytes still loads (existing path unregressed)");
+    w2View.Evaluate("window.__bad = {}; fetch('corrupt.woff2').then(function(r){ return r.arrayBuffer(); }).then(function(buf){ var f = new FontFace('ApiBad', buf); document.fonts.add(f); return f.load(); }).then(function(f){ window.__bad.trunc = f.status; }, function(e){ window.__bad.trunc = 'rejected'; }); var junk = new FontFace('ApiJunk', new ArrayBuffer(16)); document.fonts.add(junk); junk.load().then(function(f){ window.__bad.junk = f.status; }, function(e){ window.__bad.junk = 'settled'; }); 'ok'");
+    Check(await WUntil("window.__bad.trunc !== undefined && window.__bad.junk !== undefined"), "126: corrupt WOFF2 and garbage font bytes settle their load() promises (no hang, no crash)");
+    Check(await WUntil("(function(){ var m = {}; document.fonts.forEach(function(f){ m[f.family] = f.status; }); return m['ApiBad'] === 'error' && m['ApiJunk'] === 'error'; })()"),
+        "126: corrupt WOFF2 and garbage faces end at status error, not loaded");
+}
+else Console.WriteLine("126: skipped (no Lexbor/JSC)");
+// ---- 127. Non-finite CSS lengths never reach layout (YouTube
+// parity programme, phase 8, item 6; blocker 7). The watch page
+// crashed layout with ArgumentException "Available width must be
+// finite and nonnegative" from IntrinsicWidths.FitContent: the
+// player script writes inline styles from measurements it takes
+// (div#player-api carries style="width: NaNpx; height: NaNpx" and
+// the <video> carries top: NaNpx) and NCT's length parser accepted
+// them, because CssLength.Parse used double.TryParse, which parses
+// the .NET spellings "NaN"/"Infinity" (and overflow literals like
+// 1e999) that the CSS number grammar does not have. The NaN width
+// poisoned the subtree (a width:100% child, a position:relative
+// wrapper) until a positioned descendant's shrink-to-fit called
+// FitContent(NaN). The fix is at the value boundary in CssValues:
+// non-finite numbers are invalid lengths (the declaration is
+// dropped, per CSS error handling) and a resolution that overflows
+// to a non-finite result is unresolvable (null = property unset).
+// The fixture below is the reduction of the watch-page chain.
+if (LexborHtmlParser.IsAvailable)
+{
+    using var nanView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await nanView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"width: 800px\">"
+        + "<div id=\"bad\" style=\"width: NaNpx; height: NaNpx; margin-left: NaNpx\">"
+        + "<div style=\"width: 100%\">"
+        + "<div style=\"position: relative\">"
+        + "<div id=\"abs\" style=\"position: absolute\">hello</div>"
+        + "</div></div></div>"
+        + "<div id=\"huge\" style=\"width: 1e999px\"></div>"
+        + "</div>"));
+    Nct.Layout.Browser.LayoutResult? nanLayout = null;
+    Exception? nanError = null;
+    try { nanLayout = nanView.Relayout(1280, 800); } catch (Exception ex) { nanError = ex; }
+    Check(nanError is null && nanLayout is not null,
+        "127: the NaN-width reduction fixture lays out without throwing (was: ArgumentException from FitContent)");
+    var nanDoc = nanView.Document!;
+    double NanWidth(string id)
+    {
+        var node = nanDoc.Descendants(nanDoc.DocumentNode).First(n => n.GetAttribute("id") == id);
+        return nanLayout!.Fragments.First(f => f.SourceNodeId == node.Id).BorderBox.Width;
+    }
+    Check(Math.Abs(NanWidth("bad") - 800) < 0.01,
+        "127: width: NaNpx is dropped as an invalid declaration - the box takes its auto width (fills the 800px containing block, NaN margin dropped to 0)");
+    var absWidth = NanWidth("abs");
+    Check(double.IsFinite(absWidth) && absWidth > 0,
+        "127: the positioned descendant of the NaN subtree shrink-wraps to a finite fit-content width instead of throwing");
+    Check(Math.Abs(NanWidth("huge") - 800) < 0.01,
+        "127: width: 1e999px (a literal that overflows double) is likewise invalid - the box takes its auto width");
+    Check(!CssLength.TryParse("NaNpx", out _) && !CssLength.TryParse("Infinitypx", out _) && !CssLength.TryParse("-Infinitypx", out _),
+        "127: CssLength rejects the NaN/Infinity spellings outright");
+    Check(!CssCalc.TryParse("calc(1e999px * 2)", out _) && !CssCalc.TryParse("NaNpx", out _),
+        "127: CssCalc rejects overflow literals inside calc and NaN lengths");
+    Check(CssLength.TryParse("50%", out var pct127) && pct127.Resolve(new CssLengthContext(16, 16, double.PositiveInfinity, 1280, 800)) is null
+        && CssLength.TryParse("10px", out var ten127) && ten127.Resolve(new CssLengthContext(16, 16, 800, 1280, 800)) == 10,
+        "127: a percentage resolved against a non-finite base is unresolvable rather than non-finite; ordinary lengths still resolve");
+}
+else Console.WriteLine("127: skipped (no Lexbor)");
+
+// ---- 128. @supports evaluation (YouTube parity programme,
+// phase 8, item 7; blocker 8, supports half). @supports blocks
+// used to fall into the skipped at-rule path, so their rules never
+// entered the cascade at all. Now the condition is evaluated once
+// at parse time against the engine's own implementation registry
+// (CssSupports: the census of properties and value forms the
+// consumers actually implement) and recorded on each rule
+// (CssRule.Supports); the cascade applies a supports-conditioned
+// rule only when the recorded verdict is satisfied, composing with
+// @media exactly the way @media nesting composes. @container stays
+// OUT of scope and degrades exactly as before (skipped with its
+// diagnostic), pinned below.
+{
+    static (BrowserDocument Doc, string DivId) SupportsDoc()
+    {
+        var doc = new BrowserDocument();
+        var body = doc.CreateElement("body");
+        doc.Insert(doc.DocumentNode, body);
+        var div = doc.CreateElement("div");
+        doc.Insert(body, div);
+        return (doc, div.Id);
+    }
+    static string? SupportsWidth(string css)
+    {
+        var (doc, divId) = SupportsDoc();
+        var sheet = CssStylesheetParser.Parse(css);
+        var styles = Cascade.Compute(doc, sheet);
+        return styles[divId].Get("width");
+    }
+    Check(SupportsWidth("@supports (display: flex) { div { width: 111px } }") == "111px",
+        "128: @supports with a supported property+value applies its rules");
+    Check(SupportsWidth("@supports (display: flow-root) { div { width: 111px } }") is null,
+        "128: a display value the engine does not implement (flow-root) does not apply - the value form decides, not just the property");
+    Check(SupportsWidth("@supports (position: sticky) { div { width: 111px } }") is null
+        && SupportsWidth("@supports (position: fixed) { div { width: 111px } }") == "111px",
+        "128: position: sticky (parsed but never positioned) is unsupported while position: fixed applies");
+    Check(SupportsWidth("@supports (unknown-prop-xyz: 1) { div { width: 111px } }") is null,
+        "128: an unknown property does not apply");
+    Check(SupportsWidth("@supports (-webkit-line-clamp: 2) { div { width: 111px } }") is null,
+        "128: -webkit-line-clamp (queried by YouTube's CSS) is not implemented and does not apply");
+    Check(SupportsWidth("@supports (width: NaNpx) { div { width: 111px } }") is null
+        && SupportsWidth("@supports (width: calc(100% - 10px)) { div { width: 111px } }") == "111px",
+        "128: a length value form the parser rejects (NaNpx) is unsupported; a calc() length is supported");
+    Check(SupportsWidth("@supports not (display: flex) { div { width: 111px } }") is null
+        && SupportsWidth("@supports not (unknown-prop-xyz: 1) { div { width: 111px } }") == "111px",
+        "128: not negates the term");
+    Check(SupportsWidth("@supports (display: flex) and (width: 10px) { div { width: 111px } }") == "111px"
+        && SupportsWidth("@supports (display: flex) and (unknown-prop-xyz: 1) { div { width: 111px } }") is null,
+        "128: and requires every term");
+    Check(SupportsWidth("@supports (unknown-prop-xyz: 1) or (display: flex) { div { width: 111px } }") == "111px",
+        "128: or requires only one term");
+    Check(SupportsWidth("@supports selector(.a > .b) { div { width: 111px } }") == "111px"
+        && SupportsWidth("@supports selector(div >> p) { div { width: 111px } }") is null,
+        "128: selector(...) is answered by the selector parser's actual support");
+    Check(SupportsWidth("@supports (display: flex) { @supports (position: fixed) { div { width: 111px } } }") == "111px"
+        && SupportsWidth("@supports (display: flex) { @supports (position: sticky) { div { width: 111px } } }") is null,
+        "128: nested @supports AND-composes");
+    Check(SupportsWidth("@media screen { @supports (display: flex) { div { width: 111px } } }") == "111px"
+        && SupportsWidth("@media (max-width: 10px) { @supports (display: flex) { div { width: 111px } } }") is null
+        && SupportsWidth("@supports (display: flex) { @media (max-width: 10px) { div { width: 111px } } }") is null
+        && SupportsWidth("@supports (display: flex) { @media screen { div { width: 111px } } }") == "111px",
+        "128: @supports inside @media and @media inside @supports compose (both conditions must hold)");
+    var recorded = CssStylesheetParser.Parse("@supports (display: flex) { div { width: 1px } } @supports (unknown-x: 1) { div { width: 2px } }");
+    Check(recorded.Rules.Count == 2 && recorded.Rules[0].Supports is { Satisfied: true } && recorded.Rules[1].Supports is { Satisfied: false }
+        && recorded.Rules[0].Supports!.Text.Contains("display"),
+        "128: the condition text and verdict are recorded on each rule for inspection");
+    Check(recorded.Diagnostics.Any(d => d.Contains("@supports condition not satisfied")),
+        "128: an unsatisfied @supports leaves a diagnostic on the sheet");
+    var containerSheet = CssStylesheetParser.Parse("@container (min-width: 100px) { div { width: 55px } } div { width: 66px }");
+    var (cDoc, cDivId) = SupportsDoc();
+    Check(containerSheet.Rules.Count == 1 && Cascade.Compute(cDoc, containerSheet)[cDivId].Get("width") == "66px"
+        && containerSheet.Diagnostics.Any(d => d.Contains("@container") && d.Contains("not evaluated")),
+        "128: @container still degrades exactly as before - block skipped with its diagnostic, no rules, no misparsing of what follows");
+}
+
+
 CheckSwitchIsolation("before section 107");
 
 // ---- 107. Document-execution owner prototype (scrolling
@@ -8967,6 +9350,77 @@ sealed class ShadowDomFetcher : PageFetcher
 /// effect — nine filters, three clip-path shapes, hidden/auto
 /// content-visibility, link-under-overlay hit-test pairs, two
 /// gradient masks, and a visibility:hidden no-regress box.</summary>
+/// <summary>Serves the phase-8 (sections 122-125) fixture: a
+/// small known tree - a root div holding a paragraph with mixed
+/// inline content, a comment, a second paragraph and an empty
+/// span - used by the rAF, traversal, timing and channel
+/// checks.</summary>
+sealed class Dom8Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"root\"><p id=\"a\">one<b id=\"b\">bold</b>two</p><!--note--><p id=\"c\">three</p><span id=\"d\"></span></div>"
+        + "<div id=\"second\">x</div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 126's fetcher: a page whose stylesheet declares
+/// WOFF2-only @font-face rules (Ahem + Roboto latin), TTF twins of
+/// the same fonts, a mislabelled WOFF2 source (declared format
+/// 'truetype' - signature detection must still decode it) and a
+/// truncated WOFF2; the font bytes come from the Checks project's
+/// Fonts folder (copied to the output directory by the csproj).
+/// Script fetch() of the same paths serves the Font Loading API
+/// checks.</summary>
+sealed class Woff2126Fetcher : PageFetcher
+{
+    private static readonly string FontsDir = Path.Combine(AppContext.BaseDirectory, "Fonts");
+    private const string Html = "<html><head><style>"
+        + "@font-face { font-family: 'AhemW2'; src: url('ahem.woff2') format('woff2'); }"
+        + "@font-face { font-family: 'AhemTtf'; src: url('ahem.ttf') format('truetype'); }"
+        + "@font-face { font-family: 'RobotoW2'; src: url('roboto.woff2') format('woff2'); }"
+        + "@font-face { font-family: 'RobotoTtf'; src: url('roboto.ttf') format('truetype'); }"
+        + "@font-face { font-family: 'MisW2'; src: url('roboto.woff2') format('truetype'); }"
+        + "@font-face { font-family: 'BrokenW2'; src: url('corrupt.woff2') format('woff2'); }"
+        + "p { font-size: 16px; margin: 0; } .a2 { font-family: 'AhemW2'; } .at { font-family: 'AhemTtf'; } .r2 { font-family: 'RobotoW2'; } .rt { font-family: 'RobotoTtf'; }"
+        + "</style></head><body>"
+        + "<p class=\"a2\">XX</p><p class=\"at\">XX</p><p class=\"r2\">QQQ</p><p class=\"rt\">QQQ</p>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        switch (uri.AbsolutePath)
+        {
+            case "/ahem.woff2": return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.woff2")));
+            case "/ahem.woff": return new FetchedPage(uri, 200, "font/woff", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.woff")));
+            case "/ahem.ttf": return new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.ttf")));
+            case "/roboto.woff2": return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "roboto-latin.woff2")));
+            case "/roboto.ttf": return new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(Path.Combine(FontsDir, "roboto-400.ttf")));
+            case "/corrupt.woff2":
+                var full = File.ReadAllBytes(Path.Combine(FontsDir, "roboto-latin.woff2"));
+                return new FetchedPage(uri, 200, "font/woff2", null, full[..(full.Length * 3 / 5)]);
+            default: return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+        }
+    }
+}
+
 sealed class VisualEffects121Fetcher : PageFetcher
 {
     private const string Html = "<html><head><style>"

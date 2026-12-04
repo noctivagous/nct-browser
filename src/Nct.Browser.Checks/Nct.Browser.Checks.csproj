@@ -9,4 +9,7 @@
     <ProjectReference Include="..\Nct.Browser.Core\Nct.Browser.Core.csproj" />
     <ProjectReference Include="..\Nct.Browser.Rendering\Nct.Browser.Rendering.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <None Update="Fonts\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

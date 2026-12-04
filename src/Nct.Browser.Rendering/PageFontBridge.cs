@@ -39,7 +39,7 @@ internal sealed class PageFontBridge(PageContext context) : IFontLoadingBridge
         SKTypeface? typeface;
         try
         {
-            typeface = SKTypeface.FromData(SKData.CreateCopy(bytes));
+            typeface = WebFontDecode.TypefaceFromBytes(bytes);
         }
         catch (Exception ex)
         {

@@ -972,6 +972,7 @@ internal sealed class DomBindings : IDisposable
         this.canvas = canvas;
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         TraceRej("bindings constructed and registered");
+        if (navigation?.Timing is { NavigationStart: > 0 } timing0) timeOriginMs = timing0.NavigationStart;
         this.blobUrls = blobUrls;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
@@ -1034,6 +1035,9 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("clearTimeout", MakeHostFunction("clearTimeout"));
         SetGlobal("setInterval", MakeHostFunction("setInterval"));
         SetGlobal("clearInterval", MakeHostFunction("clearInterval"));
+        SetGlobal("requestAnimationFrame", MakeHostFunction("requestAnimationFrame"));
+        SetGlobal("cancelAnimationFrame", MakeHostFunction("cancelAnimationFrame"));
+        SetGlobal("__nctPostTask", MakeHostFunction("postHostTask"));
         SetGlobal("getSelection", MakeHostFunction("getSelection"));
         SetGlobal("getComputedStyle", MakeHostFunction("getComputedStyle"));
         SetGlobal("__nctComputedGetPropertyValue", MakeHostFunction("computedGetPropertyValue"));
@@ -1151,6 +1155,9 @@ internal sealed class DomBindings : IDisposable
             "makeXhr" => bindings.MakeXhrObject(ctx),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
             "windowPostMessage" => bindings.PostMessage(ctx, args, out exception),
+            "requestAnimationFrame" => bindings.RequestAnimationFrame(ctx, args),
+            "cancelAnimationFrame" => bindings.CancelAnimationFrame(ctx, args),
+            "postHostTask" => bindings.PostHostTask(ctx, args),
             "queueMicrotask" => bindings.QueueMicrotaskNative(ctx, args, out exception),
             "cloneHostValue" => bindings.CloneHostValue(ctx, args),
 
@@ -1512,6 +1519,11 @@ internal sealed class DomBindings : IDisposable
         SetProp(performance, "getEntries", MakeHostFunction("perf.getEntries"));
         SetProp(performance, "getEntriesByType", MakeHostFunction("perf.getEntriesByType"));
         SetProp(performance, "getEntriesByName", MakeHostFunction("perf.getEntriesByName"));
+        timingClass = CreateClass("NctPerformanceTiming", TimingValues(), []);
+        var timing = JSObjectMake(context, timingClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        JSValueProtect(context, timing);
+        timingObject = timing;
+        SetProp(performance, "timing", timing);
         SetGlobal("performance", performance);
 
         if (navigation is null) return;
@@ -7486,6 +7498,8 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("atob", MakeHostFunction("base64.atob"));
         SetGlobal("btoa", MakeHostFunction("base64.btoa"));
         InstallStructuredClone();
+        InstallTraversal();
+        InstallMessageChannel();
 
         var cryptoClass = CreateClass("NctCrypto", [], []);
         var crypto = JSObjectMake(context, cryptoClass, IntPtr.Zero);
@@ -11904,6 +11918,475 @@ internal sealed class DomBindings : IDisposable
         DeliverToWindowListeners(state, eventObject, list);
     }
 
+
+    // ---- Phase 8 (YouTube parity, DOM-bindings cluster) -------------------
+    // requestAnimationFrame, performance.timing, NodeFilter /
+    // TreeWalker / NodeIterator, MessageChannel / MessagePort.
+
+    private IntPtr timingClass;
+    private IntPtr timingObject;
+    private static readonly GetPropertyCallback getTimingField = GetTimingField;
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] TimingValues() =>
+    [
+        ("navigationStart", getTimingField, null, 2),
+        ("unloadEventStart", getTimingField, null, 2),
+        ("unloadEventEnd", getTimingField, null, 2),
+        ("redirectStart", getTimingField, null, 2),
+        ("redirectEnd", getTimingField, null, 2),
+        ("fetchStart", getTimingField, null, 2),
+        ("domainLookupStart", getTimingField, null, 2),
+        ("domainLookupEnd", getTimingField, null, 2),
+        ("connectStart", getTimingField, null, 2),
+        ("connectEnd", getTimingField, null, 2),
+        ("secureConnectionStart", getTimingField, null, 2),
+        ("requestStart", getTimingField, null, 2),
+        ("responseStart", getTimingField, null, 2),
+        ("responseEnd", getTimingField, null, 2),
+        ("domLoading", getTimingField, null, 2),
+        ("domInteractive", getTimingField, null, 2),
+        ("domContentLoadedEventStart", getTimingField, null, 2),
+        ("domContentLoadedEventEnd", getTimingField, null, 2),
+        ("domComplete", getTimingField, null, 2),
+        ("loadEventStart", getTimingField, null, 2),
+        ("loadEventEnd", getTimingField, null, 2)
+    ];
+
+    /// <summary>One PerformanceTiming field, read live from the
+    /// navigation bridge's snapshot (the view's real stage
+    /// milestones). Fields the pipeline does not produce read 0
+    /// from the snapshot itself - nothing is fabricated here.</summary>
+    private static IntPtr GetTimingField(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = BindingsOfObject(obj);
+        if (bindings is null) return JSValueMakeNumber(ctx, 0);
+        var t = bindings.navigation?.Timing;
+        double value = FromName(propertyName) switch
+        {
+            "navigationStart" => t?.NavigationStart ?? bindings.timeOriginMs,
+            "unloadEventStart" => t?.UnloadEventStart ?? 0,
+            "unloadEventEnd" => t?.UnloadEventEnd ?? 0,
+            "redirectStart" => t?.RedirectStart ?? 0,
+            "redirectEnd" => t?.RedirectEnd ?? 0,
+            "fetchStart" => t?.FetchStart ?? 0,
+            "domainLookupStart" => t?.DomainLookupStart ?? 0,
+            "domainLookupEnd" => t?.DomainLookupEnd ?? 0,
+            "connectStart" => t?.ConnectStart ?? 0,
+            "connectEnd" => t?.ConnectEnd ?? 0,
+            "secureConnectionStart" => t?.SecureConnectionStart ?? 0,
+            "requestStart" => t?.RequestStart ?? 0,
+            "responseStart" => t?.ResponseStart ?? 0,
+            "responseEnd" => t?.ResponseEnd ?? 0,
+            "domLoading" => t?.DomLoading ?? 0,
+            "domInteractive" => t?.DomInteractive ?? 0,
+            "domContentLoadedEventStart" => t?.DomContentLoadedEventStart ?? 0,
+            "domContentLoadedEventEnd" => t?.DomContentLoadedEventEnd ?? 0,
+            "domComplete" => t?.DomComplete ?? 0,
+            "loadEventStart" => t?.LoadEventStart ?? 0,
+            "loadEventEnd" => t?.LoadEventEnd ?? 0,
+            _ => 0
+        };
+        return JSValueMakeNumber(ctx, value);
+    }
+
+    // ---- requestAnimationFrame -------------------------------------------
+    // Callbacks are page tasks on the execution owner (posted to
+    // the scheduler, never invoked from the registration call).
+    // The frame itself is driven by the host's presentation
+    // pulse: the animation bridge (IAnimationBridge.RequestFrame)
+    // fires once per presentation, the same cadence that samples
+    // CSS/WAAPI animations, and the timestamp is that clock's
+    // current time. Without a host bridge (engine-only contexts)
+    // the frame falls back to a 16 ms scheduler timer - the
+    // existing timer machinery, not a second clock. Callbacks
+    // registered during a frame run at the next frame.
+    private readonly Dictionary<int, IntPtr> rafCallbacks = new();
+    private int nextRafId;
+    private bool rafFrameRequested;
+
+    private IntPtr RequestAnimationFrame(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeNumber(ctx, 0);
+        var function = args[0];
+        JSValueProtect(context, function);
+        var id = ++nextRafId;
+        rafCallbacks[id] = function;
+        if (!rafFrameRequested)
+        {
+            rafFrameRequested = true;
+            if (animations is not null) animations.RequestFrame(() => scheduler.Post(DeliverRafCallbacks));
+            else scheduler.Schedule(DeliverRafCallbacks, TimeSpan.FromMilliseconds(16));
+        }
+        return JSValueMakeNumber(ctx, id);
+    }
+
+    private IntPtr CancelAnimationFrame(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length > 0)
+        {
+            var id = (int)JSValueToNumber(ctx, args[0], out _);
+            if (rafCallbacks.Remove(id, out var function)) JSValueUnprotect(context, function);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void DeliverRafCallbacks()
+    {
+        rafFrameRequested = false;
+        if (disposed) { rafCallbacks.Clear(); return; }
+        if (rafCallbacks.Count == 0) return;
+        var due = rafCallbacks.OrderBy(kv => kv.Key).ToList();
+        rafCallbacks.Clear();
+        var timestamp = animations?.NowMilliseconds ?? clock.Elapsed.TotalMilliseconds;
+        foreach (var (id, function) in due)
+        {
+            var argv = Marshal.AllocHGlobal(IntPtr.Size);
+            try
+            {
+                Marshal.WriteIntPtr(argv, JSValueMakeNumber(context, timestamp));
+                JSObjectCallAsFunction(context, function, JSContextGetGlobalObject(context), 1, argv, out var ex);
+                if (ex != IntPtr.Zero) scheduler.Errors.Add($"requestAnimationFrame {id}: {ToManagedString(context, ex)}");
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(argv);
+                JSValueUnprotect(context, function);
+            }
+        }
+    }
+
+    /// <summary>The one host primitive the script-side messaging
+    /// surface needs: queue a page task (an owner task, so delivery
+    /// is never synchronous) that invokes the given function with
+    /// no arguments. A retired document's queued functions are
+    /// dropped, never called.</summary>
+    private IntPtr PostHostTask(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var function = args[0];
+        JSValueProtect(context, function);
+        scheduler.Post(() =>
+        {
+            try
+            {
+                if (disposed) return;
+                JSObjectCallAsFunction(context, function, JSContextGetGlobalObject(context), 0, IntPtr.Zero, out var ex);
+                if (ex != IntPtr.Zero) scheduler.Errors.Add($"host task: {ToManagedString(context, ex)}");
+            }
+            finally { JSValueUnprotect(context, function); }
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
+    // ---- NodeFilter / TreeWalker / NodeIterator ---------------------------
+    // Implemented in script over the live node surface (nodeType,
+    // childNodes, firstChild/lastChild, siblings, parentNode), in
+    // the structuredClone/geometry tradition: the traversal is
+    // live against DOM mutation because every step re-reads the
+    // live accessors. The walker's FILTER_REJECT prunes a subtree;
+    // the iterator is a flat document-order sequence where REJECT
+    // only skips the node.
+    private void InstallTraversal()
+    {
+        var doc = GetGlobalProp("document");
+        var installer = EvaluateFunction(TraversalSetupSource);
+        if (installer == IntPtr.Zero || doc == IntPtr.Zero) return;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, doc);
+            JSObjectCallAsFunction(context, installer, JSContextGetGlobalObject(context), 1, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private const string TraversalSetupSource = @"(function (doc) {
+  var ACCEPT = 1, REJECT = 2, SKIP = 3;
+  var SHOW = {
+    SHOW_ALL: 4294967295, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4,
+    SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32,
+    SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256,
+    SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048
+  };
+  var NodeFilter = { FILTER_ACCEPT: ACCEPT, FILTER_REJECT: REJECT, FILTER_SKIP: SKIP };
+  for (var k in SHOW) NodeFilter[k] = SHOW[k];
+  globalThis.NodeFilter = NodeFilter;
+  function constants() { var o = { FILTER_ACCEPT: ACCEPT, FILTER_REJECT: REJECT, FILTER_SKIP: SKIP }; for (var k in SHOW) o[k] = SHOW[k]; return o; }
+  function filterValue(filter, node) {
+    if (filter === null || filter === undefined) return ACCEPT;
+    var r = (typeof filter === 'function') ? filter(node) : filter.acceptNode(node);
+    if (r === REJECT) return REJECT;
+    if (r === SKIP) return SKIP;
+    return ACCEPT;
+  }
+  function shown(node, whatToShow) { return (whatToShow & (1 << (node.nodeType - 1))) !== 0; }
+  function walkerResult(node, whatToShow, filter) {
+    var r = filterValue(filter, node);
+    if (r === REJECT) return REJECT;
+    if (!shown(node, whatToShow)) return SKIP;
+    return r;
+  }
+  function successorAfterSubtree(node, root) {
+    var n = node;
+    while (n !== root) {
+      if (n.nextSibling) return n.nextSibling;
+      n = n.parentNode;
+      if (!n) return null;
+    }
+    return null;
+  }
+  function successor(node, root) {
+    if (node.firstChild) return node.firstChild;
+    var n = node;
+    while (n !== root) {
+      if (n.nextSibling) return n.nextSibling;
+      n = n.parentNode;
+      if (!n) return null;
+    }
+    return null;
+  }
+  function predecessor(node, root) {
+    if (node === root) return null;
+    if (node.previousSibling) {
+      var n = node.previousSibling;
+      while (n.lastChild) n = n.lastChild;
+      return n;
+    }
+    return node.parentNode;
+  }
+  function boundedSuccessor(node, bound) {
+    var n = node;
+    while (n !== bound) {
+      if (n.nextSibling) return n.nextSibling;
+      n = n.parentNode;
+      if (!n) return null;
+    }
+    return null;
+  }
+  function boundedPredecessor(node, bound) {
+    var n = node;
+    while (n !== bound) {
+      if (n.previousSibling) { var s = n.previousSibling; while (s.lastChild) s = s.lastChild; return s; }
+      n = n.parentNode;
+      if (!n) return null;
+    }
+    return null;
+  }
+  function makeWalker(root, whatToShow, filter) {
+    var w = constants();
+    w.root = root; w.whatToShow = whatToShow >>> 0; w.filter = filter; w.currentNode = root; w._started = false;
+    w.nextNode = function () {
+      var candidate = !w._started ? (w._started = true, w.root) : successor(w.currentNode, w.root);
+      while (candidate) {
+        var r = walkerResult(candidate, w.whatToShow, w.filter);
+        if (r === ACCEPT) { w.currentNode = candidate; return candidate; }
+        if (r === REJECT) { candidate = successorAfterSubtree(candidate, w.root); continue; }
+        if (r === SKIP && candidate.firstChild) { candidate = candidate.firstChild; continue; }
+        candidate = successor(candidate, w.root);
+      }
+      return null;
+    };
+    w.previousNode = function () {
+      var candidate = predecessor(w.currentNode, w.root);
+      while (candidate) {
+        var r = walkerResult(candidate, w.whatToShow, w.filter);
+        if (r === ACCEPT) { w.currentNode = candidate; return candidate; }
+        candidate = predecessor(candidate, w.root);
+      }
+      return null;
+    };
+    w.parentNode = function () {
+      if (w.currentNode === w.root) return null;
+      var n = w.currentNode.parentNode;
+      while (n) {
+        if (walkerResult(n, w.whatToShow, w.filter) === ACCEPT) { w.currentNode = n; return n; }
+        if (n === w.root) return null;
+        n = n.parentNode;
+      }
+      return null;
+    };
+    w.firstChild = function () {
+      var candidate = w.currentNode.firstChild;
+      while (candidate) {
+        var r = walkerResult(candidate, w.whatToShow, w.filter);
+        if (r === ACCEPT) { w.currentNode = candidate; return candidate; }
+        if (r === SKIP && candidate.firstChild) { candidate = candidate.firstChild; continue; }
+        candidate = boundedSuccessor(candidate, w.currentNode);
+      }
+      return null;
+    };
+    w.lastChild = function () {
+      var candidate = w.currentNode.lastChild;
+      while (candidate) {
+        var r = walkerResult(candidate, w.whatToShow, w.filter);
+        if (r === ACCEPT) { w.currentNode = candidate; return candidate; }
+        if (r === SKIP && candidate.lastChild) { candidate = candidate.lastChild; continue; }
+        candidate = boundedPredecessor(candidate, w.currentNode);
+      }
+      return null;
+    };
+    w.nextSibling = function () {
+      var candidate = w.currentNode.nextSibling;
+      while (candidate) {
+        var r = walkerResult(candidate, w.whatToShow, w.filter);
+        if (r === ACCEPT) { w.currentNode = candidate; return candidate; }
+        if (r === SKIP && candidate.firstChild) {
+          var inner = w2firstAccepted(candidate, w);
+          if (inner) return inner;
+        }
+        candidate = candidate.nextSibling;
+      }
+      return null;
+    };
+    w.previousSibling = function () {
+      var candidate = w.currentNode.previousSibling;
+      while (candidate) {
+        var r = walkerResult(candidate, w.whatToShow, w.filter);
+        if (r === ACCEPT) { w.currentNode = candidate; return candidate; }
+        candidate = candidate.previousSibling;
+      }
+      return null;
+    };
+    function w2firstAccepted(node, walker) {
+      var saved = walker.currentNode;
+      walker.currentNode = node;
+      var found = walker.firstChild();
+      if (!found) walker.currentNode = saved;
+      return found;
+    }
+    return w;
+  }
+  function makeIterator(root, whatToShow, filter) {
+    var it = constants();
+    it.root = root; it.whatToShow = whatToShow >>> 0; it.filter = filter;
+    it.referenceNode = root; it.pointerBeforeReferenceNode = true;
+    function iterAccept(node) {
+      if (!shown(node, it.whatToShow)) return false;
+      return filterValue(it.filter, node) === ACCEPT;
+    }
+    it.nextNode = function () {
+      var candidate = it.pointerBeforeReferenceNode ? it.referenceNode : successor(it.referenceNode, it.root);
+      while (candidate) {
+        if (iterAccept(candidate)) { it.referenceNode = candidate; it.pointerBeforeReferenceNode = false; return candidate; }
+        candidate = successor(candidate, it.root);
+      }
+      return null;
+    };
+    it.previousNode = function () {
+      var candidate = predecessor(it.referenceNode, it.root);
+      while (candidate) {
+        if (iterAccept(candidate)) { it.referenceNode = candidate; it.pointerBeforeReferenceNode = true; return candidate; }
+        candidate = predecessor(candidate, it.root);
+      }
+      return null;
+    };
+    it.detach = function () {};
+    return it;
+  }
+  globalThis.TreeWalker = constants();
+  globalThis.NodeIterator = constants();
+  doc.createTreeWalker = function (root, whatToShow, filter) {
+    if (!root) throw new TypeError('createTreeWalker requires a root node.');
+    return makeWalker(root, whatToShow === undefined ? 4294967295 : whatToShow, filter === undefined ? null : filter);
+  };
+  doc.createNodeIterator = function (root, whatToShow, filter) {
+    if (!root) throw new TypeError('createNodeIterator requires a root node.');
+    return makeIterator(root, whatToShow === undefined ? 4294967295 : whatToShow, filter === undefined ? null : filter);
+  };
+})";
+
+    // ---- MessageChannel / MessagePort -------------------------------------
+    // Entangled port pairs in script over the one host primitive
+    // (__nctPostTask): postMessage clones through the realm's
+    // structuredClone (so cycles raise DataCloneError, exactly
+    // the structured-clone path) and delivery is a page task -
+    // never synchronous. Messages posted before start() queue on
+    // the receiving port; assigning onmessage implicitly starts
+    // the port; a closed port drops its queue and delivers
+    // nothing further.
+    private void InstallMessageChannel()
+    {
+        var installer = EvaluateFunction(MessageChannelSetupSource);
+        if (installer == IntPtr.Zero) return;
+        JSObjectCallAsFunction(context, installer, JSContextGetGlobalObject(context), 0, IntPtr.Zero, out _);
+    }
+
+    private const string MessageChannelSetupSource = @"(function () {
+  function MessagePort() {
+    this._other = null;
+    this._queue = [];
+    this._started = false;
+    this._closed = false;
+    this._listeners = [];
+    this._onmessage = null;
+  }
+  MessagePort.prototype.postMessage = function (data) {
+    if (this._closed) return;
+    var other = this._other;
+    if (!other || other._closed) return;
+    var cloned = structuredClone(data);
+    other._receive(cloned);
+  };
+  MessagePort.prototype._receive = function (data) {
+    if (this._closed) return;
+    if (this._started) {
+      var self = this;
+      __nctPostTask(function () { self._dispatch(data); });
+    } else {
+      this._queue.push(data);
+    }
+  };
+  MessagePort.prototype._dispatch = function (data) {
+    if (this._closed) return;
+    var event = { type: 'message', data: data, origin: '', source: null, ports: [], target: this, currentTarget: this, bubbles: false, cancelable: false, timeStamp: 0 };
+    if (typeof this._onmessage === 'function') this._onmessage.call(this, event);
+    var listeners = this._listeners.slice();
+    for (var i = 0; i < listeners.length; i++) listeners[i].call(this, event);
+  };
+  MessagePort.prototype.start = function () {
+    if (this._closed || this._started) return;
+    this._started = true;
+    var pending = this._queue;
+    this._queue = [];
+    var self = this;
+    for (var i = 0; i < pending.length; i++) {
+      (function (d) { __nctPostTask(function () { self._dispatch(d); }); })(pending[i]);
+    }
+  };
+  MessagePort.prototype.close = function () {
+    this._closed = true;
+    this._queue = [];
+  };
+  MessagePort.prototype.addEventListener = function (type, listener) {
+    if (type === 'message' && typeof listener === 'function') this._listeners.push(listener);
+  };
+  MessagePort.prototype.removeEventListener = function (type, listener) {
+    if (type !== 'message') return;
+    var i = this._listeners.indexOf(listener);
+    if (i >= 0) this._listeners.splice(i, 1);
+  };
+  MessagePort.prototype.dispatchEvent = function () { return true; };
+  Object.defineProperty(MessagePort.prototype, 'onmessage', {
+    get: function () { return this._onmessage; },
+    set: function (fn) {
+      this._onmessage = (typeof fn === 'function') ? fn : null;
+      if (this._onmessage) this.start();
+    },
+    enumerable: true, configurable: true
+  });
+  function MessageChannel() {
+    var a = new MessagePort();
+    var b = new MessagePort();
+    a._other = b;
+    b._other = a;
+    this.port1 = a;
+    this.port2 = b;
+  }
+  globalThis.MessagePort = MessagePort;
+  globalThis.MessageChannel = MessageChannel;
+})";
+
     // ---- helpers ----------------------------------------------------------------
 
     private static IntPtr ReadArg(IntPtr arguments, int index) => Marshal.ReadIntPtr(arguments, index * IntPtr.Size);
@@ -11983,6 +12466,9 @@ internal sealed class DomBindings : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        foreach (var function in rafCallbacks.Values) JSValueUnprotect(context, function);
+        rafCallbacks.Clear();
+        if (timingObject != IntPtr.Zero) JSValueUnprotect(context, timingObject);
         TraceRej($"bindings disposed (outstanding={outstandingRejections.Count})");
         disposed = true;
         // Workstream A liveness: flip this context's native alive flag

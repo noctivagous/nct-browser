@@ -60,6 +60,16 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// page became visible.</summary>
     internal System.Diagnostics.Stopwatch Clock { get; } = System.Diagnostics.Stopwatch.StartNew();
 
+    /// <summary>Navigation timing milestones for
+    /// performance.timing, stamped by the view at its stage
+    /// boundaries against Clock.</summary>
+    internal NavigationTimingState Timing { get; } = new();
+
+    /// <summary>The pending one-shot animation-frame callback
+    /// for this context (registered through IAnimationBridge),
+    /// fired and cleared by the view's presentation pulse.</summary>
+    internal Action? FrameCallback { get; set; }
+
     /// <summary>Guards the image dictionaries: resource collection
     /// completes on background tasks while layout and paint read
     /// intrinsic sizes and bitmaps on the caller's thread.</summary>

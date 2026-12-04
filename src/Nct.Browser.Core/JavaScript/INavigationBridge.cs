@@ -45,6 +45,43 @@ public interface INavigationBridge
     /// queued onto the page's task queue; cross-document traversals
     /// run the navigation pipeline and restore the target entry.</summary>
     void TraverseHistory(int delta);
+
+    /// <summary>The navigation's performance-timing snapshot
+    /// (epoch milliseconds), or null when the host has no
+    /// navigation timing for this document. Fields the pipeline
+    /// does not produce are 0 in the snapshot.</summary>
+    NavigationTimingSnapshot? Timing { get; }
+}
+
+/// <summary>Legacy PerformanceTiming values (epoch
+/// milliseconds). Populated from the navigation pipeline's real
+/// stage milestones; a field the pipeline does not produce
+/// (redirect, DNS, connect, request/response start, unload) is
+/// 0 - never a fabricated value.</summary>
+public sealed record NavigationTimingSnapshot(
+    long NavigationStart, long UnloadEventStart, long UnloadEventEnd,
+    long RedirectStart, long RedirectEnd, long FetchStart,
+    long DomainLookupStart, long DomainLookupEnd,
+    long ConnectStart, long ConnectEnd, long SecureConnectionStart,
+    long RequestStart, long ResponseStart, long ResponseEnd,
+    long DomLoading, long DomInteractive,
+    long DomContentLoadedEventStart, long DomContentLoadedEventEnd,
+    long DomComplete, long LoadEventStart, long LoadEventEnd);
+
+/// <summary>The mutable per-navigation milestone record the
+/// view fills at its stage boundaries (offsets in milliseconds
+/// from the context clock, -1 while a stage has not run) and the
+/// navigation bridge snapshots into PerformanceTiming values.</summary>
+public sealed class NavigationTimingState
+{
+    public long NavigationStartEpochMs { get; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    public long FetchStartMs = -1;
+    public long ResponseEndMs = -1;
+    public long DomLoadingMs = -1;
+    public long DomInteractiveMs = -1;
+    public long DomCompleteMs = -1;
+    public long LoadEventStartMs = -1;
+    public long LoadEventEndMs = -1;
 }
 
 /// <summary>A history operation the bridge refused, carrying the
