@@ -4167,3 +4167,90 @@ independent opt-outs retained) stands at 1582 ok / 0 failed with
 the regime provably maintained between sections. The activation
 LANDING itself remains the user's separate authorisation; nothing
 in this pass landed or pushed.
+
+## Combined activation — landed (2026-12-04)
+
+Decision basis: the user delegated the activation decision and the
+decision was ACTIVATE, taken after every advisor condition was met —
+Gates A–D complete; the JsExecutionOwner disposal correction landed
+(58c8ef3) with its section 107k regression; the section 7 regime-aware
+harness correction landed separately (5be57c4); and the advisor's
+final test-isolation correction landed (e4476df, record 1623333) with
+both regimes green. This section records the landing itself.
+
+### The activation commit
+
+`e717167eb0fa41dd75b5743c405630cda139ac36` — "Combined activation:
+owner pump, snapshot paint and owner-input default-on (scrolling
+programme)". One file, three expressions: in
+src/Nct.Browser.Rendering/BrowserPageView.cs the initialisers for
+SnapshotPaintEnabled, OwnerPumpEnabled and OwnerInputEnabled change
+from `Environment.GetEnvironmentVariable(...) == "1"` to `!= "0"`,
+mirroring the NCT_FRAG_INDEX default-on shape (bd0e250). Each switch
+keeps its independent opt-out: setting its variable to exactly "0"
+disables it. No other product change rides in the commit (verified by
+diff before committing: 1 file, 3 insertions, 3 deletions).
+
+### Landed-tree gates (production-default environment)
+
+Run on the exact activation tree (browser e717167, engine 70b61f4),
+NCT_* unset at process, user and machine level, explicit worktree
+paths, Checks build and run as separate steps: Checks build exit 0,
+Checks run exit 0 — **1582 ok / 0 failed** (the claimed-regime count;
+zero lines beginning "FAIL"), ParityChecks build exit 0 / run exit 0.
+All six isolation-guard lines pass, each reporting owner, snapshot,
+input and index as True/True — ordinary sections provably execute in
+the production-default regime throughout. Checks exe SHA-256
+B344C0F1...62D8E; JavaScriptCore.dll 55FE02DF...57584CF41 (the custom
+production build, identical in the native directory and the Checks
+output).
+
+### Opt-out verification (landed binaries)
+
+App Release build of the activation tree (exe SHA-256
+C7E2B884...E5DF58, JavaScriptCore.dll 55FE02DF...57584CF41), sb-own
+ownership discipline, fixtures served on 127.0.0.1:8079:
+
+- All three opt-outs =0, short.html: owner-started 0, snapshot paints
+  0, queued clicks 0; debug /click answered in 48 ms in the
+  synchronous shape `{"ok":true,"defaultPrevented":false,"followedLink":null}`;
+  0 exceptions. Synchronous behaviour is observably restored from the
+  same binaries that default to on.
+- Owner =0 only (snapshot and owner-input left at their new
+  defaults), short.html: owner-started 0, /click 47 ms in the same
+  synchronous shape, queued clicks 0. The owner switch remains
+  independent — with no owner running, owner-input has nothing to
+  queue to and input stays synchronous.
+
+### Behavioural spot-check at production defaults
+
+gate-timer-8000.html (an 8 s busy timer callback), no feature
+variables set: the owner started (1 owner-started line); 6 snapshot
+paints were logged while the callback executed; a debug /click issued
+inside the busy window was acknowledged in 221 ms in the queued shape
+`{"ok":true,"queued":true}` (1 queued click logged); a screenshot
+request inside the window was served in 700 ms (557,540 bytes). The
+pre-programme baseline for a click into an 8 s callback was 14,907 ms
+(Report 6). 0 exceptions; the instance was reaped under its manifest.
+
+Process note: the first bench driver exited when its second launch
+was refused by the ownership discipline — a foreign instance from the
+parallel Tier-3 parity session was running at that moment. The
+refusal is the discipline working as designed; modes B and C were
+re-run under a wait-for-free-window driver. No foreign instance was
+touched at any point, and all three activation bench instances were
+reaped under their own manifests (this pass's leftover instances: 0).
+
+### What this closes, and what it does not
+
+This closes the **scrolling architecture workstream**: the execution
+owner, snapshot paint, owner-routed input and the spatial fragment
+index are all production defaults now, each with an independent =0
+opt-out, on the evidence of Gates A–D. The wider **responsiveness
+programme remains open**: resize / individual layout cost (the
+principal remaining performance workstream; WS4 still awaits the
+user's separate execution authorisation), the user's manual
+thumb-drag verification on both axes, 150% display-scale coverage,
+direction-reversal and diagonal resize measurements, the unresolved
+spin incident, and indefinite-script (non-cooperative document)
+resilience. No Release build has been published.
