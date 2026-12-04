@@ -3060,3 +3060,551 @@ patch/build/bench scripts on the rig.
   EnsureEngine hunks of BrowserPageView.cs, Checks section 107)
   land separately.
 
+
+## Report 9, Gate C (P0) â€” file-picker / UI-affinity correction (DRAFT, uncommitted in the integration worktree)
+
+### The defect (mechanism, code sites)
+
+Two halves, both in the file-picker follow-up â€” the item carried
+open since Report 7 WS2 ("the file-picker follow-up is not
+marshalled"):
+
+1. The intent was DROPPED in queued mode. The synchronous tap
+   handler (src/Nct.Browser.App/MainPage.xaml.cs, OnSurfaceTapped)
+   shows the picker when the focused control is a file control â€”
+   but in owner-input mode DispatchClick queues and the handler
+   returns early on DispatchClickWasQueued, and the queued
+   follow-up handler (MainPage.xaml.cs, QueuedInputProcessed
+   subscription) explicitly did not include the picker ("The
+   file-picker follow-up is NOT marshalled in this prototype
+   slice"). A queued click on <input type=file> focused the
+   control and fired its click event on the owner â€” and no picker
+   ever appeared.
+2. The result was applied OFF the owner. The only delivery path,
+   MainPage.PickFileAsync, awaited FilePicker.PickAsync() and
+   then called BrowserPageView.SetControlFile directly from the
+   async continuation. SetControlFile
+   (src/Nct.Browser.Rendering/BrowserPageView.cs) mutates the
+   control state and dispatches the input/change events â€” page
+   work that, in owner mode, belongs on the document's owner
+   thread under the engine gate. Applied from the picker's
+   continuation thread it would run page handlers off-owner,
+   racing the owner's own queue.
+
+The owner-side activation itself was correct: ProcessQueuedClick
+runs DispatchClickCore (focus + click dispatch) on the owner
+thread. Only the two crossings around the native picker were
+wrong: owner -> UI for the intent, UI -> owner for the result.
+
+### The correction (minimal, behind the existing switch semantics)
+
+- BrowserPageView.ProcessQueuedClick: after the click core, if
+  the click was not prevented and the focused control is a File
+  control, the owner increments FilePickerRequests, logs the
+  intent, and raises the new FilePickerRequested(nodeId) event â€”
+  recorded and returned, never a wait. Raised before
+  QueuedInputProcessed, like LinkNavigationRequested, so an
+  observer of the processed event sees the intent already
+  recorded. Label-forwarded file activation reaches the same
+  check (it also lands in FocusedControlId inside the core).
+- BrowserPageView.SetControlFileFromPicker(nodeId, name, bytes,
+  type): the result crossing. In owner-input mode (owner pump on,
+  owner claimed, caller not the owner thread) it posts the
+  application to the owner as host work (owner.PostHostWork):
+  retired documents are discarded by identity
+  (FilePickerResultsDiscarded), otherwise SetControlFile runs on
+  the owner thread (FilePickerResultsProcessed,
+  LastFilePickerResultThreadId recorded). The post returns
+  immediately â€” no circular wait in either direction (owner -> UI
+  is the non-blocking event; UI -> owner is the post). Outside
+  owner-input mode it is exactly the synchronous SetControlFile
+  call it replaces.
+- MainPage: subscribes FilePickerRequested ->
+  MainThread.BeginInvokeOnMainThread(() => PickFileAsync(nodeId))
+  â€” the picker is shown on the UI thread, as in the synchronous
+  path â€” and PickFileAsync now delivers through
+  SetControlFileFromPicker. The synchronous tap path is untouched;
+  with NCT_OWNER_INPUT=0 (or the pump off) every behaviour is the
+  pre-Gate-C behaviour, verified by a dedicated check (Â§115,
+  owner-off half) and the flags-off live run below.
+
+### Audit of the other implemented input/control paths
+
+| Path | Affinity finding | Verification |
+|---|---|---|
+| Checkbox / radio activation | State flip + input/change inside ActivateAndDispatch, which the queued path runs on the owner. No native UI. No defect. | Â§114 B1 (order click/input/change, promise checkpoint, off-caller thread); Â§115 reuses the same core |
+| Range / select / color activation | Same core on the owner. Select/color OpenPopup only sets view-internal popup state (context.Popup, painted by the view) â€” no platform UI is shown from the owner. No defect. | Full Checks control sections pass unchanged (total below) |
+| Text input focus + IME host | The follow-up was already marshalled: QueuedInputProcessed -> MainThread -> ShowImeHostForFocused. No defect; unchanged. | Â§114 B4 focus half |
+| Typing / keyboard editing (Report 6 semantics) | InsertText / SendKey / SyncTextFromHost remain synchronous UI-thread calls serialised by the engine gate â€” not owner-queued (queued input covers clicks only, the recorded prototype boundary). They were not part of the picker defect class (no native UI, no dropped follow-up) and are unchanged by this gate. | Â§114 B4: typing after a queued focus fires exactly one input event, lands the text, Backspace edits â€” pass |
+| Form submit / reset | Runs inside ActivateAndDispatch on the owner; any navigation leaves through the shell's marshalled events. No native UI. No defect. | Full Checks forms sections pass unchanged |
+| Link default action | Already marshalled (LinkNavigationRequested -> MainThread, decided after handlers). No defect; unchanged. | Â§114 B2 |
+| Label-forwarded activation | Runs inside DispatchClickCore on the owner; a forwarded file activation now reaches the picker intent like a direct one. No defect after this gate. | By construction (same FocusedControlId check); not separately live-driven |
+| Pointer hover / press / release | Synchronous UI-thread gesture handlers (hover/active/selection state; selectionchange via the gate). Outside the queued-click scope by the recorded boundary; unchanged. | Full Checks pass; not re-benched in this gate |
+| File picker | DEFECT (above): intent dropped in queued mode; result applied off-owner. FIXED. | Â§115 (new) + live run A below |
+
+Audit scope note: no missing DOM events were added and no path
+was re-architected â€” preservation only, per the gate's terms
+(KeyboardEvent/WheelEvent machinery stays with the platform
+programme and its owner-integration contract).
+
+### Verification
+
+Hashes/counts discipline: every run below names its exe path.
+Checks exe: C:\dev\nct-integration\src\Nct.Browser.Checks\bin\
+Release\net10.0\Nct.Browser.Checks.exe SHA-256
+9FEFF2FD87054B53A83F15D9DED5F900AF87D1E7CE90F774A8842ED9164EFE45.
+App exe (Release, used by all live runs):
+C:\dev\nct-integration\src\Nct.Browser.App\bin\Release\
+net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe SHA-256
+B68B417BBC61B43B22E37DCFBF53CE9CAF0456C21ACC6C91EDBFE1E99162F8C3.
+JavaScriptCore.dll (same directory) SHA-256
+55FE02DF8BF69782B795FD80C23B105859025FCEBD650D9FD31B76A57584CF41
+(custom JSC, unchanged). Builds: Checks and App, Release, 0
+errors each.
+
+- New Checks section 115 (17 checks, all passing; next free
+  number in THIS tree â€” 114 was the highest; Tier-3 sections live
+  in another tree and were not consulted for numbering beyond
+  noting the recorded landing reconciliation): intent recorded
+  exactly once, on the owner thread (event thread == queued-input
+  thread != caller); no input/change before a result exists (the
+  cancel case ends at click); result delivery is a post (0 ms)
+  applied on the owner thread; click -> input -> change in order;
+  fakepath value; a result posted during a 2,500 ms busy callback
+  returns in 0 ms and applies only after the callback (2,115 ms);
+  owner-off delivery is direct and synchronous.
+- Full Checks, default environment: exit 0, 1536 -> 1553 ok /
+  0 failed (the +17 is exactly Â§115). Per-section ok counts:
+  Â§107 = 18, Â§113 = 30, Â§114 = 27, Â§115 = 17 â€” Â§114's form-control
+  and Report-6 typing checks all pass unchanged, which is the
+  audit's preservation evidence. ParityChecks: build 0 errors,
+  run exit 0.
+- Live run A (sb-own, Release app, owner+snapshot+owner-input,
+  debug-server token flow, fixture r9-file.html): /click on the
+  file input acked in 14 ms with {"queued":true}; the intent line
+  logged on owner thread 12; the native Open picker appeared on
+  the UI thread (foreground title "Open", screenshot-held); the
+  picker was driven (filename C:\dev\sb-fixtures\payload.txt,
+  Enter) and closed back to the app with no deadlock; the page
+  then read __log = "click,input,change" and value
+  "C:\fakepath\payload.txt"; the result-applied log line carries
+  thread 12 â€” intent and result both on the owner, the picker
+  itself on the UI thread. Zero filepicker exception lines.
+  (Two earlier bench attempts reported pickerOpened=false: their
+  UIA desktop-children enumeration does not see the hosted picker
+  window at all â€” a harness gap, not a product result; the
+  foreground-title + screenshot evidence supersedes it.)
+- Live run B (busy fixture gate-timer-8000, same flags): /state
+  answered in 17 ms and the /navigate acknowledgement returned
+  in 23 ms with the navigation completing and the new page live.
+  Regime caveat: the Report-7 busy proof pattern ("RunTasks
+  hold=") no longer appears in owner-mode logs â€” the owner
+  executes the callback, so no UI-thread hold line is emitted â€”
+  so this run does NOT by itself prove the measurements were
+  taken inside a busy window. The busy-window behaviour rests on
+  the deterministic Checks evidence (Â§114 B5 and Â§115's
+  busy-delivery check), not on this run.
+- Live run C (flags off, fresh process): the debug /click returns
+  the synchronous response shape (defaultPrevented/followedLink,
+  no queued marker), the click event fires, and zero picker-intent
+  lines are logged â€” owner machinery fully inert when off, as
+  before. (The debug endpoint never performed the shell's
+  synchronous picker follow-up â€” it mirrors only the link
+  follow-up â€” so the flags-off picker itself was not re-driven;
+  the synchronous tap path is byte-identical except the delivery
+  call it shares with the queued path, whose off-mode behaviour
+  Â§115 pins.)
+
+### What this shows / does not show
+
+Done: the picker intent and result now cross between owner and
+UI in the same shape as the link and focus crossings, with
+thread-level evidence in Checks and one full live pass through
+the real native dialog. Not shown: a picker CANCEL through the
+live dialog (the Checks no-result case covers the semantics; the
+live cancel was not driven), label-forwarded file activation
+live, and chrome responsiveness inside a PROVEN live busy window
+(the live regime proof pattern is stale in owner mode â€” see run
+B). Owner + snapshot default-on remains a separate, unauthorised
+activation decision; nothing here changes any flag default.
+
+
+## Report 9, Gate B (P0) â€” extended lifecycle and concurrency stress (DRAFT, uncommitted in the integration worktree)
+
+Configuration under test (every live run): owner + snapshot +
+owner-input ENABLED (NCT_OWNER_PUMP=1, NCT_SNAPSHOT_PAINT=1,
+NCT_OWNER_INPUT=1), band index at its production default.
+Binaries (re-verified this gate; identical to Gate C): App exe
+C:\dev\nct-integration\src\Nct.Browser.App\bin\Release\
+net10.0-windows10.0.19041.0\win-x64\Nct.Browser.App.exe SHA-256
+B68B417BBC61B43B22E37DCFBF53CE9CAF0456C21ACC6C91EDBFE1E99162F8C3;
+JavaScriptCore.dll SHA-256
+55FE02DF8BF69782B795FD80C23B105859025FCEBD650D9FD31B76A57584CF41;
+Checks exe SHA-256
+9FEFF2FD87054B53A83F15D9DED5F900AF87D1E7CE90F774A8842ED9164EFE45.
+All benches ran under sb-own.ps1 ownership discipline (CIM
+manifest, manifest-verified stops; a foreign-instance check
+preceded every launch and never fired). Harnesses: r9b-gateb.ps1
+(T1/T2/T5/T6), r9b-gateb6.ps1 (T3/T4 final), r9b-checks.ps1;
+results in C:\dev\sb-results\r9b-*.
+
+Checks re-run (part of this gate): builds 0 errors; full Checks
+exit 0, **1553 ok / 0 failed** â€” Â§107 = 18, Â§113 = 30, Â§114 = 27,
+Â§115 = 17, exactly the Gate C baseline. ParityChecks exit 0.
+(The r9b-checks.txt SECTION_107_OK=2 line is a counting artifact:
+the run file is UTF-16 and Â§107's lettered sub-checks (107aâ€“j) do
+not match the plain pattern; the raw file counts 18.)
+
+### Per-tranche results
+
+- **T1 â€” repeated navigation/retirement, 30 cycles** (one launch;
+  tall / gate-timer-3000 / short / wide / r9b-pending /
+  index-mutate rotation): 30/30 navigations completed, 30/30
+  eval probes ok. Generations advanced sequentially 2..31; in
+  every cycle the /state generation equalled the published
+  layout-snapshot generation ("gen N, doc vâ€¦, viewport
+  1084x768"). Log slice: owner started 30 / stopped 30; 15
+  late-created-owner replays, each for a distinct generation;
+  0 exception lines, 0 concurrent-collection hits, 0
+  relayoutcore-threw. Memory (WS / private / threads): before
+  194.7 MB / 132.0 MB / 57 â†’ after 298.2 / 465.3 / 63 â†’ residual
+  (navigated back to short.html, 3 s idle) 296.5 / 460.3 / 60;
+  handles 1301 â†’ 1375.
+- **T2 â€” late owner creation on scriptless pages, 20 cycles**
+  (short.html / wide.html alternating, settle + screenshot):
+  20/20 completed, 20/20 eval ok. Every cycle produced exactly
+  one PendingTransfer record and exactly one
+  "replayed to late-created owner" for a distinct generation
+  (20/20). 0 exceptions / concurrent hits / relayout throws.
+  Memory: before 194.7 / 133.3 / 57 â†’ after 257.9 / 443.5 / 60.
+- **T3 â€” navigation during an active owner callback, 10 cycles**
+  (gate-timer-8000; busy proof: a probe /eval issued into the
+  busy window was still running 3.5 s later and completed only
+  after 6.84â€“6.99 s, returning "post" â€” the callback executed
+  to completion): 10/10 busy windows proven; the navigation was
+  issued while the probe was still running in 10/10; 10/10
+  navigations completed and the new page answered eval. One
+  measured cost: the /navigate acknowledgement itself took
+  3,305â€“3,503 ms during the busy window â€” it returned at
+  approximately the end of the callback, not promptly (the
+  debug /navigate handler marshals through the UI thread).
+  Navigation completion was never blocked beyond that. 0
+  exceptions / concurrent hits / relayout throws in all slices.
+  Per-launch memory: before â‰ˆ153â€“162 MB WS / 97â€“100 MB private
+  / 45â€“46 threads (sampled at publish, pre-warm-up) â†’ after
+  â‰ˆ246 MB / 431â€“435 MB / 62â€“65.
+- **T4 â€” shutdown during an actually executing callback, 10
+  cycles** (same busy proof; CloseMainWindow issued while the
+  probe eval was still running): 10/10 busy windows proven.
+  In all 10 the busy callback ran to completion first (probe
+  eval returned "post", total 6.92â€“7.02 s), and only then did
+  the process exit: process gone 3,727â€“3,770 ms after the close
+  was issued (â‰ˆ0.2 s after the callback's remaining ~3.5 s
+  elapsed), debug /health gone at 5,251â€“5,302 ms (detector
+  polls carry a 1.5 s timeout, so this lags the name-based
+  figure). No force stop was needed in any cycle; 0 exceptions
+  in all slices. Exit code was not captured in this final run
+  (the earlier, invalid-regime runs recorded exit code 0).
+- **T5 â€” pending fetch/timer/module work during retirement, 12
+  cycles** (r9b-pending.html: 100 ms interval + DOM mutation,
+  700 ms fetch loop, 300 ms timeout chain, dynamic import at
+  1.2 s; navigate away to short.html and back each cycle):
+  12/12 retirements and 12/12 returns completed; the retired
+  page's counters never leaked into the new document (each
+  return started a fresh document: ticks â‰ˆ18, fetches 2 within
+  1.6 s, module loaded exactly once per document). 0 exceptions
+  / concurrent hits / relayout throws; 25 owner started /
+  stopped balanced. Memory: before 223.2 / 421.4 / 59 â†’ after
+  256.0 / 433.5 / 58 â†’ residual 253.1 / 429.7 / 57 â€” flat.
+- **T6 â€” sustained concurrent mutation + resize + painting,
+  90 s** (r9b-stress.html: DOM mutation every 50 ms + rAF loop;
+  harness drove 164 window resizes (widths 700â€“1240), 164
+  screenshot paints and 164 eval probes concurrently): 0
+  screenshot failures, 0 eval failures. After the mutation
+  timer was stopped, the final DOM read "mut 1818" with 300
+  rows â€” exactly the page's own mutation counter and row
+  accounting â€” and the published snapshot read gen 1, doc
+  v12624, 1,212 fragments, matching the live document. Memory:
+  before 242.4 / 438.0 / 61 â†’ during 264.8 / 443.2 / 58 â†’
+  after 264.4 / 444.5 / 65. 0 exceptions / concurrent hits /
+  relayout throws.
+
+Harness note (kept, not softened): the first T3/T4 attempts
+(gateb/gateb2/gateb3/gateb4 runs) are INVALID as regime proof and
+are not counted above. The busy window for gate-timer-8000 opens
+at publish + ~0.8 s (scripts at +0.37 s, timer +400 ms) and the
+early probes kept landing before it (probe evals answered "pre"
+in ~310 ms); separately, .NET async-result state
+(AsyncWaitHandle/IsCompleted) reported instant completion for
+requests the server demonstrably queued until busy end, and
+Get-Process-based exit checks reported ~212 ms exits while the
+app's own log showed it alive until the callback finished. The
+counted runs (gateb6) use a Start-Job probe (job state is
+reliable) and log/health-corroborated exit detection. The
+product behaviour visible in the invalid runs' log slices was
+the same as in the counted runs; only the harness's proof was
+defective.
+
+### Acceptance
+
+| Criterion | Verdict | Evidence |
+|---|---|---|
+| Zero duplicate owners | PASS | Exactly one claim per generation in every slice (late-replay XOR direct claim, never both, never twice): T1 30 generations (15 late replays, all distinct gens), T2 20/20 late replays distinct, T5 12 distinct; owner started/stopped balanced (T1 30/30, T5 25/25) |
+| Zero concurrent layout mutations | PASS | 0 "concurrent update / Collection was modified" hits and 0 relayoutcore-threw across all tranche log slices, including 90 s of concurrent mutation+resize+paint (T6) |
+| Zero layout exceptions | PASS | 0 exception/unhandled lines in all slices; full Checks (incl. layout sections) 1553/0 |
+| No mixed or retired snapshot/index generations published | PASS | T1: state gen == snapshot gen in 30/30 cycles, gens strictly sequential 2..31; T6: final snapshot gen 1 == state gen 1 at doc v12624; 0 retired-document discards of queued work in any slice |
+| No lost invalidations | PASS | T6 final DOM (mut 1818, 300 rows) matches the page's own counters and the published fragments (1,212); T5 fresh counters ticking on every return; T2 screenshot after every settle returned a current paint |
+| No continuing memory/thread accumulation after retirement | PASS, with the warm-up note | Steady-state tranches are flat: T5 private +8.3 MB / threads âˆ’2 (beforeâ†’residual), T6 private +6.5 MB over 90 s with threads oscillating 58â€“65, no monotonic climb. T1/T2 growth (private 132â†’460 MB residual in T1) is dominated by first-settle warm-up â€” a fresh launch reaches â‰ˆ420 MB private / â‰ˆ59 threads within seconds (T3/T5 launch baselines) â€” leaving T1's residual â‰ˆ +40 MB private / +1 thread over a fresh settled launch after 30 retirements |
+
+### What this does not cover
+
+The /navigate acknowledgement latency during an executing
+callback (â‰ˆ remaining busy time, 3.3â€“3.5 s here) is measured,
+not fixed â€” navigation completes, but the ack is not prompt in
+that window. Not covered: shutdown exit code in the final T4
+run; picker-cancel and other native-UI crossings under stress
+(Gate C covered the picker's affinity, not its stress);
+keyboard/IME input stress; multi-window; flags-off lifecycle
+(Gate C verified flags-off inertness separately); soak beyond
+90 s / 30 cycles. Owner + snapshot default-on remains a
+separate, unauthorised activation decision.
+
+
+## Report 9, Gate D (P0) â€” isolated activation candidate + final latency acceptance (DRAFT, uncommitted; candidate worktree only, nothing landed)
+
+### The candidate
+
+Separate git worktree of the browser repo at main HEAD 73c9125:
+**C:\dev\nct-r9-candidate** (detached HEAD; engine submodule at
+70b61f4, cloned from the integration tree's local engine clone
+because that commit is not fetchable from the remote â€” the first
+`git submodule update --init` failed with "Server does not allow
+request for unadvertised object 70b61f4", recorded here, not
+hidden). Onto that base, exactly two things were applied:
+
+(a) The Gate C correction, by copying the three changed code
+files from C:\dev\nct-integration (BrowserPageView.cs,
+MainPage.xaml.cs, Checks/Program.cs).
+(b) ONLY the Gate A default flips in BrowserPageView.cs:
+`SnapshotPaintEnabled`, `OwnerPumpEnabled` and `OwnerInputEnabled`
+now read `Environment.GetEnvironmentVariable(...) != "0"` â€”
+on by default, `=0` the opt-out for each, mirroring the band
+index's NCT_FRAG_INDEX pattern (which was already default-on and
+is unchanged).
+
+Verified by diff: MainPage.xaml.cs and Checks/Program.cs in the
+candidate are byte-identical to the integration worktree's;
+BrowserPageView.cs differs from the integration worktree's ONLY
+by the three flips and their doc comments. Nothing else. The
+candidate is evidence only; it was never landed or pushed, and
+C:\dev\nct-integration's code files were not touched by this gate.
+
+Build/harness note (kept, not softened): a fresh worktree lacks
+the git-ignored native DLLs (src/Nct.Browser.Core/JavaScript/
+native/win-x64: JavaScriptCore.dll + the WebKit/ICU set). The
+first candidate Checks run therefore skipped every Lexbor/JSC
+section (330 ok) and the first App build had no JSC beside it.
+The native set was copied from the integration tree (copied
+JavaScriptCore.dll SHA-256 55FE02DFâ€¦84CF41, identical to the
+Gate B/C binary) and the bins rebuilt clean before any counted
+run below. All counted runs name their binaries:
+
+- Candidate App exe: C:\dev\nct-r9-candidate\src\Nct.Browser.App\
+  bin\Release\net10.0-windows10.0.19041.0\win-x64\
+  Nct.Browser.App.exe SHA-256 B68B417Bâ€¦2F8C3 â€” the apphost stub,
+  byte-identical to Gate B/C's (it does not embed IL; see Report
+  8). The IL that carries the flips: Nct.Browser.Rendering.dll
+  SHA-256 DDF7170Bâ€¦4F22A0 (integration tree: EAA6B182â€¦25E20 â€”
+  different, as expected), Nct.Browser.App.dll BEAC98E3â€¦38CBB0.
+- Candidate Checks exe: â€¦\Nct.Browser.Checks\bin\Release\net10.0\
+  Nct.Browser.Checks.exe SHA-256 9FEFF2FDâ€¦FE45 â€” identical to
+  Gate B/C's Checks exe hash is NOT claimed: this is the apphost
+  for the same Gate C Program.cs; the Checks DLL is what runs.
+- JavaScriptCore.dll (candidate App bin) SHA-256 55FE02DFâ€¦84CF41,
+  unchanged custom JSC.
+
+Environment cleanliness: NCT_* variables were verified absent at
+User, Machine and Process level on the rig before the counted
+runs (r9d-recon), and every bench process below either removed
+the four feature variables or asserted their absence
+(envCleanOfFeatureFlags=true in both latency manifests). All
+benches ran under sb-own.ps1 discipline; the foreign-instance
+check never fired.
+
+### The 10 candidate tests
+
+1. **Defaults active â€” PASS.** Launch 1 (no feature env vars,
+   many-fragments.html): log shows "band-index gen=1 buildMs=20
+   fragments=73206 entries=79668" (index active at its default);
+   snapshot paint attempts and committed snapshot paints in the
+   slice (57 "snapshot paint" lines over the launch, including
+   Slashdot); owner started (2 in the launch) with settle recorded
+   as PendingTransfer and late-owner replay as in Gate B; a debug
+   /click on r9-file.html returned {"queued":true} in 3 ms and the
+   log shows "click queued for owner processing gen=3" then
+   "queued click processed â€¦ queueWaitMs=3.0 thread=13" â€”
+   owner-input routing active by default on the supported (click)
+   path.
+2. **Full Checks at default env â€” FAIL, isolated to one harness
+   assumption.** The default-environment run crashes at Checks
+   Â§7 (Program.cs line 243): "CHECK FAILED: pump runs both due
+   timers". Â§7 is written for the synchronous regime â€” it calls
+   PumpScriptTasks() and expects it to run both due timers; with
+   the owner pump on by default the owner thread runs the timers
+   and the UI-thread pump has nothing to run. Isolation runs on
+   the same candidate binaries: (i) all three opt-outs =0 â†’ exit
+   0, **1553 ok / 0 failed**; (ii) owner =0 with snapshot+input
+   explicitly on (= the new defaults) â†’ exit 0, **1553 ok /
+   0 failed**. So snapshot-on and owner-input-on are fully
+   Checks-compatible, and the ONLY default-on incompatibility in
+   the suite is Â§7's owner-off assumption. No other section was
+   reached past Â§7 in the default run (Check throws), so
+   default-on coverage of later sections rests on run (ii)'s
+   owner-off pass plus Â§Â§107/113/114/115's own in-process owner
+   enabling, not on a full default-env pass â€” that pass does not
+   exist and cannot exist until Â§7 (a Checks-harness file, outside
+   this gate's permitted change set) is made regime-aware. One
+   further data point from isolation run (i)'s first attempt: Â§111
+   failed once on "indexed exclusive paint (2ms) does not lose to
+   traversal (1ms)" and passed on re-run (2ms vs 2ms) â€” a
+   millisecond-resolution timing flake in that check, unrelated
+   to the flips (the index default did not change in this gate).
+3. **ParityChecks â€” PASS.** Build 0 errors, run exit 0 on the
+   candidate (engine 70b61f4, same as Gate B).
+4. **Sections 107/113/114/115 â€” PASS** in both isolation runs:
+   Â§113 = 30, Â§114 = 27, Â§115 = 17 exactly as Gate B/C; Â§107 = 17
+   by this gate's `^ok: 107[a-z]?:` count (Gate B reported 18 â€”
+   its note already flagged Â§107 counting artifacts from lettered
+   sub-checks; the authoritative figure is the identical total,
+   1553). In the default-env run these sections were not reached
+   (see test 2).
+5. **Staircase + comparison gates â€” staircase PASS; comparison
+   suite NOT RUN.** flight-stairs.py against the running candidate
+   (production default): 7/7 cases ok (enter: input found, focused
+   after click, query typed, results navigation, results state;
+   button: input+button found, results navigation). Baseline
+   source: the second-flight record (staircase re-ran end to end)
+   and Gate B's Checks baseline â€” no new failures against either.
+   The Chrome comparison suite (run-suite.ps1) was not re-run in
+   this gate; no claim is made for it.
+6. **A+B+C (fwcdn) regression sections â€” PASS.** Â§Â§94â€“98 present
+   and passing in both isolation runs: Â§94 = 43, Â§95 = 58,
+   Â§96 = 16, Â§97 = 30, Â§98 = 65.
+7. **Live Slashdot incl. post-load â€” PASS, with one harness
+   caveat.** Navigation settled at production default; post-load
+   window (20 s idle): /eval answered in 5 ms and a UIA scroll
+   then moved the offset 0 â†’ 85.6%. First-offset-movement numbers
+   come from the latency S run below (105/105 wheel notches
+   produced a changed capture; first-pixel 16â€“42 ms). Caveat: the
+   live run's own single wheel attempt, taken ~2 s after settle,
+   produced no offset movement and no [wheel] log lines â€” the
+   notch did not reach the app in that attempt (foreground/cursor
+   timing in the harness); the same wheel method in the latency
+   run, after a 5 s post-settle wait, worked on every rep. The
+   product behaviour is established by the latency run and the
+   UIA scroll; the live attempt itself is recorded as a harness
+   miss, not a product result.
+8. **Heavy fixtures â€” settle PASS; scroll PARTIAL.** Both
+   long-text.html and many-fragments.html navigated and settled
+   at production default (many-fragments with the band index
+   built, 73,206 fragments; 0 exception lines). Scroll: the
+   live run's UIA scroll attempts used a pattern element fetched
+   before navigation (stale) and reported no movement, and a
+   follow-up fresh-pattern script errored mid-block after the
+   long-text navigation, capturing no scroll verdict. Scrolling
+   itself is proven at production default on the heavier real
+   page (test 7: UIA 0 â†’ 85.6%; 105 wheel reps) and on the
+   latency fixtures, but a clean per-fixture scroll verdict for
+   long-text / many-fragments was NOT obtained in this gate.
+9. **Feature-disable fallback â€” PASS.** Launch 2 with
+   NCT_OWNER_PUMP=0, NCT_SNAPSHOT_PAINT=0, NCT_OWNER_INPUT=0 all
+   set (short.html): 0 owner-started lines, 0 snapshot paints in
+   the log slice; the debug /click returned the synchronous
+   response shape {"defaultPrevented":false,"followedLink":null}
+   in 24 ms with no queued marker â€” input synchronous again.
+   Behaviour observably returns to the pre-activation baseline,
+   per feature, from the same binaries.
+10. **Clean startup and shutdown â€” PASS.** Launch 3 (production
+    default, short.html): clean start (debug token published),
+    CloseMainWindow â†’ process exited gracefully in 219 ms with
+    exit code 0; no force stop needed. (All other launches in
+    this gate were reaped under sb-own manifest discipline.)
+
+### Final latency acceptance (candidate, production default)
+
+Method (same visual-endpoint family as Reports 4â€“8): in-process
+screen captures of a 480Ã—160 patch, one wall clock, per-rep
+baseline signature; latency = input issue â†’ first changed
+capture. Percentiles are NEAREST-RANK (p50 = the value at rank
+ceil(0.50Â·n), p95 at ceil(0.95Â·n)) â€” stated because the
+convention matters at small n (see the correction below).
+The first 5 reps of each run are warm-up and are reported
+separately, never folded in; each distribution is n=100.
+
+- **(i) Busy-callback, candidate default** (owner+snapshot+
+  owner-input+index all ON by code default; fixture
+  r9d-busy-long.html: a 240 s owner-busy loop starting ~1.5 s
+  after scripts; reps = UIA SetScrollPercent to alternating
+  targets issued inside the busy window; 210 committed snapshot
+  paints in the run's log slice): warm-up reps 40, 17, 34, 35,
+  18 ms. Distribution (n=100): **p50 34 ms, p95 35 ms, max
+  51 ms, min 18 ms**. Capture cadence median 16 ms (p95 17 ms):
+  every figure carries â‰ˆ Â±16 ms sampling uncertainty â€” the
+  values cluster at 18 / 33â€“35 / 50â€“51 ms, i.e. at one, two and
+  three capture intervals, which is the cadence showing through,
+  not three product regimes.
+- **(ii) Settled live Slashdot, candidate default** (all features
+  on by code default; reps = successive real wheel notches,
+  mouse_event at window centre, scroll reset every 20 reps):
+  warm-up reps 42, 18, 17, 17, 18 ms. Distribution (n=100):
+  **p50 17 ms, p95 18 ms, max 18 ms, min 16 ms**. Capture cadence
+  median 9 ms (p95 17 ms): these figures sit at the endpoint's
+  resolution floor and read as "at or below â‰ˆ 17 ms", not as
+  precise values â€” the same caveat Report 8 recorded for its
+  production-default run, whose configuration differed (owner/
+  snapshot were OFF in Report 8's scenario S; here they are ON
+  by default and the floor result is unchanged).
+
+Manifests: C:\dev\sb-results\r9d-latency-B.json /
+r9d-latency-S.json (full rep lists), r9d-live.json,
+r9d-checks-*.txt. Both latency runs: exe SHA-256 B68B417Bâ€¦2F8C3
+(apphost), JavaScriptCore.dll 55FE02DFâ€¦84CF41,
+envCleanOfFeatureFlags=true.
+
+### Methodology correction (Report 8, WS3) â€” for the record
+
+Report 8's scenario T reported "n=6: 58, 35, 34, 35, 18, 34 ms â€”
+p50 34, p95 35, max 58". The p95 figure used a
+floor-interpolated percentile convention. Under nearest-rank â€”
+the convention used for Gate D above and the one a reader would
+assume â€” p95 of n=6 is the maximum: **the Report 8 scenario T
+figures, restated, are p50 34 ms, p95 58 ms, max 58 ms**. The
+original figures and rep list stand as written in the Report 8
+record; this note corrects the presentation, it does not replace
+the history. (Report 8's scenario S, n=12, is unaffected in
+substance: nearest-rank p95 of its rep list is 19 ms, as
+reported.) Gate D's busy-callback distribution (n=100, p95
+35 ms, max 51 ms, Â±16 ms cadence) supersedes the n=6 point as
+the acceptance evidence for that configuration.
+
+### What remains unproven
+
+- A full Checks pass in the default environment does not exist:
+  Â§7's synchronous-pump assumption throws before later sections
+  run (test 2). Making Â§7 regime-aware is a Checks-harness change
+  outside this gate's permitted change set (candidate = Gate C +
+  flips only); until it is made, "1553 at production default" is
+  not a claim anyone can make.
+- The Chrome comparison suite was not re-run (test 5).
+- Per-fixture scroll verdicts for long-text / many-fragments at
+  production default were not cleanly obtained (test 8); scroll
+  evidence rests on Slashdot and the latency fixtures.
+- Latency resolution is bounded by the capture cadence (Â±16 ms
+  busy run; Slashdot at the floor). No claim finer than the
+  cadence is made.
+- The candidate changes nothing about the carried items from
+  earlier reports (thumb-drag hand test, 150% scale, spin
+  incident, Report 6/7 residuals). Activation itself â€” landing
+  these flips â€” remains the user's separate decision; this gate
+  only built and measured the candidate.
+
