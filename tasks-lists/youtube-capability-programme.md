@@ -1870,3 +1870,926 @@ implementation is extended substantially).
   they record the realm non-exposure as a deliberate pilot
   boundary - and this inventory confirms the implementation
   matches them.
+
+---
+
+## SHADYDOM DESCRIPTOR INVENTORY (evidence only, 2026-12-04)
+
+The advisor's question 6: the complete inventory of own-property descriptors the
+ShadyDOM installer's native-save machinery reads/saves, from the served bundle's
+own code, cross-checked dynamically against NCT. No fixes, no design proposals.
+
+**Source bundle.** `https://www.youtube.com/s/desktop/83407742/jsbin/webcomponents-sd.vflset/webcomponents-sd.js`
+(desktop build 83407742 — the build named in the tranche-3/4 captures).
+78,940 bytes, SHA-256 `FE26C065DDDA2A478AD2C3CB5369987D8809D47FC97292020363E3B84A3DC756`.
+The tranche-4 captured copy (`C:\dev\yt4-bundles\webcomponents-sd.js`, captured
+2026-12-04 10:22) is byte-identical to a fresh fetch made 2026-12-04 13:07 CST —
+the captured bundle is not stale. Analysis copy and probe harness live outside
+the repo at `C:\dev\sd-inventory\`. Minified names below are this build's
+(`E`, `Xa`, `bb`, `Gb`, `Ua`, `Va`, `Pc`, `M`, `Ta`, `$a`, `ab`, `la`).
+
+### The save machinery
+
+- `E(obj, names)` is the only `__shady_native_*` save function. For each name it
+  calls `Object.getOwnPropertyDescriptor(obj, name)`; **only if a descriptor
+  exists** does it `Object.defineProperty(obj, "__shady_native_" + name, desc)` —
+  the save is an own property on the *same prototype object* it was read from.
+  Every save is therefore individually descriptor-guarded, and a missing
+  descriptor is skipped silently (there is no error path). Side registries: a
+  data descriptor's value is also recorded in `Ua` (exposed as
+  `window.ShadyDOM.nativeMethods`); an accessor descriptor instead creates
+  `Va[name] = function(node){ return node["__shady_native_" + name] }`
+  (exposed as `window.ShadyDOM.nativeTree`). `Ua` is pre-seeded with
+  `querySelector`/`querySelectorAll` delegating wrappers.
+- `Xa(obj, descriptorMap)` is the fallback used when `Ta` is false: it *installs*
+  synthetic TreeWalker-based getter descriptors under the same
+  `__shady_native_*` names (via `B(obj, map, "__shady_native_")`) and registers
+  the same `Va` entries. It reads no native descriptors.
+- `Ta` is the build's `w.l` flag: true iff `Node.prototype`'s `firstChild` own
+  descriptor exists, is configurable, and has a getter (that descriptor read is
+  a capability probe, not a save). `$a = [firstElementChild, lastElementChild,
+  children, childElementCount]`; `ab = [querySelector, querySelectorAll, append,
+  prepend, replaceChildren]`; `la()` returns `"elementsFromPoint"`, or
+  `"msElementsFromPoint"` when `Document.prototype.msElementsFromPoint` exists.
+- Not saves, for the record: `C(obj)` snapshots descriptors of the polyfill's
+  *own* objects to build patch tables (`Kc`, `Mc`, `Nc`, `Hb`); `Pc("__shady_")`
+  copies patch members onto prototypes under `__shady_` names (installs, not
+  saves); the patch table `M` itself is keyed EventTarget, Node, Text, Comment,
+  CDATASection, ProcessingInstruction, Element, HTMLElement, HTMLSlotElement,
+  DocumentFragment, Document, Window, CharacterData, XMLHttpRequest.
+
+### Table 1 — the `bb()` save list, in execution order (modern branch)
+
+`bb()` runs first in the install sequence. Branch taken when
+`window.EventTarget` exists and `Ta` is true (the configuration a current
+browser presents, and the one NCT presents after tranche 4):
+
+| # | Target prototype | Members saved (in order) | Guard / condition |
+|---|---|---|---|
+| 1 | `EventTarget.prototype` | dispatchEvent, addEventListener, removeEventListener | `window.EventTarget` exists (else fallback row F1) |
+| 2 | `Window.prototype` | dispatchEvent, addEventListener, removeEventListener | only if `window.__shady_native_addEventListener === void 0` — the guard itself is read **through window** |
+| 3 | `Node.prototype` | parentNode, firstChild, lastChild, previousSibling, nextSibling, childNodes, parentElement, textContent | `Ta` true (else fallback row F2) |
+| 4 | `Node.prototype` | appendChild, insertBefore, removeChild, replaceChild, cloneNode, contains | unconditional |
+| 5 | `HTMLElement.prototype` | parentElement, contains | unconditional |
+| 6 | `Element.prototype` | firstElementChild, lastElementChild, children, childElementCount (`$a`) | `Ta` true (else F2) |
+| 7 | `Element.prototype` | previousElementSibling, nextElementSibling, innerHTML, className | `Ta` true (else F2) |
+| 8 | `HTMLElement.prototype` | children, innerHTML, className | `Ta` true (else F2) |
+| 9 | `Element.prototype` | setAttribute, getAttribute, hasAttribute, removeAttribute, toggleAttribute, focus, blur | unconditional |
+| 10 | `Element.prototype` | querySelector, querySelectorAll, append, prepend, replaceChildren (`ab`) | unconditional |
+| 11 | `HTMLElement.prototype` | focus, blur | unconditional |
+| 12 | `HTMLTemplateElement.prototype` | innerHTML | `window.HTMLTemplateElement &&` |
+| 13 | `DocumentFragment.prototype` | firstElementChild, lastElementChild, children, childElementCount (`$a`) | `Ta` true (else F2) |
+| 14 | `DocumentFragment.prototype` | querySelector, querySelectorAll, append, prepend, replaceChildren (`ab`) | unconditional |
+| 15 | `Document.prototype` | firstElementChild, lastElementChild, children, childElementCount (`$a`) | `Ta` true (else F2) |
+| 16 | `Document.prototype` | activeElement | `Ta` true (else F2) |
+| 17 | `Document.prototype` | importNode, getElementById, elementFromPoint, elementsFromPoint (name from `la()`) | unconditional |
+| 18 | `Document.prototype` | querySelector, querySelectorAll, append, prepend, replaceChildren (`ab`) | unconditional |
+
+Total in this branch: 71 (interface, member) save attempts — EventTarget 3,
+Window 3, Node 14, Element 20, HTMLElement 7, HTMLTemplateElement 1,
+DocumentFragment 9, Document 14. No `E()` call targets CharacterData, Text,
+Comment, CDATASection, ProcessingInstruction, or HTMLSlotElement prototypes.
+
+Fallback branches (same build, not taken in the modern configuration):
+- **F1** (no `window.EventTarget`): step 1 is replaced by unconditional
+  `E(Node.prototype, [dispatchEvent, addEventListener, removeEventListener])`,
+  `E(Window.prototype, same)`, `E(XMLHttpRequest.prototype, same)`.
+- **F2** (`Ta` false): steps 3, 6–8, 13, 15–16 are replaced by `Xa()` installs
+  of synthetic getters under the same names (Node: the 8 tree accessors;
+  Element: the `$a` four plus previousElementSibling, nextElementSibling,
+  innerHTML, className; DocumentFragment: the `$a` four; Document: the `$a`
+  four). Nothing is read from the native prototypes in this branch.
+
+### Table 2 — equivalent / adjacent descriptor mechanisms in the same bundle
+
+All other `getOwnPropertyDescriptor` sites in the bundle (16 total; every one
+accounted for — the remaining sites are `E` and `C` themselves, per-instance
+reads during dispatch in `Ab()`/the listener wrapper, which read the *event
+instance's own* currentTarget/eventPhase descriptors before redefining them on
+that instance, and the five patch-gating probes below):
+
+| Mechanism | What is read | Where it is kept / used | Guarded |
+|---|---|---|---|
+| Event composed | own descriptor of `Event.prototype.composed`; its getter is extracted (`kb`) | closure variable; builds the event wrapper's composed accessor | descriptor existence; if absent, `Lb()` falls back to probing `Event.prototype.isTrusted`'s descriptor |
+| Event eventPhase | own descriptor of `Event.prototype.eventPhase` (`ub`) | defined verbatim as `__shady_native_eventPhase` on `tb`, the shared event-wrapper prototype (later snapshotted by `Hb = C(tb)` and copied onto patched event prototypes) | `w.l &&` descriptor exists |
+| Node isConnected | own descriptor of `Node.prototype.isConnected`; its getter is extracted (`ac`/`bc`) | closure variable; called inside the patched `isConnected` getter | descriptor existence (`ac && ac.get`) |
+| Node firstChild probe | own descriptor of `Node.prototype.firstChild` (`fa`) | sets `w.l` (= `Ta`); a probe, not a save | — |
+| HTMLElement patch gating | own descriptors of `HTMLElement.prototype` for parentElement, contains, children, innerHTML, className | each existence check gates whether that member enters `L`, the HTMLElement patch object | per-member existence |
+| Custom-elements part | `window.customElements.define` and `document.createElement` captured by direct reference (`ad`, `e`) | closure variables in the CE polyfill part | none (direct reads) |
+
+A full-text scan confirms no `__shady_native` occurrence exists after the
+ShadyDOM part of the bundle (offset > 54,700 of 78,940): the custom-elements
+and shady-CSS parts use no descriptor-save mechanism.
+
+### Read-backs through the global
+
+Where the saved natives are later read *through the global object* rather than
+through an instance's prototype chain:
+
+1. `bb()` step 2's guard: `window.__shady_native_addEventListener === void 0`.
+2. `Gb()`: `for (a in wb) window.__shady_native_addEventListener(a, handler, !0)`.
+   `wb` is pre-seeded `{focus: !0, blur: !0}`, so at install time the ordered
+   read-backs are exactly **focus, then blur** (a type is added to `wb` later
+   only when the patched `addEventListener` first registers that type).
+3. The `Kc` patch object's `activeElement` getter reads
+   `document.__shady_native_activeElement` (when `w.l`), and its
+   `elementsFromPoint` reads `document["__shady_native_" + la()]` — read-backs
+   through the `document` instance, relying on the Document.prototype saves
+   (steps 16–17).
+
+All other consumption is `this.__shady_native_*` / `node.__shady_native_*`
+through instance prototype chains, or via the `Ua`/`Va` registries.
+
+Install order in the boot block (for context): `bb()` →
+`Pc("__shady_")` → `Object.defineProperty(document, "_activeElement",
+Kc.activeElement)` → `B(Window.prototype, Nc, "__shady_")` →
+noPatch ? (on-demand only: `B(Element.prototype, Bc)`) : (`Pc()`, `Lb()`) →
+`Gb()` → `window.Event`/`CustomEvent`/`MouseEvent`/`ShadowRoot` replaced by
+wrapped constructors. Under YouTube's inline config (`force`,
+`preferPerformance`, `noPatch: true`) the noPatch branch is taken: `Pc()` and
+`Lb()` do not run; `Gb()` still runs.
+
+### Dynamic cross-check against NCT (probe, 2026-12-04)
+
+Probe page `C:\dev\sd-inventory\probe.html` (sets YouTube's ShadyDOM config,
+loads the bundle, then enumerates own `__shady_native_*` properties per
+interface prototype), run under the snapshot build `7845e08` via
+`probe-run2.ps1`, served from `127.0.0.1:8940`. Outputs:
+`probe2-dom.json`, `probe2-diag.json`.
+
+- The bundle died at `Gb()` with the recorded failure, verbatim from the
+  diagnostics: `TypeError: window.__shady_native_addEventListener is not a
+  function. (In 'window.__shady_native_addEventListener(a,function(b){...},!0)',
+  'window.__shady_native_addEventListener' is undefined)`.
+- Saves that **landed** as own properties: Node.prototype 8 (exactly the
+  step-3 accessor list, in `bb()` order), Element.prototype 8 (steps 6–7),
+  DocumentFragment.prototype 4 (step 13), Document.prototype 4 (step 15).
+- Saves that **did not land**: EventTarget 0/3, Window 0/3, Node methods 0/6,
+  Element methods 0/12 (steps 9–10), HTMLElement 0/7, HTMLTemplateElement 0/1,
+  DocumentFragment 0/5 (step 14), Document 0/10 (steps 16–18). Every landed
+  save is an accessor NCT carries as a real own accessor property on the
+  prototype; every missing save is a member NCT serves without an own
+  descriptor on the prototype object, so `E()`'s descriptor read returned
+  nothing and the save was silently skipped.
+- After the failed install: `typeof window.__shady_native_addEventListener`,
+  `__shady_native_removeEventListener`, `__shady_native_dispatchEvent` all
+  `"undefined"`; `document.__shady_native_activeElement`,
+  `__shady_native_elementsFromPoint`, `__shady_native_importNode` all
+  `"undefined"`; `document._activeElement` **was** installed (that install step
+  ran, after `Pc("__shady_")`).
+
+### Direct answers
+
+1. **Does the installer save anything beyond addEventListener/removeEventListener
+   on EventTarget?** Yes — exactly one more: **dispatchEvent**. The EventTarget
+   save list is `[dispatchEvent, addEventListener, removeEventListener]` and
+   nothing else. (The same three-name list is also saved on `Window.prototype`,
+   conditionally, and in the no-EventTarget fallback on `Node.prototype` and
+   `XMLHttpRequest.prototype`.)
+2. **The full ordered list of native saves before the Gb() read-back** is
+   Table 1's 18 steps / 71 (interface, member) attempts, executed by `bb()` at
+   the head of the install sequence, followed by the `__shady_` patch copies
+   (not saves), the `document._activeElement` definition, and the
+   `Window.prototype` `__shady_` copies; `Gb()` then performs the first
+   read-backs through window: `window.__shady_native_addEventListener("focus",
+   …, true)` and `window.__shady_native_addEventListener("blur", …, true)`,
+   in that order.
+
+---
+
+## A0 SPIKE REPORT — constrained JSC realm construction (Agenda A, stage 0)
+
+Date: 2026-12-04. Bounded experiment, no production code changed.
+Harness: `C:\dev\a0-spike\` (standalone C# console, net10.0/x64, own
+P/Invoke surface with signatures copied from DomBindings.cs /
+JavaScriptCoreEngine.cs; all JSC calls on one thread, one context
+group per realm, mirroring production's creation discipline in
+JavaScriptCoreEngine.cs:383). Binary under test: the production
+custom build, copied from
+`src\Nct.Browser.Core\JavaScript\native\win-x64\` into the harness
+output and hash-verified there:
+JavaScriptCore.dll SHA-256
+55FE02DF8BF69782B795FD80C23B105859025FCEBD650D9FD31B76A57584CF41.
+All results below are against that binary only.
+
+Question: can the existing JSC C API construct a browser realm — a
+global object whose initial prototype infrastructure is the Window
+chain, interface prototypes carrying real own descriptors, and
+native wrappers that inherit interface prototypes while retaining
+private managed data and brand identity — WITHOUT modifying
+JavaScriptCore?
+
+### Probe results
+
+Baseline control (production's current form,
+JSGlobalContextCreateInGroup with a NULL global class):
+
+| Probe | Result | Evidence |
+|---|---|---|
+| P1 | measured | Object.getPrototypeOf(globalThis) === Object.prototype: true (native pointer compare and eval agree). There is no Window.prototype position in the chain at all today. |
+| P4 | measured | The C API installs no window/self: typeof window = undefined, typeof self = undefined, typeof globalThis = object. |
+
+Candidate A (JSGlobalContextCreateInGroup with a NON-NULL custom
+JSClassRef for the global object; prototype infrastructure
+populated natively):
+
+| Probe | Verdict | Evidence |
+|---|---|---|
+| P1 | PASS (by adoption) | With a custom global class, getPrototypeOf(globalThis) === Object.prototype is FALSE: the global's prototype is a distinct object (the global class's prototype object). Replacing it fails both ways — JSObjectSetPrototype(global, winProto) silently no-ops, and Object.setPrototypeOf(globalThis, ...) throws "TypeError: Cannot set prototype of immutable prototype object" (the tranche-4 measurement, reproduced). BUT the distinct object can be ADOPTED as Window.prototype: re-chaining it to an EventTarget.prototype object SUCCEEDED (JSObjectSetPrototype on it works), and it accepts own properties. The custom class's own surface also lands on the global (a static function returned 42, a static value getter returned its value). |
+| P2 | PASS | A host function installed as an own property of the EventTarget.prototype object resolves through the global (typeof globalThis.addEventListener = function; calling it through the global runs it). Object.getOwnPropertyDescriptor(globalThis, 'addEventListener') is undefined (correctly not an own property), while the descriptor is present on the prototype object itself — exactly the save-native-from-descriptor shape the ShadyDOM installer uses. A method on the adopted Window.prototype likewise resolves and runs through the global. |
+| P3 | FAIL as posed / PASS as P3b | P3 (direct assignment): a fresh context where winProto -> etProto -> Object.prototype was formed natively and JSObjectSetPrototype(global, winProto) attempted before any script ran — the verifying eval fails, because the set on the global no-ops (consistent with P1); getPrototypeOf(globalThis) is still the class prototype object, not Object.prototype and not winProto. P3b (adoption): a fresh context where the ADOPTED prototype (the global's own) was re-chained to etProto -> Object.prototype and populated, all in native code before the first evaluation — the single verifying eval confirms the full chain (getPrototypeOf(globalThis) === adopted Window.prototype -> EventTarget.prototype -> Object.prototype) and a method placed on the adopted prototype resolving through the global. Ancestor relationships CAN be formed before page exposure, under the adoption arrangement. |
+| P4 | PASS | After native installation of window/self as the global object itself: window === self === globalThis, window.window === window, top-level this === globalThis, and JSContextGetGlobalObject returns a stable pointer across calls. |
+| P5 | PASS (with a measured cost) | A native wrapper (JSObjectMake with a class carrying private GCHandle data and NO reliance on its static table for the tested method) had its [[Prototype]] set to an interface prototype object: prototype identity confirmed, JSObjectGetPrivate intact, and a host method living on the prototype then resolved and ran on the wrapper, reading its private data. COST, measured: after JSObjectSetPrototype the wrapper's class static functions no longer resolve through it (typeof w.a0StaticFn: function -> undefined), because the statics live on the class's own prototype object that the set replaced. The loss is per-wrapper, not class-wide: a fresh sibling instance of the same class still sees its statics. This is the same mechanism production's custom-element repair pass works around (see Q5). |
+| P6 | PASS | One managed callback installed on the prototype was reused with an inherited receiver both ways: wrapper.a0Describe() and NodeProto.a0Describe.call(wrapper) both returned the wrapper's private-data id. |
+| P7 | PASS | Prototype replacement round-trip (wrapper -> other prototype -> interface prototype): private data intact throughout, the prototype method still returns the private id afterwards. Finalization: after the wrapper was unprotected, its global stash removed, and GC pumped, its finalize callback fired EXACTLY ONCE and freed the GCHandle. (First-run note: the same sequence initially showed finalize count 0 while a native pointer to the wrapper was still held in a live managed stack frame — conservative retention. Restructured so creation/retirement happens inside a NoInlining helper with no escaping pointer, finalization is prompt and exact. Reported because it is a real property of API-object lifetime, not a harness quirk to hide.) |
+| P8 | PASS | 25 create/dispose cycles x 40 branded wrappers each (candidate-A contexts): created 1000, finalized 1000, process private memory flat across the loop (delta 0 MB), no crash, no use-after-dispose. Native handles and protected values retire correctly at realm teardown. |
+
+Candidate B (reuse/configure JSC-generated prototype objects):
+
+| Probe | Result | Evidence |
+|---|---|---|
+| P1 | no help | Giving the GLOBAL class a parentClass does not change the global's chain: getPrototypeOf(globalThis) is neither the base class's prototype, nor Object.prototype, nor a base instance. parentClass is not a lever for the global object. |
+| P5 | works, and is the better wrapper mechanism | For ordinary wrapper classes, parentClass chaining is real: an instance of a child class (parentClass = an EventTarget class) has as its prototype the CHILD class's own prototype object (its own property names are exactly the child class's statics), whose prototype is the PARENT class's prototype object. Statics from both classes resolve on the child instance (child static returned its value; parent static returned its value), a host method placed on the parent prototype is callable through the child instance, and a brand-checked host method on the parent prototype read the child wrapper's private data correctly (P5c PASS). No JSObjectSetPrototype is involved, so the P5 statics-loss cost does not arise: each interface's methods can live on its own class prototype, chained by parentClass. |
+| P5b | works | JSObjectMakeConstructor over a class yields a constructor whose .prototype IS the instance's [[Prototype]] (pointer-identical), and JSValueIsInstanceOfConstructor(child, ctor) is true natively — genuine instanceof is available for class-based wrappers without Symbol.hasInstance predicates. |
+
+### Brand validation (acceptance item)
+
+Demonstrated in the candidate-A context, with the native operation
+a host callback that requires NodeTag private data and otherwise
+throws via the realm's own TypeError constructor ("Illegal
+invocation", production's MakeNamedError route):
+
+- Object.create(Node.prototype).a0Describe() — correct prototype
+  chain, NO native brand -> "TypeError: Illegal invocation".
+- The same operation .call()'d on a genuine native wrapper of a
+  DIFFERENT class (wrong brand tag in its private data) ->
+  "TypeError: Illegal invocation".
+- The same call on a genuine Node-branded wrapper -> succeeds,
+  returns the wrapper's private id.
+
+Brand is a private-data check at the native operation, independent
+of the receiver's prototype chain. PASS.
+
+### Q5 — how custom-element upgrade retains constructor identity and prototype methods today (from source, DomBindings.cs)
+
+Mechanism, in order:
+
+1. Registry: customElements.define stores a
+   CustomElementDefinition record (name, ctor, observedAttributes,
+   isClass) in customElementRegistry (DomBindings.cs:1067, :9720).
+   isClass is decided by IsClassConstructor (:9771) — 
+   Function.prototype.toString on the constructor starts with
+   "class ".
+2. One wrapper class for everything: MakeWrapper (:4427) creates
+   every element wrapper with the single elementClass via
+   JSObjectMake(context, elementClass, GCHandle to a Target
+   {Bindings, Node}), cached per node id and JSValueProtect'ed.
+   The wrapper deliberately keeps the prototype JavaScriptCore gave
+   it — the comment at :4436-4445 records the measurement that
+   JSObjectSetPrototype on a class object drops the class's static
+   function table (document.createElement / addEventListener read
+   as undefined afterwards). The A0 P5 result refines this: the
+   loss is per-wrapper (the replaced class-prototype leaves that
+   wrapper's chain), not class-wide.
+3. Constructor identity via a pending-node bridge: the HTMLElement
+   global is a JS function (MakeInterface, :8611) that forwards to
+   the host __nctConstructHTMLElement; during upgrade,
+   UpgradeElement (:9811) pushes the node on pendingUpgradeStack
+   and calls the user constructor — for a class, via
+   JSObjectCallAsConstructor, so the derived constructor's
+   `super()` reaches ConstructHTMLElementFromHost (:9793), which
+   pops the pending node and returns its EXISTING wrapper as
+   `this`. servedUpgradeStack verifies the class actually consumed
+   the pending node; if it did not, the upgrade is rejected with an
+   error and the element stays uncustomized. Plain-function
+   constructors are instead called with the wrapper as this.
+4. Prototype methods via adoption + repair: after construction,
+   UpgradeElement reads Ctor.prototype and applies it to the
+   wrapper through a JS helper, setPrototypeHelper =
+   Object.setPrototypeOf (:9557, applied :9865). Because that swap
+   drops the element class's static-function-backed properties,
+   repairStaticsHelper (:9558) then copies onto the wrapper any
+   property present on a pristine template wrapper
+   (elementStaticsTemplate, a div wrapper made at install, :9556)
+   that the upgraded wrapper now lacks. Lifecycle callbacks are
+   afterwards found by ordinary property lookup on the wrapper
+   (CallLifecycleMethod), resolving through the adopted user
+   prototype.
+
+Limits of the current mechanism:
+
+- instanceof for interfaces is NOT structural: wrappers never
+  inherit the native interface prototypes, so MakeInterface
+  installs Symbol.hasInstance predicates (InstallHasInstance,
+  :9514) that answer from host-side node state. The prototype a
+  customized element ends up with is the USER class's prototype,
+  whose chain is the user's extends chain — not NCT's interface
+  chain.
+- The repair pass copies only what a `for...in` over the template
+  wrapper reaches (enumerable, own and inherited) and only names
+  missing on the upgraded wrapper; anything non-enumerable the
+  swap dropped is not restored.
+- Constructor identity is host-side bookkeeping (the registry's
+  stored ctor + the customizedElements map), not a property of the
+  wrapper's native class — there is one element class for all
+  elements, customized or not.
+- A throwing constructor, or a class whose super() never reaches
+  the host bridge, leaves the element permanently uncustomized.
+- Elements inside template contents are inert: upgrade is deferred
+  until the node is stamped into a tree (MaybeUpgradeOnWrap, :4460,
+  with the InTemplateContent guard).
+
+### Explicit answers
+
+- Q1 (global prototype identity): Under production's current NULL
+  global class, Object.getPrototypeOf(globalThis) IS
+  Object.prototype — there is no Window.prototype in the chain.
+  Under candidate A (custom global class) it is a distinct object,
+  the global class's prototype. It cannot be REPLACED (both the C
+  API set and Object.setPrototypeOf fail; the immutability
+  tranche 4 measured is real), but it does not need to be: adopted
+  in place, populated with Window's members and re-chained, it IS
+  the authoritative Window.prototype in the correct position.
+- Q2 (descriptor visibility through the global): Yes. Own
+  descriptors placed on the adopted Window.prototype and on
+  EventTarget.prototype above it resolve through window;
+  getOwnPropertyDescriptor(window, name) is undefined while the
+  descriptor is retrievable from the prototype object that owns it.
+  This is precisely the pattern the ShadyDOM installer's native
+  saves require (its EventTarget save list — dispatchEvent,
+  addEventListener, removeEventListener — can live as real own
+  descriptors on a real EventTarget.prototype in the global's
+  chain, and read back through window once the corresponding
+  __shady_ copies are placed as own properties of the global).
+- Q3 (ancestor chains before exposure): Yes, under the adoption
+  arrangement — the whole Window -> EventTarget -> Object chain
+  was formed in native code before the first script evaluation in
+  a fresh context and verified by a single eval afterwards (P3b).
+  The direct-assignment variant cannot form it (P3).
+- Q10 (GC / realm disposal): Correct. 1000/1000 branded wrappers
+  finalized across 25 realm create/dispose cycles, memory flat, no
+  crashes; in-context collection also finalizes exactly once once
+  no reference (including a conservatively-retained stack pointer)
+  remains (P7, P8).
+
+### Bottom line
+
+Candidate A suffices for the global-object side, with one
+construction rule the spike established: the Window prototype is
+ADOPTED, not assigned — create the global with a custom class,
+take the prototype object the global arrives with, populate it as
+Window.prototype, and chain it to a real EventTarget.prototype
+carrying real own descriptors. Candidate B covers the wrapper
+side better than A's JSObjectSetPrototype route: a class
+hierarchy wired with parentClass gives every interface its own
+JSC-generated prototype object (statics = interface members,
+preserved), genuine inheritance, native instanceof via
+JSObjectMakeConstructor, and brand-checked private data throughout
+— with no per-instance prototype surgery and no repair pass.
+A and B compose (A for the realm, B for the interface classes),
+and neither requires modifying JavaScriptCore. Candidate C (a
+native realm-init extension) is therefore NOT needed and is not
+specified; it would only have entered if the global's prototype
+had been both immutable AND unusable in place, or if parentClass
+inheritance had failed to carry brand — both failure modes were
+tested for and did not occur.
+
+## SLOT ARCHITECTURE DESIGN - AGENDA B STAGE 0 (design only, 2026-12-04)
+
+Design only: no implementation, no product code changed for this
+section. Evidence base: browser main 4b22ff9 / engine 3921dd0,
+source inspection of the engine and bindings, and a journal probe
+run against the built engine assembly (scratch harness outside the
+worktree, C:\dev\b0-probe; method and full output summarised in
+section 2 below). The agreed design basis is not relitigated here:
+assignment is document-owned derived state implementing the DOM
+Standard's slot-assignment and flattening algorithms directly;
+assignment is observable independent of layout; the six traversals
+stay distinct; cascade lands in the B1/B2/B3 staging.
+
+### 0. Where the code stands today (evidence)
+
+- Rendering: BoxGeneration.EffectiveChildren
+  (engine BoxGeneration.cs:100-106) returns a host's SHADOW
+  children instead of its light children; a <slot> renders its own
+  children (fallback). There is no assignment anywhere: "No slot
+  assignment: a <slot> element renders [its fallback]; light
+  children without a slot produce no boxes" (comment, lines
+  100-104). The phase-5 fixture result stands: slottable light
+  children get no boxes at all (blocker 5, this ledger).
+- Cascade: Cascade.ComputeShadowSubtree (Cascade.cs:317) cascades
+  one shadow subtree with ancestor matching stopped at the root
+  and the topmost shadow elements inheriting from the host's
+  computed style (seeded). ":host, ::slotted and :host-context are
+  not implemented" (Cascade.cs:315-316). Selectors.cs has no
+  :host/::slotted matching; MatchesOrigin (Selectors.cs:348) is
+  the scoped-matching entry point.
+- Bindings surface: HTMLSlotElement exists (tranche 4) with
+  host-dispatched members (DomBindings.cs:6271-6330): `name`
+  reflects the attribute; assignedNodes/assignedElements return
+  empty arrays and assignedSlot returns null - the recorded honest
+  state, distribution absent. attachShadow reads ONLY `mode` from
+  the init dict (DomBindings.cs CallAttachShadow, ~9608-9628);
+  the init's slotAssignment option is not read anywhere. Shadow
+  mode (open/closed) is stored BINDINGS-side in a shadowModes
+  dictionary keyed by root id; the engine record for a root is
+  just the two side maps (below).
+- Engine store: BrowserDocument holds shadow roots in side maps
+  shadowByHost/hostByShadow and template contents in
+  templateByHost/hostByTemplate (BrowserDocument.cs). A shadow
+  root is an Element node named "#shadow-root" in the same store,
+  NEVER a child of its host; shadow children are ordinary tree
+  children OF THE ROOT NODE. Tranche 2's template contents follow
+  the identical discipline. Descendants() and IsConnected() walk
+  tree parentage only, so neither reaches shadow content.
+- Three incompatible hand-rolled "composed" walks already exist:
+  (a) EffectiveChildren (shadow children XOR light children, no
+  slots); (b) DomBindings.ForEachInComposedTree
+  (DomBindings.cs:9950-9962 - light descendants AND shadow
+  children, no slots; correct for custom-element upgrade sweeps,
+  wrong as a rendering tree); (c) event dispatch's path
+  (DispatchEventObject, DomBindings.cs:8259 - a plain node.Parent
+  chain: no shadow crossing, no slot hop, no retargeting;
+  state.Composed is parsed from init dicts but the path never
+  consults a shadow boundary).
+
+### 1. The assignment model in BrowserDocument
+
+FOLLOW the tranche-2 side-map precedent, with one deliberate
+divergence of kind: shadow roots and template contents are
+ATTACHED state (created by an explicit operation, stored as
+nodes); assignment is DERIVED state (a pure function of tree
+state that already exists). The design therefore stores no
+assignment nodes and mutates no parentage; it stores, per shadow
+root, a CACHE of the derived result plus its invalidation state.
+
+Per-root record, in a new side map on BrowserDocument:
+
+    assignmentByRoot: Dictionary<rootId, RootAssignment>
+
+    RootAssignment {
+        SlotAssignmentMode Mode;            // automatic | manual
+        bool Dirty;                          // inputs changed since compute
+        Dictionary<slotId, List<nodeId>> BySlot;      // last computed
+        Dictionary<nodeId, slotId> SlotOf;            // last computed (reverse)
+        Dictionary<slotId, List<nodeId>> Manual;      // assign() lists (manual mode)
+        HashSet<slotId> Signalled;           // slotchange batch, drained per microtask
+    }
+
+- Stored vs derived: the INPUTS are ordinary DOM state and are
+  not duplicated - the host's child list, each element child's
+  `slot` attribute, each text/comment child's lack of one, the
+  shadow tree's slot elements and their `name` attributes, and
+  (manual mode) the Manual lists, which are the one genuinely new
+  stored input because assign() has no DOM reflection. Everything
+  in BySlot/SlotOf is a cache of the standard's algorithms run
+  over those inputs: "assign slottables" / "find a slot" for the
+  forward direction, "find slottables" inverted for SlotOf.
+- One algorithm, no incremental maintenance: recompute is a full
+  per-root run of the standard's assignment algorithm over that
+  root's host children and slot elements - O(light children +
+  slots in tree). Incremental patching of BySlot per mutation
+  class was considered and rejected: it duplicates the algorithm
+  into a dozen mutation-shaped fragments that can drift from it
+  (the exact failure mode the "implement the standard's
+  algorithms directly" basis exists to prevent), and per-root
+  recompute is bounded by component size, not document size.
+- Access discipline: every consumer reads assignment through one
+  accessor, GetAssignment(root), which recomputes iff Dirty and
+  returns the cache. This is what makes assignment observable
+  independent of layout: a bindings query at any moment -
+  between layouts, before any layout - gets current state,
+  because the query itself drives the recompute. Box generation
+  never has a private, fresher copy.
+- slotchange diffing falls out of recompute: the recompute
+  compares each slot's new assigned list against the cached one
+  (sequence equality by node id); slots whose list changed are
+  added to Signalled. No separate change-tracking machinery.
+- Root metadata: attachShadow's slotAssignment init option must
+  reach the engine. AttachShadowRoot gains the mode as a
+  parameter and RootAssignment is created with it (default
+  automatic). The open/closed shadow mode stays bindings-side
+  (shadowModes): assignment is mode-blind by design (section 4),
+  and moving open/closed into the engine is not needed by any
+  consumer named here. The two "modes" are distinct init fields
+  and the design keeps them in distinct stores for that reason.
+- Manual mode accommodation (no redesign later): when
+  Mode == manual, the automatic pass is skipped and BySlot is
+  taken from Manual (validated by the same code path: a manual
+  entry naming a node that is not a child of the host, or naming
+  the same node for two slots, is resolved exactly as the
+  standard's "assign slottables" resolves it - the node belongs
+  to the slot it was last assigned to; non-slottable entries are
+  dropped). HTMLSlotElement.assign() is then a thin writer of
+  Manual + dirty-marking. B1 stores the mode and the Manual
+  field and suppresses automatic assignment in manual mode;
+  assign() itself may land in B1 or B2 without touching the
+  record shape.
+- Release: ReleaseDetached must drop a root's RootAssignment
+  with its maps (and see the hygiene finding in section 2).
+
+### 2. Q9 SETTLED EMPIRICALLY: the mutation journal and scope identification
+
+Question: does the current mutation journal carry enough
+information to identify every affected host/shadow root for each
+mutation class, WITHOUT a whole-document scan?
+
+The journal: BrowserDocument.Record (BrowserDocument.cs) appends
+a BrowserMutation(Kind, NodeId, OldParentId, OldIndex,
+NewParentId, NewIndex, Version, TreeVersion, Attribute, OldValue)
+and raises the Mutated event SYNCHRONOUSLY, post-change, for
+every materialised (post-import) mutation. Kinds observed:
+create, move (insert AND move are the one kind), detach, text,
+attribute, shadow, template, release. The list itself is read
+only by diagnostics (DebugInfo.cs:51, Cli/Program.cs:176); both
+live consumers ride the event - MutationObserver
+(DomBindings.cs:2145 subscription, OnDocumentMutated at 2236)
+and the custom-elements lifecycle handler (subscription at 9550,
+OnDocumentMutatedForCustomElements), and both already resolve
+scope exactly the way this design needs: entry ids -> GetById,
+parent chains walked (RegistrationMatches' ancestor loop;
+IsEffectivelyConnected). The journal is never trimmed; consumers
+track JournalBaseVersion offsets.
+
+Probe (engine assembly as built at 3921dd0; fixture: host with
+open root containing a container, a named slot with fallback
+text, a default slot; resolver restricted to the entry plus O(1)
+side-map lookups and O(depth) ancestor walks - no Descendants
+call anywhere):
+
+| Class | Journal evidence (probe) | Affected scope, resolved how |
+|---|---|---|
+| Light-child add | create (no parent) then move (NewParentId = host id) | host's root: NewParentId in shadowByHost keys, O(1) |
+| Light-child remove | detach (OldParentId = host id) | same, O(1) |
+| Light-child reorder | move (OldParentId = NewParentId = host id, indices differ) | same, O(1) |
+| Light child moved host A -> host B | one move, OldParentId = A, NewParentId = B | BOTH roots, both ids in the entry, O(1) |
+| Slottable `slot` attribute change | attribute (Attribute = "slot", node = light child; attribute entries carry NO parent id) | node's Parent at fire time -> host -> root, O(1)+O(1) |
+| Slot `name` attribute change | attribute (Attribute = "name", OldValue carried) | ancestor walk from the slot tops out at the shadow root (its tree parent is null), O(depth) |
+| Slot insert into shadow tree | create + attribute + move (NewParentId = an in-tree parent) | ancestor walk from NewParentId to the root, O(depth) |
+| Slot remove from shadow tree | detach (OldParentId = in-tree parent) | ancestor walk from OldParentId, O(depth) |
+| Fallback content change | move/detach/text with parent chain through the slot | same walk; marks the root flat-dirty (fallback feeds flattening) but assignment lists cannot change, so the recompute-diff signals no slotchange - one dirty bit suffices |
+| Text change on a light text child | text (node id only) | NO assignment scope: character data never changes assignment (identity and parentage unchanged). Correctly a no-op for the invalidator |
+| Shadow attach | shadow (NodeId = root id, NewParentId = host id) | names both directly; RootAssignment created here |
+| Host moved within the document | move (node = host) | the host's OWN root assignment is unchanged (its light children did not move); the host's own assignedSlot in an OUTER root is covered by resolving the new parent chain (the resolver checks node-is-host AND parent-chain scopes) |
+| Cross-document host/slottable move | IMPOSSIBLE at engine level: probe - Insert of a node owned by a second BrowserDocument throws ArgumentException "Node is not active in this document." Bindings adoptNode/importNode CLONE (tranche 2 record) | decomposes into detach (+release) in the source document and create/move in the target; each side sees ordinary classes; the clone's fresh ids get a fresh assignment. No cross-document journal requirement exists |
+| Detached-tree mutations | identical entries; probe: light-child add under a never-connected host resolves parent-is-host | assignment is defined for detached trees (the standard does not condition it on connectedness); dirty-marking applies unchanged |
+| Nested shadow trees | probe: slot name change in the INNER tree resolves to the INNER root (ancestor walk stops at the first root it tops out at) | correct scope: the outer root's flattening consumes the inner root's assignment through the inner host; each root carries its own dirty bit |
+| Remove + ReleaseDetached before any consumer runs | probe N: after the host's release, the earlier slot-detach entry's OldParentId (the root id) resolves to a node whose HostOf is now NULL (ReleaseDetached cleaned the maps); the entry can no longer be attributed | THE ONE FAILURE - and only for LAZY (journal-list) resolution. A synchronous Mutated subscriber resolves the same entry at fire time, before the release exists (probe N2 resolved candidate-is-root at fire time) |
+
+Corrections the probe makes to the mutation->scope table as a
+starting point, against our machinery: (1) insert and move are
+ONE journal kind ("move") - the table needs no separate insert
+row, and a "create" entry never carries scope (the following
+move does). (2) Attribute entries carry the attribute name and
+old value but NO parent id - scope for attribute classes is a
+parent/ancestor resolution at fire time, not an entry field.
+(3) Attach is an explicit "shadow" kind naming host and root -
+no inference needed. (4) There is no cross-document row: the
+operation does not exist in the store.
+
+VERDICT: YES, with one small extension. The event stream (the
+journal, delivered synchronously) identifies every affected
+root for every class in the table without a whole-document
+scan, using only O(1) side-map lookups and O(depth) ancestor
+walks - the techniques both existing Mutated consumers already
+use. Two design consequences are mandatory, not optional:
+
+1. The assignment invalidator is a SYNCHRONOUS Mutated
+   subscriber inside BrowserDocument's owner (the engine-side
+   assignment service), resolving scope and dirty-marking at
+   fire time - never a journal-list poller, never a layout-time
+   rediscovery. This matches the established consumer pattern
+   exactly.
+2. SMALLEST JOURNAL EXTENSION (for the one failure): stamp
+   each materialised BrowserMutation with the scope resolved at
+   record time - one optional field, ScopeHostId (the host id of
+   the enclosing shadow scope, or null). Record runs
+   synchronously post-change, so the stamp is exact even across
+   a later release; cost is one ancestor walk per materialised
+   mutation and zero during import (entries are not materialised
+   then). This makes the journal list self-sufficient for lazy
+   consumers (layout-compare tooling, debug surfaces, any future
+   async invalidator) and closes the post-release attribution
+   gap. No other journal change is needed: kinds, ids, indices,
+   attribute name and old value already suffice for every class.
+
+Adjacent hygiene finding from probe N (recorded, B1-adjacent,
+not slot-specific): ReleaseDetached of a host cleans the shadow
+MAP entries but leaves the shadow root NODE and its subtree in
+the tree store - after release, GetById(root) still returns a
+live wrapper whose HostOf is null. Releasing a host should
+release its shadow root's store subtree with it; B1 includes
+this fix because the assignment record's lifetime hangs off the
+same maps.
+
+### 3. The traversal service
+
+VERDICT: the decision is CONFIRMED - flattened ancestry is
+exposed through an engine-owned traversal service, not by
+extending EffectiveChildren. Evidence:
+
+- EffectiveChildren is an unexported local enumeration inside
+  BoxGeneration.Generate with exactly TWO call sites, both
+  box-generation-internal (BoxGeneration.cs:142, the
+  block-in-inline classification probe; :308, the child walk).
+  It is not callable by the cascade (which runs before box
+  generation and needs flattened PARENTAGE for inheritance, not
+  one node's children), by the bindings (a different assembly;
+  assignedSlot is a parent-direction query no child enumeration
+  can answer), by event dispatch, or by the committed-state
+  publication (which needs the whole assignment snapshot, not
+  per-node children).
+- Extending it would fix exactly one of six traversals and
+  leave the other five hand-rolled - and the codebase already
+  shows that failure mode: three incompatible composed walks
+  exist today (section 0), each correct for its one consumer and
+  wrong for the others.
+- The honest counter-consideration: box generation is the only
+  RENDERING consumer today, and teaching EffectiveChildren slot
+  substitution alone would render distributed components
+  sooner. Rejected on the staging itself: B1's observability
+  (assignedNodes/assignedSlot) is not a child enumeration at
+  all, and B2's inheritance needs flattened parentage before B3
+  renders anything. The service is the smaller total change
+  across B1-B3. EffectiveChildren is not deleted by fiat: in B3
+  it becomes a thin internal caller of the service's box-child
+  operation and is retired when its two call sites move.
+
+The service: a dedicated type in the engine
+(Nct.Layout.Browser, beside BrowserDocument - working name
+ComposedTree), stateless over a BrowserDocument plus its
+assignment records. Six explicit operations, one per traversal,
+never conflated:
+
+| # | Operation | Definition | Consumers |
+|---|---|---|---|
+| 1 | DOM parentage | node.Parent / node.Children (existing) | everything's substrate; MutationObserver matching; lifecycle |
+| 2 | Shadow-tree | ShadowRootOf / HostOf / root.Children (existing) | scoped cascade walk; shadow queries |
+| 3 | Assignment | AssignedNodes(slot, flatten), AssignedElements(slot, flatten), AssignedSlotOf(node), SlotsOf(root) | bindings (assignedNodes/assignedElements/assignedSlot); cascade ::slotted (B2); capture identity |
+| 4 | Flattened tree | FlattenedChildren(node), FlattenedParent(node), FlattenedDescendants(scope) | cascade inheritance (B2); box generation (B3, as op 5); focus/sequential navigation (later) |
+| 5 | Generated-box ancestry | BoxChildren(node) = FlattenedChildren filtered by box generation's existing rules (display:none, template inertness, control classification stay box generation's) | BoxGeneration's two call sites (B3) |
+| 6 | Event propagation path | ComposedPath(target): the shadow-including ancestor chain with each node's root marked, plus Retarget(target, listenerRoot) | event dispatch (adopts when the DOM-events work reaches it; the service lands in B1 so no redesign is owed then); hit-test-to-event hand-off |
+
+FlattenedChildren semantics, per the standard's flattening:
+for a host - the flattened children of its shadow root; for a
+shadow root - its children with each slot child replaced by
+that slot's flattened slotables; for a slot - its flattened
+slotables (assigned nodes, or its own flattened children when
+unassigned); for any other node - its light children, with the
+recursion applied as the walk descends. FlattenedParent is the
+inverse: a slottable's flattened parent is its assigned slot; a
+fallback child's is the slot; a top-level shadow child's is the
+host; an UNASSIGNED light child's flattened parent is null (it
+is not in the flattened tree at all) - the fact B2's inheritance
+and B3's box generation both key on.
+
+CommittedState: flattened data enters at the existing
+publication point (BrowserPageView.cs:4271, the
+new PageContext.CommittedState(...) construction) as a new
+positional member, Flattened, beside Effects:
+
+    public sealed record CommittedState(
+        LayoutResult Layout,
+        IReadOnlyDictionary<string, ComputedStyle> Styles,
+        ... Transforms, Background, LegendGaps,
+        FragmentBandIndex? FragmentIndex,
+        CssVisualEffects.Plan? Effects,
+        CommittedFlattened? Flattened);
+
+CommittedFlattened is built from the same locals the layout
+consumed - for each shadow root: the slot->assigned-node-id
+lists, the slottable->slot reverse map, and the flattened child
+lists box generation actually walked. It stores node-id strings
+and structure only - NOT a DOM copy (no nodes, no attributes, no
+styles; those stay in Layout/Styles, keyed by the same ids).
+Built whenever the document has shadow roots, null otherwise -
+mirroring committedEffects' UsesEffects gate, and NOT gated on
+fragment count: per the section-121 precedent, distribution
+availability must never depend on an acceleration structure, so
+gate-free snapshot paints and the layout-compare capture read
+the committed generation's distribution, never a live-document
+assignment that may already have moved on.
+
+### 4. Algorithm behaviours in our structures
+
+Each behaviour is the DOM Standard's, cited by algorithm name
+("assign a slot", "assign slottables", "find a slot", "find
+slottables", "find flattened slotables", "signal a slot
+change"; CSS Scoping Module Level 1 for section 5/B2 items).
+
+- Fallback content: a slot's flattened slotables are its
+  assigned nodes if any, else the slot's own flattened children
+  ("find flattened slotables"). In our store fallback children
+  are ordinary tree children of the slot node - no special
+  storage. Fallback changes dirty the root's flattening but
+  cannot change assignment (probe class, section 2).
+- Nested slots / reprojection: a slot element can itself be a
+  slottable (a light child of an outer host, or assigned onward
+  from an inner tree). Flattening recurses: an assigned node
+  that is a slot is replaced by ITS flattened slotables. Our
+  per-root records compose by recursion in the traversal
+  service; no merged cross-root structure is stored. (WPT:
+  untriaged/shadow-trees/reprojection/reprojection-001.html.)
+- Text-node slottables: assignment iterates ALL child nodes of
+  the host. An element child's name is its `slot` attribute;
+  a non-element child (text, comment) has no slot attribute and
+  matches only the default (unnamed) slot. Our store's Text and
+  Comment kinds flow through the same child lists, so the
+  literal algorithm costs nothing extra. Whether comment nodes
+  surface in assignedNodes({flatten}) exactly as text nodes do
+  is pinned by a Checks fixture measured against Chrome in B1
+  (the layout-compare discipline: Chrome's behaviour is the
+  contract where a reading is contestable). Whitespace-only text
+  children ARE assigned (they are nodes); their rendering is
+  box generation's existing whitespace business, not
+  assignment's.
+- Duplicate names: "find a slot" returns the FIRST slot with
+  the name in the shadow tree's tree order; later duplicates
+  receive nothing and render their fallback. No error, no
+  merging.
+- Closed roots: assignment, flattening and rendering are
+  identical to open roots - the engine service is mode-blind,
+  and rendering already never consults the mode (the closed
+  root's content renders today; only the bindings' shadowRoot
+  getter withholds it). assignedNodes on a slot inside a closed
+  root is reachable only from inside that tree, which is the
+  platform's own rule, not a special case here.
+- Slots outside shadow trees: a <slot> whose root is not a
+  shadow root has no assigned nodes and renders as an ordinary
+  element (its light children). Assignment queries key off the
+  root the slot belongs to; a document-tree slot resolves to no
+  root and answers empty. (WPT: slots-outside-shadow-dom.html.)
+  The bindings' IsSlotElement check (name reflection) is
+  unaffected.
+- A slot element that is a light child of a host with NO slot
+  of its name in the host's shadow tree: unassigned; it is not
+  in the flattened tree; FlattenedParent is null.
+- Manual assignment (slotAssignment: "manual"): automatic
+  assignment does not run; assign() lists (section 1) are the
+  assignment. assign() on an automatic-mode root throws per the
+  standard (NotSupportedError in the current spec text - pinned
+  by fixture in the tranche that builds assign()).
+- slotchange: when a recompute changes a slot's assigned list,
+  "signal a slot change" for that slot. Delivery design: the
+  engine service collects Signalled slots per root; the
+  bindings drain them on the EXISTING native microtask path -
+  the same EnqueueNativeMicrotask mechanism MutationObserver
+  delivery uses (QueueMutationDelivery, DomBindings.cs:2305) -
+  one queued microtask per batch, each signalled slot receiving
+  exactly one slotchange event (bubbles: true, no capture-phase
+  peculiarities), slots deduplicated across the batch and
+  dispatched in shadow-including tree order. Relative order
+  against MutationObserver delivery for the same mutation batch
+  follows microtask queue order (the signalling happens inside
+  the mutation's synchronous invalidator pass; MO records queue
+  their delivery in the same pass) and is PINNED by a B1 Checks
+  fixture measured against Chrome rather than asserted from
+  spec text. A slot removed from its tree before the microtask
+  runs still receives its event if it was signalled while in
+  the tree (it remains a live wrapper; if its branch was
+  released, the wrapper is gone and the signal is dropped with
+  it - recorded as the honest consequence of ReleaseDetached
+  semantics).
+
+### 5. The tranches
+
+B1 - assignment + rendering-tree relationships (engine +
+bindings; NO rendering change, NO cascade change).
+Engine: RootAssignment records + the standard's assignment
+algorithms; the synchronous Mutated invalidator (section 2);
+ScopeHostId journal stamp; ReleaseDetached shadow-subtree
+hygiene; the ComposedTree service (operations 1-4 + 6's path
+builder); attachShadow slotAssignment reaching the engine.
+Bindings: assignedNodes/assignedElements honour {flatten};
+assignedSlot answers from SlotOf; slotchange delivery per
+section 4; the tranche-4 honest-empty comments replaced.
+Checks (new section after 133): the section-2 mutation-class
+matrix as fixtures (each class: mutate, assert assignedNodes/
+assignedElements/assignedSlot WITHOUT any layout call in
+between - observability independent of layout is itself under
+test); fallback/nested/duplicate/closed/detached cases from
+section 4; slotchange exactly-once per batch, batching across
+several mutations in one task, ordering vs MutationObserver
+(Chrome-measured); manual mode: automatic assignment
+suppressed, record stored. WPT anchors: shadow-dom/slots.html,
+Slottable-mixin.html, HTMLSlotElement-interface.html,
+slotchange.html, slotchange-event.html,
+assign-slottables-after-removing-shadow-tree-from-document.html.
+Gates: both regimes + ParityChecks, counts accounted.
+
+B2 - inheritance + scoped cascade. Slotted nodes inherit
+through their flattened parent (the slot), per CSS Scoping's
+flattened-tree inheritance; :host and :host(...) match the host
+from inside the scope; ::slotted(...) matches assigned nodes
+from the shadow scope's sheets with the standard's specificity
+and encapsulation ordering (document rules still style
+slottables as light DOM - they never stopped applying; shadow
+rules reach them ONLY through ::slotted); the scoped cascade's
+walk (Cascade.ComputeShadowSubtree + MatchesOrigin) consumes
+the service's assignment/flattened operations instead of its
+own Descendants-only walk where the two differ.
+Checks: computed-style fixtures for inherit-through-slot,
+:host variants, ::slotted matching + ordering against document
+rules, reassignment restyle. WPT anchors: shadow-dom/
+untriaged/styles/*, shadow-style-invalidation-vw-units.html,
+slot-reassignment-with-pending-style-change.html.
+CORPUS GAP, recorded plainly: the Tier 3 WPT extraction on the
+rig (C:\Users\jprat\Documents\NCT-Browser-WPT-Files\
+tier-3-real-browser) contains NO css/css-scoping directory -
+its css tree is css-animations, css-font-loading, css-fonts,
+css-transforms, css-transitions only. The shadow-dom corpus
+(441 files) carries the slot behaviour above; :host/::slotted
+reftest coverage must be extracted in a later wave or carried
+by Checks fixtures alone. B2 does not block on the extraction;
+it records which of its claims rest on fixtures only.
+
+B3 - rendering integration. BoxGeneration's two
+EffectiveChildren call sites move to the service's BoxChildren;
+transforms, effects, clipping and overflow resolve over
+flattened ancestry (a slotted node's containing/transform
+context is its flattened position); hit testing keeps consuming
+fragments by SourceNodeId (BrowserPageView.cs:4588) and gains
+correct targets for slotted content, with ShadowNodesFor
+attribution (BrowserPageView.cs:5012) unchanged in kind;
+CommittedState.Flattened is published per section 3 and the
+band index + snapshot painter consume committed distribution.
+THE PAINTING-EQUIVALENCE MATRIX (the section-121 matrix
+extended): gated paint / snapshot paint / indexed paint x
+distribution states (named+default assignment live, fallback
+shown, reassignment after mutation, nested slots, distribution
+present below the fragment-index threshold, index disabled) -
+bit-identical bitmaps asserted per cell, presence assertions
+split per regime as section 121's correction taught.
+WPT anchors: slot-fallback-content-001..009 (reftests),
+invalidate-sibling-different-slots.html,
+layout-slot-no-longer-assigned.html,
+layout-slot-no-longer-fallback.html,
+slot-display-contents-display-toggle.html,
+declarative/declarative-shadow-dom-slot-assignment.html
+(parser-created distribution).
+Gates: both regimes + ParityChecks + the layout-compare
+shadow fixture re-measured (blocker 5's fixture: the two
+slottable light children must box, host-open height closes).
+
+### 6. Interaction with the forced-ShadyDOM path
+
+No detection, no special-casing: nothing in this design
+branches on the presence, absence or configuration of any
+polyfill, and no slot code path may consult a ShadyDOM global.
+That is a correctness requirement, not hygiene: the same build
+must serve pages that force ShadyDOM (YouTube's inline config:
+force + noPatch + preferPerformance, tranche 2 record), pages
+that use native shadow DOM, and pages that mix both across
+components.
+
+What the polyfill's emulation exercises, and what this design
+must keep correct under it:
+
+- Ordinary DOM mutation at high frequency: the polyfill's
+  distribution is MutationObserver-driven and rewrites light
+  DOM (it physically moves slottables and maintains its own
+  assignment view). Every such operation is an ordinary
+  mutation class from section 2's table; our assignment -
+  derived state recomputed from the CURRENT tree - answers for
+  the tree as it actually is after each polyfill rewrite. The
+  polyfill layers its own semantics on top at the JS surface,
+  exactly as it does over a native browser (where native
+  slotchange also fires under it); our obligation is that the
+  underlying operations stay spec-correct, not that the two
+  views agree.
+- MutationObserver fidelity: registration matching, subtree
+  semantics and oldValue delivery are the polyfill's sensory
+  system. They ride the same journal event this design's
+  invalidator uses; B1 must not change MO-visible behaviour of
+  any mutation class (the journal extension adds a field
+  script cannot see).
+- assignedNodes/assignedSlot honesty under patching: the
+  polyfill patches interface prototypes (the tranche-4 realm
+  problem is the current blocker there, Agenda A's ground, not
+  this design's). B1's bindings members are host-dispatched
+  like today's; if the polyfill wraps them, it wraps real
+  answers. Nothing in B1-B3 may cache assignment state in the
+  bindings where a patch could desynchronise it - assignment
+  state lives in the engine, per section 1.
+- slotchange coexistence: a native slotchange firing under the
+  polyfill is what a real browser does; suppressing or
+  duplicating it to "help" the emulation would be the
+  special-casing this section forbids.
+
+### 7. What this design does not decide
+
+- Event retargeting rules and composed-path truncation in
+  dispatch (operation 6 is provided; the dispatch consumer's
+  semantics belong to the DOM-events work, Agenda A's realm
+  ground included).
+- Focus/sequential navigation over the flattened tree
+  (FlattenedChildren is the substrate; the focus corpus in the
+  shadow-dom WPT files is large and unscoped here).
+- Declarative shadow DOM parsing (the parser path that creates
+  roots and assignments from markup) - B3's WPT anchor uses it
+  as a fixture source; building it is its own item if the
+  parser does not already produce attachable roots.
+- The browsing-context interaction (slots in iframe documents):
+  assignment is per-BrowserDocument by construction, so frames
+  inherit the design unchanged once child documents exist as
+  real documents - no slot-specific frame work is created here.
