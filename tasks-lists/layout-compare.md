@@ -167,3 +167,474 @@ makes the following rule's selector invalid here while Chrome
 recovers it (that rule is .message.notice, unrelated to the
 headers). The advisor's queue after this: the Tom's fwcdn module
 wait, then the live-only location failures.
+---
+
+## 2026-12-04 — audit of the headless compare tooling + fix pass (YouTube parity programme, step 1)
+
+Worktree `C:\dev\nct-parity` at browser `3fbf0e8` / engine
+`70b61f4`, uncommitted. Controlled fixtures live in the worktree
+scratch (`scratch-audit\fixtures\`, served on 127.0.0.1:8931);
+baseline raw outputs in `scratch-audit\baseline\`.
+
+### What the tooling did before this pass (audited from source + runs)
+
+- `--layout` (NCT dump): navigated, relayouted once at the
+  requested size, dumped. NO settle of any kind after
+  `NavigateAsync` returned — the pipeline runs scripts through
+  load dispatch, but post-load task work (timers, fetch
+  continuations, rAF), late images and late fonts were never
+  pumped in headless mode.
+- `--chrome-layout`: Chrome for Testing over CDP — Page.navigate,
+  loadEventFired (90 s), readyState poll, FIXED 500 ms, then the
+  ALE page-bridge capture script (`LayoutCapture.js`, a verbatim
+  extraction): `getBoundingClientRect()` + scroll offset.
+- `--layout-compare`: matched by `stableId` (`id:<id>` else
+  `path:<css path>`, 8-ancestor cap), compared rects directly,
+  tolerance 1 px.
+- Geometry categories were MIXED: Chrome's rect is the
+  TRANSFORMED client bound; NCT's rect was the union of fragment
+  BorderBoxes (UNTRANSFORMED layout box). Any transformed element
+  compared unlike against unlike.
+- Both sides capped at 2,000 elements with ASYMMETRIC truncation
+  semantics (Chrome counted zero-area nodes; NCT counted
+  positive-area boxes).
+- The comparator's parser substituted 0 for any missing or
+  non-numeric rect component and silently skipped records
+  without a string stableId. The final outcome IGNORED viewport
+  mismatch and both truncation flags: a 2,500-element page
+  "passed" (exit 0) on a silent 2,000-element prefix.
+- Viewport discipline was nominal: dumps recorded the REQUESTED
+  size; Chrome's classic scrollbar made its effective layout
+  width 15 px narrower on overflowing pages while
+  `viewportMatch` reported true (baseline `long.html`: every one
+  of 203 compared boxes off by exactly dw=+15).
+- NCT capture read `view.Document` and `view.Layout` as separate
+  properties — under the owner architecture the document can
+  mutate between (and during) the two reads; nothing detected a
+  torn capture.
+- No user-agent control: NCT presents `NctBrowser/0.1`; Chrome
+  presents its own UA. Servers that vary by UA (YouTube) serve
+  the two engines different page states and the tool reported
+  the difference as an ordinary mismatch.
+- Exit codes: unclean compare = 1; ANY failure (navigation
+  refused included) = 1 via the top-level catch, with no dumps
+  and no compare file. A refused connection and a genuine
+  mismatch were indistinguishable.
+
+Baseline evidence (old tooling, Release build): static 7/7 pass;
+script-heavy 5 vs 8 elements (post-load boxes missing on the NCT
+side); fonts-slow beyond tolerance (fallback metrics captured);
+images: the 3 s-delayed image absent from the NCT dump;
+long: constant +15 width error; many: silent-prefix pass;
+transforms: exactly the 5 transformed elements beyond tolerance;
+mutation: NCT 2 elements vs Chrome 42; youtube.com (1280×800):
+compared=1 — NCT captured the pre-app skeleton (205 elements),
+Chrome the app shell (103) — different served states reported
+as "1 beyond tolerance, 306 missing".
+
+### Advisor findings (2026-12-04 consultation) — disposition
+
+1. GEOMETRY SEMANTICS — CONFIRMED in source (Chrome gBCR vs NCT
+   BorderBox union). FIXED: every element in both dumps now
+   carries two labelled categories — `layoutRect` (layout border
+   box) and `rect` (transformed client bounds) — and the
+   comparator only ever compares like with like (see contract
+   below). DOMSnapshot evaluated as an additional source:
+   REFUTED for geometry — on the controlled transforms fixture,
+   Chrome 158's DOMSnapshot `bounds` equalled gBCR exactly on
+   every case (it IS the transformed client bound) and carries
+   no untransformed layout geometry; its tree is the composed
+   (flattened) tree, a different identity space than either
+   engine's light DOM. Not adopted in this revision; the hybrid
+   CDP design (DOMSnapshot for structure/shadow/styles, CDP
+   frame/target info for browsing-context identity, JS capture
+   for client rects, NCT internal capture for fragments) is the
+   recorded phase-2 direction.
+2. COHERENT NCT CAPTURE — CONFIRMED (separate Document/Layout
+   reads). FIXED: capture now takes ONE committed bundle —
+   `BrowserPageView.LayoutCaptureSnapshot` returns the document,
+   the `PageContext.CommittedState` (layout, styles, composed
+   transforms, …) and the document version that layout was
+   computed from, from a single context read; the dump walk
+   verifies the version before and after and throws
+   `IncoherentCaptureException` on any change; the headless
+   driver retries relayout+capture up to 3 times, then the run
+   is incomplete. Never a torn dump presented as sound.
+3. SETTLE — CONFIRMED (load event + readyState + fixed 500 ms on
+   the Chrome side; nothing on the NCT side). FIXED with the
+   three-mode contract `--settle load|stable|marker` (below).
+   A settle timeout yields verdict INCOMPLETE (exit 2), never a
+   parity verdict.
+4. MATCHING — CONFIRMED (id/path identity, 8-level cap,
+   duplicates joined by document order unverified). FIXED to
+   staged correspondence: strong (unique both sides + tag
+   agreement), order (duplicates paired in document order, tag
+   AND parent must agree), ambiguous (reported, neither compared
+   nor counted missing), missing. Parent disagreement on a
+   strong match is flagged on the row, not silently absorbed.
+   Identity is now tree-scope-aware in design: both captures are
+   the top document's LIGHT DOM (shadow trees are not entered by
+   either side — verified: the engine never parents shadow roots
+   into the light tree, matching `querySelectorAll('*')` scope),
+   and dumps carry `treeScope: "light-dom"`. FRAME SCOPE is part
+   of the identity design going forward (user decision
+   2026-12-04: iframes/embedded content are in scope for the
+   programme): dumps record embedding elements in `frames[]`
+   with `internalsCaptured: false`, and every report states its
+   coverage explicitly. Full frame-internal capture (frame
+   document identity, frame-local coordinates + top-level
+   mapping) is phase 2 of the programme, not this step.
+   No geometry is used as a matching criterion; no IDs are
+   injected into any document.
+5. FALSE-SUCCESS RISKS — CONFIRMED (zero substitution, silent
+   skips, outcome ignoring viewport/truncation). FIXED: strict
+   parsing (a malformed record is counted and listed, never
+   zero-filled); distinct verdict classes with distinct exit
+   codes (contract below); a tool failure during a requested
+   comparison writes a failure report (verdict incomplete) and
+   exits 2.
+6. THE 2,000-ELEMENT CAP — CONFIRMED both sides, asymmetric
+   semantics. FIXED: cap removed (`--layout-max-elements <n>`,
+   0 = unlimited default); Chrome's `truncated` now means a
+   positive-area element was actually omitted; NCT stableId
+   computation is a single pass with precomputed sibling totals
+   (was: re-enumeration of same-tag siblings per element —
+   quadratic on wide trees).
+7. METRICS — ADOPTED: intersection + 1 px tolerance kept;
+   added matched/strong/order/ambiguous/missing counts,
+   per-category (layout/client) compared/intersecting/disjoint/
+   within/beyond, absolute edge-error median/p95/max, IoU (mean
+   + count below 0.5), first divergent ancestor + top divergent
+   subtree clusters, viewport-visible vs offscreen split.
+8. ACCEPTANCE SUITE — RUN (results below).
+
+### The tooling contract after this pass
+
+- GEOMETRY: two categories per element, both sides.
+  `layoutRect`: NCT = union of the element's fragment border
+  boxes; Chrome = offsetParent-chain reconstruction in the
+  capture script (offsetLeft/Top accumulated with
+  clientLeft/Top border correction; omitted — never faked —
+  when the chain does not resolve to the document root, e.g.
+  SVG subtrees, fixed-position subtrees). `rect` (client
+  bounds): Chrome = getBoundingClientRect + scroll; NCT =
+  fragment border boxes mapped through the COMMITTED composed
+  transform map (the same map painting and hit-testing use) and
+  unioned. The verdict is taken from the layout category when
+  at least half the matched pairs carry it on both sides, else
+  the client category; the report names the primary category
+  and always reports both.
+- SETTLE (`--settle`, `--settle-timeout` seconds, default 30,
+  `--settle-marker`): `load` = load milestone + quiescence
+  (Chrome: load event + readyState complete + zero in-flight
+  network requests sustained 500 ms; NCT: script-task pumping
+  until the queue is idle and the document version is stable
+  500 ms). `stable` = milestone + geometry stability (Chrome:
+  in-page hash of element count + all client rects unchanged
+  600 ms; NCT: layout fragment hash stable across probes after
+  300 ms quiet). `marker` = a completion marker observed
+  (`js:<expr>` or `css:<selector>`) + the stability phase.
+  Each dump records its settle outcome/mode/elapsed; a timeout
+  on either side makes the verdict INCOMPLETE.
+- VIEWPORT/DSF: Chrome is launched with `--hide-scrollbars` so
+  its effective layout width equals the requested width (NCT
+  scrollbars are overlay). Both dumps record the EFFECTIVE
+  layout viewport (Chrome: documentElement.clientWidth/Height)
+  and the presented user agent; an effective-viewport or DSF
+  mismatch is verdict INVALID. DSF is pinned to 1 on both sides
+  (NCT hardcodes 1; Chrome via device-metrics override +
+  `--force-device-scale-factor=1`).
+- IDENTITY: `--user-agent <string>` pins BOTH engines to one UA
+  (NCT via `PageFetcher.UserAgentOverride`, applied before the
+  view exists and honoured by the fetcher and
+  `navigator.userAgent`; Chrome via `Emulation.setUserAgentOverride`).
+  Dumps record the UA actually presented; a UA divergence
+  between the dumps is reported in `pageStates`.
+- VERDICTS + EXIT CODES: pass = 0; mismatch = 1; partial
+  (either side truncated — a sound comparison of a stated
+  subset) = 1; invalid (unparseable/malformed dumps, effective
+  viewport or DSF mismatch, an empty side) = 2; incomplete
+  (settle timeout, ambiguous correspondence, tool failure) = 2;
+  incomparable (zero matched pairs, or pairs below half the
+  smaller side — the engines were not looking at the same page
+  state) = 2. The report's `verdict.reasons[]` always says why.
+- OFFLINE MODE: `--nct-dump <f> --chrome-dump <f>
+  --layout-compare <f>` compares two existing dumps with no
+  page load (replay, regression, adversarial cases). Pre-revision
+  dumps remain readable: missing layoutRect/settle/viewport
+  fields degrade to the client category and requested-viewport
+  comparison, with the degradation noted in the reasons.
+- COVERAGE: every report states `coverage.documentsCaptured`
+  and `frameInternalsCaptured` — in this revision, metrics
+  cover the top document's light-DOM tree only; frame embedding
+  elements are captured (their geometry compares), frame
+  internals are not.
+
+### Known limits (recorded, not hidden)
+
+- Boxes only. Computed styles are captured on neither side
+  (the Chrome capture's `includeComputedStyles` stays off);
+  text runs are not compared. Style parity is a later phase.
+- Chrome `layoutRect` via the offset walk is exact for in-flow,
+  relative, absolute and transformed subtrees whose offsetParent
+  chain resolves to the root; it is omitted for SVG elements
+  and can be wrong for fixed-position elements inside
+  transformed ancestors (the client category still covers
+  those elements).
+- NCT boxes SVG elements at the root only; Chrome boxes SVG
+  children (client category only). The difference surfaces as
+  only-in-Chrome rows — an engine gap the tool reports, not a
+  tool defect.
+- Path-based identity still caps ancestry at 8 segments;
+  pathological pages whose distinguishing ancestor sits above
+  the cap can mispair repeated subtrees — such pairs surface as
+  ambiguous or parent-mismatch flags rather than silent wrong
+  comparisons, but the identity scheme's full structural form
+  (frame scope + shadow scope + full path) is phase-2 design.
+- Settle is a page-state discipline, not a determinism proof:
+  two engines can both be "stable" on genuinely different
+  states (e.g. different ad rotations). The verdict ladder
+  (incomparable) is the guard, plus landmark markers for
+  application pages.
+- One NCT instance at a time; the Chrome profile is a fresh
+  temporary directory per capture (no cookies carried between
+  runs — signed-in page states are out of scope for the tool).
+
+### Programme scoping notes
+
+- The 2026-11-29 assessment (YouTube-class app sites hand off
+  to hosted Firefox) is SUPERSEDED for rendering-parity
+  purposes: the goal is box-level rendering parity on YouTube
+  pages (and feature completeness against what YouTube actually
+  exercises — see `tasks-lists/youtube-capability-programme.md`),
+  not full app functionality or playback.
+- iframes and embedded content are IN scope for the programme
+  (user decision, 2026-12-04); frame scope belongs in the
+  element-identity design, and the comparator's coverage
+  denominator states explicitly whether frame internals are
+  included for a given run (this revision: not included).
+
+### Acceptance suite (adversarial fixtures, this pass)
+
+Runner: `scratch-audit\accept-run.ps1`; per-case reports in
+`scratch-audit\accept\`. All 20 checks pass:
+
+- static: PASS (exit 0), layout category primary, 0 beyond.
+  (Two fix-pass defects were caught by this suite on its first
+  run and fixed: the NCT stableId pass initially did not count
+  id-bearing siblings in nth-of-type numbering — Chrome counts
+  them — which shifted every later sibling's identity; and the
+  Chrome offset-walk layout rect is invalid for fragmented
+  elements, see inline below.)
+- transforms: PASS — layout category 0 beyond AND client
+  category 0 beyond (the old tooling failed exactly the 5
+  transformed elements). NCT's committed composed-transform map
+  reproduces Chrome's client bounds on translate/rotate/scale/
+  nested cases.
+- inline: PASS — 11-deep target matched, duplicate ids paired
+  in order (×2, none ambiguous), multiline inline within
+  tolerance. The Chrome capture now OMITS layoutRect for
+  fragmented elements (getClientRects().length != 1): the
+  offset properties describe the first fragment, not the
+  union, and the first version of the walk produced a phantom
+  48 px error on the multiline span while its client bounds
+  matched exactly.
+- many (2,501 elements): PASS — 2,500 compared, neither side
+  truncated (the old tooling's silent-prefix pass is gone).
+- script-heavy under `--settle stable`: both sides settled;
+  the ONLY missing element is #at-raf — requestAnimationFrame
+  is not implemented anywhere in the engine (verified by
+  source search), a capability absence the tool now isolates
+  exactly (recorded in the capability ledger). #at-timer-1500
+  is absent on BOTH sides: both settles correctly declared a
+  genuinely stable geometry before a 1.5 s timer fired;
+  `--settle marker` exists for states defined by late events.
+  The remaining deltas are the known transferred engine defect
+  (class selectors do not style script-created elements).
+- fonts-slow under `--settle stable`: #webfont delta 0 — the
+  NCT settle now waits out resource collection (the new
+  `BrowserPageView.ResourcesPending` over the page's image/
+  font/frame collection tasks, with relayouts so arrivals land
+  in the probed layout); the old settle declared the page
+  settled on fallback metrics.
+- images under `--settle stable`: the 3 s-delayed image is
+  present on both sides; the remaining mismatch is the
+  attributed engine difference on img width/height attributes.
+- mutation under `--settle stable` with an 8 s timeout:
+  INCOMPLETE (exit 2) — never a parity verdict.
+- shadow: hosts and light children compared; shadow internals
+  appear in neither side's identity space; the verdict is a
+  mismatch from the recorded engine gaps (closed-shadow host
+  unboxed in NCT; slot assignment not built).
+- offline viewport mismatch: INVALID (exit 2).
+- offline DSF mismatch: INVALID (exit 2, "device pixel ratios
+  differ (nct 1, chrome 2)").
+- offline garbage JSON: INVALID (exit 2).
+- offline rect-missing-width: INVALID (exit 2), the malformed
+  record counted and listed, not zero-filled.
+- offline empty dump vs real dump: INVALID (exit 2).
+- offline YouTube baseline dumps (the different served states
+  from the baseline run): INCOMPARABLE (exit 2) — the verdict
+  the old tooling could not express.
+- mutation `--layout` alone ×3: coherent dumps every time
+  (exit 0) under continuous mutation.
+- example.com: mismatch (exit 1) — the pre-existing result
+  shape is preserved (Times metric drift + SVG children).
+
+### Files changed in this pass (worktree, uncommitted)
+
+- `src/Nct.Browser.App/LayoutCompare.cs` — rewritten: coherent
+  NCT capture, dual geometry categories, three-mode settle on
+  both engines, strict parsing, staged matching, verdict
+  ladder + exit codes, full metrics, offline dump comparison,
+  failure reports.
+- `src/Nct.Browser.App/LayoutCapture.js` — forked from the ALE
+  extraction (header comment records the fork): layoutRect via
+  the offsetParent chain (omitted for fragmented/rootless
+  chains), effective layout viewport, title/UA recording,
+  frames + coverage blocks, honest truncation, cap raised to
+  the caller's bound.
+- `src/Nct.Browser.App/LaunchOptions.cs` — `--settle`,
+  `--settle-timeout`, `--settle-marker`, `--user-agent`,
+  `--nct-dump`, `--chrome-dump`, `--layout-max-elements`, usage
+  + exit-code legend.
+- `src/Nct.Browser.App/Platforms/Windows/Program.cs` — UA
+  pinning before view creation, offline-compare branch, settle
+  + coherent-capture retry in the layout block, incomplete
+  failure reports (exit 2) for failed comparisons.
+- `src/Nct.Browser.Rendering/BrowserPageView.cs` —
+  `LayoutCaptureSnapshot` (one coherent committed generation)
+  and `ResourcesPending` accessors.
+- `src/Nct.Browser.Core/PageFetcher.cs` — `UserAgentOverride` /
+  `EffectiveUserAgent`.
+- `src/Nct.Browser.Core/JavaScript/DomBindings.cs` —
+  `navigator.userAgent` reports the effective UA.
+
+### Demonstration runs (2026-12-04, this tooling)
+
+- Controlled pages end-to-end: static and transforms compare
+  clean (PASS, exit 0) with the diff summary printed by the
+  driver ("verdict pass — N boxes compared, …"); the full
+  adversarial set is the acceptance suite above.
+- Live youtube.com (1280×800, `--settle load`): verdict
+  INCOMPLETE (exit 2) — YouTube's network never goes quiet, so
+  a load-mode settle times out (the pinned-UA run identifies
+  the Chrome side timing out; NCT settled). A live application
+  page wants `--settle stable` or a landmark marker; that is
+  the phase-5 instrumented attempt's business, not a defect
+  found here.
+- Live youtube.com with `--user-agent` pinning BOTH engines to
+  one desktop-Chrome UA: NCT presented the pinned UA (recorded
+  in the report's pageStates) and received the real "YouTube"
+  page — yet still built its 205-element skeleton state
+  against Chrome's 200-element app state, 1 matched pair. With
+  serving equalised, the remaining divergence is execution/DOM
+  capability (custom elements, shadow trees), which is what
+  the capability ledger tracks. This is the phase-5 baseline:
+  the measurement now says exactly where the programme stands
+  instead of reporting a spurious box mismatch.
+
+---
+
+## Phase 5 - first instrumented YouTube attempt (2026-12-04) - BASELINE
+
+Worktree `C:\dev\nct-yt1` at browser `f9aaef6` / engine
+`70b61f4` (the recorded pointer; the object was fetched from
+the sibling parity checkout after the direct-SHA fetch was
+refused as unadvertised - hash-verified, same object the
+Gate D fresh-checkout verification resolved). Release build:
+app exe SHA-256 7D0CC064...CCC6B, JavaScriptCore.dll
+55FE02DF...84CF41 (custom build). All runs: UA pinned
+identically on both engines to one desktop-Chrome UA
+("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
+(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"), viewport
+1280x800, DSF 1, anonymous, fresh Chrome profile per capture.
+Run outputs: `C:\dev\yt-attempts\` on the rig.
+
+### Attempt 1 - homepage, --settle stable (60 s)
+
+- Verdict INCOMPARABLE (exit 2): "only 1 of 201 elements on
+  the smaller side correspond; the captures are different page
+  states, not a layout mismatch". Both sides settled (NCT
+  settle detail: "resources drained; layout hash stable across
+  two probes after the load milestone", 612 ms).
+- Page states identical as served: final URL
+  https://www.youtube.com/ on both, title "YouTube" on both,
+  presented UA identical, NO consent wall, NO bot response.
+  NCT received the same 960,201-byte document (HTTP 200).
+- NCT state: 205 boxed elements (BODY + 202 DIV + YTD-MASTHEAD
+  + SVG), document height 12,234 - the served skeleton
+  (#home-page-skeleton) plus the masthead's light content.
+  DOM census (separate --dom run): 419 elements; ytd-app
+  present with only its served light children (ytd-masthead +
+  11 skip links); no ytd-page-manager / ytd-browse /
+  ytd-rich-grid-renderer ever created.
+- Chrome state: 201 boxed elements - the constructed app
+  (ytd-app, ytd-page-manager, ytd-browse,
+  ytd-rich-grid-renderer, ytd-two-column-browse-results-
+  renderer, mini-guide, topbar renderers).
+- NCT execution trace: 40 scripts, exactly 3 threw (document
+  order, 1-based): script 6 performance.timing, script 7
+  NodeFilter, script 27 (base-js) requestAnimationFrame -
+  the app bundle aborted; construction never started. The
+  causal chain is analysed in
+  tasks-lists/youtube-capability-programme.md (phase 5).
+
+### Attempt 2 - homepage, --settle marker css:ytd-rich-item-renderer (60 s)
+
+- Verdict INCOMPLETE (exit 2): settle TIMED OUT ON BOTH
+  ENGINES. The landmark is not valid for the served homepage
+  state (Chrome's constructed app does not produce a stable
+  ytd-rich-item-renderer state within the window either).
+  Recorded as a measurement note: landmark choice, not an
+  NCT-specific failure. Stable mode remains the homepage
+  discipline until a landmark that fires on Chrome is found.
+
+### Attempt 3 - watch page (watch?v=aqz-KE-bpKQ), --settle stable
+
+- Verdict INCOMPLETE (exit 2), NO dumps: NCT's capture threw
+  ArgumentException "Available width must be finite and
+  nonnegative. (Parameter 'available')" and the driver wrote
+  the designed failure report. The tooling behaved per
+  contract; the engine layout path did not (blocker 7 in the
+  capability ledger - reduction to a fixture is owed).
+- Before the crash the page loaded (HTTP 200, 1,417,191
+  bytes) and 48 scripts ran: script 6 performance.timing,
+  script 7 NodeFilter (as homepage), script 24 threw from
+  inside the player base.js (minified throw site
+  base.js:349:38, cause unattributed), script 35
+  MessageChannel (blocker 4). No rAF error on this page -
+  the watch bundle's first observed execution failure is
+  script 24's, not rAF.
+
+### Second viewport - NOT RUN
+
+The brief's condition (a comparable state at 1280x800 first)
+was not met: the homepage verdict is INCOMPARABLE. A second
+viewport would measure the same skeleton-vs-app divergence
+at a different size and add no information.
+
+### Fixture re-measurement at f9aaef6 (same day, audit fixtures)
+
+- shadow.html: mismatch - hosts boxed on BOTH sides now
+  (the phase-1 "closed host unboxed" state is gone);
+  host-closed height matches Chrome; host-open 18 px short;
+  the slottable light children (light-named, light-default)
+  are only-in-Chrome: slot distribution is an observed
+  failure at this main (capability blocker 5).
+- script-heavy.html (--settle stable): #at-raf only-in-Chrome
+  re-confirmed at this main; remaining deltas are the known
+  transferred defect (class selectors do not style
+  script-created elements) and its knock-ons.
+
+### Resource failures recorded (homepage)
+
+- Fonts: every @font-face fetch failed to decode - Roboto
+  and YouTube Sans (WOFF2), 135 failure lines across
+  collection passes (capability blocker 6).
+- Images: the pipeline collected 0 <img> elements on the
+  homepage document (the served state's imagery is not
+  <img>-based at this stage) - an observation, not a failure.
+- Frames: the NCT dump's frames[] is empty although the
+  served document contains a body-level iframe element -
+  recorded; frame capture is phase-2 scope regardless.

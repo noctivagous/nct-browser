@@ -50,6 +50,8 @@ internal sealed class DomBindings : IDisposable
     private readonly JsTaskScheduler scheduler;
     private readonly IControlBridge? controls;
     private readonly IElementLayoutBridge? layout;
+    private readonly IAnimationBridge? animations;
+    private readonly IFontLoadingBridge? fonts;
     private IntPtr hostFunctionClass;
     private IntPtr functionPrototype;
     private IntPtr queueMicrotaskFunction;
@@ -571,6 +573,11 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callCreateDocumentFragment = CallCreateDocumentFragment;
     private static readonly CallAsFunctionCallback callInsertBefore = CallInsertBefore;
     private static readonly CallAsFunctionCallback callRemoveChild = CallRemoveChild;
+    private static readonly CallAsFunctionCallback callAttachShadow = CallAttachShadow;
+    private static readonly GetPropertyCallback getShadowRoot = GetShadowRoot;
+    private static readonly GetPropertyCallback getShadowHost = GetShadowHost;
+    private static readonly GetPropertyCallback getShadowMode = GetShadowMode;
+    private static readonly GetPropertyCallback getShadowNodeType = GetShadowNodeType;
     private static readonly GetPropertyCallback getDatasetProperty = DatasetGetProperty;
     private static readonly SetPropertyCallback setDatasetProperty = DatasetSetProperty;
     private static readonly HasPropertyCallback hasDatasetProperty = DatasetHasProperty;
@@ -887,6 +894,23 @@ internal sealed class DomBindings : IDisposable
     private IntPtr intersectionObserverClass;
     private IntPtr resizeObserverClass;
 
+    // ---- CSS Geometry Interfaces (slice 111) -------------------------------
+    // DOMPoint(ReadOnly), DOMRect(ReadOnly), DOMQuad and
+    // DOMMatrix(ReadOnly) live as real JS classes evaluated once per
+    // context (see GeometrySetupSource; the math-heavy parts stay in
+    // script rather than reimplemented in C#). The originals are
+    // captured here, published as window globals and protected, so
+    // host-side construction (getBoundingClientRect / getClientRects /
+    // observer entries) stays a genuine DOMRect even if the page
+    // replaces window.DOMRect.
+    private IntPtr domPointReadOnlyCtor;
+    private IntPtr domPointCtor;
+    private IntPtr domRectReadOnlyCtor;
+    private IntPtr domRectCtor;
+    private IntPtr domQuadCtor;
+    private IntPtr domMatrixReadOnlyCtor;
+    private IntPtr domMatrixCtor;
+
     private sealed class TextDecoderState { public required IncrementalDecoder Decoder; public required string Canonical; public bool Fatal; public bool IgnoreBom; }
     private sealed class TextDecoderHolder(TextDecoderState state, DomBindings bindings) { public TextDecoderState State = state; public DomBindings Bindings = bindings; }
     private sealed class BlobState { public required byte[] Data; public required string Type; public string? Name; public long LastModified; }
@@ -904,11 +928,33 @@ internal sealed class DomBindings : IDisposable
     private readonly List<AbortSignalState> abortSignals = [];
     private IntPtr mutationObserverClass;
     private readonly List<MutationObserverState> mutationObservers = [];
+    // ---- Custom Elements + Shadow DOM (slice 109) ---------------------------
+    // Registry per document/context: tag name (lowercase) -> definition.
+    // Customized state per node id; upgrade runs the user constructor
+    // with the wrapper as this (pending-node bridge for classes, direct
+    // call for plain functions), then adopts ctor.prototype onto the
+    // wrapper with Object.setPrototypeOf plus a static-function repair
+    // for the class-object quirk the wrappers carry.
+    private sealed class CustomElementDefinition(string name, IntPtr ctor, string[] observedAttributes, bool isClass)
+    {
+        public string Name = name;
+        public IntPtr Ctor = ctor;
+        public string[] ObservedAttributes = observedAttributes;
+        public bool IsClass = isClass;
+    }
+    private readonly Dictionary<string, CustomElementDefinition> customElementRegistry = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CustomElementDefinition> customizedElements = new(StringComparer.Ordinal);
+    private readonly HashSet<string> upgradingIds = new(StringComparer.Ordinal);
+    private readonly Stack<BrowserDocument.Node> pendingUpgradeStack = new();
+    private readonly Dictionary<string, List<(IntPtr Resolve, IntPtr Reject)>> whenDefinedWaiters = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> shadowModes = new(StringComparer.Ordinal);
+    private IntPtr shadowRootClass;
+    private IntPtr setPrototypeHelper;
     private readonly List<FetchCall> fetchCalls = [];
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -916,6 +962,8 @@ internal sealed class DomBindings : IDisposable
         this.scheduler = scheduler;
         this.controls = controls;
         this.layout = layout;
+        this.animations = animations;
+        this.fonts = fonts;
         this.network = network;
         this.navigation = navigation;
         this.cookies = cookies;
@@ -927,6 +975,8 @@ internal sealed class DomBindings : IDisposable
         this.blobUrls = blobUrls;
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
+        computedStyleClass = CreateComputedStyleClass();
+            animationClass = CreateAnimationClass();
         documentClass = CreateClass("NctDocument", DocumentValues(), DocumentFunctions());
         selectionClass = CreateClass("NctSelection",
         [
@@ -985,10 +1035,13 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("setInterval", MakeHostFunction("setInterval"));
         SetGlobal("clearInterval", MakeHostFunction("clearInterval"));
         SetGlobal("getSelection", MakeHostFunction("getSelection"));
+        SetGlobal("getComputedStyle", MakeHostFunction("getComputedStyle"));
+        SetGlobal("__nctComputedGetPropertyValue", MakeHostFunction("computedGetPropertyValue"));
         queueMicrotaskFunction = CreateQueueMicrotaskFunction();
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
         InstallFetchApi();
+        InstallFontLoading();
         InstallPromiseRejectionReporting();
         InstallPerformanceAndLocation();
         InstallMutationObserver();
@@ -1089,6 +1142,10 @@ internal sealed class DomBindings : IDisposable
             "windowHandlerSet" => bindings.WindowHandlerSet(ctx, args),
             "constructTextHost" => bindings.ConstructTextFromHost(ctx, args),
             "constructCommentHost" => bindings.ConstructCommentFromHost(ctx, args),
+            "constructHTMLElementHost" => bindings.ConstructHTMLElementFromHost(ctx, args),
+            "customElements.define" => bindings.CustomElementsDefine(ctx, args, out exception),
+            "customElements.get" => bindings.CustomElementsGet(ctx, args),
+            "customElements.whenDefined" => bindings.CustomElementsWhenDefined(ctx, args),
             "nodeListItem" => bindings.NodeListItem(ctx, host, args),
             "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
             "makeXhr" => bindings.MakeXhrObject(ctx),
@@ -1105,7 +1162,9 @@ internal sealed class DomBindings : IDisposable
             "urlCreateObjectURL" => bindings.UrlCreateObjectURL(ctx, args, out exception),
             "urlRevokeObjectURL" => bindings.UrlRevokeObjectURL(ctx, args, out exception),
             "getSelection" => bindings.MakeSelectionObject(),
-            "fetch" => bindings.StartFetch(ctx, args),
+            "getComputedStyle" => bindings.CallGetComputedStyle(ctx, args),
+        "computedGetPropertyValue" => bindings.CallComputedGetPropertyValue(ctx, args),
+                "fetch" => bindings.StartFetch(ctx, args),
             "fetchAbort" => bindings.FetchAbort(ctx, host),
             "canvasFillRect" => bindings.CanvasRect(ctx, host, args, stroke: false),
             "canvasStrokeRect" => bindings.CanvasRect(ctx, host, args, stroke: true),
@@ -4185,7 +4244,7 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr GetNavigatorUserAgent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        return MakeString(ctx, PageFetcher.UserAgentString);
+        return MakeString(ctx, PageFetcher.EffectiveUserAgent);
     }
 
     private static IntPtr GetNavigatorLanguages(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -4230,7 +4289,25 @@ internal sealed class DomBindings : IDisposable
         return obj;
     }
 
-    internal IntPtr WrapElement(BrowserDocument.Node node) => MakeWrapper(elementClass, node);
+    internal IntPtr WrapElement(BrowserDocument.Node node)
+    {
+        var wrapper = MakeWrapper(elementClass, node);
+        MaybeUpgradeOnWrap(node);
+        return wrapper;
+    }
+
+    /// <summary>Upgrades a freshly wrapped element when its tag was
+    /// defined before the wrapper existed (parser, innerHTML and
+    /// createElement paths all land here). Already-customized nodes
+    /// and in-flight upgrades are skipped; a throwing constructor
+    /// leaves the element uncustomized.</summary>
+    private void MaybeUpgradeOnWrap(BrowserDocument.Node node)
+    {
+        if (disposed || node.Kind != BrowserNodeKind.Element || node.Name is null) return;
+        if (customizedElements.ContainsKey(node.Id) || upgradingIds.Contains(node.Id)) return;
+        if (customElementRegistry.TryGetValue(node.Name.ToLowerInvariant(), out var definition))
+            UpgradeElement(node, definition);
+    }
 
     private static Target? TargetOf(IntPtr obj)
     {
@@ -4356,6 +4433,7 @@ internal sealed class DomBindings : IDisposable
         ("returnValue", getReturnValue, setReturnValue, 0),
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
+        ("shadowRoot", getShadowRoot, null, 2),
         ("style", getStyle, null, 2)
     ];
 
@@ -4378,7 +4456,9 @@ internal sealed class DomBindings : IDisposable
         ("getElementsByTagName", callGetElementsByTagName, 0),
         ("getElementsByClassName", callGetElementsByClassName, 0),
         ("getBoundingClientRect", callGetBoundingClientRect, 0),
+        ("attachShadow", callAttachShadow, 0),
         ("getClientRects", callGetClientRects, 0),
+        ("getAnimations", callGetAnimations, 0),
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("dispatchEvent", callDispatchEvent, 0),
@@ -5111,6 +5191,271 @@ internal sealed class DomBindings : IDisposable
 
     private static string FromName(IntPtr jsString) => Utf8FromJsString(jsString);
 
+    // ---- computed style and animations (Tier-3 rendering slice) -----
+    //
+    // getComputedStyle() reads the animated computed value (cascade plus
+    // the animation/transition overlay) through the animation bridge;
+    // without a bridge every property reads "". getAnimations() on
+    // elements and the document lists the page animation state's live
+    // records (transitions first, then CSS animations) as Animation
+    // wrappers with the Web Animations play state, currentTime (live),
+    // pause()/play()/cancel() and a settable currentTime. Wrappers are
+    // fresh per call — identity is a documented gap; control flows
+    // through the bridge's record ids, so pause/play/cancel still land.
+
+    private IntPtr computedStyleClass;
+    private IntPtr animationClass;
+
+    private static readonly CallAsFunctionCallback callGetAnimations = CallGetAnimations;
+    private static readonly CallAsFunctionCallback callDocumentGetAnimations = CallDocumentGetAnimations;
+    private static readonly CallAsFunctionCallback callAnimationPause = CallAnimationPause;
+    private static readonly CallAsFunctionCallback callAnimationPlay = CallAnimationPlay;
+    private static readonly CallAsFunctionCallback callAnimationCancel = CallAnimationCancel;
+    private static readonly HasPropertyCallback computedStyleHasProperty = ComputedStyleHasProperty;
+    private static readonly GetPropertyCallback computedStyleGetProperty = ComputedStyleGetProperty;
+    private static readonly SetPropertyCallback computedStyleSetProperty = ComputedStyleSetProperty;
+    private static readonly GetPropertyCallback getAnimationPlayState = GetAnimationPlayState;
+    private static readonly GetPropertyCallback getAnimationCurrentTime = GetAnimationCurrentTime;
+    private static readonly SetPropertyCallback setAnimationCurrentTime = SetAnimationCurrentTime;
+    private static readonly GetPropertyCallback getAnimationStartTime = GetAnimationStartTime;
+    private static readonly GetPropertyCallback getAnimationName = GetAnimationName;
+    private static readonly GetPropertyCallback getTransitionProperty = GetTransitionProperty;
+    private static readonly GetPropertyCallback getAnimationId = GetAnimationId;
+
+    private sealed record AnimationTarget(DomBindings Bindings, string AnimationId);
+
+    private static AnimationTarget? AnimationTargetOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (AnimationTarget?)GCHandle.FromIntPtr(priv).Target;
+    }
+
+    // The computed style is dynamic-only (no static table): property
+    // names resolve through the getProperty callback. getPropertyValue
+    // is the one exception in form: the callback returns a genuine JS
+    // closure delegating to the __nctComputedGetPropertyValue host
+    // global, because an API host-function object returned through
+    // this callback is not callable in this JavaScriptCore build
+    // (found at the Tier-3 integration gate, 2026-12-03).
+    private IntPtr CreateComputedStyleClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctComputedStyle"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(computedStyleHasProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(computedStyleGetProperty),
+            setProperty = Marshal.GetFunctionPointerForDelegate(computedStyleSetProperty)
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr CreateAnimationClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctAnimation"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            staticValues = BuildStaticValues(
+            [
+                ("playState", getAnimationPlayState, null, 2),
+                ("currentTime", getAnimationCurrentTime, setAnimationCurrentTime, 0),
+                ("startTime", getAnimationStartTime, null, 2),
+                ("animationName", getAnimationName, null, 2),
+                ("transitionProperty", getTransitionProperty, null, 2),
+                ("id", getAnimationId, null, 2),
+            ]),
+            staticFunctions = BuildStaticFunctions(
+            [
+                ("pause", callAnimationPause, 0),
+                ("play", callAnimationPlay, 0),
+                ("cancel", callAnimationCancel, 0),
+            ]),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr MakeComputedStyleWrapper(BrowserDocument.Node node)
+    {
+        var handle = GCHandle.Alloc(new Target(this, node));
+        var obj = JSObjectMake(context, computedStyleClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        return obj;
+    }
+
+    private IntPtr MakeAnimationWrapper(string animationId)
+    {
+        var handle = GCHandle.Alloc(new AnimationTarget(this, animationId));
+        var obj = JSObjectMake(context, animationClass, GCHandle.ToIntPtr(handle));
+        return obj;
+    }
+
+    private IntPtr CallGetComputedStyle(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 1) return JSValueMakeUndefined(ctx);
+        var target = TargetOf(args[0]);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Element) return JSValueMakeUndefined(ctx);
+        return target.Bindings.MakeComputedStyleWrapper(target.Node);
+    }
+
+    private static bool ComputedStyleHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName) => TargetOf(obj) is not null;
+
+    private static IntPtr ComputedStyleGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var name = FromName(propertyName);
+        if (name == "getPropertyValue") return target.Bindings.GetComputedGetPropertyValueFn();
+        var value = target.Bindings.animations?.GetComputedProperty(target.Node.Id, CamelToKebab(name));
+        return MakeString(ctx, value ?? "");
+    }
+
+    private static bool ComputedStyleSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        // The computed style is read-only: writes are ignored.
+        exception = IntPtr.Zero;
+        return TargetOf(obj) is not null;
+    }
+
+    private IntPtr computedGetPropertyValueJsFn;
+
+    private IntPtr GetComputedGetPropertyValueFn()
+    {
+        if (computedGetPropertyValueJsFn == IntPtr.Zero)
+        {
+            computedGetPropertyValueJsFn = EvaluateFunction("(function (name) { return __nctComputedGetPropertyValue(this, name); })");
+            if (computedGetPropertyValueJsFn != IntPtr.Zero) JSValueProtect(context, computedGetPropertyValueJsFn);
+        }
+        return computedGetPropertyValueJsFn;
+    }
+
+    private IntPtr CallComputedGetPropertyValue(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeString(ctx, "");
+        var target = TargetOf(args[0]);
+        if (target is null) return MakeString(ctx, "");
+        var name = CamelToKebab(ToManagedString(ctx, args[1]));
+        var value = target.Bindings.animations?.GetComputedProperty(target.Node.Id, name);
+        return MakeString(ctx, value ?? "");
+    }
+
+    private static IntPtr CallGetAnimations(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Element) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var subtree = count > 0 && ReadArg(arguments, 0) != IntPtr.Zero && JSValueIsObject(ctx, ReadArg(arguments, 0))
+            && JSValueToBoolean(ctx, GetNamedProp(ctx, ReadArg(arguments, 0), "subtree"));
+        var snapshots = target.Bindings.animations?.GetAnimations(target.Node.Id, subtree) ?? [];
+        return target.Bindings.MakeArray(snapshots.Select(s => target.Bindings.MakeAnimationWrapper(s.Id)).ToArray());
+    }
+
+    private static IntPtr CallDocumentGetAnimations(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var subtree = count > 0 && ReadArg(arguments, 0) != IntPtr.Zero && JSValueIsObject(ctx, ReadArg(arguments, 0))
+            && JSValueToBoolean(ctx, GetNamedProp(ctx, ReadArg(arguments, 0), "subtree"));
+        var snapshots = target.Bindings.animations?.GetAnimations(null, subtree) ?? [];
+        return target.Bindings.MakeArray(snapshots.Select(s => target.Bindings.MakeAnimationWrapper(s.Id)).ToArray());
+    }
+
+    private AnimationSnapshot? LookupAnimation(AnimationTarget target)
+    {
+        var all = animations?.GetAnimations(null, false) ?? [];
+        return all.FirstOrDefault(s => s.Id == target.AnimationId);
+    }
+
+    private static IntPtr GetAnimationPlayState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, target.Bindings.LookupAnimation(target)?.PlayState ?? "idle");
+    }
+
+    private static IntPtr GetAnimationCurrentTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var snapshot = target.Bindings.LookupAnimation(target);
+        return snapshot is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, snapshot.CurrentTimeMs);
+    }
+
+    private static bool SetAnimationCurrentTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return false;
+        var ms = JSValueToNumber(ctx, value, out _);
+        if (double.IsNaN(ms)) return true;
+        target.Bindings.animations?.SetAnimationCurrentTime(target.AnimationId, ms);
+        return true;
+    }
+
+    private static IntPtr GetAnimationStartTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var snapshot = target.Bindings.LookupAnimation(target);
+        return snapshot is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, snapshot.StartTimeMs);
+    }
+
+    private static IntPtr GetAnimationName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var snapshot = target.Bindings.LookupAnimation(target);
+        return MakeString(ctx, snapshot is { Kind: "CSSAnimation" } ? snapshot.Name : "");
+    }
+
+    private static IntPtr GetTransitionProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var snapshot = target.Bindings.LookupAnimation(target);
+        return MakeString(ctx, snapshot is { Kind: "CSSTransition" } ? snapshot.Name : "");
+    }
+
+    private static IntPtr GetAnimationId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        return target is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, target.AnimationId);
+    }
+
+    private static IntPtr CallAnimationPause(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is not null) target.Bindings.animations?.PauseAnimation(target.AnimationId);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAnimationPlay(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is not null) target.Bindings.animations?.PlayAnimation(target.AnimationId);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAnimationCancel(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is not null) target.Bindings.animations?.CancelAnimation(target.AnimationId);
+        return JSValueMakeUndefined(ctx);
+    }
+
     private static IntPtr CallFocus(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -5199,6 +5544,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return MakeString(ctx, "");
+        if (target.Bindings.document.HostOf(target.Node) is not null) return MakeString(ctx, "#shadow-root");
         return MakeString(ctx, DisplayName(target.Node));
     }
 
@@ -5418,8 +5764,13 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && count >= 2)
-            Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node,
-                ToManagedString(ctx, ReadArg(arguments, 0)), ToManagedString(ctx, ReadArg(arguments, 1))));
+        {
+            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            var value = ToManagedString(ctx, ReadArg(arguments, 1));
+            var oldValue = target.Node.GetAttribute(name);
+            Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, name, value));
+            if (exception == IntPtr.Zero && oldValue != value) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, value);
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -5428,8 +5779,13 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && count >= 1)
-            Guard(ctx, ref exception, () => target.Bindings.document.RemoveAttribute(target.Node,
-                ToManagedString(ctx, ReadArg(arguments, 0))));
+        {
+            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            var oldValue = target.Node.GetAttribute(name);
+            var removed = false;
+            Guard(ctx, ref exception, () => removed = target.Bindings.document.RemoveAttribute(target.Node, name));
+            if (exception == IntPtr.Zero && removed) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null);
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -5707,6 +6063,7 @@ internal sealed class DomBindings : IDisposable
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DocumentValues() =>
     [
         ("nodeType", getNodeType, null, 2),
+        ("fonts", getDocumentFonts, null, 2),
         ("doctype", getDoctype, null, 2),
         ("URL", getDocumentURL, null, 2),
         ("location", getDocumentLocation, setDocumentLocation, 0),
@@ -5731,7 +6088,8 @@ internal sealed class DomBindings : IDisposable
         ("addEventListener", callAddEventListener, 0),
         ("removeEventListener", callRemoveEventListener, 0),
         ("dispatchEvent", callDispatchEvent, 0),
-        ("getSelection", callDocumentGetSelection, 0)
+        ("getSelection", callDocumentGetSelection, 0),
+        ("getAnimations", callDocumentGetAnimations, 0)
     ];
 
     private static IntPtr GetDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -5779,7 +6137,13 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
-        var found = target.Bindings.document.GetElementById(ToManagedString(ctx, ReadArg(arguments, 0)));
+        var wanted = ToManagedString(ctx, ReadArg(arguments, 0));
+        BrowserDocument.Node? found;
+        if (target.Bindings.document.HostOf(target.Node) is not null)
+            found = target.Bindings.document.Descendants(target.Node)
+                .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == wanted);
+        else
+            found = target.Bindings.document.GetElementById(wanted);
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(found);
     }
 
@@ -7117,6 +7481,7 @@ internal sealed class DomBindings : IDisposable
     private void InstallWindowPlatform()
     {
         var global = JSContextGetGlobalObject(context);
+        SetGlobal("__nctConstructHTMLElement", MakeHostFunction("constructHTMLElementHost"));
         SetGlobal("self", global);
         SetGlobal("atob", MakeHostFunction("base64.atob"));
         SetGlobal("btoa", MakeHostFunction("base64.btoa"));
@@ -7133,6 +7498,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("crypto", crypto);
 
         InstallInterfaces();
+        InstallCustomElements();
         InstallTextBlobAndFile();
         InstallXhrAndFormData();
         InstallGeometryAndObservers();
@@ -7148,7 +7514,7 @@ internal sealed class DomBindings : IDisposable
         var eventTargetPrototype = MakeInterface("EventTarget", IntPtr.Zero, InterfaceKind.Illegal);
         nodePrototype = MakeInterface("Node", eventTargetPrototype, InterfaceKind.Illegal);
         elementPrototype = MakeInterface("Element", nodePrototype, InterfaceKind.Illegal);
-        htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.Illegal);
+        htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.HtmlElement);
         documentPrototype = MakeInterface("Document", nodePrototype, InterfaceKind.Illegal);
         MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
         MakeInterface("CharacterData", nodePrototype, InterfaceKind.Illegal);
@@ -7164,7 +7530,7 @@ internal sealed class DomBindings : IDisposable
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement }
 
     /// <summary>Creates an interface constructor and its prototype.
     /// The constructor is a real JavaScript function, evaluated from
@@ -7182,6 +7548,7 @@ internal sealed class DomBindings : IDisposable
         var ctor = EvaluateFunction(kind switch
         {
             InterfaceKind.Event => "(function Event(type, init) { return __nctConstructEvent(type, init, false); })",
+            InterfaceKind.HtmlElement => "(function HTMLElement() { return __nctConstructHTMLElement(new.target); })",
             InterfaceKind.CustomEvent => "(function CustomEvent(type, init) { return __nctConstructEvent(type, init, true); })",
             InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
             InterfaceKind.Text => "(function Text(data) { return __nctConstructText(data); })",
@@ -7289,10 +7656,484 @@ internal sealed class DomBindings : IDisposable
         finally { JSStringRelease(source); }
     }
 
+    // ---- Custom Elements + Shadow DOM (slice 109) -------------------------
+    //
+    // window.customElements (define/get/whenDefined) with a
+    // per-document registry; Element.attachShadow/shadowRoot with
+    // open/closed modes; upgrade on define() and on wrapper creation
+    // (parser, createElement and innerHTML paths); constructor
+    // invocation with the wrapper as this; prototype adoption; and
+    // connected/disconnected/attributeChanged callbacks.
+    // Not built: :host, ::slotted and :host-context selectors;
+    // slot assignment (a <slot> renders its fallback children);
+    // autonomous construction (`new Ctor()` outside an upgrade
+    // throws); upgrade of cloned nodes is lazy (a clone upgrades
+    // on first wrap, where the platform would leave it
+    // uncustomized).
+
+    private IntPtr elementStaticsTemplate;
+    private IntPtr repairStaticsHelper;
+    private IntPtr ordinaryInstanceOfHelper;
+    private readonly Stack<BrowserDocument.Node> servedUpgradeStack = new();
+
+    private void InstallCustomElements()
+    {
+        document.Mutated += OnDocumentMutatedForCustomElements;
+        // A pristine element wrapper to copy static functions from:
+        // setPrototypeOf on a class-object wrapper drops its static
+        // function table on this build (see MakeWrapper), so an
+        // upgrade re-attaches the functions it dropped — missing
+        // ones only, so a custom prototype member wins.
+        elementStaticsTemplate = WrapElement(document.CreateElement("div"));
+        setPrototypeHelper = EvaluateFunction("((function(o,p){Object.setPrototypeOf(o,p);}))");
+        repairStaticsHelper = EvaluateFunction("((function(w,t){for(var k in t){if(!(k in w)){try{w[k]=t[k];}catch(e){}}}}))");
+        ordinaryInstanceOfHelper = EvaluateFunction("((function(o,c){try{return c.prototype.isPrototypeOf(o);}catch(e){return false;}}))");
+        shadowRootClass = CreateClass("NctShadowRoot", ShadowRootValues(), ShadowRootFunctions());
+        MakeInterface("ShadowRoot", nodePrototype, InterfaceKind.Illegal);
+        var registry = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(registry, "define", MakeHostFunction("customElements.define"));
+        SetProp(registry, "get", MakeHostFunction("customElements.get"));
+        SetProp(registry, "whenDefined", MakeHostFunction("customElements.whenDefined"));
+        SetGlobal("customElements", registry);
+    }
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ShadowRootValues() =>
+    [
+        ("nodeType", getShadowNodeType, null, 2),
+        ("nodeName", getNodeName, null, 2),
+        ("host", getShadowHost, null, 2),
+        ("mode", getShadowMode, null, 2),
+        ("innerHTML", getInnerHTML, setInnerHTML, 0),
+        ("textContent", getTextContent, setTextContent, 0),
+        ("childNodes", getChildNodes, null, 2),
+        ("children", getChildren, null, 2),
+        ("parentNode", getParentNode, null, 2),
+        ("firstChild", getFirstChild, null, 2),
+        ("lastChild", getLastChild, null, 2),
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] ShadowRootFunctions() =>
+    [
+        ("appendChild", callAppendChild, 0),
+        ("removeChild", callRemoveChild, 0),
+        ("insertBefore", callInsertBefore, 0),
+        ("querySelector", callQuerySelector, 0),
+        ("querySelectorAll", callQuerySelectorAll, 0),
+        ("getElementById", callGetElementById, 0),
+        ("getElementsByTagName", callGetElementsByTagName, 0),
+        ("getElementsByClassName", callGetElementsByClassName, 0),
+        ("addEventListener", callAddEventListener, 0),
+        ("removeEventListener", callRemoveEventListener, 0),
+        ("dispatchEvent", callDispatchEvent, 0),
+    ];
+
+    private IntPtr WrapShadowRoot(BrowserDocument.Node node) => MakeWrapper(shadowRootClass, node);
+
+    private static IntPtr CallAttachShadow(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        if (target.Node.Kind != BrowserNodeKind.Element)
+        { exception = target.Bindings.MakeNamedError("NotSupportedError", "attachShadow requires an element host."); return JSValueMakeUndefined(ctx); }
+        string? mode = null;
+        if (count >= 1)
+        {
+            var init = ReadArg(arguments, 0);
+            if (!JSValueIsUndefined(ctx, init) && !JSValueIsNull(ctx, init) && JSValueIsObject(ctx, init))
+                mode = target.Bindings.GetStringProp(ctx, init, "mode");
+        }
+        if (mode != "open" && mode != "closed")
+        { exception = target.Bindings.MakeNamedError("TypeError", "attachShadow requires a mode of 'open' or 'closed'."); return JSValueMakeUndefined(ctx); }
+        BrowserDocument.Node? shadow = null;
+        try { shadow = target.Bindings.document.AttachShadowRoot(target.Node); }
+        catch (Exception ex) { exception = target.Bindings.MakeNamedError("NotSupportedError", ex.Message); return JSValueMakeUndefined(ctx); }
+        target.Bindings.shadowModes[shadow.Id] = mode;
+        return target.Bindings.WrapShadowRoot(shadow);
+    }
+
+    private static IntPtr GetShadowRoot(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var shadow = target.Bindings.document.ShadowRootOf(target.Node);
+        if (shadow is null) return JSValueMakeNull(ctx);
+        // A closed root reads as null from script, but rendering is
+        // identical (box generation never consults the mode).
+        if (!target.Bindings.shadowModes.TryGetValue(shadow.Id, out var mode) || mode != "open") return JSValueMakeNull(ctx);
+        return target.Bindings.WrapShadowRoot(shadow);
+    }
+
+    private static IntPtr GetShadowHost(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var host = target is null ? null : target.Bindings.document.HostOf(target.Node);
+        return host is null ? JSValueMakeNull(ctx) : target!.Bindings.WrapElement(host);
+    }
+
+    private static IntPtr GetShadowMode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is not null && target.Bindings.shadowModes.TryGetValue(target.Node.Id, out var mode))
+            return MakeString(ctx, mode);
+        return MakeString(ctx, "open");
+    }
+
+    private static IntPtr GetShadowNodeType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, 11);
+    }
+
+    /// <summary>A valid custom element name: lowercase ASCII start,
+    /// lowercase alphanumerics plus . _ -, at least one hyphen, and
+    /// never one of the reserved names.</summary>
+    private static bool IsValidCustomElementName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || !name.Contains('-')) return false;
+        if (name[0] is < 'a' or > 'z') return false;
+        foreach (var c in name)
+            if (!(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '_' or '-')) return false;
+        return name is not ("annotation-xml" or "color-profile" or "font-face" or "font-face-src"
+            or "font-face-uri" or "font-face-format" or "font-face-name" or "missing-glyph");
+    }
+
+    private IntPtr CustomElementsDefine(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (disposed) return JSValueMakeUndefined(ctx);
+        if (args.Length < 2)
+        { exception = MakeNamedError("TypeError", "customElements.define requires a name and a constructor."); return JSValueMakeUndefined(ctx); }
+        var name = ToManagedString(ctx, args[0]);
+        var ctor = args[1];
+        if (ctor == IntPtr.Zero || !JSValueIsObject(ctx, ctor) || !JSObjectIsFunction(ctx, ctor))
+        { exception = MakeNamedError("TypeError", "customElements.define requires a constructor function."); return JSValueMakeUndefined(ctx); }
+        if (!IsValidCustomElementName(name))
+        { exception = MakeNamedError("SyntaxError", $"'{name}' is not a valid custom element name."); return JSValueMakeUndefined(ctx); }
+        var key = name.ToLowerInvariant();
+        if (customElementRegistry.ContainsKey(key))
+        { exception = MakeNamedError("NotSupportedError", $"'{name}' is already defined as a custom element."); return JSValueMakeUndefined(ctx); }
+        if (customElementRegistry.Values.Any(d => d.Ctor == ctor))
+        { exception = MakeNamedError("NotSupportedError", "The constructor is already used for another custom element."); return JSValueMakeUndefined(ctx); }
+        // observedAttributes is read once at define time; a throwing
+        // getter fails the define itself.
+        var observed = Array.Empty<string>();
+        var observedProp = GetPropEx(ctx, ctor, "observedAttributes", out var observedEx);
+        if (observedEx != IntPtr.Zero) { exception = observedEx; return JSValueMakeUndefined(ctx); }
+        if (observedProp != IntPtr.Zero && !JSValueIsUndefined(ctx, observedProp) && !JSValueIsNull(ctx, observedProp))
+        {
+            if (!JSValueIsObject(ctx, observedProp))
+            { exception = MakeNamedError("TypeError", "observedAttributes must be an array."); return JSValueMakeUndefined(ctx); }
+            var lengthValue = GetPropEx(ctx, observedProp, "length", out var lengthEx);
+            if (lengthEx != IntPtr.Zero) { exception = lengthEx; return JSValueMakeUndefined(ctx); }
+            var length = lengthValue == IntPtr.Zero ? 0 : (int)Math.Clamp(JSValueToNumber(ctx, lengthValue, out _), 0, 1024);
+            var list = new List<string>();
+            for (uint i = 0; i < (uint)length; i++)
+            {
+                var item = JSObjectGetPropertyAtIndex(ctx, observedProp, i, out var itemEx);
+                if (itemEx != IntPtr.Zero) { exception = itemEx; return JSValueMakeUndefined(ctx); }
+                list.Add(ToManagedString(ctx, item));
+            }
+            observed = list.ToArray();
+        }
+        var isClass = IsClassConstructor(ctor);
+        JSValueProtect(ctx, ctor);
+        var definition = new CustomElementDefinition(key, ctor, observed, isClass);
+        customElementRegistry[key] = definition;
+        if (whenDefinedWaiters.Remove(key, out var waiters))
+            foreach (var (resolve, reject) in waiters)
+            {
+                CallWithOneArg(resolve, JSValueMakeUndefined(ctx));
+                if (resolve != IntPtr.Zero) JSValueUnprotect(context, resolve);
+                if (reject != IntPtr.Zero) JSValueUnprotect(context, reject);
+            }
+        // Upgrade pre-existing elements with this tag (parser,
+        // innerHTML and createElement output included).
+        foreach (var element in document.Descendants(document.DocumentNode)
+            .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, key, StringComparison.OrdinalIgnoreCase)).ToArray())
+            UpgradeElement(element, definition);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CustomElementsGet(IntPtr ctx, IntPtr[] args)
+    {
+        if (disposed || args.Length < 1) return JSValueMakeUndefined(ctx);
+        var key = ToManagedString(ctx, args[0]).ToLowerInvariant();
+        return customElementRegistry.TryGetValue(key, out var definition) ? definition.Ctor : JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CustomElementsWhenDefined(IntPtr ctx, IntPtr[] args)
+    {
+        var name = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "";
+        var promise = JSObjectMakeDeferredPromise(ctx, out var resolve, out var reject, out var promiseEx);
+        if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        JSValueProtect(ctx, resolve);
+        JSValueProtect(ctx, reject);
+        var key = name.ToLowerInvariant();
+        if (!IsValidCustomElementName(name))
+        {
+            CallWithOneArg(reject, MakeNamedError("SyntaxError", $"'{name}' is not a valid custom element name."));
+            JSValueUnprotect(ctx, resolve);
+            JSValueUnprotect(ctx, reject);
+            return promise;
+        }
+        if (customElementRegistry.ContainsKey(key))
+        {
+            CallWithOneArg(resolve, JSValueMakeUndefined(ctx));
+            JSValueUnprotect(ctx, resolve);
+            JSValueUnprotect(ctx, reject);
+            return promise;
+        }
+        if (!whenDefinedWaiters.TryGetValue(key, out var list)) whenDefinedWaiters[key] = list = new();
+        list.Add((resolve, reject));
+        return promise;
+    }
+
+    private bool IsClassConstructor(IntPtr ctor)
+    {
+        try
+        {
+            var fn = GetGlobalProp("Function");
+            if (fn == IntPtr.Zero) return true;
+            var proto = GetNamedProp(context, fn, "prototype");
+            if (proto == IntPtr.Zero) return true;
+            var toStringFn = GetNamedProp(context, proto, "toString");
+            if (toStringFn == IntPtr.Zero || !JSObjectIsFunction(context, toStringFn)) return true;
+            var result = JSObjectCallAsFunction(context, toStringFn, ctor, 0, IntPtr.Zero, out var ex);
+            if (ex != IntPtr.Zero || result == IntPtr.Zero) return true;
+            return ToManagedString(context, result).StartsWith("class ", StringComparison.Ordinal);
+        }
+        catch { return true; }
+    }
+
+    /// <summary>The host half of the HTMLElement constructor: during
+    /// an upgrade (a pending node is on the stack) it returns the
+    /// pending node's wrapper, so `new Ctor()` runs the derived
+    /// constructor with the wrapper as this. Any other construction
+    /// is the platform's illegal-constructor TypeError.</summary>
+    private IntPtr ConstructHTMLElementFromHost(IntPtr ctx, IntPtr[] args)
+    {
+        if (!disposed && pendingUpgradeStack.Count > 0)
+        {
+            var node = pendingUpgradeStack.Peek();
+            servedUpgradeStack.Push(node);
+            return WrapElement(node);
+        }
+        pendingHostException = MakeNamedError("TypeError", "Illegal constructor.");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Runs the user constructor for one element and marks
+    /// it customized. Classes construct via `new Ctor()` through the
+    /// pending-node bridge; plain functions are called with the
+    /// wrapper as this. A throwing constructor leaves the element
+    /// uncustomized and its exception is reported through the
+    /// engine's normal error reporting.</summary>
+    private void UpgradeElement(BrowserDocument.Node node, CustomElementDefinition definition)
+    {
+        if (disposed || customizedElements.ContainsKey(node.Id) || !upgradingIds.Add(node.Id)) return;
+        try
+        {
+            if (disposed) return;
+            var wrapper = WrapElement(node);
+            var servedBase = servedUpgradeStack.Count;
+            pendingUpgradeStack.Push(node);
+            IntPtr exception = IntPtr.Zero;
+            try
+            {
+                if (definition.IsClass)
+                    JSObjectCallAsConstructor(context, definition.Ctor, 0, IntPtr.Zero, out exception);
+                else
+                    JSObjectCallAsFunction(context, definition.Ctor, wrapper, 0, IntPtr.Zero, out exception);
+            }
+            finally
+            {
+                if (pendingUpgradeStack.Count > 0 && ReferenceEquals(pendingUpgradeStack.Peek(), node))
+                    pendingUpgradeStack.Pop();
+            }
+            BrowserDocument.Node? served = null;
+            if (definition.IsClass)
+            {
+                served = servedUpgradeStack.Count == servedBase + 1 ? servedUpgradeStack.Pop() : null;
+                while (servedUpgradeStack.Count > servedBase) servedUpgradeStack.Pop();
+            }
+            else
+            {
+                while (servedUpgradeStack.Count > servedBase) servedUpgradeStack.Pop();
+            }
+            if (exception != IntPtr.Zero)
+            {
+                scheduler.Errors.Add($"custom element '{definition.Name}' constructor: {ToManagedString(context, exception)}");
+                return;
+            }
+            if (disposed) return;
+            if (definition.IsClass && !ReferenceEquals(served, node))
+            {
+                scheduler.Errors.Add($"custom element '{definition.Name}': constructor did not initialize the upgraded element.");
+                return;
+            }
+            // The wrapper gains the custom prototype so prototype
+            // methods resolve; the repair pass re-attaches any
+            // static element functions the adoption dropped.
+            var proto = GetNamedProp(context, definition.Ctor, "prototype");
+            if (proto != IntPtr.Zero && !JSValueIsUndefined(context, proto) && !JSValueIsNull(context, proto))
+            {
+                var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+                try
+                {
+                    Marshal.WriteIntPtr(buffer, 0, wrapper);
+                    Marshal.WriteIntPtr(buffer, IntPtr.Size, proto);
+                    JSObjectCallAsFunction(context, setPrototypeHelper, JSContextGetGlobalObject(context), 2, buffer, out var setEx);
+                    if (setEx != IntPtr.Zero)
+                    {
+                        scheduler.Errors.Add($"custom element '{definition.Name}' prototype adoption: {ToManagedString(context, setEx)}");
+                        return;
+                    }
+                    Marshal.WriteIntPtr(buffer, 0, wrapper);
+                    Marshal.WriteIntPtr(buffer, IntPtr.Size, elementStaticsTemplate);
+                    JSObjectCallAsFunction(context, repairStaticsHelper, JSContextGetGlobalObject(context), 2, buffer, out var repairEx);
+                    if (repairEx != IntPtr.Zero)
+                        scheduler.Errors.Add($"custom element '{definition.Name}' static repair: {ToManagedString(context, repairEx)}");
+                }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+            customizedElements[node.Id] = definition;
+            // Attributes already present replay as (name, null, value).
+            foreach (var attribute in definition.ObservedAttributes)
+            {
+                var current = node.GetAttribute(attribute);
+                if (current is not null) FireAttributeChanged(node, attribute, null, current);
+            }
+            if (IsEffectivelyConnected(node)) FireConnected(node);
+        }
+        finally { upgradingIds.Remove(node.Id); }
+    }
+
+    /// <summary>Calls one lifecycle method on an element's wrapper
+    /// when present and callable; a throwing callback is reported
+    /// through the engine's normal error reporting.</summary>
+    private void CallLifecycleMethod(BrowserDocument.Node node, string method, IntPtr[] args)
+    {
+        if (disposed) return;
+        if (!wrappers.TryGetValue(node.Id, out var wrapper)) return;
+        var fn = GetNamedProp(context, wrapper, method);
+        if (fn == IntPtr.Zero || !JSValueIsObject(context, fn) || !JSObjectIsFunction(context, fn)) return;
+        var buffer = IntPtr.Zero;
+        try
+        {
+            if (args.Length > 0)
+            {
+                buffer = Marshal.AllocHGlobal(IntPtr.Size * args.Length);
+                for (int i = 0; i < args.Length; i++) Marshal.WriteIntPtr(buffer, i * IntPtr.Size, args[i]);
+            }
+            JSObjectCallAsFunction(context, fn, wrapper, (nuint)args.Length, buffer, out var ex);
+            if (ex != IntPtr.Zero) scheduler.Errors.Add($"{method}: {ToManagedString(context, ex)}");
+        }
+        finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
+    }
+
+    private void FireConnected(BrowserDocument.Node node)
+    {
+        if (customizedElements.ContainsKey(node.Id))
+            CallLifecycleMethod(node, "connectedCallback", []);
+    }
+
+    private void FireDisconnected(BrowserDocument.Node node)
+    {
+        if (customizedElements.ContainsKey(node.Id))
+            CallLifecycleMethod(node, "disconnectedCallback", []);
+    }
+
+    private void FireAttributeChanged(BrowserDocument.Node node, string name, string? oldValue, string? newValue)
+    {
+        if (disposed || !customizedElements.TryGetValue(node.Id, out var definition)) return;
+        if (!definition.ObservedAttributes.Any(a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase))) return;
+        var reported = node.Namespace is null or "http://www.w3.org/1999/xhtml" ? name.ToLowerInvariant() : name;
+        CallLifecycleMethod(node, "attributeChangedCallback",
+        [
+            MakeString(context, reported),
+            oldValue is null ? JSValueMakeNull(context) : MakeString(context, oldValue),
+            newValue is null ? JSValueMakeNull(context) : MakeString(context, newValue),
+        ]);
+    }
+
+    /// <summary>Whether a node renders as connected: the light tree
+    /// reaches the document, or the shadow tree's host does.</summary>
+    private bool IsEffectivelyConnected(BrowserDocument.Node node)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+            if (current.Id == document.DocumentNode.Id) return true;
+        var top = node;
+        while (top.Parent is not null) top = top.Parent;
+        return document.HostOf(top) is { } host && IsEffectivelyConnected(host);
+    }
+
+    private void ForEachInComposedTree(BrowserDocument.Node node, Action<BrowserDocument.Node> action)
+    {
+        action(node);
+        foreach (var child in document.Descendants(node))
+        {
+            action(child);
+            if (document.ShadowRootOf(child) is { } shadow)
+                ForEachInComposedTree(shadow, action);
+        }
+        if (document.ShadowRootOf(node) is { } own)
+            ForEachInComposedTree(own, action);
+    }
+
+    /// <summary>Insertion/removal detection for lifecycle callbacks,
+    /// off the same mutation journal MutationObserver uses.
+    /// Delivery is synchronous at the mutation point. A move across
+    /// the connected boundary fires disconnected (for a connected
+    /// old parent) then connected (for a connected new parent), as
+    /// the removal-then-insertion steps do.</summary>
+    private void OnDocumentMutatedForCustomElements(BrowserMutation mutation)
+    {
+        if (disposed) return;
+        if (mutation.Kind == "release")
+        {
+            customizedElements.Remove(mutation.NodeId);
+            return;
+        }
+        if (mutation.Kind is not ("move" or "detach")) return;
+        if (customizedElements.Count == 0 && customElementRegistry.Count == 0) return;
+        var node = document.GetById(mutation.NodeId);
+        if (node is null) return;
+        var oldParent = mutation.OldParentId is null ? null : document.GetById(mutation.OldParentId);
+        var wasConnected = oldParent is not null && IsEffectivelyConnected(oldParent);
+        var isConnected = IsEffectivelyConnected(node);
+        if (mutation.Kind == "detach" && node.Parent is not null) return;
+        if (wasConnected) ForEachInComposedTree(node, FireDisconnected);
+        if (isConnected) ForEachInComposedTree(node, FireConnected);
+    }
+
     private IntPtr InterfaceHasInstance(IntPtr ctx, IntPtr thisObject, IntPtr[] args)
     {
-        if (args.Length < 1 || !interfaceNames.TryGetValue(thisObject, out var name) || !JSValueIsObject(ctx, args[0]))
+        if (args.Length < 1 || !JSValueIsObject(ctx, args[0]))
             return JSValueMakeBoolean(ctx, false);
+        if (!interfaceNames.TryGetValue(thisObject, out var name))
+        {
+            // A user constructor that inherited a platform
+            // Symbol.hasInstance (class X extends HTMLElement):
+            // fall back to the ordinary prototype-chain walk
+            // (isPrototypeOf), without which every such
+            // instanceof reads false. The walk runs in script:
+            // the native prototype accessor is unreliable on
+            // class-object wrappers in this build.
+            if (ordinaryInstanceOfHelper == IntPtr.Zero) return JSValueMakeBoolean(ctx, false);
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            try
+            {
+                Marshal.WriteIntPtr(buffer, 0, args[0]);
+                Marshal.WriteIntPtr(buffer, IntPtr.Size, thisObject);
+                var result = JSObjectCallAsFunction(ctx, ordinaryInstanceOfHelper, JSContextGetGlobalObject(ctx), 2, buffer, out _);
+                return JSValueMakeBoolean(ctx, result != IntPtr.Zero && JSValueToBoolean(ctx, result));
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
         var obj = args[0];
         if (obj == JSContextGetGlobalObject(ctx))
             return JSValueMakeBoolean(ctx, name == "EventTarget");
@@ -7318,6 +8159,7 @@ internal sealed class DomBindings : IDisposable
                 "Document" => node.Kind == BrowserNodeKind.Document,
                 "Element" => node.Kind == BrowserNodeKind.Element,
                 "HTMLElement" => node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node),
+                "ShadowRoot" => node.Kind == BrowserNodeKind.Element && target.Bindings.document.HostOf(node) is not null,
                 "CharacterData" => node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment,
                 "Text" => node.Kind == BrowserNodeKind.Text,
                 "Comment" => node.Kind == BrowserNodeKind.Comment,
@@ -7968,6 +8810,844 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr RejectedPromise(IntPtr ctx, IntPtr value) => SettledNativePromise(ctx, value, reject: true);
 
+
+    // ---- Font Loading API (FontFace + document.fonts, section 110) ----
+    //
+    // The set lives host-side (Rendering's FontFaceSet, behind
+    // IFontLoadingBridge — Core may not reference it); these
+    // wrappers only read attributes and ask for transitions. URL
+    // loads fetch through the page's checked script transport (the
+    // same IPageNetworkBridge as fetch()); completion arrives on
+    // the engine task queue, so settlement touches JS on the engine
+    // thread. Background @font-face settlement arrives the same
+    // way (NotifyFontFaceSettled, queued by the host). Promises are
+    // native deferred promises, never the page-replaceable global.
+
+    private IntPtr fontFaceClass;
+    private IntPtr fontFaceCtorObject;
+    private IntPtr fontSetClass;
+    private IntPtr fontsWrapper;
+    private readonly Dictionary<object, FontFaceState> fontFaces = new(ReferenceEqualityComparer.Instance);
+    private readonly List<(IntPtr Resolve, IntPtr Reject)> readyWaiters = [];
+
+    private sealed class FontFaceState(DomBindings bindings, IFontFaceHandle handle)
+    {
+        public DomBindings Bindings = bindings;
+        public IFontFaceHandle Handle = handle;
+        public byte[]? Bytes;
+        public string? Url;
+        public string Display = "auto";
+        public string Stretch = "normal";
+        public IntPtr Wrapper;
+        public IntPtr Resolve;
+        public IntPtr Reject;
+        public IntPtr Loaded;
+        public bool Settled;
+        public readonly List<Action<bool>> SettledHooks = [];
+    }
+
+    private sealed class FontFaceHolder(FontFaceState state) { public FontFaceState State = state; }
+
+    private static FontFaceState? FontFaceOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as FontFaceHolder)?.State;
+    }
+
+    private static readonly CallAsConstructorCallback constructFontFace = ConstructFontFace;
+    private static readonly GetPropertyCallback getFontFaceFamily = GetFontFaceFamily;
+    private static readonly GetPropertyCallback getFontFaceStyle = GetFontFaceStyle;
+    private static readonly GetPropertyCallback getFontFaceWeight = GetFontFaceWeight;
+    private static readonly GetPropertyCallback getFontFaceStretch = GetFontFaceStretch;
+    private static readonly GetPropertyCallback getFontFaceDisplay = GetFontFaceDisplay;
+    private static readonly GetPropertyCallback getFontFaceStatus = GetFontFaceStatus;
+    private static readonly GetPropertyCallback getFontFaceLoaded = GetFontFaceLoaded;
+    private static readonly CallAsFunctionCallback callFontFaceLoad = CallFontFaceLoad;
+    private static readonly GetPropertyCallback getDocumentFonts = GetDocumentFonts;
+    private static readonly GetPropertyCallback getFontsSize = GetFontsSize;
+    private static readonly GetPropertyCallback getFontsReady = GetFontsReady;
+    private static readonly CallAsFunctionCallback callFontsAdd = CallFontsAdd;
+    private static readonly CallAsFunctionCallback callFontsDelete = CallFontsDelete;
+    private static readonly CallAsFunctionCallback callFontsHas = CallFontsHas;
+    private static readonly CallAsFunctionCallback callFontsClear = CallFontsClear;
+    private static readonly CallAsFunctionCallback callFontsForEach = CallFontsForEach;
+    private static readonly CallAsFunctionCallback callFontsKeys = CallFontsKeys;
+    private static readonly CallAsFunctionCallback callFontsValues = CallFontsValues;
+    private static readonly CallAsFunctionCallback callFontsEntries = CallFontsEntries;
+    private static readonly CallAsFunctionCallback callFontsLoad = CallFontsLoad;
+    private static readonly CallAsFunctionCallback callFontsCheck = CallFontsCheck;
+
+    private void InstallFontLoading()
+    {
+        fontFaceClass = CreateConstructibleClass("NctFontFace",
+        [
+            ("family", getFontFaceFamily, null, 2),
+            ("style", getFontFaceStyle, null, 2),
+            ("weight", getFontFaceWeight, null, 2),
+            ("stretch", getFontFaceStretch, null, 2),
+            ("display", getFontFaceDisplay, null, 2),
+            ("status", getFontFaceStatus, null, 2),
+            ("loaded", getFontFaceLoaded, null, 2),
+        ],
+        [
+            ("load", callFontFaceLoad, 0),
+        ], constructFontFace, throwWithoutNew);
+        fontFaceCtorObject = JSObjectMakeConstructor(context, fontFaceClass, constructFontFace);
+        constructorBindings[fontFaceCtorObject] = this;
+        SetGlobal("FontFace", fontFaceCtorObject);
+        fontSetClass = CreateClass("NctFontFaceSet",
+        [
+            ("size", getFontsSize, null, 2),
+            ("ready", getFontsReady, null, 2),
+        ],
+        [
+            ("add", callFontsAdd, 0),
+            ("delete", callFontsDelete, 0),
+            ("has", callFontsHas, 0),
+            ("clear", callFontsClear, 0),
+            ("forEach", callFontsForEach, 0),
+            ("keys", callFontsKeys, 0),
+            ("values", callFontsValues, 0),
+            ("entries", callFontsEntries, 0),
+            ("load", callFontsLoad, 0),
+            ("check", callFontsCheck, 0),
+        ]);
+        // One wrapper per bindings (document.fonts is specified to
+        // return the same object). The Set's [Symbol.iterator] is
+        // tagged on the instance — there is only ever this one.
+        fontsWrapper = JSObjectMake(context, fontSetClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        JSValueProtect(context, fontsWrapper);
+        if (tagIterableFunction != IntPtr.Zero)
+            CallTagFunction(tagIterableFunction, [fontsWrapper, MakeString(context, "values")]);
+    }
+
+    private static IntPtr GetDocumentFonts(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = TargetOf(obj)?.Bindings ?? BindingsOfObject(obj);
+        if (bindings is null || bindings.disposed || bindings.fontsWrapper == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        return bindings.fontsWrapper;
+    }
+
+    /// <summary>Parses a FontFace source string: either a bare URL or
+    /// the CSS url(...) form (quotes stripped). Data: URLs are not
+    /// carried (the checked script transport has no data: branch);
+    /// local() is not carried either, like the @font-face parser.</summary>
+    private static string? ParseFontSourceUrl(string source)
+    {
+        var trimmed = source.Trim();
+        if (trimmed.StartsWith("url(", StringComparison.OrdinalIgnoreCase) && trimmed.EndsWith(")"))
+        {
+            var inner = trimmed[4..^1].Trim();
+            if (inner.Length >= 2 && inner[0] is '"' or '\'' && inner[^1] == inner[0])
+                inner = inner[1..^1];
+            trimmed = inner.Trim();
+        }
+        if (trimmed.Length == 0 || trimmed.StartsWith("local(", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return null;
+        return trimmed;
+    }
+
+    /// <summary>Parses a font-weight descriptor: a number, "normal"
+    /// (400), "bold" (700), or a "min max" range pair.</summary>
+    private static (int Min, int Max) ParseFontWeight(string? descriptor, int defaultMin = 400, int defaultMax = 400)
+    {
+        if (string.IsNullOrWhiteSpace(descriptor)) return (defaultMin, defaultMax);
+        var token = descriptor.Trim().ToLowerInvariant();
+        if (token == "normal") return (400, 400);
+        if (token == "bold") return (700, 700);
+        var parts = token.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 1 && int.TryParse(parts[0], out var lo))
+        {
+            var hi = parts.Length >= 2 && int.TryParse(parts[1], out var parsed) ? parsed : lo;
+            return (Math.Clamp(Math.Min(lo, hi), 1, 1000), Math.Clamp(Math.Max(lo, hi), 1, 1000));
+        }
+        return (defaultMin, defaultMax);
+    }
+
+    private static string NormalizeFontStyle(string? descriptor)
+    {
+        var token = descriptor?.Trim().ToLowerInvariant().Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        return token is "italic" or "oblique" ? token : "normal";
+    }
+
+    private static IntPtr ConstructFontFace(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        if (bindings.fonts is null)
+        {
+            exception = bindings.MakeNamedError("TypeError", "Font loading is unavailable in this context.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (count < 2)
+        {
+            exception = bindings.MakeNamedError("TypeError", "FontFace requires a family and a source.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var args = ReadArgs(arguments, (int)count);
+        if (!JSValueIsString(ctx, args[0]) || ToManagedString(ctx, args[0]).Trim().Length == 0)
+        {
+            exception = bindings.MakeNamedError("TypeError", "FontFace requires a non-empty family name.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var family = ToManagedString(ctx, args[0]).Trim();
+        // Unquote a quoted family ("'Test Face'" -> "Test Face").
+        if (family.Length >= 2 && family[0] is '"' or '\'' && family[^1] == family[0])
+            family = family[1..^1];
+        byte[]? bytes = null;
+        string? url = null;
+        if (JSValueIsString(ctx, args[1]))
+        {
+            url = ParseFontSourceUrl(ToManagedString(ctx, args[1]));
+            if (url is null)
+            {
+                exception = bindings.MakeNamedError("TypeError", "FontFace source is not a usable URL (local() and data: sources are not carried).");
+                return JSValueMakeUndefined(ctx);
+            }
+        }
+        else if (BytesFromBufferSource(ctx, args[1]) is { } bufferBytes)
+        {
+            bytes = bufferBytes;
+        }
+        else
+        {
+            exception = bindings.MakeNamedError("TypeError", "FontFace source must be a URL string, an ArrayBuffer or a typed-array view.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var (weightMin, weightMax) = (400, 400);
+        var style = "normal";
+        var display = "auto";
+        var stretch = "normal";
+        if (count >= 3 && JSValueIsObject(ctx, args[2]))
+        {
+            var styleProp = bindings.GetStringProp(ctx, args[2], "style");
+            if (styleProp is not null) style = NormalizeFontStyle(styleProp);
+            var weightProp = bindings.GetStringProp(ctx, args[2], "weight");
+            if (weightProp is not null) (weightMin, weightMax) = ParseFontWeight(weightProp);
+            else
+            {
+                var weightValue = GetNamedProp(ctx, args[2], "weight");
+                if (weightValue != IntPtr.Zero && JSValueIsNumber(ctx, weightValue))
+                {
+                    var n = (int)JSValueToNumber(ctx, weightValue, out _);
+                    if (!double.IsNaN(n)) weightMin = weightMax = Math.Clamp(n, 1, 1000);
+                }
+            }
+            var displayProp = bindings.GetStringProp(ctx, args[2], "display");
+            if (!string.IsNullOrWhiteSpace(displayProp)) display = displayProp.Trim();
+            var stretchProp = bindings.GetStringProp(ctx, args[2], "stretch");
+            if (!string.IsNullOrWhiteSpace(stretchProp)) stretch = stretchProp.Trim();
+        }
+        var handle = bindings.fonts.Add(family, url ?? "", weightMin, weightMax, style);
+        var state = new FontFaceState(bindings, handle) { Bytes = bytes, Url = url, Display = display, Stretch = stretch };
+        var wrapper = JSObjectMake(ctx, bindings.fontFaceClass, GCHandle.ToIntPtr(GCHandle.Alloc(new FontFaceHolder(state))));
+        state.Wrapper = wrapper;
+        JSValueProtect(ctx, wrapper);
+        // A face seeded from an already-settled entry (an @font-face
+        // rule whose fetch landed before script first touched it)
+        // reports a pre-settled loaded promise; otherwise the
+        // deferred triple below settles when the load does.
+        if (handle.Status == "loaded")
+        {
+            state.Settled = true;
+            state.Loaded = SettledNativePromise(ctx, wrapper, reject: false);
+        }
+        else if (handle.Status == "error")
+        {
+            state.Settled = true;
+            state.Loaded = SettledNativePromise(ctx,
+                MakeNamedErrorStatic(ctx, "NetworkError", "The font failed to load."), reject: true);
+        }
+        else
+        {
+            var promise = JSObjectMakeDeferredPromise(ctx, out var resolve, out var reject, out var promiseEx);
+            if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero)
+            {
+                exception = bindings.MakeNamedError("OperationError", "FontFace could not create its loaded promise.");
+                return JSValueMakeUndefined(ctx);
+            }
+            state.Loaded = promise;
+            state.Resolve = resolve;
+            state.Reject = reject;
+            JSValueProtect(ctx, resolve);
+            JSValueProtect(ctx, reject);
+        }
+        lock (bindings.fontFaces) bindings.fontFaces[handle] = state;
+        return wrapper;
+    }
+
+    private static IntPtr GetFontFaceFamily(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return FontFaceOf(obj) is { } state ? MakeString(ctx, state.Handle.Family) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetFontFaceStyle(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return FontFaceOf(obj) is { } state ? MakeString(ctx, state.Handle.Style) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetFontFaceWeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (FontFaceOf(obj) is not { } state) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, state.Handle.WeightMin == state.Handle.WeightMax
+            ? state.Handle.WeightMin.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : state.Handle.WeightMin.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + state.Handle.WeightMax.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    private static IntPtr GetFontFaceStretch(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return FontFaceOf(obj) is { } state ? MakeString(ctx, state.Stretch) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetFontFaceDisplay(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return FontFaceOf(obj) is { } state ? MakeString(ctx, state.Display) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetFontFaceStatus(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return FontFaceOf(obj) is { } state ? MakeString(ctx, state.Handle.Status) : JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetFontFaceLoaded(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return FontFaceOf(obj) is { } state ? state.Loaded : JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Starts (or joins) a face load: byte sources decode
+    /// through the host bridge inline; URL sources fetch through the
+    /// page's checked script transport and decode on completion.
+    /// Returns the face's loaded promise in every case.</summary>
+    private static IntPtr CallFontFaceLoad(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (FontFaceOf(thisObject) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        state.Bindings.StartFaceLoad(state);
+        return state.Loaded;
+    }
+
+    /// <summary>Engine-thread only: every entry point (load(),
+    /// fonts.load(), the background @font-face notification) funnels
+    /// through here, so a face loads at most once and every waiter
+    /// shares one promise.</summary>
+    private void StartFaceLoad(FontFaceState state)
+    {
+        if (disposed || state.Settled) return;
+        if (state.Handle.Status == "loaded")
+        {
+            // Already landed (a background fetch settled it first):
+            // adopt the settled promise without refetching.
+            SettleFace(state, true, null);
+            return;
+        }
+        if (state.Handle.Status == "loading" && state.Resolve != IntPtr.Zero) return;
+        if (state.Handle.Status == "error" || state.Resolve == IntPtr.Zero)
+            ResetFacePromise(state);
+        fonts?.MarkLoading(state.Handle);
+        if (state.Bytes is { } bytes)
+        {
+            var error = fonts?.RegisterBytes(state.Handle, bytes);
+            SettleFace(state, error is null, error);
+            return;
+        }
+        if (network is null || state.Url is null)
+        {
+            var error = "Font loading is unavailable for this source.";
+            fonts?.MarkError(state.Handle, error);
+            SettleFace(state, false, error);
+            return;
+        }
+        network.Fetch(new PageFetchRequest(state.Url, "GET", [], null, null, "same-origin", "cors"),
+            (result, failure) => OnFontUrlLoaded(state, result, failure));
+    }
+
+    /// <summary>Replaces a spent promise triple so a retry (after an
+    /// error, or a second load() call) hands out a fresh loaded
+    /// promise. Earlier promises keep their settlement.</summary>
+    private void ResetFacePromise(FontFaceState state)
+    {
+        if (state.Resolve != IntPtr.Zero) JSValueUnprotect(context, state.Resolve);
+        if (state.Reject != IntPtr.Zero) JSValueUnprotect(context, state.Reject);
+        state.Resolve = state.Reject = IntPtr.Zero;
+        state.Settled = false;
+        var promise = JSObjectMakeDeferredPromise(context, out var resolve, out var reject, out var promiseEx);
+        if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero)
+        {
+            state.Loaded = RejectedPromise(context,
+                MakeNamedError("OperationError", "FontFace could not create its loaded promise."));
+            return;
+        }
+        state.Loaded = promise;
+        state.Resolve = resolve;
+        state.Reject = reject;
+        JSValueProtect(context, resolve);
+        JSValueProtect(context, reject);
+    }
+
+    /// <summary>Completion of a FontFace URL fetch, on the engine
+    /// task queue: non-200 and empty bodies fail like the @font-face
+    /// fetch ("HTTP {code}"), decodable bytes register and settle.</summary>
+    private void OnFontUrlLoaded(FontFaceState state, PageFetchResult? result, PageFetchFailure? failure)
+    {
+        if (disposed || state.Settled || fonts is null) return;
+        if (!fontFaces.ContainsKey(state.Handle)) return;
+        string? error = failure?.Message;
+        if (error is null)
+        {
+            if (result is null || result.Status != 200) error = $"HTTP {result?.Status ?? 0}";
+            else if (result.Bytes.Length == 0) error = "the font data is empty";
+        }
+        if (error is null) error = fonts.RegisterBytes(state.Handle, result!.Bytes);
+        else fonts.MarkError(state.Handle, error);
+        SettleFace(state, error is null, error);
+    }
+
+    private void SettleFace(FontFaceState state, bool ok, string? error)
+    {
+        if (state.Settled) return;
+        state.Settled = true;
+        if (ok) CallWithOneArg(state.Resolve, state.Wrapper);
+        else CallWithOneArg(state.Reject, MakeNamedError("NetworkError", error ?? "The font failed to load."));
+        if (state.Resolve != IntPtr.Zero) JSValueUnprotect(context, state.Resolve);
+        if (state.Reject != IntPtr.Zero) JSValueUnprotect(context, state.Reject);
+        state.Resolve = state.Reject = IntPtr.Zero;
+        var hooks = state.SettledHooks.ToArray();
+        state.SettledHooks.Clear();
+        foreach (var hook in hooks) hook(ok);
+        CheckReadyPromises();
+    }
+
+    /// <summary>Background @font-face settlement, marshalled by the
+    /// host onto the engine task queue: settles the face's loaded
+    /// promise (when script has wrapped it) and re-checks ready.</summary>
+    internal void OnBackgroundFontFaceSettled(object handle)
+    {
+        if (disposed || fonts is null) return;
+        FontFaceState? state;
+        lock (fontFaces) fontFaces.TryGetValue(handle, out state);
+        if (state is not null && !state.Settled)
+            SettleFace(state, state.Handle.Status == "loaded", state.Handle.Status == "loaded" ? null : "The font failed to load.");
+        else CheckReadyPromises();
+    }
+
+    /// <summary>Wraps a host-set entry, creating the script face on
+    /// first touch. Engine-thread only.</summary>
+    private FontFaceState GetOrCreateFaceState(IFontFaceHandle handle)
+    {
+        lock (fontFaces) if (fontFaces.TryGetValue(handle, out var existing)) return existing;
+        var state = new FontFaceState(this, handle) { Url = handle.Source.Length > 0 ? handle.Source : null };
+        var wrapper = JSObjectMake(context, fontFaceClass, GCHandle.ToIntPtr(GCHandle.Alloc(new FontFaceHolder(state))));
+        state.Wrapper = wrapper;
+        JSValueProtect(context, wrapper);
+        if (handle.Status == "loaded")
+        {
+            state.Settled = true;
+            state.Loaded = ResolvedPromise(context, wrapper);
+        }
+        else if (handle.Status == "error")
+        {
+            state.Settled = true;
+            state.Loaded = RejectedPromise(context, MakeNamedError("NetworkError", "The font failed to load."));
+        }
+        else
+        {
+            var promise = JSObjectMakeDeferredPromise(context, out var resolve, out var reject, out var promiseEx);
+            if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero)
+            {
+                state.Settled = true;
+                state.Loaded = RejectedPromise(context, MakeNamedError("OperationError", "FontFace could not create its loaded promise."));
+            }
+            else
+            {
+                state.Loaded = promise;
+                state.Resolve = resolve;
+                state.Reject = reject;
+                JSValueProtect(context, resolve);
+                JSValueProtect(context, reject);
+            }
+        }
+        lock (fontFaces) fontFaces[handle] = state;
+        return state;
+    }
+
+    private static IntPtr GetFontsSize(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = BindingsOfObject(obj);
+        if (bindings is null || bindings.disposed || bindings.fonts is null) return JSValueMakeUndefined(ctx);
+        return JSValueMakeNumber(ctx, bindings.fonts.Snapshot().Count);
+    }
+
+    private static IntPtr GetFontsReady(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(obj) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        var promise = JSObjectMakeDeferredPromise(ctx, out var resolve, out var reject, out var promiseEx);
+        if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        JSValueProtect(ctx, resolve);
+        JSValueProtect(ctx, reject);
+        // A fresh promise every access (per spec); when nothing is
+        // pending it resolves immediately with the set.
+        if (!bindings.fonts.HasPending())
+        {
+            bindings.CallWithOneArg(resolve, bindings.fontsWrapper);
+            JSValueUnprotect(ctx, resolve);
+            JSValueUnprotect(ctx, reject);
+            return promise;
+        }
+        bindings.readyWaiters.Add((resolve, reject));
+        return promise;
+    }
+
+    /// <summary>Resolves every pending ready promise with the set.
+    /// Engine-thread only; called after each face settlement.</summary>
+    private void CheckReadyPromises()
+    {
+        if (disposed || fonts is null || fontsWrapper == IntPtr.Zero) return;
+        if (fonts.HasPending() || readyWaiters.Count == 0) return;
+        var waiters = readyWaiters.ToArray();
+        readyWaiters.Clear();
+        foreach (var (resolve, reject) in waiters)
+        {
+            CallWithOneArg(resolve, fontsWrapper);
+            JSValueUnprotect(context, resolve);
+            JSValueUnprotect(context, reject);
+        }
+    }
+
+    private static IntPtr CallFontsAdd(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        if (count < 1 || FontFaceOf(ReadArg(arguments, 0)) is not { } state) return thisObject;
+        if (!bindings.fonts.Contains(state.Handle)
+            && !(ReferenceEquals(state.Bindings.fonts, bindings.fonts) && bindings.fonts.Adopt(state.Handle)))
+        {
+            // A face from another context: the host set holds its own
+            // entries, so an equivalent entry is added (the foreign
+            // object itself is not adopted — a documented limit).
+            bindings.fonts.Add(state.Handle.Family, state.Handle.Source,
+                state.Handle.WeightMin, state.Handle.WeightMax, state.Handle.Style);
+        }
+        return thisObject;
+    }
+
+    private static IntPtr CallFontsDelete(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        if (count < 1 || FontFaceOf(ReadArg(arguments, 0)) is not { } state)
+            return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, bindings.fonts.Remove(state.Handle));
+    }
+
+    private static IntPtr CallFontsHas(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        if (count < 1 || FontFaceOf(ReadArg(arguments, 0)) is not { } state)
+            return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, bindings.fonts.Contains(state.Handle));
+    }
+
+    private static IntPtr CallFontsClear(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        bindings.fonts.Clear();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallFontsForEach(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null
+            || count < 1 || !JSValueIsObject(ctx, ReadArg(arguments, 0))) return JSValueMakeUndefined(ctx);
+        var callback = ReadArg(arguments, 0);
+        var thisArg = count >= 2 ? ReadArg(arguments, 1) : JSValueMakeUndefined(ctx);
+        foreach (var handle in bindings.fonts.Snapshot())
+        {
+            var wrapper = bindings.GetOrCreateFaceState(handle).Wrapper;
+            var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+            try
+            {
+                Marshal.Copy([wrapper, wrapper, thisObject], 0, args, 3);
+                JSObjectCallAsFunction(ctx, callback, thisArg, 3, args, out var callException);
+                if (callException != IntPtr.Zero) { exception = callException; break; }
+            }
+            finally { Marshal.FreeHGlobal(args); }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Iteration rides the realm's own Array iterator (the
+    /// Headers pattern): the method builds a snapshot array and
+    /// returns its values() iterator.</summary>
+    private IntPtr FacesArrayIterator(IntPtr[] items)
+    {
+        var array = MakeArray(items);
+        var values = GetNamedProp(context, array, "values");
+        if (values == IntPtr.Zero || !JSObjectIsFunction(context, values)) return JSValueMakeUndefined(context);
+        return JSObjectCallAsFunction(context, values, array, 0, IntPtr.Zero, out _);
+    }
+
+    private static IntPtr CallFontsKeys(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // Set semantics: keys() yields the values.
+        return CallFontsValues(ctx, function, thisObject, count, arguments, out exception);
+    }
+
+    private static IntPtr CallFontsValues(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        return bindings.FacesArrayIterator(bindings.fonts.Snapshot()
+            .Select(h => bindings.GetOrCreateFaceState(h).Wrapper).ToArray());
+    }
+
+    private static IntPtr CallFontsEntries(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        var pairs = bindings.fonts.Snapshot()
+            .Select(h => bindings.GetOrCreateFaceState(h).Wrapper).ToArray();
+        var items = new IntPtr[pairs.Length];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            try
+            {
+                Marshal.Copy([pairs[i], pairs[i]], 0, buffer, 2);
+                items[i] = JSObjectMakeArray(ctx, 2, buffer, out _);
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        return bindings.FacesArrayIterator(items);
+    }
+
+    /// <summary>A parsed CSS font shorthand-ish value: families plus
+    /// the requested weight and style. The text argument of load /
+    /// check is accepted and ignored (no unicode-range filtering in
+    /// this subset).</summary>
+    private sealed record ParsedFontRequest(List<string> Families, int Weight, string Style);
+
+    private static ParsedFontRequest? ParseFontRequest(string font)
+    {
+        // Tokenize respecting quotes; '/' only matters glued to a
+        // size (16px/1.5) — a standalone '/' introduces line-height.
+        var tokens = new List<string>();
+        var current = new System.Text.StringBuilder();
+        var quote = '\0';
+        foreach (var c in font)
+        {
+            if (quote != '\0')
+            {
+                current.Append(c);
+                if (c == quote) quote = '\0';
+                continue;
+            }
+            if (c is '"' or '\'')
+            {
+                quote = c;
+                current.Append(c);
+                continue;
+            }
+            if (char.IsWhiteSpace(c))
+            {
+                if (current.Length > 0) { tokens.Add(current.ToString()); current.Clear(); }
+                continue;
+            }
+            current.Append(c);
+        }
+        if (quote != '\0') return null;
+        if (current.Length > 0) tokens.Add(current.ToString());
+        if (tokens.Count == 0) return null;
+        var sizeIndex = -1;
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            if (IsFontSizeToken(tokens[i])) { sizeIndex = i; break; }
+        }
+        if (sizeIndex < 0 || sizeIndex == tokens.Count - 1) return null;
+        var weight = 400;
+        var style = "normal";
+        for (int i = 0; i < sizeIndex; i++)
+        {
+            var pre = tokens[i].ToLowerInvariant();
+            if (pre == "italic") style = "italic";
+            else if (pre is "normal" or "oblique") { if (pre == "oblique") style = "oblique"; }
+            else if (pre is "bold" or "bolder") weight = 700;
+            else if (pre == "lighter") weight = 100;
+            else if (int.TryParse(pre, out var n) && n is >= 1 and <= 1000) weight = n;
+            else return null;
+        }
+        int familyStart = sizeIndex + 1;
+        var sizeToken = tokens[sizeIndex];
+        var slash = sizeToken.IndexOf('/');
+        if (slash >= 0 && slash != sizeToken.Length - 1)
+        {
+            // "16px/1.5": line-height glued to the size — consumed.
+        }
+        else if (familyStart < tokens.Count && tokens[familyStart].StartsWith("/"))
+        {
+            familyStart++;
+        }
+        if (familyStart >= tokens.Count) return null;
+        var families = new List<string>();
+        var tail = new System.Text.StringBuilder();
+        var q = '\0';
+        foreach (var c in string.Join(" ", tokens.Skip(familyStart)))
+        {
+            if (q != '\0')
+            {
+                if (c == q) q = '\0';
+                else tail.Append(c);
+                continue;
+            }
+            if (c is '"' or '\'')
+            {
+                // An apostrophe inside an unquoted name (d'Nealian)
+                // is a name character, not a quote: only treat a
+                // quote as opening when it starts a family segment.
+                if (c == '\'' && tail.ToString().Trim().Length > 0) { tail.Append(c); continue; }
+                q = c;
+                continue;
+            }
+            if (c == ',')
+            {
+                if (tail.ToString().Trim() is { Length: > 0 } name) families.Add(name);
+                tail.Clear();
+                continue;
+            }
+            tail.Append(c);
+        }
+        if (tail.ToString().Trim() is { Length: > 0 } last) families.Add(last);
+        if (families.Count == 0) return null;
+        return new ParsedFontRequest(families, weight, style);
+    }
+
+    private static bool IsFontSizeToken(string token)
+    {
+        var core = token;
+        var slash = core.IndexOf('/');
+        if (slash >= 0) core = core[..slash];
+        core = core.Trim().ToLowerInvariant();
+        if (core is "xx-small" or "x-small" or "small" or "medium" or "large" or "x-large" or "xx-large" or "smaller" or "larger")
+            return true;
+        var match = System.Text.RegularExpressions.Regex.Match(core,
+            @"^(\d+\.?\d*|\.\d+)(px|pt|pc|in|cm|mm|q|em|rem|ex|rex|cap|rcap|ch|rch|ic|ric|lh|rlh|vw|vh|vi|vb|vmin|vmax|cqw|cqh|cqi|cqb|cqmin|cqmax|%)?$");
+        return match.Success;
+    }
+
+    private static IntPtr CallFontsLoad(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        if (count < 1 || !JSValueIsString(ctx, ReadArg(arguments, 0)))
+        {
+            exception = bindings.MakeNamedError("TypeError", "document.fonts.load requires a font string.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (ParseFontRequest(ToManagedString(ctx, ReadArg(arguments, 0))) is not { } parsed)
+        {
+            exception = bindings.MakeNamedError("SyntaxError", "document.fonts.load could not parse the font string.");
+            return JSValueMakeUndefined(ctx);
+        }
+        return bindings.FontsLoad(parsed);
+    }
+
+    private static IntPtr CallFontsCheck(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(thisObject) is not { } bindings || bindings.disposed || bindings.fonts is null)
+            return JSValueMakeUndefined(ctx);
+        if (count < 1 || !JSValueIsString(ctx, ReadArg(arguments, 0)))
+        {
+            exception = bindings.MakeNamedError("TypeError", "document.fonts.check requires a font string.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (ParseFontRequest(ToManagedString(ctx, ReadArg(arguments, 0))) is not { } parsed)
+        {
+            exception = bindings.MakeNamedError("SyntaxError", "document.fonts.check could not parse the font string.");
+            return JSValueMakeUndefined(ctx);
+        }
+        // Available iff every set face for each requested family is
+        // loaded; families with no face in the set resolve from the
+        // system and count as available (check never starts a load).
+        var snapshot = bindings.fonts.Snapshot();
+        foreach (var family in parsed.Families)
+        {
+            var related = snapshot.Where(h => string.Equals(h.Family, family, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (related.Any(h => h.Status != "loaded")) return JSValueMakeBoolean(ctx, false);
+        }
+        return JSValueMakeBoolean(ctx, true);
+    }
+
+    /// <summary>Starts load() on every set face matching the parsed
+    /// families and resolves with the loaded faces in set order
+    /// (rejecting on the first failure). Engine-thread only.</summary>
+    private IntPtr FontsLoad(ParsedFontRequest parsed)
+    {
+        var ctx = context;
+        var promise = JSObjectMakeDeferredPromise(ctx, out var resolve, out var reject, out var promiseEx);
+        if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        JSValueProtect(ctx, resolve);
+        JSValueProtect(ctx, reject);
+        var matches = fonts!.Snapshot()
+            .Where(h => parsed.Families.Any(f => string.Equals(f, h.Family, StringComparison.OrdinalIgnoreCase)))
+            .ToArray();
+        if (matches.Length == 0)
+        {
+            CallWithOneArg(resolve, MakeArray([]));
+            JSValueUnprotect(ctx, resolve);
+            JSValueUnprotect(ctx, reject);
+            return promise;
+        }
+        var remaining = matches.Length;
+        string? firstError = null;
+        var wrappers = matches.Select(h => GetOrCreateFaceState(h).Wrapper).ToArray();
+        void Finish()
+        {
+            if (firstError is null) CallWithOneArg(resolve, MakeArray(wrappers));
+            else CallWithOneArg(reject, MakeNamedError("NetworkError", firstError));
+            JSValueUnprotect(ctx, resolve);
+            JSValueUnprotect(ctx, reject);
+        }
+        foreach (var handle in matches)
+        {
+            var state = GetOrCreateFaceState(handle);
+            if (state.Settled)
+            {
+                if (state.Handle.Status != "loaded" && firstError is null)
+                    firstError = "The font failed to load.";
+                if (--remaining == 0) Finish();
+                continue;
+            }
+            state.SettledHooks.Add(ok =>
+            {
+                if (!ok && firstError is null) firstError = "The font failed to load.";
+                if (--remaining == 0) Finish();
+            });
+            StartFaceLoad(state);
+        }
+        return promise;
+    }
 
     // ---- Blob / File construction (FileAPI) ------------------------
     //
@@ -9064,9 +10744,716 @@ internal sealed class DomBindings : IDisposable
     // changes, plus the initial observation. Roots are the
     // viewport or an element; rootMargin accepts px and %.
 
+    /// <summary>Installs the CSS Geometry Interfaces surface
+    /// (slice 111): DOMPoint(ReadOnly), DOMRect(ReadOnly), DOMQuad
+    /// and DOMMatrix(ReadOnly) as real JS classes. The math-heavy
+    /// parts (4x4 multiply, transform-list parsing, inversion) live
+    /// in the evaluated setup class source below, so instances get
+    /// the right prototype/constructor names and native instanceof
+    /// for free; host-side rect construction goes through the
+    /// captured originals.</summary>
+    private void InstallGeometryTypes()
+    {
+        var source = JSStringCreateWithUTF8CString(GeometrySetupSource);
+        IntPtr result;
+        try
+        {
+            result = JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out var exception);
+            if (exception != IntPtr.Zero || result == IntPtr.Zero || !JSValueIsObject(context, result)) return;
+        }
+        finally { JSStringRelease(source); }
+        domPointReadOnlyCtor = CaptureGeometryCtor(result, "DOMPointReadOnly");
+        domPointCtor = CaptureGeometryCtor(result, "DOMPoint");
+        domRectReadOnlyCtor = CaptureGeometryCtor(result, "DOMRectReadOnly");
+        domRectCtor = CaptureGeometryCtor(result, "DOMRect");
+        domQuadCtor = CaptureGeometryCtor(result, "DOMQuad");
+        domMatrixReadOnlyCtor = CaptureGeometryCtor(result, "DOMMatrixReadOnly");
+        domMatrixCtor = CaptureGeometryCtor(result, "DOMMatrix");
+    }
+
+    private IntPtr CaptureGeometryCtor(IntPtr holder, string name)
+    {
+        var ctor = GetNamedProp(context, holder, name);
+        if (ctor == IntPtr.Zero || !JSObjectIsFunction(context, ctor)) return IntPtr.Zero;
+        JSValueProtect(context, ctor);
+        SetGlobal(name, ctor);
+        return ctor;
+    }
+
+    private const string GeometrySetupSource = """
+        (() => {
+          function own(o, name, value) { Object.defineProperty(o, name, { value: value, writable: true, configurable: true }); }
+          function reqObject(v, what) {
+            if (v === null || v === undefined || (typeof v !== 'object' && typeof v !== 'function'))
+              throw new TypeError(what + ' must be an object.');
+          }
+
+          // ---- DOMPoint ----
+          class DOMPointReadOnly {
+            constructor(x, y, z, w) {
+              own(this, '_x', Number(x === undefined ? 0 : x));
+              own(this, '_y', Number(y === undefined ? 0 : y));
+              own(this, '_z', Number(z === undefined ? 0 : z));
+              own(this, '_w', Number(w === undefined ? 1 : w));
+            }
+            get x() { return this._x; }
+            get y() { return this._y; }
+            get z() { return this._z; }
+            get w() { return this._w; }
+            static fromPoint(p) {
+              if (p === undefined) p = {};
+              reqObject(p, 'DOMPoint.fromPoint argument');
+              return new this(
+                p.x === undefined ? 0 : Number(p.x),
+                p.y === undefined ? 0 : Number(p.y),
+                p.z === undefined ? 0 : Number(p.z),
+                p.w === undefined ? 1 : Number(p.w));
+            }
+            matrixTransform(m) {
+              if (!(m instanceof DOMMatrixReadOnly))
+                throw new TypeError('DOMPoint.matrixTransform requires a DOMMatrix.');
+              return m.transformPoint(this);
+            }
+            toJSON() { return { x: this._x, y: this._y, z: this._z, w: this._w }; }
+          }
+          // NOTE: the getters are redeclared here: a subclass
+          // setter alone would shadow (not extend) the inherited
+          // getter, reading back as undefined.
+          class DOMPoint extends DOMPointReadOnly {
+            get x() { return this._x; }
+            set x(v) { this._x = Number(v); }
+            get y() { return this._y; }
+            set y(v) { this._y = Number(v); }
+            get z() { return this._z; }
+            set z(v) { this._z = Number(v); }
+            get w() { return this._w; }
+            set w(v) { this._w = Number(v); }
+          }
+
+          // ---- DOMRect ----
+          class DOMRectReadOnly {
+            constructor(x, y, width, height) {
+              own(this, '_x', Number(x === undefined ? 0 : x));
+              own(this, '_y', Number(y === undefined ? 0 : y));
+              own(this, '_w', Number(width === undefined ? 0 : width));
+              own(this, '_h', Number(height === undefined ? 0 : height));
+            }
+            get x() { return this._x; }
+            get y() { return this._y; }
+            get width() { return this._w; }
+            get height() { return this._h; }
+            get top() { return Math.min(this._y, this._y + this._h); }
+            get right() { return Math.max(this._x, this._x + this._w); }
+            get bottom() { return Math.max(this._y, this._y + this._h); }
+            get left() { return Math.min(this._x, this._x + this._w); }
+            static fromRect(r) {
+              if (r === undefined) r = {};
+              reqObject(r, 'DOMRect.fromRect argument');
+              return new this(
+                r.x === undefined ? 0 : Number(r.x),
+                r.y === undefined ? 0 : Number(r.y),
+                r.width === undefined ? 0 : Number(r.width),
+                r.height === undefined ? 0 : Number(r.height));
+            }
+            toJSON() {
+              return { x: this.x, y: this.y, width: this.width, height: this.height,
+                top: this.top, right: this.right, bottom: this.bottom, left: this.left };
+            }
+          }
+          // NOTE: the getters are redeclared here (see DOMPoint):
+          // a lone subclass setter would shadow the base getter.
+          class DOMRect extends DOMRectReadOnly {
+            get x() { return this._x; }
+            set x(v) { this._x = Number(v); }
+            get y() { return this._y; }
+            set y(v) { this._y = Number(v); }
+            get width() { return this._w; }
+            set width(v) { this._w = Number(v); }
+            get height() { return this._h; }
+            set height(v) { this._h = Number(v); }
+          }
+
+          // ---- DOMQuad ----
+          function quadPoint(v, what) {
+            if (v === undefined) return { x: 0, y: 0, z: 0, w: 1 };
+            if (v === null || (typeof v !== 'object' && typeof v !== 'function'))
+              throw new TypeError('DOMQuad constructor: ' + what + ' must be a point dictionary.');
+            return { x: v.x === undefined ? 0 : Number(v.x),
+              y: v.y === undefined ? 0 : Number(v.y),
+              z: v.z === undefined ? 0 : Number(v.z),
+              w: v.w === undefined ? 1 : Number(v.w) };
+          }
+          class DOMQuad {
+            constructor(p1, p2, p3, p4) {
+              own(this, '_p1', quadPoint(p1, 'p1'));
+              own(this, '_p2', quadPoint(p2, 'p2'));
+              own(this, '_p3', quadPoint(p3, 'p3'));
+              own(this, '_p4', quadPoint(p4, 'p4'));
+            }
+            get p1() { const p = this._p1; return new DOMPoint(p.x, p.y, p.z, p.w); }
+            get p2() { const p = this._p2; return new DOMPoint(p.x, p.y, p.z, p.w); }
+            get p3() { const p = this._p3; return new DOMPoint(p.x, p.y, p.z, p.w); }
+            get p4() { const p = this._p4; return new DOMPoint(p.x, p.y, p.z, p.w); }
+            getBounds() {
+              const x1 = Math.min(this._p1.x, this._p2.x, this._p3.x, this._p4.x);
+              const y1 = Math.min(this._p1.y, this._p2.y, this._p3.y, this._p4.y);
+              const x2 = Math.max(this._p1.x, this._p2.x, this._p3.x, this._p4.x);
+              const y2 = Math.max(this._p1.y, this._p2.y, this._p3.y, this._p4.y);
+              return new DOMRectReadOnly(x1, y1, x2 - x1, y2 - y1);
+            }
+            get bounds() { return this.getBounds(); }
+            static fromRect(r) {
+              if (r === undefined) r = {};
+              reqObject(r, 'DOMQuad.fromRect argument');
+              const x = r.x === undefined ? 0 : Number(r.x);
+              const y = r.y === undefined ? 0 : Number(r.y);
+              const w = r.width === undefined ? 0 : Number(r.width);
+              const h = r.height === undefined ? 0 : Number(r.height);
+              return new this({ x: x, y: y }, { x: x + w, y: y }, { x: x + w, y: y + h }, { x: x, y: y + h });
+            }
+            static fromQuad(q) {
+              reqObject(q, 'DOMQuad.fromQuad argument');
+              const keys = ['p1', 'p2', 'p3', 'p4'];
+              for (const k of keys)
+                if (q[k] === undefined) throw new TypeError('DOMQuad.fromQuad requires ' + k + '.');
+              return new this(q.p1, q.p2, q.p3, q.p4);
+            }
+            toJSON() {
+              const j = p => ({ x: p.x, y: p.y, z: p.z, w: p.w });
+              return { p1: j(this._p1), p2: j(this._p2), p3: j(this._p3), p4: j(this._p4) };
+            }
+          }
+
+          // ---- DOMMatrix ----
+          // Storage order is m11, m12, m13, m14, m21, ... m44 (the
+          // canonical 16-sequence shared by the sequence constructor,
+          // toFloat32Array/toFloat64Array and matrix3d() serialisation).
+          // Points are row vectors: x' = m11*x + m21*y + m31*z + m41*w.
+          // Composition post-multiplies (M.translate(t) is M * T), and
+          // the CSS transform list applies left to right by the same
+          // successive post-multiplication, so a parsed list and the
+          // equivalent method chain agree.
+          const MID = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+          function mulM(a, b) {
+            const c = new Array(16);
+            for (let r = 0; r < 4; r++)
+              for (let col = 0; col < 4; col++) {
+                let s = 0;
+                for (let k = 0; k < 4; k++) s += a[r * 4 + k] * b[k * 4 + col];
+                c[r * 4 + col] = s;
+              }
+            return c;
+          }
+          function invertM(m) {
+            const a = [];
+            for (let r = 0; r < 4; r++)
+              a.push([m[r * 4], m[r * 4 + 1], m[r * 4 + 2], m[r * 4 + 3],
+                r === 0 ? 1 : 0, r === 1 ? 1 : 0, r === 2 ? 1 : 0, r === 3 ? 1 : 0]);
+            for (let c = 0; c < 4; c++) {
+              let piv = c;
+              for (let r = c; r < 4; r++) if (Math.abs(a[r][c]) > Math.abs(a[piv][c])) piv = r;
+              if (a[piv][c] === 0) return null;
+              if (piv !== c) { const t = a[piv]; a[piv] = a[c]; a[c] = t; }
+              const d = a[c][c];
+              for (let k = 0; k < 8; k++) a[c][k] /= d;
+              for (let r = 0; r < 4; r++) {
+                if (r === c) continue;
+                const f = a[r][c];
+                if (f !== 0) for (let k = 0; k < 8; k++) a[r][k] -= f * a[c][k];
+              }
+            }
+            const inv = [];
+            for (let r = 0; r < 4; r++) for (let k = 4; k < 8; k++) inv.push(a[r][k]);
+            return inv;
+          }
+          function parseNum(t) {
+            const s = String(t).trim();
+            if (s === '') return NaN;
+            return Number(s);
+          }
+          function toLength(t) {
+            const s = String(t).trim().toLowerCase();
+            if (s.endsWith('px')) return parseNum(s.slice(0, -2));
+            if (s.endsWith('%')) return parseNum(s.slice(0, -1));
+            return parseNum(s);
+          }
+          function toAngle(t) {
+            const s = String(t).trim().toLowerCase();
+            const units = [['grad', 0.9], ['rad', 180 / Math.PI], ['deg', 1], ['turn', 360]];
+            for (const u of units) {
+              if (s.endsWith(u[0])) {
+                const v = parseNum(s.slice(0, -u[0].length));
+                return Number.isNaN(v) ? NaN : v * u[1];
+              }
+            }
+            return parseNum(s);
+          }
+          function transM(tx, ty, tz) { const m = MID.slice(); m[12] = tx; m[13] = ty; m[14] = tz; return m; }
+          function scaleM(sx, sy, sz) { const m = MID.slice(); m[0] = sx; m[5] = sy; m[10] = sz; return m; }
+          function rotAxisM(x, y, z, deg) {
+            const len = Math.sqrt(x * x + y * y + z * z);
+            if (!(len > 0)) return MID.slice();
+            x /= len; y /= len; z /= len;
+            const r = deg * Math.PI / 180, c = Math.cos(r), s = Math.sin(r), t = 1 - c;
+            return [
+              x * x * t + c, -(x * y * t - z * s), x * z * t + y * s, 0,
+              -(x * y * t + z * s), y * y * t + c, -(y * z * t - x * s), 0,
+              x * z * t - y * s, -(y * z * t + x * s), z * z * t + c, 0,
+              0, 0, 0, 1];
+          }
+          function functionMatrix(name, args) {
+            const nums = args.map(parseNum);
+            const bad = nums.some(Number.isNaN);
+            switch (name) {
+              case 'matrix': {
+                if (args.length !== 6 || bad) return null;
+                return [nums[0], nums[1], 0, 0, nums[2], nums[3], 0, 0, 0, 0, 1, 0, nums[4], nums[5], 0, 1];
+              }
+              case 'matrix3d': {
+                if (args.length !== 16 || bad) return null;
+                return nums.slice();
+              }
+              case 'translate': {
+                if (args.length < 1 || args.length > 3) return null;
+                const v = args.map(toLength);
+                if (v.some(Number.isNaN)) return null;
+                return transM(v[0], args.length > 1 ? v[1] : 0, args.length > 2 ? v[2] : 0);
+              }
+              case 'translatex': {
+                if (args.length !== 1) return null;
+                const v = toLength(args[0]);
+                if (Number.isNaN(v)) return null;
+                return transM(v, 0, 0);
+              }
+              case 'translatey': {
+                if (args.length !== 1) return null;
+                const v = toLength(args[0]);
+                if (Number.isNaN(v)) return null;
+                return transM(0, v, 0);
+              }
+              case 'translatez': {
+                if (args.length !== 1) return null;
+                const v = toLength(args[0]);
+                if (Number.isNaN(v)) return null;
+                return transM(0, 0, v);
+              }
+              case 'translate3d': {
+                if (args.length !== 3) return null;
+                const v = args.map(toLength);
+                if (v.some(Number.isNaN)) return null;
+                return transM(v[0], v[1], v[2]);
+              }
+              case 'scale': {
+                if (args.length < 1 || args.length > 3) return null;
+                if (bad) return null;
+                return scaleM(nums[0], args.length > 1 ? nums[1] : nums[0], args.length > 2 ? nums[2] : 1);
+              }
+              case 'scalex': {
+                if (args.length !== 1 || bad) return null;
+                return scaleM(nums[0], 1, 1);
+              }
+              case 'scaley': {
+                if (args.length !== 1 || bad) return null;
+                return scaleM(1, nums[0], 1);
+              }
+              case 'scalez': {
+                if (args.length !== 1 || bad) return null;
+                return scaleM(1, 1, nums[0]);
+              }
+              case 'scale3d': {
+                if (args.length !== 3 || bad) return null;
+                return scaleM(nums[0], nums[1], nums[2]);
+              }
+              case 'rotate': {
+                if (args.length < 1 || args.length > 3) return null;
+                const v = args.map(toAngle);
+                if (v.some(Number.isNaN)) return null;
+                if (args.length === 1) return rotAxisM(0, 0, 1, v[0]);
+                return mulM(mulM(rotAxisM(1, 0, 0, v[0]), rotAxisM(0, 1, 0, v[1])),
+                  rotAxisM(0, 0, 1, args.length > 2 ? v[2] : 0));
+              }
+              case 'rotatex': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                return rotAxisM(1, 0, 0, v);
+              }
+              case 'rotatey': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                return rotAxisM(0, 1, 0, v);
+              }
+              case 'rotatez': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                return rotAxisM(0, 0, 1, v);
+              }
+              case 'rotate3d': {
+                if (args.length !== 4) return null;
+                const x = parseNum(args[0]), y = parseNum(args[1]), z = parseNum(args[2]), a = toAngle(args[3]);
+                if (Number.isNaN(x) || Number.isNaN(y) || Number.isNaN(z) || Number.isNaN(a)) return null;
+                return rotAxisM(x, y, z, a);
+              }
+              case 'skew': {
+                if (args.length < 1 || args.length > 2) return null;
+                const v = args.map(toAngle);
+                if (v.some(Number.isNaN)) return null;
+                const tx = Math.tan(v[0] * Math.PI / 180);
+                const ty = args.length > 1 ? Math.tan(v[1] * Math.PI / 180) : 0;
+                return [1, ty, 0, 0, tx, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+              }
+              case 'skewx': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                const t = Math.tan(v * Math.PI / 180);
+                return [1, 0, 0, 0, t, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+              }
+              case 'skewy': {
+                if (args.length !== 1) return null;
+                const v = toAngle(args[0]);
+                if (Number.isNaN(v)) return null;
+                const t = Math.tan(v * Math.PI / 180);
+                return [1, t, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+              }
+              case 'perspective': {
+                if (args.length !== 1) return null;
+                const v = toLength(args[0]);
+                if (Number.isNaN(v) || v <= 0) return null;
+                const m = MID.slice();
+                m[14] = -1 / v;
+                return m;
+              }
+              default: return null;
+            }
+          }
+          function parseTransformList(src) {
+            const text = String(src).trim().toLowerCase();
+            if (text === '' || text === 'none') return MID.slice();
+            let m = MID.slice();
+            let i = 0;
+            const isGap = ch => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === ',';
+            const isName = ch => (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+            while (true) {
+              while (i < text.length && isGap(text[i])) i++;
+              if (i >= text.length) break;
+              let j = i;
+              while (j < text.length && isName(text[j])) j++;
+              const name = text.slice(i, j);
+              if (name === '') return null;
+              while (j < text.length && isGap(text[j])) j++;
+              if (j >= text.length || text[j] !== '(') return null;
+              let depth = 0, k = j;
+              for (; k < text.length; k++) {
+                if (text[k] === '(') depth++;
+                else if (text[k] === ')') { depth--; if (depth === 0) break; }
+              }
+              if (k >= text.length) return null;
+              const parts = text.slice(j + 1, k).split(',').join(' ').split(/\s+/).filter(s => s.length > 0);
+              const f = functionMatrix(name, parts);
+              if (f === null) return null;
+              m = mulM(m, f);
+              i = k + 1;
+            }
+            return m;
+          }
+          function dictMatrix(d) {
+            const c16 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24',
+              'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
+            const c6 = ['a', 'b', 'c', 'd', 'e', 'f'];
+            const m = MID.slice();
+            if (c16.some(k => d[k] !== undefined)) {
+              for (let k = 0; k < 16; k++) if (d[c16[k]] !== undefined) m[k] = Number(d[c16[k]]);
+              return m;
+            }
+            if (c6.some(k => d[k] !== undefined)) {
+              m[0] = d.a !== undefined ? Number(d.a) : 1;
+              m[1] = d.b !== undefined ? Number(d.b) : 0;
+              m[4] = d.c !== undefined ? Number(d.c) : 0;
+              m[5] = d.d !== undefined ? Number(d.d) : 1;
+              m[12] = d.e !== undefined ? Number(d.e) : 0;
+              m[13] = d.f !== undefined ? Number(d.f) : 0;
+            }
+            return m;
+          }
+          function floatSeq(a, what) {
+            reqObject(a, 'DOMMatrix.' + what + ' argument');
+            if (typeof a.length !== 'number' || a.length !== 16)
+              throw new TypeError('DOMMatrix.' + what + ' requires 16 elements.');
+            const v = [];
+            for (let k = 0; k < 16; k++) v.push(Number(a[k]));
+            return v;
+          }
+          function reqMatrix(o, what) {
+            if (!(o instanceof DOMMatrixReadOnly))
+              throw new TypeError(what + ' requires a DOMMatrix.');
+            return o;
+          }
+          function nan16() { return new Array(16).fill(NaN); }
+          class DOMMatrixReadOnly {
+            constructor(init) {
+              let m;
+              if (init === undefined) m = MID.slice();
+              else if (typeof init === 'string') {
+                const p = parseTransformList(init);
+                if (p === null) throw new TypeError('DOMMatrix constructor: could not parse the transform list.');
+                m = p;
+              }
+              else if (init instanceof DOMMatrixReadOnly) m = init._m.slice();
+              else if (init === null) throw new TypeError('DOMMatrix constructor: invalid initializer.');
+              else if (typeof init === 'object' || typeof init === 'function') {
+                if (typeof init.length === 'number') {
+                  const len = init.length;
+                  if (len !== 6 && len !== 16)
+                    throw new TypeError('DOMMatrix constructor: a number sequence must have 6 or 16 elements.');
+                  const v = [];
+                  for (let k = 0; k < len; k++) v.push(Number(init[k]));
+                  m = len === 6
+                    ? [v[0], v[1], 0, 0, v[2], v[3], 0, 0, 0, 0, 1, 0, v[4], v[5], 0, 1]
+                    : v.slice(0, 16);
+                } else {
+                  m = dictMatrix(init);
+                }
+              }
+              else throw new TypeError('DOMMatrix constructor: invalid initializer.');
+              own(this, '_m', m);
+            }
+            get a() { return this._m[0]; }
+            get b() { return this._m[1]; }
+            get c() { return this._m[4]; }
+            get d() { return this._m[5]; }
+            get e() { return this._m[12]; }
+            get f() { return this._m[13]; }
+            get m11() { return this._m[0]; }
+            get m12() { return this._m[1]; }
+            get m13() { return this._m[2]; }
+            get m14() { return this._m[3]; }
+            get m21() { return this._m[4]; }
+            get m22() { return this._m[5]; }
+            get m23() { return this._m[6]; }
+            get m24() { return this._m[7]; }
+            get m31() { return this._m[8]; }
+            get m32() { return this._m[9]; }
+            get m33() { return this._m[10]; }
+            get m34() { return this._m[11]; }
+            get m41() { return this._m[12]; }
+            get m42() { return this._m[13]; }
+            get m43() { return this._m[14]; }
+            get m44() { return this._m[15]; }
+            get is2D() {
+              const m = this._m;
+              return m[2] === 0 && m[3] === 0 && m[6] === 0 && m[7] === 0 &&
+                m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
+                m[14] === 0 && m[15] === 1;
+            }
+            get isIdentity() {
+              const m = this._m;
+              for (let k = 0; k < 16; k++) if (m[k] !== MID[k]) return false;
+              return true;
+            }
+            static fromMatrix(o) {
+              if (o === undefined) o = {};
+              return new this(o);
+            }
+            static fromFloat32Array(a) { return new this(floatSeq(a, 'fromFloat32Array')); }
+            static fromFloat64Array(a) { return new this(floatSeq(a, 'fromFloat64Array')); }
+            multiply(o) {
+              reqMatrix(o, 'DOMMatrix.multiply');
+              return new DOMMatrix(mulM(this._m, o._m));
+            }
+            translate(tx, ty, tz) {
+              return new DOMMatrix(mulM(this._m, transM(
+                Number(tx === undefined ? 0 : tx),
+                Number(ty === undefined ? 0 : ty),
+                Number(tz === undefined ? 0 : tz))));
+            }
+            scale(sx, sy, sz, ox, oy, oz) {
+              return new DOMMatrix(mulM(this._m, scaleArgs(sx, sy, sz, ox, oy, oz)));
+            }
+            rotate(rx, ry, rz) {
+              return new DOMMatrix(mulM(this._m, rotateArgs(rx, ry, rz)));
+            }
+            skewX(sx) {
+              const t = Math.tan(Number(sx === undefined ? 0 : sx) * Math.PI / 180);
+              return new DOMMatrix(mulM(this._m, [1, 0, 0, 0, t, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
+            }
+            skewY(sy) {
+              const t = Math.tan(Number(sy === undefined ? 0 : sy) * Math.PI / 180);
+              return new DOMMatrix(mulM(this._m, [1, t, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
+            }
+            flipX() {
+              const m = MID.slice();
+              m[0] = -1;
+              return new DOMMatrix(mulM(this._m, m));
+            }
+            flipY() {
+              const m = MID.slice();
+              m[5] = -1;
+              return new DOMMatrix(mulM(this._m, m));
+            }
+            inverse() {
+              const inv = invertM(this._m);
+              return new DOMMatrix(inv === null ? nan16() : inv);
+            }
+            transformPoint(p) {
+              if (p === undefined) p = {};
+              reqObject(p, 'DOMMatrix.transformPoint argument');
+              const x = p.x === undefined ? 0 : Number(p.x);
+              const y = p.y === undefined ? 0 : Number(p.y);
+              const z = p.z === undefined ? 0 : Number(p.z);
+              const w = p.w === undefined ? 1 : Number(p.w);
+              const m = this._m;
+              let X = m[0] * x + m[4] * y + m[8] * z + m[12] * w;
+              let Y = m[1] * x + m[5] * y + m[9] * z + m[13] * w;
+              let Z = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
+              const W = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+              if (W !== 0 && W !== 1) { X /= W; Y /= W; Z /= W; }
+              return new DOMPoint(X, Y, Z, W);
+            }
+            toFloat32Array() { return new Float32Array(this._m); }
+            toFloat64Array() { return new Float64Array(this._m); }
+            toJSON() {
+              const m = this._m;
+              return { a: m[0], b: m[1], c: m[4], d: m[5], e: m[12], f: m[13],
+                m11: m[0], m12: m[1], m13: m[2], m14: m[3],
+                m21: m[4], m22: m[5], m23: m[6], m24: m[7],
+                m31: m[8], m32: m[9], m33: m[10], m34: m[11],
+                m41: m[12], m42: m[13], m43: m[14], m44: m[15] };
+            }
+            toString() {
+              const m = this._m;
+              if (this.is2D)
+                return 'matrix(' + m[0] + ', ' + m[1] + ', ' + m[4] + ', ' + m[5] + ', ' + m[12] + ', ' + m[13] + ')';
+              return 'matrix3d(' + m.join(', ') + ')';
+            }
+          }
+          function scaleArgs(sx, sy, sz, ox, oy, oz) {
+            const X = sx === undefined ? 1 : Number(sx);
+            const Y = sy === undefined ? X : Number(sy);
+            const Z = sz === undefined ? 1 : Number(sz);
+            let m = scaleM(X, Y, Z);
+            if (ox !== undefined || oy !== undefined || oz !== undefined) {
+              const X0 = ox === undefined ? 0 : Number(ox);
+              const Y0 = oy === undefined ? 0 : Number(oy);
+              const Z0 = oz === undefined ? 0 : Number(oz);
+              m = mulM(mulM(transM(X0, Y0, Z0), m), transM(-X0, -Y0, -Z0));
+            }
+            return m;
+          }
+          function rotateArgs(rx, ry, rz) {
+            if (ry === undefined && rz === undefined)
+              return rotAxisM(0, 0, 1, Number(rx === undefined ? 0 : rx));
+            return mulM(mulM(
+              rotAxisM(1, 0, 0, Number(rx === undefined ? 0 : rx)),
+              rotAxisM(0, 1, 0, Number(ry === undefined ? 0 : ry))),
+              rotAxisM(0, 0, 1, Number(rz === undefined ? 0 : rz)));
+          }
+          // NOTE: getters redeclared beside the setters (see
+          // DOMPoint): lone subclass setters shadow base getters.
+          class DOMMatrix extends DOMMatrixReadOnly {
+            get a() { return this._m[0]; }
+            set a(v) { this._m[0] = Number(v); }
+            get b() { return this._m[1]; }
+            set b(v) { this._m[1] = Number(v); }
+            get c() { return this._m[4]; }
+            set c(v) { this._m[4] = Number(v); }
+            get d() { return this._m[5]; }
+            set d(v) { this._m[5] = Number(v); }
+            get e() { return this._m[12]; }
+            set e(v) { this._m[12] = Number(v); }
+            get f() { return this._m[13]; }
+            set f(v) { this._m[13] = Number(v); }
+            get m11() { return this._m[0]; }
+            set m11(v) { this._m[0] = Number(v); }
+            get m12() { return this._m[1]; }
+            set m12(v) { this._m[1] = Number(v); }
+            get m13() { return this._m[2]; }
+            set m13(v) { this._m[2] = Number(v); }
+            get m14() { return this._m[3]; }
+            set m14(v) { this._m[3] = Number(v); }
+            get m21() { return this._m[4]; }
+            set m21(v) { this._m[4] = Number(v); }
+            get m22() { return this._m[5]; }
+            set m22(v) { this._m[5] = Number(v); }
+            get m23() { return this._m[6]; }
+            set m23(v) { this._m[6] = Number(v); }
+            get m24() { return this._m[7]; }
+            set m24(v) { this._m[7] = Number(v); }
+            get m31() { return this._m[8]; }
+            set m31(v) { this._m[8] = Number(v); }
+            get m32() { return this._m[9]; }
+            set m32(v) { this._m[9] = Number(v); }
+            get m33() { return this._m[10]; }
+            set m33(v) { this._m[10] = Number(v); }
+            get m34() { return this._m[11]; }
+            set m34(v) { this._m[11] = Number(v); }
+            get m41() { return this._m[12]; }
+            set m41(v) { this._m[12] = Number(v); }
+            get m42() { return this._m[13]; }
+            set m42(v) { this._m[13] = Number(v); }
+            get m43() { return this._m[14]; }
+            set m43(v) { this._m[14] = Number(v); }
+            get m44() { return this._m[15]; }
+            set m44(v) { this._m[15] = Number(v); }
+            multiplySelf(o) {
+              reqMatrix(o, 'DOMMatrix.multiplySelf');
+              this._m = mulM(this._m, o._m);
+              return this;
+            }
+            translateSelf(tx, ty, tz) {
+              this._m = mulM(this._m, transM(
+                Number(tx === undefined ? 0 : tx),
+                Number(ty === undefined ? 0 : ty),
+                Number(tz === undefined ? 0 : tz)));
+              return this;
+            }
+            scaleSelf(sx, sy, sz, ox, oy, oz) {
+              this._m = mulM(this._m, scaleArgs(sx, sy, sz, ox, oy, oz));
+              return this;
+            }
+            rotateSelf(rx, ry, rz) {
+              this._m = mulM(this._m, rotateArgs(rx, ry, rz));
+              return this;
+            }
+            skewXSelf(sx) {
+              const t = Math.tan(Number(sx === undefined ? 0 : sx) * Math.PI / 180);
+              this._m = mulM(this._m, [1, 0, 0, 0, t, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+              return this;
+            }
+            skewYSelf(sy) {
+              const t = Math.tan(Number(sy === undefined ? 0 : sy) * Math.PI / 180);
+              this._m = mulM(this._m, [1, t, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+              return this;
+            }
+            invertSelf() {
+              const inv = invertM(this._m);
+              this._m = inv === null ? nan16() : inv;
+              return this;
+            }
+          }
+
+          // WebIDL @@toStringTag per interface, so
+          // Object.prototype.toString reports [object DOMPoint]
+          // etc. (a subclass inherits its parent's tag, hence one
+          // entry per class rather than relying on inheritance).
+          const tags = [[DOMPointReadOnly, 'DOMPointReadOnly'], [DOMPoint, 'DOMPoint'],
+            [DOMRectReadOnly, 'DOMRectReadOnly'], [DOMRect, 'DOMRect'],
+            [DOMQuad, 'DOMQuad'], [DOMMatrixReadOnly, 'DOMMatrixReadOnly'], [DOMMatrix, 'DOMMatrix']];
+          for (const pair of tags)
+            Object.defineProperty(pair[0].prototype, Symbol.toStringTag, { value: pair[1], configurable: true });
+
+          return { DOMPointReadOnly: DOMPointReadOnly, DOMPoint: DOMPoint,
+            DOMRectReadOnly: DOMRectReadOnly, DOMRect: DOMRect,
+            DOMQuad: DOMQuad, DOMMatrixReadOnly: DOMMatrixReadOnly, DOMMatrix: DOMMatrix };
+        })();
+        """;
+
     private void InstallGeometryAndObservers()
     {
         InstallWindowMetrics();
+        InstallGeometryTypes();
         intersectionObserverClass = CreateClass("NctIntersectionObserver", [],
         [
             ("observe", callIoObserve, 0),
@@ -9131,7 +11518,35 @@ internal sealed class DomBindings : IDisposable
     private RectD ViewportRectD() =>
         layout?.GetViewportRect() is { } v ? new RectD(v.X, v.Y, v.Width, v.Height) : new RectD(0, 0, 1024, 768);
 
+    /// <summary>Rect-shaped layout answers (slice 111): genuine
+    /// DOMRect instances built through the captured original
+    /// constructor, so `instanceof DOMRect` holds. The plain-object
+    /// shape below is only the fallback when geometry setup
+    /// failed; it preserves the same numeric properties.</summary>
     private IntPtr MakeRectObject(RectD rect)
+    {
+        if (domRectCtor != IntPtr.Zero)
+        {
+            var args = new[]
+            {
+                JSValueMakeNumber(context, rect.X),
+                JSValueMakeNumber(context, rect.Y),
+                JSValueMakeNumber(context, rect.Width),
+                JSValueMakeNumber(context, rect.Height),
+            };
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size * args.Length);
+            try
+            {
+                Marshal.Copy(args, 0, buffer, args.Length);
+                var obj = JSObjectCallAsConstructor(context, domRectCtor, (nuint)args.Length, buffer, out var exception);
+                if (exception == IntPtr.Zero && obj != IntPtr.Zero) return obj;
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        return MakePlainRectObject(rect);
+    }
+
+    private IntPtr MakePlainRectObject(RectD rect)
     {
         var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
         SetProp(obj, "x", JSValueMakeNumber(context, rect.X));
@@ -9606,6 +12021,29 @@ internal sealed class DomBindings : IDisposable
         constructorBindings.Remove(responseCtorObject);
         foreach (var obj in fetchObjectWrappers) JSValueUnprotect(context, obj);
         fetchObjectWrappers.Clear();
+        if (fontsWrapper != IntPtr.Zero) JSValueUnprotect(context, fontsWrapper);
+        fontsWrapper = IntPtr.Zero;
+        foreach (var state in fontFaces.Values)
+        {
+            if (state.Wrapper != IntPtr.Zero) JSValueUnprotect(context, state.Wrapper);
+            if (!state.Settled)
+            {
+                if (state.Resolve != IntPtr.Zero) JSValueUnprotect(context, state.Resolve);
+                if (state.Reject != IntPtr.Zero) JSValueUnprotect(context, state.Reject);
+            }
+        }
+        fontFaces.Clear();
+        foreach (var (resolve, reject) in readyWaiters)
+        {
+            if (resolve != IntPtr.Zero) JSValueUnprotect(context, resolve);
+            if (reject != IntPtr.Zero) JSValueUnprotect(context, reject);
+        }
+        readyWaiters.Clear();
+        if (fontFaceCtorObject != IntPtr.Zero) constructorBindings.Remove(fontFaceCtorObject);
+        fontFaceCtorObject = IntPtr.Zero;
+        foreach (var ctor in new[] { domPointReadOnlyCtor, domPointCtor, domRectReadOnlyCtor, domRectCtor, domQuadCtor, domMatrixReadOnlyCtor, domMatrixCtor })
+            if (ctor != IntPtr.Zero) JSValueUnprotect(context, ctor);
+        domPointReadOnlyCtor = domPointCtor = domRectReadOnlyCtor = domRectCtor = domQuadCtor = domMatrixReadOnlyCtor = domMatrixCtor = IntPtr.Zero;
         foreach (var byType in listeners.Values) foreach (var list in byType.Values) foreach (var entry in list) JSValueUnprotect(context, entry.Function);
         listeners.Clear();
         foreach (var id in timerCallbacks.Keys.ToArray()) { scheduler.Cancel(id); ReleaseTimerCallback(id); }
@@ -9621,6 +12059,17 @@ internal sealed class DomBindings : IDisposable
         }
         abortSignals.Clear();
         document.Mutated -= OnDocumentMutated;
+        document.Mutated -= OnDocumentMutatedForCustomElements;
+        foreach (var definition in customElementRegistry.Values)
+            if (definition.Ctor != IntPtr.Zero) JSValueUnprotect(context, definition.Ctor);
+        customElementRegistry.Clear();
+        customizedElements.Clear();
+        foreach (var waiter in whenDefinedWaiters.Values.SelectMany(list => list))
+        {
+            if (waiter.Resolve != IntPtr.Zero) JSValueUnprotect(context, waiter.Resolve);
+            if (waiter.Reject != IntPtr.Zero) JSValueUnprotect(context, waiter.Reject);
+        }
+        whenDefinedWaiters.Clear();
         foreach (var state in mutationObservers)
         {
             if (state.Wrapper != IntPtr.Zero) JSValueUnprotect(context, state.Wrapper);

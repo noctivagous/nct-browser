@@ -1,0 +1,985 @@
+using System.Globalization;
+using Nct.Layout.Browser;
+
+namespace Nct.Browser.Rendering;
+
+/// <summary>
+/// CSS keyframes, the animation/transition timing model, and value
+/// interpolation for CSS animations and transitions (Tier-3 rendering
+/// slice). This file is deliberately dependency-light: parsing, the
+/// Web Animations timing subset (delay / duration / iterations /
+/// direction / fill), easing, and interpolation over the value
+/// machinery that already exists (CssCalc lengths, CssColor, the
+/// transform function lists CssTransform understands). Per-element
+/// runtime state (which animations run, transition triggering) lives
+/// in PageAnimations.cs; this file has no clock and no document.
+///
+/// Not covered (documented gaps vs the css-animations / css-transitions
+/// WPT suites): @keyframes inside @media (treated as unconditional),
+/// vendor-prefixed @-webkit-keyframes, iterationStart, timeline /
+/// scroll-driven animations, composite modes, per-keyframe
+/// timing-function overrides, linear() easing, jump-none/jump-both
+/// steps, animation of CSS variables, and pseudo-element animations.
+/// </summary>
+
+/// <summary>One keyframe stop: an offset in [0,1] with its declarations
+/// (property names normalized exactly like the cascade: ASCII-lowercased,
+/// custom properties case-sensitive).</summary>
+internal sealed record CssKeyframeStop(double Offset, Dictionary<string, string> Declarations);
+
+/// <summary>A parsed @keyframes rule: name plus stops sorted by offset.
+/// Stops sharing an offset are merged (later declarations win per
+/// property).</summary>
+internal sealed record CssKeyframesRule(string Name, List<CssKeyframeStop> Stops);
+
+/// <summary>Property-name normalization (mirrors the cascade: ASCII
+/// lowercase, except case-sensitive custom properties).</summary>
+internal static class CssPropName
+{
+    public static string Normalize(string property) =>
+        property.StartsWith("--", StringComparison.Ordinal) ? property : property.ToLowerInvariant();
+}
+
+/// <summary>Parses @keyframes rules out of raw stylesheet text. The
+/// engine's own stylesheet parser skips @keyframes with a diagnostic,
+/// so the host collects them here from the same text it hands the
+/// engine (stylesheet text and fetched CSS alike).</summary>
+internal static class KeyframesParser
+{
+    public static List<CssKeyframesRule> Parse(string css)
+    {
+        var result = new List<CssKeyframesRule>();
+        if (string.IsNullOrEmpty(css)) return result;
+        int i = 0;
+        while (i < css.Length)
+        {
+            int at = IndexOfInsensitive(css, "@keyframes", i);
+            int atW = IndexOfInsensitive(css, "@-webkit-keyframes", i);
+            if (at < 0 && atW < 0) break;
+            // Prefer whichever comes first; vendor-prefixed rules are
+            // carried under their unprefixed name (a documented
+            // approximation: authors repeat the same stops).
+            bool webkit;
+            if (at >= 0 && (atW < 0 || at < atW)) { webkit = false; i = at + "@keyframes".Length; }
+            else { webkit = true; i = atW + "@-webkit-keyframes".Length; }
+            SkipWhitespace(css, ref i);
+            int nameStart = i;
+            while (i < css.Length && !char.IsWhiteSpace(css[i]) && css[i] != '{') i++;
+            var name = css[nameStart..i].Trim().Trim('"', '\'');
+            SkipWhitespace(css, ref i);
+            if (i >= css.Length || css[i] != '{' || name.Length == 0) continue;
+            i++;
+            int depth = 1, blockStart = i;
+            while (i < css.Length && depth > 0)
+            {
+                if (css[i] is '"' or '\'') SkipString(css, ref i);
+                else { if (css[i] == '{') depth++; else if (css[i] == '}') depth--; i++; }
+            }
+            var block = css[blockStart..(depth == 0 ? i - 1 : i)];
+            _ = webkit;
+            result.Add(new(name, ParseStops(block)));
+        }
+        return result;
+    }
+
+    private static List<CssKeyframeStop> ParseStops(string block)
+    {
+        var byOffset = new SortedDictionary<double, Dictionary<string, string>>();
+        int i = 0;
+        while (i < block.Length)
+        {
+            while (i < block.Length && char.IsWhiteSpace(block[i])) i++;
+            if (i >= block.Length) break;
+            int selStart = i;
+            while (i < block.Length && block[i] != '{') i++;
+            if (i >= block.Length) break;
+            var selector = block[selStart..i].Trim();
+            i++;
+            int depth = 1, declStart = i;
+            while (i < block.Length && depth > 0)
+            {
+                if (block[i] is '"' or '\'') SkipString(block, ref i);
+                else { if (block[i] == '{') depth++; else if (block[i] == '}') depth--; i++; }
+            }
+            var declarations = ParseDeclarations(block[declStart..(depth == 0 ? i - 1 : i)]);
+            foreach (var offset in ParseSelectors(selector))
+            {
+                if (!byOffset.TryGetValue(offset, out var merged)) byOffset[offset] = merged = new(StringComparer.Ordinal);
+                foreach (var (property, value) in declarations) merged[property] = value;
+            }
+        }
+        return byOffset.Select(kv => new CssKeyframeStop(kv.Key, kv.Value)).ToList();
+    }
+
+    private static List<double> ParseSelectors(string selector)
+    {
+        var offsets = new List<double>();
+        foreach (var part in selector.Split(','))
+        {
+            var token = part.Trim().ToLowerInvariant();
+            if (token == "from") offsets.Add(0);
+            else if (token == "to") offsets.Add(1);
+            else if (token.EndsWith('%') && double.TryParse(token[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var pct))
+                offsets.Add(Math.Clamp(pct / 100, 0, 1));
+        }
+        return offsets;
+    }
+
+    internal static string NormalizeProperty(string property) => CssPropName.Normalize(property);
+
+    internal static Dictionary<string, string> ParseDeclarations(string block)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var part in SplitTopLevel(block, ';'))
+        {
+            var declaration = part.Trim();
+            if (declaration.Length == 0) continue;
+            int colon = declaration.IndexOf(':');
+            if (colon < 1) continue;
+            var property = NormalizeProperty(declaration[..colon].Trim());
+            var value = declaration[(colon + 1)..].Trim();
+            if (value.EndsWith("!important", StringComparison.OrdinalIgnoreCase))
+                value = value[..^"!important".Length].Trim();
+            if (property.Length == 0 || value.Length == 0) continue;
+            result[property] = value;
+        }
+        return result;
+    }
+
+    private static IEnumerable<string> SplitTopLevel(string text, char separator)
+    {
+        int start = 0, depth = 0, i = 0;
+        while (i < text.Length)
+        {
+            char c = text[i];
+            if (c is '"' or '\'') { SkipString(text, ref i); continue; }
+            if (c == '(') depth++;
+            else if (c == ')') depth = Math.Max(0, depth - 1);
+            else if (c == separator && depth == 0) { yield return text[start..i]; start = i + 1; }
+            i++;
+        }
+        yield return text[start..];
+    }
+
+    private static void SkipString(string text, ref int i)
+    {
+        char quote = text[i];
+        i++;
+        while (i < text.Length)
+        {
+            if (text[i] == '\\') { i += 2; continue; }
+            if (text[i] == quote) { i++; return; }
+            i++;
+        }
+    }
+
+    private static void SkipWhitespace(string text, ref int i)
+    {
+        while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
+    }
+
+    private static int IndexOfInsensitive(string text, string value, int start) =>
+        text.IndexOf(value, start, StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>CSS animation-direction values.</summary>
+internal enum AnimationDirection { Normal, Reverse, Alternate, AlternateReverse }
+
+/// <summary>CSS animation-fill-mode values.</summary>
+internal enum AnimationFillMode { None, Forwards, Backwards, Both }
+
+/// <summary>Easing: the CSS transition/animation timing-function subset
+/// the slice evaluates (keywords, cubic-bezier, steps). linear() easing
+/// is not parsed (documented gap).</summary>
+internal abstract class TimingFunction
+{
+    public abstract double Evaluate(double progress);
+
+    public static TimingFunction Identity { get; } = new LinearTiming();
+
+    public static TimingFunction Parse(string? source)
+    {
+        var text = (source ?? "").Trim().ToLowerInvariant();
+        return text switch
+        {
+            "" or "linear" => Identity,
+            "ease" => CubicBezier(0.25, 0.1, 0.25, 1),
+            "ease-in" => CubicBezier(0.42, 0, 1, 1),
+            "ease-out" => CubicBezier(0, 0, 0.58, 1),
+            "ease-in-out" => CubicBezier(0.42, 0, 0.58, 1),
+            "step-start" => Steps(1, true),
+            "step-end" => Steps(1, false),
+            _ when text.StartsWith("cubic-bezier(") && text.EndsWith(')') => ParseCubic(text),
+            _ when text.StartsWith("steps(") && text.EndsWith(')') => ParseSteps(text),
+            _ => Identity, // unknown timing: fail open to linear
+        };
+    }
+
+    private static TimingFunction ParseCubic(string text)
+    {
+        var args = text["cubic-bezier(".Length..^1].Split(',').Select(a => a.Trim()).ToArray();
+        if (args.Length == 4 && args.All(a => double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out _)))
+        {
+            var p = args.Select(a => double.Parse(a, CultureInfo.InvariantCulture)).ToArray();
+            if (p[0] >= 0 && p[0] <= 1 && p[2] >= 0 && p[2] <= 1)
+                return CubicBezier(p[0], p[1], p[2], p[3]);
+        }
+        return Identity;
+    }
+
+    private static TimingFunction ParseSteps(string text)
+    {
+        var args = text["steps(".Length..^1].Split(',').Select(a => a.Trim()).ToArray();
+        if (args.Length >= 1 && int.TryParse(args[0], out var n) && n > 0)
+        {
+            var jump = args.Length > 1 ? args[1] : "end";
+            return jump switch
+            {
+                "start" or "jump-start" => Steps(n, true),
+                "end" or "jump-end" => Steps(n, false),
+                _ => Steps(n, false),
+            };
+        }
+        return Identity;
+    }
+
+    public static TimingFunction CubicBezier(double x1, double y1, double x2, double y2) =>
+        new CubicBezierTiming(x1, y1, x2, y2);
+
+    public static TimingFunction Steps(int count, bool jumpStart) =>
+        new StepsTiming(count, jumpStart);
+
+    private sealed class LinearTiming : TimingFunction
+    {
+        public override double Evaluate(double progress) => progress;
+    }
+
+    private sealed class CubicBezierTiming(double x1, double y1, double x2, double y2) : TimingFunction
+    {
+        public override double Evaluate(double x)
+        {
+            if (x <= 0) return 0;
+            if (x >= 1) return 1;
+            // Solve x(t) = x for t, then return y(t). Newton with a
+            // bisection fallback (the curve is monotonic in x for
+            // x1,x2 in [0,1]).
+            double t = x;
+            for (var k = 0; k < 8; k++)
+            {
+                double dx = Bezier(t, x1, x2) - x;
+                if (Math.Abs(dx) < 1e-7) break;
+                double slope = BezierSlope(t, x1, x2);
+                if (Math.Abs(slope) < 1e-6) break;
+                t = Math.Clamp(t - dx / slope, 0, 1);
+            }
+            if (Math.Abs(Bezier(t, x1, x2) - x) > 1e-4)
+            {
+                double lo = 0, hi = 1;
+                t = x;
+                for (var k = 0; k < 24; k++)
+                {
+                    t = (lo + hi) / 2;
+                    if (Bezier(t, x1, x2) < x) lo = t; else hi = t;
+                }
+            }
+            return Bezier(t, y1, y2);
+        }
+
+        private static double Bezier(double t, double p1, double p2)
+        {
+            double u = 1 - t;
+            return 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t;
+        }
+
+        private static double BezierSlope(double t, double p1, double p2)
+        {
+            double u = 1 - t;
+            return 3 * u * u * p1 + 6 * u * t * (p2 - p1) + 3 * t * t * (1 - p2);
+        }
+    }
+
+    private sealed class StepsTiming(int count, bool jumpStart) : TimingFunction
+    {
+        public override double Evaluate(double x)
+        {
+            if (x <= 0) return jumpStart ? 1.0 / count : 0;
+            if (x >= 1) return 1;
+            return jumpStart
+                ? Math.Min(1, (Math.Floor(x * count) + 1) / count)
+                : Math.Floor(x * count) / count;
+        }
+    }
+}
+
+/// <summary>Clock-free helpers for CSS time values.</summary>
+internal static class CssTime
+{
+    public static bool TryParse(string? source, out TimeSpan value)
+    {
+        value = TimeSpan.Zero;
+        var text = (source ?? "").Trim().ToLowerInvariant();
+        if (text.EndsWith("ms") && double.TryParse(text[..^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var ms))
+        { value = TimeSpan.FromMilliseconds(ms); return true; }
+        if (text.EndsWith('s') && double.TryParse(text[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var s))
+        { value = TimeSpan.FromSeconds(s); return true; }
+        return false;
+    }
+}
+
+/// <summary>One item of an element's animation list: the resolved
+/// longhands for one comma-separated entry.</summary>
+internal sealed record AnimationSpec(
+    string Name,
+    TimeSpan Duration,
+    TimeSpan Delay,
+    double Iterations,
+    AnimationDirection Direction,
+    AnimationFillMode Fill,
+    TimingFunction Timing,
+    bool Paused)
+{
+    public static readonly AnimationSpec Default = new("none", TimeSpan.Zero, TimeSpan.Zero,
+        1, AnimationDirection.Normal, AnimationFillMode.None, TimingFunction.Identity, false);
+}
+
+/// <summary>Parses the animation shorthand and longhands out of a
+/// computed style. The cascade never expands shorthands in this slice,
+/// so both live side by side: when a longhand is present it wins over
+/// the shorthand (a documented approximation — the cascade's source
+/// order between them is not visible here). Comma lists of differing
+/// lengths cycle the shorter ones, per CSS.</summary>
+internal static class AnimationSpecParser
+{
+    public static List<AnimationSpec> Parse(IReadOnlyDictionary<string, string> style)
+    {
+        var names = SplitList(style.TryGetValue("animation-name", out var n) ? n : null);
+        List<AnimationSpec> items;
+        if (names.Count > 0)
+            items = names.Select(name => AnimationSpec.Default with { Name = name.Trim() }).ToList();
+        else if (style.TryGetValue("animation", out var shorthand))
+            items = shorthand.Split(',').Select(ParseShorthandItem).ToList();
+        else
+            return [];
+        if (items.Count == 0) return [];
+        // Longhands overlay the shorthand per item (cycling shorter
+        // lists); a longhand kind that is absent leaves the shorthand
+        // value alone.
+        var durations = ParseTimes(style, "animation-duration", TimeSpan.Zero);
+        var delays = ParseTimes(style, "animation-delay", TimeSpan.Zero);
+        var iterations = ParseIterations(style);
+        var directions = ParseKeywords(style, "animation-direction",
+            t => t switch
+            {
+                "reverse" => AnimationDirection.Reverse,
+                "alternate" => AnimationDirection.Alternate,
+                "alternate-reverse" => AnimationDirection.AlternateReverse,
+                _ => AnimationDirection.Normal,
+            });
+        var fills = ParseKeywords(style, "animation-fill-mode",
+            t => t switch
+            {
+                "forwards" => AnimationFillMode.Forwards,
+                "backwards" => AnimationFillMode.Backwards,
+                "both" => AnimationFillMode.Both,
+                _ => AnimationFillMode.None,
+            });
+        var timings = SplitList(style.TryGetValue("animation-timing-function", out var tf) ? tf : null)
+            .Select(TimingFunction.Parse).ToList();
+        var pausedFlags = ParseKeywords(style, "animation-play-state", t => t == "paused");
+        return items.Select((item, index) => item with
+        {
+            Duration = durations.Count == 0 ? item.Duration : Cycle(durations, index, TimeSpan.Zero),
+            Delay = delays.Count == 0 ? item.Delay : Cycle(delays, index, TimeSpan.Zero),
+            Iterations = iterations.Count == 0 ? item.Iterations : Cycle(iterations, index, 1),
+            Direction = directions.Count == 0 ? item.Direction : Cycle(directions, index, AnimationDirection.Normal),
+            Fill = fills.Count == 0 ? item.Fill : Cycle(fills, index, AnimationFillMode.None),
+            Timing = timings.Count == 0 ? item.Timing : Cycle(timings, index, TimingFunction.Identity),
+            Paused = pausedFlags.Count == 0 ? item.Paused : Cycle(pausedFlags, index, false),
+        }).ToList();
+    }
+
+    private static AnimationSpec ParseShorthandItem(string text)
+    {
+        var spec = AnimationSpec.Default;
+        string? name = null, timing = null;
+        TimeSpan duration = TimeSpan.Zero, delay = TimeSpan.Zero;
+        double iterations = 1;
+        var direction = AnimationDirection.Normal;
+        var fill = AnimationFillMode.None;
+        bool paused = false, nameSet = false, timingSet = false;
+        bool seenTime = false;
+        foreach (var token in Tokenize(text))
+        {
+            var lower = token.ToLowerInvariant();
+            if (CssTime.TryParse(lower, out var time))
+            {
+                // The first time sets the duration, the second the delay.
+                if (!seenTime) { duration = time; seenTime = true; }
+                else delay = time;
+                continue;
+            }
+            if (!timingSet && IsTimingKeyword(lower)) { timing = token; timingSet = true; continue; }
+            switch (lower)
+            {
+                case "infinite": iterations = double.PositiveInfinity; break;
+                case "normal": break; // normal is both a direction and (default) fill keyword
+                case "reverse": direction = AnimationDirection.Reverse; break;
+                case "alternate": direction = AnimationDirection.Alternate; break;
+                case "alternate-reverse": direction = AnimationDirection.AlternateReverse; break;
+                case "none" when !nameSet: name = "none"; nameSet = true; break;
+                case "none": break;
+                case "forwards": fill = AnimationFillMode.Forwards; break;
+                case "backwards": fill = AnimationFillMode.Backwards; break;
+                case "both": fill = AnimationFillMode.Both; break;
+                case "running": paused = false; break;
+                case "paused": paused = true; break;
+                default:
+                    if (double.TryParse(lower, NumberStyles.Float, CultureInfo.InvariantCulture, out var count) && count >= 0)
+                    { iterations = count; break; }
+                    if (!nameSet) { name = token; nameSet = true; }
+                    break;
+            }
+        }
+        return spec with
+        {
+            Name = name ?? "none",
+            Duration = duration,
+            Delay = delay,
+            Iterations = iterations,
+            Direction = direction,
+            Fill = fill,
+            Timing = timing is null ? TimingFunction.Identity : TimingFunction.Parse(timing),
+            Paused = paused,
+        };
+    }
+
+    private static List<string> Tokenize(string text)
+    {
+        // Functions (cubic-bezier(...), steps(...)) contain commas and
+        // spaces; keep each parenthesized group as one token.
+        var tokens = new List<string>();
+        int i = 0;
+        while (i < text.Length)
+        {
+            while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
+            if (i >= text.Length) break;
+            int start = i;
+            while (i < text.Length && !char.IsWhiteSpace(text[i]))
+            {
+                if (text[i] == '(')
+                {
+                    int depth = 0;
+                    while (i < text.Length)
+                    {
+                        if (text[i] == '(') depth++;
+                        else if (text[i] == ')') { depth--; i++; break; }
+                        i++;
+                    }
+                    break;
+                }
+                i++;
+            }
+            if (i > start) tokens.Add(text[start..i]);
+        }
+        return tokens;
+    }
+
+    private static bool IsTimingKeyword(string lower) =>
+        lower is "linear" or "ease" or "ease-in" or "ease-out" or "ease-in-out"
+            or "step-start" or "step-end"
+            || lower.StartsWith("cubic-bezier(") || lower.StartsWith("steps(");
+
+    private static List<string> SplitList(string? source) =>
+        string.IsNullOrWhiteSpace(source)
+            ? []
+            : source.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
+
+    private static List<TimeSpan> ParseTimes(IReadOnlyDictionary<string, string> style, string property, TimeSpan fallback)
+    {
+        if (!style.TryGetValue(property, out var raw)) return [];
+        var parsed = new List<TimeSpan>();
+        foreach (var part in SplitList(raw))
+            parsed.Add(CssTime.TryParse(part, out var time) ? time : fallback);
+        return parsed;
+    }
+
+    private static List<double> ParseIterations(IReadOnlyDictionary<string, string> style)
+    {
+        if (!style.TryGetValue("animation-iteration-count", out var raw)) return [];
+        var parsed = new List<double>();
+        foreach (var part in SplitList(raw))
+        {
+            if (part.Equals("infinite", StringComparison.OrdinalIgnoreCase)) parsed.Add(double.PositiveInfinity);
+            else if (double.TryParse(part, NumberStyles.Float, CultureInfo.InvariantCulture, out var count) && count >= 0) parsed.Add(count);
+        }
+        return parsed;
+    }
+
+    private static List<T> ParseKeywords<T>(IReadOnlyDictionary<string, string> style, string property, Func<string, T> map)
+    {
+        if (!style.TryGetValue(property, out var raw)) return [];
+        return SplitList(raw).Select(p => map(p.ToLowerInvariant())).ToList();
+    }
+
+    private static T Cycle<T>(List<T> list, int index, T fallback) =>
+        list.Count == 0 ? fallback : list[index % list.Count];
+}
+
+/// <summary>One item of an element's transition list.</summary>
+internal sealed record TransitionSpec(
+    string Property,
+    TimeSpan Duration,
+    TimeSpan Delay,
+    TimingFunction Timing)
+{
+    public bool Matches(string property, bool animatable) =>
+        Property == "all" ? animatable
+        : string.Equals(Property, property, StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>Parses the transition shorthand and longhands (same
+/// longhand-wins approximation and list-cycling as animations).</summary>
+internal static class TransitionSpecParser
+{
+    public static List<TransitionSpec> Parse(IReadOnlyDictionary<string, string> style)
+    {
+        var properties = SplitList(style.TryGetValue("transition-property", out var p) ? p : null);
+        List<TransitionSpec> items;
+        if (properties.Count > 0)
+            items = properties.Select(property => new TransitionSpec(property.Trim(), TimeSpan.Zero, TimeSpan.Zero, TimingFunction.Identity)).ToList();
+        else if (style.TryGetValue("transition", out var shorthand))
+            items = shorthand.Split(',').Select(ParseShorthandItem).ToList();
+        else
+            return [];
+        if (items.Count == 0) return [];
+        var durations = ParseTimes(style, "transition-duration");
+        var delays = ParseTimes(style, "transition-delay");
+        var timings = SplitList(style.TryGetValue("transition-timing-function", out var tf) ? tf : null)
+            .Select(TimingFunction.Parse).ToList();
+        return items.Select((item, index) => item with
+        {
+            Duration = durations.Count == 0 ? item.Duration : Cycle(durations, index, TimeSpan.Zero),
+            Delay = delays.Count == 0 ? item.Delay : Cycle(delays, index, TimeSpan.Zero),
+            Timing = timings.Count == 0 ? item.Timing : Cycle(timings, index, TimingFunction.Identity),
+        }).ToList();
+    }
+
+    private static TransitionSpec ParseShorthandItem(string text)
+    {
+        string property = "all";
+        var duration = TimeSpan.Zero;
+        var delay = TimeSpan.Zero;
+        TimingFunction timing = TimingFunction.Identity;
+        bool hasDuration = false, propertySet = false, timingSet = false;
+        foreach (var token in text.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var lower = token.ToLowerInvariant();
+            if (CssTime.TryParse(lower, out var time))
+            {
+                if (!hasDuration) { duration = time; hasDuration = true; }
+                else delay = time;
+                continue;
+            }
+            if (!timingSet && IsTimingKeyword(lower, token)) { timing = TimingFunction.Parse(token); timingSet = true; continue; }
+            if (!propertySet) { property = token; propertySet = true; }
+        }
+        return new(property, duration, delay, timing);
+    }
+
+    private static bool IsTimingKeyword(string lower, string raw) =>
+        lower is "linear" or "ease" or "ease-in" or "ease-out" or "ease-in-out"
+            or "step-start" or "step-end"
+            || lower.StartsWith("cubic-bezier(") || lower.StartsWith("steps(") || lower.StartsWith("linear(");
+
+    private static List<string> SplitList(string? source) =>
+        string.IsNullOrWhiteSpace(source)
+            ? []
+            : source.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
+
+    private static List<TimeSpan> ParseTimes(IReadOnlyDictionary<string, string> style, string property)
+    {
+        if (!style.TryGetValue(property, out var raw)) return [];
+        var parsed = new List<TimeSpan>();
+        foreach (var part in SplitList(raw))
+            if (CssTime.TryParse(part, out var time)) parsed.Add(time);
+        return parsed;
+    }
+
+    private static T Cycle<T>(List<T> list, int index, T fallback) =>
+        list.Count == 0 ? fallback : list[index % list.Count];
+}
+
+/// <summary>The sampled position of an animation at one local time:
+/// which phase it is in and, when it has an effect, the eased
+/// iteration progress in [0,1] (easing may overshoot; interpolation
+/// extrapolates naturally).</summary>
+internal enum AnimationPhase { Before, Active, After, None }
+
+internal readonly record struct AnimationSample(AnimationPhase Phase, double Progress);
+
+/// <summary>The Web Animations timing subset CSS animations use:
+/// delay shift, finite/infinite iteration, per-iteration direction,
+/// fill-modes, zero-duration handling. Pure function of (spec,
+/// localTime): no clock.</summary>
+internal static class AnimationClock
+{
+    public static AnimationSample Sample(AnimationSpec spec, TimeSpan localTime)
+    {
+        double duration = spec.Duration.TotalSeconds;
+        if (duration < 0) duration = 0;
+        double delay = spec.Delay.TotalSeconds;
+        double iterations = spec.Iterations;
+        if (iterations < 0) iterations = 0;
+        double activeDuration = duration * iterations; // 0 * Infinity = NaN: handled below
+        if (double.IsNaN(activeDuration)) activeDuration = 0;
+        double end = delay + activeDuration;
+        double t = localTime.TotalSeconds;
+
+        // Zero-duration (or zero-iteration) animations have no active
+        // phase: before the delay point they show the backwards fill,
+        // at/after it the forwards fill.
+        if (duration <= 0 || iterations <= 0 || double.IsInfinity(iterations) && duration <= 0)
+        {
+            if (t < delay) return FillSample(spec, backwards: true);
+            return FillSample(spec, backwards: false);
+        }
+        if (t < delay) return FillSample(spec, backwards: true);
+        if (!double.IsPositiveInfinity(activeDuration) && t >= end) return FillSample(spec, backwards: false);
+
+        double iteration = duration > 0 ? Math.Floor((t - delay) / duration) : 0;
+        if (!double.IsPositiveInfinity(iterations) && iteration >= iterations)
+            return FillSample(spec, backwards: false);
+        double iterationTime = duration > 0 ? (t - delay - iteration * duration) / duration : 0;
+        iterationTime = Math.Clamp(iterationTime, 0, 1);
+        bool reversed = IsReversed(spec.Direction, (long)iteration);
+        double progress = reversed ? 1 - iterationTime : iterationTime;
+        return new(AnimationPhase.Active, spec.Timing.Evaluate(progress));
+    }
+
+    private static AnimationSample FillSample(AnimationSpec spec, bool backwards)
+    {
+        var fill = spec.Fill;
+        bool applies = backwards
+            ? fill is AnimationFillMode.Backwards or AnimationFillMode.Both
+            : fill is AnimationFillMode.Forwards or AnimationFillMode.Both;
+        if (!applies) return new(AnimationPhase.None, 0);
+        // The fill position follows iteration 0's direction backwards
+        // and the last iteration's direction forwards: a normal
+        // animation holds progress 0 before it starts and 1 after it
+        // ends; a reversed one holds 1 before and 0 after.
+        bool reversed = backwards
+            ? spec.Direction is AnimationDirection.Reverse or AnimationDirection.AlternateReverse
+            : EndReversed(spec);
+        double progress = backwards ? (reversed ? 1 : 0) : (reversed ? 0 : 1);
+        return new(backwards ? AnimationPhase.Before : AnimationPhase.After, progress);
+    }
+
+    private static bool EndReversed(AnimationSpec spec)
+    {
+        if (double.IsPositiveInfinity(spec.Iterations)) return false; // no after phase
+        if (spec.Iterations <= 0) return false;
+        long last = Math.Max(0, (long)Math.Ceiling(spec.Iterations) - 1);
+        return IsReversed(spec.Direction, last);
+    }
+
+    private static bool IsReversed(AnimationDirection direction, long iteration) => direction switch
+    {
+        AnimationDirection.Reverse => true,
+        AnimationDirection.Alternate => iteration % 2 == 1,
+        AnimationDirection.AlternateReverse => iteration % 2 == 0,
+        _ => false,
+    };
+}
+
+/// <summary>Interpolates one animated property between two keyframe
+/// values. Lengths lerp in specified units when both sides agree
+/// (px, %, em...), else resolve to pixels when the machinery allows;
+/// colors lerp in sRGB; opacity and plain numbers lerp; transforms
+/// lerp per function when both lists agree in shape; anything else is
+/// a discrete flip at 50% progress. Returns null when neither side
+/// parses (the declaration is left alone).</summary>
+internal static class ValueInterpolator
+{
+    private static readonly HashSet<string> LengthProperties = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "width", "height", "min-width", "min-height", "max-width", "max-height",
+        "left", "right", "top", "bottom",
+        "margin-top", "margin-right", "margin-bottom", "margin-left",
+        "padding-top", "padding-right", "padding-bottom", "padding-left",
+        "font-size", "text-indent", "line-height",
+        "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+        "outline-width", "flex-basis", "column-gap", "row-gap", "gap",
+    };
+
+    private static readonly HashSet<string> NumberProperties = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "opacity", "flex-grow", "flex-shrink", "z-index", "line-height",
+    };
+
+    private static readonly HashSet<string> ColorProperties = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "color", "background-color",
+        "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+        "outline-color", "text-decoration-color",
+    };
+
+    public static bool IsAnimatable(string property) =>
+        LengthProperties.Contains(property) || NumberProperties.Contains(property)
+        || ColorProperties.Contains(property)
+        || string.Equals(property, "transform", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(property, "visibility", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Expands the keyframe shorthands the slice understands
+    /// (background with a bare color) to their longhand.</summary>
+    public static KeyValuePair<string, string>? ExpandShorthand(string property, string value)
+    {
+        if (string.Equals(property, "background", StringComparison.OrdinalIgnoreCase)
+            && CssColor.TryParse(value.Trim(), out _))
+            return new("background-color", value.Trim());
+        return null;
+    }
+
+    public static string? Interpolate(string property, string from, string to, double progress)
+    {
+        if (string.Equals(from.Trim(), to.Trim(), StringComparison.Ordinal)) return from.Trim();
+        if (string.Equals(property, "transform", StringComparison.OrdinalIgnoreCase))
+            return InterpolateTransform(from, to, progress);
+        if (string.Equals(property, "visibility", StringComparison.OrdinalIgnoreCase))
+            return progress < 0.5 ? from.Trim() : to.Trim();
+        if (ColorProperties.Contains(property))
+            return InterpolateColor(from, to, progress);
+        if (LengthProperties.Contains(property))
+            return InterpolateLength(from, to, progress) ?? Discrete(from, to, progress);
+        if (NumberProperties.Contains(property))
+            return InterpolateNumber(from, to, progress) ?? Discrete(from, to, progress);
+        return Discrete(from, to, progress);
+    }
+
+    public static string Discrete(string from, string to, double progress) =>
+        progress < 0.5 ? from.Trim() : to.Trim();
+
+    private static string? InterpolateNumber(string from, string to, double progress)
+    {
+        if (!double.TryParse(from.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var a)) return null;
+        if (!double.TryParse(to.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var b)) return null;
+        return FormatNumber(a + (b - a) * progress);
+    }
+
+    private static string? InterpolateLength(string from, string to, double progress)
+    {
+        var a = from.Trim();
+        var b = to.Trim();
+        // Same-unit fast path: lerp the numbers, keep the unit (covers
+        // px, %, em... without needing a layout context).
+        if (SameUnit(a, b, out var unit, out var na, out var nb))
+            return FormatNumber(na + (nb - na) * progress) + unit;
+        // Mixed units: resolve both to pixels against a font/viewport
+        // context (percentages without a base stay discrete).
+        if (CssCalc.TryParse(a, out var ca) && CssCalc.TryParse(b, out var cb))
+        {
+            var context = new CssLengthContext(16, 16, null, 1024, 768);
+            var ra = ca.ResolveLength(context);
+            var rb = cb.ResolveLength(context);
+            if (ra is { } xa && rb is { } xb)
+                return FormatNumber(xa + (xb - xa) * progress) + "px";
+        }
+        return null;
+    }
+
+    private static bool SameUnit(string a, string b, out string unit, out double na, out double nb)
+    {
+        unit = "";
+        na = nb = 0;
+        return SplitUnit(a, out var ua, out na) && SplitUnit(b, out var ub, out nb)
+            && string.Equals(ua, ub, StringComparison.OrdinalIgnoreCase)
+            && ((unit = ua) is not null);
+    }
+
+    private static bool SplitUnit(string text, out string unit, out double number)
+    {
+        unit = "";
+        number = 0;
+        var t = text.Trim();
+        if (t.EndsWith('%'))
+        {
+            unit = "%";
+            return double.TryParse(t[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out number);
+        }
+        int k = t.Length;
+        while (k > 0 && char.IsLetter(t[k - 1])) k--;
+        if (k == t.Length)
+            return double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out number);
+        unit = t[k..].ToLowerInvariant();
+        return double.TryParse(t[..k], NumberStyles.Float, CultureInfo.InvariantCulture, out number);
+    }
+
+    private static string? InterpolateColor(string from, string to, double progress)
+    {
+        if (!CssColor.TryParse(from.Trim(), out var a)) return null;
+        if (!CssColor.TryParse(to.Trim(), out var b)) return null;
+        double r = Clamp01(a.R + (b.R - a.R) * progress);
+        double g = Clamp01(a.G + (b.G - a.G) * progress);
+        double bl = Clamp01(a.B + (b.B - a.B) * progress);
+        double al = Clamp01(a.A + (b.A - a.A) * progress);
+        return $"rgba({(int)Math.Round(r * 255)}, {(int)Math.Round(g * 255)}, {(int)Math.Round(bl * 255)}, {FormatNumber(al)})";
+    }
+
+    private static double Clamp01(double v) => Math.Clamp(v, 0, 1);
+
+    // ---- transforms: same-shape function-list lerp ------------------
+
+    internal sealed record TransformStep(string Name, double[] Args, string[] Units, bool[] IsAngle);
+
+    private static string? InterpolateTransform(string from, string to, double progress)
+    {
+        if (!TryParseTransform(from, out var a) || !TryParseTransform(to, out var b)) return null;
+        if (a.Count != b.Count) return Discrete(from, to, progress);
+        var parts = new List<string>();
+        for (var k = 0; k < a.Count; k++)
+        {
+            var x = a[k];
+            var y = b[k];
+            if (!string.Equals(x.Name, y.Name, StringComparison.Ordinal) || x.Args.Length != y.Args.Length)
+                return Discrete(from, to, progress);
+            var args = new string[x.Args.Length];
+            for (var j = 0; j < x.Args.Length; j++)
+            {
+                if (x.IsAngle[j] != y.IsAngle[j]) return Discrete(from, to, progress);
+                // A unitless zero adopts the other side's unit.
+                bool xZero = x.Units[j].Length == 0 && x.Args[j] == 0;
+                bool yZero = y.Units[j].Length == 0 && y.Args[j] == 0;
+                string unit = x.Units[j].Length > 0 ? x.Units[j] : y.Units[j];
+                if (!string.Equals(x.Units[j], y.Units[j], StringComparison.OrdinalIgnoreCase) && !xZero && !yZero)
+                    return Discrete(from, to, progress);
+                args[j] = FormatNumber(x.Args[j] + (y.Args[j] - x.Args[j]) * progress) + unit;
+            }
+            parts.Add($"{x.Name}({string.Join(", ", args)})");
+        }
+        return string.Join(" ", parts);
+    }
+
+    internal static bool TryParseTransform(string source, out List<TransformStep> steps)
+    {
+        steps = [];
+        int i = 0;
+        while (i < source.Length)
+        {
+            while (i < source.Length && char.IsWhiteSpace(source[i])) i++;
+            if (i >= source.Length) break;
+            int nameStart = i;
+            while (i < source.Length && (char.IsLetter(source[i]) || char.IsDigit(source[i]) || source[i] == '-')) i++;
+            if (i >= source.Length || source[i] != '(' || i == nameStart) return false;
+            var name = source[nameStart..i].ToLowerInvariant();
+            i++;
+            int depth = 1, argStart = i;
+            while (i < source.Length && depth > 0)
+            {
+                if (source[i] == '(') depth++;
+                else if (source[i] == ')') depth--;
+                i++;
+            }
+            if (depth != 0) return false;
+            var args = source[argStart..(i - 1)].Split([',', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (!BuildStep(name, args, out var step)) return false;
+            steps.Add(step);
+        }
+        return steps.Count > 0;
+    }
+
+    private static bool BuildStep(string name, string[] args, out TransformStep step)
+    {
+        step = null!;
+        bool Length(string token, out double value, out string unit)
+        {
+            value = 0; unit = "";
+            var t = token.Trim();
+            if (t.EndsWith('%') && double.TryParse(t[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var pct))
+            { value = pct; unit = "%"; return true; }
+            // Plain lengths keep their specified unit for emission; a
+            // unitless zero matches any unit at interpolation time
+            // (calc() expressions stay discrete — a documented gap).
+            if (!SplitUnit(t, out unit, out value)) return false;
+            return unit.Length > 0 || value == 0;
+        }
+        bool Number(string token, out double value) =>
+            double.TryParse(token.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        bool Angle(string token, out double degrees)
+        {
+            degrees = 0;
+            var t = token.Trim().ToLowerInvariant();
+            (string Suffix, double Factor)[] units = [("deg", 1), ("grad", 0.9), ("rad", 180 / Math.PI), ("turn", 360)];
+            foreach (var (suffix, factor) in units)
+                if (t.EndsWith(suffix, StringComparison.Ordinal)
+                    && double.TryParse(t[..^suffix.Length], NumberStyles.Float, CultureInfo.InvariantCulture, out var v))
+                { degrees = v * factor; return true; }
+            return false;
+        }
+        double[] plain = new double[Math.Max(args.Length, 2)];
+        switch (name)
+        {
+            case "translate":
+                if (args.Length == 1) return TranslatePair(args[0], "0", out step);
+                if (args.Length == 2) return TranslatePair(args[0], args[1], out step);
+                return false;
+            case "translatex":
+                if (args.Length != 1) return false;
+                return TranslatePair(args[0], "0", out step, single: "translatex");
+            case "translatey":
+                if (args.Length != 1) return false;
+                return TranslatePair("0", args[0], out step, single: "translatey");
+            case "scale":
+                if (args.Length is not (1 or 2)) return false;
+                if (!Number(args[0], out plain[0])) return false;
+                plain[1] = args.Length == 2 ? (Number(args[1], out var s2) ? s2 : double.NaN) : plain[0];
+                if (double.IsNaN(plain[1])) return false;
+                step = new(name, [.. plain[..2]], ["", ""], [false, false]);
+                return true;
+            case "scalex" or "scaley":
+                if (args.Length != 1 || !Number(args[0], out plain[0])) return false;
+                step = new(name, [plain[0]], [""], [false]);
+                return true;
+            case "rotate":
+                if (args.Length != 1 || !Angle(args[0], out plain[0])) return false;
+                step = new(name, [plain[0]], ["deg"], [true]);
+                return true;
+            case "skewx" or "skewy":
+                if (args.Length != 1 || !Angle(args[0], out plain[0])) return false;
+                step = new(name, [plain[0]], ["deg"], [true]);
+                return true;
+            case "skew":
+                if (args.Length is not (1 or 2)) return false;
+                if (!Angle(args[0], out plain[0])) return false;
+                plain[1] = args.Length == 2 ? 0 : 0;
+                if (args.Length == 2 && !Angle(args[1], out plain[1])) return false;
+                step = new(name, [.. plain[..2]], ["deg", "deg"], [true, true]);
+                return true;
+            case "matrix":
+                if (args.Length != 6) return false;
+                for (var k = 0; k < 6; k++) if (!Number(args[k], out plain[k])) return false;
+                step = new(name, [.. plain], ["", "", "", "", "", ""], [false, false, false, false, false, false]);
+                return true;
+            default:
+                return false;
+        }
+
+        bool TranslatePair(string txText, string tyText, out TransformStep result, string? single = null)
+        {
+            result = null!;
+            if (!Length(txText, out var tx, out var ux)) return false;
+            if (!Length(tyText, out var ty, out var uy)) return false;
+            result = single switch
+            {
+                "translatex" => new("translatex", [tx], [ux], [false]),
+                "translatey" => new("translatey", [ty], [uy], [false]),
+                _ => new("translate", [tx, ty], [ux, uy], [false, false]),
+            };
+            return true;
+        }
+    }
+
+    internal static string FormatNumber(double value)
+    {
+        if (Math.Abs(value) < 0.0000005) value = 0;
+        return value.ToString("0.######", CultureInfo.InvariantCulture);
+    }
+}

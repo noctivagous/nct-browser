@@ -1,18 +1,43 @@
 // capture-layout.js — standalone in-page layout capture for the
 // --chrome-layout / --layout-compare headless flags.
 //
-// Extracted verbatim (functions captureLayout, cssPath,
+// Originally extracted verbatim (functions captureLayout, cssPath,
 // readSourceLoc and the LAYOUT_STYLES table) from the AI Live
-// Editor's page bridge, src/vite-plugin/client/page-bridge.js
-// (the same capture the editor's layout tooling consumes; its
-// output shape is the schemaVersion-2 layout snapshot also
-// produced by src/layout/layoutSnapshot.ts). Extracted so Chrome
-// for Testing can be loaded with the editor's own capture code
-// and both browsers report layout in the same format. The file is
-// a single function expression: evaluate it with a payload object
-// ({maxTotal, coordinateSpace, includeComputedStyles,
-// includeTextSnippets, scopeSelector, selectors}) and it returns
-// the capture object.
+// Editor's page bridge, src/vite-plugin/client/page-bridge.js (the
+// same capture the editor's layout tooling consumes; its output
+// shape is the schemaVersion-2 layout snapshot also produced by
+// src/layout/layoutSnapshot.ts). The headless tooling has since
+// FORKED the capture with measurement extensions the editor does
+// not need; the base enumeration (stableId rule, positive-area
+// filter, document coordinates) is unchanged:
+//
+//   - layoutRect: each element ALSO reports its untransformed
+//     layout border box, reconstructed from the offsetParent chain
+//     (offsetLeft/Top accumulate layout space, scroll- and
+//     transform-independent; each offsetParent contributes its
+//     clientLeft/Top because offsets are measured from the
+//     parent's padding box). This is the category the NCT side's
+//     fragment BorderBox union measures, so the two engines'
+//     layout boxes compare like with like; `rect` remains the
+//     transformed client bounds (getBoundingClientRect), the
+//     category the NCT side derives from its composed transform
+//     map. Elements whose chain cannot be resolved to the
+//     document root (SVG elements, fixed-position subtrees) carry
+//     no layoutRect rather than a wrong one.
+//   - page.layoutViewport: the EFFECTIVE layout viewport
+//     (documentElement.clientWidth/Height), which differs from
+//     window.innerWidth/Height when a classic scrollbar reserves
+//     space; page.title and page.userAgent record the served
+//     state the capture was taken from.
+//   - the element cap is a caller parameter up to 1,000,000 (the
+//     editor's 2,000 cap made whole-page certification captures
+//     silently partial), and `truncated` is honest: it is set
+//     only when a positive-area element was actually omitted.
+//
+// The file is a single function expression: evaluate it with a
+// payload object ({maxTotal, coordinateSpace,
+// includeComputedStyles, includeTextSnippets, scopeSelector,
+// selectors}) and it returns the capture object.
 (function (payload) {
   payload = payload || {};
 function readSourceLoc(el) {
@@ -36,9 +61,39 @@ const LAYOUT_STYLES = [
   'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
   'overflow', 'overflow-x', 'overflow-y', 'box-sizing', 'gap',
 ]
+
+// The untransformed layout border box in document coordinates,
+// or undefined when the offsetParent chain does not resolve to
+// the document root (fixed-position subtrees, SVG content).
+function layoutRectOf(el) {
+  // Fragmented elements (a multiline inline has one client rect
+  // per line box) have no single offset box: the offset
+  // properties describe the first fragment, not the union.
+  // Omit the layout rect for them - never approximate it; the
+  // client-bounds category still covers the element.
+  if (el.getClientRects().length !== 1) return undefined
+  if (typeof el.offsetLeft !== 'number' || typeof el.offsetWidth !== 'number') return undefined
+  let x = el.offsetLeft, y = el.offsetTop, n = el, hops = 0
+  while (hops++ < 64) {
+    const op = n.offsetParent
+    if (!op) {
+      if (n === document.body || n === document.documentElement) {
+        const w = el.offsetWidth, h = el.offsetHeight
+        return { x, y, width: w, height: h, left: x, top: y, right: x + w, bottom: y + h }
+      }
+      return undefined
+    }
+    if (typeof op.offsetLeft !== 'number' || typeof op.clientLeft !== 'number') return undefined
+    x += op.clientLeft + op.offsetLeft
+    y += op.clientTop + op.offsetTop
+    n = op
+  }
+  return undefined
+}
+
 function captureLayout(payload) {
   const t0 = Date.now()
-  const maxTotal = Math.max(1, Math.min(2000, Number(payload.maxTotal || payload.maxElements || 300)))
+  const maxTotal = Math.max(1, Math.min(1000000, Number(payload.maxTotal || payload.maxElements || 300)))
   const includeText = Boolean(payload.includeTextSnippets)
   const textMax = Number(payload.textSnippetMaxLength || 80)
   const coord = payload.coordinateSpace === 'document' ? 'document' : 'viewport'
@@ -58,12 +113,14 @@ function captureLayout(payload) {
   const scrollY = window.scrollY || 0
   const elements = []
   const seen = new Set()
-  for (let i = 0; i < nodes.length && elements.length < maxTotal; i++) {
+  let truncated = false
+  for (let i = 0; i < nodes.length; i++) {
     const el = nodes[i]
     if (!(el instanceof Element) || seen.has(el)) continue
     seen.add(el)
     const r = el.getBoundingClientRect()
     if (!Number.isFinite(r.x) || r.width <= 0 || r.height <= 0) continue
+    if (elements.length >= maxTotal) { truncated = true; break }
     const x = coord === 'document' ? r.x + scrollX : r.x
     const y = coord === 'document' ? r.y + scrollY : r.y
     const id = el.id || undefined
@@ -89,10 +146,25 @@ function captureLayout(payload) {
       classList,
       textSnippet,
       rect: { x, y, width: r.width, height: r.height, left: x, top: y, right: x + r.width, bottom: y + r.height },
+      layoutRect: coord === 'document' ? layoutRectOf(el) : undefined,
       computedStyles,
       stableId: id ? `id:${id}` : `path:${cssPath(el)}`,
       parentStableId: parent ? (parent.id ? `id:${parent.id}` : `path:${cssPath(parent)}`) : undefined,
       ...(sourceLoc ? { sourceLoc } : null),
+    })
+  }
+  const de = document.documentElement
+  // Frame accommodation (schema design, phase 1): embedding
+  // elements are captured in `elements` like everything else;
+  // this index names them and states plainly that frame
+  // INTERNALS are not captured by this version - a comparison
+  // report must never silently imply frame coverage.
+  const frames = []
+  for (const f of document.querySelectorAll('iframe, frame')) {
+    frames.push({
+      element: f.id ? `id:${f.id}` : `path:${cssPath(f)}`,
+      src: f.getAttribute('src'),
+      internalsCaptured: false,
     })
   }
   return {
@@ -101,12 +173,18 @@ function captureLayout(payload) {
     coordinateSpace: coord,
     page: {
       url: location.href,
+      title: document.title,
+      userAgent: navigator.userAgent,
       viewport: { width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio },
+      layoutViewport: de ? { width: de.clientWidth, height: de.clientHeight } : undefined,
       scroll: { x: scrollX, y: scrollY },
     },
     computedStyleWhitelist: includeStyles ? LAYOUT_STYLES : [],
+    treeScope: 'light-dom',
+    frames,
+    coverage: { documentsCaptured: 1, frameInternalsCaptured: false },
     elements,
-    truncated: nodes.length > maxTotal,
+    truncated,
     elapsedMs: Date.now() - t0,
   }
 }

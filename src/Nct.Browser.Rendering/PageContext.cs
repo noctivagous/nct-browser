@@ -134,6 +134,12 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// (identity: family + sources + weight range + style), so the
     /// post-script style re-collection does not refetch them.</summary>
     internal HashSet<string> FontFacesFetched { get; } = new(StringComparer.Ordinal);
+    /// <summary>The context's Font Loading API set: one entry per
+    /// @font-face rule (seeded at style collection, settled by the
+    /// background fetch) plus script-constructed faces. Dies with
+    /// the context; typefaces stay owned by the FontResolver
+    /// registration, never by the entries.</summary>
+    internal FontFaceSet Fonts { get; } = new();
     /// <summary>The page's canvas backing stores (Canvas 2D
     /// pilot), drawn through the canvas bridge and painted
     /// through the image lookup; disposed with the context.</summary>
@@ -287,6 +293,21 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     internal JavaScriptCoreEngine? JsEngine { get; set; }
 
+    // ---- CSS animations/transitions (Tier-3 rendering slice) ----
+
+    /// <summary>The page's animation state: collected @keyframes
+    /// rules, running CSS animations and transitions, and the previous
+    /// style snapshot transitions trigger against. Advanced by the
+    /// view with the page's animation clock at every style pass; dies
+    /// with the page.</summary>
+    internal PageAnimationState Animations { get; } = new();
+
+    /// <summary>The animation revision the current layout snapshot was
+    /// built from. Bumped whenever the animation state holds live
+    /// records, so advancing time invalidates the snapshot even though
+    /// the document is untouched.</summary>
+    internal long LaidOutAnimationRevision { get; set; } = -1;
+    internal long AnimationRevision { get; set; }
     /// <summary>The document-execution owner (scrolling programme
     /// Report 5, WS1): created by the view when owner mode is on,
     /// once this context's engine exists; stopped at disposal so no
@@ -434,7 +455,10 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// composed transform map, the page background, the fieldset
     /// legend gaps, and the band index over the committed layout -
     /// Report 5, WS2: built in the same capture, belonging to the
-    /// committed generation, replaced with it). Before Report 7 these
+    /// committed generation, replaced with it - and, since the
+    /// Tier-3 reconciliation, the visual-effects plan (slice E),
+    /// built from the same locals so gate-free paints render the
+    /// committed generation's filters, clips and masks). Before Report 7 these
     /// were six separate fields assigned one by one during the layout
     /// operation, so a gate-free paint could observe a torn mixture
     /// (a new layout read with the previous layout's transforms) and
@@ -449,7 +473,8 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
         IReadOnlyDictionary<string, SKMatrix>? Transforms,
         SKColor Background,
         IReadOnlyDictionary<string, Nct.Layout.Rect>? LegendGaps,
-        FragmentBandIndex? FragmentIndex);
+        FragmentBandIndex? FragmentIndex,
+        CssVisualEffects.Plan? Effects);
 
     private volatile CommittedState? committed;
 

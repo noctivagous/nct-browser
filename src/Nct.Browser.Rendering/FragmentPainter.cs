@@ -78,7 +78,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -109,23 +109,38 @@ public static class FragmentPainter
         if (PaintTrace.Enabled) PaintTrace.ComposeEntries = transforms?.Count ?? 0;
         if (transforms is { Count: 0 }) transforms = null;
 
+        // CSS visual effects (Tier-3 slice E, Checks section 121):
+        // per-fragment effect chains for filter/clip/mask groups
+        // and content-visibility skips. The caller may supply the
+        // committed generation's plan (built at layout publication);
+        // otherwise the plan is built here from the live document.
+        // With neither (a gate-free paint of a generation carrying
+        // no plan) effects are skipped for the frame.
+        CssVisualEffects.Plan? effects = effectsPlan;
+        if (effects is null && document is not null && CssVisualEffects.UsesEffects(styles))
+            effects = CssVisualEffects.BuildPlan(document, styles, layout, transforms);
+        var effectOpen = new List<CssVisualEffects.EffectOp>();
+
         // Band-index pre-filter (Report 5, WS2): when the caller
         // supplies the committed generation's index and a cull rect,
-        // iterate only its candidates (in paint order) instead of
-        // the whole document. The per-fragment cull test below still
-        // runs unchanged, so the index can only over-include.
-        IReadOnlyList<Fragment> paintOrder = layout.Fragments;
+        // iterate only its candidate indices (in paint order) instead
+        // of the whole document. The per-fragment cull test below
+        // still runs unchanged, so the index can only over-include.
+        // The loop always walks fragment INDICES, so the effect
+        // plan's per-fragment arrays stay aligned under the index.
+        IReadOnlyList<int>? paintIndices = null;
         if (bandIndex is not null && cullRect is { } indexCull)
-        {
-            var candidateIndices = bandIndex.Candidates(indexCull);
-            var selected = new List<Fragment>(candidateIndices.Count);
-            foreach (var ci in candidateIndices) selected.Add(layout.Fragments[ci]);
-            paintOrder = selected;
-        }
+            paintIndices = bandIndex.Candidates(indexCull);
+        var paintCount = paintIndices?.Count ?? layout.Fragments.Count;
 
-        foreach (var fragment in paintOrder)
+        for (var pn = 0; pn < paintCount; pn++)
         {
+            var fi = paintIndices is not null ? paintIndices[pn] : pn;
+            var fragment = layout.Fragments[fi];
             if (PaintTrace.Enabled) PaintTrace.Visited++;
+            // content-visibility: hidden — neither paint nor hit-test;
+            // the layout (and its cost) is unchanged.
+            if (effects is not null && effects.Skip[fi]) { if (PaintTrace.Enabled) PaintTrace.Culled++; continue; }
             var rect = fragment.BorderBox;
             if (rect.Width <= 0 || rect.Height <= 0) continue;
             var skRect = new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height));
@@ -151,6 +166,10 @@ public static class FragmentPainter
                 bool neverCull = shadowNodes is not null
                     ? fragment.SourceNodeId is { } shadowId && shadowNodes.Contains(shadowId)
                     : HasBoxShadow(fragment.SourceNodeId is { } probeId && styles.TryGetValue(probeId, out var probeStyle) ? probeStyle : null);
+                // A filter spreads pixels past the border box (blur,
+                // drop-shadow), so a filtered group's fragments are
+                // never culled — the same rule shadows follow.
+                if (effects is not null && effects.InFiltered[fi]) neverCull = true;
                 if (!neverCull)
                 {
                     var test = hasMatrix ? matrix.MapRect(skRect) : skRect;
@@ -170,6 +189,9 @@ public static class FragmentPainter
                 canvas.Concat(matrix);
                 transformed = true;
             }
+            // Group effects span fragments, so they sync outside the
+            // per-fragment transform save (which stays innermost).
+            if (effects is not null) CssVisualEffects.SyncPaint(canvas, effectOpen, effects.Chains[fi]);
             if (fragment.Text is null)
             {
                 // Outer shadows paint below the element's own
@@ -286,6 +308,9 @@ public static class FragmentPainter
             if (transformed) canvas.Restore();
             if (PaintTrace.Enabled) PaintTrace.Drawn++;
         }
+        // Effect layers close before the popup: popups are page UI and
+        // never inherit element effects.
+        if (effects is not null) CssVisualEffects.PopAll(canvas, effectOpen);
         // An open control popup paints last, above the page.
         if (popup is not null) PaintPopup(canvas, popup);
     }

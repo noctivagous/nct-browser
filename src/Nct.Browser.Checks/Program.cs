@@ -1185,7 +1185,20 @@ if (JavaScriptCoreEngine.IsAvailable)
     using var mView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
     await mView.NavigateAsync(new Uri("https://f.test/"));
     mView.Evaluate("window.__o = []; Promise.resolve().then(() => { window.__o.push('m1'); queueMicrotask(() => window.__o.push('m2')); Promise.resolve().then(() => window.__o.push('m3')); }); setTimeout(() => window.__o.push('t'), 0);");
-    Check(mView.Evaluate("window.__o.join(',')") as string == "m1,m2,m3", "event loop: nested microtasks drain at the checkpoint, before timers");
+    // Regime-aware (Tier-3 reconciliation): the instantaneous
+    // readback assumed the microtask checkpoint drains inside
+    // Evaluate; with the owner claimed the drain runs on the owner
+    // and a readback can beat it. Wait (bounded) for the drained
+    // state, asserting the order contract throughout: m1,m2,m3
+    // first - a timer entry anywhere before them fails the wait.
+    var mDrained = false;
+    for (var i = 0; i < 300 && !mDrained; i++)
+    {
+        var mJoined = mView.Evaluate("window.__o.join(',')") as string;
+        mDrained = mJoined == "m1,m2,m3" || (mJoined is not null && mJoined.StartsWith("m1,m2,m3,", StringComparison.Ordinal));
+        if (!mDrained) await Task.Delay(10);
+    }
+    Check(mDrained, "event loop: nested microtasks drain at the checkpoint, before timers");
     // Regime-aware (Gate D completion, Report 9): with the owner
     // claimed, the pump only signals it and the task runs on the
     // owner asynchronously; in the synchronous regime the pump is
@@ -6007,6 +6020,525 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser Blob/File checks passed");
 }
 else Console.WriteLine("101: skipped (no Lexbor/JSC)");
+// ---- 116. CSS animations and transitions (Tier-3 rendering slice).
+// The WPT css-animations / css-transitions suites are the behavior
+// spec, not runnable gates (no testharness here); each behavior below
+// is pinned by a local deterministic check instead — a ManualClock
+// drives every clock, so no check waits on real time.
+{
+    // Keyframes parsing: from/to/percent, multi-selector merging,
+    // tolerant declarations, empty rules.
+    var kf = KeyframesParser.Parse("@keyframes s { from { opacity: 0; } 50% { opacity: 0.5; } to { opacity: 1; } }");
+    Check(kf.Count == 1 && kf[0].Name == "s" && kf[0].Stops.Count == 3
+        && kf[0].Stops[0].Offset == 0 && kf[0].Stops[1].Offset == 0.5 && kf[0].Stops[2].Offset == 1
+        && kf[0].Stops[0].Declarations["opacity"] == "0" && kf[0].Stops[1].Declarations["opacity"] == "0.5" && kf[0].Stops[2].Declarations["opacity"] == "1",
+        "116: @keyframes parses from/to/percent stops in order");
+    var merge = KeyframesParser.Parse("@keyframes m { 0%, 100% { left: 0px; } 100% { left: 10px; } }");
+    Check(merge.Count == 1 && merge[0].Stops.Count == 2 && merge[0].Stops[1].Declarations["left"] == "10px",
+        "116: multi-selector stops merge with later declarations winning");
+    var empty = KeyframesParser.Parse("@keyframes empty { }");
+    Check(empty.Count == 1 && empty[0].Name == "empty" && empty[0].Stops.Count == 0,
+        "116: an empty @keyframes rule still names a rule");
+    var tolerant = KeyframesParser.Parse("@keyframes t { foo { opacity: 0; } from { opacity: 0; bad } to { opacity: 1; } }");
+    Check(tolerant.Count == 1 && tolerant[0].Stops.Count == 2 && tolerant[0].Stops[0].Declarations["opacity"] == "0",
+        "116: unknown keyframe selectors and bad declarations are dropped tolerantly");
+    var prefixed = KeyframesParser.Parse("@-webkit-keyframes v { to { opacity: 1; } }");
+    Check(prefixed.Count == 1 && prefixed[0].Name == "v", "116: vendor-prefixed @keyframes carries under its unprefixed name");
+
+    // Shorthand parsing: the animation and transition shorthands.
+    var single = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "sample 5s" });
+    Check(single.Count == 1 && single[0].Name == "sample" && single[0].Duration == TimeSpan.FromSeconds(5) && single[0].Delay == TimeSpan.Zero,
+        "116: 'animation: sample 5s' names the animation with a 5 s duration");
+    var orderFree = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "1s 2s width" });
+    Check(orderFree.Count == 1 && orderFree[0].Name == "width" && orderFree[0].Duration == TimeSpan.FromSeconds(1) && orderFree[0].Delay == TimeSpan.FromSeconds(2),
+        "116: the first time sets duration, the second delay, the identifier the name");
+    var full = AnimationSpecParser.Parse(new Dictionary<string, string> { ["animation"] = "slide 2s ease-in 1s infinite alternate both paused" });
+    Check(full.Count == 1 && full[0].Name == "slide" && full[0].Duration == TimeSpan.FromSeconds(2) && full[0].Delay == TimeSpan.FromSeconds(1)
+        && double.IsPositiveInfinity(full[0].Iterations) && full[0].Direction == AnimationDirection.Alternate
+        && full[0].Fill == AnimationFillMode.Both && full[0].Paused,
+        "116: the full animation shorthand resolves every longhand");
+    var longhandWins = AnimationSpecParser.Parse(new Dictionary<string, string>
+    {
+        ["animation"] = "foo 1s",
+        ["animation-duration"] = "5s",
+    });
+    Check(longhandWins.Count == 1 && longhandWins[0].Name == "foo" && longhandWins[0].Duration == TimeSpan.FromSeconds(5),
+        "116: an explicit longhand wins over the shorthand");
+    var cycling = AnimationSpecParser.Parse(new Dictionary<string, string>
+    {
+        ["animation-name"] = "a, b",
+        ["animation-duration"] = "3s",
+    });
+    Check(cycling.Count == 2 && cycling[1].Name == "b" && cycling[1].Duration == TimeSpan.FromSeconds(3),
+        "116: shorter longhand lists cycle across the animation list");
+    var tr = TransitionSpecParser.Parse(new Dictionary<string, string> { ["transition"] = "width .1s ease-in .2s" });
+    Check(tr.Count == 1 && tr[0].Property == "width" && tr[0].Duration == TimeSpan.FromMilliseconds(100)
+        && tr[0].Delay == TimeSpan.FromMilliseconds(200),
+        "116: 'transition: width .1s ease-in .2s' parses property, duration, timing and delay");
+    var trAll = TransitionSpecParser.Parse(new Dictionary<string, string> { ["transition"] = "1s 2s" });
+    Check(trAll.Count == 1 && trAll[0].Property == "all" && trAll[0].Duration == TimeSpan.FromSeconds(1) && trAll[0].Delay == TimeSpan.FromSeconds(2),
+        "116: a bare two-time transition defaults to all with duration then delay");
+
+    // Timing math: delay/fill, direction, zero-duration, easing.
+    var fillBoth = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5), 1,
+        AnimationDirection.Normal, AnimationFillMode.Both, TimingFunction.Identity, false);
+    Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(2)) is { Phase: AnimationPhase.Before, Progress: 0 },
+        "116: before the delay with backwards fill the animation holds its start");
+    Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0 },
+        "116: at the delay point the animation starts");
+    Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.After, Progress: 1 },
+        "116: at the end with forwards fill the animation holds its end");
+    var fillNone = fillBoth with { Fill = AnimationFillMode.None };
+    Check(AnimationClock.Sample(fillNone, TimeSpan.FromSeconds(2)).Phase == AnimationPhase.None
+        && AnimationClock.Sample(fillNone, TimeSpan.FromSeconds(15)).Phase == AnimationPhase.None,
+        "116: fill none has no effect outside the active phase");
+    var alternate = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.Zero, 2,
+        AnimationDirection.Alternate, AnimationFillMode.None, TimingFunction.Identity, false);
+    Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
+        "116: the first alternate iteration runs forwards");
+    Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
+        "116: the second alternate iteration runs backwards");
+    Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(20)).Phase == AnimationPhase.None,
+        "116: after the last iteration a non-filling animation has no effect");
+    var zeroDur = new AnimationSpec("s", TimeSpan.Zero, TimeSpan.Zero, 1,
+        AnimationDirection.Normal, AnimationFillMode.Forwards, TimingFunction.Identity, false);
+    Check(AnimationClock.Sample(zeroDur, TimeSpan.Zero) is { Phase: AnimationPhase.After, Progress: 1 },
+        "116: a zero-duration forwards animation applies its end value immediately");
+    var easeIn = TimingFunction.Parse("ease-in");
+    var eased = easeIn.Evaluate(0.5);
+    Check(easeIn.Evaluate(0) == 0 && easeIn.Evaluate(1) == 1 && eased > 0.30 && eased < 0.33,
+        "116: cubic-bezier ease-in eases the midpoint to ~0.315 (saw " + eased + ")");
+    var steps = TimingFunction.Parse("steps(2, end)");
+    Check(steps.Evaluate(0.24) == 0 && steps.Evaluate(0.5) == 0.5 && steps.Evaluate(1) == 1,
+        "116: steps(2, end) holds each step to its end");
+    var stepStart = TimingFunction.Parse("step-start");
+    Check(stepStart.Evaluate(0) == 1 && stepStart.Evaluate(0.5) == 1 && stepStart.Evaluate(1) == 1,
+        "116: step-start jumps to the end immediately");
+
+    // Interpolation: lengths, colors, numbers, transforms, discrete.
+    Check(ValueInterpolator.Interpolate("width", "0px", "100px", 0.25) == "25px",
+        "116: lengths interpolate in specified units");
+    Check(ValueInterpolator.Interpolate("width", "0%", "50%", 0.5) == "25%",
+        "116: percentages interpolate in percentage space");
+    Check(ValueInterpolator.Interpolate("width", "0px", "100%", 0.25) == "0px"
+        && ValueInterpolator.Interpolate("width", "0px", "100%", 0.75) == "100%",
+        "116: mixed length units fall back to a discrete flip");
+    Check(ValueInterpolator.Interpolate("background-color", "black", "white", 0.5) == "rgba(128, 128, 128, 1)",
+        "116: colors interpolate in sRGB");
+    Check(ValueInterpolator.Interpolate("opacity", "0", "1", 0.3) == "0.3",
+        "116: numbers interpolate");
+    Check(ValueInterpolator.Interpolate("transform", "translateX(0px)", "translateX(100px)", 0.5) == "translatex(50px)",
+        "116: matching transform lists interpolate per function");
+    Check(ValueInterpolator.Interpolate("transform", "translateX(0px)", "scale(2)", 0.25) == "translateX(0px)"
+        && ValueInterpolator.Interpolate("transform", "translateX(0px)", "scale(2)", 0.75) == "scale(2)",
+        "116: mismatched transform lists flip discretely at mid-progress");
+    Check(ValueInterpolator.Interpolate("width", "auto", "100px", 0.25) == "auto",
+        "116: unresolvable lengths stay discrete");
+    Console.WriteLine("Browser animation timing-model checks passed");
+}
+
+{
+    // CSS animations end to end through the real pipeline (fake
+    // parser, no script engine): @keyframes collection, cascade,
+    // overlay, and layout invalidation off the injected clock.
+    var animClock = new ManualClock();
+    using var animView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    animView.SetAnimationClock(animClock);
+    await animView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; width: 50px; }\nbox:b:hi"));
+    animView.Relayout(400, 300);
+    var bNode = animView.Document!.GetElementById("b")!;
+    string W(string property) => animView.GetAnimatedProperty(bNode.Id, property) ?? "<missing>";
+    Check(W("width") == "100px", "116: the animation overrides the base width with its start value (saw " + W("width") + ")");
+    Check(animView.GetPageAnimations(bNode.Id, false).Count == 1, "116: the running animation is listed");
+    animClock.Advance(TimeSpan.FromSeconds(5));
+    animView.Relayout(400, 300);
+    Check(W("width") == "150px", "116: halfway through, the animated width interpolates (saw " + W("width") + ")");
+    var mid = animView.GetPageAnimations(bNode.Id, false)[0];
+    Check(mid.PlayState == "running" && mid.Kind == "CSSAnimation" && mid.Name == "grow"
+        && mid.CurrentTimeMs >= 5000 && mid.StartTimeMs <= mid.CurrentTimeMs,
+        "116: the snapshot carries kind, name, play state and clock times");
+    animClock.Advance(TimeSpan.FromSeconds(5));
+    animView.Relayout(400, 300);
+    Check(W("width") == "50px" && animView.GetPageAnimations(bNode.Id, false).Count == 0,
+        "116: at the exact end a non-filling animation is in its after phase: base value, unlisted (saw " + W("width") + ")");
+    animClock.Advance(TimeSpan.FromMilliseconds(1));
+    animView.Relayout(400, 300);
+    Check(W("width") == "50px" && animView.GetPageAnimations(bNode.Id, false).Count == 0,
+        "116: a finished non-filling animation releases the base value and unlists (saw " + W("width") + ")");
+
+    // fill forwards: the end value persists and stays listed.
+    using var fillView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    fillView.SetAnimationClock(animClock);
+    await fillView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear forwards; width: 50px; }\nbox:b:hi"));
+    fillView.Relayout(400, 300);
+    var fNode = fillView.Document!.GetElementById("b")!;
+    string F(string property) => fillView.GetAnimatedProperty(fNode.Id, property) ?? "<missing>";
+    animClock.Advance(TimeSpan.FromSeconds(30));
+    fillView.Relayout(400, 300);
+    Check(F("width") == "200px", "116: fill forwards holds the end value after the finish (saw " + F("width") + ")");
+    var filled = fillView.GetPageAnimations(fNode.Id, false);
+    Check(filled.Count == 1 && filled[0].PlayState == "finished", "116: a forwards-filling finished animation stays listed as finished");
+
+    // delay with backwards fill: the start value shows during the delay.
+    using var delayView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var delayClock = new ManualClock();
+    delayView.SetAnimationClock(delayClock);
+    await delayView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear 5s backwards; width: 50px; }\nbox:b:hi"));
+    delayView.Relayout(400, 300);
+    var dNode = delayView.Document!.GetElementById("b")!;
+    string D(string property) => delayView.GetAnimatedProperty(dNode.Id, property) ?? "<missing>";
+    Check(D("width") == "100px" && delayView.GetPageAnimations(dNode.Id, false).Count == 1,
+        "116: backwards fill applies the start value during the delay (saw " + D("width") + ")");
+    delayClock.Advance(TimeSpan.FromSeconds(10));
+    delayView.Relayout(400, 300);
+    Check(D("width") == "150px", "116: five seconds into the active phase the delay-shifted animation interpolates");
+
+    // direction alternate, iterations, and play-state.
+    using var altView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var altClock = new ManualClock();
+    altView.SetAnimationClock(altClock);
+    await altView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear infinite alternate; width: 50px; }\nbox:b:hi"));
+    altView.Relayout(400, 300);
+    var aNode = altView.Document!.GetElementById("b")!;
+    string A(string property) => altView.GetAnimatedProperty(aNode.Id, property) ?? "<missing>";
+    altClock.Advance(TimeSpan.FromSeconds(7.5));
+    altView.Relayout(400, 300);
+    Check(A("width") == "175px", "116: the first alternate iteration runs forwards (saw " + A("width") + ")");
+    altClock.Advance(TimeSpan.FromSeconds(10));
+    altView.Relayout(400, 300);
+    Check(A("width") == "125px", "116: the second alternate iteration runs backwards (saw " + A("width") + ")");
+    altClock.Advance(TimeSpan.FromSeconds(100));
+    altView.Relayout(400, 300);
+    Check(altView.GetPageAnimations(aNode.Id, false).Count == 1, "116: an infinite animation never finishes");
+
+    // play-state paused freezes the animation on the style clock.
+    using var pausedView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var pausedClock = new ManualClock();
+    pausedView.SetAnimationClock(pausedClock);
+    await pausedView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; animation-play-state: paused; width: 50px; }\nbox:b:hi"));
+    pausedView.Relayout(400, 300);
+    var pNode = pausedView.Document!.GetElementById("b")!;
+    string P(string property) => pausedView.GetAnimatedProperty(pNode.Id, property) ?? "<missing>";
+    pausedClock.Advance(TimeSpan.FromSeconds(9));
+    pausedView.Relayout(400, 300);
+    Check(P("width") == "100px" && pausedView.GetPageAnimations(pNode.Id, false)[0].PlayState == "paused",
+        "116: animation-play-state paused freezes the start value (saw " + P("width") + ")");
+
+    // Script-level control through the view seam: pause/play/cancel/seek.
+    using var ctlView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var ctlClock = new ManualClock();
+    ctlView.SetAnimationClock(ctlClock);
+    await ctlView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; width: 50px; }\nbox:b:hi"));
+    ctlView.Relayout(400, 300);
+    var cNode = ctlView.Document!.GetElementById("b")!;
+    var ctlId = ctlView.GetPageAnimations(cNode.Id, false)[0].Id;
+    Check(ctlView.PausePageAnimation(ctlId), "116: pausing a running animation succeeds");
+    ctlClock.Advance(TimeSpan.FromSeconds(4));
+    Check(ctlView.GetPageAnimations(cNode.Id, false)[0] is { PlayState: "paused", CurrentTimeMs: 0 },
+        "116: a script-paused animation freezes its current time");
+    Check(ctlView.PlayPageAnimation(ctlId), "116: resuming a paused animation succeeds");
+    ctlClock.Advance(TimeSpan.FromSeconds(4));
+    ctlView.Relayout(400, 300);
+    Check((ctlView.GetAnimatedProperty(cNode.Id, "width") ?? "") == "140px",
+        "116: a resumed animation continues from its frozen time (saw " + ctlView.GetAnimatedProperty(cNode.Id, "width") + ")");
+    Check(ctlView.SeekPageAnimation(ctlId, 9000), "116: seeking sets the current time");
+    ctlView.Relayout(400, 300);
+    Check((ctlView.GetAnimatedProperty(cNode.Id, "width") ?? "") == "190px",
+        "116: the seeked time samples immediately (saw " + ctlView.GetAnimatedProperty(cNode.Id, "width") + ")");
+    Check(ctlView.CancelPageAnimation(ctlId) && ctlView.GetPageAnimations(cNode.Id, false).Count == 0,
+        "116: cancelling drops the animation");
+    ctlClock.Advance(TimeSpan.FromSeconds(1));
+    ctlView.Relayout(400, 300);
+    Check(ctlView.GetPageAnimations(cNode.Id, false).Count == 0,
+        "116: a script-cancelled animation stays gone across style passes");
+    Check(ctlView.PlayPageAnimation(ctlId) && ctlView.GetPageAnimations(cNode.Id, false).Count == 1,
+        "116: play() restarts a cancelled animation");
+
+    // Missing and none names create no animations; a zero-duration
+    // forwards animation applies its end value at once.
+    using var missView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    missView.SetAnimationClock(new ManualClock());
+    await missView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { animation: nope 10s; width: 50px; }\nbox:b:hi"));
+    missView.Relayout(400, 300);
+    var mNode = missView.Document!.GetElementById("b")!;
+    Check(missView.GetPageAnimations(mNode.Id, false).Count == 0
+        && (missView.GetAnimatedProperty(mNode.Id, "width") ?? "") == "50px",
+        "116: an animation naming missing @keyframes has no effect");
+    using var noneView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    noneView.SetAnimationClock(new ManualClock());
+    await noneView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: none 10s; width: 50px; }\nbox:b:hi"));
+    noneView.Relayout(400, 300);
+    var nNode = noneView.Document!.GetElementById("b")!;
+    Check(noneView.GetPageAnimations(nNode.Id, false).Count == 0, "116: animation-name none creates no animations");
+    using var zeroView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    zeroView.SetAnimationClock(new ManualClock());
+    await zeroView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 0s linear forwards; width: 50px; }\nbox:b:hi"));
+    zeroView.Relayout(400, 300);
+    var zNode = zeroView.Document!.GetElementById("b")!;
+    Check((zeroView.GetAnimatedProperty(zNode.Id, "width") ?? "") == "200px",
+        "116: a zero-duration forwards animation applies its end value at once");
+    Console.WriteLine("Browser CSS animation checks passed");
+}
+
+{
+    // CSS transitions: trigger on computed-style change,
+    // delay/duration/timing, reversing, cancellation.
+    var trClock = new ManualClock();
+    using var trView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    trView.SetAnimationClock(trClock);
+    await trView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { width: 100px; transition: width 10s linear; }\nbox:b:hi"));
+    trView.Relayout(400, 300);
+    var tNode = trView.Document!.GetElementById("b")!;
+    string T(string property) => trView.GetAnimatedProperty(tNode.Id, property) ?? "<missing>";
+    Check(T("width") == "100px" && trView.GetPageAnimations(tNode.Id, false).Count == 0,
+        "116: before any change there is no transition (saw " + T("width") + ")");
+    trView.Document.SetAttribute(tNode, "style", "width: 200px");
+    trView.Relayout(400, 300);
+    Check(T("width") == "100px", "116: a transition starts from the old value (saw " + T("width") + ")");
+    var started = trView.GetPageAnimations(tNode.Id, false);
+    Check(started.Count == 1 && started[0].Kind == "CSSTransition" && started[0].Name == "width" && started[0].PlayState == "running",
+        "116: the transition lists as a running CSSTransition on width");
+    trClock.Advance(TimeSpan.FromSeconds(5));
+    trView.Relayout(400, 300);
+    Check(T("width") == "150px", "116: halfway through, the transition interpolates (saw " + T("width") + ")");
+
+    // Exact reversal mid-flight (back to the running transition's
+    // start): the new transition keeps the specified timing but runs
+    // only the remaining fraction (10 s * |100-150| / |100-200| = 5 s).
+    trView.Document.SetAttribute(tNode, "style", "width: 100px");
+    trView.Relayout(400, 300);
+    var retargeted = trView.GetPageAnimations(tNode.Id, false);
+    Check(retargeted.Count == 1 && retargeted[0].Id != started[0].Id,
+        "116: retargeting replaces the transition with a new animation");
+    trClock.Advance(TimeSpan.FromSeconds(2.5));
+    trView.Relayout(400, 300);
+    Check(T("width") == "125px", "116: the reversed transition runs from the mid value on the shortened duration (saw " + T("width") + ")");
+    trClock.Advance(TimeSpan.FromSeconds(2.5));
+    trView.Relayout(400, 300);
+    Check(T("width") == "100px" && trView.GetPageAnimations(tNode.Id, false).Count == 0,
+        "116: the reversed transition lands on its start and drops (saw " + T("width") + ")");
+
+    // A non-swap retarget restarts at the full specified duration.
+    using var rtView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var rtClock = new ManualClock();
+    rtView.SetAnimationClock(rtClock);
+    await rtView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { width: 100px; transition: width 10s linear; }\nbox:b:hi"));
+    rtView.Relayout(400, 300);
+    var rtNode = rtView.Document!.GetElementById("b")!;
+    string RT(string property) => rtView.GetAnimatedProperty(rtNode.Id, property) ?? "<missing>";
+    rtView.Document.SetAttribute(rtNode, "style", "width: 200px");
+    rtView.Relayout(400, 300);
+    rtClock.Advance(TimeSpan.FromSeconds(5));
+    rtView.Relayout(400, 300);
+    rtView.Document.SetAttribute(rtNode, "style", "width: 300px");
+    rtView.Relayout(400, 300);
+    rtClock.Advance(TimeSpan.FromSeconds(3.75));
+    rtView.Relayout(400, 300);
+    Check(RT("width") == "206.25px",
+        "116: a non-swap retarget restarts at the full duration from the mid value (saw " + RT("width") + ")");
+
+    // Transition delay: the old value holds through the delay.
+    using var trdView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var trdClock = new ManualClock();
+    trdView.SetAnimationClock(trdClock);
+    await trdView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { width: 100px; transition: width 10s linear 5s; }\nbox:b:hi"));
+    trdView.Relayout(400, 300);
+    var tdNode = trdView.Document!.GetElementById("b")!;
+    string TD(string property) => trdView.GetAnimatedProperty(tdNode.Id, property) ?? "<missing>";
+    trdView.Document.SetAttribute(tdNode, "style", "width: 200px");
+    trdView.Relayout(400, 300);
+    trdClock.Advance(TimeSpan.FromSeconds(4));
+    trdView.Relayout(400, 300);
+    Check(TD("width") == "100px", "116: during the transition delay the old value holds (saw " + TD("width") + ")");
+    trdClock.Advance(TimeSpan.FromSeconds(11));
+    trdView.Relayout(400, 300);
+    Check(TD("width") == "200px" && trdView.GetPageAnimations(tdNode.Id, false).Count == 0,
+        "116: delay plus duration lands on the target (saw " + TD("width") + ")");
+
+    // transition-property all covers colors; zero-duration jumps;
+    // non-animatable properties and removed transitions cancel.
+    using var allView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    var allClock = new ManualClock();
+    allView.SetAnimationClock(allClock);
+    await allView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { background-color: black; width: 100px; }\nbox:b:hi"));
+    allView.Relayout(400, 300);
+    var alNode = allView.Document!.GetElementById("b")!;
+    string AL(string property) => allView.GetAnimatedProperty(alNode.Id, property) ?? "<missing>";
+    allView.Document.SetAttribute(alNode, "style", "background-color: white; width: 200px; transition: all 10s linear");
+    allView.Relayout(400, 300);
+    allClock.Advance(TimeSpan.FromSeconds(5));
+    allView.Relayout(400, 300);
+    Check(AL("background-color") == "rgba(128, 128, 128, 1)" && AL("width") == "150px",
+        "116: transition-property all animates colors and lengths (saw " + AL("background-color") + " / " + AL("width") + ")");
+    var both = allView.GetPageAnimations(alNode.Id, false);
+    Check(both.Count == 2 && both[0].Kind == "CSSTransition",
+        "116: one transition runs per changed property (saw " + both.Count + ")");
+    allView.Document.SetAttribute(alNode, "style", "background-color: white; width: 200px");
+    allView.Relayout(400, 300);
+    Check(allView.GetPageAnimations(alNode.Id, false).Count == 0 && AL("width") == "200px",
+        "116: removing the transition list cancels the running transitions");
+    using var zeroTView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    zeroTView.SetAnimationClock(new ManualClock());
+    await zeroTView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { width: 100px; transition: width 0s; }\nbox:b:hi"));
+    zeroTView.Relayout(400, 300);
+    var ztNode = zeroTView.Document!.GetElementById("b")!;
+    zeroTView.Document.SetAttribute(ztNode, "style", "width: 200px");
+    zeroTView.Relayout(400, 300);
+    Check(zeroTView.GetPageAnimations(ztNode.Id, false).Count == 0
+        && (zeroTView.GetAnimatedProperty(ztNode.Id, "width") ?? "") == "200px",
+        "116: a zero-duration transition jumps to the target with no entry");
+    using var dispView = new BrowserPageView(new BrowserSession(new FakeParser()));
+    dispView.SetAnimationClock(new ManualClock());
+    await dispView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "css:#b { display: block; transition: display 10s linear; }\nbox:b:hi"));
+    dispView.Relayout(400, 300);
+    var dpNode = dispView.Document!.GetElementById("b")!;
+    dispView.Document.SetAttribute(dpNode, "style", "display: none");
+    dispView.Relayout(400, 300);
+    Check(dispView.GetPageAnimations(dpNode.Id, false).Count == 0,
+        "116: a non-animatable property change creates no transition");
+    Console.WriteLine("Browser CSS transition checks passed");
+}
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable)
+{
+    // The same clock through real HTML: @keyframes in a head style
+    // element and an inline animation drive the overlay.
+    using var lexView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var lexClock = new ManualClock();
+    lexView.SetAnimationClock(lexClock);
+    await lexView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<html><head><style>@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; width: 50px; }</style></head><body><div id=\"b\">hi</div></body></html>"));
+    lexView.Relayout(400, 300);
+    var lbNode = lexView.Document!.GetElementById("b")!;
+    lexClock.Advance(TimeSpan.FromSeconds(5));
+    lexView.Relayout(400, 300);
+    Check((lexView.GetAnimatedProperty(lbNode.Id, "width") ?? "") == "150px",
+        "116: the animation overlay applies through the real parser (saw " + lexView.GetAnimatedProperty(lbNode.Id, "width") + ")");
+    Check(lexView.GetPageAnimations(lbNode.Id, false).Count == 1, "116: the real-parser animation is listed");
+    lexView.Dispose();
+}
+else Console.WriteLine("116: skipped (no Lexbor - real-parser animation checks not run)");
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // The script surface: getComputedStyle, getAnimations, play
+    // state, currentTime, pause/play/cancel/seek — all deterministic
+    // off the injected view clock.
+    using var jsView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var jsClock = new ManualClock();
+    jsView.SetAnimationClock(jsClock);
+    await jsView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<html><head><style>@keyframes grow { from { width: 100px; } to { width: 200px; } } #b { animation: grow 10s linear; width: 50px; transition: opacity 10s linear; opacity: 0; }</style></head><body><div id=\"b\">hi</div></body></html>"));
+    await jsView.RunScriptsAsync();
+    jsView.Relayout(400, 300);
+    string JEv(string script) => jsView.Evaluate(script) as string ?? "";
+    double JNum(string script) => (double?)jsView.Evaluate(script) ?? double.NaN;
+    Check(JEv("getComputedStyle(document.getElementById('b')).width") == "100px",
+        "116: getComputedStyle reads the animated value (saw " + JEv("getComputedStyle(document.getElementById('b')).width") + ")");
+    Check(JEv("getComputedStyle(document.getElementById('b')).getPropertyValue('width')") == "100px",
+        "116: getPropertyValue reads the animated value");
+    Check(JNum("document.getElementById('b').getAnimations().length") == 1
+        && JEv("document.getElementById('b').getAnimations()[0].playState") == "running"
+        && JEv("document.getElementById('b').getAnimations()[0].animationName") == "grow",
+        "116: getAnimations lists the CSS animation as running");
+    Check(JNum("document.getAnimations().length") == 1, "116: document.getAnimations aggregates the page");
+    jsClock.Advance(TimeSpan.FromSeconds(5));
+    Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 5000,
+        "116: currentTime follows the page clock (saw " + JNum("document.getElementById('b').getAnimations()[0].currentTime") + ")");
+    jsView.Evaluate("document.getElementById('b').getAnimations()[0].pause()");
+    jsClock.Advance(TimeSpan.FromSeconds(5));
+    Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 5000
+        && JEv("document.getElementById('b').getAnimations()[0].playState") == "paused",
+        "116: pause() freezes currentTime");
+    jsView.Evaluate("document.getElementById('b').getAnimations()[0].play()");
+    jsClock.Advance(TimeSpan.FromSeconds(2));
+    Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 7000,
+        "116: play() resumes from the frozen time");
+    jsView.Evaluate("document.getElementById('b').getAnimations()[0].currentTime = 1000");
+    Check(JNum("document.getElementById('b').getAnimations()[0].currentTime") == 1000,
+        "116: currentTime is seekable from script");
+    jsView.Evaluate("document.getElementById('b').getAnimations()[0].cancel()");
+    Check(JNum("document.getElementById('b').getAnimations().length") == 0,
+        "116: cancel() drops the animation");
+    jsClock.Advance(TimeSpan.FromSeconds(1));
+    jsView.Relayout(400, 300);
+    Check(JNum("document.getElementById('b').getAnimations().length") == 0,
+        "116: a cancelled animation stays gone across style passes");
+    jsView.Evaluate("document.getElementById('b').style.opacity = '1'");
+    jsView.Relayout(400, 300);
+    Check(JNum("document.getElementById('b').getAnimations().length") == 1
+        && JEv("document.getElementById('b').getAnimations()[0].transitionProperty") == "opacity",
+        "116: a style change starts a CSSTransition visible to script");
+    jsView.Dispose();
+    Console.WriteLine("Browser animation script-surface checks passed");
+}
+else Console.WriteLine("116: skipped (no Lexbor/JSC - animation script-surface checks not run)");
+
+// ---- 117. CSS Color 4/5 forms (Tier-3 slice A): hsl()/hsla() in
+// both syntaxes, modern rgb(), lab()/lch(), oklab()/oklch(),
+// color-mix() and #rgba. Report 4's rendered-content endpoint found
+// hsl() colours painting NOTHING (CssColor knew no hsl at all, so
+// the value fell out of the cascade as invalid); the end-to-end
+// checks below pin the painted pixels, not just the parser.
+{
+    bool Near(Nct.Layout.Browser.CssColor c, double r, double g, double b, double a = 1, double tol = 0.01) =>
+        Math.Abs(c.R - r) < tol && Math.Abs(c.G - g) < tol && Math.Abs(c.B - b) < tol && Math.Abs(c.A - a) < tol;
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("hsl(120, 100%, 50%)"), 0, 1, 0), "117: hsl legacy comma syntax");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("hsl(240 100% 50% / 0.5)"), 0, 0, 1, 0.5), "117: hsl modern space/slash syntax");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("lab(100% 0 0)"), 1, 1, 1), "117: lab white");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("oklch(0% 0 0)"), 0, 0, 0), "117: oklch black");
+    Check(Near(Nct.Layout.Browser.CssColor.Parse("color-mix(in srgb, red, blue)"), 0.5, 0, 0.5), "117: color-mix srgb midpoint");
+    Check(Nct.Layout.Browser.CssColor.TryParse("hsl(120, 100%, 50%)", out _), "117: hsl is a valid colour for shorthand classification");
+}
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var colorFetch = new ColorFormsFetcher();
+    using var colorView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), colorFetch), colorFetch, networkGrant);
+    await colorView.NavigateAsync(new Uri("https://color.test/"));
+    (int R, int G, int B) SampleColor(string id)
+    {
+        colorView.Relayout(800, 600);
+        var node = colorView.Document!.Descendants(colorView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = colorView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+        colorView.Paint(surface.Canvas, 800);
+        surface.Canvas.Flush();
+        using var snapshot = surface.Snapshot();
+        using var bitmap = SkiaSharp.SKBitmap.FromImage(snapshot);
+        var px = bitmap.GetPixel((int)(box.X + box.Width / 2), (int)(box.Y + box.Height / 2));
+        return (px.Red, px.Green, px.Blue);
+    }
+    var hslPx = SampleColor("hslbox");
+    Check(hslPx.G > 200 && hslPx.R < 60 && hslPx.B < 60, $"117: hsl() background paints (pixel {hslPx})");
+    var modernPx = SampleColor("modernbox");
+    Check(modernPx.B > 200 && modernPx.R < 60 && modernPx.G < 60, $"117: modern hsl space syntax paints (pixel {modernPx})");
+    var alphaPx = SampleColor("alphabox");
+    Check(alphaPx.R > 240 && alphaPx.G > 100 && alphaPx.G < 160 && alphaPx.B > 100 && alphaPx.B < 160, $"117: hsla() blends over the page (pixel {alphaPx})");
+    var mixPx = SampleColor("mixbox");
+    Check(Math.Abs(mixPx.R - 128) <= 4 && mixPx.G < 10 && Math.Abs(mixPx.B - 128) <= 4, $"117: color-mix() background paints (pixel {mixPx})");
+    var okPx = SampleColor("okbox");
+    Check(okPx.R > 240 && okPx.G > 240 && okPx.B > 240, $"117: oklch() background paints (pixel {okPx})");
+    var shortPx = SampleColor("shortbox");
+    Check(shortPx.R > 200 && shortPx.G > 200 && shortPx.B < 60, $"117: background shorthand with hsl() paints (pixel {shortPx})");
+    Console.WriteLine("Browser CSS color checks passed");
+}
+else Console.WriteLine("117: skipped (no Lexbor/JSC - color paint checks not run)");
+
 
 // ---- 102. Snapshot paint prototype (scrolling programme, Report 2):
 // with the engine gate held by a long evaluation on another thread, a
@@ -6468,6 +7000,507 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("106: skipped (no Lexbor/JSC)");
 
+// ---- 118. Custom Elements + Shadow DOM: define/upgrade (parser,
+// createElement), constructor invocation and prototype adoption,
+// connected/disconnected/attributeChanged callbacks,
+// customElements.get/whenDefined, name validation, attachShadow
+// open/closed, shadow rendering, scoped shadow styles and shadow
+// innerHTML. The fixture carries a parser-created custom element
+// (upgraded at define), a closed host and light controls; all
+// behaviour is driven through Evaluate and layout is re-resolved
+// explicitly.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var shadowFetch = new ShadowDomFetcher();
+    using var sView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), shadowFetch), shadowFetch, networkGrant);
+    await sView.NavigateAsync(new Uri("https://shadow.test/"));
+    sView.Evaluate("window.__log = []; window.__constructed = 0; window.MyPanel = class extends HTMLElement { constructor() { super(); window.__constructed++; var root = this.attachShadow({mode: 'open'}); var style = document.createElement('style'); style.textContent = '.tint { color: #ff0000; }'; root.appendChild(style); var s = document.createElement('span'); s.setAttribute('class', 'tint'); s.setAttribute('id', 'shadows1'); s.textContent = 'shadow-hi'; root.appendChild(s); } myMethod() { return 'proto-ok'; } connectedCallback() { window.__log.push('connected:' + this.id); } disconnectedCallback() { window.__log.push('disconnected:' + this.id); } attributeChangedCallback(n,o,v) { window.__log.push('attr:' + this.id + ':' + n + ':' + o + ':' + v); } }; window.MyPanel.observedAttributes = ['data-level']; customElements.define('x-panel', window.MyPanel);");
+    Check((double?)sView.Evaluate("window.__constructed") == 1, "118: define upgrades the parser-created element (constructor ran)");
+    Check((string?)sView.Evaluate("document.getElementById('p1').myMethod()") == "proto-ok", "118: the upgraded wrapper gains the constructor prototype (custom method callable)");
+    Check((bool?)sView.Evaluate("document.getElementById('p1') instanceof window.MyPanel") == true, "118: the upgraded wrapper passes instanceof against the constructor");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("connected:p1") == true, "118: connectedCallback fires on upgrade while connected");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:null:3") == true, "118: observed attributes present at upgrade replay attributeChangedCallback");
+    sView.Evaluate("document.getElementById('p1').setAttribute('data-level', '4');");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:3:4") == true, "118: setAttribute fires attributeChangedCallback for an observed attribute");
+    sView.Evaluate("document.getElementById('p1').removeAttribute('data-level');");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("attr:p1:data-level:4:null") == true, "118: removeAttribute fires attributeChangedCallback with null");
+    sView.Evaluate("window.__el2 = document.createElement('x-panel'); window.__el2.id = 'p2'; document.body.appendChild(window.__el2);");
+    Check((double?)sView.Evaluate("window.__constructed") == 2, "118: createElement after define upgrades the new element");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("connected:p2") == true, "118: connectedCallback fires when a customized element is inserted into the connected tree");
+    sView.Evaluate("document.body.removeChild(window.__el2);");
+    Check(((string?)sView.Evaluate("window.__log.join(',')"))?.Contains("disconnected:p2") == true, "118: disconnectedCallback fires on removal from the connected tree");
+    sView.Evaluate("document.getElementById('p1').appendChild(document.createElement('b'));");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').querySelector('b') !== null") == true, "118: element statics survive prototype adoption (appendChild/querySelector on the upgraded wrapper)");
+    Check((bool?)sView.Evaluate("customElements.get('x-panel') === window.MyPanel") == true, "118: customElements.get returns the constructor");
+    Check((bool?)sView.Evaluate("customElements.get('x-nope') === undefined") == true, "118: customElements.get is undefined for an unknown name");
+    Check((bool?)sView.Evaluate("customElements.whenDefined('x-panel') instanceof Promise") == true, "118: whenDefined returns a Promise, resolved immediately when already defined");
+    sView.Evaluate("window.__wdSettled = false; customElements.whenDefined('x-late').then(function(){ window.__wdSettled = true; });");
+    Check((bool?)sView.Evaluate("customElements.whenDefined('x-late') instanceof Promise") == true, "118: whenDefined returns a Promise before the definition exists");
+    sView.Evaluate("window.LateCtor = class extends HTMLElement {}; customElements.define('x-late', window.LateCtor);");
+    var wdSettled = false;
+    for (int i = 0; i < 20 && !wdSettled; i++) wdSettled = (bool?)sView.Evaluate("window.__wdSettled") == true;
+    Check(wdSettled, "118: whenDefined resolves when the name is defined");
+    sView.Evaluate("window.__rejName = null; customElements.whenDefined('novalidname').then(function(){ window.__rejName = 'resolved'; }, function(e){ window.__rejName = e.name; });");
+    string? rejName = null;
+    for (int i = 0; i < 20 && rejName is null; i++) rejName = sView.Evaluate("window.__rejName") as string;
+    Check(rejName == "SyntaxError", "118: whenDefined rejects with SyntaxError for an invalid name (got " + rejName + ")");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('foo', class extends HTMLElement {}); return 'none'; } catch (e) { return e.name; } })()") == "SyntaxError", "118: defining an invalid name throws SyntaxError");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('x-panel', class extends HTMLElement {}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "118: redefining a name throws NotSupportedError");
+    Check((string?)sView.Evaluate("(function(){ try { customElements.define('x-other', window.MyPanel); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "118: reusing a constructor throws NotSupportedError");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot !== null") == true, "118: an open shadow root is visible via .shadowRoot");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.host === document.getElementById('p1')") == true, "118: shadowRoot.host reaches the host element");
+    sView.Evaluate("window.__closedBuilt = 0; window.ClosedCtor = class extends HTMLElement { constructor() { super(); window.__closedBuilt++; var r = this.attachShadow({mode: 'closed'}); var s = document.createElement('span'); s.textContent = 'closed-hi'; r.appendChild(s); } }; customElements.define('x-closed', window.ClosedCtor);");
+    Check((double?)sView.Evaluate("window.__closedBuilt") == 1, "118: a closed host upgrades (constructor ran)");
+    Check((bool?)sView.Evaluate("document.getElementById('c1').shadowRoot === null") == true, "118: a closed shadow root reads as null from script");
+    Check((string?)sView.Evaluate("(function(){ try { document.getElementById('p1').attachShadow({mode: 'open'}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "118: a second attachShadow throws NotSupportedError");
+    sView.Evaluate("window.BadCtor = class extends HTMLElement { constructor() { super(); throw new Error('boom'); } }; customElements.define('x-bad', window.BadCtor);");
+    Check((bool?)sView.Evaluate("document.createElement('x-bad') instanceof window.BadCtor") == false, "118: a throwing constructor leaves the element uncustomized");
+    sView.Relayout(800, 600);
+    var sDoc = sView.Document!;
+    var p1Host = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "p1");
+    var p1Shadow = sDoc.ShadowRootOf(p1Host);
+    Check(p1Shadow is not null, "118: the engine holds the shadow root for the upgraded host");
+    var shadowTextId = sDoc.Descendants(p1Shadow!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "shadow-hi").Id;
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == shadowTextId), "118: shadow content renders (layout fragment exists for the shadow child)");
+    var lightTextId = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "light").Id;
+    Check(!sView.Layout!.Fragments.Any(f => f.SourceNodeId == lightTextId), "118: a light child without a slot produces no fragment");
+    Check(string.Equals(sView.Layout!.Fragments.First(f => f.SourceNodeId == shadowTextId).Color, "#ff0000", StringComparison.OrdinalIgnoreCase), "118: a shadow <style> styles the shadow child");
+    var lightTintId = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "light-tint").Id;
+    Check(string.Equals(sView.Layout!.Fragments.First(f => f.SourceNodeId == lightTintId).Color, "#0000ff", StringComparison.OrdinalIgnoreCase), "118: the same document-level rule still styles light content (and does not reach the shadow child)");
+    var c1Host = sDoc.Descendants(sDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "c1");
+    var closedTextId = sDoc.Descendants(sDoc.ShadowRootOf(c1Host)!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "closed-hi").Id;
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == closedTextId), "118: closed shadow content renders (mode gates script visibility, not rendering)");
+    Check((bool?)sView.Evaluate("document.querySelector('#shadows1') === null") == true, "118: document.querySelector does not find shadow content");
+    Check((bool?)sView.Evaluate("document.querySelector('.tint').id === 'lighttint'") == true, "118: document selectors match light content only");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.querySelector('#shadows1') !== null") == true, "118: shadowRoot.querySelector finds shadow content");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.getElementById('shadows1') !== null") == true, "118: shadowRoot.getElementById finds shadow content");
+    Check((bool?)sView.Evaluate("document.getElementById('shadows1') === null") == true, "118: document.getElementById does not find shadow content");
+    sView.Evaluate("document.getElementById('p1').shadowRoot.innerHTML = '<b id=\"innerb\">bold</b>';");
+    Check((bool?)sView.Evaluate("document.getElementById('p1').shadowRoot.querySelector('#innerb') !== null") == true, "118: innerHTML on a shadow root replaces its children");
+    Check(((string?)sView.Evaluate("document.getElementById('p1').shadowRoot.innerHTML"))?.Contains("innerb") == true, "118: shadowRoot.innerHTML serializes its children");
+    sView.Relayout(800, 600);
+    var innerTextId = sDoc.Descendants(p1Shadow!).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "bold").Id;
+    Check(sView.Layout!.Fragments.Any(f => f.SourceNodeId == innerTextId), "118: shadow innerHTML content renders");
+    Console.WriteLine("Browser shadow-dom checks passed");
+}
+
+// ---- 119. Font Loading API: FontFace + document.fonts. The
+// per-context set is seeded from @font-face rules at style
+// collection and settled by the same completion the background
+// fetch uses; script faces load through the checked script
+// transport (FetchForScriptAsync) or from ArrayBuffer bytes and
+// register with FontResolver under the context owner. No network:
+// the fixture serves the page and the font bytes (a system font
+// standing in for a redistributable test font, the §55 pattern).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exists(@"C:\Windows\Fonts\arial.ttf"))
+{
+    var font110Fetch = new FontFace119Fetcher(@"C:\Windows\Fonts\arial.ttf");
+    using var f110View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), font110Fetch), font110Fetch, networkGrant);
+    await f110View.NavigateAsync(new Uri("https://font110.test/"));
+    double FNum(string script) => (double?)f110View.Evaluate(script) ?? double.NaN;
+    async Task<bool> PBool(string expr, bool want, int tries = 200)
+    {
+        for (int i = 0; i < tries; i++)
+        {
+            f110View.PumpScriptTasks();
+            if (f110View.Evaluate(expr) is bool b && b == want) return true;
+            await Task.Delay(25);
+        }
+        return false;
+    }
+    async Task<string?> PStr(string expr, int tries = 200)
+    {
+        for (int i = 0; i < tries; i++)
+        {
+            f110View.PumpScriptTasks();
+            if (f110View.Evaluate(expr) is string s) return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check((string?)f110View.Evaluate("typeof document.fonts") == "object"
+        && (string?)f110View.Evaluate("typeof document.fonts.add") == "function"
+        && (string?)f110View.Evaluate("typeof document.fonts.load") == "function"
+        && (string?)f110View.Evaluate("typeof document.fonts.check") == "function"
+        && (string?)f110View.Evaluate("(function(){ try { new FontFace(); return 'none'; } catch (e) { return e.name; } })()") == "TypeError",
+        "119: document.fonts and the FontFace constructor exist");
+    Check(FNum("document.fonts.size") == 1,
+        "119: the page @font-face rule appears in document.fonts (size 1)");
+    Check((bool?)f110View.Evaluate("document.fonts.ready instanceof Promise") == true
+        && (bool?)f110View.Evaluate("document.fonts.ready !== document.fonts.ready") == true,
+        "119: ready is a fresh Promise every access");
+    Check((bool?)f110View.Evaluate("window.__readyEarly") == false,
+        "119: the inline script's ready promise was still pending before the font landed (scripts gate on it)");
+    Check(await PBool("window.__readyFired", true),
+        "119: document.fonts.ready resolves after the page @font-face font lands");
+    f110View.Evaluate("window.__seen = ''; document.fonts.forEach(function(f){ window.__seen += f.family + ':' + f.status + ';'; });");
+    Check(await PStr("window.__seen") == "TestFace110:loaded;",
+        "119: the @font-face entry reaches status loaded");
+    Check((bool?)f110View.Evaluate("document.fonts.check('16px TestFace110')") == true,
+        "119: check() is true for the loaded @font-face family");
+    // add/delete/has/size on a script-constructed face.
+    f110View.Evaluate("window.__buf = new FontFace('BufFace110', 'bufsrc.ttf');");
+    Check(FNum("document.fonts.size") == 2
+        && (bool?)f110View.Evaluate("document.fonts.has(window.__buf)") == true
+        && (string?)f110View.Evaluate("window.__buf.status") == "unloaded"
+        && (string?)f110View.Evaluate("window.__buf.family") == "BufFace110"
+        && (string?)f110View.Evaluate("window.__buf.weight") == "400"
+        && (string?)f110View.Evaluate("window.__buf.style") == "normal",
+        "119: new FontFace adds to the set with descriptor defaults");
+    Check((bool?)f110View.Evaluate("document.fonts.check('16px BufFace110')") == false,
+        "119: check() is false before the script face loads");
+    Check((bool?)f110View.Evaluate("document.fonts.delete(window.__buf)") == true
+        && FNum("document.fonts.size") == 1,
+        "119: delete() removes the face");
+    Check((bool?)f110View.Evaluate("document.fonts.has(window.__buf)") == false
+        && (bool?)f110View.Evaluate("document.fonts.add(window.__buf) === document.fonts") == true
+        && FNum("document.fonts.size") == 2,
+        "119: add() returns the set and restores membership");
+    f110View.Evaluate("window.__loadLen = -1; window.__bufLoaded = null; window.__buf.load().then(function(f){ window.__bufLoaded = f.status; }); window.__ready2 = false; document.fonts.ready.then(function(){ window.__ready2 = true; }); document.fonts.load('16px BufFace110').then(function(a){ window.__loadLen = a.length; });");
+    Check(await PStr("window.__bufLoaded") == "loaded",
+        "119: FontFace.load() fetches through the checked path and settles loaded with the face");
+    Check(font110Fetch.Requests.Contains("/bufsrc.ttf"),
+        "119: the script load arrived as a checked script-transport request");
+    Check(await PBool("window.__ready2", true),
+        "119: a ready captured while a script load is pending resolves when it lands");
+    Check((bool?)f110View.Evaluate("document.fonts.check('16px BufFace110')") == true
+        && FNum("window.__loadLen") == 1,
+        "119: fonts.load('16px <family>') resolves with the loaded faces and check() flips true");
+    // url() source form plus descriptor echo, from an ArrayBuffer.
+    f110View.Evaluate("window.__abState = null; window.__wWeight = null; fetch('bufsrc.ttf').then(function(r){ return r.arrayBuffer(); }).then(function(buf){ window.__ab = new FontFace('AbFace110', buf, { weight: '100 900', style: 'italic', display: 'swap', stretch: 'condensed' }); window.__wWeight = window.__ab.weight + '|' + window.__ab.style + '|' + window.__ab.display + '|' + window.__ab.stretch; return window.__ab.load(); }).then(function(f){ window.__abState = f.status; }, function(e){ window.__abState = 'rejected:' + e.name; });");
+    Check(await PStr("window.__abState") == "loaded", "119: an ArrayBuffer-sourced FontFace loads and registers");
+    Check(await PStr("window.__wWeight") == "100 900|italic|swap|condensed",
+        "119: weight/style/display/stretch echo the descriptors");
+    Check((bool?)f110View.Evaluate("document.fonts.check('italic 16px AbFace110')") == true,
+        "119: check() covers the ArrayBuffer face");
+    f110View.Evaluate("window.__urlState = null; window.__url = new FontFace('UrlForm110', 'url(bufsrc.ttf)'); window.__url.load().then(function(f){ window.__urlState = f.status; }, function(e){ window.__urlState = 'rejected:' + e.name; });");
+    Check(await PStr("window.__urlState") == "loaded", "119: the CSS url(...) source form loads");
+    // Error paths: a missing URL rejects with NetworkError; a
+    // non-string non-buffer source throws a TypeError.
+    f110View.Evaluate("window.__missState = null; window.__miss = new FontFace('Missing110', 'nope.ttf'); window.__miss.load().then(function(){ window.__missState = 'resolved'; }, function(e){ window.__missState = 'rejected:' + e.name + ':' + window.__miss.status; });");
+    Check(await PStr("window.__missState") == "rejected:NetworkError:error",
+        "119: a 404 font rejects load() with NetworkError and status error");
+    Check((bool?)f110View.Evaluate("document.fonts.check('16px Missing110')") == false,
+        "119: check() is false for the failed face");
+    Check((string?)f110View.Evaluate("(function(){ try { new FontFace('Bad110', 123); return 'none'; } catch (e) { return e.name; } })()") == "TypeError",
+        "119: a non-string non-buffer source throws TypeError");
+    // Set iteration: keys/values/entries plus for..of over the set.
+    Check((string?)f110View.Evaluate("document.fonts.values().next().value.family") == "TestFace110"
+        && (string?)f110View.Evaluate("document.fonts.keys().next().value.family") == "TestFace110"
+        && (string?)f110View.Evaluate("document.fonts.entries().next().value[0].family") == "TestFace110",
+        "119: keys/values/entries iterate faces in insertion order");
+    f110View.Evaluate("window.__ofCount = 0; for (var f of document.fonts) window.__ofCount++;");
+    Check(FNum("window.__ofCount") == FNum("document.fonts.size") && FNum("document.fonts.size") == 5,
+        "119: for..of walks the whole set");
+    // The loaded face resolves through FontResolver: text set in
+    // BufFace110 measures like its Arial bytes (the §55 QQ probe).
+    double WebWidth110(int idx)
+    {
+        var layout = f110View.Relayout(600, 300)!;
+        var ps = f110View.Document!.Descendants(f110View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+        var textId = ps[idx].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+        return layout.Fragments.First(f => f.SourceNodeId == textId).BorderBox.Width;
+    }
+    for (int i = 0; i < 100 && Math.Abs(WebWidth110(2) - WebWidth110(1)) >= 0.01; i++)
+    {
+        await Task.Delay(50);
+        f110View.PumpScriptTasks();
+    }
+    Check(Math.Abs(WebWidth110(2) - WebWidth110(1)) < 0.01,
+        $"119: text in the script-loaded face measures like its source typeface (web {WebWidth110(2)} vs Arial {WebWidth110(1)})");
+    Check(!f110View.StyleDiagnostics.Any(d => d.Contains("@font-face")),
+        "119: no font diagnostics on the happy path");
+    Console.WriteLine("Browser font-loading checks passed");
+}
+else Console.WriteLine("119: skipped (no Lexbor/JSC or no system font fixture)");
+
+// ---- 120. CSS Geometry Interfaces: DOMPoint/DOMRect/DOMQuad/DOMMatrix.
+// The script-visible geometry types (Geometry Interfaces spec): the
+// constructors live as real JS classes installed by the bindings'
+// evaluated setup code, so prototype/constructor names and instanceof
+// work natively; getBoundingClientRect/getClientRects build their
+// answers through the captured DOMRect original. Hand-computed
+// values below pin the 2D composition order (post-multiply:
+// translate-then-scale scales the translation) and the derived-edge
+// rules; 3D paths are pinned through storage/multiplication and a
+// rotate3d/round-trip pair.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var geo111Fetch = new GeometryFetcher();
+    using var geo111View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), geo111Fetch), geo111Fetch, pageCapabilities: networkGrant);
+    await geo111View.NavigateAsync(new Uri("https://geo111.test/"));
+    geo111View.Relayout(1024, 768);
+    string E111(string script) => geo111View.Evaluate(script) as string ?? "";
+    bool B111(string script) => E111(script) == "yes";
+    string Probe111(string expr) => E111("(function(){ try { return String(" + expr + "); } catch (e) { return 'ERR:' + e.name; } })()");
+    Check(B111("(function(){ return ['DOMPoint','DOMPointReadOnly','DOMRect','DOMRectReadOnly','DOMQuad','DOMMatrix','DOMMatrixReadOnly'].every(function(n){ return typeof window[n] === 'function' && window[n] === globalThis[n]; }) ? 'yes' : 'no'; })()"),
+        "120: window exposes all seven geometry constructors as globals");
+    Check(Probe111("DOMPoint.name + '|' + DOMRect.name + '|' + DOMQuad.name + '|' + DOMMatrix.name") == "DOMPoint|DOMRect|DOMQuad|DOMMatrix",
+        "120: the constructor functions carry the spec names");
+    Check(B111("(function(){ return (new DOMPoint() instanceof DOMPoint) && (new DOMPoint() instanceof DOMPointReadOnly) && !(new DOMPointReadOnly() instanceof DOMPoint) && (new DOMRect() instanceof DOMRectReadOnly) && !(new DOMRectReadOnly() instanceof DOMRect) && (new DOMMatrix() instanceof DOMMatrixReadOnly) ? 'yes' : 'no'; })()"),
+        "120: mutable/readonly pairs chain by prototype with no upcast");
+    Check(Probe111("Object.prototype.toString.call(new DOMPoint()) + '|' + Object.prototype.toString.call(new DOMRect()) + '|' + Object.prototype.toString.call(new DOMQuad()) + '|' + Object.prototype.toString.call(new DOMMatrix())") == "[object DOMPoint]|[object DOMRect]|[object DOMQuad]|[object DOMMatrix]",
+        "120: instances report the spec tag strings");
+    Check(Probe111("[new DOMPoint().x, new DOMPoint().y, new DOMPoint().z, new DOMPoint().w].join(',')") == "0,0,0,1"
+        && Probe111("[new DOMRect().x, new DOMRect().y, new DOMRect().width, new DOMRect().height, new DOMRect().top, new DOMRect().right, new DOMRect().bottom, new DOMRect().left].join(',')") == "0,0,0,0,0,0,0,0"
+        && Probe111("new DOMMatrix().toString()") == "matrix(1, 0, 0, 1, 0, 0)",
+        "120: constructor defaults are zero (w 1, identity matrix)");
+    Check(Probe111("(function(){ var q = new DOMQuad(); return [q.p1.x, q.p1.y, q.p1.z, q.p1.w, q.p4.x, q.p4.y, q.p4.z, q.p4.w].join(','); })()") == "0,0,0,1,0,0,0,1",
+        "120: a default DOMQuad carries four default points");
+    Check(Probe111("JSON.stringify(new DOMPoint(1, 2, 3, 4).toJSON())") == "{\"x\":1,\"y\":2,\"z\":3,\"w\":4}",
+        "120: DOMPoint keeps its four components and serialises them");
+    Check(Probe111("JSON.stringify(new DOMPoint(1, 2).toJSON())") == "{\"x\":1,\"y\":2,\"z\":0,\"w\":1}",
+        "120: DOMPoint fills missing z with 0 and w with 1");
+    Check(B111("(function(){ var p = new DOMPoint(); p.x = 5; p.w = 6; return (p.x === 5 && p.w === 6) ? 'yes' : 'no'; })()"),
+        "120: DOMPoint components are settable");
+    Check(Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMPointReadOnly.prototype, 'x'); return (d.get && !d.set) ? 'getonly' : 'other'; })()") == "getonly"
+        && Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMMatrixReadOnly.prototype, 'a'); return (d.get && !d.set) ? 'getonly' : 'other'; })()") == "getonly"
+        && Probe111("(function(){ var d = Object.getOwnPropertyDescriptor(DOMRect.prototype, 'x'); return (d.get && d.set) ? 'both' : 'other'; })()") == "both",
+        "120: readonly components expose getters only; mutable ones add setters");
+    Check(Probe111("JSON.stringify(DOMPoint.fromPoint({ x: 1, y: 2 }).toJSON())") == "{\"x\":1,\"y\":2,\"z\":0,\"w\":1}"
+        && Probe111("JSON.stringify(DOMPoint.fromPoint().toJSON())") == "{\"x\":0,\"y\":0,\"z\":0,\"w\":1}"
+        && Probe111("(function(){ var p = DOMPoint.fromPoint(new DOMPoint(1, 2, 3, 4)); return (p instanceof DOMPoint) && p.w === 4 ? 'yes' : 'no'; })()") == "yes",
+        "120: DOMPoint.fromPoint copies dicts and points with defaults");
+    Check(Probe111("JSON.stringify(new DOMRect(10, 20, 30, 40).toJSON())") == "{\"x\":10,\"y\":20,\"width\":30,\"height\":40,\"top\":20,\"right\":40,\"bottom\":60,\"left\":10}",
+        "120: DOMRect derives its edges from x/y/width/height");
+    Check(Probe111("JSON.stringify(new DOMRect(10, 20, -30, -40).toJSON())") == "{\"x\":10,\"y\":20,\"width\":-30,\"height\":-40,\"top\":-20,\"right\":10,\"bottom\":20,\"left\":-20}",
+        "120: negative sizes flip the derived edges by the min/max rules");
+    Check(Probe111("(function(){ var r = new DOMRect(10, 20, 30, 40); r.x = 0; r.width = 100; return JSON.stringify(r.toJSON()); })()") == "{\"x\":0,\"y\":20,\"width\":100,\"height\":40,\"top\":20,\"right\":100,\"bottom\":60,\"left\":0}",
+        "120: DOMRect setters move the box while the edges stay derived");
+    Check(Probe111("(function(){ var r = DOMRect.fromRect({ x: 1, y: 2, width: 3, height: 4 }); return (r instanceof DOMRect) + '|' + JSON.stringify(r.toJSON()); })()") == "true|{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"top\":2,\"right\":4,\"bottom\":6,\"left\":1}"
+        && Probe111("(function(){ var r = DOMRectReadOnly.fromRect(); return (r instanceof DOMRectReadOnly) + '|' + (r instanceof DOMRect) + '|' + r.x + ',' + r.width; })()") == "true|false|0,0",
+        "120: fromRect builds each flavour with zero defaults");
+    Check(B111("(function(){ var r = document.getElementById('vis').getBoundingClientRect(); return (r instanceof DOMRect) && (r instanceof DOMRectReadOnly) && r.constructor === DOMRect && r.x === 0 && r.y === 0 && r.width === 120 && r.height === 40 && r.top === 0 && r.left === 0 && r.right === 120 && r.bottom === 40 ? 'yes' : 'no'; })()"),
+        "120: getBoundingClientRect returns a DOMRect with the laid-out border box");
+    Check(Probe111("JSON.stringify(document.getElementById('vis').getBoundingClientRect().toJSON())") == "{\"x\":0,\"y\":0,\"width\":120,\"height\":40,\"top\":0,\"right\":120,\"bottom\":40,\"left\":0}",
+        "120: the fixture rect serialises with all eight properties");
+    Check(B111("(function(){ var rs = document.getElementById('vis').getClientRects(); return rs.length === 1 && (rs[0] instanceof DOMRect) && rs[0].width === 120 && document.getElementById('hidden').getClientRects().length === 0 ? 'yes' : 'no'; })()"),
+        "120: getClientRects returns one DOMRect per box, none for display:none");
+    Check(B111("document.getElementById('far').getBoundingClientRect().y === 2040 ? 'yes' : 'no'"),
+        "120: rects keep reporting document-space positions below the fold");
+    Check(Probe111("JSON.stringify(new DOMPoint(1, 2, 3).matrixTransform(new DOMMatrix().translate(10, 20)).toJSON())") == "{\"x\":11,\"y\":22,\"z\":3,\"w\":1}"
+        && Probe111("JSON.stringify(new DOMPoint(1, 2, 3, 4).matrixTransform(new DOMMatrix().translate(10, 20)).toJSON())") == "{\"x\":10.25,\"y\":20.5,\"z\":0.75,\"w\":4}",
+        "120: DOMPoint.matrixTransform applies the matrix (homogeneous w divides)");
+    Check(Probe111("new DOMPoint().matrixTransform({})") == "ERR:TypeError"
+        && Probe111("new DOMMatrix().multiply({})") == "ERR:TypeError"
+        && Probe111("new DOMMatrix(5)") == "ERR:TypeError"
+        && Probe111("new DOMMatrix('bogus')") == "ERR:TypeError"
+        && Probe111("new DOMMatrix([1, 2, 3])") == "ERR:TypeError"
+        && Probe111("new DOMQuad(5)") == "ERR:TypeError"
+        && Probe111("DOMPoint.fromPoint(null)") == "ERR:TypeError"
+        && Probe111("DOMMatrix.fromFloat32Array(new Float32Array(3))") == "ERR:TypeError",
+        "120: invalid geometry arguments throw TypeErrors");
+    Check(Probe111("new DOMMatrix().translate(10, 20).scale(2, 3).toString()") == "matrix(2, 0, 0, 3, 20, 60)"
+        && Probe111("new DOMMatrix().scale(2).toString()") == "matrix(2, 0, 0, 2, 0, 0)",
+        "120: translate-then-scale post-multiplies (the translation scales too)");
+    Check(Probe111("(function(){ var a = new DOMMatrix().translate(1, 2); var b = new DOMMatrix().scale(2, 3); return a.multiply(b).toString() + '|' + b.multiply(a).toString(); })()") == "matrix(2, 0, 0, 3, 2, 6)|matrix(2, 0, 0, 3, 1, 2)",
+        "120: multiply composes in order (the operands do not commute)");
+    Check(B111("(function(){ var m = new DOMMatrix().rotate(90); return Math.abs(m.a) < 1e-9 && Math.abs(m.b - 1) < 1e-9 && Math.abs(m.c + 1) < 1e-9 && Math.abs(m.d) < 1e-9 && m.e === 0 && m.f === 0 ? 'yes' : 'no'; })()"),
+        "120: rotate(90) matches the hand-computed quarter turn");
+    Check(Probe111("new DOMMatrix().translate(5, 0).flipX().toString()") == "matrix(-1, 0, 0, 1, -5, 0)"
+        && Probe111("new DOMMatrix().flipY().toString()") == "matrix(1, 0, 0, -1, 0, 0)",
+        "120: flipX/flipY mirror the axes (a translated flip moves the translation)");
+    Check(B111("(function(){ var m = new DOMMatrix().skewX(45); var n = new DOMMatrix().skewY(45); return Math.abs(m.c - 1) < 1e-12 && Math.abs(n.b - 1) < 1e-12 ? 'yes' : 'no'; })()"),
+        "120: skewX/skewY shear by the tangent of the angle");
+    Check(Probe111("new DOMMatrix().scale(2, 2, 1, 5, 5, 0).toString()") == "matrix(2, 0, 0, 2, 5, 5)",
+        "120: scale about an origin keeps the origin fixed");
+    Check(Probe111("JSON.stringify(new DOMMatrix([1, 0, 0, 1, 10, 20]).transformPoint({ x: 1, y: 2 }).toJSON())") == "{\"x\":11,\"y\":22,\"z\":0,\"w\":1}",
+        "120: transformPoint maps a point through the matrix");
+    Check(B111("(function(){ var m = new DOMMatrix().translate(5, -3).rotate(30).scale(2); var q = m.transformPoint(new DOMPoint(7, 11)); var r = m.inverse().transformPoint(q); return Math.abs(r.x - 7) < 1e-9 && Math.abs(r.y - 11) < 1e-9 && Math.abs(r.z) < 1e-9 && r.w === 1 ? 'yes' : 'no'; })()"),
+        "120: transformPoint round-trips through the inverse");
+    Check(B111("(function(){ var m = new DOMMatrix().translate(5, -3).rotate(30).scale(2); var p = m.multiply(m.inverse()); var d = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; var a = Array.from(p.toFloat64Array()); for (var i = 0; i < 16; i++) if (Math.abs(a[i] - d[i]) > 1e-9) return 'no'; return 'yes'; })()"),
+        "120: a matrix times its inverse is the identity (full 4x4 multiply)");
+    Check(B111("(function(){ var m = new DOMMatrix().scale(0); var i = m.inverse(); return isNaN(i.a) && !i.isIdentity ? 'yes' : 'no'; })()"),
+        "120: a singular matrix inverts to NaN components");
+    Check(B111("(function(){ var m = new DOMMatrix(); var i = m.inverse(); return (i !== m && m.isIdentity && i.isIdentity) ? 'yes' : 'no'; })()")
+        && B111("(function(){ var m = new DOMMatrix().translate(10, 20); var n = m.invertSelf(); return (n === m && m.e === -10 && m.f === -20) ? 'yes' : 'no'; })()"),
+        "120: inverse returns a new matrix; invertSelf rewrites in place");
+    Check(Probe111("(function(){ var m = new DOMMatrix(); return m.isIdentity + '|' + m.is2D; })()") == "true|true"
+        && Probe111("(function(){ var m = new DOMMatrix().translate(0, 0, 5); return m.isIdentity + '|' + m.is2D + '|' + m.toString().slice(0, 9); })()") == "false|false|matrix3d("
+        && Probe111("(function(){ var m = new DOMMatrix(); m.e = 5; m.m11 = 2; return m.e + ',' + m.a; })()") == "5,2",
+        "120: isIdentity/is2D track the components; a..f and m11..m44 are settable");
+    Check(B111("(function(){ var m = new DOMMatrix(); return (m.translateSelf(1, 2) === m && m.e === 1 && m.f === 2 && m.multiplySelf(new DOMMatrix().scale(2)) === m && m.a === 2 && m.e === 2) ? 'yes' : 'no'; })()")
+        && B111("(function(){ var m = new DOMMatrix(); var n = m.skewXSelf(45); var o = new DOMMatrix().rotateSelf(90); return (n === m && Math.abs(m.c - 1) < 1e-12 && Math.abs(o.b - 1) < 1e-9) ? 'yes' : 'no'; })()"),
+        "120: the Self variants mutate in place and return the same matrix");
+    Check(Probe111("new DOMMatrix([1, 2, 3, 4, 5, 6]).toString()") == "matrix(1, 2, 3, 4, 5, 6)"
+        && Probe111("new DOMMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1]).toString()") == "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1)"
+        && Probe111("new DOMMatrix('translate(10px, 20px)').toString()") == "matrix(1, 0, 0, 1, 10, 20)"
+        && Probe111("new DOMMatrix('translateX(10px) scale(2)').toString()") == "matrix(2, 0, 0, 2, 20, 0)"
+        && Probe111("new DOMMatrix('none').toString()") == "matrix(1, 0, 0, 1, 0, 0)",
+        "120: the constructor reads 6/16-sequences and transform strings");
+    Check(Probe111("(function(){ var c = new DOMMatrix().translate(1, 2); var d = new DOMMatrix(c); return (d instanceof DOMMatrix) + '|' + (d.toString() === c.toString()) + '|' + new DOMMatrix({ a: 2, e: 5 }).toString(); })()") == "true|true|matrix(2, 0, 0, 1, 5, 0)"
+        && Probe111("DOMMatrix.fromMatrix({ a: 3 }).toString()") == "matrix(3, 0, 0, 1, 0, 0)",
+        "120: the constructor and fromMatrix copy matrices and read dicts");
+    Check(Probe111("Array.from(new DOMMatrix().translate(10, 20).toFloat64Array()).join(',')") == "1,0,0,0,0,1,0,0,0,0,1,0,10,20,0,1"
+        && Probe111("(function(){ var t = new DOMMatrix().translate(10, 20); return (t.toFloat32Array() instanceof Float32Array) + '|' + t.toFloat32Array().length + '|' + DOMMatrix.fromFloat64Array(t.toFloat64Array()).toString(); })()") == "true|16|matrix(1, 0, 0, 1, 10, 20)",
+        "120: float arrays serialise column-major and fromFloat*Array restores them");
+    Check(Probe111("(function(){ var q = DOMQuad.fromRect({ x: 10, y: 20, width: 30, height: 40 }); return JSON.stringify(q.bounds.toJSON()) + '|' + (q.bounds instanceof DOMRectReadOnly) + '|' + (q.bounds instanceof DOMRect) + '|' + (typeof q.getBounds === 'function'); })()") == "{\"x\":10,\"y\":20,\"width\":30,\"height\":40,\"top\":20,\"right\":40,\"bottom\":60,\"left\":10}|true|false|true",
+        "120: DOMQuad.fromRect spans the rect; bounds is a DOMRectReadOnly (getBounds alias kept)");
+    Check(Probe111("(function(){ var q = DOMQuad.fromRect({ x: 10, y: 20, width: 30, height: 40 }); return [q.p1.x, q.p1.y, q.p3.x, q.p3.y].join(',') + '|' + (q.p1 instanceof DOMPoint) + '|' + (q.p1 !== q.p1); })()") == "10,20,40,60|true|true",
+        "120: quad corners read as fresh DOMPoint instances");
+    Check(Probe111("(function(){ var b = DOMQuad.fromQuad(DOMQuad.fromRect({ x: 1, y: 2, width: 3, height: 4 })).bounds; return JSON.stringify(b.toJSON()); })()") == "{\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"top\":2,\"right\":4,\"bottom\":6,\"left\":1}"
+        && Probe111("JSON.stringify(new DOMQuad().toJSON())") == "{\"p1\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p2\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p3\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"p4\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1}}",
+        "120: fromQuad round-trips through bounds; quads serialise per point");
+    Console.WriteLine("Browser geometry checks passed");
+}
+else Console.WriteLine("120: skipped (no Lexbor/JSC)");
+
+// ---- 121. Visual effects: css-masking, css-filter-effects,
+// content-visibility (Tier-3 slice E). Filters paint through a
+// per-element saveLayer group (never per-fragment); clip-path clips
+// at paint and excludes hit-testing; content-visibility:hidden
+// paints and hit-tests nothing while keeping its layout box;
+// auto renders normally. Recorded NOT BUILT: backdrop-filter,
+// clip-path:url(), non-gradient masks (see the slice record).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fxFetch = new VisualEffects121Fetcher();
+    using var fxView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fxFetch), fxFetch, networkGrant);
+    await fxView.NavigateAsync(new Uri("https://fx121.test/"));
+    fxView.Relayout(800, 600);
+    var fxLayout = fxView.Layout!;
+    Nct.Layout.Rect BoxOf(string id)
+    {
+        var nodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == id).Id;
+        return fxLayout.Fragments.First(f => f.SourceNodeId == nodeId && f.Text is null).BorderBox;
+    }
+    int fxHeight = Math.Max(600, (int)Math.Ceiling(fxLayout.ContentHeight) + 20);
+    SkiaSharp.SKColor PixelAt(double x, double y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, fxHeight));
+        fxView.Paint(surface.Canvas, 800);
+        surface.Canvas.Flush();
+        using var snapshot = surface.Snapshot();
+        using var bitmap = SkiaSharp.SKBitmap.FromImage(snapshot);
+        return bitmap.GetPixel((int)x, (int)y);
+    }
+    SkiaSharp.SKColor Centre(string id)
+    {
+        var b = BoxOf(id);
+        return PixelAt(b.X + b.Width / 2, b.Y + b.Height / 2);
+    }
+    var brightPx = Centre("bright");
+    Check(brightPx.Red < 30 && brightPx.Green < 30 && brightPx.Blue < 30, $"121: filter brightness(0) paints black (pixel {brightPx})");
+    var invertPx = Centre("invert");
+    Check(Math.Abs(invertPx.Red - 204) <= 6 && Math.Abs(invertPx.Green - 153) <= 6 && Math.Abs(invertPx.Blue - 102) <= 6, $"121: filter invert() complements #336699 (pixel {invertPx})");
+    var grayPx = Centre("gray");
+    Check(grayPx.Red is >= 40 and <= 70 && grayPx.Green is >= 40 and <= 70 && grayPx.Blue is >= 40 and <= 70
+        && Math.Max(grayPx.Red, Math.Max(grayPx.Green, grayPx.Blue)) - Math.Min(grayPx.Red, Math.Min(grayPx.Green, grayPx.Blue)) <= 8, $"121: filter grayscale() desaturates red (pixel {grayPx})");
+    var fopPx = Centre("fop");
+    Check(fopPx.Red > 240 && fopPx.Green is >= 100 and <= 160 && fopPx.Blue is >= 100 and <= 160, $"121: filter opacity() blends red over the page (pixel {fopPx})");
+    var huePx = Centre("hue");
+    Check(huePx.Red < 30 && huePx.Green is >= 95 and <= 125 && huePx.Blue is >= 95 and <= 125, $"121: filter hue-rotate(180deg) turns red toward teal (pixel {huePx})");
+    var sepiaPx = Centre("sepia");
+    Check(Math.Abs(sepiaPx.Red - 100) <= 12 && Math.Abs(sepiaPx.Green - 89) <= 12 && Math.Abs(sepiaPx.Blue - 69) <= 12, $"121: filter sepia() warms red (pixel {sepiaPx})");
+    var contrastPx = Centre("contrast");
+    Check(contrastPx.Red is >= 110 and <= 146 && contrastPx.Green is >= 110 and <= 146 && contrastPx.Blue is >= 110 and <= 146, $"121: filter contrast(0) paints mid grey (pixel {contrastPx})");
+    var dropBox = BoxOf("drop");
+    var dropPx = Centre("drop");
+    var dropShadowPx = PixelAt(dropBox.X + dropBox.Width + 5, dropBox.Y + dropBox.Height / 2);
+    Check(dropPx.Red > 200 && dropPx.Green < 80 && dropPx.Blue < 80, $"121: the drop-shadow source keeps its colour (pixel {dropPx})");
+    Check(dropShadowPx.Green > 200 && dropShadowPx.Red < 80 && dropShadowPx.Blue < 80, $"121: filter drop-shadow() paints the offset silhouette (pixel {dropShadowPx})");
+    var blurPx = Centre("blur");
+    Check(blurPx.Red > 200, $"121: filter blur() keeps the group's content (pixel {blurPx})");
+    var clipBox = BoxOf("clip25");
+    var clipInPx = Centre("clip25");
+    var clipOutPx = PixelAt(clipBox.X + 5, clipBox.Y + clipBox.Height / 2);
+    Check(clipOutPx.Red > 200 && clipOutPx.Green > 200 && clipOutPx.Blue > 200, $"121: clip-path inset(25%) leaves the outer ring unpainted (pixel {clipOutPx})");
+    Check(clipInPx.Green > 140 && clipInPx.Red < 60 && clipInPx.Blue < 60, $"121: clip-path inset(25%) keeps the middle (pixel {clipInPx})");
+    var clip50Px = Centre("clip50");
+    Check(clip50Px.Red > 200 && clip50Px.Green > 200 && clip50Px.Blue > 200, $"121: clip-path inset(50%) clips the whole box (pixel {clip50Px})");
+    var polyBox = BoxOf("poly");
+    var polyInPx = PixelAt(polyBox.X + 10, polyBox.Y + 30);
+    var polyOutPx = PixelAt(polyBox.X + 90, polyBox.Y + 35);
+    Check(polyInPx.Blue > 200 && polyInPx.Red < 60 && polyInPx.Green < 60, $"121: clip-path polygon() keeps the triangle (pixel {polyInPx})");
+    Check(polyOutPx.Red > 200 && polyOutPx.Green > 200 && polyOutPx.Blue > 200, $"121: clip-path polygon() cuts outside the triangle (pixel {polyOutPx})");
+    var cvHiddenBox = BoxOf("cvhidden");
+    var cvHiddenPx = PixelAt(cvHiddenBox.X + cvHiddenBox.Width / 2, cvHiddenBox.Y + cvHiddenBox.Height / 2);
+    Check(cvHiddenPx.Red > 200 && cvHiddenPx.Green > 200 && cvHiddenPx.Blue > 200, $"121: content-visibility:hidden paints nothing (pixel {cvHiddenPx})");
+    var hiddenNodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == "cvhidden").Id;
+    Check(fxLayout.Fragments.Any(f => f.SourceNodeId == hiddenNodeId && f.Text is null), "121: content-visibility:hidden keeps its layout box (layout cost unchanged)");
+    var cvAutoPx = Centre("cvauto");
+    Check(Math.Abs(cvAutoPx.Red - 0x12) <= 6 && Math.Abs(cvAutoPx.Green - 0x34) <= 6 && Math.Abs(cvAutoPx.Blue - 0x56) <= 6, $"121: content-visibility:auto paints normally (pixel {cvAutoPx})");
+    var underBox = BoxOf("under");
+    var clipHitBox = BoxOf("cliphit");
+    Check(Math.Abs(clipHitBox.X - underBox.X) < 1 && Math.Abs(clipHitBox.Y - underBox.Y) < 1, "121: the clip hit-test overlay overlaps its link");
+    Check(fxView.HitTestLink(underBox.X + 25, underBox.Y + 20) is null, "121: hit testing the kept half of a clipped box finds no link");
+    Check(fxView.HitTestLink(underBox.X + 75, underBox.Y + 20) == "https://fx121.test/under", "121: hit testing the clipped-away half falls through to the link below");
+    var under2Box = BoxOf("under2");
+    var cvHitBox = BoxOf("cvhithide");
+    Check(Math.Abs(cvHitBox.X - under2Box.X) < 1 && Math.Abs(cvHitBox.Y - under2Box.Y) < 1, "121: the hidden hit-test overlay overlaps its link");
+    Check(fxView.HitTestLink(under2Box.X + 50, under2Box.Y + 20) == "https://fx121.test/under2", "121: hit testing a content-visibility:hidden box falls through to the link below");
+    var flinkBox = BoxOf("flink");
+    Check(fxView.HitTestLink(flinkBox.X + 50, flinkBox.Y + 20) == "https://fx121.test/flink", "121: a filtered link still resolves its target");
+    var maskBox = BoxOf("maskbox");
+    var maskLeftPx = PixelAt(maskBox.X + 10, maskBox.Y + 20);
+    var maskRightPx = PixelAt(maskBox.X + 90, maskBox.Y + 20);
+    Check(maskLeftPx.Red > 200 && maskLeftPx.Green < 80 && maskLeftPx.Blue < 80, $"121: mask-image gradient keeps the opaque end (pixel {maskLeftPx})");
+    Check(maskRightPx.Red > 200 && maskRightPx.Green > 200 && maskRightPx.Blue > 200, $"121: mask-image gradient clears the transparent end (pixel {maskRightPx})");
+    var maskLumBox = BoxOf("masklum");
+    var maskLumLeftPx = PixelAt(maskLumBox.X + 10, maskLumBox.Y + 20);
+    var maskLumRightPx = PixelAt(maskLumBox.X + 90, maskLumBox.Y + 20);
+    Check(maskLumLeftPx.Red > 200 && maskLumLeftPx.Green < 80 && maskLumLeftPx.Blue < 80, $"121: luminance masking keeps the white end (pixel {maskLumLeftPx})");
+    Check(maskLumRightPx.Red > 200 && maskLumRightPx.Green > 200 && maskLumRightPx.Blue > 200, $"121: luminance masking clears the black end (pixel {maskLumRightPx})");
+    var visNodeId = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == "vishide").Id;
+    Check(fxLayout.Fragments.Any(f => f.SourceNodeId == visNodeId && f.Text is null), "121: visibility:hidden keeps its layout fragment (behaviour unchanged)");
+    // Painter equivalence (Tier-3 reconciliation): the same
+    // effect-bearing page rendered by the gated paint, the gate-free
+    // snapshot paint (which reads the committed generation's plan)
+    // and the band-index paint must agree pixel for pixel. The page
+    // is generated to clear the band-index fragment threshold, with
+    // a filtered, a clipped, a masked and a content-visibility:hidden
+    // row inside the compared cull region.
+    {
+        var eqHtml = new System.Text.StringBuilder();
+        eqHtml.Append("<style>body{background:#ffffff} .row{height:25px} .inv{filter:invert(1)} .blur{filter:blur(2px)} .clip{clip-path:inset(50% 0 0 0)} .hid{content-visibility:hidden} .mask{mask-image:linear-gradient(rgba(0,0,0,0) 0%, rgba(0,0,0,1) 100%)}</style>");
+        for (var i = 0; i < 200; i++)
+        {
+            var cls = i == 100 ? "row blur" : i == 105 ? "row mask"
+                : i % 10 == 3 ? "row inv" : i % 10 == 5 ? "row clip" : i % 10 == 7 ? "row hid" : "row";
+            eqHtml.Append($"<div class=\"{cls}\" style=\"background:#336699\"><span>a</span><span>b</span><span>c{i}</span></div>");
+        }
+        using var eqView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await eqView.LoadBytesAsync(Encoding.UTF8.GetBytes(eqHtml.ToString()));
+        await eqView.RunScriptsAsync();
+        var eqLayout = eqView.Relayout(800, 600)!;
+        var eqCapture = eqView.LayoutCaptureSnapshot;
+        Check(eqLayout.Fragments.Count >= 1000 && eqCapture is { } eqCap && eqCap.Committed.Effects is not null && eqCap.Committed.FragmentIndex is not null,
+            $"121: the equivalence page commits an effects plan and a band index ({eqLayout.Fragments.Count} fragments)");
+        var eqHeight = (int)Math.Ceiling(eqLayout.ContentHeight) + 20;
+        SkiaSharp.SKBitmap RenderEq(bool snapshot, SkiaSharp.SKRect? cull)
+        {
+            using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, eqHeight));
+            eqView.Paint(surface.Canvas, 800, cull);
+            using var img = surface.Snapshot();
+            return SkiaSharp.SKBitmap.FromImage(img);
+        }
+        bool SameBitmap(SkiaSharp.SKBitmap a, SkiaSharp.SKBitmap b) =>
+            a.Width == b.Width && a.Height == b.Height && a.Bytes.SequenceEqual(b.Bytes);
+        bool SameRegion(SkiaSharp.SKBitmap a, SkiaSharp.SKBitmap b, int y0, int y1)
+        {
+            for (var y = y0; y < y1; y++)
+                for (var x = 0; x < a.Width; x++)
+                    if (a.GetPixel(x, y) != b.GetPixel(x, y)) return false;
+            return true;
+        }
+        using var eqOrdinary = RenderEq(false, null);
+        var eqHold = Task.Run(() => eqView.Evaluate("var __e = Date.now() + 2500; var __x = 0; while (Date.now() < __e) { __x += Math.sqrt(__x + 1); } __x"));
+        await Task.Delay(400);
+        using var eqSnapshot = RenderEq(true, null);
+        Check(SameBitmap(eqOrdinary, eqSnapshot),
+            "121: the snapshot paint renders the committed effects plan identically to the gated paint");
+        var eqCull = new SkiaSharp.SKRect(0, 2400, 800, 2700);
+        using var eqSnapshotCulled = RenderEq(true, eqCull);
+        await eqHold;
+        using var eqIndexed = RenderEq(false, eqCull);
+        Check(SameRegion(eqOrdinary, eqIndexed, 2400, 2700),
+            "121: the band-index paint renders effects identically inside the cull region");
+        Check(SameRegion(eqOrdinary, eqSnapshotCulled, 2400, 2700),
+            "121: the snapshot + band-index paint renders effects identically inside the cull region");
+    }
+    Console.WriteLine("Browser visual-effects checks passed");
+}
+else Console.WriteLine("121: skipped (no Lexbor/JSC)");
 CheckSwitchIsolation("before section 107");
 
 // ---- 107. Document-execution owner prototype (scrolling
@@ -7911,6 +8944,90 @@ sealed class FlexColumnFetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
+/// <summary>Serves the section-117 fixture: one box per CSS Color
+/// 4/5 form, each a distinct saturated colour.</summary>
+/// <summary>Serves the section-118 fixture: a parser-created custom
+/// element (upgraded at define), a closed host, and light controls
+/// proving document rules still apply to light content.</summary>
+sealed class ShadowDomFetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + ".tint { color: #0000ff; }"
+        + "</style></head><body>"
+        + "<x-panel id=\"p1\" data-level=\"3\"><span id=\"light1\">light</span></x-panel>"
+        + "<x-closed id=\"c1\"></x-closed>"
+        + "<span class=\"tint\" id=\"lighttint\">light-tint</span>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section-121 fixture: one box per visual
+/// effect — nine filters, three clip-path shapes, hidden/auto
+/// content-visibility, link-under-overlay hit-test pairs, two
+/// gradient masks, and a visibility:hidden no-regress box.</summary>
+sealed class VisualEffects121Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "html, body { margin: 0; padding: 0; background: #ffffff; }"
+        + "div { width: 100px; height: 40px; }"
+        + "a { display: block; width: 100px; height: 40px; }"
+        + "#bright { filter: brightness(0); background-color: #ff0000; }"
+        + "#invert { filter: invert(100%); background-color: #336699; }"
+        + "#gray { filter: grayscale(100%); background-color: #ff0000; }"
+        + "#fop { filter: opacity(50%); background-color: #ff0000; }"
+        + "#hue { filter: hue-rotate(180deg); background-color: #ff0000; }"
+        + "#sepia { filter: sepia(100%); background-color: #ff0000; }"
+        + "#contrast { filter: contrast(0); background-color: #ff0000; }"
+        + "#drop { filter: drop-shadow(10px 0px 0px #00ff00); background-color: #ff0000; }"
+        + "#blur { filter: blur(2px); background-color: #ff0000; }"
+        + "#clip25 { clip-path: inset(25%); background-color: #00aa00; }"
+        + "#clip50 { clip-path: inset(50%); background-color: #00aa00; }"
+        + "#poly { clip-path: polygon(0 0, 100px 0, 0 40px); background-color: #0000ff; }"
+        + "#cvhidden { content-visibility: hidden; background-color: #ff00ff; }"
+        + "#cvauto { content-visibility: auto; background-color: #123456; }"
+        + "#cliphit { clip-path: inset(0 50% 0 0); background-color: #00aa00; margin-top: -40px; }"
+        + "#cvhithide { content-visibility: hidden; background-color: #ff00ff; margin-top: -40px; }"
+        + "#flink { filter: brightness(1.5); }"
+        + "#maskbox { mask-image: linear-gradient(to right, black, transparent); background-color: #ff0000; }"
+        + "#masklum { mask-mode: luminance; mask-image: linear-gradient(to right, white, black); background-color: #ff0000; }"
+        + "#vishide { visibility: hidden; background-color: #ff0000; }"
+        + "</style></head><body>"
+        + "<div id=\"bright\"></div><div id=\"invert\"></div><div id=\"gray\"></div>"
+        + "<div id=\"fop\"></div><div id=\"hue\"></div><div id=\"sepia\"></div>"
+        + "<div id=\"contrast\"></div><div id=\"drop\"></div><div id=\"blur\"></div>"
+        + "<div id=\"clip25\"></div><div id=\"clip50\"></div><div id=\"poly\"></div>"
+        + "<div id=\"cvhidden\"></div><div id=\"cvauto\"></div>"
+        + "<a id=\"under\" href=\"/under\"></a><div id=\"cliphit\"></div>"
+        + "<a id=\"under2\" href=\"/under2\"></a><div id=\"cvhithide\"></div>"
+        + "<a id=\"flink\" href=\"/flink\"></a>"
+        + "<div id=\"maskbox\"></div><div id=\"masklum\"></div><div id=\"vishide\"></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class ColorFormsFetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "div { width: 90px; height: 40px; }"
+        + "#hslbox { background-color: hsl(120, 100%, 50%); }"
+        + "#modernbox { background-color: hsl(240 100% 50%); }"
+        + "#alphabox { background-color: hsla(0, 100%, 50%, 0.5); }"
+        + "#mixbox { background-color: color-mix(in srgb, red, blue); }"
+        + "#okbox { background-color: oklch(100% 0 0); }"
+        + "#shortbox { background: hsl(60, 100%, 50%); }"
+        + "</style></head><body>"
+        + "<div id=\"hslbox\"></div><div id=\"modernbox\"></div><div id=\"alphabox\"></div>"
+        + "<div id=\"mixbox\"></div><div id=\"okbox\"></div><div id=\"shortbox\"></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
 /// <summary>Serves the section-51 fixture: two paragraphs whose
 /// data-kind values exercise every attribute operator, styled by
 /// ~= rules.</summary>
@@ -8032,6 +9149,52 @@ sealed class FontFaceFetcher(string fontFile) : PageFetcher
         if (uri.AbsolutePath == "/testface.ttf")
             return Task.FromResult(new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile)));
         return Task.FromResult(new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()));
+    }
+}
+
+/// <summary>Section 119: the Font Loading page — one @font-face
+/// rule plus an inline script that captures document.fonts.ready
+/// before the font lands (gating) and records when it fires. The
+/// @font-face bytes are delayed 300ms so the pending-then-settled
+/// order is deterministic; script-driven URLs serve immediately.</summary>
+sealed class FontFace119Fetcher(string fontFile) : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "@font-face { font-family: 'TestFace110'; src: url('https://font110.test/testface.ttf') format('truetype'); }"
+        + "p { font-size: 32px; } .web { font-family: 'TestFace110'; } .sys { font-family: Arial; } .buf { font-family: 'BufFace110'; }"
+        + "</style></head><body>"
+        + "<p class=\"web\">QQ</p><p class=\"sys\">QQ</p><p class=\"buf\">QQ</p>"
+        + "<script>window.__readyFired = false; window.__readyEarly = 'unknown'; document.fonts.ready.then(function(){ window.__readyFired = true; }); window.__readyEarly = window.__readyFired;</script>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Serve(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Serve(uri, cancellationToken);
+    }
+
+    public List<string> Requests { get; } = [];
+
+    private async Task<FetchedPage> Serve(Uri uri, CancellationToken cancellationToken)
+    {
+        lock (Requests) Requests.Add(uri.AbsolutePath);
+        if (uri.AbsolutePath == "/testface.ttf")
+        {
+            await Task.Delay(300, cancellationToken);
+            return new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile));
+        }
+        if (uri.AbsolutePath == "/bufsrc.ttf")
+            return new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile));
+        return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
     }
 }
 
@@ -9183,6 +10346,14 @@ sealed class FakeParser : IHtmlByteParser
                 Add(new(ImportedHtmlKind.Element, "script", Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
             else if (line.StartsWith("img:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "img", Attributes: [new("src", line[4..])]));
+            else if (line.StartsWith("css:", StringComparison.Ordinal))
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "style", Children: [new(ImportedHtmlKind.Text, Text: line[4..])]));
+            else if (line.StartsWith("box:", StringComparison.Ordinal))
+            {
+                var boxParts = line[4..].Split(':', 2);
+                var boxAttrs = boxParts.Length > 1 && boxParts[0].Length > 0 ? [new ImportedHtmlAttribute("id", boxParts[0])] : Array.Empty<ImportedHtmlAttribute>();
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "div", Attributes: boxAttrs, Children: [new(ImportedHtmlKind.Text, Text: boxParts.Length > 1 ? boxParts[1] : "")]));
+            }
             else if (line.StartsWith("input:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "input", Attributes: [new("value", line[6..])]));
             else if (line.StartsWith("button:", StringComparison.Ordinal))
