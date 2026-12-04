@@ -27,6 +27,29 @@ static void Check(bool condition, string name)
     Console.WriteLine($"ok: {name}");
 }
 
+// Test isolation (Gate D completion, advisor's ruling on Report 9):
+// the feature switches are process-global statics that individual
+// sections override temporarily. Every override site saves the
+// incoming value and restores it (in a finally where the site has
+// one), so no section can silently change the regime later sections
+// inherit - once the production defaults are on, restoring to a
+// hardcoded false would do exactly that. The values captured here
+// are the suite-start regime; CheckSwitchIsolation asserts it still
+// holds at ordinary section boundaries after the override-heavy
+// sections (102-115).
+var suiteStartOwnerPump = BrowserPageView.OwnerPumpEnabled;
+var suiteStartSnapshotPaint = BrowserPageView.SnapshotPaintEnabled;
+var suiteStartOwnerInput = BrowserPageView.OwnerInputEnabled;
+var suiteStartFragmentIndex = BrowserPageView.FragmentIndexEnabled;
+void CheckSwitchIsolation(string at) => Check(
+    BrowserPageView.OwnerPumpEnabled == suiteStartOwnerPump
+    && BrowserPageView.SnapshotPaintEnabled == suiteStartSnapshotPaint
+    && BrowserPageView.OwnerInputEnabled == suiteStartOwnerInput
+    && BrowserPageView.FragmentIndexEnabled == suiteStartFragmentIndex,
+    $"isolation: feature switches hold their suite-start values {at} " +
+    $"(owner={BrowserPageView.OwnerPumpEnabled}/{suiteStartOwnerPump}, snapshot={BrowserPageView.SnapshotPaintEnabled}/{suiteStartSnapshotPaint}, " +
+    $"input={BrowserPageView.OwnerInputEnabled}/{suiteStartOwnerInput}, index={BrowserPageView.FragmentIndexEnabled}/{suiteStartFragmentIndex})");
+
 var traceCheck = new PipelineTrace(7);
 var traceRoot = traceCheck.Start("navigation");
 var traceChild = traceCheck.Start("request", traceRoot);
@@ -2651,12 +2674,14 @@ else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or
         for (int i = 0; i < 100 && view.ImageCount == 0; i++) await Task.Delay(50);
         Check(view.ImageCount == 1, $"{label}: the gated image lands after release");
     }
+    var savedWorkScheduler45 = Environment.GetEnvironmentVariable("NCT_WORK_SCHEDULER");
     Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER", "0");
     try { await GatedLands("legacy path (NCT_WORK_SCHEDULER=0)"); }
-    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER", null); }
+    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER", savedWorkScheduler45); }
+    var savedWorkSchedulerPriority45 = Environment.GetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY");
     Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", "1");
     try { await GatedLands("priority experiment (NCT_WORK_SCHEDULER_PRIORITY=1)"); }
-    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", null); }
+    finally { Environment.SetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY", savedWorkSchedulerPriority45); }
     Console.WriteLine("Browser section-5 switch checks passed");
 }
 
@@ -5990,6 +6015,9 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
 // gate releases, the gated paint recovers with the same pixels.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedSnapshot102 = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
     using var snapView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     await snapView.LoadBytesAsync(Encoding.UTF8.GetBytes(
         "<style>body{background:#ffffff}</style><div style=\"background:#336699;width:300px;height:120px\"></div><p>snapshot probe</p>"));
@@ -6022,6 +6050,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Check(blockedPaint.Result == gatedPixel,
         "102: the blocked gated paint recovers with the same pixels once the gate releases");
     Console.WriteLine("Browser snapshot-paint checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot102; }
 }
 else Console.WriteLine("102: skipped (no Lexbor/JSC)");
 
@@ -6046,6 +6076,9 @@ else Console.WriteLine("102: skipped (no Lexbor/JSC)");
 // (which derives them live) pixel for pixel.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedSnapshot104 = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
     BrowserPageView.SnapshotPaintEnabled = false;
     using var heavyView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     var heavy = new StringBuilder();
@@ -6088,6 +6121,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
                 if (gatedBmp.GetPixel(x, y) != snapBmp.GetPixel(x, y)) { fsEqual = false; break; }
     Check(fsEqual, "104: snapshot paint of a fieldset page matches the gated paint (captured legend gaps equivalent)");
     Console.WriteLine("Heavy-document layout regression checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot104; }
 }
 else Console.WriteLine("104: skipped (no Lexbor/JSC)");
 
@@ -6108,6 +6143,9 @@ else Console.WriteLine("104: skipped (no Lexbor/JSC)");
 //     the new width exactly.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedSnapshot105 = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
     SkiaSharp.SKColor PaintPixel105(BrowserPageView v, int width, int x, int y)
     {
         using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(width, 200));
@@ -6198,6 +6236,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     await imgHold2;
     BrowserPageView.SnapshotPaintEnabled = false;
     Console.WriteLine("Snapshot coverage tranche-1 checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot105; }
 }
 else Console.WriteLine("105: skipped (no Lexbor/JSC)");
 
@@ -6232,6 +6272,9 @@ else Console.WriteLine("105: skipped (no Lexbor/JSC)");
 // fixed/sticky behaviour for a snapshot paint to preserve.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedSnapshot106 = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
     SkiaSharp.SKColor PaintPixel106(BrowserPageView v, int width, int x, int y, double translateY = 0, SkiaSharp.SKRect? visible = null)
     {
         using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(width, 400));
@@ -6420,8 +6463,12 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         Console.WriteLine("Snapshot coverage tranche-2 checks passed");
     }
     else Console.WriteLine("106e: skipped (no system font fixtures)");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot106; }
 }
 else Console.WriteLine("106: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("before section 107");
 
 // ---- 107. Document-execution owner prototype (scrolling
 // programme, Report 5, WS1): the FIRST ACCEPTANCE GATE — exclusive
@@ -6493,6 +6540,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     // not lost — it fires under the owner with no shell pump at all;
     // (g) navigation while the owner is busy completes (no deadlock)
     // and the new page's owner is live afterwards.
+    var savedOwner107f = BrowserPageView.OwnerPumpEnabled;
     BrowserPageView.OwnerPumpEnabled = true;
     try
     {
@@ -6514,11 +6562,12 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         Check((string?)view107.Evaluate("window.__b") == "alive",
             "107g: the new page's owner is live after the busy-owner navigation");
     }
-    finally { BrowserPageView.OwnerPumpEnabled = false; }
+    finally { BrowserPageView.OwnerPumpEnabled = savedOwner107f; }
 
     // ---- 107i/j. Late-creation regression (Report 8, WS2): the
     // Report 7 WS5 defect - a settle that ran before the owner
     // existed was never replayed (1 of 7 contexts ever claimed).
+    var savedOwner107ij = BrowserPageView.OwnerPumpEnabled;
     BrowserPageView.OwnerPumpEnabled = true;
     try
     {
@@ -6579,7 +6628,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         Check(claimed107j == 7, $"107j: coverage - all 7 settled contexts reach Claimed (was 1 of 7 in Report 7; now {claimed107j} of 7)");
         Check(fired107j == 7, $"107j: coverage - all 7 contexts' timers fire under their owners ({fired107j} of 7)");
     }
-    finally { BrowserPageView.OwnerPumpEnabled = false; }
+    finally { BrowserPageView.OwnerPumpEnabled = savedOwner107ij; }
 
     // ---- 107k. Disposal-race regression (Gate D completion fix):
     // Dispose() must never dispose the owner's signal handle while
@@ -6639,6 +6688,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Console.WriteLine("Document-execution owner checks passed");
 }
 else Console.WriteLine("107: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("before section 108");
 
 // ---- 108. Spatial fragment index prototype (scrolling programme,
 // Report 5, WS2): candidates in paint order, pixel equality against
@@ -6859,6 +6910,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScri
     {
         var tag110 = ownerOn ? "110-on" : "110-off";
         var fetcher110 = new DynImportFetcher();
+        var savedOwner110 = BrowserPageView.OwnerPumpEnabled;
         BrowserPageView.OwnerPumpEnabled = ownerOn;
         try
         {
@@ -6896,7 +6948,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScri
             Check(await Until110("window.__results.clicked === 'clicked'"),
                 $"{tag110}: an import initiated from an input (click) handler settles");
         }
-        finally { BrowserPageView.OwnerPumpEnabled = false; }
+        finally { BrowserPageView.OwnerPumpEnabled = savedOwner110; }
     }
     await RunDynScenario110(false);
     await RunDynScenario110(true);
@@ -6908,6 +6960,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScri
     {
         var tagH110 = ownerOn110 ? "110h-on" : "110h-off";
         var fetcherH110 = new DynImportFetcher();
+        var savedOwner110h = BrowserPageView.OwnerPumpEnabled;
         BrowserPageView.OwnerPumpEnabled = ownerOn110;
         try
         {
@@ -6938,11 +6991,13 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScri
             Check((string?)viewH110.Evaluate("window.__slowDone ?? 'absent'") == "absent",
                 $"{tagH110}: no retired-document import continuation lands on the new page");
         }
-        finally { BrowserPageView.OwnerPumpEnabled = false; }
+        finally { BrowserPageView.OwnerPumpEnabled = savedOwner110h; }
     }
     Console.WriteLine("Settled dynamic-import checks passed");
 }
 else Console.WriteLine("110: skipped (no Lexbor/JSC or no module shim)");
+
+CheckSwitchIsolation("before section 111");
 
 // ---- 111. Spatial index extended acceptance (scrolling programme,
 // Report 6, WS4): pixel equality beyond section 108's plain bands -
@@ -7159,6 +7214,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     var entered113 = 0;
     var firstEntered113 = new System.Threading.ManualResetEventSlim();
     var releaseFirst113 = new System.Threading.ManualResetEventSlim();
+    var savedEnteredHook113 = BrowserPageView.RelayoutEnteredHook;
     BrowserPageView.RelayoutEnteredHook = gen =>
     {
         if (System.Threading.Interlocked.Increment(ref entered113) == 1)
@@ -7179,7 +7235,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         $"113: while the first layout is held, a second layout of the same context cannot enter (entered={System.Threading.Volatile.Read(ref entered113)}) - layout ownership is per-context, not borrowed from the engine gate");
     releaseFirst113.Set();
     Check(threadA113.Join(TimeSpan.FromSeconds(30)) && threadB113.Join(TimeSpan.FromSeconds(30)), "113: both relayouts complete");
-    BrowserPageView.RelayoutEnteredHook = null;
+    BrowserPageView.RelayoutEnteredHook = savedEnteredHook113;
     Check(errorA113 is null && errorB113 is null,
         $"113: no layout exception under the forced overlap (A: {errorA113?.GetType().Name} {errorA113?.Message}, B: {errorB113?.GetType().Name} {errorB113?.Message})");
     Check(context113.MaxConcurrentLayouts == 1,
@@ -7201,6 +7257,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         "113: the committed bundle is the published layout");
     var atPublish113 = new System.Threading.ManualResetEventSlim();
     var releasePublish113 = new System.Threading.ManualResetEventSlim();
+    var savedPublishingHook113 = BrowserPageView.RelayoutPublishingHook;
     BrowserPageView.RelayoutPublishingHook = gen => { atPublish113.Set(); releasePublish113.Wait(TimeSpan.FromSeconds(30)); };
     Exception? errorP113 = null;
     var threadP113 = new System.Threading.Thread(() => { try { view113b.Relayout(700, 600); } catch (Exception ex) { errorP113 = ex; } });
@@ -7210,7 +7267,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         "113: while a layout is held at publication, the committed bundle remains the previous generation (no partial publication)");
     releasePublish113.Set();
     Check(threadP113.Join(TimeSpan.FromSeconds(30)) && errorP113 is null, "113: the held layout completes cleanly on release");
-    BrowserPageView.RelayoutPublishingHook = null;
+    BrowserPageView.RelayoutPublishingHook = savedPublishingHook113;
     var settled113b = view113b.Relayout(700, 600)!;
     Check(!ReferenceEquals(settled113b, published113) && ReferenceEquals(context113b.Committed?.Layout, settled113b),
         "113: after release, the new layout and its committed bundle publish together");
@@ -7220,6 +7277,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     // own); the scriptless cells cover the pre-engine window.
     foreach (var (ownerOn113, snapOn113, scripted113) in new[] { (false, false, false), (false, true, false), (true, false, true), (true, true, true) })
     {
+        var savedOwner113 = BrowserPageView.OwnerPumpEnabled;
+        var savedSnapshot113 = BrowserPageView.SnapshotPaintEnabled;
         BrowserPageView.OwnerPumpEnabled = ownerOn113;
         BrowserPageView.SnapshotPaintEnabled = snapOn113;
         try
@@ -7273,13 +7332,14 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
                     $"113: a mutation after the stress is laid out - no lost invalidation (owner={ownerOn113}, snapshot={snapOn113})");
             }
         }
-        finally { BrowserPageView.OwnerPumpEnabled = false; BrowserPageView.SnapshotPaintEnabled = false; }
+        finally { BrowserPageView.OwnerPumpEnabled = savedOwner113; BrowserPageView.SnapshotPaintEnabled = savedSnapshot113; }
     }
 
     // Phase 4: the correction must not reintroduce gate-blocked
     // presentation. While a layout is held at publication, a
     // snapshot paint presents the committed state promptly and does
     // not itself start another layout.
+    var savedSnapshot113d = BrowserPageView.SnapshotPaintEnabled;
     BrowserPageView.SnapshotPaintEnabled = true;
     try
     {
@@ -7290,6 +7350,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         var entered113d = 0;
         var atPublish113d = new System.Threading.ManualResetEventSlim();
         var releasePublish113d = new System.Threading.ManualResetEventSlim();
+        var savedEnteredHook113d = BrowserPageView.RelayoutEnteredHook;
+        var savedPublishingHook113d = BrowserPageView.RelayoutPublishingHook;
         BrowserPageView.RelayoutEnteredHook = gen => { System.Threading.Interlocked.Increment(ref entered113d); };
         BrowserPageView.RelayoutPublishingHook = gen => { atPublish113d.Set(); releasePublish113d.Wait(TimeSpan.FromSeconds(30)); };
         var threadP113d = new System.Threading.Thread(() => { try { view113d.Relayout(700, 600); } catch { } });
@@ -7306,13 +7368,15 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
             "113: the snapshot paint started no layout of its own while one was held");
         releasePublish113d.Set();
         Check(threadP113d.Join(TimeSpan.FromSeconds(30)), "113: the held layout completes after the paint measurement");
-        BrowserPageView.RelayoutEnteredHook = null;
-        BrowserPageView.RelayoutPublishingHook = null;
+        BrowserPageView.RelayoutEnteredHook = savedEnteredHook113d;
+        BrowserPageView.RelayoutPublishingHook = savedPublishingHook113d;
     }
-    finally { BrowserPageView.SnapshotPaintEnabled = false; }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot113d; }
     Console.WriteLine("Layout ownership checks passed");
 }
 else Console.WriteLine("113: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("before section 114");
 
 // ---- 114. Owner-queue input dispatch (scrolling programme,
 // Report 7, WS2): the prototype's acceptance section. The Report 6
@@ -7356,6 +7420,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     }
 
     // Part B: the view-level prototype.
+    var savedOwner114 = BrowserPageView.OwnerPumpEnabled;
+    var savedInput114 = BrowserPageView.OwnerInputEnabled;
     BrowserPageView.OwnerPumpEnabled = true;
     BrowserPageView.OwnerInputEnabled = true;
     try
@@ -7520,9 +7586,11 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         Check((string?)view114b.Evaluate("window.__page") == "b", "114: the new document is live after the discard");
         Console.WriteLine("Owner-queue input checks passed");
     }
-    finally { BrowserPageView.OwnerPumpEnabled = false; BrowserPageView.OwnerInputEnabled = false; }
+    finally { BrowserPageView.OwnerPumpEnabled = savedOwner114; BrowserPageView.OwnerInputEnabled = savedInput114; }
 }
 else Console.WriteLine("114: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("before section 115");
 
 // ---- 115. File-picker marshalling (scrolling programme, Report 9,
 // Gate C): the correction for the Report 7/8 open item "the
@@ -7536,6 +7604,8 @@ else Console.WriteLine("114: skipped (no Lexbor/JSC)");
 // owner-input mode the delivery is the direct synchronous call.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var savedOwner115 = BrowserPageView.OwnerPumpEnabled;
+    var savedInput115 = BrowserPageView.OwnerInputEnabled;
     BrowserPageView.OwnerPumpEnabled = true;
     BrowserPageView.OwnerInputEnabled = true;
     try
@@ -7649,9 +7719,16 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
             $"115: the second delivery repeats input -> change in order (log: {log115})");
         Console.WriteLine("File-picker marshalling checks passed");
     }
-    finally { BrowserPageView.OwnerPumpEnabled = false; BrowserPageView.OwnerInputEnabled = false; }
+    finally { BrowserPageView.OwnerPumpEnabled = savedOwner115; BrowserPageView.OwnerInputEnabled = savedInput115; }
     // Owner mode off: the delivery is the direct synchronous call -
-    // the pre-Gate-C behaviour, unchanged.
+    // the pre-Gate-C behaviour, unchanged. The off configuration is
+    // established explicitly here (it must not be inherited from the
+    // finally above, which restores the incoming regime) and the
+    // incoming regime is restored again afterwards.
+    var savedOwner115b = BrowserPageView.OwnerPumpEnabled;
+    var savedInput115b = BrowserPageView.OwnerInputEnabled;
+    BrowserPageView.OwnerPumpEnabled = false;
+    BrowserPageView.OwnerInputEnabled = false;
     using var view115b = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     await view115b.LoadBytesAsync(Encoding.UTF8.GetBytes("<input type='file' id='up2'>"));
     await view115b.RunScriptsAsync();
@@ -7661,8 +7738,12 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         "115: with owner-input off, the delivery applies directly (no queueing)");
     Check(view115b.GetControls().Single(c => c.Kind == "File").Value == "C:\\fakepath\\direct.txt",
         "115: with owner-input off, the chosen file is visible immediately after the call");
+    BrowserPageView.OwnerPumpEnabled = savedOwner115b;
+    BrowserPageView.OwnerInputEnabled = savedInput115b;
 }
 else Console.WriteLine("115: skipped (no Lexbor/JSC)");
+
+CheckSwitchIsolation("after section 115");
 
 
 
