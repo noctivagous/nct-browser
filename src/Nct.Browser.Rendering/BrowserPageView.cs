@@ -1710,6 +1710,72 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return true;
     }
 
+    private long filePickerRequests;
+    private long filePickerResultsProcessed;
+    private long filePickerResultsDiscarded;
+
+    /// <summary>File-picker intents recorded on the owner thread
+    /// (Gate C diagnostics).</summary>
+    public long FilePickerRequests => System.Threading.Interlocked.Read(ref filePickerRequests);
+
+    /// <summary>Picker results delivered back and applied on the
+    /// owner thread (Gate C diagnostics).</summary>
+    public long FilePickerResultsProcessed => System.Threading.Interlocked.Read(ref filePickerResultsProcessed);
+
+    /// <summary>Picker results discarded because their document
+    /// retired before delivery (Gate C diagnostics).</summary>
+    public long FilePickerResultsDiscarded => System.Threading.Interlocked.Read(ref filePickerResultsDiscarded);
+
+    /// <summary>The thread that applied the most recent picker
+    /// result - the acceptance evidence that the result's input /
+    /// change events ran on the owner thread, not the UI thread.</summary>
+    public int LastFilePickerResultThreadId { get; private set; }
+
+    /// <summary>A queued (owner-thread) click focused a file
+    /// control: the picker intent, recorded on the owner thread.
+    /// The argument is the control's node id. The shell marshals
+    /// this to the UI thread and shows the native picker there;
+    /// the owner does not wait for it.</summary>
+    public event Action<string>? FilePickerRequested;
+
+    /// <summary>Delivers a native picker's result (Gate C,
+    /// Report 9). In owner-input mode the caller (the shell, on
+    /// the UI thread, after the picker closes) does NOT touch the
+    /// control or fire its events itself: the result is posted to
+    /// the document's owner as host work and applied there by
+    /// SetControlFile, so the input/change dispatch runs on the
+    /// owner thread under the engine gate, in click -> input ->
+    /// change order. The post never waits, so there is no circular
+    /// wait in either direction (owner -> UI is the non-blocking
+    /// FilePickerRequested event; UI -> owner is this post). A
+    /// result whose document retired in the meantime is discarded
+    /// by identity. Outside owner-input mode this is exactly
+    /// SetControlFile, synchronously - the pre-Gate-C behaviour.</summary>
+    public bool SetControlFileFromPicker(string nodeId, string fileName, byte[]? contents = null, string? contentType = null)
+    {
+        var context = current;
+        if (OwnerInputEnabled && OwnerPumpEnabled && context is not null
+            && context.ExecutionOwner is { HasClaimed: true } owner
+            && context.JsEngine is { } deliveryEngine && deliveryEngine.OwnerThreadId != Environment.CurrentManagedThreadId)
+        {
+            owner.PostHostWork(() =>
+            {
+                if (context.IsDisposed || !ReferenceEquals(current, context))
+                {
+                    System.Threading.Interlocked.Increment(ref filePickerResultsDiscarded);
+                    BrowserDebugLog.Log("input", $"file-picker result discarded (retired document) node={nodeId} gen={context.Generation} thread={Environment.CurrentManagedThreadId}");
+                    return;
+                }
+                LastFilePickerResultThreadId = Environment.CurrentManagedThreadId;
+                if (SetControlFile(nodeId, fileName, contents, contentType))
+                    System.Threading.Interlocked.Increment(ref filePickerResultsProcessed);
+                BrowserDebugLog.Log("input", $"file-picker result applied node={nodeId} name={fileName} thread={Environment.CurrentManagedThreadId}");
+            });
+            return true;
+        }
+        return SetControlFile(nodeId, fileName, contents, contentType);
+    }
+
     /// <summary>Text mirrored from the shell's native edit host (the
     /// platform IME surface): the value, caret and anchor take the
     /// host's text and caret, and an input event fires. The host
@@ -4458,6 +4524,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // half-published one.
         if (!prevented && HitTestLink(context, x, y) is { } link)
             LinkNavigationRequested?.Invoke(link);
+        // File activation (Gate C, Report 9): a queued click that
+        // focused a file control records the picker INTENT here, on
+        // the owner thread, and returns - the owner never shows and
+        // never waits for the native picker. The shell marshals the
+        // intent to the UI thread (FilePickerRequested), shows the
+        // picker there, and posts the result back as host work
+        // (SetControlFileFromPicker). Raised before the processed
+        // event, like the link event above, so an observer waiting
+        // on that event sees the intent already recorded.
+        if (!prevented && context.FocusedControlId is { } pickerNodeId
+            && context.Controls.TryGetValue(pickerNodeId, out var pickerState)
+            && pickerState.Kind == ControlKind.File)
+        {
+            System.Threading.Interlocked.Increment(ref filePickerRequests);
+            BrowserDebugLog.Log("input", $"queued click recorded file-picker intent node={pickerNodeId} gen={context.Generation} thread={Environment.CurrentManagedThreadId}");
+            FilePickerRequested?.Invoke(pickerNodeId);
+        }
         QueuedInputProcessed?.Invoke();
         System.Threading.Interlocked.Increment(ref queuedInputsProcessed);
     }

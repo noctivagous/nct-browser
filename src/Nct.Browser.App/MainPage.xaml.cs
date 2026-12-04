@@ -173,13 +173,19 @@ public partial class MainPage : ContentPage
                 _ = NavigateToAsync(queuedUri);
             }
         });
+        // Gate C (Report 9): the file-picker follow-up IS marshalled
+        // now, through its own event - the owner records the intent
+        // and returns; the picker is shown here, on the UI thread;
+        // PickFileAsync posts the result back to the owner.
+        view.FilePickerRequested += nodeId => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            _ = PickFileAsync(nodeId);
+        });
         view.QueuedInputProcessed += () => MainThread.BeginInvokeOnMainThread(() =>
         {
             // The reduced focus follow-up: the synchronous tap
             // handler's decisions, taken from the settled state the
-            // owner produced. The file-picker follow-up is NOT
-            // marshalled in this prototype slice (recorded as an
-            // open item in the task list).
+            // owner produced.
             if (view.FocusedIsTextInput) ShowImeHostForFocused();
             else if (view.FocusedControlId is not null) { HideImeHost(); FocusCanvasForKeys(); }
             else HideImeHost();
@@ -805,7 +811,11 @@ public partial class MainPage : ContentPage
                 }
             }
             catch (Exception ex) { BrowserDebugLog.LogException("filepicker-read", ex); }
-            if (view.SetControlFile(nodeId, picked.FileName, bytes, MediaTypeFor(picked.FileName)))
+            // Gate C: in owner-input mode this posts the result to
+            // the document's owner (its input/change events run
+            // there); outside it, it is the direct SetControlFile
+            // call this always was.
+            if (view.SetControlFileFromPicker(nodeId, picked.FileName, bytes, MediaTypeFor(picked.FileName)))
                 Surface.InvalidateSurface();
         }
         catch (Exception ex)
