@@ -1,4 +1,4 @@
-using Nct.Browser.Core.JavaScript;
+﻿using Nct.Browser.Core.JavaScript;
 using Nct.Layout.Browser;
 using SkiaSharp;
 
@@ -291,7 +291,124 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// Report 5, WS1): created by the view when owner mode is on,
     /// once this context's engine exists; stopped at disposal so no
     /// retired-document work executes after the context dies.</summary>
-    internal JsExecutionOwner? ExecutionOwner { get; set; }
+    public JsExecutionOwner? ExecutionOwner { get; internal set; }
+
+    // ---- Owner lifecycle state machine (Report 8, WS2) ----
+    // The state lives HERE, per context, not in the view and not
+    // only in the owner: the defect this fixes was a settle that ran
+    // before the owner existed and was silently forgotten. The
+    // context remembers a settle from the moment it happens, in
+    // every state, so a late-created owner can replay it.
+    private readonly object ownerGate = new();
+    private int ownerState = (int)OwnerLifecycleState.Uncreated;
+    private bool ownerSettleRequested;
+
+    /// <summary>The context's owner lifecycle state.</summary>
+    public OwnerLifecycleState OwnerState
+    {
+        get { lock (ownerGate) return (OwnerLifecycleState)ownerState; }
+    }
+
+    /// <summary>True once the pipeline's settle ran for this context,
+    /// whether or not an owner existed at the time.</summary>
+    public bool OwnerSettleRequested
+    {
+        get { lock (ownerGate) return ownerSettleRequested; }
+    }
+
+    /// <summary>Claims the single creation slot: Uncreated (or a
+    /// Retired previous lifecycle) -&gt; Creating. Returns false when a
+    /// creation is already in flight or an owner is live, so
+    /// concurrent / repeated creation attempts never produce a
+    /// duplicate owner. A Retired -&gt; Creating transition clears the
+    /// settle flag: recreation is a fresh lifecycle, no state leaks
+    /// from the retired owner.</summary>
+    internal bool TryBeginOwnerCreation()
+    {
+        lock (ownerGate)
+        {
+            var cur = (OwnerLifecycleState)ownerState;
+            if (cur is not (OwnerLifecycleState.Uncreated or OwnerLifecycleState.PendingTransfer or OwnerLifecycleState.Retired)) return false;
+            if (cur == OwnerLifecycleState.Retired) ownerSettleRequested = false;
+            ownerState = (int)OwnerLifecycleState.Creating;
+            return true;
+        }
+    }
+
+    /// <summary>Creation failed before an owner existed: release the
+    /// slot so a later attempt may retry.</summary>
+    internal void AbandonOwnerCreation()
+    {
+        lock (ownerGate)
+        {
+            if ((OwnerLifecycleState)ownerState == OwnerLifecycleState.Creating)
+                ownerState = (int)(ownerSettleRequested ? OwnerLifecycleState.PendingTransfer : OwnerLifecycleState.Uncreated);
+        }
+    }
+
+    /// <summary>Records the pipeline's settle. NEVER reports the
+    /// settle complete for a context whose owner does not exist yet:
+    /// with no owner (or one still being created) it records
+    /// PendingTransfer instead. Idempotent: repeated settles in
+    /// Claimed / Retiring / Retired change nothing beyond the flag.
+    /// Returns true when an owner exists to receive the transfer.</summary>
+    internal bool RecordSettleOwnership()
+    {
+        lock (ownerGate)
+        {
+            ownerSettleRequested = true;
+            var cur = (OwnerLifecycleState)ownerState;
+            if (cur is OwnerLifecycleState.Uncreated or OwnerLifecycleState.Creating)
+                ownerState = (int)OwnerLifecycleState.PendingTransfer;
+            return ExecutionOwner is not null;
+        }
+    }
+
+    /// <summary>Called once a newly created owner has started.
+    /// Returns true when a settle is already on record, in which
+    /// case the caller MUST replay the transfer to the new owner
+    /// (the Report 7 late-creation gap).</summary>
+    internal bool OnOwnerCreated()
+    {
+        lock (ownerGate)
+        {
+            if (ownerSettleRequested)
+            {
+                if ((OwnerLifecycleState)ownerState != OwnerLifecycleState.Retired)
+                    ownerState = (int)OwnerLifecycleState.PendingTransfer;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>The owner thread claimed the engine: PendingTransfer
+    /// (or Creating) -&gt; Claimed. No-op in Retiring / Retired.</summary>
+    internal void OnOwnerClaimed()
+    {
+        lock (ownerGate)
+        {
+            var cur = (OwnerLifecycleState)ownerState;
+            if (cur is OwnerLifecycleState.PendingTransfer or OwnerLifecycleState.Creating)
+                ownerState = (int)OwnerLifecycleState.Claimed;
+        }
+    }
+
+    /// <summary>Disposal began: -&gt; Retiring (sticky towards Retired).</summary>
+    internal void BeginOwnerRetire()
+    {
+        lock (ownerGate)
+        {
+            if ((OwnerLifecycleState)ownerState != OwnerLifecycleState.Retired)
+                ownerState = (int)OwnerLifecycleState.Retiring;
+        }
+    }
+
+    /// <summary>The owner was disposed during teardown: -&gt; Retired.</summary>
+    internal void CompleteOwnerRetire()
+    {
+        lock (ownerGate) ownerState = (int)OwnerLifecycleState.Retired;
+    }
 
     // ---- Layout snapshot ----
 
@@ -404,6 +521,7 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     public void Dispose()
     {
+        BeginOwnerRetire();
         // Stop the execution owner first: it must not be mid-batch
         // against the engine while teardown proceeds, and after this
         // it accepts no further retired-document work (Report 5 WS1).
@@ -428,6 +546,7 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     {
         ExecutionOwner?.Dispose();
         ExecutionOwner = null;
+        CompleteOwnerRetire();
         JsEngine?.Dispose();
         JsEngine = null;
         CanvasStore.Dispose();

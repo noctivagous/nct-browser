@@ -1,6 +1,27 @@
-using Nct.Browser.Core.Debug;
+﻿using Nct.Browser.Core.Debug;
 
 namespace Nct.Browser.Core.JavaScript;
+
+/// <summary>The per-context document-execution owner lifecycle
+/// (scrolling programme, Report 8, WS2): an explicit, idempotent
+/// state machine owned by the PageContext. Uncreated: no engine or
+/// owner yet. Creating: creation claimed exactly once (concurrent
+/// creation attempts are no-ops). PendingTransfer: the pipeline's
+/// settle ran (or the owner was created) and the transfer is owed /
+/// replayed but the owner has not claimed yet. Claimed: the owner
+/// thread holds the engine claim and is the sole executor. Retiring:
+/// disposal began; no new work is accepted. Retired: the owner loop
+/// has exited and released the claim; a later creation starts a
+/// FRESH lifecycle from Creating with no state carried over.</summary>
+public enum OwnerLifecycleState
+{
+    Uncreated = 0,
+    Creating = 1,
+    PendingTransfer = 2,
+    Claimed = 3,
+    Retiring = 4,
+    Retired = 5,
+}
 
 /// <summary>
 /// The document-execution owner (scrolling programme, Report 5, WS1
@@ -41,6 +62,8 @@ public sealed class JsExecutionOwner : IDisposable
 {
     private readonly JavaScriptCoreEngine engine;
     private readonly Func<bool> isRetired;
+    private readonly Action? onClaimed;
+    private int lifecycleState = (int)OwnerLifecycleState.Creating;
     private readonly AutoResetEvent signal = new(false);
     private readonly System.Collections.Concurrent.ConcurrentQueue<Action> hostWork = new();
     private Thread? thread;
@@ -49,10 +72,28 @@ public sealed class JsExecutionOwner : IDisposable
     private long loopIterations;
     private long hostItemsRun;
 
-    public JsExecutionOwner(JavaScriptCoreEngine engine, Func<bool> isRetired)
+    public JsExecutionOwner(JavaScriptCoreEngine engine, Func<bool> isRetired, Action? onClaimed = null)
     {
         this.engine = engine ?? throw new ArgumentNullException(nameof(engine));
         this.isRetired = isRetired ?? throw new ArgumentNullException(nameof(isRetired));
+        this.onClaimed = onClaimed;
+    }
+
+    /// <summary>This owner's own lifecycle state (mirrors the owning
+    /// context's state machine; the Retired state is sticky).</summary>
+    public OwnerLifecycleState State => (OwnerLifecycleState)Volatile.Read(ref lifecycleState);
+
+    private void TransitionTo(OwnerLifecycleState next)
+    {
+        // Idempotent: repeated transitions to the same or a terminal
+        // state are no-ops, and nothing leaves Retired.
+        while (true)
+        {
+            var cur = Volatile.Read(ref lifecycleState);
+            if (cur == (int)OwnerLifecycleState.Retired) return;
+            if (cur == (int)next) return;
+            if (Interlocked.CompareExchange(ref lifecycleState, (int)next, cur) == cur) return;
+        }
     }
 
     /// <summary>Main-loop iterations so far. The idle-liveness
@@ -102,6 +143,8 @@ public sealed class JsExecutionOwner : IDisposable
     /// call the owner claims the engine and is its sole executor.</summary>
     public void TransferToSettled()
     {
+        if (State is OwnerLifecycleState.Retiring or OwnerLifecycleState.Retired) return;
+        TransitionTo(OwnerLifecycleState.PendingTransfer);
         transferred = true;
         Signal();
         BrowserDebugLog.Log("owner", "ownership transfer requested (navigation -> settled)");
@@ -130,6 +173,8 @@ public sealed class JsExecutionOwner : IDisposable
             BrowserDebugLog.Log("owner", "ownership claim failed (engine disposed or already claimed)");
             return;
         }
+        TransitionTo(OwnerLifecycleState.Claimed);
+        try { onClaimed?.Invoke(); } catch { /* a claim callback must never kill the owner loop */ }
         BrowserDebugLog.Log("owner", $"settled ownership claimed by thread {Environment.CurrentManagedThreadId}");
 
         // Phase 2: the settled loop. Host work (queued document
@@ -190,9 +235,15 @@ public sealed class JsExecutionOwner : IDisposable
     {
         if (stopped) return;
         stopped = true;
+        TransitionTo(OwnerLifecycleState.Retiring);
         try { signal.Set(); } catch (ObjectDisposedException) { }
         engine.WorkAddedHook = null;
         thread?.Join(TimeSpan.FromSeconds(2));
+        // Safe release: the thread is background, so a callback that
+        // outlives the join cannot block process exit; the state
+        // only reaches Retired once the loop has actually exited
+        // (otherwise it stays Retiring, honestly).
+        if (thread is null || !thread.IsAlive) TransitionTo(OwnerLifecycleState.Retired);
     }
 
     public void Dispose()

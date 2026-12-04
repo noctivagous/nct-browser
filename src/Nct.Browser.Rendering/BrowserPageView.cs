@@ -2904,10 +2904,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // engine, in its pre-transfer phase — navigation-time
         // processing still executes; the claim happens at
         // SettleOwnership, after the script stage completes.
-        if (OwnerPumpEnabled && context.ExecutionOwner is null && ReferenceEquals(current, context))
+        // (Report 8, WS2: the state machine replaces the old
+        // ReferenceEquals(current, context) + null-check guard. The
+        // context claims the single creation slot atomically, so
+        // navigation-time creation, late creation after the settle,
+        // recreation after disposal, and a navigation racing the
+        // creation all funnel through here with no duplicate owner
+        // and no synchronous wait: creation is a thread start, the
+        // claim itself happens on the owner thread.)
+        if (OwnerPumpEnabled && !context.IsDisposed && context.TryBeginOwnerCreation())
         {
-            context.ExecutionOwner = new JsExecutionOwner(context.JsEngine, () => context.IsDisposed);
-            context.ExecutionOwner.Start();
+            try
+            {
+                var newOwner = new JsExecutionOwner(context.JsEngine, () => context.IsDisposed, context.OnOwnerClaimed);
+                context.ExecutionOwner = newOwner;
+                newOwner.Start();
+                // Transfer replay: if this context's pipeline already
+                // settled before the owner existed, the recorded
+                // settle replays now and the owner will claim.
+                if (context.OnOwnerCreated())
+                {
+                    newOwner.TransferToSettled();
+                    BrowserDebugLog.Log("owner", $"ownership transfer replayed to late-created owner (gen={context.Generation})");
+                }
+            }
+            catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
         context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context);
         return context.JsEngine;
@@ -4754,7 +4775,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private void SettleOwnership(PageContext context)
     {
         if (!OwnerPumpEnabled) return;
-        context.ExecutionOwner?.TransferToSettled();
+        // Record FIRST, on the context, unconditionally: a settle
+        // for a context whose owner does not exist yet is NOT
+        // complete - it is PendingTransfer, and the transfer replays
+        // when the owner is created (Report 8, WS2). When an owner
+        // does exist the transfer is delivered as before (and the
+        // owner's own transition is idempotent).
+        var hadOwner = context.RecordSettleOwnership();
+        if (context.ExecutionOwner is { } owner) owner.TransferToSettled();
+        else if (!hadOwner)
+            BrowserDebugLog.Log("owner", $"settle recorded as PendingTransfer: no owner yet (gen={context.Generation})");
     }
 
     /// <summary>Control paint info captured during gated paints of the
