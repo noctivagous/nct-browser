@@ -65,6 +65,44 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// intrinsic sizes and bitmaps on the caller's thread.</summary>
     internal object ResourceGate { get; } = new();
 
+    /// <summary>The layout serializer (scrolling programme, Report 7,
+    /// WS1): the one lock that orders every layout operation against
+    /// this context. The engine gate serializes layout against SCRIPT
+    /// mutation of the document, but it is resolved from whichever
+    /// engine the view's current context happens to have - and in the
+    /// window between publication and engine creation there is no
+    /// engine and therefore no gate at all, which is how two layouts
+    /// of one page used to interleave and corrupt the control-state
+    /// dictionary below (the Report 6 lifecycle defect; the same
+    /// exception signature recurs in the debug log across months).
+    /// This gate belongs to the context itself: it exists from
+    /// construction, is never replaced, and every layout of this
+    /// context runs under it, whatever thread calls and whatever the
+    /// engine state. Where both are taken, the lock order is engine
+    /// gate outer, LayoutGate inner.</summary>
+    internal object LayoutGate { get; } = new();
+
+    private int activeLayouts;
+    private int maxConcurrentLayouts;
+
+    /// <summary>Layouts of this context executing right now (Report 7
+    /// WS1 diagnostics). The ownership invariant is that this never
+    /// exceeds 1; MaxConcurrentLayouts is the high-water mark the
+    /// regression asserts on - the mechanism made observable, not
+    /// merely the absence of an exception.</summary>
+    public int ActiveLayouts => System.Threading.Volatile.Read(ref activeLayouts);
+    public int MaxConcurrentLayouts => System.Threading.Volatile.Read(ref maxConcurrentLayouts);
+
+    internal void NoteLayoutEntered()
+    {
+        var now = System.Threading.Interlocked.Increment(ref activeLayouts);
+        int observed;
+        while (now > (observed = System.Threading.Volatile.Read(ref maxConcurrentLayouts)))
+            System.Threading.Interlocked.CompareExchange(ref maxConcurrentLayouts, now, observed);
+    }
+
+    internal void NoteLayoutExited() => System.Threading.Interlocked.Decrement(ref activeLayouts);
+
     /// <summary>The URI the navigation was started for.</summary>
     public Uri? RequestedUri { get; }
 
@@ -273,17 +311,34 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     // script holds the engine gate. The revision counters above remain
     // the pending-invalidation record: the next gated paint relayouts
     // if anything moved while the gate was held.
-    internal LayoutResult? CommittedLayout { get; set; }
-    internal IReadOnlyDictionary<string, ComputedStyle>? CommittedStyles { get; set; }
-    internal IReadOnlyDictionary<string, SKMatrix>? CommittedTransforms { get; set; }
-    internal SKColor CommittedBackground { get; set; }
-    internal IReadOnlyDictionary<string, Nct.Layout.Rect>? CommittedLegendGaps { get; set; }
+    /// <summary>The committed rendering state as ONE immutable bundle
+    /// (scrolling programme, Report 7, WS1): the layout, the styles
+    /// and every derivation a gate-free snapshot paint reads (the
+    /// composed transform map, the page background, the fieldset
+    /// legend gaps, and the band index over the committed layout -
+    /// Report 5, WS2: built in the same capture, belonging to the
+    /// committed generation, replaced with it). Before Report 7 these
+    /// were six separate fields assigned one by one during the layout
+    /// operation, so a gate-free paint could observe a torn mixture
+    /// (a new layout read with the previous layout's transforms) and
+    /// a layout that failed mid-capture left a partially published
+    /// state behind. The bundle is constructed whole at the layout's
+    /// single publication point and swapped in with one reference
+    /// assignment; a reader takes the bundle reference once and reads
+    /// a consistent generation from it.</summary>
+    public sealed record CommittedState(
+        LayoutResult Layout,
+        IReadOnlyDictionary<string, ComputedStyle> Styles,
+        IReadOnlyDictionary<string, SKMatrix>? Transforms,
+        SKColor Background,
+        IReadOnlyDictionary<string, Nct.Layout.Rect>? LegendGaps,
+        FragmentBandIndex? FragmentIndex);
 
-    /// <summary>The band index over the committed layout (scrolling
-    /// programme Report 5, WS2): built in the same capture as the
-    /// other committed derivations, belongs to the committed
-    /// generation, and is replaced with it.</summary>
-    internal FragmentBandIndex? CommittedFragmentIndex { get; set; }
+    private volatile CommittedState? committed;
+
+    /// <summary>The latest committed rendering state, or null before
+    /// the first successful layout publishes one.</summary>
+    public CommittedState? Committed { get => committed; internal set => committed = value; }
 
     // ---- Gate-free paint leases ----
     // A snapshot paint holds no engine gate, so Publish() can dispose
