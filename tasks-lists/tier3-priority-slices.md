@@ -232,3 +232,109 @@ HitTestLink with overlap guards, filtered link still resolving;
 alpha and luminance gradient masks). Full gate after the slice:
 Browser Checks 1,622 ok / 0 failed (exit 0). No engine changes
 in this slice.
+
+
+## Integration onto main (2026-12-04, YouTube parity programme step 2)
+
+Reconciled in the dedicated worktree C:\dev\nct-tier3-merge
+(branch t3/reconcile); the user's main checkout and the Tier-3
+side chat's checkouts were not touched.
+
+FROZEN BASES. Browser main 6dcb8e0; integration/next 1e6ab6b;
+merge-base dddda87 (next 33 ahead / 8 behind at freeze time -
+the branch had absorbed an earlier main merge). Engine
+pointers: main 70b61f4, next 028a8b1. Engine history is linear
+(613c361 -> 32180c6 slice-A colour -> 028a8b1 slice-B shadow ->
+337ad84 ScrollableOverflow -> 70b61f4 layout ownership), and
+next's pointer is a strict ancestor of main's, so the merge
+takes main's engine pointer with no engine merge, no duplicated
+colour work and no lost overflow work. (Worktree note: a fresh
+submodule clone resolves through the user checkout's module
+store, whose origin is a local path and which lacks 70b61f4;
+the object was fetched from a sibling worktree. A fresh clone
+of the browser repo from GitHub resolves it normally - Gate D
+verified that path.)
+
+CENSUS (fresh runs at the frozen bases). Main at production
+defaults: 1,582 ok / 0 failed. Next: 1,622 ok / 0 failed, its
+Tier-3 sections 107:85, 108:12, 109:40, 110:26, 111:40,
+112:29. Every shared section identical on both sides; the
+unnumbered delta (783 vs 778) is fully explained by main's
+regime-aware section 7 replacing next's five lines. Expected
+integrated census constructed per-section: 1,814, with the
+Tier-3 groups renumbered 116-121 at exactly their branch
+counts.
+
+MERGE. git merge of main into the Tier-3 line: five conflict
+hunks only (Program.cs 1, BrowserPageView.cs 2,
+FragmentPainter.cs 1, PageContext.cs 1); DomBindings and the
+JS engine auto-merged. Merge commit bf8862a. Resolutions kept
+main's committed-generation architecture authoritative:
+PageContext concatenated (Tier-3 Fonts/Animations and the
+animation revision fields alongside the LayoutGate/owner state
+machine); the two mid-computation context.Styles writes in
+BrowserPageView were dropped (locals compute, the publication
+block assigns); Checks renumbered 107-112 -> 116-121 for the
+Tier-3 groups only, every assertion preserved.
+
+SLICE E RESOLUTION - IMPLEMENTED, not defect-recorded. The
+branch's known divergence (slice E record above: "snapshot
+paints skip effects") is closed by generation-binding the
+plan: CommittedState gains an Effects field carrying the
+CssVisualEffects.Plan built at publication from the committed
+styles/layout/transforms, and the snapshot paint path reads
+the plan from the bundle under the same ReferenceEquals
+discipline as the band index. The plan is pure derived data
+(per-fragment skip flags, effect chains, in-filter flags), so
+it generation-binds without holding live document references;
+the live-build fallback remains for non-committed paints
+(RenderPng, picture recording, child frames). The effect type
+cluster was widened internal -> public, following the
+FragmentBandIndex precedent for committed-state data. The
+fragment painter walks fragment indices when the band index
+supplies a candidate subset, keeping the plan's per-fragment
+arrays aligned under the index.
+
+STAGE VERDICTS (integrated tree, production defaults).
+Animations section 116: 85/85 - sampling, transitions and the
+WAAPI surface run under the claimed execution owner; the
+animation revision gates committed republication exactly as
+on the branch, and paint-only samples do not force layout.
+Slice A colour section 117: 12/12, plus engine ParityChecks
+exit 0 (the engine colour work was already on engine main).
+Slice B section 118: 40/40 (lifecycle, scoped cascade, shadow
+layout and hit testing on the committed architecture).
+Slice C section 119: 26/26. Slice D section 120: 40/40.
+Slice E section 121: 33/33, including four reconciliation-
+added equivalence checks (commit c7e764c): one generated
+effect-bearing page (1,002 fragments - the band index engages;
+filter, clip-path, gradient-mask and content-visibility rows
+inside the compared region) rendered by the gated paint, the
+gate-free snapshot paint and the band-index paint - full-
+bitmap equality snapshot vs gated, region equality for the
+indexed paints, and for snapshot+index composed.
+
+FULL GATES. Checks at production defaults: 1,818 ok / 0
+failed - the constructed census 1,814 plus the four added
+section-121 checks; every main section at its frozen count,
+isolation guard 6/6. Checks with all three scrolling opt-outs
+(NCT_OWNER_PUMP=0, NCT_SNAPSHOT_PAINT=0, NCT_OWNER_INPUT=0):
+1,816 ok / 0 failed; the only per-section delta against the
+production run is section 7 (12 vs 10, the regime branch), so
+every Tier-3 section is regime-insensitive. ParityChecks exit
+0. The step-1 layout-compare tooling re-run on the integrated
+App build (conformance-flex.html at 1024x768): exit 0, 45
+compared, 0 beyond tolerance, 0 disjoint, 0 only-in-either -
+the measurement path survived integration unchanged.
+
+FLAKES OBSERVED (recorded, not hidden). Two pre-existing
+main-side Checks assertions of the instantaneous-readback
+class failed intermittently under load in the owner regime:
+section 21's AbortSignal.timeout(0) (first frozen main census
+run; passed on re-run) and the preflight event-loop microtask
+check (one run). The neighbouring checks had already been
+converted to bounded waits during Gate D; the event-loop
+check received the same Checks-only conversion in c7e764c
+(order contract asserted throughout the wait). Section 21's
+assertion is recorded here as an observed flake of the same
+class, not converted in this landing.

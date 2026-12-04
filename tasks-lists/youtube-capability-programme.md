@@ -34,8 +34,20 @@ inventory is deliberately wider than the work queue.
    computed styles, CDP frame/target info for browsing-context
    identity, JS capture for client rects/landmarks, NCT internal
    capture for fragments/committed generation).
-3. Tier 3 reconciliation vs main (integration/next → main).
+3. Tier 3 reconciliation vs main (integration/next -> main).
+   DONE 2026-12-04: merge bf8862a + fixes c7e764c landed on
+   main; full record in tier3-priority-slices.md (integration
+   section). Checks 1,818/0 production defaults, 1,816/0
+   all-opt-out; ParityChecks 0.
 4. Animation / visual-effects / committed-state integration.
+   DONE 2026-12-04 with item 3: visual-effect plans are
+   generation-bound data in the committed bundle (revision
+   domains as per the phase-4 guidance below); snapshot,
+   indexed and ordinary painters pixel-equivalent on effect
+   fixtures (Checks section 121). requestAnimationFrame as a
+   script-visible frame loop remains absent (see Execution
+   inventory) - the animation integration landed is the
+   CSS/WAAPI sampling + committed-state side.
 5. First instrumented YouTube attempt.
 6. Capability ledger from observed evidence (this file, seeded
    as a planning inventory in phase 1, becomes evidence-driven).
@@ -78,8 +90,8 @@ an empty cell means not yet observed, not "works".
 | Capability | Observed use | Existing implementation | First causal failure | Dependencies | Architecture | Standards reference | WPT coverage | Application verification | Remaining limitations |
 |---|---|---|---|---|---|---|---|---|---|
 | HTML parsing (Lexbor) + DOM store | every page | present | | — | Lexbor import into the document store | HTML Standard (parsing) | Tier 1/2 baselines | Checks + comparison suite | quirks modes not represented (observed in headless diagnostics) |
-| Custom elements (define, upgrade, reactions) | YouTube's ytd-* elements are custom elements | partial (Tier 3 slice B: shadow roots + scoped cascade in the engine) | | DOM store, execution | engine document store + JS bindings | Custom Elements | Tier 3 slice B files | Checks §109-family | slots NOT built; observed 2026-12-04: NCT reaches YouTube's skeleton state only |
-| Shadow DOM (open/closed, encapsulation) | all YouTube app content lives in shadow trees | partial | hosts receive no shadow-driven size (audit fixture: closed-shadow host unboxed; open host 30px short) | custom elements, cascade scoping | shadow roots are detached store nodes, never light-tree children | DOM Standard (shadow trees) | Tier 3 slice B | audit fixture shadow.html | shadow content not laid out; slot assignment absent |
+| Custom elements (define, upgrade, reactions) | YouTube's ytd-* elements are custom elements | present on main (Tier 3 slice B, integrated 2026-12-04) | | DOM store, execution | engine document store + JS bindings | Custom Elements | Tier 3 slice B files | Checks §118 (renumbered at integration) | slots NOT built; observed 2026-12-04: NCT reaches YouTube's skeleton state only |
+| Shadow DOM (open/closed, encapsulation) | all YouTube app content lives in shadow trees | present on main (integrated 2026-12-04: shadow roots, scoped cascade, shadow layout + hit testing, Checks §118) | hosts receive no shadow-driven size (audit fixture: closed-shadow host unboxed; open host 30px short) | custom elements, cascade scoping | shadow roots are detached store nodes, never light-tree children | DOM Standard (shadow trees) | Tier 3 slice B | audit fixture shadow.html + Checks §118 | slot assignment absent (slots NOT built in slice B); audit-fixture host sizing to re-measure in phase 5 |
 | Templates, declarative content | app frameworks | unverified | | parsing | — | HTML Standard | — | — | |
 
 ### Styling
@@ -157,7 +169,7 @@ an empty cell means not yet observed, not "works".
 |---|---|---|---|---|---|---|---|---|---|
 | SVG (inline + external) | icons everywhere | partial (SVG painting present; child elements not boxed) | Chrome boxes svg>g/path/use children; NCT boxes the svg root only (observed on example.com) | document construction, layout | SvgRoots collection + painter | SVG 2 | Tier 3 | example.com compare | child-element boxing absent — a parity-visible gap |
 | Canvas 2D | player/UI effects | unverified | | graphics | — | HTML Canvas | Tier 3 scope | — | breadth programme exists (scoped) |
-| Compositing/paint | every page | present (Skia) | | layout committed state | snapshot paint + committed bundle | CSS Painting | — | Checks §§102–106 | paint-only animation sampling must not force layout (phase 4 guidance) |
+| Compositing/paint | every page | present (Skia) | | layout committed state | snapshot paint + committed bundle; visual-effect plans generation-bound in the bundle since the 2026-12-04 integration | CSS Painting | — | Checks §§102–106, §121 | paint-only animation sampling does not force layout (publication-time plan; animation revision discipline preserved at integration) |
 
 ### Accessibility
 
