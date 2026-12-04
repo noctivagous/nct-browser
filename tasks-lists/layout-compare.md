@@ -763,3 +763,37 @@ tasks-lists/youtube-capability-programme.md, tranche 4.
   it is the JSC embedding's immutable global prototype
   plus wrapper non-inheritance, recorded with its
   anatomy and size judgement in the capability ledger.
+
+## Phase 8 - reintegration tranche re-attempts (2026-12-04) - Option E realm
+
+Re-runs of the homepage and watch attempts on the
+reintegration tree (browser 5f0d4cf + the tranche's
+uncommitted changes; Release app exe SHA-256
+32CCE03C...22D, Core EDF82888...17A; JavaScriptCore.dll
+EB2ABB0F...DB52 - the certified Option E build; UA pinned
+on both engines, 1280x800, DSF 1, --settle stable). Run
+outputs: C:\dev\yt-attempts\home-s9\, home-s9-dom\,
+watch-s9\. Full record:
+tasks-lists/youtube-capability-programme.md, reintegration
+stage 9.
+
+- Homepage: verdict INCOMPARABLE (exit 2); NCT 205 boxed,
+  Chrome 200 boxed, matched 1, only-in-NCT 204 /
+  only-in-Chrome 199 - correspondence identical to
+  tranche 4 (skeleton vs constructed app). Script throws
+  1 -> 0: the tranche-4 Gb death
+  (window.__shady_native_addEventListener is not a
+  function) is gone; script 7's synchronous installer
+  pass completed. DOM census: 418 elements, ytd-app +
+  ytd-masthead only, ytd-app attributeless, no shadow
+  roots - construction still does not begin; the block
+  is now silent (no descriptor group names itself).
+  Leading candidate: slot distribution (unimplemented;
+  assignedNodes honestly empty) - a candidate, not an
+  established cause.
+- Watch (aqz-KE-bpKQ): verdict INCOMPARABLE; NCT 85
+  boxed, Chrome 3261, matched 6 (4 ambiguous),
+  only-in-NCT 74 / only-in-Chrome 3250. Script 7 clean;
+  the player bundle's stack-only throw at base.js
+  5670:42 persists (same species as tranche 4;
+  attribution not obtainable from the served copy).

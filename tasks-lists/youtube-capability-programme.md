@@ -2793,3 +2793,963 @@ must keep correct under it:
   assignment is per-BrowserDocument by construction, so frames
   inherit the design unchanged once child documents exist as
   real documents - no slot-specific frame work is created here.
+
+---
+
+## NATIVE CONSTRUCTION INVESTIGATION — advisor Q1–Q4 (evidence only, 2026-12-04)
+
+Evidence and diagnosis only: no production code changed, no JSC
+rebuild. Trees: the A1/A2 worktree `C:\dev\nct-yt1` (browser
+5f0d4cf + the uncommitted A1/A2 implementation in
+JavaScriptCoreEngine.cs + DomBindings.cs) and the pristine control
+`C:\dev\nct-a12-base` (same HEAD, no A1/A2 changes). Every native
+run below used the sanctioned JavaScriptCore.dll, SHA-256
+55FE02DF8BF69782B795FD80C23B105859025FCEBD650D9FD31B76A57584CF41,
+hash-verified in each harness output directory. Investigation
+harnesses (scratch, outside the worktree): `C:\dev\mt-probe`
+(raw C API), `C:\dev\mt-repro` (engine + bindings),
+`C:\dev\viewrepro` (BrowserPageView), plus the A1/A2 session's own
+`C:\dev\a12-checks-dbg` (an instrumented copy of this suite) and
+`C:\dev\a12-repro2`.
+
+### 1. Q1 — Option E feasibility (resetPrototype on a JSAPIGlobalObject)
+
+**Pin verified.** `C:\dev\jsc-build\webkit` HEAD is e037ae1146
+(= e037ae114683216e720af2f82f08b27a4bd2e516); its only working-tree
+modification is `Source/JavaScriptCore/API/JSAPIGlobalObject.cpp`
+— the existing NCT shim (module fetch/resolve bridges,
+uncaught-exception bridge, promise-rejection tracker, native
+microtask enqueue).
+
+**The two construction paths at this pin are different cell types,
+not one type with two prototypes.**
+`JSGlobalContextCreateInGroup` (API/JSContextRef.cpp:138-163):
+
+- NULL class (JSContextRef.cpp:146-152): creates a
+  **JSAPIGlobalObject** — `final` class deriving directly from
+  JSGlobalObject (API/JSAPIGlobalObject.h:40). Its constructor
+  (API/JSAPIGlobalObject.cpp:498-499) passes its own
+  GlobalObjectMethodTable (JSAPIGlobalObject.cpp:306-339), which
+  carries every NCT hook: moduleLoaderImportModule / Resolve /
+  Fetch / CreateImportMetaProperties (Fetch at :316),
+  nctPromiseRejectionTracker (:319), and
+  JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop (:320,
+  the Workstream A host forward).
+- Non-NULL class (JSContextRef.cpp:154-158): creates a
+  **JSCallbackObject<JSGlobalObject>** (s_info
+  "CallbackGlobalObject", API/JSCallbackObject.cpp:47;
+  StructureFlags at API/JSCallbackObject.h:140 include
+  OverridesGetOwnPropertySlot, OverridesPut,
+  ProhibitsPropertyCaching, GetOwnPropertySlotMayBeWrongAboutDontEnum).
+  Its constructor (API/JSCallbackObjectFunctions.h:72-76) invokes
+  JSGlobalObject(VM&, Structure*) with no method table, so the
+  global runs with `baseGlobalObjectMethodTable()`
+  (runtime/JSGlobalObject.cpp:670-693, selected at
+  JSGlobalObject.cpp:877-897) — in which **all module-loader slots
+  are nullptr** and promiseRejectionTracker /
+  reportUncaughtExceptionAtEventLoop are the base implementations.
+
+**The A1/A2 hidden cost, stated plainly:** the current A1/A2
+construction (custom class "NctGlobalObject",
+JavaScriptCoreEngine.cs) therefore does not merely change the
+global's prototype. It silently replaces the global object's
+dynamic type and drops the entire NCT method table — no module
+loader at all, no rejection-tracker forward, no uncaught-exception
+forward. (The free-function NCT exports in JSAPIGlobalObject.cpp —
+NCTJSCEnqueueMicrotask, NCTJSCSetUnhandledRejectionCallback,
+NCTJSCPromiseIsHandled — operate via toJS() on any JSGlobalObject
+and are unaffected.) Any A1/A2 gate result obtained with the
+custom-class construction was obtained with those hooks absent.
+
+**resetPrototype exists and is the in-tree construction-time
+mechanism.** Declared public at runtime/JSGlobalObject.h:1235;
+defined at runtime/JSGlobalObject.cpp:2859-2867:
+
+- early-out if the prototype is unchanged;
+- `setPrototypeDirect(vm, prototype)` (ordinary structure
+  transition);
+- `fixupPrototypeChainWithObjectPrototype(vm)`
+  (JSGlobalObject.cpp:2849-2857): walks `lastInPrototypeChain`
+  (JSGlobalObject.cpp:2441-2447) and re-points the chain's last
+  object at the realm's own `m_objectPrototype`;
+- `setGlobalThis` with a **new JSGlobalProxy** whose structure
+  carries the new prototype.
+
+Call sites in the whole pinned tree (census, not sample):
+API/JSContextRef.cpp:158 (the custom-class branch above — after
+create()/finishCreation, under the JSLockHolder at
+JSContextRef.cpp:144, before JSGlobalContextRetain/return) and
+API/glib/JSCWrapperMap.cpp:108/110/112
+(`WrapperMap::createContextWithJSWrapper`, applying it to a
+JSCallbackObject<JSAPIWrapperGlobalObject> — an API-family global —
+during context construction, before retain). The GLib API is not
+compiled into NCT's JSCOnly build; it is cited as source precedent
+that resetPrototype is the sanctioned way API front-ends set a
+global's prototype at construction, including on JSAPIGlobalObject
+family objects.
+
+Invariants the operation assumes, from the definition and its
+callers: (i) it operates on the global object itself — the
+script-side immutability NCT measured in tranche 4
+(Object.setPrototypeOf(window) throwing) is JSGlobalProxy
+behaviour and does not bind this internal operation; (ii) it
+**replaces m_globalThis with a fresh proxy**, so it must run
+before the context is handed out and before any script exposure —
+both in-tree callers do exactly this; (iii) the supplied chain's
+tail is forcibly re-pointed to the realm's Object.prototype, so
+the chain must be finite and object-valued to its tail (a chain
+already ending at that Object.prototype is a no-op at the tail);
+(iv) it is called with the API lock held, on the constructing
+thread.
+
+**E shape (not built; this investigation changes no code).** A new
+extern "C" entry point inside API/JSAPIGlobalObject.cpp — the
+existing shim file, which already includes APICast.h, JSLock.h,
+StructureCreateInlines.h and hosts all NCT exports — that:
+
+1. takes the group, holds JSLockHolder;
+2. replicates JSContextRef.cpp:147 exactly:
+   `JSAPIGlobalObject::create(vm, JSAPIGlobalObject::createStructure(vm, jsNull()))`
+   — the global **remains a JSAPIGlobalObject**, method table and
+   all NCT hooks intact;
+3. builds the realm-local chain in-VM: a Window prototype object
+   whose prototype is an EventTarget prototype object — plain
+   objects on the realm's structures, or the prototype of a
+   host-supplied JSClassRef obtained via
+   `jsClass->prototype(globalObject)`, the same call
+   JSContextRef.cpp:155 uses for the global class;
+4. calls `globalObject->resetPrototype(vm, windowPrototype)` —
+   the fixup appends the realm's Object.prototype at the tail,
+   yielding Window.prototype -> EventTarget.prototype ->
+   Object.prototype;
+5. hands the two prototype objects back to the host (out-params)
+   for population by the bindings, retains, and returns the
+   context.
+
+Diff isolation: one file, additive; JSContextRef.cpp untouched;
+the production NULL-class path is preserved bit-for-bit for any
+caller that does not opt into the new entry point.
+
+**Named constraints.** (a) The chain objects must be created after
+the global exists — they need its VM/structures, and a class
+prototype needs the globalObject itself — so chain construction
+belongs inside the entry point or in values it creates and hands
+back; the host cannot pre-build them in another realm. (b)
+resetPrototype must run before JSGlobalContextRetain hand-out and
+before any evaluation; nothing may cache the pre-reset globalThis
+proxy. (c) Per-realm: each realm gets its own chain objects; no
+cross-realm sharing. (d) Obstacle check on JSAPIGlobalObject
+itself: none found — it has no prototype-sensitive overrides, and
+its createStructure prototype argument (jsNull,
+JSAPIGlobalObject.cpp:510-518) is the same starting state the
+custom-class branch is in when resetPrototype is called on it at
+JSContextRef.cpp:158.
+
+**B fallback, scoped against the same source** (stay with the
+JSCallbackObject global; restore the hooks by sharing them).
+Concretely it touches: runtime/JSGlobalObject.h (new per-global
+applicability state), runtime/JSGlobalObject.cpp
+(baseGlobalObjectMethodTable at :670-693 gains shared forwarders
+where today the module slots are nullptr, plus the shared hook
+bodies), API/JSAPIGlobalObject.cpp (hook bodies move or become
+conditional), and API/JSContextRef.cpp (set the applicability flag
+on both construction branches — a JSCallbackObject<JSGlobalObject>
+is not a JSAPIGlobalObject, so a dynamic-type test cannot serve).
+The advisor's named risk is concrete in the source: the NCT
+callbacks are **process-global statics**
+(JSAPIGlobalObject.cpp:68, :88, :106, :130), so a base-table hook
+that consults them makes **every JSGlobalObject in the process**
+route module fetches to NCT's host callback — the base table's
+nullptr module slots are deliberate (a plain global has no
+loader). B is a materially larger, less isolated diff than E, and
+it still leaves the global a JSCallbackObject with callback-path
+property semantics.
+
+**Q1 verdict: E FEASIBLE, with the constraints above. B is not
+needed if E is taken.**
+
+### 2. Q2/Q3 — the microtask-ordering attribution
+
+The disputed observation is the Checks assertion
+`__o.join(',') == "q,p"` — "queueMicrotask orders with promise
+continuations" (Checks Program.cs:354; the Check helper at
+Program.cs:24-28 throws on failure). Script: `queueMicrotask(() =>
+__o.push('q')); Promise.resolve().then(() => __o.push('p'))`, read
+back by a separate Evaluate after RunScriptsAsync. q rides the
+shim's NCTJSCEnqueueMicrotask -> NCTMicrotaskDispatcher -> the VM
+microtask queue (API/JSAPIGlobalObject.cpp, NCTMicrotaskDispatcher
++ NCTJSCEnqueueMicrotask); p is an ordinary promise reaction on
+the same queue.
+
+**2.1 Construction alone: does NOT reproduce (mt-probe).**
+Standalone raw-C-API harness, sanctioned DLL, no NCT bindings,
+comparing JSGlobalContextCreateInGroup with a NULL class (path N,
+JSAPIGlobalObject) vs an A1-shaped custom class (path C,
+JSCallbackObject<JSGlobalObject>; name-only class definition
+mirroring A1's CreateGlobalObjectClass). Exact ordered trace,
+q-first scenario (identical on both paths, 3/3 repetitions):
+
+```
+host: context created
+js: enter outer script
+host __enqueueNative: NCTJSCEnqueueMicrotask -> True
+js: enqueued q
+js: enqueued p
+js: leave outer script
+js: execute q
+host __enqueueNative: NCTJSCEnqueueMicrotask -> True
+js: execute p
+host __enqueueNative: NCTJSCEnqueueMicrotask -> True
+js: execute q2 (nested native, enqueued by q)
+js: execute p-from-q (promise, enqueued by q)
+js: execute p2 (nested promise, enqueued by p)
+js: execute q-from-p (native, enqueued by p)
+host: outer evaluate returned
+js: second evaluate (ping)
+host: second evaluate returned
+host: context released
+```
+
+The checkpoint runs inside JSEvaluateScript before it returns and
+drains the single VM queue in strict FIFO order, nested jobs
+interleaved by enqueue order. The p-first scenario inverts
+cleanly (p, q, p2, q-from-p, q2, p-from-q) on both paths. The
+Checks-shaped scenario reads back [q,p] on both paths. **The two
+paths' traces are byte-identical in every scenario.** Source
+reason: the microtask queue is a VM property, not a
+global-object-type property — both global kinds take
+`m_microtaskQueue(vm.defaultMicrotaskQueue())` from the same
+JSGlobalObject constructor (runtime/JSGlobalObject.cpp:880), and
+queueMicrotaskSlow (JSGlobalObject.cpp:3698+) enqueues onto it
+identically.
+
+**2.2 Engine + bindings, no view/owner: does NOT reproduce
+(mt-repro).** The Checks script verbatim through the real
+JavaScriptCoreEngine + BindDocument on an empty document, 8 cycles
+per tree: [q,p] x8 on the A1/A2 tree AND [q,p] x8 on the pristine
+base tree.
+
+**2.3 View + owner, isolated §7 shape: does NOT reproduce
+(viewrepro).** BrowserPageView + LoadBytesAsync (real HTML script)
++ RunScriptsAsync + immediate Evaluate readback, fresh view per
+cycle and reused-view multi-navigation variants, both trees, owner
+pump on and off: [q,p] in all 42 cycles; owner state at readback
+was Claimed in the defaults cells.
+
+**2.4 In situ (full suite): DOES reproduce — and the defect is
+loss, not order.** The A1/A2 session's instrumented suite copy
+(C:\dev\a12-checks-dbg; its only difference from the worktree
+Checks is seven diagnostic lines inserted before the check)
+captures the actual value before the check's own Evaluate:
+
+- Owner pump OFF (dbg): `DBG __o = [p]` — the promise callback
+  ran; the queueMicrotask callback **never ran**: not after the
+  script, not after an extra Evaluate, not after PumpScriptTasks
+  (returned 0), and a **fresh** queueMicrotask('q2') enqueued via
+  Evaluate afterwards also never ran (`__o after fresh qmt = [p]`,
+  `__o after pump = [p]`). Task errors and diagnostics empty;
+  typeof queueMicrotask = function. The clean (uninstrumented)
+  suite on the same tree and regime dies at the same check
+  (stderr captured: CHECK FAILED at Program.cs:354).
+- Owner pump ON / production defaults (dbg): `DBG __o = [q,p]`,
+  fresh qmt extends it to [q,p,q2] — correct. (The dbg copy's own
+  death at the check in this regime is an artefact of its
+  instrumentation: the diagnostic q2 push makes __o "q,p,q2"
+  before the check reads it. Any defaults-regime "failure"
+  reported from the instrumented copy after that instrumentation
+  was added — the 13:59:03 and 14:00:32 deaths — is stale by
+  construction.) The clean suite at defaults on the A1/A2 tree
+  passes the check (see §3.4).
+
+**2.5 Mechanism classification** (against the advisor's candidate
+classes):
+
+- Queue-routing discrepancy at the JSC level: **refuted** — one
+  VM default queue for both constructions (§2.1 + source).
+- Shared-queue drain semantics: **refuted** — identical checkpoint
+  position and FIFO behaviour on both paths (§2.1).
+- Construction change alone: **refuted** — §2.1-2.3.
+- Owner-scheduling interaction: **not supported in its original
+  direction** — the in-situ failure occurs with the owner pump
+  OFF; at defaults (owner on) the check passes on this tree.
+- Stale observation: **partially sustained** — the
+  defaults-regime dbg deaths were instrumentation artefacts
+  (§2.4); the owner-off failure is real and current, so the
+  observation is not wholly stale.
+- Managed binding boundary: **the mechanism is narrowed to here.**
+  In the full-suite §7 flow (FakeParser synthetic documents,
+  multi-navigation view, owner-off regime) on the A1/A2 tree,
+  native-enqueued callbacks for the live realm are **silently
+  discarded** — the dispatcher's design discards exactly this way
+  when the per-context alive state is down (NCTMicrotaskDispatcher
+  run()/isRunnable() consult the state flipped by
+  NCTJSCInvalidateMicrotaskContext, which DomBindings.Dispose
+  calls on the engine's context — DomBindings-yt1.cs:14723; and
+  JavaScriptCoreEngine.BindDocument disposes the previous bindings
+  on every rebind of the engine's single context). Two
+  sub-candidates remain at this seam, discriminated by one
+  observation the fixer can make with a trace (this investigation
+  changes no production code to make it): (a) an invalidation
+  issued for a superseded bindings generation lands on the live
+  realm's state (pointer-keyed state map + deferred disposal
+  ordering), or (b) the enqueue targets a superseded context while
+  the executing realm is a different one. What is established is
+  the boundary and the failure mode (loss, not mis-ordering); the
+  A1/A2 attribution to "the construction change" as a JSC property
+  is **not** sustained.
+
+### 3. Q4 — the silent deaths (0xE0434352)
+
+**3.1 The suite's failure mode is a throw, by design.** The Checks
+helper (Program.cs:24-28) throws
+`System.Exception("CHECK FAILED: " + name)` on any failed check,
+unhandled. The CLR terminates the process; KERNELBASE raises
+0xE0434352 (signed exit -532462766); Windows logs Application
+Error 1000 + a .NET Runtime 1026 naming the check + a WER report
++ a dump. Such a death is "silent" only when the runner does not
+capture stdout/stderr — at OS level it is fully attributed. This
+is the suite's ordinary red-run signature across all programmes
+(28 .NET Runtime 1026 / 30 Application Error 1000 events for
+Nct.Browser.Checks.exe on 2026-12-04, spanning every tranche's
+development runs).
+
+**3.2 Census of the A1/A2 window (2026-12-04 13:32-14:00).** Nine
+Checks dumps in %LOCALAPPDATA%\CrashDumps (13:32:38, 13:40:45,
+13:43:55, 13:44:37, 13:51:31, 13:53:52, 13:57:42, 13:59:05,
+14:00:33). Corrections to the brief's premises: there is **no**
+per-exe WER LocalDumps registry key and `C:\dev\a12-dumps` is
+empty — the dumps went to the default CrashDumps location. Two
+death signatures appear:
+
+- **Signature A (CLR20r3, WER type 5, with 1026):** the harness
+  Check throw of §3.1. Attested queueMicrotask deaths: 13:43:53
+  and 13:44:35 (worktree Checks), 13:51:28 / 13:59:03 / 14:00:32
+  (instrumented copy), 13:57:40 (worktree Checks) — the 13:59 and
+  14:00 dbg deaths carry the §2.4 instrumentation caveat (regime
+  not recorded for them; the value evidence in §2.4 was gathered
+  fresh in this investigation under both regimes).
+- **Signature B (APPCRASH, WER type 4, NO 1026, fault bucket
+  1293748111845635676):** same exception code, same faulting
+  module (KERNELBASE.dll) and offset (0xc569a), but **no managed
+  unhandled-exception report at all**. Attested 13:32:36 and
+  13:40:43 (worktree Checks; their specific failing point is not
+  attested — no 1026 exists for them), and reproduced fresh in
+  §3.4.
+
+**3.3 Standalone §9 repro does not die.** `C:\dev\a12-repro2`
+(40 engine bind/dispose churn cycles with EventTarget use, then
+the §9-shaped view load/run-scripts/relayout/controls flow) runs
+clean on the current A1/A2 tree (controls=2, exit 0).
+
+**3.4 Four-cell reproduction (this investigation, exact hashes).**
+Checks apphost SHA-256 0EC9FC9F...0314 in all cells;
+JavaScriptCore.dll 55FE02DF...CF41 in all cells.
+
+| Cell | Core.dll SHA-256 | Result |
+|---|---|---|
+| A1/A2 tree, production defaults | CB00D1F9...07A | queueMicrotask check **passed**; died in §9 — stdout ends at "Browser bidi checks passed" (66 ok), before the first §9 ok line; exit -532462766 (0xE0434352); **Signature B** (Application Error 14:21:17, PID 25096, dump Nct.Browser.Checks.exe.25096.dmp; no 1026; captured stderr empty) |
+| A1/A2 tree, NCT_OWNER_PUMP=0 | CB00D1F9...07A | died at the §7 queueMicrotask check (Program.cs:354), 51 ok, **Signature A** (stderr: CHECK FAILED: queueMicrotask orders with promise continuations) |
+| Pristine base, production defaults | 99C55B82...41 | **exit 0, 2001 ok / 0 failed**, 173 s |
+| Pristine base, NCT_OWNER_PUMP=0 | 99C55B82...41 | **exit 0, 1999 ok / 0 failed**, 150 s |
+
+**3.5 Owner-thread disposal hypothesis: tested, not supported.**
+The advisor's candidate (the previously encountered intermittent
+owner-thread disposal crash, scrolling programme §107k) predicts
+deaths tied to owner machinery. Observed: the §7 death occurs
+with the owner pump **off** (no owner thread exists); the §9
+death's Signature B has no managed exception record, whereas the
+§107k disposal crash manifested as an unhandled managed
+ObjectDisposedException (which produces a 1026); and the pristine
+tree does not die in either regime under the same suite. The
+hypothesis does not explain this population.
+
+**3.6 Classification.**
+
+- §7 deaths (Signature A): **mechanism established** — the
+  suite's own Check throw on a genuinely wrong readback (§2.4:
+  __o=[p]); the underlying product defect is the §2.5 binding-
+  boundary microtask loss. Not a crash in the native sense; not
+  fixed by anything in this investigation.
+- §9 defaults death (Signature B): **correlated with the A1/A2
+  tree; mechanism unresolved with evidence.** It occurs only on
+  the A1/A2 tree, only at production defaults, somewhere in §9's
+  opening moves (view creation / LoadBytesAsync / RunScriptsAsync
+  / Relayout / GetControls / first checks) after the bidi section
+  — and not in the §9-shaped standalone repro (§3.3), so it needs
+  full-suite context (prior sections' state). The absence of any
+  managed exception record with a CLR exit code is consistent
+  with an unhandled exception escaping a native->managed callback
+  boundary, a FailFast, or a stack overflow; the evidence does not
+  discriminate. No dump-analysis tooling exists on the rig (no
+  dotnet-dump / cdb / windbg); the dump from the reproduction run
+  is preserved at %LOCALAPPDATA%\CrashDumps\
+  Nct.Browser.Checks.exe.25096.dmp for whoever takes the fix.
+  It is **not** described as fixed by anything.
+
+### Explicit answers
+
+- **Q1 (Option E):** Feasible, with named constraints (§1). The
+  internal `JSGlobalObject::resetPrototype` exists at this pin
+  (runtime/JSGlobalObject.h:1235; runtime/JSGlobalObject.cpp:
+  2859-2867), is called during construction by both API front-ends
+  that set a global's prototype (API/JSContextRef.cpp:158;
+  API/glib/JSCWrapperMap.cpp:108-112), and can be applied to a
+  JSAPIGlobalObject by a narrowly scoped NCT entry point in the
+  existing shim file — the global remains a JSAPIGlobalObject with
+  its method table (and therefore all existing NCT hooks) intact.
+  The B fallback is scoped at §1: it touches the core global-object
+  class and both construction branches, and the advisor's named
+  risk (every native global acquiring NCT services) is real in the
+  source — the NCT callbacks are process-global statics and the
+  base table's module slots are nullptr by design.
+- **Q2/Q3 (microtask attribution):** The failure does **not**
+  reproduce with the construction change alone — traces for the
+  two global constructions are byte-identical (§2.1), and
+  engine-level and view-level repros pass on both trees
+  (§2.2-2.3). In situ it reproduces on the A1/A2 tree in the
+  owner-off regime, and the defect is **loss, not mis-ordering**:
+  __o=[p], native-enqueued callbacks never execute while promise
+  jobs on the same realm do (§2.4). Mechanism narrowed to the
+  managed binding boundary (dispatcher alive-state / context
+  lifecycle at the DomBindings disposal seam), with two named
+  sub-candidates and the discriminating observation recorded
+  (§2.5). Queue-routing and drain-semantics explanations are
+  refuted; the defaults-regime dbg deaths were instrumentation
+  artefacts (stale observation, partially sustained).
+- **Q4 (silent death):** Two populations, both correlated with
+  the A1/A2 tree and absent on the pristine tree in both regimes
+  (§3.4). The §7 deaths are the harness's Check throw (mechanism
+  established; §3.1, §3.6) — "silent" only when output is not
+  captured. The §9 defaults death shares the exit code but has no
+  managed exception record (Signature B) and is unresolved with
+  evidence (§3.6); the owner-thread disposal hypothesis was
+  tested explicitly and is not supported (§3.5). Nothing in this
+  section is described as fixed.
+
+
+---
+
+## NATIVE RUNTIME TRANCHE — stages 1–3 (Option E built, rebuilt, certified; 2026-12-04)
+
+Execution record for the advisor-approved native sequence, stages
+1–3. Stage 4 (managed reintegration) is separately briefed and has
+NOT started. No browser-repo commits were made by this tranche; the
+worktree carries: the updated patch file, the staged new DLL
+(git-ignored), and this record.
+
+### Stage 1 — Option E in the shim
+
+`NCTJSCCreateRealmContext` added to
+`Source/JavaScriptCore/API/JSAPIGlobalObject.cpp` (the only JSC
+source change; the patch file `tools/javascriptcore/module-shim.patch`
+was regenerated from the tree and is the source of truth). The entry
+point:
+
+- replicates the stock NULL-class creation exactly
+  (`JSAPIGlobalObject::create(vm, JSAPIGlobalObject::createStructure(vm, jsNull()))`)
+  — the global REMAINS a JSAPIGlobalObject; every NCT method-table
+  hook (module loader, rejection tracker, uncaught-exception
+  forward) is untouched;
+- builds the realm-local chain in the new realm's VM with
+  `constructEmptyObject`: EventTarget.prototype (prototype = the
+  realm's Object.prototype), Window.prototype (prototype =
+  EventTarget.prototype);
+- calls `JSGlobalObject::resetPrototype(vm, windowPrototype)`
+  BEFORE `JSGlobalContextRetain` and before any evaluation;
+- returns the retained context plus three out-params: the FINAL
+  JSGlobalProxy (`globalObject->globalThis()` read after
+  resetPrototype — never an earlier cached pointer), the realm's
+  Window.prototype, and the realm's EventTarget.prototype.
+
+Contract (stated in the shim source): group may be nullptr (new
+context group, as the stock function); out-param refs are borrowed,
+rooted by the global object while the context is retained (callers
+keeping them longer must JSValueProtect); the chain is per-realm,
+never shared; out-params are nulled up front and the context is
+handed out only after construction completes in full (JSC
+allocation failure is a process abort by engine design — there is
+no soft-failure path); no page-accessible prototype replacement is
+added (the JSGlobalProxy immutability stands). The export is
+additive; all existing exports and hooks are preserved, and the
+managed side must REQUIRE this export for the new realm
+architecture — absence fails loudly, no fallback to
+JSGlobalContextCreateInGroup (proven in stage 3).
+
+Two compile corrections during the build, both in the new code
+only: `JSC::initialize` needs `InitializeThreading.h`, and the
+out-params take the `toRef(JSObject*)` overload (the JSValue
+overload yields the const JSValueRef).
+
+### Stage 2 — rebuild + provenance
+
+Built with `C:\dev\jsc-rebuild.ps1` (ninja, JSCOnly/Release,
+clang-cl from VS 18 Community, ICU 77.1) on the pinned tree
+(e037ae114683216e720af2f82f08b27a4bd2e516; only
+JSAPIGlobalObject.cpp modified).
+
+Environment findings (recorded because they will recur): (a) the
+build does NOT run from an SSH Session-0 shell — the build tree's
+header copies are CMake symlinks, and Windows refuses traversal of
+those reparse points from the SSH session's trust context
+("untrusted mount point"); the build ran in the user's interactive
+session via the established self-unregistering scheduled-task
+pattern. (b) The tree's precompiled header was stale against the
+recopied headers; deleting `cmake_pch.cxx.pch` forced a 167-object
+rebuild, which then completed clean (ninja exit=0).
+
+- New JavaScriptCore.dll SHA-256:
+  **EB2ABB0F3634540AEF2BF766D700EC49C04B2649E0ABAD0C93F40CFF1767DB52**
+- Export diff vs the sanctioned DLL (dumpbin /exports): 5,025 →
+  5,026 exports; the ONLY addition is `NCTJSCCreateRealmContext`;
+  zero removed.
+- The old DLL is preserved at
+  `C:\dev\jsc-build\rollback\JavaScriptCore-55FE02DF.dll` with
+  `ROLLBACK-NOTE.txt` (hash + restore instruction).
+- The new DLL is staged ONLY in this worktree's native folder
+  (`src\Nct.Browser.Core\JavaScript\native\win-x64\`); no other
+  checkout's native folder was touched.
+
+### Stage 3 — certification (standalone native harness)
+
+Harness: `C:\dev\nct-cert\` (extends the A0 spike pattern; drives
+the new entry point through the C API directly; production
+bindings not involved). Logs: `cert-new.log` (run 1),
+`cert-new2.log` (run 2) beside it; run directories `run-old\` /
+`run-new\` carry the dependency set with the respective DLL.
+
+Capability contract, proven first: against the OLD DLL the harness
+exits 3 with "CAPABILITY ABSENT … NOT falling back to
+JSGlobalContextCreateInGroup".
+
+Run 1: 90 checks, 3 failed — all three classified as HARNESS
+defects, not construction defects, with evidence: (i) an
+absent-property probe compared JSObjectGetProperty against
+IntPtr.Zero, but an absent property returns the undefined VALUE
+(fixed to JSValueIsUndefined); (ii) a FIFO expectation was written
+against the wrong enqueue order — the native callback was enqueued
+before the promise reaction, and the engine delivered in enqueue
+order, which is the correct order (expectation corrected);
+(iii) a module fixture pushed to `globalThis.__order`, which that
+realm had never initialised — the import settled and the module
+itself threw on the harness's missing setup (setup added). The
+harness was fixed and re-run in full; nothing in the shim or the
+construction changed between runs.
+
+Run 2: **90 checks, 0 failed — ALL GATES PASS.**
+
+- **N1 construction/identity — PASS (24 checks).** The returned
+  proxy IS what JSContextGetGlobalObject returns (pointer-equal);
+  the native chain is exactly returned-Window.prototype →
+  returned-EventTarget.prototype → the realm's Object.prototype,
+  and JS agrees; a distinct Window position exists before page
+  execution; `Object.setPrototypeOf(globalThis, …)` still throws
+  the immutable-prototype TypeError and the chain is unchanged
+  after the attempt; window/self/globalThis/top-level-this hold
+  through the final proxy; a host method placed as an own property
+  of EventTarget.prototype resolves and runs through the global
+  while its descriptor lives on the prototype, not the global (the
+  ShadyDOM save shape); Object.prototype and both chain objects
+  are realm-local, and patching realm A's EventTarget.prototype
+  does not reach realm B; classic scripts behave; brand validation
+  repeated against this construction (genuine wrapper ok, forged
+  receiver and wrong-brand wrapper both TypeError "Illegal
+  invocation").
+- **N2 module contract — PASS (24 checks).** On Option E realms:
+  static order (dependency before importer), live bindings,
+  single evaluation under repeated/concurrent imports (identical
+  namespace), transitive and cyclic graphs, realm identity shared
+  with classic scripts, nested dynamic import, top-level await
+  success + rejection, import.meta.url, redirect-alias identity
+  (requested and final URLs yield the identical module record;
+  import.meta.url is the final URL), and the error paths (syntax,
+  missing export, missing dependency through the fetch contract).
+  A fresh realm re-evaluates the graph independently. The OLD
+  construction passes the same contract subset — no regression.
+  Documented residuals retained, not re-litigated: redirect
+  identity for the first dynamic import; data:/blob: rejection.
+- **N3 microtasks — PASS (21 checks).** Exact FIFO against native
+  promise jobs (directly through NCTJSCEnqueueMicrotask and
+  through the production-shaped JS queueMicrotask), nested drain
+  within the checkpoint, enqueue from inside a reaction,
+  non-callable → false from the export / synchronous TypeError
+  from the JS surface, strict undefined receiver + zero arguments
+  (A1), throwing callback forwarded once with the original value
+  (Error, string, and number cases) while its successor runs,
+  retirement (a retired context's queued callback never executes).
+  MutationObserver is certified at harness level (a JS observer
+  whose delivery rides the same native-backed queueMicrotask:
+  two mutations batch into one 2-record delivery, ordered after
+  an earlier promise job) — the bindings' own observer is managed
+  code, outside this artifact. Under global Promise REPLACEMENT
+  and under Promise.prototype.then PATCHING, native enqueue,
+  intrinsic reactions, and module settlement all still deliver
+  (the Sourcepoint shape). The original Workstream A fixtures —
+  Checks §94's pinned Chrome reference traces — were re-run at
+  native level (fixture scripts verbatim; DOM/timer scaffolding
+  replaced by harness shims): reduction.html (fixture A),
+  fixture-b.html, and fixture-c.html (combined) each reproduce
+  their full reference log exactly, with no synchronous errors.
+- **N4 rejection reporting — PASS (13 checks).** Tracker ordering
+  (base before forward) is source-verified in the shim; its
+  observable consequence is pinned here: unhandled rejection
+  reported exactly once with identity preserved (the reported
+  promise IS the rejected object), no double invocation across
+  checkpoints, early-handled silent (Handle forward seen),
+  later-handled produces the Handle forward after the report
+  (this embedding's rejectionhandled signal), and
+  NCTJSCPromiseIsHandled answers from native state both ways.
+  Two live realms route to the owning realm only. Retired realm:
+  a rejection created natively outside a script checkpoint was
+  reported before/at disposal (the native call path checkpoints —
+  count 1, recorded as observed), and after disposal no
+  notification fires, none is routed to a later realm, and there
+  is no crash.
+- **N5 intrinsic host promises — PASS (3 checks, scoped).**
+  fetch/Response/crypto/Blob are binding-provided surfaces
+  (managed DomBindings), not exports of this DLL, so their
+  promise construction cannot be exercised by a native harness —
+  that part of the gate is NOT RUN here and is named for the
+  managed Checks in the reintegration tranche. What this artifact
+  owns is certified: host promises constructed from the realm's
+  captured intrinsic Promise settle natively with the global
+  Promise overwritten and with Promise.prototype.then patched.
+- **ABI/lifecycle — PASS (5 checks + the stage-2 export diff).**
+  Four simultaneous realms (three sharing one context group)
+  evaluate independently with distinct chain objects; 25
+  create/teardown cycles under load (pending microtask at
+  retirement, a module evaluation in flight, rejection tracking
+  during disposal) finalize all 250 branded wrappers exactly once,
+  leak no rejection notification into later realms, and a fresh
+  realm constructs and evaluates cleanly afterwards.
+
+**Stage 1–3 verdict: Option E is built and the rebuilt artifact
+is certified independently of the production binding migration.
+The certified DLL (EB2ABB0F…) is staged in this worktree only;
+managed reintegration is the next tranche.**
+
+
+## Reintegration tranche — stage 4: the microtask loss, mechanism found (2026-12-04)
+
+The investigation's two sub-candidates are both REFUTED by the
+discriminating trace (`NCT_MICROTASK_TRACE=1`, env-gated
+instrumentation in DomBindings/JavaScriptCoreEngine, kept in the
+tree). In the failing full-suite run (owner-off, death at the
+section-7 queueMicrotask readback exactly as recorded):
+
+- Every `DomBindings.Dispose` invalidation was `isSelf=True`
+  against its own already-releasing context; the failing
+  generation (scriptView generation 4, bindings instance 6, a
+  FRESH context) was never invalidated; its installed
+  queueMicrotask read back the identical function pointer; yet no
+  enqueue ever fired for its callback.
+- Identity tracing (host-function object + its GCHandle private
+  data) showed why: the failing generation's queueMicrotask
+  object was created with one GCHandle value; ~1ms later
+  `AbortSignal.abort`'s object was created with THE SAME value —
+  impossible for two live handles. The page's call to the
+  queueMicrotask object dispatched, per its private data, to the
+  AbortSignal.abort host function, which consumed the callback
+  as an abort reason and returned normally. The intrinsic
+  promise job ran; the native callback was silently swallowed by
+  the wrong handler: `__o = [p]`.
+
+**Mechanism.** `OnFinalize` — the one shared finalize for every
+private-data class — freed `GCHandle.FromIntPtr(priv)` with no
+identity check. This JSC build delivers duplicate/stale
+finalizes (393 FINALIZE lines in the traced run; the same object
+finalized twice in one burst, the second finding its slot
+already reallocated to a live object). The second free kills a
+LIVE object's handle; the slot reallocates to the next host
+function; the first object's private data then resolves to the
+wrong handler. Four lifetimes were conflated: the private-data
+HANDLE's lifetime was tied to an unreliable finalize instead of
+to its object. Isolated repros (bare engine; a four-navigation
+Lexbor view) do not reproduce — full-suite finalize pressure is
+required, consistent with the investigation's earlier
+non-reproductions.
+
+**Fix (DomBindings.cs).** (1) `OnFinalize` keeps an
+address-keyed exactly-once guard (a static `HashSet<IntPtr>`
+under a lock): the first finalize per object address frees its
+handle; duplicate/stale finalizes for the same address are
+skipped. Sound by induction — a slot value is only reallocated
+after its owner's first free, so no live object can ever hold a
+value a stale finalize later frees. The residual failure mode
+is a bounded handle leak if a finalized object's address is
+ever reused (its finalize is then skipped) — a recorded
+trade-off, in place of dispatch corruption. (2) Dispatch-time
+identity validation: `HostFunction` records its JS object;
+`CallHostFunction` drops a call whose receiver object is not
+the recorded one (silent undefined) — defence in depth, so any
+residual cross-talk can never execute the wrong handler. The
+forbidden fixes were honoured: the Dispose invalidation call
+stands; no alive-state is reactivated.
+
+**Advisor close-out Q2 — answered.** The loss occurred at the
+section-7 view's generation-3 → generation-4 transition, but
+NOT via invalidation: during generation 4's OWN bindings
+construction, a stale finalize (for an earlier object at a
+recycled address) freed generation 4's freshly created
+queueMicrotask handle; the slot reallocated ~1ms later to
+AbortSignal.abort, created in the same construction. The
+correction distinguishes generations by construction, not by
+generation counters: a handle now lives exactly as long as its
+object (exactly-once finalization per object address), and a
+dispatch executes only when the receiver IS the object the
+handler was created for — a callback can only ever reach its
+own generation's handler.
+
+**Regression evidence.** With the fix, the traced owner-off run
+passes section 7; the trace shows 0 identity mismatches, 0
+enqueue failures and 1,889 skipped duplicate finalizes (the
+guard is heavily load-bearing under suite pressure). New Checks
+section 135 (9 checks) pins the generation contract:
+enqueue-while-valid executes; post-rebind FIFO with promise
+jobs; a retired generation's pending timer and its microtask
+never execute (fresh-generation positive control); three
+successive rebinds lose nothing; an eight-cycle engine loop
+under host-object finalize pressure (successor created and
+bound before predecessor disposal) keeps [q,p]; full disposal
+retires everything. Section 135 passes in both regimes (stage-6
+gate records below).
+
+**One correction to the investigation record.** The first
+post-fix run died later, in the modules section ("Could not
+import the module" for every import). Isolation assigned that
+failure: pristine `5f0d4cf` managed code + the certified
+EB2ABB0F DLL passes the full suite (exit 0, owner-off) — the
+module failure belonged to the A1/A2 custom-class construction,
+not to the stage-4 fix and not to the new DLL. Stage 5 removed
+that construction.
+
+## Reintegration tranche — stage 5: A1/A2 reintegrated onto Option E (2026-12-04)
+
+- `JavaScriptCoreEngine` creates the realm through
+  `NCTJSCCreateRealmContext` and REQUIRES it:
+  `RealmConstructionAvailable` probes the export, and its
+  absence throws `NotSupportedException` in the constructor —
+  no fallback to `JSGlobalContextCreateInGroup` (that import,
+  the A1 custom-class factory and the engine's
+  `JSClassDefinition` struct are removed). The engine stores
+  the construction-returned triple (final globalThis proxy,
+  Window.prototype, EventTarget.prototype) and passes it to
+  DomBindings at BindDocument.
+- `DomBindings.InstallRealmInfrastructure` adopts the returned
+  objects as authoritative and ASSERTS the chain at
+  construction: the context's global object IS the returned
+  final proxy; its prototype IS the returned Window.prototype;
+  that object's prototype IS the returned
+  EventTarget.prototype — a mismatch throws. The A1 adoption
+  block (probe-instance class prototype as the
+  EventTarget.prototype, global-prototype adoption,
+  `JSObjectSetPrototype` re-chaining of the window prototype)
+  is removed. The EventTarget class remains for what a plain
+  object cannot provide — the private-data brand/finalization
+  for standalone targets and the parentClass chain for the
+  wrapper classes — with its own prototype object spliced
+  ABOVE the authoritative object, so wrapper and standalone
+  chains reach the same construction-returned
+  EventTarget.prototype the window chain reaches. Carried over
+  from the A1/A2 attempt, unchanged: the registry-grown
+  EventTarget entry, explicit member descriptors (the audit
+  result stands — JSC supplies no conforming member
+  descriptors), one listener registry for all receivers, brand
+  validation, and no `Symbol.hasInstance` compensation for
+  EventTarget.
+- First gate on the reintegrated tree (production defaults):
+  Checks exit 0 at exactly the tranche-4 baseline, 2001 ok —
+  the module section whole again (the A1 construction's
+  failure mode gone with it), section 7 exact.
+
+## Reintegration tranche — stage 6: integrated gates (2026-12-04)
+
+All runs from `C:\dev\nct-yt1` with explicit paths; every run's
+output directory carried JavaScriptCore.dll
+EB2ABB0F…1767DB52 (the certified Option E artifact).
+
+- Checks, production defaults: exit 0, 2001 ok (tree before
+  sections 134/135; the final tree's defaults runs are the
+  stage-7 set, at 2026).
+- Checks, `NCT_OWNER_PUMP=0`: exit 0, 2008 ok = 1999 baseline
+  + 9 (section 135).
+- Checks, `NCT_FRAG_INDEX=0`: exit 0, 2026 ok = 2001 baseline
+  + 9 (section 135) + 16 (section 134).
+- Every delta from the 2001/1999/2001 baselines is accounted:
+  the only additions are sections 134 and 135. Section 7's
+  assertions are unchanged and pass in both regimes, including
+  the [q,p] readback that died before the stage-4 fix.
+  Sections 80/94–98/107/113–115/116–133 stand at full counts.
+- ParityChecks: exit 0.
+- N5 remainder (the part the native harness could not
+  exercise): the binding-provided intrinsic-promise surfaces —
+  fetch, Response body, crypto, Blob promises — are exercised
+  by the managed Checks (the fetch, host-promise, CORS,
+  fetch-origin and storage sections); all pass under the new
+  construction in every regime above.
+- Application smoke: the Release app was built from this
+  worktree (exe 32CCE03C…22D, Core EDF82888…17A, the certified
+  JavaScriptCore in the app output). The headless attempts
+  below each navigated, rendered, settled and shut down clean
+  (leftoverNct=0 in every result file).
+- **Tom's Hardware sentinel: PASS on its named criterion.**
+  The attempt settled stable in 52.5s inside the 60s bound and
+  produced a full comparison (938 compared pairs; NCT 1108 /
+  Chrome 1502 elements); the fwcdn modules evaluated (the
+  fwn.js module graph and script); clean shutdown. Observed
+  standing-class gaps on the page — two modules failing on
+  `window.reliableDOMContentLoaded`, three "Unsupported
+  selector syntax" throws — are named, not hidden: they are
+  not settlement failures and not in this tranche's changed
+  surface (the selector engine is untouched).
+- Comparison suite / staircase: NOT re-run. Their
+  live-session launcher scripts (launch-app.ps1,
+  launch-chrome-ref.ps1, serve-testpages.ps1) are not present
+  in this worktree, and the tranche changes no layout, paint
+  or scroll code; the correspondence surface is covered by
+  the headless layout-compare attempts (YouTube home/watch,
+  Tom's Hardware) and ParityChecks. Recorded as a scoping
+  decision for the advisor, not a silent skip.
+
+## Reintegration tranche — stage 7: Signature B reassessment (2026-12-04)
+
+Repeated full-suite runs on the final E tree (Checks DLL
+3EAEFE87…F0EE, Core EDF82888…17A, JavaScriptCore
+EB2ABB0F…DB52 in the output directory):
+
+- Production defaults ×3: exit 0, 2026 ok each.
+- `NCT_OWNER_PUMP=0` ×3: exit 0, 2024 ok each
+  (1999 baseline + sections 134/135).
+- No stderr output in any run; no new crash dumps (the
+  CrashDumps folder's newest Checks dump is 15:17, from the
+  day's pre-fix failing runs; the stage 5–7 runs produced
+  none). Together with the stage-5/6 gates, that is nine
+  consecutive clean full-suite runs on E-construction trees.
+
+**Verdict: Signature B did not recur.** It is recorded as an
+unresolved failure OF THE REJECTED A1 CANDIDATE (the
+custom-class construction), not of the adopted design. The
+evidence is preserved untouched: the dump
+`%LOCALAPPDATA%\CrashDumps\Nct.Browser.Checks.exe.25096.dmp`
+(14:21, 4,210,448 bytes) and the A1-era hashes in the
+investigation record above. The hypothesis noted during
+stage 4 — that the private-data handle cross-talk is a
+plausible sibling mechanism for a no-managed-record native
+death — remains a hypothesis: nothing in this tranche's
+evidence links them, and the claim is not made. If a future
+run on the E tree ever dies with 0xE0434352 and no managed
+record, it reopens as its own blocker on sight.
+
+## Reintegration tranche — stage 8: section 134, the A2 acceptance (2026-12-04)
+
+Section 134 (16 checks) is written against the final Option E
+construction and passes in the certification runs (stage 7's
+set, which includes it). It asserts, on a live page realm:
+
+- the global's chain is window → Window.prototype →
+  EventTarget.prototype, the construction-returned objects;
+- the node chain and the window chain reach the SAME
+  EventTarget.prototype object, and the document's chain
+  reaches it too (authoritative-prototype identity);
+- the save/patch/restore cycle in LOOKUP-EFFECT form: a
+  wrapper installed on EventTarget.prototype is what an
+  existing wrapper's, a future wrapper's and the window
+  receiver's `addEventListener` lookups resolve to; the
+  wrapped original still registers; restoring the saved
+  original restores lookup;
+- the saved original is callable via apply on another
+  receiver; an invalid receiver is rejected with a TypeError
+  (brand validation);
+- `new EventTarget()` constructs a functional standalone
+  target; an own property shadows the prototype member for
+  that instance only and deleting it restores lookup;
+- registration/removal, propagation (child → parent),
+  stopPropagation, and preventDefault (dispatch returns
+  false, defaultPrevented set);
+- realm separation: a second realm's EventTarget.prototype
+  is a different object, untouched by the first realm's
+  patch;
+- global immutability: `Reflect.setPrototypeOf(window, {})`
+  reports false and the chain is unchanged;
+- a JS subclass of EventTarget constructs instances that
+  resolve as EventTarget with working listeners
+  (native-vs-JS instanceof both covered: wrappers and
+  standalone targets natively, the subclass through JS).
+
+**Checks-audit strengthening — disposition.** The audit's
+target was the EventTarget patch path (the ShadyDOM Gb
+read-back): assertions that a patch is STORED do not prove a
+lookup RESOLVES to it. Section 134 carries the patch
+assertions in lookup-effect form (items above). Section 133's
+two storage-form assertions stand as written — they assert
+storage, which is their stated claim — and are now backed by
+134's stronger form for the interface the audit was about.
+No existing assertion was weakened or removed.
+
+**ProbeElement probe — A3 input, recorded not fixed.** In a
+custom element's constructor, after `super()`,
+`Object.getPrototypeOf(this)` is NOT yet the class prototype
+(`ctor-not-visible`); after construction completes it IS
+(`after-proto`). The upgrade path assigns the wrapper's
+prototype after the constructor returns. This is the recorded
+input for A3 (constructor-time prototype visibility), the
+same species as the tranche-2 inert-content upgrade defect
+but on the constructor path.
+
+## Reintegration tranche — stage 9: YouTube remeasurement (2026-12-04)
+
+Final tree (app exe 32CCE03C…22D, Core EDF82888…17A,
+JavaScriptCore EB2ABB0F… in the app output; UA pinned,
+1280×800, DSF 1, `--settle stable`, 60s bound). Outputs:
+`C:\dev\yt-attempts\home-s9\`, `home-s9-dom\`, `watch-s9\`.
+The measurement record is mirrored in
+`tasks-lists/layout-compare.md`.
+
+**Homepage.** Verdict INCOMPARABLE (exit 2); NCT 205 boxed,
+Chrome 200, matched 1, only-in-NCT 204 / only-in-Chrome 199 —
+correspondence IDENTICAL to tranche 4, because the page state
+is unchanged. What changed is the failure mode: **script
+throws fell from exactly one to ZERO.** The one throw in
+tranche 4 was script 7's installer dying at its Gb step
+(`window.__shady_native_addEventListener is not a
+function`). This run's harness demonstrably logs synchronous
+throws (it logged the watch run's, same session), and script
+7 is an ordinary synchronous bundle: its synchronous
+installer pass — the Gb save/read-back included — completed.
+Section 134 proves the Gb pattern itself on this realm
+(save the native from EventTarget.prototype, read it back
+through window, patch it, restore it). DOM census (the
+`--dom` dump): 418 elements; custom elements are the
+skeleton's own ytd-masthead ×1 and ytd-app ×1; ytd-app
+carries no attributes; no renderer elements; no shadow-root
+nodes. **Construction still does not begin** — the block has
+moved past the installer into non-throwing territory: no
+descriptor group names itself, because nothing threw. The
+standing candidate from the phase-5 inventory is slot
+distribution (HTMLSlotElement exists; assignedNodes /
+assignedElements return the honest empty state; no
+distribution is implemented) — named as the leading
+candidate for the next consultation, NOT established as the
+cause: construction never reaches it observably, and this
+run's evidence does not exercise it directly.
+
+**Watch (aqz-KE-bpKQ).** Verdict INCOMPARABLE; NCT 85 boxed,
+Chrome 3261, matched 6 (4 ambiguous), only-in-NCT 74 /
+only-in-Chrome 3250 (tranche 4: 85 / 3302 / 6 / 74 / 3291 —
+same class; the Chrome count is serving variance). Throws:
+script 24's stack-only throw at player base.js:5670:42 —
+the same species as tranche 4's watch run. Attribution was
+attempted against the served file and is not obtainable (the
+fetched copy's line layout does not match the stack's
+numbering); no interface is evidenced. Script 7 did not
+throw; the kevlar base evaluated (903ms).
+
+**Census summary.** On both pages the only ytd-* elements
+are the skeleton's (ytd-app, ytd-masthead; ytd-searchbox-spt
+appears in the layout dump's tag set): 0 constructed
+renderers, ytd-app never upgraded — as in every prior
+tranche. What this tranche changed is the installer's fate:
+the realm the consultation was convened to fix now carries
+the polyfill's patch table AND its installer. The next
+blocker is silent and sits between installer completion and
+first construction; slot distribution is its leading
+candidate.
