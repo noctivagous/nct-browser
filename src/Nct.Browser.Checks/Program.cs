@@ -7219,6 +7219,147 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("114: skipped (no Lexbor/JSC)");
 
+// ---- 115. File-picker marshalling (scrolling programme, Report 9,
+// Gate C): the correction for the Report 7/8 open item "the
+// file-picker follow-up is not marshalled". A queued click that
+// activates a file control records the intent on the owner thread
+// (FilePickerRequested) and returns - the owner never shows or
+// waits for the native picker; the shell shows it on the UI
+// thread; the result is posted back as host work
+// (SetControlFileFromPicker) and its input/change events run on
+// the owner thread, in click -> input -> change order. Outside
+// owner-input mode the delivery is the direct synchronous call.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    BrowserPageView.OwnerPumpEnabled = true;
+    BrowserPageView.OwnerInputEnabled = true;
+    try
+    {
+        using var view115 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        string? pickerNode115 = null;
+        var pickerEventThread115 = 0;
+        var pickerEvents115 = 0;
+        view115.FilePickerRequested += nodeId =>
+        {
+            pickerNode115 = nodeId;
+            pickerEventThread115 = Environment.CurrentManagedThreadId;
+            System.Threading.Interlocked.Increment(ref pickerEvents115);
+        };
+        await view115.LoadBytesAsync(Encoding.UTF8.GetBytes("""
+            <script>
+            window.__log = [];
+            document.addEventListener('DOMContentLoaded', () => {
+              var up = document.getElementById('up');
+              up.addEventListener('click', () => window.__log.push('up-click'));
+              up.addEventListener('input', () => window.__log.push('up-input'));
+              up.addEventListener('change', () => window.__log.push('up-change'));
+            });
+            </script>
+            <input type='file' id='up'>
+            """));
+        await view115.RunScriptsAsync();
+        view115.Relayout(800, 600);
+        var claimed115 = false;
+        for (var i = 0; i < 200 && !claimed115; i++)
+        {
+            view115.DispatchClick(1, 1);
+            claimed115 = view115.DispatchClickWasQueued;
+            if (!claimed115) await Task.Delay(10);
+        }
+        Check(claimed115, "115: clicks queue once the owner has claimed the document");
+        var fileControl115 = view115.GetControls().Single(c => c.Kind == "File");
+        (double X, double Y) CentreOf115(string id) => (
+            (double)view115.Evaluate($"document.getElementById('{id}').getBoundingClientRect().x") + 6,
+            (double)view115.Evaluate($"document.getElementById('{id}').getBoundingClientRect().y") + 6);
+        async Task<bool> WaitProcessed115(long target)
+        {
+            var poll115 = Task.Run(async () =>
+            {
+                while (view115.QueuedInputsProcessed + view115.QueuedInputsDiscarded < target) await Task.Delay(10);
+                return true;
+            });
+            var done115 = await Task.WhenAny(poll115, Task.Delay(TimeSpan.FromSeconds(15)));
+            return done115 == poll115 && poll115.Result;
+        }
+        var baseline115 = view115.QueuedInputsProcessed + view115.QueuedInputsDiscarded;
+        var (upX115, upY115) = CentreOf115("up");
+        var ack115 = System.Diagnostics.Stopwatch.StartNew();
+        view115.DispatchClick(upX115, upY115);
+        ack115.Stop();
+        Check(view115.DispatchClickWasQueued && ack115.ElapsedMilliseconds < 1000,
+            $"115: the file click's acknowledgement is the post ({ack115.ElapsedMilliseconds}ms)");
+        Check(await WaitProcessed115(baseline115 + 1), "115: the owner processed the queued file click");
+        Check(pickerEvents115 == 1 && pickerNode115 == fileControl115.NodeId,
+            $"115: the picker intent was recorded exactly once, for the file control (events={pickerEvents115}, node={pickerNode115})");
+        Check(pickerEventThread115 != 0 && pickerEventThread115 == view115.LastQueuedInputThreadId && pickerEventThread115 != Environment.CurrentManagedThreadId,
+            $"115: the intent was recorded on the owner thread (event={pickerEventThread115}, owner={view115.LastQueuedInputThreadId}, caller={Environment.CurrentManagedThreadId}) - the owner did not show or wait for UI");
+        Check(view115.FilePickerRequests == 1, "115: the view counts the recorded intent");
+        var log115 = (string?)view115.Evaluate("__log.join(',')") ?? "";
+        Check(log115 == "up-click",
+            $"115: no input/change before a result exists - a cancelled picker would end here (log: {log115})");
+        // Deliver a result the way the shell does after the picker
+        // closes: from a non-owner (UI) thread. The call must post,
+        // not apply.
+        var post115 = System.Diagnostics.Stopwatch.StartNew();
+        var posted115 = view115.SetControlFileFromPicker(fileControl115.NodeId, "notes.txt", Encoding.UTF8.GetBytes("hello"), "text/plain");
+        post115.Stop();
+        Check(posted115 && post115.ElapsedMilliseconds < 1000,
+            $"115: the result delivery is a post, not a wait ({post115.ElapsedMilliseconds}ms)");
+        var delivered115 = false;
+        for (var i = 0; i < 300 && !delivered115; i++)
+        {
+            delivered115 = view115.FilePickerResultsProcessed >= 1;
+            if (!delivered115) await Task.Delay(10);
+        }
+        Check(delivered115, "115: the posted result was applied by the owner");
+        Check(view115.LastFilePickerResultThreadId == view115.LastQueuedInputThreadId && view115.LastFilePickerResultThreadId != Environment.CurrentManagedThreadId,
+            $"115: the result was applied on the owner thread (result={view115.LastFilePickerResultThreadId}, owner={view115.LastQueuedInputThreadId})");
+        log115 = (string?)view115.Evaluate("__log.join(',')") ?? "";
+        Check(log115 == "up-click,up-input,up-change",
+            $"115: click -> input -> change in browser order, all on the owner (log: {log115})");
+        Check((string?)view115.Evaluate("document.getElementById('up').value") == "C:\\fakepath\\notes.txt",
+            "115: the control carries the chosen file (fakepath value)");
+        // Delivery during a busy callback: the post returns at
+        // once and the result waits for the callback - no UI block,
+        // no pre-emption, no circular wait.
+        view115.Evaluate("setTimeout(() => { const t = Date.now(); while (Date.now() - t < 2500); window.__busyDone115 = 1; }, 300); 'ok'");
+        await Task.Delay(700);
+        var busyPost115 = System.Diagnostics.Stopwatch.StartNew();
+        view115.SetControlFileFromPicker(fileControl115.NodeId, "busy.txt");
+        busyPost115.Stop();
+        Check(busyPost115.ElapsedMilliseconds < 500,
+            $"115: a result posted during a busy callback returns immediately ({busyPost115.ElapsedMilliseconds}ms) - the UI never blocks on the owner");
+        var busyDelivered115 = false;
+        var busyWait115 = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 400 && !busyDelivered115; i++)
+        {
+            busyDelivered115 = view115.FilePickerResultsProcessed >= 2;
+            if (!busyDelivered115) await Task.Delay(10);
+        }
+        busyWait115.Stop();
+        Check(busyDelivered115 && busyWait115.ElapsedMilliseconds >= 1000,
+            $"115: the busy-window result applied only after the callback finished ({busyWait115.ElapsedMilliseconds}ms) - acknowledgement and completion stay separate");
+        log115 = (string?)view115.Evaluate("__log.join(',')") ?? "";
+        Check(log115 == "up-click,up-input,up-change,up-input,up-change",
+            $"115: the second delivery repeats input -> change in order (log: {log115})");
+        Console.WriteLine("File-picker marshalling checks passed");
+    }
+    finally { BrowserPageView.OwnerPumpEnabled = false; BrowserPageView.OwnerInputEnabled = false; }
+    // Owner mode off: the delivery is the direct synchronous call -
+    // the pre-Gate-C behaviour, unchanged.
+    using var view115b = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view115b.LoadBytesAsync(Encoding.UTF8.GetBytes("<input type='file' id='up2'>"));
+    await view115b.RunScriptsAsync();
+    view115b.Relayout(800, 600);
+    var fileControl115b = view115b.GetControls().Single(c => c.Kind == "File");
+    Check(view115b.SetControlFileFromPicker(fileControl115b.NodeId, "direct.txt"),
+        "115: with owner-input off, the delivery applies directly (no queueing)");
+    Check(view115b.GetControls().Single(c => c.Kind == "File").Value == "C:\\fakepath\\direct.txt",
+        "115: with owner-input off, the chosen file is visible immediately after the call");
+}
+else Console.WriteLine("115: skipped (no Lexbor/JSC)");
+
+
 
 
 static bool Throws<T>(Action action) where T : Exception
