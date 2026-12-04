@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -6264,6 +6264,71 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         for (var i = 0; i < 200 && (string?)view107.Evaluate("window.__b") != "alive"; i++) await Task.Delay(10);
         Check((string?)view107.Evaluate("window.__b") == "alive",
             "107g: the new page's owner is live after the busy-owner navigation");
+    }
+    finally { BrowserPageView.OwnerPumpEnabled = false; }
+
+    // ---- 107i/j. Late-creation regression (Report 8, WS2): the
+    // Report 7 WS5 defect - a settle that ran before the owner
+    // existed was never replayed (1 of 7 contexts ever claimed).
+    BrowserPageView.OwnerPumpEnabled = true;
+    try
+    {
+        // 107i: settle BEFORE any engine/owner exists. A scriptless
+        // page never creates an engine during its pipeline, so its
+        // settle must be recorded as PendingTransfer, not complete.
+        using var view107i = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        await view107i.LoadBytesAsync(Encoding.UTF8.GetBytes("<p>scriptless</p>"));
+        var ctx107i = view107i.CurrentContext!;
+        Check(ctx107i.ExecutionOwner is null && ctx107i.OwnerSettleRequested
+            && ctx107i.OwnerState == OwnerLifecycleState.PendingTransfer,
+            "107i: a settle with no owner yet records PendingTransfer, not completion");
+        // Late creation: the first engine use AFTER the settle.
+        view107i.Evaluate("globalThis.__lateCount = 0; setTimeout(() => { __lateCount++; }, 150);");
+        for (var i = 0; i < 200 && ctx107i.OwnerState != OwnerLifecycleState.Claimed; i++) await Task.Delay(10);
+        Check(ctx107i.OwnerState == OwnerLifecycleState.Claimed && ctx107i.ExecutionOwner is { HasClaimed: true },
+            "107i: the transfer replays to a late-created owner and the context reaches Claimed");
+        for (var i = 0; i < 200 && (double)view107i.Evaluate("__lateCount") == 0; i++) await Task.Delay(10);
+        await Task.Delay(400);
+        Check((double)view107i.Evaluate("__lateCount") == 1,
+            "107i: a timer due on a late-created owner executes exactly once, on that owner, with no external pumping");
+        // A posted host task wakes the late-created owner.
+        var hostLate107 = new TaskCompletionSource<int>();
+        ctx107i.ExecutionOwner!.PostHostWork(() => hostLate107.TrySetResult(Environment.CurrentManagedThreadId));
+        var hostLateDone107 = await Task.WhenAny(hostLate107.Task, Task.Delay(3000)) == hostLate107.Task;
+        Check(hostLateDone107 && hostLate107.Task.Result != 0,
+            "107i: a posted host task wakes a late-created owner");
+        // Idempotence: repeated transfers in Claimed are no-ops.
+        ctx107i.ExecutionOwner!.TransferToSettled();
+        ctx107i.ExecutionOwner!.TransferToSettled();
+        Check(ctx107i.OwnerState == OwnerLifecycleState.Claimed,
+            "107i: repeated transfers are no-ops in the Claimed state");
+
+        // 107j: coverage across a rapid-navigation cycle set (the
+        // Report 7 1-of-7 reproduction shape): alternate scripted
+        // pages (navigation-time creation) and scriptless pages
+        // completed by a late Evaluate (late creation). EVERY
+        // settled context must reach Claimed and fire its timer.
+        using var view107j = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        var claimed107j = 0;
+        var fired107j = 0;
+        for (var n = 0; n < 7; n++)
+        {
+            if (n % 2 == 0)
+                await view107j.LoadBytesAsync(Encoding.UTF8.GetBytes(
+                    "<script>globalThis.__cyc = 0; setTimeout(() => { __cyc = 1; }, 120);</script><p>scripted</p>"));
+            else
+            {
+                await view107j.LoadBytesAsync(Encoding.UTF8.GetBytes("<p>scriptless</p>"));
+                view107j.Evaluate("globalThis.__cyc = 0; setTimeout(() => { __cyc = 1; }, 120);");
+            }
+            var ctx107j = view107j.CurrentContext!;
+            for (var i = 0; i < 200 && ctx107j.OwnerState != OwnerLifecycleState.Claimed; i++) await Task.Delay(10);
+            if (ctx107j.OwnerState == OwnerLifecycleState.Claimed) claimed107j++;
+            for (var i = 0; i < 200 && (double)view107j.Evaluate("__cyc") == 0; i++) await Task.Delay(10);
+            if ((double)view107j.Evaluate("__cyc") == 1) fired107j++;
+        }
+        Check(claimed107j == 7, $"107j: coverage - all 7 settled contexts reach Claimed (was 1 of 7 in Report 7; now {claimed107j} of 7)");
+        Check(fired107j == 7, $"107j: coverage - all 7 contexts' timers fire under their owners ({fired107j} of 7)");
     }
     finally { BrowserPageView.OwnerPumpEnabled = false; }
     Console.WriteLine("Document-execution owner checks passed");
