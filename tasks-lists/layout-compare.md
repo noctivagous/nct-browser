@@ -1,4 +1,4 @@
-# Headless layout comparison (built 2026-12-02)
+﻿# Headless layout comparison (built 2026-12-02)
 
 The headless binary compares its layout against headless Chrome
 for Testing directly — no live app, no debug server, no
@@ -668,3 +668,30 @@ phase-8 close-out section.
   135 failures). New first blocker = HTMLTemplateElement,
   NOT slot distribution (still unexercised). No fix
   attempted - consultation-gated.
+## Phase 8 tranche 2 - homepage + watch re-attempts (2026-12-04)
+
+Re-run on the tranche-2 tree (browser b5b53f5 + the
+tranche-2 changes, uncommitted; Release app exe SHA-256
+CD54F3A4...5293; UA pinned, 1280x800, --settle stable).
+Outputs: C:\dev\yt-attempts\home-t2\, watch-t2\ (plus the
+home-t2-dom\ census). Full record:
+tasks-lists/youtube-capability-programme.md, tranche-2
+section.
+
+- Homepage: verdict INCOMPARABLE (exit 2); correspondence
+  IDENTICAL to the tranche-1 re-attempt (NCT 205 boxed,
+  Chrome 200 boxed, matched 1, only-in-NCT 204 /
+  only-in-Chrome 199) - the captures are still different
+  page states (skeleton vs constructed app), not a
+  layout mismatch. The cause moved again: script throws
+  2 -> 1; base.js completes (HTMLTemplateElement fixed);
+  the polyfill bundle passes createHTMLDocument and dies
+  on MouseEvent. The page forces ShadyDOM
+  (window.ShadyDOM = {force:true, ...}), so the polyfill
+  bundle is on the construction path.
+- Watch: verdict INCOMPARABLE; NCT 30 boxed vs Chrome
+  3281 boxed, matched 6, only-in-NCT 19 / only-in-Chrome
+  3270. The player bundle's previously unattributed
+  throw is attributed to the missing setAttributeNS in
+  its createElement / SVG <use> path; window.matchMedia
+  is also absent (script 36).

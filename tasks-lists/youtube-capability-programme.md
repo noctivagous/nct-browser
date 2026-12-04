@@ -1,4 +1,4 @@
-# YouTube capability programme — capability ledger
+﻿# YouTube capability programme — capability ledger
 
 The capability record for the YouTube rendering-parity programme.
 `tasks-lists/layout-compare.md` is the MEASUREMENT record (what
@@ -366,6 +366,51 @@ custom build):
   the current tree supports. Sections 122-125 sit after 121
   in the file, so they have no four-opt-out run; they pass
   in production defaults and in the three-opt-out regime.
+- CORRECTION to the BASELINE DISCREPANCY entry above
+  (tranche 2, 2026-12-04): the cause stated there is
+  WRONG. Diagnosis on the landed b5b53f5 tree, following
+  the advisor's sequence: with NCT_FRAG_INDEX=0 the suite
+  reaches section 121 with 1629 ok and fails at exactly
+  ONE assertion - the combined presence check demanding
+  BOTH Committed.Effects AND Committed.FragmentIndex
+  non-null. Instrumented probe on the same binary: the
+  committed effects plan is NOT null with the index off
+  (effectsNull=False, indexNull=True at 1002 fragments);
+  it is built from UsesEffects independently of the index
+  condition in BrowserPageView.cs (~lines 4253-4271) and
+  published in the same CommittedState - the advisor's
+  source reading was correct. The snapshot painter path
+  was genuinely entered (debug log: "paint dispatch: gate
+  busy at entry, snapshot path (gen=1)", plus "snapshot
+  paint gen=1"; a gated paint verifiably blocked 500 ms
+  behind the hold). Full-bitmap and culled-region
+  equality hold in both index regimes, on the equivalence
+  page and on a below-threshold page (9 fragments, blur +
+  drop-shadow; effect pixels beyond the border box are
+  retained by the culled snapshot paint).
+  Classification: HARNESS ASSUMPTION ONLY - no product
+  defect; no product code changed for part A. Corrections
+  are Checks-only: the presence assertion is split per
+  regime (effects plan present whenever effects exist, in
+  every regime; index presence asserted only in the index
+  regime; the opted-out regime asserts the index absent
+  and the plan unaffected); RenderEq's unused snapshot
+  argument is removed and snapshot selection is
+  deterministic (the gate is held by a busy evaluation,
+  the hold is proven by a gated paint verifiably blocking,
+  and renders must complete promptly while the hold
+  persists); a below-threshold block was added. Section
+  121 is now 46 checks. One contaminated run is recorded
+  as a trace-load flake, not a finding: NCT_FRAG_INDEX=0 +
+  NCT_WHEEL_TRACE=1 died earlier at an iframe child-paint
+  check (783 ok) while the synchronous debug log grew
+  ~4.5 MB; the same tree with the trace unset passes that
+  section. The full Checks suite with NCT_FRAG_INDEX=0
+  now passes end to end (1939 ok / 0 failed) - see the
+  tranche-2 record at the end of this file. The original
+  entry above stands unedited, as the record of what was
+  believed at the time.
+
 
 ## Phase 8 - item 5: WOFF2 webfont decoding (2026-12-04, worktree C:\dev\nct-yt1, browser fd02d26 base + the uncommitted bindings cluster, NO commit)
 
@@ -480,6 +525,51 @@ decode" path - never a partial or corrupt font):
   2-7 are ignored (transform-hmtx-003/004 set them, 0xFF
   included) since bits 0-1 fully determine the reconstruction.
 - Metadata and private-data blocks are ignored, as before.
+
+## Phase 8 - item 5 follow-up: classification of the 25 undecoded WOFF2 files (tranche 2, 2026-12-04)
+
+Re-sweep on the current decoder (reflection probe over the
+internal Woff2Decoder.TryConvertToSfnt + Skia typeface
+acceptance + structural header/directory parse) reproduces
+the tranche-1 sweep exactly: 299 files, 274 decode, 25
+rejected. Each rejected file is classified against the
+corpus's own expectation - the <meta name="assert"> of the
+.xht test named after the font (corpus: the WebKit import
+of WPT css/WOFF2; fonts in its support/ directory).
+
+| file | classification | basis |
+| --- | --- | --- |
+| blocks-extraneous-data-001.woff2 | expected-invalid | corpus invalid set: extraneous data in a block |
+| blocks-extraneous-data-002.woff2 | expected-invalid | corpus invalid set: extraneous data in a block |
+| blocks-overlap-001.woff2 | expected-invalid | corpus invalid set: overlapping blocks |
+| blocks-overlap-002.woff2 | expected-invalid | corpus invalid set: overlapping blocks |
+| datatypes-invalid-base128-001.woff2 | expected-invalid | corpus invalid set: invalid base128 datatype |
+| datatypes-invalid-base128-002.woff2 | expected-invalid | corpus invalid set: invalid base128 datatype |
+| datatypes-invalid-base128-003.woff2 | expected-invalid | corpus invalid set: invalid base128 datatype |
+| directory-mismatched-tables-001.woff2 | expected-invalid | assert: "Invalid TTF flavored WOFF font collection with two pairs of mismatched glyf/loca tables" - rejected at the ttcf gate; the required outcome (rejection) is met |
+| header-length-002.woff2 | expected-invalid | corpus invalid set: header length field inconsistent |
+| header-numTables-001.woff2 | expected-invalid | corpus invalid set: numTables mismatch |
+| header-signature-001.woff2 | expected-invalid | corpus invalid set: bad WOFF2 signature |
+| tabledata-bad-origlength-loca-001.woff2 | expected-invalid | corpus invalid set: loca origLength inconsistent |
+| tabledata-bad-origlength-loca-002.woff2 | expected-invalid | corpus invalid set: loca origLength inconsistent |
+| tabledata-brotli-001.woff2 | expected-invalid | corpus invalid set: corrupt brotli stream |
+| tabledata-decompressed-length-001.woff2 | expected-invalid | corpus invalid set: decompressed length mismatch |
+| tabledata-decompressed-length-002.woff2 | expected-invalid | corpus invalid set: decompressed length mismatch |
+| tabledata-decompressed-length-003.woff2 | expected-invalid | corpus invalid set: decompressed length mismatch |
+| tabledata-decompressed-length-004.woff2 | expected-invalid | corpus invalid set: decompressed length mismatch |
+| tabledata-extraneous-data-001.woff2 | expected-invalid | corpus invalid set: extraneous table data |
+| tabledata-glyf-bbox-002.woff2 | expected-invalid | corpus invalid set: glyf bounding-box inconsistency |
+| tabledata-non-zero-loca-001.woff2 | expected-invalid | corpus invalid set: non-zero loca under a transform that requires it zeroed |
+| tabledata-transform-bad-flag-001.woff2 | expected-invalid | corpus invalid set: head transform version 1 (invalid transform flag) |
+| tabledata-transform-bad-flag-002.woff2 | expected-invalid | corpus invalid set: glyf transform version 3 (invalid transform flag) |
+| tabledata-transform-hmtx-004.woff2 | expected-invalid | assert: invalid transformed hmtx table with 0 flags (spec anchor conform-mustCheckLSBFlags) - the corpus declares it invalid; fontTools' tolerance is the outlier |
+| available-002.woff2 | unsupported VALID | assert: "Fonts must be loaded from font collections"; flavor ttcf - the standing TTC limitation recorded in the limitations list above, not a new gap |
+
+Summary: 24 expected-invalid rejections, 1 unsupported
+valid font (the already-recorded TTC limitation), 0
+unexpected decoder failures. No tranche-3 candidate
+arises from this classification; nothing was fixed in
+this part, per the tranche brief.
 
 ## Phase 8 - items 6-7: watch-page layout crash + @supports (2026-12-04, worktree C:\dev\nct-yt1, browser fd02d26 base + the uncommitted bindings cluster and WOFF2 converter, NO commit)
 
@@ -718,3 +808,192 @@ chain: blocker 5 (slot distribution / shadow-DOM cluster,
 consultation-gated), the @container half of blocker 8, and
 the NEW blockers recorded above (HTMLTemplateElement;
 DOMImplementation.createHTMLDocument).
+## Phase 8 - tranche 2: HTMLTemplateElement + DOMImplementation (2026-12-04, worktree C:\dev\nct-yt1, browser b5b53f5 base, NO commit - parent lands)
+
+Part A (section 121 diagnosis and corrections): see the
+CORRECTION entry appended to the phase-8 gate record
+above. Classification: harness assumption only; no
+product code changed for part A. One further harness
+correction of the same class was needed to complete the
+NCT_FRAG_INDEX=0 gate: section 125's "delivery is not
+synchronous" check posted in one Evaluate and asserted
+in the next, racing the delivery task against the
+assertion Evaluate itself (standalone probe: on a cold
+view the delivery lands first in ANY regime; the FI0
+suite run resolved the race the other way twice,
+deterministically, dying at 1680 ok). The property is
+now asserted inside one synchronous script, where a
+queued delivery cannot interleave; the property asserted
+is unchanged.
+
+Part B - implementation (real semantics, no JS shims):
+
+- Engine (BrowserDocument.cs): template contents live
+  in side maps (templateByHost / hostByTemplate) beside
+  the shadow maps - contents are NEVER children. The
+  rendering rule is the opposite of shadow roots: the
+  content is ordinary DOM, parented to the fragment.
+  CreateElement auto-attaches a contents fragment for
+  template elements; Insert refuses a contents fragment
+  as a child; ReleaseDetached cleans the maps.
+- Engine (HtmlImport.cs): template children import into
+  the contents fragment; the "Template content was
+  omitted" diagnostic is gone. ParityChecks' import
+  transaction expectation was updated accordingly
+  (diagnostics count 2 -> 1) and extended with a
+  contents-fragment assertion.
+- Native Lexbor shim (nct_lexbor_shim.c; rebuilt
+  nctlexbor.dll, SHA-256 91EE17DA...41150): the node
+  walk deliberately skipped descending into template
+  elements (lexbor keeps the contents in a separate
+  fragment), so parsed template contents arrived EMPTY.
+  The walk now traverses the template element's content
+  fragment as its children, for document and fragment
+  parses alike.
+- Bindings (DomBindings.cs): HTMLTemplateElement and
+  DocumentFragment are real interfaces (prototype
+  identity; instanceof via InterfaceHasInstance arms).
+  template.content returns the contents fragment wrapper
+  (nodeType 11, fragment splice semantics, so
+  appendChild(template.content) stamps the content).
+  Insertions into a template redirect to its contents,
+  with adoption on insertion; innerHTML / textContent /
+  clone operate on the contents for templates; deep
+  clone clones the contents into the clone's fresh
+  fragment. Inertness: content is unreachable from the
+  document tree - content scripts do not execute,
+  content produces no layout fragments, and elements
+  inside content are not upgraded; the UA sheet's
+  template{display:none} covers the host element.
+- document.implementation: a stable per-document
+  DOMImplementation object; hasFeature returns true
+  (modern spec); createDocumentType returns a
+  DocumentType object (recorded deviation: a plain JS
+  object carrying DocumentType.prototype, not a facade
+  node). createHTMLDocument(title?) returns an
+  independent detached document (html / head / body; a
+  title element only when an argument is given) with
+  its own implementation object and createElement /
+  createElementNS / createTextNode / createComment /
+  createDocumentFragment / importNode / adoptNode /
+  getElementById.
+- Cross-document operations: importNode / adoptNode on
+  the main document as well, via shared ImportNodeCore /
+  AdoptNodeCore; adoption re-keys the subtree.
+  Recorded deviations: detached documents share the
+  page's facade store - cross-document identity is
+  JS-object level, and importNode clones facade nodes
+  rather than re-parenting foreign ones; template
+  contents' ownerDocument resolves through the host;
+  elements inserted into a detached (non-connected)
+  subtree do not upgrade until they enter a connected
+  context.
+- PRODUCT DEFECT found by section 129 and fixed: an
+  element that was wrapped before its definition
+  registered, while sitting in inert content, was
+  unreachable by the define sweep and never upgraded on
+  insertion (the mutation handler only fired callbacks
+  for already-customized nodes).
+  OnDocumentMutatedForCustomElements now runs an
+  upgrade pass when a subtree enters a connected
+  context (connectedCallback fires inside the upgrade;
+  the callback pass then skips just-upgraded nodes - no
+  double-fire; probe-verified ctor=1, conn=1, exactly
+  once).
+
+Checks section 129 (28 checks, after section 128):
+interface identity, content fragment identity and
+nodeType, content-not-children plus
+document-unreachability, script inertness, no layout
+fragments for content, sibling rendering, inert wrap
+(no constructor or callbacks), stamping (granular:
+children inserted / content emptied / lifecycle exactly
+once at stamping / the stamped script does not run),
+clone deep and shallow, template innerHTML and
+textContent, appendChild into a template,
+ownerDocument, implementation stability and hasFeature,
+createHTMLDocument structure / title / no-title,
+detached-document independence, createDocumentType,
+importNode deep and shallow, importNode of a template,
+adoptNode in both directions, the advisor's named test
+(a template built in a detached document, then
+importNode, then stamping: no premature constructor or
+connectedCallback, lifecycle exactly at stamping, the
+content renders), and adoptNode of a detached template.
+
+Gates (final tree; Checks exe
+C:\dev\nct-yt1\src\Nct.Browser.Checks\bin\Debug\net10.0\Nct.Browser.Checks.exe,
+apphost SHA-256 E0677712...D1; Checks DLL 638A44D4...;
+Core DLL EBABDF46...32B; JavaScriptCore.dll
+55FE02DF...57584CF41):
+
+- Production defaults: 1939 ok / 0 failed (1898
+  tranche-1 baseline + 13 section-121 delta + 28
+  section 129).
+- Three-opt-out (OWNER_PUMP / SNAPSHOT_PAINT /
+  OWNER_INPUT = 0): 1937 ok / 0 failed.
+- NCT_FRAG_INDEX=0: 1939 ok / 0 failed (section 121:
+  46 checks; section 129: 28).
+- Four-opt-out: 1937 ok / 0 failed.
+- ParityChecks: exit 0.
+
+Close-out - instrumented YouTube re-attempts (Release
+app exe SHA-256 CD54F3A4...5293, UA pinned on both
+engines, 1280x800, stable settle; outputs
+C:\dev\yt-attempts\home-t2\, watch-t2\, home-t2-dom\):
+
+Homepage:
+
+- Script throws: 1 (tranche-1 close-out: 2 of 40).
+  Script 27 (base.js) now executes past
+  HTMLTemplateElement to completion - the tranche-1
+  first blocker is FIXED on the real page. The polyfill
+  bundle (script 7) gets past
+  document.implementation.createHTMLDocument - the
+  tranche-2 second target, FIXED - and now throws
+  ReferenceError: Can't find variable: MouseEvent.
+- ShadyDOM (the advisor's question): the page's own
+  inline configuration sets window.ShadyDOM =
+  {force:true, preferPerformance:true, noPatch:true} -
+  YouTube FORCES the ShadyDOM polyfill path even when
+  native shadow roots are available. The polyfill
+  bundle is therefore on the construction path; NCT's
+  native shadow implementation is not what this page
+  exercises.
+- Construction outcome UNCHANGED: ytd-app never
+  upgraded, no ytd-page-manager / ytd-browse created,
+  the static skeleton never replaced. Correspondence
+  identical to tranche 1: NCT 205 boxed, Chrome 200
+  boxed, matched 1 (ytd-masthead), only-in-NCT 204 /
+  only-in-Chrome 199, verdict INCOMPARABLE - still
+  different page states, not a layout mismatch. With
+  base.js clean, the evidence points at the forced
+  polyfill bundle's death as the construction blocker:
+  NEW FIRST BLOCKER = the missing UI event constructors
+  (MouseEvent first; KeyboardEvent also absent -
+  probe-verified; Event and CustomEvent exist).
+
+Watch (aqz-KE-bpKQ):
+
+- Script throws: 3. Script 7: MouseEvent, as above.
+  Script 36: TypeError: window.matchMedia is not a
+  function (matchMedia absent entirely). Script 25 (the
+  player bundle): the previously UNATTRIBUTED throw is
+  now attributed - playerBootstrap -> create -> the
+  player's createElement chain (player base.js line
+  7001) -> document.createElementNS works, but the SVG
+  <use> construction calls setAttributeNS, which NCT
+  does not implement (probe: typeof
+  element.setAttributeNS === 'undefined'; the call
+  throws TypeError). Also noted on the same probe:
+  element namespaceURI reads undefined.
+- Correspondence: NCT 30 boxed vs Chrome 3281 boxed,
+  matched 6, only-in-NCT 19 / only-in-Chrome 3270,
+  verdict INCOMPARABLE (the player bootstrap is dead in
+  NCT).
+
+Tranche-3 candidates named by this close-out (not built
+here): the UI event constructors (MouseEvent /
+KeyboardEvent family), window.matchMedia, and
+setAttributeNS (with the namespace surface generally:
+getAttributeNS, namespaceURI).
