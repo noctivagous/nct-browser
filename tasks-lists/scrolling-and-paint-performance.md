@@ -2347,3 +2347,429 @@ paint/pointer conversion at 150% remains unverified.
   integration/next has its own sections; numbering must be
   reconciled at landing, as the Report-5 record describes).
 
+
+## Report 7 (2026-12-03, advisor ruling on Report 6 executed: the concurrency defect, owner-queue input, horizontal corrections, decomposition, lifecycle + attribution)
+
+All work in the integration worktree (browser e3b0051 / engine
+337ad84 at the start). No commits or pushes in this pass; the
+parent lands. Every bench/gate run records its exe path and the
+exe + JavaScriptCore.dll SHA-256 (app exe for all Report 7 runs:
+581BFAB1...EE124405 - the apphost stub, which does not embed IL
+and so does not change across this pass's builds;
+JavaScriptCore.dll 55FE02DF...57584CF41, unchanged). Benches ran
+under sb-own.ps1 discipline only. Final gate: **Checks 1529 ok /
+0 failed** (1467 at Report 6 + 30 in new section 113 + 27 in new
+section 114 + 5 new assertions in section 112), **Checks with
+NCT_FRAG_INDEX=1: 1529 ok / 0 failed** (the index evidence pack,
+WS1), ParityChecks exit 0, app build 0 errors.
+
+### WS1 (P0) - Concurrent relayout: ROOT-CAUSED, CORRECTED, regression-gated
+
+The Report 6 defect: during the lifecycle navigation cycles
+under owner+snapshot, two relayouts ran concurrently (UI thread +
+a second thread) and one threw InvalidOperationException -
+"Operations that change non-concurrent collections must have
+exclusive access" - from concurrent mutation of a non-concurrent
+collection; the paint caught it and the app recovered.
+
+The collection: `PageContext.Controls`, a plain
+Dictionary<string, ControlState> per context, structurally
+written only by GetOrCreateControlState (reached from box
+generation's control-metrics callback, i.e. DURING layout). The
+rig's debug log holds the same exception signature recurring
+across months (10:44, 11:42, 13:18, 15:29, 15:38, 21:59, 23:40)
+with stacks Dictionary.set_Item / TryGetValue <-
+GetOrCreateControlState <- GetControlMetrics <-
+BoxGeneration.Generate <- Relayout <- Paint; at 15:29 the paired
+lines 28 ms apart ("[script] script run after publication
+failed" + "[paint] InvalidOperationException") are the two
+threads of one event. The defect predates owner+snapshot.
+
+The mechanism, evidence-discriminated (the hypotheses the ruling
+named, each settled): layout had NO serializer of its own.
+Relayout borrowed the JS engine's gate, resolved from the view's
+mutable `current` at entry, while RelayoutCore independently
+re-resolved `current`. (a) The gate itself is NOT defective -
+where taken, it serializes. (b) Gate-bypassing callers EXIST:
+between Publish(context) and engine creation the current context
+has no engine (its JsEngine is null until the script stage's
+EnsureEngine, which runs AFTER the pipeline's pre-script layout
+checkpoint), so Relayout, Paint and TryPaintRelayout all ran the
+layout with no lock at all - and TryPaintRelayout's no-engine
+branch did so explicitly ("ungated"). For SCRIPTLESS pages no
+engine is ever created: the window is permanent. Slashdot has
+form controls (the dictionary gets populated); the lifecycle
+cycle's other pages mostly do not - consistent with the defect
+appearing on the Slashdot cycle. (c) A gate/context mismatch
+(TOCTOU) was also live: a caller resolving the gate from context
+A could enter the operation after Publish swapped current to B,
+laying out B under A's gate or none. (d) Lock scope was
+incomplete in a second way: publication was INCREMENTAL -
+RelayoutCore assigned context.Styles before geometry,
+context.Layout mid-operation, the revision record after, and
+the committed fields one by one; a throw during child-frame
+layout or the committed capture left a partially published
+layout in place, and gate-free snapshot paints read the
+committed fields one by one (torn generations possible). (e)
+Cross-context shared state: ONE further instance - the
+view-level committedControlPaint cache, written by gated paints
+and read by gate-free snapshot paints with no lock. Committed
+derivations did not alias live mutable layout state (separate
+objects), but were read field-by-field, which is the same
+exposure one level up.
+
+The correction (at the source; no concurrent-collection
+substitution, no exception suppression): every PageContext now
+owns a LayoutGate, created with the context and never replaced.
+Lock order is engine gate outer, LayoutGate inner, everywhere.
+Relayout captures the context ONCE and runs the operation under
+both gates; RelayoutCore takes the context as a parameter,
+computes EVERYTHING into locals (cascade, styles, boxes,
+geometry, child frames from the local layout, the committed
+derivations from the same locals) and publishes at ONE point:
+styles, layout, the revision record, the interaction snapshot,
+and the committed state - the six committed fields replaced by
+ONE immutable CommittedState bundle swapped with a single
+reference assignment, which gate-free paints now read by taking
+the bundle reference once. A failure anywhere before the
+publication point publishes NOTHING (the previous state stays,
+and the stale revision record makes the next caller retry).
+TryPaintRelayout tries LayoutGate(0) in both branches; a layout
+in progress makes the paint fall back to the committed snapshot
+instead of running a second, unserialized layout (the behaviour
+change is deliberate and recorded here). GetOrCreateControlState
+and GetControls take the LayoutGate, so the dictionary's
+structural mutation and enumeration have one owner discipline;
+committedControlPaint takes its own small gate. The tail
+notification rule is made explicit: a layout that does not hold
+the engine gate never blocks on it (the ungated post), which is
+what keeps the lock order acyclic. Test seams: two layout hooks
+(entered / publishing) plus per-context concurrency counters
+(ActiveLayouts / MaxConcurrentLayouts).
+
+The deterministic regression (new section 113, 30 checks): a
+scriptless controls fixture (240 checkbox+text pairs, 722
+fragments - no engine ever, the permanent pre-engine window).
+Phase 1 forces the original overlap by construction: the first
+layout is held open at the entered hook while a second relayout
+is attempted from another thread. PRE-FIX RUN: the section
+failed deterministically at that assertion - "while the first
+layout is held, a second layout of the same context cannot
+enter (entered=2)" - with 1469 ok lines (1467 baseline + the
+section's first two checks). This is the failure class,
+reproduced on demand, not by timing luck. POST-FIX: the second
+layout cannot enter (entered stays 1), MaxConcurrentLayouts ==
+1, no exceptions, cache-hit identity proves the second layout
+published last and intact. Phase 2: publication atomicity - a
+layout held at the publishing hook leaves the previous committed
+bundle fully in place; on release, layout and bundle publish
+together. Phase 3: the overlap + a bounded stress (4 relayout
+threads x 25 + a concurrent paint thread x 25) across all four
+flag combinations (owner off/off, snapshot on, owner on, both
+on): zero exceptions, max concurrency 1 in every cell, and a
+post-stress DOM mutation is laid out (no lost invalidation).
+Phase 4: the correction does not reintroduce gate-blocked
+presentation - a snapshot paint during a held layout presents
+the committed state in 1 ms and starts no layout of its own.
+
+INDEX INDEPENDENCE (verdict + evidence pack): the mechanism
+requires NO owner or snapshot participation - it predates both
+flags and the pre-engine window is configuration-independent -
+so the index-only configuration (owner off, snapshot off, index
+on) CAN encounter the same unsafe layout ownership, through the
+baseline mechanism. The index itself is not a participant: it
+is built inside the layout's committed capture, is immutable
+after FragmentBandIndex.Build, adds no relayout caller and no
+shared mutable state. The correction is unconditional (not
+flag-gated), so after the fix the deterministic regression
+cannot trigger in ANY configuration. Evidence pack for the
+advisor's activation decision: (1) this mechanism analysis;
+(2) full Checks with NCT_FRAG_INDEX=1 - 1529 ok / 0 failed,
+identical count to the default configuration, section 113
+included; (3) section 111 index pixel equivalence and section
+108 within that run; (4) ParityChecks exit 0 and app build 0
+errors on the same tree. The index default is NOT flipped in
+this pass; activation remains the separate approved step.
+
+### WS2 (P0) - Owner-queue input dispatch: PROTOTYPE BUILT, acceptance measured
+
+Design: native UI enqueues document input; the document's
+execution owner processes it. The engine gains RunOwnedHostWork
+(runs host work on the claimed owner thread under the gate;
+throws from any other thread - input processed anywhere else
+would be the Report 6 defect in a new costume). JsExecutionOwner
+gains a host-work queue: PostHostWork never waits and never
+executes; the loop drains queued items BEFORE each task batch,
+one item per engine stack, so promise checkpoints drain between
+items exactly as between tasks; an exit drain runs remaining
+items through the gate as the loop ends so retired-document
+input is discarded deterministically by the item itself. The
+view gains OwnerInputEnabled (NCT_OWNER_INPUT=1, effective only
+with the owner pump and a claimed owner): DispatchClick captures
+the context and posts (context, coordinates, timestamp) and
+returns immediately; ProcessQueuedClick runs on the owner -
+discards by identity when the context is retired or no longer
+current, otherwise runs the existing dispatch core (target
+resolution, control activation, listener dispatch), decides the
+link default action AFTER the handlers (raising
+LinkNavigationRequested), then raises QueuedInputProcessed for
+the shell's marshalled focus follow-up. The shell's tap handler
+decides NOTHING synchronously for a queued click (no navigation
+from pre-dispatch state - including a link the page would have
+prevented); the debug server's /click answers {ok, queued:true}
+and leaves the follow-up to the view event. Prototype boundary,
+recorded: the file-picker follow-up is not marshalled in this
+slice; queued input covers clicks (pointer move, wheel and keys
+keep their existing paths - see the transfer below).
+
+Acceptance (new section 114, 27 checks): engine level - posted
+host work executes on the owner thread (item thread == owner
+thread != poster), and RunOwnedHostWork from a non-owner thread
+throws. View level - the UI acknowledgement is the post (0 ms);
+the checkbox sequence lands in browser order on the owner
+(cb-click checked=true, cb-promise, cb-input, cb-change - the
+promise reaction drains after the click dispatch, before the
+activation events and before the next queued item's handler:
+checkpoint semantics preserved); an unprevented link click
+raises the navigation event with the resolved target, a
+prevented one raises nothing; focus + the Report 6 typing
+semantics survive the queued path (click focuses, InsertText
+fires exactly one input event, Backspace edits). The Report 6
+long-click experiment in miniature: a click posted into a
+2,500 ms owner-busy callback acknowledges in 0 ms (Report 6's
+synchronous path waited ~6,500 ms for the gate alone, 14,907 ms
+end-to-end) and completes after 2,115 ms - the two latencies
+are separate, and the page's work was neither pre-empted nor
+duplicated. Retired-document input queued behind a busy
+callback is discarded on navigation, and the new document is
+live. Live-app confirmation: WS5 runs 1-3 below ran with
+owner-input on; run 5 proves flags-off restores the synchronous
+/click response shape.
+
+### WS3 (P1) - Horizontal overflow corrections: the three divergences, corrected and asserted
+
+Section 112's printed measurements are assertions now (5 new
+checks). D1 transformed content: the engine's overflow
+derivation (new Engine.ComputeScrollableOverflow) contributes
+each fragment's border box under its box's composed transform -
+a port of the paint-time transform composition onto the box
+tree (same function set, origin rules and whole-value
+invalidation; double precision instead of Skia floats) -
+translateX(2000px) content now reports overflow width 2408
+(the transformed extent 2400 + the body's 8 px margin), i.e.
+scroll-reachable. D2 clipped descendants: overflow trapped by
+an applicable clipping ancestor (overflow hidden/clip/scroll/
+auto, per axis) clamps at the ancestor's padding box - the
+2,000 px child of the 300 px overflow:hidden parent now leaves
+no horizontal range at an 800 viewport (pre-correction: 2008),
+and at a 250 viewport the range ends at the parent's extent
+(308, asserted in (300, 400)). D3 root overflow-x:hidden: the
+root's effective overflow (its own, or the body's propagated
+when the root's is visible) clamps the USER range per axis to
+the viewport strip - ScrollableOverflow width 800 - while the
+new UnrestrictedScrollableOverflow keeps the full extent
+(2400+) for programmatic scrolling, proven at the view level by
+a programmatic paint at offset 1600 presenting the wide bar.
+The ink-vs-scrollable distinction is untouched (border boxes
+only, as before). Recorded approximations and caveats: a
+clipping ancestor that is itself transformed clips at its
+transformed AABB (exact when untransformed, the common case);
+the root box contributes untransformed; the shell sizes the
+ScrollViewer host from ScrollableOverflow (the user range), so
+native-extent programmatic scrolling under root-hidden is
+bounded by the host extent - the view-level offset/paint path
+is unclamped, as proven; anything beyond these three
+divergences remains open (no general overflow implementation
+was built). Cost of the corrected pass, from WS4's profiling:
+16.7 ms cold / 6.1 ms warm on Slashdot (5,959 fragments),
+68 ms on many-fragments (73,206 fragments). ParityChecks exit
+0 (the TS engine has no ScrollableOverflow field; the change is
+C#-only).
+
+### WS4 (P1) - Relayout-core decomposition: PROFILED (no optimisation built)
+
+Method: NCT_LAYOUT_PROFILE=1 instrumentation (engine-side
+ProfileRun: LayoutBox SELF time per box kind via a frame stack,
+top-level intrinsic and positioned timing with call counts, a
+measurer decorator counting calls / distinct (text, size, face)
+triples / time at the host measurer, per-box LayoutBox visit
+counts, overflow-pass timing; view-side child-frame and
+committed-preparation segments). One report per layout, logged
+under [layout]. Fixtures: the captured Slashdot page and
+many-fragments, served locally; the app's own phase line gives
+cascade / boxes / geometry. Overlaps are stated, not hidden:
+measurement time is inside the formatting and intrinsic
+figures; positioned time is inside formatting self time.
+
+Slashdot captured (5,959 fragments, 636 boxes, 1,175 elements):
+- Layout A (1024 wide, the pre-script checkpoint): total
+  1,129 ms = cascade 541 (match 468, element loop 66, offer 25,
+  resolve 13; 3,383 rules, 2,979 distinct selectors, 417 memo
+  hits) + boxes 74 + geometry 514.
+- Geometry 514: formatting self - block 367.4, inline 102.6,
+  table 23.5, flex 0, grid 0 (sum 493.5; remainder ~20 is
+  line-layout glue outside LayoutBox frames). Intrinsic
+  top-level 24.9 (264 calls; 251 min-content + 251 max-content
+  calls in total). Positioned top-level 64.2 (193 calls).
+  Text measurement 229.9 - 17,696 calls reducing to 4,547
+  distinct triples (3.9 asks per distinct measurement), timed
+  at the host measurer including its cache. Overflow
+  derivation 16.7. Committed preparation 12; child frames 0;
+  publication is the assignment block (negligible by
+  construction).
+- Layout B (1084 wide, post-resize): total 764 = cascade 422 +
+  boxes 13 + geometry 329 (block 252.4, inline 59.0, table
+  11.1; intrinsic 19.8; positioned 34.2; measurement 179.5 with
+  the IDENTICAL 17,696 calls / 4,547 distinct; overflow 6.1;
+  committed preparation 4).
+- (Report 6's Slashdot figures - cascade 186, relayout
+  647-970 - were the live site; these are the captured fixture
+  in this pass's harness. Same shape: cascade and the geometry
+  core are the two masses.)
+
+many-fragments (73,206 fragments, 36,603 boxes, 36,607
+elements, 105 rules / 87 selectors):
+- Total 4,461 ms = cascade 763 (element loop 548, offer 314,
+  resolve 179 - with 36,607 elements against 105 rules this
+  fixture's cascade is element-count-bound, the opposite of
+  Slashdot's selector-bound cascade) + boxes 198 + geometry
+  3,499.
+- Geometry 3,499: formatting self - inline 2,674.1, block 750.8
+  (sum 3,424.9; remainder ~74). Intrinsic top-level 909.0 -
+  54,000 top-level calls (27,000 min-content + 27,000
+  max-content: both contents computed, per box, afresh).
+  Positioned ~0 (1 call). Text measurement 1,540.5 - 245,114
+  calls reducing to 10,318 distinct triples (23.8 asks per
+  distinct measurement): the single largest identified
+  component, ~44% of geometry. Overflow derivation 68.0.
+  Committed preparation 40; child frames 0.
+
+Repeated calculations WITHIN a single layout (the question
+posed): box layout itself repeats NOTHING - on both fixtures
+every box is laid out exactly once per layout (LayoutBox calls
+== distinct boxes; max visits 1). The repetition lives one
+level down: (1) measurement asks repeat 3.9x / 23.8x over the
+distinct triples - the host cache absorbs the shaping cost, but
+the ask (and its key) is paid per call, inside inline
+formatting above all; (2) intrinsic sizing recomputes both
+content widths per consumer with no within-layout memo
+(54,000 top-level computations for 36,603 boxes on
+many-fragments). Across layouts, a resize re-runs everything
+identically (the same 17,696 asks) - no cross-layout memo
+survives; that is context, not within-layout repetition. No
+optimisation was built on this, and no cascade-cache experiment
+was run (not authorised; the closed items stay closed).
+
+### WS5 (P1) - Lifecycle retest + latency attribution
+
+Lifecycle (owner+snapshot+owner-input unless noted; debug
+endpoint driven, sb-own discipline): navigation cycles
+(tall, gate-timer-3000, short, wide, slashdot-captured, short)
+6/6 completed, ack 1-245 ms, eval live on every page, ZERO
+exception lines and ZERO concurrent-collection hits in the
+slice (the WS1 defect's signature absent under the same cycle
+shape that produced it in Report 6); navigation during an
+owner-busy window ack 36 ms and completed; a fetch in flight
+across navigation ack 38 ms, completed, no exceptions.
+Shutdown DURING an actual busy callback (the Report 6
+partial): gate-timer-8000, settled at launch+2,110 ms, the
+busy window spanning ~launch+2.5 s to ~launch+10.5 s; a
+graceful close issued at launch+5,167 ms - provably inside -
+exited in 238 ms with exit code 0, ~5 s before the callback
+would have completed (the owner never logged the batch's
+completion). A first attempt whose close landed after the
+window (launch+40 s) also exited gracefully (437 ms, code 0)
+and stands as the after-window control. Feature-disable
+verification (fresh process, all flags off): eval live, /click
+returns the synchronous response shape (defaultPrevented /
+followedLink, no queued marker), zero owner lines, zero
+snapshot-paint lines, navigation settled - the prototypes are
+fully inert when their flags are off.
+
+FINDING (transfer-ordering gap; not introduced by this pass,
+priced for the default-on decision): in the cycles run, only 1
+of 7 published contexts shows "ownership transfer requested" /
+"settled ownership claimed" (7 published, 6 owners started).
+The owner is created inside EnsureEngine under a
+ReferenceEquals(current, context) guard, and SettleOwnership
+runs at the end of the navigation pipeline; when a context's
+engine and owner are first created AFTER its pipeline's
+SettleOwnership call - routine under rapid navigation, where
+the next navigation supersedes and the engine is created by a
+later probe - the transfer is never replayed, the owner never
+claims, and settled work falls back to the pre-owner pump.
+Pages function (no exceptions; eval and timers live), but the
+settled-owner guarantee - and with it queued input, which
+engages only on a claimed owner - silently does not hold for
+those contexts. Recommended correction (not built): replay the
+transfer when an owner is created for an already-settled
+context, or have SettleOwnership ensure the owner exists.
+
+Latency attribution (owner+snapshot+index+owner-input,
+visual-bands fixture, a scroll input issued ~1.5 s into the
+fixture's 10 s owner-busy callback - regime proven from the
+log: the owner thread is silent from 19:46:58.861 through the
+input at 19:47:00.4): UIA acknowledgement (SetScrollPercent
+return) 14 ms; input receipt -> offset change 17 ms observed
+(the log's [wheel] scrolled line at 19:47:00.512); offset
+change -> paint entry 3 ms (.512 -> .515); snapshot
+acquisition ~2 ms (.515 -> .517: the committed bundle, read
+with the owner busy - no gate wait; WS1's invariant in
+production shape); indexed paint ~3 ms (.517 -> .520; visited
+242, drawn 26 - a small fixture; large-page indexed surface
+paints measured 5-8 ms in Report 6); paint completion ->
+first changed capture <= 32 ms (presentation + sampling).
+First pixel: 53 ms total, at a 22 ms median capture cadence
+(sampling uncertainty +/-22 ms). Against Report 6's 199-209 ms
+for the both-configuration: that endpoint sampled at ~200 ms
+cadence, so its figure was dominated by sampling granularity;
+the delta is primarily the endpoint, secondarily configuration
+(the index is on here). The remaining ~200 ms question is
+answered: there is no hidden ~150 ms pipeline stage - the
+pipeline's own share (receipt -> paint complete) is ~25-40 ms,
+and the rest was the measuring instrument.
+
+### Transfers (recorded in this pass, not built)
+
+- KeyboardEvent / WheelEvent / PointerEvent machinery is
+  assigned to the DOM events / platform programme, with a
+  shared execution-owner integration contract: page-visible
+  input events are document work and, in owner mode, must be
+  dispatched by the document's execution owner through the WS2
+  lane (engine RunOwnedHostWork + owner PostHostWork), never
+  synchronously on the UI thread. Wheel integration is a
+  dependency of final scrolling acceptance.
+- The class-selector-on-script-created-elements defect
+  (Report 6 WS2 incidental finding) is assigned to the DOM/CSS
+  programme.
+
+### Still open after Report 7
+
+- Index default NOT flipped: the WS1 evidence pack is
+  delivered; activation is the advisor's separate approved
+  step.
+- Owner + snapshot default-on remains unauthorised; the
+  transfer-ordering gap (WS5 finding) joins the readiness
+  list.
+- WS2 prototype boundaries: the file-picker follow-up is not
+  marshalled; queued input covers clicks only.
+- D3 shell caveat: the ScrollViewer host extent follows the
+  user range, so native-extent programmatic scrolling under
+  root overflow:hidden is bounded by the host (the view-level
+  path is proven unclamped).
+- WS3 approximations: transformed clipping ancestors clip at
+  their transformed AABB; the root box contributes
+  untransformed to the overflow union.
+- Carried, unchanged: the user's thumb-drag hand test; the
+  spin incident (no recurrence in this pass either); 150%
+  display-scale, direction-reversal and diagonal-resize
+  measurements; Report 6 residuals (redirect identity for a
+  first dynamic import, data:/blob: module URLs,
+  document.readyState reads null, Tom's
+  window.reliableDOMContentLoaded + unsupported-selector
+  items); release publication only on the user's explicit
+  word.
+- Checks sections 113-114 are new in this pass and section 112
+  grew by 5: the same landing care as sections 107-112
+  (numbering reconciliation against the Tier 3 sections at
+  landing).
