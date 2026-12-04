@@ -997,3 +997,192 @@ here): the UI event constructors (MouseEvent /
 KeyboardEvent family), window.matchMedia, and
 setAttributeNS (with the namespace surface generally:
 getAttributeNS, namespaceURI).
+
+## Phase 8 - tranche 3: UI event constructors, matchMedia, namespace attribute surface (2026-12-04, worktree C:\dev\nct-yt1, browser aa3d147 base, NO commit - parent lands)
+
+All three items named by the tranche-2 close-out.
+Checks were written fail-first (the pre-implementation
+run passed everything before section 130 and halted at
+"130: the UI event constructor family exists").
+
+Item 1 - UI event constructors (Checks section 130,
+18 checks). UIEvent / MouseEvent / PointerEvent /
+KeyboardEvent / FocusEvent / WheelEvent / InputEvent /
+CompositionEvent are real host-class interfaces over
+the existing EventState machinery: one state record
+gained a Kind tag plus the per-kind fields, each kind
+has its own class beside the Event class, construction
+dispatches on the kind (init dictionaries parsed per
+kind: client/screen coordinates, button/buttons,
+relatedTarget, modifier state via getModifierState;
+key/code/location/repeat/isComposing; deltaX/Y/Z and
+deltaMode; data/inputType/isComposing), and the
+Symbol.hasInstance switch gained an arm per kind.
+Prototype chains run MouseEvent -> UIEvent -> Event
+(PointerEvent -> MouseEvent; KeyboardEvent / FocusEvent
+/ WheelEvent / InputEvent / CompositionEvent ->
+UIEvent), instanceof holds across the chain, and
+constructed events flow through the existing dispatch
+path with their init defaults. PointerEvent fell out
+of the MouseEvent shape (pointerId / pointerType /
+isPrimary added) and is included, not deferred.
+Recorded deviations: InputEvent carries no
+dataTransfer; KeyboardEvent carries no legacy
+charCode / keyCode. WheelEvent is construction-only
+here, as tasked - wheel DISPATCH integration belongs
+to the DOM-events programme and is not pre-empted.
+
+Item 2 - window.matchMedia (Checks section 131,
+9 checks). MediaQueryList reuses the engine's ONE
+media evaluator: the query is parsed by
+CssStylesheetParser.TryParseMediaCondition and
+evaluated by CssMediaContext against the live
+viewport - the same code the cascade's @media uses;
+no second evaluator exists. `matches` is read live on
+every access; `media` returns the query string;
+change events (a MediaQueryListEvent interface with
+media / matches) are delivered from
+NotifyLayoutChanged when an evaluation flips:
+exactly one event per boundary crossing, none for a
+resize that does not cross, removed listeners receive
+nothing while `matches` still tracks. Two defects
+were found by the checks and fixed during the item:
+(a) onchange fired after addEventListener listeners
+regardless of registration order - the handler store
+is now ONE ordered list in which the onchange entry
+sits at its set time, so delivery order is
+registration order across both kinds; (b) the legacy
+addListener was wired to the two-argument
+addEventListener handler, whose arity check silently
+skipped the one-argument legacy call - addListener /
+removeListener now have dedicated one-argument entry
+points (type implicitly "change"). Recorded
+deviations: MediaQueryList.dispatchEvent delivers to
+its own listeners but does not set the event's
+target / currentTarget (those are node-shaped in
+these bindings); the evaluator's feature set is the
+width/height family, so e.g. orientation queries
+evaluate false - pre-existing evaluator scope, not a
+tranche-3 fork.
+
+Item 3 - namespace attribute surface (Checks section
+132, 13 checks). Engine (BrowserDocument.cs):
+namespaced attributes are stored under U+0001-encoded
+keys (namespace, localName, prefix) beside the plain
+qualified-name entries; Node.GetAttribute falls back
+to NS entries by qualified name, so plain-name
+consumers (SvgPainter's GetAttribute("xlink:href"))
+resolve namespaced values; the Attributes snapshot
+excludes encoded keys; SetAttributeNS replaces the
+same (namespace, localName) pair regardless of prefix
+and records the mutation under the qualified name.
+Bindings: setAttributeNS / getAttributeNS /
+hasAttributeNS / removeAttributeNS /
+getAttributeNodeNS / setAttributeNodeNS on Element,
+Attr host objects (name / value / namespaceURI /
+prefix / localName / ownerElement, value writes
+through to the store), document.createAttribute /
+createAttributeNS, and DOM validate-and-extract for
+qualified names (InvalidCharacterError /
+NamespaceError, including the xml / xmlns namespace
+rules; a null or empty namespace takes the plain
+path). Element namespaceURI / prefix / localName now
+read from the store: parsed SVG elements carry the
+SVG namespace and their local name, HTML elements
+read the XHTML namespace, localName is lowercased for
+HTML-namespace elements. The section's fixture builds
+an SVG <use> end to end (createElementNS + setAttributeNS
+xlink:href): it joins the tree, lays out, and the href
+resolves through the plain-name lookup. Recorded
+deviations: element.prefix reads null always (the
+store keeps local names only; createElementNS strips
+prefixes at creation - pre-existing); createElementNS
+with an empty namespace reads namespaceURI as the
+XHTML namespace (the store cannot distinguish the two
+creations).
+
+Gates (final tree; Checks exe
+C:\dev\nct-yt1\src\Nct.Browser.Checks\bin\Debug\net10.0\Nct.Browser.Checks.exe,
+apphost SHA-256 99BFF433...E1CA12; JavaScriptCore.dll
+55FE02DF...57584CF41):
+
+- Production defaults: 1979 ok / 0 failed (1939
+  tranche-2 baseline + 40 new: section 130 = 18,
+  section 131 = 9, section 132 = 13; per-section
+  counts verified in the gate log, sections 121 = 46
+  and 129 = 28 unchanged).
+- Three-opt-out (OWNER_PUMP / SNAPSHOT_PAINT /
+  OWNER_INPUT = 0): 1977 ok / 0 failed (the standing
+  -2 regime delta).
+- ParityChecks: exit 0.
+
+Close-out - instrumented YouTube re-attempts (Release
+app exe SHA-256 2D27307D...F17840, freshly built from
+the tranche-3 tree; UA pinned on both engines,
+1280x800, stable settle; outputs
+C:\dev\yt-attempts\home-t3\, watch-t3\, home-t3-dom\,
+watch-t3-dom\):
+
+Homepage (39 scripts served this run; 40 in tranche 2
+- serving variance):
+
+- Script throws: 2 (tranche 2: 1 of 40) - but both
+  moved DEEPER, and the tranche-2 throw is gone.
+  Script 7 (webcomponents-sd.js, the forced ShadyDOM
+  polyfill bundle) passes MouseEvent - tranche-3
+  item 1 FIXED on the real page - and now dies at
+  TypeError: undefined is not an object (evaluating
+  'b.prototype'). Script 26 (a later bundle) now
+  reaches the same shape of failure ('e.prototype').
+- Identification of the script-7 failure, from the
+  served bundle's own source (webcomponents-sd.vflset,
+  desktop build 83407742): its interface patch table
+  calls the patcher on window.HTMLSlotElement
+  UNGUARDED (neighbouring entries are guarded with
+  `window.HTMLSlotElement?null:...`; the patch call
+  `N(a,M.HTMLSlotElement)` is not). NCT exposes no
+  HTMLSlotElement global at all (the bindings contain
+  no occurrence of the name), so the patcher reads
+  .prototype of undefined - the exact error observed.
+  Script 26's specific global is NOT identified; the
+  error shape is the same.
+- Construction outcome UNCHANGED: the DOM census
+  finds 0 ytd-* elements (tranche 2 also 0); ytd-app
+  never upgraded. Correspondence: NCT 205 boxed,
+  Chrome 201 boxed, matched 1, only-in-NCT 204 /
+  only-in-Chrome 200, verdict INCOMPARABLE - still
+  the served skeleton vs the constructed app.
+
+Watch (aqz-KE-bpKQ; 49 scripts, as tranche 2):
+
+- Script throws: 2 (tranche 2: 3). Script 36's
+  window.matchMedia throw is GONE - item 2 FIXED on
+  the real page. The player bundle (script 25) no
+  longer aborts in its createElement / setAttributeNS
+  path - item 3 FIXED on the real page: it now
+  executes to player base.js line 6016 (function yAa,
+  player_es6_tcl build) before throwing an Error
+  whose message the harness's exception
+  stringification does not surface (it prints the
+  stack head only). Script 7 dies as on the homepage.
+- Correspondence: NCT boxed 30 -> 41, Chrome 3281 ->
+  3299, matched 6 -> 7 (4 ambiguous in both runs),
+  verdict INCOMPARABLE. The element growth is the
+  player bootstrap getting further before it dies;
+  the DOM census still finds 0 ytd-* renderers.
+
+NEW FIRST BLOCKER: missing interface globals that
+the forced polyfill patches unconditionally -
+HTMLSlotElement identified by name (bundle source +
+bindings evidence); the family plausibly has further
+unidentified members (script 26). Size judgement:
+SMALL as a surface item - expose the missing
+interface objects as patchable constructors in the
+bindings' interface table. What it unlocks is the
+standing cluster, and the distinction matters: once
+the polyfill installs, construction exercises
+ShadyDOM's slot distribution and patching semantics
+against our DOM, which remains the consultation-gated
+cluster-opening item (slot distribution). The
+blocker itself is not the cluster; it is the door
+to it.

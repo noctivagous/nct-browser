@@ -695,3 +695,34 @@ section.
   throw is attributed to the missing setAttributeNS in
   its createElement / SVG <use> path; window.matchMedia
   is also absent (script 36).
+
+## Phase 8 tranche 3 - homepage + watch re-attempts (2026-12-04)
+
+Re-run on the tranche-3 tree (browser aa3d147 + the
+tranche-3 changes, uncommitted; Release app exe SHA-256
+2D27307D...F17840; UA pinned, 1280x800, --settle stable).
+Outputs: C:\dev\yt-attempts\home-t3\, watch-t3\ (plus
+home-t3-dom\ and watch-t3-dom\ censuses). Full record:
+tasks-lists/youtube-capability-programme.md, tranche-3
+section.
+
+- Homepage: verdict INCOMPARABLE (exit 2);
+  correspondence unchanged (NCT 205 boxed, Chrome 201
+  boxed, matched 1, only-in-NCT 204 / only-in-Chrome
+  200) - still skeleton vs constructed app. All three
+  tranche-3 surfaces verified on the real page: the
+  polyfill bundle passes MouseEvent and dies deeper, at
+  an unguarded patch of window.HTMLSlotElement (a
+  global NCT does not expose); 0 ytd-* elements in the
+  census, as in tranche 2.
+- Watch: verdict INCOMPARABLE; NCT boxed 30 -> 41,
+  Chrome 3281 -> 3299, matched 6 -> 7 (4 ambiguous both
+  runs). Script throws 3 -> 2: the matchMedia throw is
+  gone and the player bundle runs past its
+  createElement / setAttributeNS path to base.js:6016
+  before throwing; the polyfill dies as on the
+  homepage. New first blocker = missing interface
+  globals the polyfill patches unconditionally
+  (HTMLSlotElement identified; small surface item,
+  door to the consultation-gated slot-distribution
+  cluster).
