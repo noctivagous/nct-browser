@@ -64,6 +64,19 @@ public class PageFetcher : IResourceFetcher
     /// already presents.</summary>
     public const string UserAgentString = "NctBrowser/0.1";
 
+    /// <summary>Host-set override for the presented identity, or
+    /// null (the default) to present UserAgentString. Headless
+    /// tooling pins both engines to one user agent so a comparison
+    /// measures rendering of the SAME served document rather than
+    /// two different served variants; the override must be set
+    /// before a fetcher is constructed (clients capture the string
+    /// when they are built).</summary>
+    public static string? UserAgentOverride { get; set; }
+
+    /// <summary>The identity actually presented, on the wire and to
+    /// scripts: the override when one is set, else UserAgentString.</summary>
+    public static string EffectiveUserAgent => UserAgentOverride ?? UserAgentString;
+
     public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateCheckedClient(Cookies); checkedNoCookiesClient = CreateCheckedClient(null); }
     public PageFetcher(HttpClient client) => this.client = client;
     /// <summary>The checked client must use a handler with automatic redirects disabled.</summary>
@@ -71,7 +84,7 @@ public class PageFetcher : IResourceFetcher
     private static HttpClient CreateClient(bool allowRedirect, CookieJar cookies)
     {
         var client = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, AllowAutoRedirect = allowRedirect, CookieContainer = cookies.Container, UseCookies = true });
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgentString);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(EffectiveUserAgent);
         return client;
     }
 
@@ -129,7 +142,7 @@ public class PageFetcher : IResourceFetcher
             ConnectCallback = ConnectCheckedAsync,
         };
         var client = new HttpClient(handler);
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgentString);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(EffectiveUserAgent);
         return client;
     }
 

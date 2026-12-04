@@ -35,6 +35,17 @@ internal static class Program
         }
         catch (Exception ex)
         {
+            // A requested comparison that could not run is an
+            // INCOMPLETE result (exit 2) with a failure report at
+            // the requested path - never a bare error and never a
+            // parity verdict. All other failures keep exit 1.
+            var options = LaunchOptions.Current;
+            if (options.LayoutCompare is { } comparePath && options.Headless)
+            {
+                try { File.WriteAllText(comparePath, LayoutCompare.FailureReport(options.Url?.AbsoluteUri, ex)); } catch { /* the stderr line below still reports it */ }
+                Console.Error.WriteLine($"NCT Browser: layout compare incomplete: {ex.Message}");
+                return 2;
+            }
             Console.Error.WriteLine($"NCT Browser: {ex.Message}");
             if (ex is ArgumentException) Console.Error.WriteLine(LaunchOptions.Usage);
             return 1;
@@ -43,6 +54,27 @@ internal static class Program
 
     private static async Task<int> RenderAsync(LaunchOptions options)
     {
+        // Offline comparison of two existing dumps: no page load,
+        // no browser. The verdict machinery is identical to the
+        // live path's.
+        if (options.NctDumpInput is not null && options.ChromeDumpInput is not null && options.LayoutCompare is { } offlinePath)
+        {
+            var offlineOutcome = LayoutCompare.Compare(
+                await File.ReadAllTextAsync(options.NctDumpInput),
+                await File.ReadAllTextAsync(options.ChromeDumpInput),
+                options.LayoutTolerance);
+            await File.WriteAllTextAsync(offlinePath, offlineOutcome.Json);
+            Console.WriteLine($"Layout compare (offline dumps): verdict {offlineOutcome.Verdict} - {offlineOutcome.Compared} boxes compared, " +
+                $"{offlineOutcome.Intersecting} intersecting, {offlineOutcome.Disjoint} disjoint, {offlineOutcome.Missing} missing on one side, " +
+                $"{offlineOutcome.BeyondTolerance} beyond {options.LayoutTolerance}px tolerance.");
+            return offlineOutcome.ExitCode;
+        }
+
+        // Pin the presented identity before any fetcher exists:
+        // both engines then fetch the same served variant, and the
+        // comparison measures rendering rather than serving.
+        if (options.UserAgent is not null) PageFetcher.UserAgentOverride = options.UserAgent;
+
         var capabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "0"
             ? PageCapabilities.None : new PageCapabilities(new[] { PageCapability.Network });
         using var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: capabilities);
@@ -92,24 +124,46 @@ internal static class Program
         int exitCode = 0;
         if (options.Layout is not null || options.ChromeLayout is not null || options.LayoutCompare is not null)
         {
+            var settleOptions = LayoutCompare.SettleOptions.From(options.SettleMode, options.SettleTimeoutSeconds, options.SettleMarker);
             string? nctDump = null, chromeDump = null;
             if (options.Layout is not null || options.LayoutCompare is not null)
             {
-                nctDump = LayoutCompare.BuildNctDump(view, options.Url, options.Width, options.Height);
+                // Settle first (post-load activity belongs to the
+                // page state being measured), then a final relayout
+                // at the requested size, then the coherent capture
+                // - retried a bounded number of times when the
+                // document will not hold still for one generation.
+                var nctSettle = await LayoutCompare.SettleNctAsync(view, settleOptions, options.Width, options.Height);
+                for (int attempt = 0; ; attempt++)
+                {
+                    view.Relayout(options.Width, options.Height);
+                    try
+                    {
+                        nctDump = LayoutCompare.BuildNctDump(view, options.Url, options.Width, options.Height, nctSettle, options.LayoutMaxElements);
+                        break;
+                    }
+                    catch (LayoutCompare.IncoherentCaptureException) when (attempt < 2)
+                    {
+                        await Task.Delay(150);
+                    }
+                }
                 if (options.Layout is { } layoutPath) await File.WriteAllTextAsync(layoutPath, nctDump);
             }
             if (options.ChromeLayout is not null || options.LayoutCompare is not null)
             {
-                chromeDump = await LayoutCompare.CaptureChromeDumpAsync(options.Url, options.Width, options.Height, options.ChromePath);
+                var (dump, _) = await LayoutCompare.CaptureChromeDumpAsync(options.Url,
+                    new LayoutCompare.CaptureRequest(options.Width, options.Height, options.ChromePath,
+                        options.UserAgent, settleOptions, options.LayoutMaxElements));
+                chromeDump = dump;
                 if (options.ChromeLayout is { } chromePath) await File.WriteAllTextAsync(chromePath, chromeDump);
             }
             if (options.LayoutCompare is { } comparePath && nctDump is not null && chromeDump is not null)
             {
                 var outcome = LayoutCompare.Compare(nctDump, chromeDump, options.LayoutTolerance);
                 await File.WriteAllTextAsync(comparePath, outcome.Json);
-                Console.WriteLine($"Layout compare: {outcome.Compared} boxes compared, {outcome.Intersecting} intersecting, " +
+                Console.WriteLine($"Layout compare: verdict {outcome.Verdict} - {outcome.Compared} boxes compared, {outcome.Intersecting} intersecting, " +
                     $"{outcome.Disjoint} disjoint, {outcome.Missing} missing on one side, {outcome.BeyondTolerance} beyond {options.LayoutTolerance}px tolerance.");
-                if (!outcome.Clean) exitCode = 1;
+                exitCode = outcome.ExitCode;
             }
         }
         Console.WriteLine($"Captured {options.Url} at {options.Width}x{height}.");

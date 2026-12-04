@@ -2,21 +2,29 @@ namespace Nct.Browser.App;
 
 internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot, string? Picture,
     string? Pdf, string? Report, string? Dom, string? Diagnostics, string? Log, int Width, bool Help,
-    int Height, string? Layout, string? ChromeLayout, string? LayoutCompare, string? ChromePath, double LayoutTolerance)
+    int Height, string? Layout, string? ChromeLayout, string? LayoutCompare, string? ChromePath, double LayoutTolerance,
+    string SettleMode, int SettleTimeoutSeconds, string? SettleMarker, string? UserAgent,
+    string? NctDumpInput, string? ChromeDumpInput, int LayoutMaxElements)
 {
     internal static LaunchOptions Current { get; set; } = new(null, false, null, null, null, null, null, null, null, 1024, false,
-        768, null, null, null, null, 1.0);
+        768, null, null, null, null, 1.0, "load", 30, null, null, null, null, 0);
     internal const string Usage = "Usage: Nct.Browser.App [--url <http(s) URL> | --file <path> | <URL or path>] [--headless OUTPUT... [--width <pixels>] [--height <pixels>]]\n" +
         "OUTPUT: --screenshot <png|jpg|webp> --skp <file> --pdf <file> --report <json> --dom <file> --diagnostics <file> --log <file>\n" +
         "       --layout <json> (this browser's layout boxes, ALE snapshot format) --chrome-layout <json> (headless Chrome's, same format)\n" +
-        "       --layout-compare <json> (both, joined per box with binary intersection results; exit 1 on disjoint/missing/out-of-tolerance)\n" +
-        "       [--chrome-path <chrome.exe>] [--layout-tolerance <px>]\n" +
+        "       --layout-compare <json> (both, joined per box with a verdict; exit 0 pass, 1 mismatch/partial, 2 invalid/incomplete/incomparable)\n" +
+        "       [--chrome-path <chrome.exe>] [--layout-tolerance <px>] [--layout-max-elements <n; 0 = no cap>]\n" +
+        "       [--settle <load|stable|marker>] [--settle-timeout <seconds>] [--settle-marker <js expression | css:<selector>>]\n" +
+        "       [--user-agent <string>] (pin BOTH engines to this user agent, for served-state parity)\n" +
+        "       --layout-compare <json> --nct-dump <json> --chrome-dump <json> (offline: compare two existing dumps, no page load)\n" +
         "       Nct.Browser.App --help";
 
     internal static LaunchOptions Parse(string[] args)
     {
         string? source = null, screenshot = null, picture = null, pdf = null, report = null, dom = null, diagnostics = null, log = null;
         string? layout = null, chromeLayout = null, layoutCompare = null, chromePath = null;
+        string? settleMarker = null, userAgent = null, nctDumpInput = null, chromeDumpInput = null;
+        string settleMode = "load";
+        int settleTimeoutSeconds = 30, layoutMaxElements = 0;
         bool headless = false, help = false, widthSpecified = false, sourceIsFile = false;
         int width = 1024, height = 768;
         double layoutTolerance = 1.0;
@@ -54,6 +62,22 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
                     if (!double.TryParse(Value("--layout-tolerance"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out layoutTolerance) || layoutTolerance < 0)
                         throw new ArgumentException("--layout-tolerance must be a non-negative number of pixels.");
                     break;
+                case "--settle":
+                    settleMode = Value("--settle").ToLowerInvariant();
+                    if (settleMode is not ("load" or "stable" or "marker")) throw new ArgumentException("--settle must be load, stable or marker.");
+                    break;
+                case "--settle-timeout":
+                    if (!int.TryParse(Value("--settle-timeout"), out settleTimeoutSeconds) || settleTimeoutSeconds is < 1 or > 600)
+                        throw new ArgumentException("--settle-timeout must be between 1 and 600 seconds.");
+                    break;
+                case "--settle-marker": Output(ref settleMarker, "--settle-marker"); break;
+                case "--user-agent": Output(ref userAgent, "--user-agent"); break;
+                case "--nct-dump": Output(ref nctDumpInput, "--nct-dump"); break;
+                case "--chrome-dump": Output(ref chromeDumpInput, "--chrome-dump"); break;
+                case "--layout-max-elements":
+                    if (!int.TryParse(Value("--layout-max-elements"), out layoutMaxElements) || layoutMaxElements < 0)
+                        throw new ArgumentException("--layout-max-elements must be a non-negative integer (0 = no cap).");
+                    break;
                 default:
                     if (args[i].StartsWith('-')) throw new ArgumentException($"Unknown option: {args[i]}");
                     Source(args[i], false); break;
@@ -70,11 +94,26 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         var outputs = new[] { screenshot, picture, pdf, report, dom, diagnostics, log, layout, chromeLayout, layoutCompare }.Where(x => x is not null).Select(x => Path.GetFullPath(x!)).ToArray();
         if (outputs.Distinct(StringComparer.OrdinalIgnoreCase).Count() != outputs.Length) throw new ArgumentException("Output paths must be different.");
         if (uri?.IsFile == true && outputs.Contains(Path.GetFullPath(uri.LocalPath), StringComparer.OrdinalIgnoreCase)) throw new ArgumentException("An output path cannot overwrite the input file.");
+        if ((nctDumpInput is null) != (chromeDumpInput is null)) throw new ArgumentException("--nct-dump and --chrome-dump must be given together.");
+        if (nctDumpInput is not null)
+        {
+            if (layoutCompare is null) throw new ArgumentException("--nct-dump/--chrome-dump require --layout-compare.");
+            if (source is not null) throw new ArgumentException("--nct-dump/--chrome-dump replace the page input; do not also pass a URL or file.");
+            foreach (var input in new[] { nctDumpInput!, chromeDumpInput! })
+            {
+                if (!File.Exists(input)) throw new ArgumentException($"Dump input does not exist: {input}");
+                if (outputs.Contains(Path.GetFullPath(input), StringComparer.OrdinalIgnoreCase)) throw new ArgumentException("A dump input cannot also be an output path.");
+            }
+            if (string.Equals(Path.GetFullPath(nctDumpInput!), Path.GetFullPath(chromeDumpInput!), StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("--nct-dump and --chrome-dump must be different files.");
+        }
+        if (settleMode == "marker" && settleMarker is null) throw new ArgumentException("--settle marker requires --settle-marker.");
         if (screenshot is not null && !new[] { ".png", ".jpg", ".jpeg", ".webp" }.Contains(Path.GetExtension(screenshot), StringComparer.OrdinalIgnoreCase))
             throw new ArgumentException("Screenshot extension must be .png, .jpg, .jpeg, or .webp.");
-        if (!help && headless && (uri is null || outputs.Length == 0)) throw new ArgumentException("--headless requires an input and at least one output option.");
+        if (!help && headless && ((uri is null && nctDumpInput is null) || outputs.Length == 0)) throw new ArgumentException("--headless requires an input and at least one output option.");
         if (!headless && (outputs.Length != 0 || widthSpecified)) throw new ArgumentException("Output options and --width/--height require --headless.");
         return new(uri, headless, screenshot, picture, pdf, report, dom, diagnostics, log, width, help,
-            height, layout, chromeLayout, layoutCompare, chromePath, layoutTolerance);
+            height, layout, chromeLayout, layoutCompare, chromePath, layoutTolerance,
+            settleMode, settleTimeoutSeconds, settleMarker, userAgent, nctDumpInput, chromeDumpInput, layoutMaxElements);
     }
 }

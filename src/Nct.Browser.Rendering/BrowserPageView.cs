@@ -273,6 +273,48 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public Uri? CurrentUri => current?.Uri;
     public BrowserDocument? Document => current?.Document;
     public LayoutResult? Layout => current?.Layout;
+
+    /// <summary>One coherent layout-capture generation for headless
+    /// tooling (the layout-compare flags): the current context's
+    /// document, its committed bundle (layout + styles + composed
+    /// transforms as ONE immutable unit, published by a single
+    /// reference swap) and the document version that layout was
+    /// computed from. Null when no page is published or no layout
+    /// has committed yet. The caller brackets its walk with
+    /// Document.Version reads: if the version moves during the
+    /// walk, or differs from the returned layout version, the
+    /// capture is not one generation and must be discarded, never
+    /// compared - reading Document and Layout as separate
+    /// properties can pair a mutating document with a layout from
+    /// a different version (the owner architecture mutates the
+    /// document on its own thread).</summary>
+    public (BrowserDocument Document, PageContext.CommittedState Committed, long LayoutDocumentVersion)? LayoutCaptureSnapshot
+    {
+        get
+        {
+            var context = current;
+            if (context?.Document is not { } document || context.Committed is not { } committed) return null;
+            return (document, committed, context.LaidOutVersion);
+        }
+    }
+    /// <summary>True while resource collection for the current
+    /// page (images, fonts, child frames) is still in flight on
+    /// its background tasks. A capture that must represent a
+    /// settled page (the headless layout compare) polls this:
+    /// arriving resources change layout, so a page with
+    /// collection in flight is not settled however quiet its
+    /// script queue looks.</summary>
+    public bool ResourcesPending
+    {
+        get
+        {
+            var context = current;
+            if (context is null) return false;
+            static bool Pending(Task? task) => task is { IsCompleted: false };
+            return Pending(context.ImagesTask) || Pending(context.FontsTask) || Pending(context.FramesTask);
+        }
+    }
+
     public IReadOnlyDictionary<string, ComputedStyle>? Styles => current?.Styles;
     /// <summary>Diagnostics from the current page's stylesheet collection.</summary>
     public List<string> StyleDiagnostics => current?.StyleDiagnostics ?? EmptyDiagnostics;
