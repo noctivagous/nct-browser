@@ -442,6 +442,51 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return fetched;
     }
 
+    /// <summary>The settled dynamic-import driver (scrolling
+    /// programme, Report 6, WS1): serves one module the discovered
+    /// graph did not register, through the same checked CORS-mode
+    /// transport navigation-time discovery uses (FetchModuleAsync).
+    /// The native loader's fetch callback is synchronous, so the
+    /// fetch completes on the evaluating thread - the document
+    /// owner in owner mode, the settled pump otherwise; the async
+    /// transport itself runs on a pool thread, so no continuation
+    /// can demand the evaluating thread back. Any failure
+    /// (transport error, non-2xx status, non-JavaScript MIME, CORS
+    /// refusal, the page replaced mid-fetch) returns null and the
+    /// import rejects - the browser outcome for a failed module
+    /// fetch. The honest cost, recorded: in the non-owner
+    /// configuration the evaluating thread can be the shell's pump
+    /// thread, so a slow module fetch stalls that pump for the
+    /// fetch duration; in owner mode only the page's own event
+    /// loop waits, as it waits for any long task.</summary>
+    private JavaScriptCoreEngine.ModuleFetchResult? FetchModuleSourceOnDemand(PageContext context, string key)
+    {
+        if (context.IsDisposed || !ReferenceEquals(current, context)) return null;
+        if (!Uri.TryCreate(key, UriKind.Absolute, out var target)) return null;
+        FetchedPage fetched;
+        try
+        {
+            fetched = Task.Run(() => FetchModuleAsync(context, target, context.Cancellation.Token)).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.Log("module", $"on-demand fetch failed for {key}: {ex.Message}");
+            return null;
+        }
+        if (fetched.StatusCode is < 200 or > 299)
+        {
+            BrowserDebugLog.Log("module", $"on-demand fetch for {key}: HTTP {fetched.StatusCode}; the import rejects");
+            return null;
+        }
+        if (fetched.ContentType is { } contentType && !IsJavaScriptMime(contentType))
+        {
+            BrowserDebugLog.Log("module", $"on-demand fetch for {key}: MIME '{contentType}' is not JavaScript; the import rejects");
+            return null;
+        }
+        if (context.IsDisposed || !ReferenceEquals(current, context)) return null;
+        return new JavaScriptCoreEngine.ModuleFetchResult(Decode(fetched), fetched.FinalUri.AbsoluteUri);
+    }
+
     private static bool IsJavaScriptMime(string contentType) =>
         contentType.Trim().ToLowerInvariant() is
             "text/javascript" or "application/javascript" or
@@ -2446,7 +2491,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         // Executes one fetched/inline source. Returns false when the
         // run must stop (the page's context was disposed mid-flight).
-        bool ExecuteSource(int idx, string source, string label = "inline")
+        bool ExecuteSource(int idx, string source, string label = "inline", string? sourceUrl = null)
         {
             var scriptTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
             if (string.IsNullOrWhiteSpace(source)) { context.Trace.End(scriptTrace, TraceState.Skipped, "Empty script"); return true; }
@@ -2454,7 +2499,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var evalWatch = System.Diagnostics.Stopwatch.StartNew();
             if (Environment.GetEnvironmentVariable("NCT_SPIN_TRACE") == "1")
                 BrowserDebugLog.Log("spin", $"script {idx} ({label}) evaluate start");
-            try { engine.Evaluate(source); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
+            try { engine.Evaluate(source, sourceUrl); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
             catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
             catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {idx}: the page's script context was disposed (page replaced)"); return false; }
         }
@@ -2469,7 +2514,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // itself — cycles, live bindings, top-level await and
         // import.meta are the engine's real semantics. A module the
         // discovery did not reach (a runtime dynamic import outside
-        // the graph) fails its fetch in the engine and rejects.
+        // the graph) is fetched on demand through the same checked
+        // transport (the engine's ModuleSourceProvider, Report 6
+        // WS1) and rejects only when that fetch fails.
         //
         // Module identity is the FINAL response URL (the HTML rule:
         // a module script's base URL is its response URL): sources
@@ -2640,7 +2687,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var (idx, src, source, error) = await t;
                     if (!ReferenceEquals(current, context)) { diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded"); return false; }
                     if (error is not null) { diagnostics.Add($"script {idx}: fetch failed ({src}): {error}"); continue; }
-                    if (!ExecuteSource(idx, source!, src)) return false;
+                    if (!ExecuteSource(idx, source!, src, context.Uri is null ? null : new Uri(context.Uri, src).AbsoluteUri)) return false;
                 }
             }
             return true;
@@ -2653,6 +2700,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         async Task<bool> FetchAndExecuteInOrder(BrowserDocument.Node script, int idx)
         {
             string source;
+            string? sourceUrl = context.Uri?.AbsoluteUri;
             if (script.GetAttribute("src") is { Length: > 0 } src)
             {
                 if (context.Uri is null) { diagnostics.Add($"script {idx}: src not fetched (no base URI): {src}"); return true; }
@@ -2661,6 +2709,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 try
                 {
                     var target = new Uri(context.Uri, src);
+                    sourceUrl = target.AbsoluteUri;
                     var fetchTask = FetchCheckedForContextAsync(context, target, cancellationToken);
                     while (!fetchTask.IsCompleted && pendingAsync.Count > 0)
                     {
@@ -2679,7 +2728,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
             }
             else source = TextOf(script);
-            return ExecuteSource(idx, source, script.GetAttribute("src") ?? "inline");
+            return ExecuteSource(idx, source, script.GetAttribute("src") ?? "inline", sourceUrl);
         }
 
         int index = 0;
@@ -2818,6 +2867,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.JsEngine is null)
         {
             context.JsEngine = new JavaScriptCoreEngine();
+            // Settled dynamic-import driver (Report 6, WS1): module
+            // fetches the navigation-time graph cannot answer are
+            // served on demand through the same checked transport,
+            // on the evaluating thread (the document owner, in
+            // owner mode; the settled pump otherwise).
+            context.JsEngine.ModuleSourceProvider = key => FetchModuleSourceOnDemand(context, key);
             BrowserDebugLog.Log("script", $"JavaScriptCore engine created for page context gen={context.Generation}");
         }
         // Owner prototype (Report 5, WS1): the owner starts with the
