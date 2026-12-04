@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -3450,7 +3450,9 @@ else Console.WriteLine("skip: lexbor or JSC unavailable - MutationObserver check
 // and executed by the engine's own module loader — cycles, live
 // bindings, top-level await and import.meta are native semantics.
 // A runtime dynamic import resolves when its target is in the
-// discovered graph and rejects when it is not. Non-JS MIME types,
+// discovered graph or fetchable on demand through the checked
+// transport (Report 6, WS1); it rejects when the fetch fails.
+// Non-JS MIME types,
 // ungranted cross-origin responses and bare specifiers fail closed
 // with diagnostics; nothing executes as a classic script.
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScriptCoreEngine.ModulesAvailable)
@@ -3481,7 +3483,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScri
     Check((double?)modView.Evaluate("__dynNs") == 42,
         "modules: a dynamic import of a module in the discovered graph resolves to its namespace");
     Check((string?)modView.Evaluate("__ghost") == "rejected" && (bool?)modView.Evaluate("__ghostEntry === true") == true,
-        "modules: a dynamic import outside the discovered graph rejects (its source was never fetched)");
+        "modules: a dynamic import whose on-demand fetch fails (404) rejects");
     Check((bool?)modView.Evaluate("window.__notjs === undefined && window.__nocors === undefined && window.__bare === undefined") == true,
         "modules: wrong-MIME, ungranted-CORS and bare-specifier modules never execute");
     Check(modDiagnostics.Any(d => d.Contains("bare specifier")),
@@ -6442,6 +6444,285 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("109: skipped (no Lexbor/JSC)");
 
+// ---- 110. Settled dynamic import (scrolling programme, Report 6,
+// WS1): before this fix a settled page's import() of a module
+// outside the navigation-time discovered graph always rejected -
+// classic scripts were evaluated anonymously, so the loader kept
+// the raw relative specifier as the module key, and the engine's
+// source map was closed (populated only by graph discovery). The
+// fix evaluates classic scripts with their source URL and serves
+// graph misses on demand through the same checked module
+// transport, on the evaluating thread (the document owner in
+// owner mode, the settled pump otherwise). Proven in BOTH
+// configurations below, plus an engine-level referrer check and a
+// navigation-during-import check.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScriptCoreEngine.ModulesAvailable)
+{
+    // Engine level: the provider is asked for the canonical
+    // absolute key (the classic script's source URL is the
+    // referrer), once; a graph hit never consults it.
+    var eng110 = new JavaScriptCoreEngine();
+    var doc110 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:dyn import"), null).Document;
+    eng110.BindDocument(doc110);
+    var providerKeys110 = new List<string>();
+    eng110.ModuleSourceProvider = key =>
+    {
+        lock (providerKeys110) providerKeys110.Add(key);
+        return key == "https://eng.test/dir/rel.js"
+            ? new JavaScriptCoreEngine.ModuleFetchResult("export const v = 'rel-ok';", key)
+            : null;
+    };
+    eng110.Evaluate("globalThis.__eng = 'unset'; import('./rel.js').then(ns => { globalThis.__eng = ns.v; }, () => { globalThis.__eng = 'rejected'; });", "https://eng.test/dir/page.html");
+    for (var i = 0; i < 100 && (string?)eng110.Evaluate("__eng") == "unset"; i++) { eng110.RunTasks(); await Task.Delay(5); }
+    Check((string?)eng110.Evaluate("__eng") == "rel-ok",
+        "110: engine-level dynamic import resolves through the on-demand provider");
+    Check(providerKeys110.Count == 1 && providerKeys110[0] == "https://eng.test/dir/rel.js",
+        "110: the provider is asked for the canonical absolute key, exactly once (source URL as referrer)");
+    eng110.SetModuleSources(new Dictionary<string, string> { ["https://eng.test/dir/graph.js"] = "export const v = 'graph-ok';" });
+    eng110.Evaluate("import('./graph.js').then(ns => { globalThis.__engg = ns.v; }, () => { globalThis.__engg = 'rejected'; });", "https://eng.test/dir/page.html");
+    for (var i = 0; i < 100 && (string?)eng110.Evaluate("__engg") is null; i++) { eng110.RunTasks(); await Task.Delay(5); }
+    Check((string?)eng110.Evaluate("__engg") == "graph-ok" && providerKeys110.Count == 1,
+        "110: a module in the registered graph resolves without consulting the provider");
+    eng110.Dispose();
+
+    async Task RunDynScenario110(bool ownerOn)
+    {
+        var tag110 = ownerOn ? "110-on" : "110-off";
+        var fetcher110 = new DynImportFetcher();
+        BrowserPageView.OwnerPumpEnabled = ownerOn;
+        try
+        {
+            using var view110 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher110), pageCapabilities: networkGrant);
+            await view110.NavigateAsync(new Uri("https://dyn.test/"));
+            await view110.RunScriptsAsync();
+            async Task<bool> Until110(string expr, int timeoutMs = 15000)
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < timeoutMs)
+                {
+                    if (!ownerOn) view110.PumpScriptTasks();
+                    bool ok110;
+                    try { ok110 = (bool?)view110.Evaluate(expr) == true; } catch { ok110 = false; }
+                    if (ok110) return true;
+                    await Task.Delay(10);
+                }
+                return false;
+            }
+            Check(await Until110("window.__results.late === 'late:deep'"),
+                $"{tag110}: a settled page's timer-initiated import of an undiscovered module settles; its transitive dependency evaluates (late:deep)");
+            Check(await Until110("window.__results.identity === true") && (double?)view110.Evaluate("window.__sharedEvals") == 1 && fetcher110.Count("/shared.js") == 1,
+                $"{tag110}: an already-loaded module keeps its identity - same namespace, evaluated once, never refetched");
+            Check(await Until110("window.__concDone === true") && (double?)view110.Evaluate("window.__concEvals") == 1 && fetcher110.Count("/conc.js") == 1,
+                $"{tag110}: concurrent imports of the same undiscovered module share one fetch and one evaluation");
+            Check(await Until110("window.__results.tla === 'tla-done'"),
+                $"{tag110}: a dynamically imported module's top-level await progresses on the settled execution path");
+            Check(await Until110("window.__results.missing === 'rejected' && window.__results.throws === 'rejected' && window.__results.parse === 'rejected'"),
+                $"{tag110}: fetch failure (404), evaluation failure and parse failure each reject the import");
+            Check((string?)view110.Evaluate("window.__ord.join(',')") == "t0,micro,timer",
+                $"{tag110}: microtask checkpoint order around the importing task is undisturbed (t0,micro,timer)");
+            Check(fetcher110.Count("/late.js") == 1 && fetcher110.Count("/deep.js") == 1,
+                $"{tag110}: each undiscovered module is fetched on demand exactly once");
+            view110.Evaluate("document.getElementById('btn').dispatchEvent(new Event('click'))");
+            Check(await Until110("window.__results.clicked === 'clicked'"),
+                $"{tag110}: an import initiated from an input (click) handler settles");
+        }
+        finally { BrowserPageView.OwnerPumpEnabled = false; }
+    }
+    await RunDynScenario110(false);
+    await RunDynScenario110(true);
+
+    // Navigation while an on-demand import fetch is in flight: the
+    // old page's owner is blocked inside the fetch; navigation must
+    // still complete and the new page must be fully alive.
+    foreach (var ownerOn110 in new[] { true, false })
+    {
+        var tagH110 = ownerOn110 ? "110h-on" : "110h-off";
+        var fetcherH110 = new DynImportFetcher();
+        BrowserPageView.OwnerPumpEnabled = ownerOn110;
+        try
+        {
+            using var viewH110 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcherH110), pageCapabilities: networkGrant);
+            await viewH110.NavigateAsync(new Uri("https://dyn.test/page-slow"));
+            await viewH110.RunScriptsAsync();
+            var waitSw110 = System.Diagnostics.Stopwatch.StartNew();
+            while (!fetcherH110.SlowStarted && waitSw110.ElapsedMilliseconds < 10000)
+            {
+                if (!ownerOn110) viewH110.PumpScriptTasks();
+                await Task.Delay(10);
+            }
+            Check(fetcherH110.SlowStarted, $"{tagH110}: the slow on-demand import fetch is in flight before navigation");
+            var navSw110 = System.Diagnostics.Stopwatch.StartNew();
+            var navH110 = viewH110.NavigateAsync(new Uri("https://dyn.test/page-b"));
+            Check(await Task.WhenAny(navH110, Task.Delay(15000)) == navH110,
+                $"{tagH110}: navigation during an in-flight on-demand import completes ({navSw110.ElapsedMilliseconds}ms)");
+            await viewH110.RunScriptsAsync();
+            var bSw110 = System.Diagnostics.Stopwatch.StartNew();
+            var bAlive110 = false;
+            while (bSw110.ElapsedMilliseconds < 10000 && !bAlive110)
+            {
+                if (!ownerOn110) viewH110.PumpScriptTasks();
+                try { bAlive110 = (string?)viewH110.Evaluate("window.__bTimer") == "bt"; } catch { }
+                if (!bAlive110) await Task.Delay(10);
+            }
+            Check(bAlive110, $"{tagH110}: the new page is fully alive after the interrupted import (its own timer fires)");
+            Check((string?)viewH110.Evaluate("window.__slowDone ?? 'absent'") == "absent",
+                $"{tagH110}: no retired-document import continuation lands on the new page");
+        }
+        finally { BrowserPageView.OwnerPumpEnabled = false; }
+    }
+    Console.WriteLine("Settled dynamic-import checks passed");
+}
+else Console.WriteLine("110: skipped (no Lexbor/JSC or no module shim)");
+
+// ---- 111. Spatial index extended acceptance (scrolling programme,
+// Report 6, WS4): pixel equality beyond section 108's plain bands -
+// a shadow that lands in a band its caster does not occupy, a
+// transformed element, a clipped child, a document-spanning element
+// (always set), horizontal and diagonal cull rects - plus the
+// always-set composition and the vertical-only candidate behaviour.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var idxView111 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var doc111 = new StringBuilder();
+    doc111.Append("<style>.row{display:block}.cell{display:inline-block;width:120px}</style>");
+    doc111.Append("<div style=\"width:200px;height:100px;background:#336699;box-shadow:0 900px 0 #cc0000\"></div>");
+    doc111.Append("<div style=\"width:200px;height:200px;background:#00aa00;transform:translate(500px,3000px)\"></div>");
+    doc111.Append("<div style=\"overflow:hidden;width:300px;height:150px\"><div style=\"width:900px;height:900px;background:#ff00ff\"></div></div>");
+    for (int i = 0; i < 300; i++)
+        doc111.Append($"<div class='row'><span class='cell'>Item {i}-1</span><span class='cell'>{(i * 37) % 997}</span><span class='cell'>tag{i % 7}</span></div>");
+    doc111.Append("<div style=\"width:100px;height:20000px;background:#dddddd\"></div>");
+    await idxView111.LoadBytesAsync(Encoding.UTF8.GetBytes(doc111.ToString()));
+    await idxView111.RunScriptsAsync();
+    var layout111 = idxView111.Relayout(1084, 768)!;
+    var styles111 = idxView111.Styles!;
+    var transforms111 = CssTransform.ComposeMap(idxView111.Document!, styles111, layout111);
+    var shadows111 = FragmentPainter.ComputeShadowNodes(styles111);
+    var index111 = FragmentBandIndex.Build(layout111, styles111, transforms111, shadows111);
+    Check(shadows111.Count >= 1, $"111: the shadow caster is detected ({shadows111.Count} shadow node(s))");
+    Check(index111.AlwaysCount >= shadows111.Count + 1,
+        $"111: always set holds the shadow carrier(s) and the spanning element (always={index111.AlwaysCount}, shadows={shadows111.Count})");
+    SkiaSharp.SKBitmap Paint111(SkiaSharp.SKRect cull, bool useIndex)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1084, 768));
+        surface.Canvas.Translate(-cull.Left, -cull.Top);
+        FragmentPainter.Paint(surface.Canvas, layout111, styles111, cullRect: cull, shadowNodes: shadows111, composedTransforms: transforms111, bandIndex: useIndex ? index111 : null);
+        using var img = surface.Snapshot();
+        return SkiaSharp.SKBitmap.FromImage(img);
+    }
+    bool Equal111(SkiaSharp.SKRect cull)
+    {
+        using var plain = Paint111(cull, false);
+        using var indexed = Paint111(cull, true);
+        if (plain.Width != indexed.Width || plain.Height != indexed.Height) return false;
+        for (int y = 0; y < plain.Height; y++)
+            for (int x = 0; x < plain.Width; x++)
+                if (plain.GetPixel(x, y) != indexed.GetPixel(x, y)) return false;
+        return true;
+    }
+    Check(Equal111(new SkiaSharp.SKRect(0, 0, 1084, 768)), "111: pixel-identical at the top band (shadow caster box)");
+    Check(Equal111(new SkiaSharp.SKRect(0, 900, 1084, 1668)), "111: pixel-identical at the shadow-only band (the caster is an always-candidate)");
+    Check(Equal111(new SkiaSharp.SKRect(0, 300, 1084, 1068)), "111: pixel-identical at the clipped-child band");
+    Check(Equal111(new SkiaSharp.SKRect(0, 3100, 1084, 3868)), "111: pixel-identical at the transformed element's painted band");
+    Check(Equal111(new SkiaSharp.SKRect(500, 3100, 1584, 3868)), "111: pixel-identical at a diagonal (x+y offset) cull rect");
+    Check(Equal111(new SkiaSharp.SKRect(0, 15000, 1084, 15768)), "111: pixel-identical inside the spanning element");
+    var candV111 = index111.Candidates(new SkiaSharp.SKRect(0, 900, 1084, 1668));
+    var candH111 = index111.Candidates(new SkiaSharp.SKRect(4000, 900, 5084, 1668));
+    Check(candV111.Count == candH111.Count,
+        $"111: a purely horizontal cull shift changes no candidates (vertical banding; the painter culls horizontally per candidate): {candV111.Count} == {candH111.Count}");
+    long TimePaint111(bool useIndex)
+    {
+        var times = new List<long>();
+        var band = new SkiaSharp.SKRect(0, 900, 1084, 1668);
+        for (int i = 0; i < 5; i++)
+        {
+            using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1084, 768));
+            surface.Canvas.Translate(0, -900);
+            var w = System.Diagnostics.Stopwatch.StartNew();
+            FragmentPainter.Paint(surface.Canvas, layout111, styles111, cullRect: band, shadowNodes: shadows111, composedTransforms: transforms111, bandIndex: useIndex ? index111 : null);
+            w.Stop();
+            times.Add(w.ElapsedMilliseconds);
+        }
+        times.Sort();
+        return times[2];
+    }
+    var traversalMs111 = TimePaint111(false);
+    var indexedMs111 = TimePaint111(true);
+    Check(indexedMs111 <= traversalMs111,
+        $"111: indexed exclusive paint ({indexedMs111}ms) does not lose to traversal ({traversalMs111}ms) on the mixed fixture");
+    Console.WriteLine($"111 measurements: fragments={layout111.Fragments.Count} always={index111.AlwaysCount} entries={index111.IndexedEntries} buildMs={index111.BuildMilliseconds} candidatesAt900={candV111.Count} traversalPaintMs={traversalMs111} indexedPaintMs={indexedMs111}");
+    Console.WriteLine("Spatial index extended checks passed");
+}
+else Console.WriteLine("111: skipped (no Lexbor/JSC)");
+
+// ---- 112. Horizontal scrolling extended correctness (scrolling
+// programme, Report 6, WS5): both axes overflowing together,
+// combined-offset paint and hit testing, content shrink and
+// viewport expansion. The border-box union's known divergences
+// from CSS scrollable overflow (transformed extent, clipped
+// descendants, root overflow restrictions) are MEASURED and
+// printed below, not asserted: they are recorded as explicit
+// open items in the programme record.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var bothView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var bothDoc112 = new StringBuilder();
+    bothDoc112.Append("<style>body{background:#ffffff}</style>");
+    bothDoc112.Append("<div id='wide112' style=\"width:2400px;height:60px;background:#336699\"></div>");
+    for (int i = 0; i < 50; i++) bothDoc112.Append("<div style=\"height:50px\">row</div>");
+    bothDoc112.Append("<a href=\"https://example.com/both\" style=\"display:block;width:200px;height:50px;background:#cc0000;margin-left:1800px\">both link</a>");
+    await bothView112.LoadBytesAsync(Encoding.UTF8.GetBytes(bothDoc112.ToString()));
+    await bothView112.RunScriptsAsync();
+    var bothLayout112 = bothView112.Relayout(800, 600)!;
+    Check(bothLayout112.ScrollableOverflow.Width >= 2400 && bothLayout112.ScrollableOverflow.Height >= 2500,
+        $"112: both axes overflow together (w={bothLayout112.ScrollableOverflow.Width:0} >= 2400, h={bothLayout112.ScrollableOverflow.Height:0} >= 2500)");
+    Check(bothView112.HitTestLink(1900, 2580) == "https://example.com/both",
+        "112: hit testing finds the link at a combined nonzero X and Y document position");
+    SkiaSharp.SKColor BothPixel112(double scrollX, double scrollY, int x, int y)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 400));
+        surface.Canvas.Translate((float)-scrollX, (float)-scrollY);
+        bothView112.Paint(surface.Canvas, 800, new SkiaSharp.SKRect((float)scrollX, (float)scrollY, (float)scrollX + 800, (float)scrollY + 400));
+        using var img = surface.Snapshot();
+        using var bmp = SkiaSharp.SKBitmap.FromImage(img);
+        return bmp.GetPixel(x, y);
+    }
+    var bothPx112 = BothPixel112(1600, 2400, 300, 180);
+    Check(bothPx112.Red >= 180 && bothPx112.Green <= 60,
+        "112: after a combined (1600, 2400) scroll the link paints at the shifted position (pixel-verified)");
+    bothView112.Evaluate("document.getElementById('wide112').remove(); 'removed'");
+    var shrunk112 = bothView112.Relayout(800, 600)!;
+    Check(shrunk112.ScrollableOverflow.Width >= 2000 && shrunk112.ScrollableOverflow.Width < 2400,
+        $"112: after the wide bar is removed the horizontal range shrinks to the link's extent ({shrunk112.ScrollableOverflow.Width:0} in [2000, 2400))");
+    using var expandView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await expandView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"width:2400px;height:60px;background:#336699\"></div>"));
+    await expandView112.RunScriptsAsync();
+    var expandLayout112 = expandView112.Relayout(2600, 600)!;
+    Check(expandLayout112.ScrollableOverflow.Width >= 2400 && expandLayout112.ScrollableOverflow.Width <= 2600,
+        $"112: at a 2600px viewport the 2400px content fits (overflow width {expandLayout112.ScrollableOverflow.Width:0} <= viewport, so no horizontal range)");
+    // Divergence measurements (printed, not asserted).
+    using var xfView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await xfView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"width:400px;height:60px;background:#336699;transform:translateX(2000px)\"></div>"));
+    await xfView112.RunScriptsAsync();
+    var xfLayout112 = xfView112.Relayout(800, 600)!;
+    using var clipView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await clipView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<div style=\"overflow:hidden;width:300px;height:100px\"><div style=\"width:2000px;height:50px;background:#336699\"></div></div>"));
+    await clipView112.RunScriptsAsync();
+    var clipLayout112 = clipView112.Relayout(800, 600)!;
+    using var rootView112 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await rootView112.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>html{overflow-x:hidden}</style><div style=\"width:2400px;height:60px;background:#336699\"></div>"));
+    await rootView112.RunScriptsAsync();
+    var rootLayout112 = rootView112.Relayout(800, 600)!;
+    Console.WriteLine($"112 measurements: transformedExtentOverflowW={xfLayout112.ScrollableOverflow.Width:0} (transformed content reaches 2400) clippedChildRootOverflowW={clipLayout112.ScrollableOverflow.Width:0} (child clipped at 300) rootOverflowXHiddenW={rootLayout112.ScrollableOverflow.Width:0} (root overflow-x hidden, content 2400)");
+    Console.WriteLine("Horizontal extended checks passed");
+}
+else Console.WriteLine("112: skipped (no Lexbor/JSC)");
+
+
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -7326,6 +7607,81 @@ sealed class ModuleFetcher : PageFetcher
         return Task.FromResult(Js(uri, "window.__nocors = true; export const v = 1;"));
     }
 }
+
+/// <summary>Section 110's fetcher: a page whose classic script
+/// dynamically imports modules the navigation-time graph never
+/// discovers (plus one module entry for the identity case), a slow
+/// module for the navigation-during-import case, and a second
+/// page. Fetch counts are recorded per path.</summary>
+sealed class DynImportFetcher : PageFetcher
+{
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> counts = new(StringComparer.Ordinal);
+    public volatile bool SlowStarted;
+    public int Count(string path) => counts.TryGetValue(path, out var n) ? n : 0;
+
+    private const string PageA = "<html><body><button id=\"btn\">b</button>"
+        + "<script type=\"module\" src=\"https://dyn.test/entry.js\"></script>"
+        + "<script>"
+        + "window.__results = {}; window.__ord = []; window.__conc = [];"
+        + "setTimeout(() => { window.__ord.push('t0'); Promise.resolve().then(() => window.__ord.push('micro')); setTimeout(() => window.__ord.push('timer'), 0); }, 20);"
+        + "setTimeout(() => { import('./late.js').then(ns => { window.__results.late = ns.value; }, () => { window.__results.late = 'rejected'; }); }, 30);"
+        + "setTimeout(() => { import('./conc.js').then(() => { window.__conc.push('a'); if (window.__conc.length === 2) window.__concDone = true; }); import('./conc.js').then(() => { window.__conc.push('b'); if (window.__conc.length === 2) window.__concDone = true; }); }, 40);"
+        + "setTimeout(() => { import('./tla-late.js').then(ns => { window.__results.tla = ns.value; }, () => { window.__results.tla = 'rejected'; }); }, 50);"
+        + "setTimeout(() => { import('./missing.js').then(() => { window.__results.missing = 'loaded'; }, () => { window.__results.missing = 'rejected'; }); }, 60);"
+        + "setTimeout(() => { import('./throws.js').then(() => { window.__results.throws = 'loaded'; }, () => { window.__results.throws = 'rejected'; }); }, 70);"
+        + "setTimeout(() => { import('./parse-error.js').then(() => { window.__results.parse = 'loaded'; }, () => { window.__results.parse = 'rejected'; }); }, 80);"
+        + "setTimeout(() => { import('./shared.js').then(ns => { window.__results.identity = (ns === window.__sharedNs); }, () => { window.__results.identity = 'rejected'; }); }, 90);"
+        + "document.getElementById('btn').addEventListener('click', () => { import('./clicked.js').then(ns => { window.__results.clicked = ns.value; }, () => { window.__results.clicked = 'rejected'; }); });"
+        + "</script></body></html>";
+
+    private const string PageSlow = "<html><body><script>"
+        + "setTimeout(() => { import('./slow.js').then(ns => { window.__slowDone = ns.value; }, () => { window.__slowDone = 'rejected'; }); }, 30);"
+        + "</script></body></html>";
+
+    private const string PageB = "<html><body><script>"
+        + "window.__b = 'B'; setTimeout(() => { window.__bTimer = 'bt'; }, 50);"
+        + "</script><p>page B</p></body></html>";
+
+    private static FetchedPage Js(Uri uri, string source) =>
+        new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(source));
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes(uri.AbsolutePath switch { "/page-b" => PageB, "/page-slow" => PageSlow, _ => PageA })));
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        counts.AddOrUpdate(uri.AbsolutePath, 1, (_, n) => n + 1);
+        if (uri.AbsolutePath == "/slow.js")
+        {
+            SlowStarted = true;
+            await Task.Delay(900, cancellationToken);
+        }
+        return uri.AbsolutePath switch
+        {
+            "/entry.js" => Js(uri, "import * as ns from './shared.js'; window.__sharedNs = ns;"),
+            "/shared.js" => Js(uri, "window.__sharedEvals = (window.__sharedEvals || 0) + 1; export const tag = 'shared';"),
+            "/late.js" => Js(uri, "import { deep } from './deep.js'; export const value = 'late:' + deep;"),
+            "/deep.js" => Js(uri, "export const deep = 'deep';"),
+            "/clicked.js" => Js(uri, "export const value = 'clicked';"),
+            "/conc.js" => Js(uri, "window.__concEvals = (window.__concEvals || 0) + 1; export const value = 'conc';"),
+            "/tla-late.js" => Js(uri, "export const value = await new Promise(r => setTimeout(() => r('tla-done'), 80));"),
+            "/throws.js" => Js(uri, "throw new Error('eval boom');"),
+            "/parse-error.js" => Js(uri, "export const x = ;"),
+            "/slow.js" => Js(uri, "export const value = 'slow-done';"),
+            _ => new FetchedPage(uri, 404, "text/javascript", "utf-8", Array.Empty<byte>()),
+        };
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        if (!isCrossOrigin(uri)) return FetchCheckedAsync(uri, check, cancellationToken);
+        return Task.FromResult(new FetchedPage(uri, 404, "text/javascript", "utf-8", Array.Empty<byte>()));
+    }
+}
+
 
 /// <summary>Section 74's fetcher: the Tom's-shaped layer fixture —
 /// a nav carrying a utility class whose display:none lives inside
