@@ -7632,3 +7632,88 @@ inherited from the collection (e.g. "alternate stylesheet"
 is treated as a stylesheet); dynamic <style> computed
 reflection follows the layout-snapshot model rather than
 Chrome's same-task visibility.
+
+
+STATE-QUALIFIED SETTLE + FIRST EQUIVALENT-STATE COMPARISON
+(2026-12-05; comparison tooling -- full record in
+tasks-lists/layout-compare.md)
+
+THE MARKER MECHANISM, INSPECTED FIRST: --settle marker
+takes a JS expression or css:<selector>, polled on both
+engines (~60 ms NCT / 200 ms Chrome), exceptions count as
+not-met, with a stability tail per side. Local-page
+experiments on the current binary prove it end to end
+(from-parse, late-via-script, never, geometry-moving).
+The guide tranche's both-engines marker timeout is not
+reproduced through the product path on either engine:
+Chrome settles css:ytd-rich-grid-renderer on the live page
+in 4,414 ms; NCT settles it when the serving constructs
+(18,338 ms, NCT-only run) and times out when the capture
+sits at the unconstructed skeleton (the base-build WIZ
+stall signature). Recorded as a harness/state-of-its-time
+result, not a mechanism defect.
+
+THE BUILD: --settle state, in the headless tooling surface
+only (App/LayoutCompare.cs, App/LaunchOptions.cs;
+production browsing untouched). Stages: (1) document
+loaded (Chrome load milestone; NCT readyState polled to
+"complete", verified not assumed), (2) application state
+(the --settle-marker predicate, required for the mode),
+(3) geometry stabilised afterwards (existing per-side
+stability conditions), (4) capture committed from one
+generation (the existing coherent-capture path). One
+timeout budget across stages; a timeout's settle record
+NAMES the unmet stage (SettleInfo.stage, serialized; the
+parser tolerates its absence in older dumps) and the
+compare verdict's incomplete reason repeats it per side.
+Fixtures through the headless flags: late predicate
+(stage 2 observed at 3,035 ms), moving geometry (stage 3
+waits out 4 s of motion), never-predicate (Chrome names
+stage application-state).
+
+PRODUCT FINDING (recorded, not fixed -- production
+behaviour, belongs to the lifecycle programme):
+SCRIPTLESS documents never complete their lifecycle in
+NCT. RunScriptsAsync early-returns when a document has no
+script elements, skipping the pass's single lifecycle
+firing point (readyState interactive/complete,
+DOMContentLoaded, load, and the DS4 obligation wait).
+Discriminator: a scriptless fixture's marker is observed
+at 126 ms while readyState never reaches "complete" in
+30 s; adding one empty <script> settles stage 1 at 2 ms.
+Chrome completes the lifecycle for scriptless documents.
+
+FIRST EQUIVALENT-STATE COMPARISON (live youtube.com,
+kevlar serving drawn on both sides, 1280x800, pinned UA,
+predicate: rich-grid + rich-section present and
+ytd-player descendants > 100): both sides settle, stage
+complete (NCT 16,419 ms -- stage 2 at 5,673 ms; Chrome
+3,178 ms). Verdict INCOMPLETE (exit 2) on 2 ambiguous
+identities (id:button, id:interaction -- duplicated
+component ids) with the layout category measured for
+fewer than half the pairs; NOT incomparable: 86 pairs
+compared (was 45 mixed-state, 1 skeleton). Client
+category: 12 within tolerance, 74 beyond, 18 disjoint.
+Boxed counts (kept separate from DOM census): NCT 105,
+Chrome 200. GEOMETRY BACKLOG, first production: (1)
+heights -- beyond-tolerance pairs dominated by dh with
+dx/dw at zero (|dh| median 23.6 px), NCT systematically
+taller, the text/line-metric accumulation signature;
+(2) capture coverage -- onlyInChrome 112 concentrated in
+button-renderer internals (32) and SVG icon internals
+(path x24, g, svg), which NCT's capture does not box;
+(3) identity -- the duplicated component ids above;
+(4) serving variance -- onlyInNct 17 (playlist header,
+permission bottom bar, skeleton-icons remnant).
+Slashdot under state settle: both stage complete,
+verdict mismatch (758 compared) -- the tooling is
+generic.
+
+GATES: App build exit 0; Checks 2408 / 2406 / 2408,
+ParityChecks 0 -- baselines exact (App-only change;
+Checks does not exercise it). Certified JSC
+EB2ABB0F...DB52 verified. Changed files:
+src/Nct.Browser.App/LayoutCompare.cs,
+src/Nct.Browser.App/LaunchOptions.cs, both task lists.
+NO engine change. NO commits by the agent -- the parent
+lands.

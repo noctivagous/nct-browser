@@ -965,3 +965,190 @@ tasks-lists/youtube-capability-programme.md, A3.3 + A3.4.
   a page-construction regression - the probe-level DOM
   remeasurement in the capability ledger is the
   construction evidence.
+
+
+## State-qualified settle tranche (2026-12-05)
+
+### Step 1 - the marker mechanism, inspected before designing
+
+- The mechanism's contract (product source, LayoutCompare.cs):
+  `--settle marker --settle-marker <expr>`, where the expr is
+  a JS expression, or `css:<selector>` (rewritten to
+  `!!document.querySelector("<sel>")`), or `js:<expr>`. It is
+  POLLED on both engines (NCT ~60 ms inside SettleNctAsync;
+  Chrome 200 ms over CDP), evaluation exceptions count as
+  not-met, and marker mode additionally requires, per side:
+  NCT - resources drained + 300 ms quiet + layout hash
+  identical across two probes; Chrome - the load milestone
+  first, then a geometry probe unchanged for 600 ms.
+- Discriminating experiments (current binary 658d60a, product
+  headless flags, local pages, marker `css:#ready-marker`,
+  30 s): marker present from parse - both engines settle
+  (NCT 617 ms, Chrome 843 ms, verdict pass); marker appearing
+  at 3 s via script - both settle (3,535 / 3,947 ms); marker
+  never appearing - both time out at the budget, details
+  naming the marker; marker present but geometry moving until
+  4 s - both settle only after the motion stops
+  (4,463 / 4,977 ms). The mechanism is sound on both engines,
+  including its stability tail.
+- Live-page check (marker `css:ytd-rich-grid-renderer`,
+  120 s, pinned UA): Chrome settles in 4,414 ms. NCT times
+  out with the capture at the served skeleton (205 boxed:
+  202 DIV + SVG + BODY + YTD-MASTHEAD; quietMs 114,300 -
+  the document stopped changing seconds in). An NCT-only run
+  minutes later settled the same marker at 18,338 ms with the
+  app constructed (127 boxed, incl. YTD-RICH-GRID-RENDERER,
+  mini-guide entries, button renderers). So the NCT timeout
+  is a page-state outcome the settle correctly reports - the
+  unconstructed-skeleton state is the signature of the
+  base-build WIZ stall (separate capture-blocked thread) -
+  not a marker-mechanism defect.
+- The guide tranche's both-engines marker timeout is NOT
+  reproduced through the product path on either engine
+  today. That run went through the kc harness, not the
+  product flags, and its Chrome-side marker handling is not
+  preserved; recorded as a harness/state-of-its-time result,
+  not a mechanism defect. (The phase-record Attempt 2 marker,
+  `css:ytd-rich-item-renderer`, is a different case again: a
+  landmark the served empty-feed state never produces -
+  landmark choice, already recorded.)
+
+### Step 2 - the state-qualified settle (`--settle state`)
+
+- New mode in the headless tooling surface only
+  (LayoutCompare.cs, LaunchOptions.cs); production browsing
+  untouched. `--settle state` requires `--settle-marker`,
+  which carries the stage-2 predicate in the existing
+  css:/js:/bare forms. SettleInfo gains a `stage` field
+  (serialized into every dump from this build; the dump
+  parser tolerates its absence in older dumps).
+- Stages, both engines: (1) document-loaded - Chrome: the
+  load milestone (loadEventFired + readyState complete);
+  NCT: readyState polled to "complete" via Evaluate,
+  verified not assumed. (2) application-state - the supplied
+  predicate, polled. (3) geometry-stable - only counted
+  after stages 1-2 hold: NCT resources drained + 300 ms
+  quiet + layout hash stable across two probes; Chrome
+  geometry probe unchanged for 600 ms. (4) capture
+  committed - the existing generation-bracketed coherent
+  capture (the driver retries an incoherent capture at most
+  twice, then the run fails as incomplete).
+- Timeout semantics: ONE `--settle-timeout` budget covers
+  the stages in order (no quiet-period lengthening). A
+  timeout's settle record names the unmet stage
+  (`document-loaded` / `application-state` /
+  `geometry-stable`), and the compare verdict's incomplete
+  reason repeats it per side, e.g. "a capture's settle timed
+  out (nct at stage document-loaded, chrome at stage
+  application-state)".
+- Fixtures (local pages through the headless flags, both
+  engines, worktree-built exe): exp-a2 (marker from parse +
+  one empty script) - PASS, both stage complete
+  (407 / 844 ms). exp-b (marker at 3 s) - PASS; NCT stage 2
+  observed at 3,035 ms. exp-d (marker present, geometry
+  moving until 4 s) - PASS, settled 4,445 / 4,974 ms: stage
+  3 did its work. exp-c (marker never) - Chrome times out
+  naming stage application-state; NCT times out naming
+  stage document-loaded (the scriptless finding below);
+  the verdict reason names both stages.
+- PRODUCT FINDING surfaced by the stage-1 poll (recorded,
+  NOT fixed here - production behaviour, outside this
+  tooling tranche): a SCRIPTLESS document's lifecycle never
+  completes in NCT. RunScriptsAsync (BrowserPageView.cs)
+  early-returns when the document has no script elements,
+  skipping the pass's single lifecycle firing point
+  (SetDocumentReadyState interactive/complete, the
+  DOMContentLoaded and load dispatches, and the DS4
+  obligation wait that brackets them). Discriminator:
+  exp-a (scriptless, marker in the served HTML) - the NCT
+  marker was observed at 126 ms yet readyState never
+  reached "complete" in 30 s; exp-a2 (the same page plus
+  one empty <script>) settles fully, stage 1 at 2 ms.
+  Chrome completes the lifecycle for scriptless documents.
+  Until a product fix lands, state mode on a scriptless
+  page truthfully names stage document-loaded on the NCT
+  side.
+
+### Step 3 - first equivalent-state comparison (live kevlar)
+
+- Run: product --layout-compare, 1280x800, DSF 1, pinned UA
+  (Chrome/158.0.0.0), --settle state, timeout 120 s.
+  Predicate, verbatim: js:!!document.querySelector("ytd-rich-grid-renderer") && !!document.querySelector("ytd-rich-section-renderer") && document.querySelectorAll("ytd-player *").length > 100
+- Both sides settled at the CONSTRUCTED state, stage
+  complete: NCT 16,419 ms (stage 1 at 8 ms, stage 2 at
+  5,673 ms); Chrome 3,178 ms. This run drew the kevlar
+  serving on the NCT side. DOM census and boxed counts
+  kept separate: NCT boxed 105, Chrome boxed 200 (probe-
+  harness DOM census for this construction class: ~2,012
+  NCT / ~2,042 Chrome).
+- Verdict INCOMPLETE (exit 2): correspondence is incomplete
+  - 2 ambiguous identities could not be paired - and the
+  layout category was measured for fewer than half the
+  matched pairs, so the verdict was taken from the client
+  category. NOT incomparable: 86 pairs compared (strong 43,
+  order 43), against 45 in the CSS tranche's mixed-state
+  capture and 1 in the skeleton captures.
+- Client category (86 pairs): intersecting 68, disjoint 18,
+  within tolerance 12, beyond 74; median edge error
+  47.2 px, p95 800 px. Layout category: 18 pairs measured
+  (68 unmeasured - no layoutRect on one side), all 18
+  beyond tolerance, median edge error 95.2 px.
+- State residue: onlyInChrome 112, onlyInNct 17, ambiguous
+  2 (`id:button`, `id:interaction` - YouTube's duplicated
+  component ids; document-order candidates failed
+  tag/parent verification).
+- First divergent ancestor: path:#content>ytd-mini-guide-renderer.
+  Divergent clusters: mini-guide subtree 29, html>body 28,
+  id:container 12, id:center 7, id:interaction 4.
+
+### Geometry correction backlog (first production)
+
+1. HEIGHTS. The beyond-tolerance pairs are dominated by
+   height deltas with width/x in agreement: |dh| median
+   23.6 px, |dy| median 20.6 px, |dw| and |dx| medians 0.
+   The leading sign patterns are dh-positive with dx/dw
+   zero (37 of 74) - NCT boxes systematically taller,
+   siblings shifted by the accumulation. Signature of
+   text/line metric growth (the standing font-metrics
+   drift), not of misplaced layout. A few large outliers
+   (max |dx| 1,095 px, max |dh| 800 px) are separate
+   structural cases inside the same clusters.
+2. CAPTURE COVERAGE. NCT boxes 105 elements to Chrome's
+   200 at the same constructed state. onlyInChrome
+   concentrates in button-renderer internals (32 boxes
+   under ytd-button-renderer ancestors) and SVG icon
+   internals (path x24, g x4, svg x8), plus
+   ytd-mini-guide-renderer itself - Chrome's capture boxes
+   SVG descendants and button internals that NCT's capture
+   produces no fragments for.
+3. IDENTITY. Duplicated component ids (`id:button`,
+   `id:interaction`) defeat document-order pairing and
+   alone force the incomplete verdict at this
+   correspondence level.
+4. SERVING VARIANCE. onlyInNct carries a playlist header
+   renderer and a permission-role bottom bar (present in
+   NCT's serving, absent in Chrome's) and a
+   masthead-skeleton-icons remnant NCT still boxes.
+
+### Ordinary page - slashdot.org under state settle
+
+- --settle state, predicate css:article, 60 s, pinned UA:
+  both engines settle, stage complete (NCT 14,606 ms -
+  stage 3 waited out resource churn; Chrome 2,198 ms).
+  Verdict MISMATCH (exit 1): 758 compared, 212
+  intersecting, 546 disjoint, 756 beyond 1 px, 114 missing
+  on one side. The tooling is generic; slashdot's geometry
+  is its own recorded backlog and was not re-measured here.
+
+### Gates
+
+- App build (Debug, explicit worktree path): exit 0.
+  Checks: defaults 2408/0, three-opt-out 2406/0,
+  NCT_FRAG_INDEX=0 2408/0, ParityChecks exit 0 - baselines
+  exact; the certified JavaScriptCore.dll (EB2ABB0F...DB52)
+  verified in the Checks output. The change is confined to
+  the App project's tooling (LayoutCompare.cs,
+  LaunchOptions.cs); Checks does not exercise it - the
+  headless-flag fixtures above are its verification.
+  No engine change. NO commits by the agent - the parent
+  lands.
