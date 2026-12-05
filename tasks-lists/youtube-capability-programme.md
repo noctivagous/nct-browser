@@ -5090,3 +5090,125 @@ installs, no migration remainder for these four classes.
 - Slot evidence: none reached and none forced --
   initialization still dies inside connectedCallback before
   any slot distribution could be observed.
+
+### Polyfill-layer diagnosis + fix: the iterated operand was NCT's own collection, its spliced class prototype GC-collected (2026-12-04, worktree at 53a4008, uncommitted)
+
+The advisor's operand questions, answered from inside the kevlar
+app realm (channel: a standalone probe harness in the kd-probe
+pattern, C:\dev\operand-probe -- BrowserPageView over the real
+network with the pinned UA, pumping like the headless settle,
+then full-string Evaluate; the settle-marker channel could not
+exfiltrate values, and the windowed debug-server route cannot
+present the pinned UA, so this harness was built as diagnosis
+infrastructure):
+
+- Q1/Q2: the failing operands ARE NCT natives. At both throw
+  sites the values are genuine NCT collection objects --
+  [object DOMTokenList] / [object NamedNodeMap] -- with correct
+  live contents (lengths, indexed values, item order all right),
+  identity-stable across accesses, and the realm Array intrinsic
+  applied to them directly (Array.prototype.values.call(o))
+  iterates them correctly. They are not app-created objects,
+  not QQW/yf wrappers, not snapshots. The sunnydom layer does
+  not patch classList/attributes (its FZ$ getters fall back to
+  the native via ??), and ShadyDOM in this realm reports
+  inUse=true, noPatch=true; __shady_native_classList /
+  __shady_native_attributes exist nowhere.
+- Q3: both failures share one mechanism, but it is not a
+  forwarding layer: in the app realm EVERY collection class
+  fails identically (DOMTokenList, NamedNodeMap, HTMLCollection
+  incl. document.scripts, NodeList incl. childNodes/children),
+  while in lightly-allocating harness realms all four iterate.
+- Q4: the descriptor getter for attributes, called on the app
+  element, returns the very same (broken) object as the
+  property access -- savedAtIsProp=true; the defect is in the
+  object, not in any patch. (Element.prototype carries no
+  classList descriptor with a getter in NCT's design; classList
+  is served from the element class's table -- pre-existing,
+  unrelated.)
+- The broken link, observed: an app-realm instance's prototype
+  chain is [class levels] -> Object.prototype. The interface-
+  prototype level that InstallCollectionIteration spliced in is
+  ABSENT -- no level holds Symbol.iterator -- while
+  window.DOMTokenList.prototype (and the other three) still
+  carry the iterator and dtlIterIsArr=true. instanceof still
+  reads true (the class brand, not the chain). So for-of finds
+  no Symbol.iterator on the chain and JSC reports the operand
+  as "{} is not iterable".
+
+Mechanism (reduced to a controlled fixture, per the advisor's
+reduction rule): a JSClass's prototype object is materialized
+per context by JSC and is NOT rooted by the class definition.
+InstallCollectionIteration (and the EventTarget splice in
+InstallRealmInfrastructure) mutate that object
+(JSObjectSetPrototype onto the interface prototype). While no
+instance of the class is alive, a garbage collection can
+reclaim the prototype object; the next instance materializes
+with a FRESH prototype whose [[Prototype]] is the default --
+the splice silently gone. The interface prototypes survive
+(they are reachable from the global constructors), which is
+why the realm looks installed when inspected through the
+globals and broken when inspected through instances.
+Reduction: in a clean fixture realm, 16M transient object
+allocations BEFORE any collection is created reproduce the
+exact app-realm chain shape; the same pressure after an
+instance exists (and is cached/protected by the bindings)
+does not; a probe that stashes a live classList on window
+keeps the app realm's chains intact. YouTube's boot allocates
+heavily before its components iterate, and no collection
+instance is kept alive across that window on the paths the
+app exercises first -- the app is the first NCT workload heavy
+enough to collect the prototypes. This also retro-explains
+the standalone-bundle harness passing: too little allocation
+to trigger a collection in the vulnerable window. No app-side
+defect: Chrome differs because a real browser roots its class
+prototypes for the realm's lifetime; the polyfill layer is
+exonerated (it never touches these accessors).
+
+Fix (DomBindings.cs, uncommitted): every class prototype that
+receives a splice is rooted for the bindings' lifetime --
+RootSplicedClassPrototype JSValueProtects it at splice time
+(SpliceClassPrototype, covering the four collection classes,
+element, document and shadow-root classes; plus the manual
+EventTarget splice in InstallRealmInfrastructure) and Dispose
+unprotects them, matching the bindings' existing
+protect/unprotect discipline for wrapper caches. No change to
+the collection implementation itself, no special cases.
+
+Fixture: Checks section 144 -- a fresh realm, 16M transient
+allocations before any collection exists, then for-of /
+spread over classList, attributes, document.scripts and
+childNodes, plus the EventTarget chain beneath a fresh
+element (6 checks). Pre-fix the section fails at the
+DOMTokenList check with the suite's standard check-failure
+exception (ok count stops at 2147); post-fix it passes.
+
+Gates (worktree, explicit paths, build/run separate):
+Checks 2152/0 defaults, 2150/0 opt-out, 2152/0
+FRAG_INDEX=0 (baselines 2146/2144/2146 + 6 new), ParityChecks
+exit 0.
+
+Kevlar remeasurement (same harness, live page, NCT_CE_TRACE):
+the exact expressions that threw now succeed
+(for-of over ytd-app.classList, for-of over
+snackbar-container.attributes, spread of ytd-app.attributes);
+every probed operand carries Symbol.iterator === the realm
+Array values intrinsic and iterates live values. Custom
+elements: 50 upgrades SUCCESS / 0 FAILED, 47
+connectedCallback DELIVER -- and the wall MOVES: the single
+remaining lifecycle throw is ytd-app's connectedCallback, now
+"TypeError: Illegal invocation" with stack
+querySelector@[native code]. That is a different mechanism
+(receiver/brand handling on the migrated querySelector path,
+called from inside the component) and is the next first
+blocker; it is not an iteration problem and no slot
+distribution evidence was reached before it. Base build
+unchanged (dynamic-script stall; the DS programme's path).
+
+Process note: one early combined gate run appeared to stall
+inside a gen=3 styles stage and was killed; three subsequent
+sequential regime runs each completed in ~140-160s with no
+recurrence, and no cause was established -- recorded as an
+unexplained, unreproduced anomaly, not a gate result.
+Diagnosis infrastructure left on the rig: C:\dev\operand-probe
+(harness + probes), C:\dev\iter-eval (beacon/fixture files).
