@@ -7151,3 +7151,255 @@ not become an authoritative per-document error record;
 when the diagnostics architecture develops, these records
 should carry document + generation identity as part of the
 computation result.
+
+## Rich-grid contents + player insertion traces (2026-12-05, worktree C:\dev\nct-yt1 at 5942843 + uncommitted changes; NO commit - parent lands)
+
+Scope: the two remainders from the guide/feed tranche, kevlar
+logged-out empty-feed serving class. Baselines 2350/2348/
+2350/0. New Checks section 154 (24 checks). Final gates:
+defaults 2374, opt-out 2372, FRAG_INDEX=0 2374, ParityChecks
+pass/0.
+
+### TRACE 1 - RICH-GRID CONTENTS: SOLVED, two stacked defects
+
+Exclusions established first: data identity with the
+two-column object proven; registry complete; a manually
+created section stamps perfectly; a fresh grid with the same
+data reproduces the stall; Polymer controller state
+identical to Chrome; visibility NOT the gate (Chrome
+ablation with a never-delivering IntersectionObserver still
+stamps the section and inserts the player; NCT's IO computes
+correctly post-settle); the grid's stampDom config is
+identical in both engines -- the contents config key is
+shownItems, no render priorities, the stamper runs
+synchronously when its data observer fires;
+hasDataPath_.shownItems === true in both engines. The grid
+does not stamp from data.contents directly: reflowContent()
+computes shownItems (first-row subset synchronously, full
+set via a deferred completion), and refreshGridLayout() is
+the boot entry that calls it.
+
+DEFECT 1 - the CSSStyleDeclaration method surface was
+claimed by the declaration store. Platform isolation (both
+engines, every element): el.style.setProperty /
+getPropertyValue / removeProperty all read as "" in NCT;
+native functions in Chrome. The NctStyle callback class has
+only dynamic get/set/has callbacks and no static function
+table: StyleGetProperty treats every name as a CSS
+declaration name, so the IDL method names were claimed by
+the store. The kevlar renderer stamper calls
+el.style.setProperty(k, v) while stamping (the COW component
+style-prop path); the throw aborted stamps mid-fragment,
+leaving the live tree untouched. The sibling computed-style
+class had the same catch-all (getPropertyValue alone was
+already shimmed). Found via a clone-assignment probe:
+re-assigning grid.data to a deep clone threw
+"b.style.setProperty is not a function".
+FIX (DomBindings.cs): the method surface resolves FIRST in
+StyleGetProperty -- setProperty / getPropertyValue /
+getPropertyPriority / removeProperty / item return
+bindings-cached JS shim functions forwarding `this` to new
+realm-level host functions (the
+GetComputedGetPropertyValueFn pattern, stable identity);
+length answers the declaration count; parentRule null; a
+canonical index answers the declaration name at that index
+(declines out of range). StyleSetProperty declines the
+method/structural names (no bogus declarations). Host
+implementations operate on the parsed declaration store:
+setProperty honours the priority argument (stored as
+!important), getPropertyValue strips it, getPropertyPriority
+reports it, removeProperty returns the old value. The named
+getter now strips a stored !important too (Chrome:
+style.marginTop reads "3px"). Computed style: its remaining
+method names (setProperty no-op / removeProperty /
+getPropertyPriority / item) are stubs via a bindings-cached
+shim; computed length deliberately not answered (no
+enumerable computed list in the bridge -- recorded
+remainder).
+
+DEFECT 2 - clientWidth / clientHeight absent.
+refreshGridLayout() (bundle): var x =
+this.hostElement?.clientWidth; this.containerWidth =
+this.adjustRichGridWidth(x, !0); if (!this.data?.contents
+|| !this.containerWidth) return; -- clientWidth was
+undefined in NCT (only offsetWidth/offsetHeight existed),
+so containerWidth stayed falsy and refreshGridLayout
+early-returned forever; contentLengthChanged gates on
+containerWidth too; dataChanged() (the data observer) is
+the boot entry and also calls initResizeObserver(), which
+is why the grid's resizeObserver stayed null. Direct-call
+proof: invoking reflowContent() manually on the settled NCT
+grid stamped the entire downstream (sections 1, nudges 1,
+shownItems 1, gridDesc 28) -- everything below reflow
+already worked.
+FIX: geometry truth stays in the engine (the CSS-tranche
+placement precedent). The engine's Fragment record gains an
+optional PaddingBox, populated at the principal box-fragment
+site and carried through the three sites that rebuild a
+fragment's BorderBox (translate, table-cell resize, flex
+stretch, each adjusted by the border-box/padding-box
+delta). IElementLayoutBridge gains GetClientSize /
+GetClientOffset (defaults fall back to the offset answers,
+exact for borderless boxes; documented: this layout
+reserves no scrollbar space inside element boxes, so none
+is deducted). The host bridge answers from the union of the
+node's fragments' padding boxes. Bindings: clientWidth /
+clientHeight / clientLeft / clientTop join the element
+static values, mirroring the offset getters.
+
+REMEASUREMENT (natural boot, kevlar, final binaries): the
+grid stamps UNAIDED at ~5.2s; grid subtree {DIV 21,
+YTD-RICH-SECTION-RENDERER 1, YTD-FEED-NUDGE-RENDERER 1,
+YT-IMG-SHADOW 1, IMG 1, H2 1, YT-FORMATTED-STRING 2} --
+IDENTICAL to Chrome's grid subtree; section subtree
+identical to Chrome's. Probe-harness census 1,657 total /
+751 app descendants (probe counting differs from the
+product harness's 1,828 -- do not conflate). One rejection
+per run remains: this.hostElement.animate is not a function
+(Element.animate / WAAPI absent -- recorded, separate
+surface, not this tranche).
+
+### TRACE 2 - PLAYER INSERTION: mechanism established to the last transition; two of its three platform defects fixed; the third is a defined follow-on build
+
+Candidates discriminated, not assumed:
+(a) requestIdleCallback REFUTED -- Chrome ablation with a
+never-firing rIC stub still inserts the player; every bundle
+rIC reference carries a setTimeout fallback.
+(b) IntersectionObserver / visibility gate REFUTED -- Chrome
+ablation with a never-delivering IO still inserts the
+player; NCT's IO computes correctly post-settle.
+(c) The actual chain, decoded from the bundle:
+ytd-player.preparePlayer() -> readyState promise -> udS()
+-> Promise.all([XWZ(), fyt()]). XWZ creates a <script> for
+the player JS and resolves on its load event -- WORKS in NCT
+(DS2). fyt creates <link id="player-css" rel="stylesheet">
+and resolves on the link's load event. Only when BOTH
+resolve does preparePlayer schedule initPlayerContainer_().
+Post-Trace-1 state (natural runs): the player script IS now
+inserted and fetched 200, and the bundle EVALUATES
+essentially to completion (yt.player.Application exists;
+Application is assigned ~3KB from the bundle's end). Which
+of the two Trace-1 defects gated the loader's trigger was
+NOT isolated -- recorded honestly. The remaining stall:
+preparePlayerJobId_ stays "0", initPlayerPromise_ /
+player_ / playerContainer_ null; no youtubei/v1/player
+POSTs; ytd-player 1 descendant vs Chrome 405.
+
+DEFECT A (fixed) - href / rel IDL reflection missing for
+elements. The element static-values table reflected id and
+src but not href or rel, so link.rel = 'stylesheet' /
+link.href = url -- the exact shape fyt uses -- landed as
+expandos; the stylesheet collection reads attributes, so
+the link was not a stylesheet link in the document model at
+all. FIX (DomBindings.cs): href reflects on link / a / area
+/ base (getter resolves against the document URL, setter
+writes the attribute verbatim -- the GetSrc shape); rel
+reflects on link / a / area. Fixtured in 154C (property
+writes land in the attributes; the getter answers the
+resolved absolute URL). NOTE: anchor href reads now resolve
+absolute where they previously read the expando/attribute
+shape -- Chrome-correct, gate-verified.
+
+DEFECT B (fixed) - stylesheet-link load/error never fired.
+The style collection settled every fetch silently; nothing
+dispatched the event. FIX: JavaScriptCoreEngine
+.NotifyLinkSettled(node, href, success);
+DomBindings.NotifyLinkSettled posts to the page scheduler
+and at delivery checks not-disposed, node identity against
+the live document, and that the current href attribute
+still equals the settled href; a delivered-set keyed
+(nodeId, href) fires each pair once; dispatch rides the
+existing non-bubbling DispatchScriptEvent routine (link
+load does not bubble in browsers either).
+BrowserPageView's CollectAuthorStylesAsync now tracks
+(element, href) per link slot alongside the sheets and
+settles each link as its slot is applied (child-frame
+sheets deliberately not settled -- frames have no JS
+realm). Fixtured in 154C: a pass-script-inserted link fires
+load exactly once and its sheet applies to the cascade at
+the recollection; a refused connection fires error, not
+load.
+
+THE REMAINING GAP (not built; defined follow-on) - there is
+NO post-pass stylesheet collection. CollectAuthorStylesAsync
+is called only from the navigation pass (initial, LoadBytes,
+and the post-script recollection). The app inserts the
+player script + link together at page-time ~9.5-11.3s, long
+after the pass; nothing recollects styles for post-pass
+insertions, so fyt's link is never fetched for the cascade
+and Defect B's settle never engages for it. Final
+remeasurement (kevlar, natural boot): playerScriptsInDoc 1,
+yt.player.Application present, ytdPlayerDesc 1, player POSTs
+0 -- unchanged at the outcome level, with the mechanism now
+proven to the last transition. The follow-on is a
+DS-coordinator-shaped dynamic-stylesheet path: bindings
+observe connected link insertions (the script coordinator's
+trigger boundary is the model), fetch through the checked
+transport, hand the sheet to the view for cascade
+application AT ITS DOCUMENT POSITION (author-sheet order is
+cascade-significant), and settle through the built
+NotifyLinkSettled (its dedup already covers recollection
+overlap). Design constraints recorded so the build does not
+rediscover them: a mutation-triggered full recollection was
+considered and rejected (re-fetches every sheet per mutation
+batch; StyleRevision churn; the fetcher has no HTTP cache);
+link.sheet population is a separate recorded gap (kevlar's
+gate checks element existence, not .sheet -- not on this
+path).
+
+### Checks 154 (24 checks)
+
+154A (12): CSSStyleDeclaration surface -- method typeofs,
+set/get/priority/remove/item/length round-trips, indexed
+names, named-access interplay, parentRule, fresh-element
+setProperty (the stamper's exact case), computed-style
+method stubs + bridged read. Two fixture corrections during
+gating, both the fixture's own artefacts: the computed read
+first targeted a script-written property (the Checks view
+does not recompute the cascade between RunScriptsAsync and
+the read -- it now reads the parsed top: 1px).
+154B (7): client geometry -- bordered+padded content-box
+(offset 130x80, client 120x70, left/top 5), border-box
+control (same padding box), borderless equality,
+display:none 0, typeof number.
+154C (5): href/rel reflection (2), pass-script-inserted
+link load (1), refused-connection error (1), sheet applied
+to the cascade at the recollection (1; read after a
+Relayout, the recompute the product's publication
+performs). The 404-stylesheet case is deliberately NOT
+fixtured: the pass does not status-check sheet fetches (the
+DS2-recorded asymmetry), so a 404 sheet currently settles as
+load with garbage rules -- recorded, not weakened.
+
+GATES (final tree): Checks defaults 2374, opt-out 2372,
+FRAG_INDEX=0 2374, ParityChecks pass/0. Baselines were
+2350/2348/2350/0; section 154 accounts for the delta
+exactly (24). Changed files: engine DocumentLayout.cs
+(PaddingBox); browser IElementLayoutBridge.cs,
+BrowserPageView.cs (client bridge + link settle),
+JavaScriptCoreEngine.cs (NotifyLinkSettled), DomBindings.cs
+(style surface, href/rel reflection, link settle), Checks
+Program.cs (section 154). NO commits by the agent -- the
+parent lands (engine commit + pointer bump first).
+
+### Ledger-only items (advisor, recorded, no action this tranche)
+
+(1) A transport fixture is still owed: author content
+headers retained THROUGH a redirect (the guide-tranche fix
+applies them per hop; section 153 fixtures the direct case
+only).
+(2) Interface-exposure coherence is promoted from open-ended
+debt to a DEFINED FUTURE CLUSTER: correct node-kind
+classification, correct prototype ancestry,
+per-declaring-interface brands, static-table claim removal,
+Text/Comment identity, the preserved conditional-traversal
+fixture -- sequenced AFTER equivalent content + the first
+equivalent-state comparison. The CharacterData -> Element
+prototype inversion remains a transitional correction, not
+a precedent. This tranche adds two data points to that
+cluster's evidence: the style wrapper's catch-all getter
+claimed the CSSStyleDeclaration method surface for every
+element, and the shared table's missing href/rel reflection
+hid a stylesheet link from the document model -- both fixed
+locally by the established patterns, neither by a general
+table audit (out of scope here, per the brief).
