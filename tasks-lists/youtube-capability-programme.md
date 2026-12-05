@@ -7403,3 +7403,232 @@ element, and the shared table's missing href/rel reflection
 hid a stylesheet link from the document model -- both fixed
 locally by the established patterns, neither by a general
 table audit (out of scope here, per the brief).
+
+## Post-pass dynamic stylesheets (2026-12-05, worktree C:\dev\nct-yt1 at 4635dfa + uncommitted changes; NO commit - parent lands)
+
+The recorded follow-on to section 154: stylesheet collection
+ran only inside the navigation pass, so a <link
+rel=stylesheet> inserted at page time was never fetched,
+applied or settled -- the kevlar player's Promise.all([script
+load, stylesheet-link load]) never resolved. BUILT: the
+post-pass dynamic-stylesheet path, host-owned reconcile,
+Chrome-measured semantics throughout (CfT 158.0.8127.88
+probes).
+
+THE PATH. Bindings keep a parallel stylesheet-candidate
+queue fed by the same synchronous document.Mutated
+subscription the script coordinator uses
+(DomBindings.OnDocumentMutatedForStylesheets): create / move
+/ detach / release enqueue the element; attribute mutations
+enqueue only for link elements and only for href / rel.
+Candidates drain at the script-operation boundary
+(EndScriptOperation, after the script candidates) and
+forward node ids through the new bridge method
+IPageNetworkBridge.ReconcileStylesheetElement(nodeId)
+(default no-op on the interface; the single host
+implementation revalidates everything -- a forwarded id for
+a since-released node is deliberate: the host cleans up by
+id). The host (BrowserPageView.ReconcileStylesheetElement)
+classifies by live state: node gone, or not in the main
+document (the parent-walk never reaches the DocumentNode:
+disconnected subtrees, shadow trees, template content) ->
+retract any applied sheet for that id and drop state.
+<style>: parse its current text and apply at document
+position. <link>: rel without "stylesheet" retracts only
+when no fetch is in flight (the Chrome mid-flight
+measurement); empty href retracts; a fetch for the same
+href in flight, or that href already applied from this
+element, is a no-op; otherwise StartDynamicSheetFetch runs
+the checked transport (FetchCheckedForContextAsync -- the
+same per-hop policy + private-network gate as scripts),
+rejects non-2xx as an error completion (Chrome fires error
+for a 404 stylesheet; the pass collection does NOT
+status-check -- the recorded DS2 asymmetry stays with the
+collection as debt; the dynamic path takes the measured
+behaviour, and the collection should eventually consume the
+same rule), and delivers the completion through
+JsEngine.QueueTask, never on a continuation thread. Each
+dynamic fetch start resets the (nodeId, href) settle dedup
+(JavaScriptCoreEngine.ResetLinkLoad ->
+DomBindings.ResetLinkLoad), so every fetch cycle fires its
+own load / error through the landed NotifyLinkSettled while
+pass recollections of the same pair still dedup.
+
+CASCADE APPLICATION AT DOCUMENT POSITION.
+PageContext.AuthorSheets stays the flat document-ordered
+list the layout consumes; two parallel lists
+(AuthorSheetOrigins: the owning element node id, -1 for
+pass-collected; AuthorSheetTexts: the source text) are
+maintained in lockstep. InsertDynamicSheet replaces in
+place when the element already owns a sheet, else inserts
+at the index computed from the element's current document
+position among sheet-owning elements
+(ComputeSheetInsertIndex) -- arrival order never decides.
+Retraction removes the origin's entry. Every insert /
+retract runs RefreshSheetDerived: keyframes recomputed
+from the sheet texts, font faces re-seeded, StyleRevision++,
+font collection restarted when faces are declared,
+ContentChanged published when the context is current. The
+pass collection now records origins / texts for its slots
+and syncs each dynamic state's AppliedKey as it applies, so
+a later recollection rebuilds the same sheets in document
+order without duplicating or dropping a dynamically
+applied one (the cascade-application equivalent of the
+settle dedup). @import inside dynamic sheets follows the
+collection exactly (the shared parser skips it with a
+diagnostic) -- no difference.
+
+LIFECYCLE (Chrome-measured, CfT probes dynstyle-chrome /
+dynstyle-chrome2). Insertion of a connected stylesheet link
+fetches, loads, applies. Removal after load retracts the
+sheet from the cascade. Removal before the fetch completes:
+Chrome STARTS the fetch at insertion (the request fires);
+the completion lands inert -- no load event, no
+application. (This corrects the brief's "(no fetch)"
+shorthand for the insert-and-remove-in-one-task case: the
+fetch starts; only the settle / apply is suppressed. The
+fixture asserts exactly that: request count 1, no load, no
+apply.) A link inserted disconnected does not fetch until
+connected. href change: the new cycle starts immediately;
+the OLD sheet stays applied during the flight; success
+replaces it and load refires; failure fires error and
+REMOVES the old sheet (the element is left with none). href
+change mid-flight: the old completion is inert; exactly one
+load, for the new href. rel away from stylesheet AFTER load
+retracts immediately; rel back refetches, reapplies,
+refires load. rel change MID-FLIGHT does not disturb the
+cycle -- Chrome's completion revalidation checks
+connectedness and href identity, never rel; the host's
+completion revalidation matches (connected + current href
+== fetched href; rel is not consulted). Dynamic <style>:
+Chrome applies synchronously (a same-task computed read
+sees it); NCT's cascade inputs update synchronously at the
+drain, but computed-style reflection follows the product's
+layout-snapshot model (reads reflect the last published
+layout) -- the fixture reads after a host relayout, the
+section 154C pattern; the difference is the product's
+general computed-style model, not this path. Load delay: a
+dynamic sheet inserted at DOMContentLoaded (900ms sheet)
+held window load to ~912ms; one inserted 30ms after
+DOMContentLoaded held it to ~953ms -- dynamic fetches
+inserted before load DO delay it. Composed with the DS4
+obligation model: PageContext.PendingDynamicStylesheets
+(incremented at fetch start, decremented exactly once per
+completion / drop path) joins the
+WaitForDynamicScriptObligationsAsync loop condition at the
+same single lifecycle firing point; post-load insertions
+settle without re-firing load.
+
+THE BOUNDARY DEFECT FOUND BY THIS TRANCHE (separate from
+the stylesheet path; affects the script coordinator too).
+Candidates -- stylesheet AND script -- drain only at
+EndScriptOperation, which wrapped only REGISTERED-member
+dispatches. Class-table dispatches bypassed the boundary
+entirely: the shared value accessors (ElementValues: href,
+rel, src, id, ...) ran through WrapStaticSet /
+WrapStaticGet with no operation wrap, and class-table
+functions (ElementFunctions: remove(), setAttributeNS, the
+CharacterData data mutators, ...) ran through
+BuildStaticFunctions with no wrapper at all. A mutation
+made through such a dispatch enqueued its candidate and
+waited for some later registered dispatch to drain it; as
+a task's last operation before an async wait, it starved
+indefinitely. Proven by standalone repro (operand-probe
+ds155 mode): after link.href = h2 (a class-table setter)
+the fetch never started across 2.5s of pure-JS polls; a
+single subsequent wrapped operation started it immediately.
+In the Checks the same starvation killed exactly one
+fixture (the failing-href error settle, whose post-set
+steps were pure-JS polls); other href cases passed only
+because a later wrapped call drained the queue incidentally.
+FIX: WrapStaticSet and WrapStaticGet now run the raw
+callback inside BeginScriptOperation / EndScriptOperation
+when the target has bindings, and a new WrapStaticCall does
+the same for class-table functions (rooted in a new
+staticCallWrappers list; BuildStaticFunctions marshals
+through it). The DS1 rule "the boundary has exactly one
+definition" now actually holds for every dispatch kind.
+Both drains are O(1) when empty, so the wrap is cheap. The
+full gate set confirms no regression in the script sections
+(148-150) or the custom-element sections.
+
+ALSO IN THE DIFF (found during diagnosis; NOT the cause of
+the fixture failure -- recorded as hardening):
+PageContext.TryBeginOwnerCreation now refuses
+PendingTransfer when an owner is already live, matching
+the state machine's documented contract ("false when a
+creation is already in flight or an owner is live"). The
+duplicate-owner race it guards against was hypothesised
+mid-diagnosis and DISPROVEN as this failure's cause (the
+cause was the boundary gap above); the guard is kept
+because the contract reading stands on its own and the
+no-owner replay path is unaffected.
+
+### Checks 155 (34 checks)
+
+DS155Fetcher (stub): pages /ds155/main|pos|player|delay; a
+checked-request table with per-path delays (h2 350ms, mid
+400ms, player css 250ms, delay css 900ms) and a request
+log. Cases: post-pass insertion (fetch once, load, applied
+11px); document position (inserted before static s2: 22px
+still wins; appended after: 44px wins); insert+remove in
+one task (no load, no apply, exactly one request -- the
+Chrome correction); disconnected insertion (no fetch
+detached; fetch + load + 14px on connect); href change
+(old sheet 15px during the 350ms flight; second load, 16px;
+change to a refused address: error fires, old sheet
+retracted); removal after application (cascade reverts)
+and mid-flight (no load); the player-shaped case (a load
+handler inserts script + link together; Promise.all
+resolves READY; sheet applied 23px; script executed);
+dynamic <style> (joins the cascade 31px, text change 32px,
+removal retracts); load delay (window load fires once,
+after the DOMContentLoaded-inserted sheet's stamp;
+post-load insertion loads without re-firing); rel toggle
+(off retracts an idle applied sheet; on refetches --
+request count 2 -- second load, 19px). One fixture
+correction during gating, the fixture's own artefact:
+computed reads need the host relayout that publishes a
+dynamic application (the section 154C pattern); Margin155
+relayouts before reading. It is NOT a product defect.
+
+GATES (final tree): Checks defaults 2408, opt-out 2406,
+FRAG_INDEX=0 2408, ParityChecks pass/0. Baselines were
+2374/2372/2374/0; section 155 accounts for the delta
+exactly (34). Changed files: browser IPageNetworkBridge.cs
+(ReconcileStylesheetElement), JavaScriptCoreEngine.cs
+(ResetLinkLoad), DomBindings.cs (stylesheet candidates +
+drain, ResetLinkLoad, the class-table boundary wrap),
+PageContext.cs (sheet origins / texts, dynamic-sheet
+state, the pending counter, the owner-creation guard),
+BrowserPageView.cs (collection origin sync, the whole host
+reconcile path, the lifecycle wait widening), Checks
+Program.cs (section 155 + DS155Fetcher). NO engine change.
+NO commits by the agent -- the parent lands.
+
+KEVLAR REMEASUREMENT (live youtube.com natural boot,
+operand-probe prehook mode, gp-hook3 + dyn155-post readout;
+attempt 2 of 5 served kevlar): THE PLAYER CHAIN COMPLETES.
+The player resource pair was inserted at ~9.8s page time
+(SCRIPT /s/player/.../base.js and LINK
+/s/player/.../www-player.css, both recorded by the hook)
+and both settled: preparePlayerJobId_ = -280 (non-zero; the
+init job was scheduled), initPlayerPromise_ present,
+player_ CREATED. ytd-player descendants: 407 (Chrome ~405
+-- at parity). Census 2012 elements, ytd-app descendants
+1102 (the section 153 baseline was 1828 / 642; the growth
+is the player subtree). Network: 98 requests; the recorded
+POSTs (guide, feedback, stats) all complete. The one
+rejection remains the recorded Element.animate (WAAPI)
+absence -- one per run, unchanged, not on this path. No
+further transition blocks the player on the homepage boot.
+
+REMAINING RECORDED GAPS on this path: link.sheet
+population (unchanged); the collection's
+404-settles-as-load asymmetry (the dynamic path
+status-checks; the collection should consume the same rule
+eventually); the rel.Contains("stylesheet") simplification
+inherited from the collection (e.g. "alternate stylesheet"
+is treated as a stylesheet); dynamic <style> computed
+reflection follows the layout-snapshot model rather than
+Chrome's same-task visibility.
