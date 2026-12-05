@@ -48,6 +48,8 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> classLists = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> liveCollections = new(StringComparer.Ordinal);
     private IntPtr liveCollectionClass;
+    private IntPtr namedNodeMapClass;
+    private readonly Dictionary<string, IntPtr> namedNodeMaps = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> datasets = new(StringComparer.Ordinal);
     private IntPtr datasetClass;
     private readonly HashSet<string> fragmentIds = new(StringComparer.Ordinal);
@@ -133,6 +135,48 @@ internal sealed class DomBindings : IDisposable
     private void TraceMt(string message)
     {
         if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"#{System.Threading.Interlocked.Increment(ref mtSeq)} b#{InstanceId} ctx=0x{context:X} {message}");
+    }
+    // Custom-element trace (NCT_CE_TRACE=1, inert by default; the
+    // NCT_REJECTION_TRACE pattern): define entry/acceptance, the
+    // define sweep's candidate discovery, upgrade entry and every
+    // upgrade outcome (including the constructor exception's
+    // name/message/stack), host-bridge consumption and
+    // connectedCallback delivery. It exists because the upgrade
+    // machinery reports failures only into scheduler.Errors, which
+    // reaches no headless surface (the A3.4 instrumentation gap):
+    // with the trace on, the same events land in the debug log an
+    // attempt captures.
+    private static bool CeTraceEnabled => Environment.GetEnvironmentVariable("NCT_CE_TRACE") == "1";
+    private void TraceCe(string message)
+    {
+        if (CeTraceEnabled) BrowserDebugLog.Log("cetrace", $"b#{InstanceId} ctx=0x{context:X} {message}");
+    }
+
+    /// <summary>Renders a JS exception value for the CE trace:
+    /// name, message and stack when the value carries them (an
+    /// Error object), else its plain string form. Never throws;
+    /// used only on trace paths.</summary>
+    private string DescribeExceptionForTrace(IntPtr exception)
+    {
+        try
+        {
+            if (exception == IntPtr.Zero) return "<no exception value>";
+            if (JSValueIsObject(context, exception))
+            {
+                var nameValue = GetPropEx(context, exception, "name", out _);
+                var messageValue = GetPropEx(context, exception, "message", out _);
+                var nameText = nameValue == IntPtr.Zero ? "" : ToManagedString(context, nameValue);
+                var messageText = messageValue == IntPtr.Zero ? "" : ToManagedString(context, messageValue);
+                if (nameText.Length > 0 || messageText.Length > 0)
+                {
+                    var stackValue = GetPropEx(context, exception, "stack", out _);
+                    var stackText = stackValue == IntPtr.Zero ? "" : ToManagedString(context, stackValue);
+                    return $"{nameText}: {messageText}" + (stackText.Length > 0 ? $" | stack: {stackText}" : "");
+                }
+            }
+            return ToManagedString(context, exception);
+        }
+        catch { return "<undescribable exception value>"; }
     }
     private static readonly Lazy<bool> nativeMicrotaskAvailable = new(ProbeNativeMicrotask);
     internal static bool NativeMicrotaskAvailable => nativeMicrotaskAvailable.Value;
@@ -585,6 +629,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callSetAttribute = CallSetAttribute;
     private static readonly CallAsFunctionCallback callRemoveAttribute = CallRemoveAttribute;
     private static readonly CallAsFunctionCallback callHasAttribute = CallHasAttribute;
+    private static readonly CallAsFunctionCallback callHasAttributes = CallHasAttributes;
     private static readonly CallAsFunctionCallback callAppendChild = CallAppendChild;
     private static readonly CallAsFunctionCallback callRemove = CallRemove;
     private static readonly GetPropertyCallback getDocumentElement = GetDocumentElement;
@@ -639,6 +684,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callGetElementsByClassName = CallGetElementsByClassName;
     private static readonly GetPropertyCallback getCollectionProperty = CollectionGetProperty;
     private static readonly HasPropertyCallback hasCollectionProperty = CollectionHasProperty;
+    private static readonly GetPropertyCallback getNamedNodeMapProperty = NamedNodeMapGetProperty;
+    private static readonly HasPropertyCallback hasNamedNodeMapProperty = NamedNodeMapHasProperty;
     private static readonly GetPropertyCallback getNodeType = GetNodeType;
     private static readonly GetPropertyCallback getNodeName = GetNodeName;
     private static readonly GetPropertyCallback getNodeValue = GetNodeValue;
@@ -679,6 +726,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyNamesCallback getStoragePropertyNames = StorageGetPropertyNames;
     private static readonly GetPropertyCallback getParentElement = GetParentElement;
     private static readonly GetPropertyCallback getChildren = GetChildren;
+    private static readonly GetPropertyCallback getAttributes = GetAttributes;
     private static readonly GetPropertyCallback getLabelControl = GetLabelControl;
     private static readonly GetPropertyCallback getLabels = GetLabels;
     private static readonly GetPropertyCallback getClassList = GetClassList;
@@ -1196,6 +1244,7 @@ internal sealed class DomBindings : IDisposable
         ]);
         classListClass = CreateClass("NctClassList", [], ClassListFunctions());
         liveCollectionClass = CreateLiveCollectionClass();
+        namedNodeMapClass = CreateNamedNodeMapClass();
         datasetClass = CreateDatasetClass();
         eventClass = CreateClass("NctEvent", EventValues(), EventFunctions());
         uiEventClass = CreateClass("NctUIEvent", UIEventValues(), EventFunctions());
@@ -1447,6 +1496,13 @@ internal sealed class DomBindings : IDisposable
             "responseStaticRedirect" => bindings.ResponseStaticRedirect(ctx, host, args),
             "collectionItem" => bindings.CollectionItemCall(ctx, host, args),
             "collectionNamedItem" => bindings.CollectionNamedItemCall(ctx, host, args),
+            "namedNodeMapItem" => bindings.NamedNodeMapItemCall(ctx, host, args),
+            "namedNodeMapGetNamedItem" => bindings.NamedNodeMapGetNamedItemCall(ctx, host, args),
+            "namedNodeMapGetNamedItemNS" => bindings.NamedNodeMapGetNamedItemNSCall(ctx, host, args),
+            "namedNodeMapSetNamedItem" => bindings.NamedNodeMapSetNamedItemCall(ctx, host, args),
+            "namedNodeMapSetNamedItemNS" => bindings.NamedNodeMapSetNamedItemCall(ctx, host, args),
+            "namedNodeMapRemoveNamedItem" => bindings.NamedNodeMapRemoveNamedItemCall(ctx, host, args),
+            "namedNodeMapRemoveNamedItemNS" => bindings.NamedNodeMapRemoveNamedItemNSCall(ctx, host, args),
             _ => JSValueMakeUndefined(ctx),
         };
         // Host functions return values, never exceptions; a host
@@ -6284,6 +6340,21 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeBoolean(ctx, target.Node.GetAttribute(ToManagedString(ctx, ReadArg(arguments, 0))) is not null);
     }
 
+    /// <summary>Element.hasAttributes (this tranche, new): the
+    /// plural companion of hasAttribute -- true when the element
+    /// carries any attribute. Polymer's template parse calls it
+    /// (guarded) on every template child; without it the guarded
+    /// per-child attribute parse is silently skipped, diverging
+    /// from Chrome in the same function whose unguarded
+    /// attributes.length read was the kevlar upgrade failure.</summary>
+    private static IntPtr CallHasAttributes(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, target.Node.Attributes.Count > 0);
+    }
+
     /// <summary>Element.toggleAttribute (A3.3, new): removes the
     /// attribute and returns false when present (unless force is
     /// true), sets it to the empty string and returns true when
@@ -7670,6 +7741,258 @@ internal sealed class DomBindings : IDisposable
                 return WrapNode(node);
         return JSValueMakeNull(ctx);
     }
+
+    // ---- NamedNodeMap + Element.attributes ----------------------------
+    // The element's attribute list as a live platform object (the
+    // DOM `attributes` attribute of Element; the NamedNodeMap
+    // interface). NCT previously had get/setAttribute and
+    // getAttributeNode but no attributes property at all:
+    // el.attributes read undefined on every element. That absence
+    // is what killed the kevlar ytd-app upgrade (A3.4 follow-up
+    // diagnosis, NCT_CE_TRACE run kd-ce2): Polymer's template parse
+    // (_parseTemplateChildNodes) reads a nested template element's
+    // attributes.length unguarded while constructing against the
+    // PARSED element -- its light DOM carries the template child --
+    // and the constructor died with "undefined is not an object
+    // (evaluating 'N.attributes.length')"; a bare createElement
+    // product never runs that parse during construction, which is
+    // why fresh construction completed in A3.4.
+    //
+    // The map follows the LiveCollection class shape: a dedicated
+    // callback class (hasProperty/getProperty) over a per-element
+    // target, allocated through the recording JSObjectMake wrapper
+    // and finalized by the shared root finalize (the class has no
+    // parentClass, so it is its own single owner). length, item,
+    // getNamedItem(+NS), setNamedItem(+NS), removeNamedItem(+NS),
+    // indexed access and named access all resolve live against the
+    // facade's attribute store on every access. One map per
+    // element, cached and protected, so el.attributes ===
+    // el.attributes. Entries are the same snapshot Attr wrappers
+    // getAttributeNode returns (MakeAttr). Recorded boundaries:
+    // the facade's attribute snapshot (Node.Attributes) carries
+    // the plain attributes, so namespace attributes stored under
+    // encoded keys do not enumerate here -- they stay reachable
+    // through getNamedItemNS / getAttributeNodeNS, the same
+    // boundary the facade's own serialization snapshot observes;
+    // and the fixed member names win over a same-named attribute
+    // in the dynamic lookup (an attribute literally named "length"
+    // or "item" is reachable through getNamedItem).
+
+    private sealed class NamedNodeMapTarget(DomBindings bindings, BrowserDocument.Node node)
+    {
+        public DomBindings Bindings = bindings;
+        public BrowserDocument.Node Node = node;
+        public IntPtr ItemFn;
+        public IntPtr GetNamedItemFn;
+        public IntPtr GetNamedItemNSFn;
+        public IntPtr SetNamedItemFn;
+        public IntPtr SetNamedItemNSFn;
+        public IntPtr RemoveNamedItemFn;
+        public IntPtr RemoveNamedItemNSFn;
+
+        public IReadOnlyList<KeyValuePair<string, string>> Current() => Node.Attributes;
+    }
+
+    private IntPtr CreateNamedNodeMapClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctNamedNodeMap"),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(hasNamedNodeMapProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(getNamedNodeMapProperty),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr MakeNamedNodeMap(BrowserDocument.Node node)
+    {
+        if (namedNodeMaps.TryGetValue(node.Id, out var cached)) return cached;
+        var handle = GCHandle.Alloc(new NamedNodeMapTarget(this, node));
+        var obj = JSObjectMake(context, namedNodeMapClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        namedNodeMaps[node.Id] = obj;
+        return obj;
+    }
+
+    private static NamedNodeMapTarget? NamedNodeMapTargetOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as NamedNodeMapTarget;
+    }
+
+    private static IntPtr GetAttributes(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        return target.Bindings.MakeNamedNodeMap(target.Node);
+    }
+
+    private AttrState MapAttrState(string? ns, string? prefix, string local, string value, BrowserDocument.Node node) =>
+        new()
+        {
+            Bindings = this,
+            Name = ns is null ? local : (prefix is null ? local : prefix + ":" + local),
+            NamespaceURI = ns,
+            Prefix = prefix,
+            LocalName = local,
+            Value = value,
+            OwnerNode = node,
+        };
+
+    private IntPtr AttrForMapEntry(BrowserDocument.Node node, KeyValuePair<string, string> entry)
+    {
+        var found = document.FindAttribute(node, entry.Key);
+        return found is { } f
+            ? MakeAttr(MapAttrState(f.Namespace, f.Prefix, f.LocalName, f.Value, node))
+            : MakeAttr(MapAttrState(null, null, entry.Key, entry.Value, node));
+    }
+
+    private static bool IsNamedNodeMapMember(string name) =>
+        name is "length" or "item" or "getNamedItem" or "getNamedItemNS"
+            or "setNamedItem" or "setNamedItemNS" or "removeNamedItem" or "removeNamedItemNS";
+
+    private static bool NamedNodeMapHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName)
+    {
+        var target = NamedNodeMapTargetOf(obj);
+        if (target is null) return false;
+        var name = FromName(propertyName);
+        if (IsNamedNodeMapMember(name)) return true;
+        if (IsCanonicalIndex(name, out var index)) return index < (uint)target.Current().Count;
+        foreach (var entry in target.Current())
+            if (entry.Key == name) return true;
+        return false;
+    }
+
+    private static IntPtr NamedNodeMapGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = NamedNodeMapTargetOf(obj);
+        if (target is null) return IntPtr.Zero;
+        var name = FromName(propertyName);
+        if (name == "length") return JSValueMakeNumber(ctx, target.Current().Count);
+        // The methods are host functions bound to this map (the
+        // LiveCollection discipline: once hasProperty claims them,
+        // getProperty must produce them).
+        if (name == "item")
+            return target.ItemFn = target.ItemFn != IntPtr.Zero ? target.ItemFn : target.Bindings.MakeHostFunction("namedNodeMapItem", target);
+        if (name == "getNamedItem")
+            return target.GetNamedItemFn = target.GetNamedItemFn != IntPtr.Zero ? target.GetNamedItemFn : target.Bindings.MakeHostFunction("namedNodeMapGetNamedItem", target);
+        if (name == "getNamedItemNS")
+            return target.GetNamedItemNSFn = target.GetNamedItemNSFn != IntPtr.Zero ? target.GetNamedItemNSFn : target.Bindings.MakeHostFunction("namedNodeMapGetNamedItemNS", target);
+        if (name == "setNamedItem")
+            return target.SetNamedItemFn = target.SetNamedItemFn != IntPtr.Zero ? target.SetNamedItemFn : target.Bindings.MakeHostFunction("namedNodeMapSetNamedItem", target);
+        if (name == "setNamedItemNS")
+            return target.SetNamedItemNSFn = target.SetNamedItemNSFn != IntPtr.Zero ? target.SetNamedItemNSFn : target.Bindings.MakeHostFunction("namedNodeMapSetNamedItemNS", target);
+        if (name == "removeNamedItem")
+            return target.RemoveNamedItemFn = target.RemoveNamedItemFn != IntPtr.Zero ? target.RemoveNamedItemFn : target.Bindings.MakeHostFunction("namedNodeMapRemoveNamedItem", target);
+        if (name == "removeNamedItemNS")
+            return target.RemoveNamedItemNSFn = target.RemoveNamedItemNSFn != IntPtr.Zero ? target.RemoveNamedItemNSFn : target.Bindings.MakeHostFunction("namedNodeMapRemoveNamedItemNS", target);
+        if (IsCanonicalIndex(name, out var index))
+        {
+            var items = target.Current();
+            return index < (uint)items.Count ? target.Bindings.AttrForMapEntry(target.Node, items[(int)index]) : JSValueMakeUndefined(ctx);
+        }
+        foreach (var entry in target.Current())
+            if (entry.Key == name) return target.Bindings.AttrForMapEntry(target.Node, entry);
+        return IntPtr.Zero;
+    }
+
+    private IntPtr NamedNodeMapItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not NamedNodeMapTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        var index = JSValueToNumber(ctx, args[0], out _);
+        var items = target.Current();
+        return double.IsNaN(index) || index < 0 || index >= items.Count
+            ? JSValueMakeNull(ctx)
+            : AttrForMapEntry(target.Node, items[(int)index]);
+    }
+
+    private IntPtr NamedNodeMapGetNamedItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not NamedNodeMapTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        var found = document.FindAttribute(target.Node, ToManagedString(ctx, args[0]));
+        if (found is null) return JSValueMakeNull(ctx);
+        var (ns, prefix, local, value) = found.Value;
+        return MakeAttr(MapAttrState(ns, prefix, local, value, target.Node));
+    }
+
+    private IntPtr NamedNodeMapGetNamedItemNSCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not NamedNodeMapTarget target || args.Length < 2) return JSValueMakeNull(ctx);
+        var ns = NsArg(ctx, args[0]);
+        var local = ToManagedString(ctx, args[1]);
+        if (string.IsNullOrEmpty(ns))
+        {
+            var plain = target.Node.GetAttribute(local);
+            return plain is null ? JSValueMakeNull(ctx) : MakeAttr(MapAttrState(null, null, local, plain, target.Node));
+        }
+        var found = document.GetAttributeNodeNS(target.Node, ns, local);
+        if (found is null) return JSValueMakeNull(ctx);
+        var (prefix, qname, value) = found.Value;
+        return MakeAttr(new AttrState { Bindings = this, Name = qname, NamespaceURI = ns, Prefix = prefix, LocalName = local, Value = value, OwnerNode = target.Node });
+    }
+
+    private IntPtr NamedNodeMapSetNamedItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not NamedNodeMapTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        // The element-side setAttributeNode core, with this map's
+        // element as the target (the core reads the Attr argument's
+        // state and performs the same InUseAttribute validation).
+        var exception = IntPtr.Zero;
+        var result = SetAttributeNodeCore(ctx, new Target(this, target.Node), args[0], ref exception);
+        if (exception != IntPtr.Zero) pendingHostException = exception;
+        return result;
+    }
+
+    private IntPtr NamedNodeMapRemoveNamedItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not NamedNodeMapTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        var wanted = ToManagedString(ctx, args[0]);
+        var found = document.FindAttribute(target.Node, wanted);
+        if (found is null)
+        {
+            pendingHostException = MakeNamedError("NotFoundError", $"No attribute named '{wanted}' exists on this element.");
+            return JSValueMakeNull(ctx);
+        }
+        var (ns, prefix, local, value) = found.Value;
+        var removed = MakeAttr(MapAttrState(ns, prefix, local, value, target.Node));
+        if (ns is null) document.RemoveAttribute(target.Node, wanted);
+        else document.RemoveAttributeNS(target.Node, ns, local);
+        return removed;
+    }
+
+    private IntPtr NamedNodeMapRemoveNamedItemNSCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not NamedNodeMapTarget target || args.Length < 2) return JSValueMakeNull(ctx);
+        var ns = NsArg(ctx, args[0]);
+        var local = ToManagedString(ctx, args[1]);
+        if (string.IsNullOrEmpty(ns))
+        {
+            var plain = target.Node.GetAttribute(local);
+            if (plain is null)
+            {
+                pendingHostException = MakeNamedError("NotFoundError", $"No attribute named '{local}' exists on this element.");
+                return JSValueMakeNull(ctx);
+            }
+            var removedPlain = MakeAttr(MapAttrState(null, null, local, plain, target.Node));
+            document.RemoveAttribute(target.Node, local);
+            return removedPlain;
+        }
+        var found = document.GetAttributeNodeNS(target.Node, ns, local);
+        if (found is null)
+        {
+            pendingHostException = MakeNamedError("NotFoundError", $"No attribute in namespace '{ns}' with local name '{local}' exists on this element.");
+            return JSValueMakeNull(ctx);
+        }
+        var (foundPrefix, qname, foundValue) = found.Value;
+        var removed = MakeAttr(new AttrState { Bindings = this, Name = qname, NamespaceURI = ns, Prefix = foundPrefix, LocalName = local, Value = foundValue, OwnerNode = target.Node });
+        document.RemoveAttributeNS(target.Node, ns, local);
+        return removed;
+    }
+
 
     private static IntPtr GetParentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
@@ -9437,6 +9760,7 @@ internal sealed class DomBindings : IDisposable
         MakeInterface("Range", abstractRangePrototype, InterfaceKind.Illegal);
         MakeInterface("NodeList", IntPtr.Zero, InterfaceKind.Illegal);
         MakeInterface("HTMLCollection", IntPtr.Zero, InterfaceKind.Illegal);
+        MakeInterface("NamedNodeMap", IntPtr.Zero, InterfaceKind.Illegal);
         var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
         MakeInterface("CustomEvent", eventPrototype, InterfaceKind.CustomEvent);
         MakeInterface("PromiseRejectionEvent", eventPrototype, InterfaceKind.PromiseRejectionEvent);
@@ -9507,6 +9831,7 @@ internal sealed class DomBindings : IDisposable
             ("childElementCount", GetChildElementCount, null),
             ("previousElementSibling", GetPreviousElementSibling, null),
             ("nextElementSibling", GetNextElementSibling, null),
+            ("attributes", getAttributes, null),
             ("innerHTML", GetInnerHTML, SetInnerHTML),
             ("className", GetClassName, SetClassName));
         // (4) Element attributes, ParentNode mutation, focus/blur.
@@ -9514,6 +9839,7 @@ internal sealed class DomBindings : IDisposable
             ("getAttribute", CallGetAttribute, 1),
             ("setAttribute", CallSetAttribute, 2),
             ("hasAttribute", CallHasAttribute, 1),
+            ("hasAttributes", CallHasAttributes, 0),
             ("removeAttribute", CallRemoveAttribute, 1),
             ("toggleAttribute", CallToggleAttribute, 1),
             ("querySelector", CallQuerySelector, 1),
@@ -10894,20 +11220,21 @@ internal sealed class DomBindings : IDisposable
         { exception = MakeNamedError("TypeError", "customElements.define requires a name and a constructor."); return JSValueMakeUndefined(ctx); }
         var name = ToManagedString(ctx, args[0]);
         var ctor = args[1];
+        TraceCe($"define ENTRY name='{name}'");
         if (ctor == IntPtr.Zero || !JSValueIsObject(ctx, ctor) || !JSObjectIsFunction(ctx, ctor))
         { exception = MakeNamedError("TypeError", "customElements.define requires a constructor function."); return JSValueMakeUndefined(ctx); }
         if (!IsValidCustomElementName(name))
-        { exception = MakeNamedError("SyntaxError", $"'{name}' is not a valid custom element name."); return JSValueMakeUndefined(ctx); }
+        { TraceCe($"define REJECTED name='{name}' reason=invalid-name"); exception = MakeNamedError("SyntaxError", $"'{name}' is not a valid custom element name."); return JSValueMakeUndefined(ctx); }
         var key = name.ToLowerInvariant();
         if (customElementRegistry.ContainsKey(key))
-        { exception = MakeNamedError("NotSupportedError", $"'{name}' is already defined as a custom element."); return JSValueMakeUndefined(ctx); }
+        { TraceCe($"define REJECTED name='{name}' reason=already-defined"); exception = MakeNamedError("NotSupportedError", $"'{name}' is already defined as a custom element."); return JSValueMakeUndefined(ctx); }
         if (customElementRegistry.Values.Any(d => d.Ctor == ctor))
-        { exception = MakeNamedError("NotSupportedError", "The constructor is already used for another custom element."); return JSValueMakeUndefined(ctx); }
+        { TraceCe($"define REJECTED name='{name}' reason=ctor-reused"); exception = MakeNamedError("NotSupportedError", "The constructor is already used for another custom element."); return JSValueMakeUndefined(ctx); }
         // observedAttributes is read once at define time; a throwing
         // getter fails the define itself.
         var observed = Array.Empty<string>();
         var observedProp = GetPropEx(ctx, ctor, "observedAttributes", out var observedEx);
-        if (observedEx != IntPtr.Zero) { exception = observedEx; return JSValueMakeUndefined(ctx); }
+        if (observedEx != IntPtr.Zero) { TraceCe($"define REJECTED name='{name}' reason=observedAttributes-threw error={DescribeExceptionForTrace(observedEx)}"); exception = observedEx; return JSValueMakeUndefined(ctx); }
         if (observedProp != IntPtr.Zero && !JSValueIsUndefined(ctx, observedProp) && !JSValueIsNull(ctx, observedProp))
         {
             if (!JSValueIsObject(ctx, observedProp))
@@ -10928,6 +11255,7 @@ internal sealed class DomBindings : IDisposable
         JSValueProtect(ctx, ctor);
         var definition = new CustomElementDefinition(key, ctor, observed, isClass);
         customElementRegistry[key] = definition;
+        TraceCe($"define ACCEPTED name='{key}' isClass={definition.IsClass} observed=[{string.Join(",", definition.ObservedAttributes)}]");
         if (whenDefinedWaiters.Remove(key, out var waiters))
             foreach (var (resolve, reject) in waiters)
             {
@@ -10937,8 +11265,10 @@ internal sealed class DomBindings : IDisposable
             }
         // Upgrade pre-existing elements with this tag (parser,
         // innerHTML and createElement output included).
-        foreach (var element in document.Descendants(document.DocumentNode)
-            .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, key, StringComparison.OrdinalIgnoreCase)).ToArray())
+        var sweepCandidates = document.Descendants(document.DocumentNode)
+            .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, key, StringComparison.OrdinalIgnoreCase)).ToArray();
+        TraceCe($"define SWEEP name='{key}' candidates={sweepCandidates.Length} [{string.Join(",", sweepCandidates.Select(c => c.Id))}]");
+        foreach (var element in sweepCandidates)
             UpgradeElement(element, definition);
         return JSValueMakeUndefined(ctx);
     }
@@ -11091,15 +11421,18 @@ internal sealed class DomBindings : IDisposable
             var newTarget = args.Length >= 1 ? args[0] : IntPtr.Zero;
             if (newTarget == IntPtr.Zero || !JSValueIsStrictEqual(ctx, newTarget, entry.Definition.Ctor))
             {
+                TraceCe($"bridge REJECT node={entry.Node.Id} tag='{entry.Node.Name}' def='{entry.Definition.Name}' reason=newtarget-mismatch");
                 pendingHostException = MakeNamedError("TypeError", "Custom element construction: new.target does not match the element under construction.");
                 return JSValueMakeUndefined(ctx);
             }
             if (entry.Served)
             {
+                TraceCe($"bridge REJECT node={entry.Node.Id} tag='{entry.Node.Name}' def='{entry.Definition.Name}' reason=already-served");
                 pendingHostException = MakeNamedError("TypeError", "Custom element construction: the element under construction was already initialized.");
                 return JSValueMakeUndefined(ctx);
             }
             entry.Served = true;
+            TraceCe($"bridge SERVED node={entry.Node.Id} tag='{entry.Node.Name}' def='{entry.Definition.Name}'");
             var wrapper = WrapElement(entry.Node);
             entry.PreviousPrototype = GetWrapperPrototype(wrapper);
             if (!EstablishCustomPrototype(wrapper, entry.Definition))
@@ -11118,6 +11451,7 @@ internal sealed class DomBindings : IDisposable
             }
             return wrapper;
         }
+        TraceCe("bridge REJECT reason=no-pending-construction (autonomous new)");
         pendingHostException = MakeNamedError("TypeError", "Illegal constructor.");
         return JSValueMakeUndefined(ctx);
     }
@@ -11134,7 +11468,12 @@ internal sealed class DomBindings : IDisposable
     /// the engine's normal error reporting.</summary>
     private void UpgradeElement(BrowserDocument.Node node, CustomElementDefinition definition)
     {
-        if (disposed || customizedElements.ContainsKey(node.Id) || failedElementIds.Contains(node.Id) || !upgradingIds.Add(node.Id)) return;
+        TraceCe($"upgrade ENTRY node={node.Id} tag='{node.Name}' def='{definition.Name}' attrs={node.Attributes.Count} children={node.Children.Count} customized={customizedElements.ContainsKey(node.Id)} failed={failedElementIds.Contains(node.Id)} inFlight={upgradingIds.Contains(node.Id)}");
+        if (disposed || customizedElements.ContainsKey(node.Id) || failedElementIds.Contains(node.Id) || !upgradingIds.Add(node.Id))
+        {
+            TraceCe($"upgrade SKIP node={node.Id} tag='{node.Name}' def='{definition.Name}' disposed={disposed} customized={customizedElements.ContainsKey(node.Id)} failed={failedElementIds.Contains(node.Id)}");
+            return;
+        }
         try
         {
             if (disposed) return;
@@ -11159,6 +11498,7 @@ internal sealed class DomBindings : IDisposable
                     if (entry.Served && entry.PreviousPrototype != IntPtr.Zero)
                         SetWrapperPrototype(wrapper, entry.PreviousPrototype);
                     failedElementIds.Add(node.Id);
+                    TraceCe($"upgrade FAILED node={node.Id} tag='{node.Name}' def='{definition.Name}' kind=constructor-exception error={DescribeExceptionForTrace(exception)}");
                     scheduler.Errors.Add($"custom element '{definition.Name}' constructor: {ToManagedString(context, exception)}");
                     return;
                 }
@@ -11166,6 +11506,7 @@ internal sealed class DomBindings : IDisposable
                 if (!entry.Served)
                 {
                     failedElementIds.Add(node.Id);
+                    TraceCe($"upgrade FAILED node={node.Id} tag='{node.Name}' def='{definition.Name}' kind=not-served");
                     scheduler.Errors.Add($"custom element '{definition.Name}': constructor did not initialize the upgraded element.");
                     return;
                 }
@@ -11194,6 +11535,7 @@ internal sealed class DomBindings : IDisposable
                     if (entry.PreviousPrototype != IntPtr.Zero)
                         SetWrapperPrototype(wrapper, entry.PreviousPrototype);
                     failedElementIds.Add(node.Id);
+                    TraceCe($"upgrade FAILED node={node.Id} tag='{node.Name}' def='{definition.Name}' kind=returned-different-object");
                     scheduler.Errors.Add($"custom element '{definition.Name}': constructor returned a different object; the element was not constructed.");
                     return;
                 }
@@ -11209,6 +11551,7 @@ internal sealed class DomBindings : IDisposable
                     if (previousPrototype != IntPtr.Zero && GetWrapperPrototype(wrapper) != previousPrototype)
                         SetWrapperPrototype(wrapper, previousPrototype);
                     failedElementIds.Add(node.Id);
+                    TraceCe($"upgrade FAILED node={node.Id} tag='{node.Name}' def='{definition.Name}' kind=establish-failed");
                     scheduler.Errors.Add($"custom element '{definition.Name}': failed to establish the custom prototype.");
                     return;
                 }
@@ -11217,11 +11560,13 @@ internal sealed class DomBindings : IDisposable
                 {
                     if (previousPrototype != IntPtr.Zero) SetWrapperPrototype(wrapper, previousPrototype);
                     failedElementIds.Add(node.Id);
+                    TraceCe($"upgrade FAILED node={node.Id} tag='{node.Name}' def='{definition.Name}' kind=constructor-exception-legacy error={DescribeExceptionForTrace(exception)}");
                     scheduler.Errors.Add($"custom element '{definition.Name}' constructor: {ToManagedString(context, exception)}");
                     return;
                 }
                 if (disposed) return;
             }
+            TraceCe($"upgrade SUCCESS node={node.Id} tag='{node.Name}' def='{definition.Name}' connected={IsEffectivelyConnected(node)}");
             customizedElements[node.Id] = definition;
             // Attributes already present replay as (name, null, value).
             foreach (var attribute in definition.ObservedAttributes)
@@ -11252,7 +11597,11 @@ internal sealed class DomBindings : IDisposable
                 for (int i = 0; i < args.Length; i++) Marshal.WriteIntPtr(buffer, i * IntPtr.Size, args[i]);
             }
             JSObjectCallAsFunction(context, fn, wrapper, (nuint)args.Length, buffer, out var ex);
-            if (ex != IntPtr.Zero) scheduler.Errors.Add($"{method}: {ToManagedString(context, ex)}");
+            if (ex != IntPtr.Zero)
+            {
+                TraceCe($"lifecycle THREW node={node.Id} tag='{node.Name}' method={method} error={DescribeExceptionForTrace(ex)}");
+                scheduler.Errors.Add($"{method}: {ToManagedString(context, ex)}");
+            }
         }
         finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
     }
@@ -11260,7 +11609,10 @@ internal sealed class DomBindings : IDisposable
     private void FireConnected(BrowserDocument.Node node)
     {
         if (customizedElements.ContainsKey(node.Id))
+        {
+            TraceCe($"connectedCallback DELIVER node={node.Id} tag='{node.Name}'");
             CallLifecycleMethod(node, "connectedCallback", []);
+        }
     }
 
     private void FireDisconnected(BrowserDocument.Node node)
@@ -11387,6 +11739,12 @@ internal sealed class DomBindings : IDisposable
             LiveCollectionTarget? live = null;
             try { live = LiveTargetOf(obj); } catch (InvalidCastException) { }
             return JSValueMakeBoolean(ctx, live is not null);
+        }
+        if (name == "NamedNodeMap")
+        {
+            NamedNodeMapTarget? mapTarget = null;
+            try { mapTarget = NamedNodeMapTargetOf(obj); } catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, mapTarget is not null);
         }
         if (name == "DocumentType")
             return JSValueMakeBoolean(ctx, JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDocumentType")));
@@ -15814,6 +16172,8 @@ internal sealed class DomBindings : IDisposable
         classLists.Clear();
         foreach (var obj in liveCollections.Values) JSValueUnprotect(context, obj);
         liveCollections.Clear();
+        foreach (var obj in namedNodeMaps.Values) JSValueUnprotect(context, obj);
+        namedNodeMaps.Clear();
         foreach (var obj in datasets.Values) JSValueUnprotect(context, obj);
         datasets.Clear();
         foreach (var state in urlParamsStates) if (state.Wrapper != IntPtr.Zero) JSValueUnprotect(context, state.Wrapper);

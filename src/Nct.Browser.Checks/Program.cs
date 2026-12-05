@@ -9976,6 +9976,81 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("140: skipped (no Lexbor/JSC)");
 
+// ---- 141. Element.attributes + NamedNodeMap (the kevlar
+// ytd-app upgrade fix): NCT had get/setAttribute and
+// getAttributeNode but no attributes property at all --
+// el.attributes read undefined on every element. Polymer's
+// template parse (_parseTemplateChildNodes in the served kevlar
+// bundle) reads a nested template element's attributes.length
+// unguarded while constructing against the PARSED element (its
+// light DOM carries the template child), so the define-time
+// upgrade died in the constructor with "undefined is not an
+// object (evaluating 'N.attributes.length')" and the element was
+// marked failed; a bare createElement product never runs that
+// parse during construction, which is why fresh construction
+// completed in A3.4. The fixture reproduces the discriminated
+// condition (a parsed element, define-time upgrade, the parse in
+// the constructor) plus the direct map surface. Diagnosis record:
+// tasks-lists/youtube-capability-programme.md.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ce141Fetch = new CE141Fetcher();
+    using var view141 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ce141Fetch), ce141Fetch, networkGrant);
+    await view141.NavigateAsync(new Uri("https://ce141.test/"));
+    await view141.RunScriptsAsync();
+    string S141(string s) => view141.Evaluate(s) as string ?? "";
+    bool B141(string s) => S141(s) == "yes";
+    _ = S141("(function(){ window.__r141 = {}; try {"
+        + " class XApp141 extends HTMLElement {"
+        + "   constructor() { super();"
+        + "     var tpl = this.querySelector('template');"
+        + "     var content = tpl.content;"
+        + "     for (var n = content.firstChild; n; n = n.nextSibling) {"
+        + "       if (n.localName === 'template') {"
+        + "         var is = n.getAttribute('is');"
+        + "         if (is === 'dom-if' || is === 'dom-repeat') {"
+        + "           window.__r141.count = n.attributes.length;"
+        + "           var first = n.attributes[0];"
+        + "           window.__r141.firstName = first && first.name; window.__r141.firstValue = first && first.value;"
+        + "           window.__r141.fromNames = Array.from(n.attributes).map(function(a){ return a.name; }).join(',');"
+        + "         }"
+        + "       }"
+        + "     }"
+        + "     window.__r141.ctorDone = true;"
+        + "   }"
+        + "   connectedCallback() { window.__r141.connected = true; }"
+        + " }"
+        + " window.__XApp141 = XApp141;"
+        + " customElements.define('x-app141', XApp141);"
+        + " } catch (e) { window.__r141.error = e.name + ': ' + e.message; }"
+        + " return 'done'; })()");
+    Check(B141("(function(){ return (window.__r141.ctorDone === true && !window.__r141.error) ? 'yes' : 'no'; })()"),
+        "141: define-time upgrade of a parsed element whose constructor performs the Polymer template-child attribute parse completes (the kevlar ytd-app failure shape)");
+    Check(B141("(function(){ var r = window.__r141; return (r.count === 2 && r.firstName === 'is' && r.firstValue === 'dom-if' && r.fromNames === 'is,data-y') ? 'yes' : 'no'; })()"),
+        "141: the constructor's attribute reads are correct -- length, indexed destructure of name/value, and Array.from over the map");
+    Check(B141("(function(){ return (window.__r141.connected === true && document.getElementById('app') instanceof window.__XApp141) ? 'yes' : 'no'; })()"),
+        "141: the upgraded parsed element is an instance of its class and its connectedCallback ran");
+    Check(B141("(function(){ try { return (typeof document.getElementById('t').attributes === 'object' && document.getElementById('t').attributes.length === 1) ? 'yes' : 'no'; } catch (e) { return 'threw'; } })()"),
+        "141: a parsed template element's attributes.length reads without throwing (the exact expression species that threw on kevlar)");
+    Check(B141("(function(){ var e = document.getElementById('d'); return (typeof NamedNodeMap === 'function' && e.attributes === e.attributes && e.attributes instanceof NamedNodeMap) ? 'yes' : 'no'; })()"),
+        "141: el.attributes is one stable object per element and an instance of the NamedNodeMap interface");
+    Check(B141("(function(){ var m = document.getElementById('d').attributes; return (m.length === 3 && m[0].name === 'id' && m[1].name === 'class' && m[2].name === 'title' && m.item(1).name === 'class' && m.item(99) === null) ? 'yes' : 'no'; })()"),
+        "141: the map enumerates the parsed attributes in order through indexed access and item(), with item() out of range returning null");
+    Check(B141("(function(){ var m = document.getElementById('d').attributes; return (m['title'].value === 't' && m.getNamedItem('class').value === 'a' && m.getNamedItem('nope') === null) ? 'yes' : 'no'; })()"),
+        "141: named access and getNamedItem resolve values; a missing name returns null");
+    Check(B141("(function(){ var e = document.getElementById('d'); var m = e.attributes; e.setAttribute('data-z', '9'); var a = m.length; e.removeAttribute('data-z'); return (a === 4 && m.length === 3) ? 'yes' : 'no'; })()"),
+        "141: the map is live -- setAttribute/removeAttribute move the same map object's length");
+    Check(B141("(function(){ var e = document.getElementById('d'); var at = document.createAttribute('data-new'); at.value = 'v1'; var prev = e.attributes.setNamedItem(at); var got = e.getAttribute('data-new'); var rem = e.attributes.removeNamedItem('data-new'); var gone = e.getAttribute('data-new') === null && e.attributes.length === 3; var threw = 'no'; try { e.attributes.removeNamedItem('nope'); } catch (err) { threw = err.name; } return (prev === null && got === 'v1' && rem !== null && rem.name === 'data-new' && rem.value === 'v1' && gone && threw === 'NotFoundError') ? 'yes' : 'no'; })()"),
+        "141: setNamedItem/removeNamedItem round-trip through document.createAttribute; removing a missing name throws NotFoundError");
+    Check(B141("(function(){ var b = document.createElement('div'); var r1 = b.hasAttributes() === false; b.setAttribute('a', '1'); var r2 = b.hasAttributes() === true; b.removeAttribute('a'); var r3 = b.hasAttributes() === false; var r4 = document.getElementById('d').hasAttributes() === true; return (r1 && r2 && r3 && r4) ? 'yes' : 'no'; })()"),
+        "141: hasAttributes tracks attribute presence (the guarded companion read in Polymer's template parse)");
+    Check(B141("(function(){ window.__bare141 = {}; class XBare141 extends HTMLElement { constructor() { super(); window.__bare141.len = this.attributes.length; } } customElements.define('x-bare141', XBare141); var el = document.createElement('x-bare141'); return (window.__bare141.len === 0 && el instanceof XBare141) ? 'yes' : 'no'; })()"),
+        "141: a bare createElement product's constructor reads this.attributes.length === 0 without throwing (the fresh-construction side)");
+    Console.WriteLine("NamedNodeMap checks passed");
+}
+else Console.WriteLine("141: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -12130,6 +12205,22 @@ sealed class Mig139Fetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
+
+/// <summary>Serves the section-141 fixture: a parsed custom
+/// element whose light DOM carries the Polymer template shape (a
+/// template child holding a nested template is="dom-if"), and a
+/// plain attributed div for the direct map surface.</summary>
+sealed class CE141Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<x-app141 id=\"app\"><template id=\"t\"><template is=\"dom-if\" data-y=\"2\"></template><span>x</span></template></x-app141>"
+        + "<div id=\"d\" class=\"a\" title=\"t\"></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
 
 /// <summary>Serves the section-140 fixture: pre-existing elements
 /// for the establishment-failure and return-identity upgrades, and
