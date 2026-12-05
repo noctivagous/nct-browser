@@ -1321,6 +1321,18 @@ internal sealed class DomBindings : IDisposable
             if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"hostcall ENTRY function=0x{function:X} callCtx=0x{ctx:X} PRIVATE-DATA-ZERO (silent return)");
             return JSValueMakeUndefined(ctx);
         }
+        // Validate BEFORE dereferencing the handle (native
+        // lifetime investigation): the allocation record must
+        // name exactly this private-data value for this object.
+        // Only then is the handle known to belong to a live
+        // allocation owned by this object, and resolving its
+        // target safe. A mismatch means stale or recycled
+        // private data; dropping the call is the safe failure.
+        if (!IsLivePrivateData(function, priv))
+        {
+            if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"hostcall ENTRY function=0x{function:X} STALE PRIVATE DATA (no live allocation record); call dropped");
+            return JSValueMakeUndefined(ctx);
+        }
         var host = (HostFunction)GCHandle.FromIntPtr(priv).Target!;
         var bindings = host.Bindings;
         bindings.TraceMt($"hostcall {host.Name} function=0x{function:X} disposed={bindings.disposed}");
@@ -4622,41 +4634,95 @@ internal sealed class DomBindings : IDisposable
             parentClass = parentClass,
             staticValues = BuildStaticValues(values),
             staticFunctions = BuildStaticFunctions(functions),
-            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback)
+            // Exactly one class level owns private-data
+            // finalization: the chain root (no parentClass).
+            // JSC's destructor invokes the finalize callback of
+            // EVERY class in the parentClass chain (JSObjectRef.h:
+            // "called on the most derived class first, and the
+            // least derived class last"), so registering it at
+            // every level delivers it once per level for one
+            // object -- the duplicate finalizes the native
+            // lifetime investigation measured (7,086 in one
+            // Checks run, all from the five classes chained to
+            // NctEventTarget). The allocation record in
+            // OnFinalize is the second line of defence.
+            finalize = parentClass == IntPtr.Zero
+                ? Marshal.GetFunctionPointerForDelegate(finalizeCallback)
+                : IntPtr.Zero
         };
         return JSClassCreate(ref definition);
     }
 
-    // Private-data handle lifetime (stage-4 correction): a
-    // GCHandle slot value is recyclable the moment it is freed, and
-    // this JSC build can deliver a duplicate or stale finalize for
-    // one object (measured: the same object finalized twice in one
-    // teardown burst). A second free then lands on a slot that has
-    // already been reallocated to a DIFFERENT live object, whose
-    // private data silently resolves to the wrong handler (the
-    // section-7 queueMicrotask loss: the call dispatched to
-    // AbortSignal.abort through the recycled slot). The guard makes
-    // the free exactly-once per object address: the first finalize
-    // frees the object's own handle (a slot is only ever reallocated
-    // after that free, so no live object can hold the value yet),
-    // and any later finalize for the same address is a no-op. The
-    // failure mode that remains is a leaked handle when a finalized
-    // object's address is reused by a later object (its finalize is
-    // skipped) -- a bounded leak in place of dispatch corruption.
-    private static readonly HashSet<IntPtr> finalizedPrivateData = new();
-    private static readonly object finalizeGate = new();
+    // Private-data handle lifetime (stage-4 correction, revised
+    // by the native lifetime investigation, 2026-12-04): a
+    // GCHandle slot value is recyclable the moment it is freed,
+    // so a finalize that frees a handle it does not own can free
+    // a DIFFERENT live object's handle (the section-135
+    // cross-talk: a queueMicrotask call dispatched to
+    // AbortSignal.abort through a recycled slot). Stage 4 keyed
+    // exactly-once on the object ADDRESS (a tombstone set); the
+    // investigation established the duplicates are legitimate
+    // per-level invocations -- JSC's destructor calls every
+    // parentClass level's finalize -- and that the tombstone
+    // itself leaked: any later object allocated at a tombstoned
+    // address had its (first, legitimate) finalize skipped, so
+    // its handle was never freed (11,052 of 27,874 allocations
+    // in one Checks run; the tombstone grew monotonically to
+    // 16,569 entries and outstanding handles never returned to
+    // baseline). The correction keys ownership on the
+    // ALLOCATION: the JSObjectMake wrapper records each
+    // private-data allocation (object -> handle value) in a
+    // live record; OnFinalize retires an allocation only when
+    // the record names exactly the private-data value this
+    // object carries, removing the record as it frees, so a
+    // duplicate or stale finalize can never free another
+    // allocation's handle, and a new allocation at a reused
+    // address owns its handle independently. CreateClass
+    // additionally registers the finalize callback only on
+    // chain roots, so the per-level duplicates no longer occur.
+    private static readonly Dictionary<IntPtr, IntPtr> livePrivateData = new();
+    private static readonly object privateDataGate = new();
+    private static long privateDataAllocs, privateDataFrees, privateDataDuplicates;
+
+    /// <summary>Diagnostics for the Checks stress section: the
+    /// allocation-record counters and the live record count.
+    /// A correct run retires every allocation exactly once:
+    /// frees == allocs once all realms are disposed, duplicates
+    /// == 0, live == 0.</summary>
+    internal static (long Allocs, long Frees, long Duplicates, int Live) PrivateDataDiagnostics()
+    {
+        lock (privateDataGate) return (privateDataAllocs, privateDataFrees, privateDataDuplicates, livePrivateData.Count);
+    }
+
+    /// <summary>Dispatch-time validation: true only when the
+    /// live allocation record names exactly this private-data
+    /// value for this object -- checked BEFORE any dereference
+    /// of the handle it points to.</summary>
+    private static bool IsLivePrivateData(IntPtr obj, IntPtr priv)
+    {
+        lock (privateDataGate) return livePrivateData.TryGetValue(obj, out var owned) && owned == priv;
+    }
 
     private static void OnFinalize(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
         if (priv == IntPtr.Zero) return;
-        lock (finalizeGate)
+        lock (privateDataGate)
         {
-            if (!finalizedPrivateData.Add(obj))
+            if (!livePrivateData.TryGetValue(obj, out var owned) || owned != priv)
             {
-                if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"FINALIZE obj=0x{obj:X} priv=0x{priv:X} SKIPPED (duplicate finalize; handle left alone)");
+                // Not this allocation's retirement: a finalize
+                // for an allocation already retired, a stale
+                // finalize for a previous allocation at this
+                // address, or an object with no recorded
+                // allocation. Never free a handle this call
+                // does not own.
+                privateDataDuplicates++;
+                if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"FINALIZE obj=0x{obj:X} priv=0x{priv:X} NOT-OWNED (duplicate or stale finalize; handle left alone)");
                 return;
             }
+            livePrivateData.Remove(obj);
+            privateDataFrees++;
         }
         var handle = GCHandle.FromIntPtr(priv);
         if (MtTraceEnabled) BrowserDebugLog.Log("mttrace", $"FINALIZE obj=0x{obj:X} priv=0x{priv:X} allocated={handle.IsAllocated} target={(handle.IsAllocated ? handle.Target?.GetType().Name ?? "?" : "-")}");
@@ -15020,7 +15086,26 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSPropertyNameAccumulatorAddName(IntPtr accumulator, IntPtr propertyName);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSClassCreate(ref JSClassDefinition definition);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSClassRelease(IntPtr jsClass);
-    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMake(IntPtr ctx, IntPtr jsClass, IntPtr data);
+    [DllImport(Lib, EntryPoint = "JSObjectMake", CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeNative(IntPtr ctx, IntPtr jsClass, IntPtr data);
+
+    // Every private-data object in these bindings is created
+    // through this wrapper so the allocation record (see
+    // OnFinalize) sees each allocation: object -> the GCHandle
+    // value it owns. Objects without private data (data == 0)
+    // are not recorded; their finalizes return early.
+    private static IntPtr JSObjectMake(IntPtr ctx, IntPtr jsClass, IntPtr data)
+    {
+        var obj = JSObjectMakeNative(ctx, jsClass, data);
+        if (data != IntPtr.Zero && obj != IntPtr.Zero)
+        {
+            lock (privateDataGate)
+            {
+                livePrivateData[obj] = data;
+                privateDataAllocs++;
+            }
+        }
+        return obj;
+    }
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeFunctionWithCallback(IntPtr ctx, IntPtr name, CallAsFunctionCallback callAsFunction);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetPrototype(IntPtr ctx, IntPtr obj, IntPtr prototype);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPrototype(IntPtr ctx, IntPtr obj);

@@ -9557,7 +9557,13 @@ CheckSwitchIsolation("after section 115");
 // its generation is valid executes; a retired generation's work
 // never executes; rebinds on the same live context lose nothing
 // permanently; promise jobs and native microtasks keep one FIFO;
-// full disposal retires everything.
+// full disposal retires everything. (Mechanism revised by
+// section 136: the address-keyed guard described above was
+// replaced by a live allocation record once the native
+// lifetime investigation established that the duplicate
+// finalizes are legitimate per-class-level invocations and
+// that the guard itself leaked handles under address reuse.
+// The generation contract pinned below is unchanged.)
 if (JavaScriptCoreEngine.IsAvailable)
 {
     var view135 = new BrowserPageView(new BrowserSession(new FakeParser(), fetcher), fetcher);
@@ -9684,6 +9690,70 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 else Console.WriteLine("134: skipped (no Lexbor/JSC)");
 
 
+// ---- 136. Private-data handle lifetime (YouTube parity
+// programme, native lifetime investigation, 2026-12-04): the
+// stress set for the allocation-record correction. The
+// investigation's measurements on the previous mechanism: JSC's
+// destructor invokes the finalize callback of every class in an
+// object's parentClass chain, and the bindings registered the
+// shared OnFinalize at every level, so the five classes chained
+// to NctEventTarget (element, document, detached document,
+// MediaQueryList, shadow root) each delivered a duplicate
+// finalize per object (7,086 duplicates in one Checks run, zero
+// from any single-level class); the stage-4 address-tombstone
+// guard then blocked the first, legitimate finalize of any later
+// object allocated at a tombstoned address, leaking its handle
+// (11,052 of 27,874 allocations; the tombstone grew
+// monotonically and outstanding handles never returned to
+// baseline). The correction: CreateClass registers finalize
+// only on chain roots, and a live allocation record (object ->
+// handle, written by the JSObjectMake wrapper) makes OnFinalize
+// retire exactly the allocation it owns. The checks below pin:
+// inherited classes release exactly once, realm churn under
+// allocation pressure returns the live-record count to baseline
+// (address reuse is safe), every allocation is freed exactly
+// once, no duplicate finalize fires, and host dispatch under
+// pressure still reaches the right handler (the section-135
+// contract, re-proven here against the new mechanism).
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    (long Allocs, long Frees, long Duplicates, int Live) Snap136() => DomBindings.PrivateDataDiagnostics();
+    void Flush136()
+    {
+        // A sacrificial engine cycle forces any lagging realm
+        // teardown through before counters are read.
+        var flush136 = new JavaScriptCoreEngine();
+        var flushDoc136 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:flush"), null).Document;
+        flush136.BindDocument(flushDoc136);
+        flush136.Dispose();
+    }
+    var base136 = Snap136();
+    var stressOk136 = true;
+    for (var cycle136 = 0; cycle136 < 6; cycle136++)
+    {
+        var eng136 = new JavaScriptCoreEngine();
+        var doc136 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:stress"), null).Document;
+        eng136.BindDocument(doc136);
+        eng136.Evaluate("globalThis.__s136 = []; for (let i = 0; i < 120; i++) { const d = document.createElement('div'); d.textContent = 'x' + i; const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); const m = window.matchMedia('(min-width: 100px)'); const dd = document.implementation.createHTMLDocument('t'); dd.createElement('span'); try { d.attachShadow({ mode: 'open' }); } catch (e) {} const ac = new AbortController(); ac.signal.addEventListener('abort', () => {}); d.dispatchEvent(new MouseEvent('click')); __s136.push(d); } queueMicrotask(() => { __s136.push('q'); }); AbortSignal.abort('pressure');");
+        eng136.RunTasks();
+        stressOk136 &= (string?)eng136.Evaluate("__s136.length === 121 ? 'ok' : 'bad:' + __s136.length") == "ok";
+        eng136.Dispose();
+    }
+    Flush136();
+    var settled136 = Snap136();
+    for (var settle136 = 0; settle136 < 10 && (settled136.Live != base136.Live || settled136.Frees - base136.Frees != settled136.Allocs - base136.Allocs); settle136++)
+    {
+        Flush136();
+        settled136 = Snap136();
+    }
+    Check(stressOk136, "136: six realm cycles under finalize pressure keep dispatch and microtask order (no wrong-handler execution)");
+    Check(settled136.Allocs - base136.Allocs >= 2000, "136: the stress allocated at pressure scale (thousands of private-data objects)");
+    Check(settled136.Duplicates == base136.Duplicates, "136: zero duplicate (non-owned) finalizes across the stress - inherited classes finalize through their chain root only");
+    Check(settled136.Frees - base136.Frees == settled136.Allocs - base136.Allocs, "136: every stress allocation was freed exactly once (frees == allocs over the stress window)");
+    Check(settled136.Live == base136.Live, "136: the live allocation record returns to baseline after realm churn (address reuse leaks nothing)");
+    Console.WriteLine("Browser private-data lifetime checks passed");
+}
+else Console.WriteLine("136: skipped (no JSC)");
 
 
 
