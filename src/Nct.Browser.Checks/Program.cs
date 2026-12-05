@@ -10577,6 +10577,96 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("147: skipped (no Lexbor/JSC)");
 
+// ---- 148. Base-boot verification (advisor items): the
+// currentScript microtask boundary and the script async
+// setter matrix, both Chrome-measured on the identical
+// fixtures (bb-verify / bb-chrome probes). currentScript:
+// an inline script inserted by a parser script records the
+// target in its body and the OUTER (inserting) script in
+// its Promise and queueMicrotask callbacks -- Chrome does
+// NOT read null there; the microtask checkpoint falls
+// between the nested script's pop and the outer script's
+// pop, and NCT's coordinator stack matches exactly. async:
+// Chrome's setter clears the force-async state and reflects
+// into the content attribute, and any async attribute
+// change through any path also clears the state; DS1's
+// state-only setter diverged on three matrix cells, fixed
+// with this section as the fixture.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ds148Fetch = new DS148Fetcher();
+    using var view148 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ds148Fetch), ds148Fetch, networkGrant);
+    await view148.NavigateAsync(new Uri("https://ds148.test/"));
+    await view148.RunScriptsAsync();
+    string S148(string s) => view148.Evaluate(s) as string ?? "";
+    async Task<bool> Wait148(string expr, int timeoutMs = 9000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            view148.PumpScriptTasks();
+            if (S148(expr) == "yes") return true;
+            await Task.Delay(15);
+        }
+        return S148(expr) == "yes";
+    }
+
+    Check(await Wait148("window.__cs && window.__cs.length >= 5 ? 'yes' : 'no'"),
+        "148: the inserted script's body and both microtask callbacks ran");
+    Check(S148("JSON.stringify(window.__cs)") == "[\"body:target\",\"body-end\",\"after-insert\",\"promise:outer\",\"micro:outer\"]",
+        "148: currentScript is the inserted script in its body and the outer script in its Promise/microtask callbacks (Chrome's exact sequence)");
+
+    var matrix148 = S148("(function(){"
+        + " var R = {};"
+        + " var pair = function(el){ return { prop: el.async, attr: el.hasAttribute('async') }; };"
+        + " var c = document.createElement('script');"
+        + " R.createdDefault = pair(c);"
+        + " c.async = false; R.createdSetFalse = pair(c);"
+        + " c.async = true; R.createdSetTrue = pair(c);"
+        + " var c2 = document.createElement('script');"
+        + " c2.setAttribute('async', ''); R.createdAttrOnly = pair(c2);"
+        + " var c3 = document.createElement('script');"
+        + " c3.async = false; c3.setAttribute('async', ''); var before = pair(c3);"
+        + " c3.removeAttribute('async'); R.createdPropThenAttrRemoved = { before: before, after: pair(c3) };"
+        + " var c4 = document.createElement('script');"
+        + " c4.setAttribute('async', ''); c4.removeAttribute('async'); R.createdAttrThenRemovedNoSetter = pair(c4);"
+        + " R.parserNoAttr = pair(document.getElementById('p-noasync'));"
+        + " var p1 = document.getElementById('p-async');"
+        + " R.parserAttr = pair(p1);"
+        + " p1.async = false; R.parserAttrSetFalse = pair(p1);"
+        + " R.parserAttrRemovedNoSetter = pair(document.getElementById('p-async2'));"
+        + " document.getElementById('p-async2').removeAttribute('async');"
+        + " R.parserAttrRemovedNoSetterAfter = pair(document.getElementById('p-async2'));"
+        + " return JSON.stringify(R);"
+        + " })()");
+    using var matrixDoc = System.Text.Json.JsonDocument.Parse(matrix148);
+    var m148 = matrixDoc.RootElement;
+    (string Path, bool Prop, bool Attr)[] expected148 =
+    [
+        ("createdDefault", true, false),
+        ("createdSetFalse", false, false),
+        ("createdSetTrue", true, true),
+        ("createdAttrOnly", true, true),
+        ("createdPropThenAttrRemoved.before", true, true),
+        ("createdPropThenAttrRemoved.after", false, false),
+        ("createdAttrThenRemovedNoSetter", false, false),
+        ("parserNoAttr", false, false),
+        ("parserAttr", true, true),
+        ("parserAttrSetFalse", false, false),
+        ("parserAttrRemovedNoSetter", true, true),
+        ("parserAttrRemovedNoSetterAfter", false, false),
+    ];
+    foreach (var (path, prop, attr) in expected148)
+    {
+        var el = m148;
+        foreach (var part in path.Split('.')) el = el.GetProperty(part);
+        Check(el.GetProperty("prop").GetBoolean() == prop && el.GetProperty("attr").GetBoolean() == attr,
+            $"148: async matrix {path} is prop={prop} attr={attr} (Chrome-measured)");
+    }
+    Console.WriteLine("Base-boot verification checks passed");
+}
+else Console.WriteLine("148: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -12874,6 +12964,35 @@ sealed class DS146Fetcher : PageFetcher
 /// the policy check runs and every request is recorded. The
 /// gated script's fetch completes only when the section
 /// releases the gate.</summary>
+sealed class DS148Fetcher : PageFetcher
+{
+    private const string Html = "<html><head>"
+        + "<script id=\"p-noasync\">window.__p0 = 1;</script>"
+        + "<script id=\"p-async\" async>window.__p1 = 1;</script>"
+        + "<script id=\"p-async2\" async>window.__p2 = 1;</script>"
+        + "<script id=\"outer\">"
+        + "window.__cs = [];"
+        + "var s = document.createElement('script');"
+        + "window.__csTarget = s;"
+        + "s.textContent = \"window.__cs.push('body:' + (document.currentScript === window.__csTarget ? 'target' : (document.currentScript ? (document.currentScript.id || 'other') : 'null')));\""
+        + " + \"Promise.resolve().then(function(){ window.__cs.push('promise:' + (document.currentScript === null ? 'null' : document.currentScript === window.__csTarget ? 'target' : (document.currentScript.id || 'other'))); });\""
+        + " + \"queueMicrotask(function(){ window.__cs.push('micro:' + (document.currentScript === null ? 'null' : document.currentScript === window.__csTarget ? 'target' : (document.currentScript.id || 'other'))); });\""
+        + " + \"window.__cs.push('body-end');\";"
+        + "document.head.appendChild(s);"
+        + "window.__cs.push('after-insert');"
+        + "</script>"
+        + "</head><body></body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
 sealed class DS147Fetcher : PageFetcher
 {
     private const string Html = "<html><head></head><body>"

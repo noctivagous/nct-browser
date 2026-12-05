@@ -12429,6 +12429,14 @@ internal sealed class DomBindings : IDisposable
                 if (string.Equals(mutation.Attribute, "src", StringComparison.OrdinalIgnoreCase)
                     && document.GetById(mutation.NodeId) is { } attributed && IsScriptElement(attributed))
                     EnqueueScriptCandidate(attributed);
+                // An async content-attribute change through any
+                // path clears the force-async flag (Chrome's
+                // measured semantics, base-boot verification):
+                // after an explicit attribute write the IDL
+                // getter is purely attribute-driven.
+                if (string.Equals(mutation.Attribute, "async", StringComparison.OrdinalIgnoreCase)
+                    && document.GetById(mutation.NodeId) is { } asyncAttributed && IsScriptElement(asyncAttributed))
+                    GetOrCreateScriptState(asyncAttributed).ForceAsync = false;
                 break;
             case "release":
                 scriptStates.Remove(mutation.NodeId);
@@ -12502,7 +12510,8 @@ internal sealed class DomBindings : IDisposable
             // queue -- never inline in the inserting operation,
             // and never on the transport's continuation thread.
             state.AlreadyStarted = true;
-            state.Scheduling = state.ForceAsync ? ScriptScheduling.Async : ScriptScheduling.Ordered;
+            state.Scheduling = state.ForceAsync || node.GetAttribute("async") is not null
+                ? ScriptScheduling.Async : ScriptScheduling.Ordered;
             state.Sequence = ++scriptSequence;
             state.RequestUrl = ResolveScriptUrl(src);
             state.FetchState = ScriptFetchState.Fetching;
@@ -12930,15 +12939,19 @@ internal sealed class DomBindings : IDisposable
         });
     }
 
-    /// <summary>script.async: the getter is the force-async
-    /// state OR the content attribute (the standard's rule); the
-    /// setter mutates the internal state only -- it never
-    /// touches the content attribute. Recorded edge (DS1): a
-    /// parser-inserted script carrying the attribute whose
-    /// async property is set false still reads true here,
-    /// because the state record keeps no parser-side force-async
-    /// distinction; Chrome reads false. The loader-relevant
-    /// population (created scripts, attribute-less) is exact.</summary>
+    /// <summary>script.async, Chrome-measured semantics
+    /// (base-boot verification, Checks section 148): the getter
+    /// is the force-async state OR the content attribute. The
+    /// setter clears the force-async state and reflects the
+    /// value into the content attribute (present iff true) --
+    /// so a parser-inserted script carrying the attribute whose
+    /// async property is set false reads false, as in Chrome.
+    /// An async attribute change through any other path also
+    /// clears the state (the Mutated collector's attribute
+    /// case). Before this correction (DS1) the setter was
+    /// state-only: created scripts set true read back true but
+    /// grew no attribute, and the parser-attribute case above
+    /// diverged.</summary>
     private static IntPtr GetScriptAsync(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -12953,8 +12966,12 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        target.Bindings.GetOrCreateScriptState(target.Node).ForceAsync = JSValueToBoolean(ctx, value);
-        return true;
+        return Guard(ctx, ref exception, () =>
+        {
+            target.Bindings.GetOrCreateScriptState(target.Node).ForceAsync = false;
+            if (JSValueToBoolean(ctx, value)) target.Bindings.document.SetAttribute(target.Node, "async", "");
+            else target.Bindings.document.RemoveAttribute(target.Node, "async");
+        });
     }
 
     private static IntPtr GetScriptDefer(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
