@@ -11996,6 +11996,133 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("156: skipped (no Lexbor/JSC)");
 
+// ---- 157. rem resolves against the root element's computed
+// font size (geometry backlog, heights cluster; YouTube parity
+// programme). The first equivalent-state kevlar comparison was
+// dominated by height deltas with width/x in agreement (median
+// |dh| 23.6px, dh positive - NCT taller - in the majority):
+// decomposition found the atomic sources in rem-sized text
+// (a mini-guide label measured 25.6px in NCT against 16.0 in
+// Chrome, exactly a 16px-base line against a 10px-base one).
+// Minimal pages isolated it completely: every px-based page
+// passed both engines (lines, sizes, line-height forms,
+// nesting, flex, grid, strut - font metrics, line-height:normal
+// resolution and margin/padding sums are NOT implicated),
+// while rem pages mismatched. The mechanism: the rem base was
+// the constant 16 everywhere lengths resolve - CssFontSize.
+// Resolve (so font-size:1.4rem computed to 22.4px in the
+// cascade itself, whatever the root declared), the cascade's
+// line-height baking, and DocumentLayout's length contexts
+// (Ctx and the ad-hoc transform/clip/line-height sites), which
+// variously hardcoded 16 or the element's own size (rem read
+// as em). The fix tracks the root element's computed font
+// size: the cascade learns it on its preorder walk (the root's
+// OWN font-size still resolves rem against the initial value,
+// per CSS Values 4) and DocumentLayout takes it from the
+// root's computed style as the Engine's rem base. The values
+// asserted below are Chrome's, measured on the identical
+// pages through the headless compare (Chrome for Testing 158,
+// 2026-12-05): root 10px page - 1rem 16.0, 1.4rem 22.4,
+// 2rem 32.0, width 20rem 200, height 1rem 10, padding-top
+// 2rem 20, line-height 2rem 20, two 1.4rem lines 44.8;
+// root font-size:2rem page - root computes to 32px, 1rem
+// 51.2 (the 32px control), 0.5rem 25.6; no-root-rule page -
+// 1.4rem 35.8 (the default base stays 16).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server157a = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok157"));
+    server157a.SetRoot("""
+        <html><head><title>157a</title><style>
+        html { font-size: 10px; }
+        body { margin: 0; }
+        div { width: 600px; font-family: Arial; line-height: 1.6; }
+        </style></head><body>
+        <div id="a-r10" style="font-size:1rem">Typography</div>
+        <div id="a-r14" style="font-size:1.4rem">Typography</div>
+        <div id="a-r20" style="font-size:2rem">Typography</div>
+        <div id="a-px10" style="font-size:10px">Typography</div>
+        <div id="a-w" style="font-size:10px;width:20rem;height:1rem"></div>
+        <div id="a-pad" style="font-size:10px;padding-top:2rem"></div>
+        <div id="a-lhrem" style="font-size:10px;line-height:2rem">Typography</div>
+        <div id="a-r14two" style="font-size:1.4rem">Typography<br>Typography</div>
+        </body></html>
+        """);
+    var fetcher157a = new PageFetcher();
+    using var view157a = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher157a), fetcher157a, networkGrant);
+    await view157a.NavigateAsync(new Uri($"http://127.0.0.1:{server157a.Port}/"));
+    await view157a.RunScriptsAsync();
+    view157a.Relayout(1024);
+    double G157(string expr) => view157a.Evaluate(expr) is double v ? v : -999;
+    string S157(string expr) => view157a.Evaluate(expr)?.ToString() ?? "";
+    double H157(string id) => G157($"document.getElementById('{id}').offsetHeight");
+    Check(S157("getComputedStyle(document.documentElement).fontSize") == "10px",
+        "157: the root's computed font size is its declared 10px");
+    Check(S157("getComputedStyle(document.getElementById('a-r14')).fontSize") == "14px",
+        "157: font-size:1.4rem computes against the root (14px, not the constant-base 22.4px)");
+    Check(Math.Abs(H157("a-r10") - 16) < 0.6,
+        "157: a 1rem line is the root's 10px at line-height 1.6 (16, Chrome-measured; pre-fix 25.6)");
+    Check(Math.Abs(H157("a-r14") - 22.4) < 0.6,
+        "157: a 1.4rem line measures 22.4 (Chrome-measured; pre-fix 35.8)");
+    Check(Math.Abs(H157("a-r20") - 32) < 0.6,
+        "157: a 2rem line measures 32 (Chrome-measured; pre-fix 51.2)");
+    Check(Math.Abs(H157("a-r10") - H157("a-px10")) < 0.6,
+        "157: the 1rem element and its 10px control measure identically");
+    Check(G157("document.getElementById('a-w').offsetWidth") == 200 && H157("a-w") == 10,
+        "157: rem in width/height resolves against the root too (20rem = 200, 1rem = 10; pre-fix 320/16)");
+    Check(H157("a-pad") == 20,
+        "157: rem in padding resolves against the root (padding-top:2rem = 20; pre-fix 32)");
+    Check(H157("a-lhrem") == 20,
+        "157: rem in line-height resolves against the root (line-height:2rem = 20; pre-fix 32)");
+    Check(Math.Abs(H157("a-r14two") - 44.8) < 0.6,
+        "157: two 1.4rem lines accumulate at the corrected size (44.8, Chrome-measured; pre-fix 71.7)");
+
+    using var server157b = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok157"));
+    server157b.SetRoot("""
+        <html><head><title>157b</title><style>
+        html { font-size: 2rem; }
+        body { margin: 0; }
+        div { width: 600px; font-family: Arial; line-height: 1.6; }
+        </style></head><body>
+        <div id="b-r10" style="font-size:1rem">Typography</div>
+        <div id="b-r05" style="font-size:0.5rem">Typography</div>
+        <div id="b-px32" style="font-size:32px">Typography</div>
+        </body></html>
+        """);
+    var fetcher157b = new PageFetcher();
+    using var view157b = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher157b), fetcher157b, networkGrant);
+    await view157b.NavigateAsync(new Uri($"http://127.0.0.1:{server157b.Port}/"));
+    await view157b.RunScriptsAsync();
+    view157b.Relayout(1024);
+    double HB157(string id) => view157b.Evaluate($"document.getElementById('{id}').offsetHeight") is double v ? v : -999;
+    Check(view157b.Evaluate("getComputedStyle(document.documentElement).fontSize")?.ToString() == "32px",
+        "157: the root's own font-size:2rem resolves against the initial value (32px, not 64px)");
+    Check(Math.Abs(HB157("b-r10") - 51.2) < 0.6 && Math.Abs(HB157("b-r10") - HB157("b-px32")) < 0.6,
+        "157: below the root, 1rem is the root's computed 32px (51.2, the 32px control; Chrome-measured)");
+    Check(Math.Abs(HB157("b-r05") - 25.6) < 0.6,
+        "157: 0.5rem below a 2rem root is 16px (25.6, Chrome-measured)");
+
+    using var server157c = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok157"));
+    server157c.SetRoot("""
+        <html><head><title>157c</title><style>
+        body { margin: 0; }
+        div { width: 600px; font-family: Arial; line-height: 1.6; }
+        </style></head><body>
+        <div id="d-r14" style="font-size:1.4rem">Typography</div>
+        </body></html>
+        """);
+    var fetcher157c = new PageFetcher();
+    using var view157c = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher157c), fetcher157c, networkGrant);
+    await view157c.NavigateAsync(new Uri($"http://127.0.0.1:{server157c.Port}/"));
+    await view157c.RunScriptsAsync();
+    view157c.Relayout(1024);
+    Check(Math.Abs((view157c.Evaluate("document.getElementById('d-r14').offsetHeight") is double dv ? dv : -999) - 35.8) < 0.6,
+        "157: with no root font size declared, the rem base stays the initial 16 (1.4rem = 22.4px, 35.8; Chrome-measured)");
+
+    Console.WriteLine("rem root font size checks passed");
+}
+else Console.WriteLine("157: skipped (no Lexbor/JSC)");
+
+
 
 
 
