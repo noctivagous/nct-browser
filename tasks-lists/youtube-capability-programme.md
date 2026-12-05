@@ -6826,3 +6826,137 @@ DOWNSTREAM DIVERGENCES (measured, NOT chased in this tranche):
    interactive-session launch), recorded as such, not as suite
    equivalence.
 
+
+## CSS declaration recovery tranche (2026-12-05)
+
+THE DEFECT (downstream divergence 3 of the kevlar construction
+record, resolved): the layout-compare capture died with
+FormatException: Invalid declaration 'top:'. Source path
+established by a full-DOM style scan of the constructed kevlar
+page (operand-probe, post-settle): INLINE STYLE ATTRIBUTES on
+app-created elements -
+  YTD-MINIPLAYER.ytdMiniplayerComponentHost:
+    "top: ; right: 16px; bottom: 16px; left: ; width: NaNpx;
+     height: NaNpx; transform: "
+  DIV#i0 (searchbox suggestions container):
+    "margin-left: 0; min-width: 0px; max-width: "
+The served document's 19 style attributes are all clean; the
+app writes these strings at runtime. The cascade's inline path
+(ComputeCore) called CssStylesheet.ParseDeclarations - the one
+strict parser in the building - which threw on the first
+empty-valued declaration ('top:').
+
+CHROME (CfT 158, CDP probe on the exact inputs): every path
+drops the empty declarations and keeps the neighbours - the
+stylesheet reduced fixture .example{position:relative;
+top:12px;top:;left:20px;width:100px;} computes top 12px /
+left 20px / width 100px (the invalid later top does NOT
+override); the miniplayer string's CSSOM keeps only
+right: 16px; bottom: 16px (top/left auto, NaNpx width/height
+dropped at value level, transform none); the searchbox string
+keeps margin-left/min-width and max-width computes none; a
+rule after the bad rule applies (height 33px); the
+el.style.cssText and sheet.insertRule paths recover
+identically.
+
+NEIGHBOURHOOD AUDIT (throw sites reachable from page CSS):
+- Stylesheet declaration blocks: the tolerant parse drops the
+  declaration and records a sheet diagnostic. Already correct.
+- CSSOM style wrapper (DomBindings' own declaration parse):
+  tolerant (skips colon-less parts). No throw.
+- @keyframes blocks (CssAnimationTiming's parse): tolerant,
+  top-level split. No throw.
+- Value parsers (the throwing CssLength / CssCalc / CssColor
+  primitives): every layout call site goes through TryParse
+  or catches FormatException (DocumentLayout, Cascade,
+  BoxGeneration, CssSupports). Guarded.
+- Flex / grid shorthand parsers: called inside try/catch
+  (FormatException) in DocumentLayout. Guarded.
+- Selector parser: FormatException caught at the stylesheet
+  parser; the rule is skipped with a diagnostic. Guarded.
+- CssStylesheet.ParseDeclarations via CssStylesheet.Add:
+  programmatic sheets only (user-agent sheet literals) -
+  trusted input, same function, now tolerant too.
+The strict declaration parser was the ONLY unguarded
+page-reachable throw in the declaration path.
+
+FIX (engine; per the advisor's placement ruling, the recovery
+boundary is the parser, not a catch at the capture):
+CssStylesheet.ParseDeclarations is now the tolerant recovery
+itself, shared by every caller: top-level split (a ';' inside
+strings or parentheses - a data URI - does not end a
+declaration; the old naive Split(';') also truncated such
+values), malformed declarations (no colon, empty property,
+empty value after !important stripping) are dropped,
+neighbours survive, and each drop is reported to an optional
+diagnostics sink. The stylesheet parser's tolerant parse now
+delegates to it (sheet diagnostics unchanged). The cascade's
+inline path passes a sink; drops are published on
+Cascade.LastInlineDiagnostics (the LastTimings pattern) and
+BrowserPageView logs them on the "style" channel. Recovery is
+bounded to the malformed shapes: a null source still throws
+ArgumentNullException - internal defects are not suppressed.
+
+FIXTURES: Checks section 152 (18 checks). Engine level: the
+reduced fixture (earlier valid stands), unrelated-rule
+survival + sheet diagnostic, the two live strings verbatim,
+data-URI top-level split, colon-less drop, the !important
+edge, earlier-valid at parse level, null still throws. Page
+level (one fixture page through a real view): end-to-end
+layout of the offending document, the diagnostics surface
+naming the drop, box geometry against an all-valid control,
+the miniplayer element's auto width, the following rule's
+height, computed-style readbacks, the dynamically inserted
+stylesheet (script-inserted, collected after scripts), and
+the CSSOM cssText path (stored, read back, laid out). The
+fifth path - the capture itself - is the remeasurement below.
+
+GATES: defaults 2335/0, three-opt-out 2333/0,
+NCT_FRAG_INDEX=0 2335/0, ParityChecks exit 0 (baselines
+2317/2315/2317/0 + 18 from section 152, exact). Certified
+JSC EB2ABB0F...DB52 verified in the gate and app outputs.
+
+REMEASUREMENT (product binary built from this tree; the
+product's own --headless flags, stable settle, pinned UA,
+interactive-session launch - not suite equivalence):
+- Fixture page carrying the exact live strings: the --layout
+  capture completes, ok:true, settled in 390ms; #a boxed at
+  x=28 y=20 w=100 (body margin + left 20 / top 12 - the
+  recovered cascade, boxed).
+- Live youtube.com --layout-compare: BOTH captures complete
+  (NCT 258 boxed elements, Chrome 200; the FormatException
+  is gone) and the tool renders its verdict: INCOMPARABLE,
+  exit 2 - "only 45 of 200 elements on the smaller side
+  correspond; the captures are different page states, not a
+  layout mismatch". Matched pairs concentrate in the
+  masthead/topbar (ytd-app, ytd-masthead, yt-searchbox);
+  NCT-only elements include the masthead skeleton and the
+  browse subtree; first divergent ancestor id:container.
+  Client category over the 45 matched pairs: 3 within
+  tolerance, 42 beyond; the layout category measured only
+  4 pairs. This is the FIRST boxed measurement of the
+  constructed tree: it establishes that the capture path
+  works and that the two engines' settled states still
+  diverge (downstream divergences 1 and 2 above are the
+  known content-side causes). The DOM census (1,713, kevlar
+  construction record) and boxed counts (258) are different
+  metrics and are not interchangeable.
+
+RECORDED DEVIATION (not fixed here): an empty-valued CUSTOM
+property (--x:;) is valid in Chrome - it survives in cssText
+with an empty value on both the inline and stylesheet paths
+(measured, CfT 158). Both engine declaration paths drop it
+(the stylesheet path always did; the shared parser keeps the
+two uniform). Custom-property value semantics belong to the
+var() programme; the live page's offending declarations are
+ordinary properties and are unaffected.
+
+LEDGER - advisor follow-ups from the rAF review (recorded,
+not defects; no work taken in this tranche):
+- Pump-driven frame delivery is accepted as the immediate
+  mechanism; the presentation opportunity should eventually
+  be modelled independently of script-task pumping.
+- Coverage item: a pump pulse and a layout pulse in close
+  succession must not double-deliver a frame.
+- Coverage item: navigation with a frame pending must not
+  deliver the frame into the replacement document.

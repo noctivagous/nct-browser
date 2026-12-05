@@ -899,3 +899,37 @@ tasks-lists/youtube-capability-programme.md, A3.3 + A3.4.
   underneath the layout layer, and the kevlar wall moved
   from that surface to the polyfill-activation layer above
   it.
+
+## CSS declaration recovery tranche (2026-12-05)
+
+- The capture path's blocker from the kevlar construction
+  record is FIXED: the FormatException ("Invalid declaration
+  'top:'") came from the engine's strict declaration parser,
+  reached through the cascade's inline-style path on
+  app-generated inline styles with empty-valued declarations
+  (ytd-miniplayer host, searchbox container). The shared
+  parser now performs CSS per-declaration recovery (drop the
+  malformed declaration, keep the neighbours) on every path;
+  Checks section 152 (18 checks) covers the stylesheet,
+  inline, cssText and dynamic-insertion paths plus the
+  parser contract. Full record:
+  tasks-lists/youtube-capability-programme.md.
+- FIRST BOXED MEASUREMENT of the constructed tree (product
+  --headless --layout-compare, stable settle, pinned UA,
+  interactive-session launch; the product's own path, not
+  suite equivalence): both captures complete - NCT 258 boxed
+  elements, Chrome 200 - and the verdict is INCOMPARABLE
+  (exit 2): only 45 of 200 elements on the smaller side
+  correspond, so the tool judges the captures different page
+  states, not a layout mismatch. Matched pairs concentrate
+  in the masthead/topbar; NCT-only elements include the
+  masthead skeleton and the browse subtree; first divergent
+  ancestor id:container. Client category (45 pairs): 3
+  within tolerance, 42 beyond; layout category measured 4
+  pairs only. A fixture capture carrying the exact live
+  strings completes cleanly (ok:true, settled 390ms).
+- Position: the measurement path is unblocked; parity itself
+  now waits on the content-side divergences (guide 400,
+  home-feed family) recorded in the capability ledger, which
+  leave the two settled states too different to correspond.
+  Boxed counts and DOM census remain separate metrics.
