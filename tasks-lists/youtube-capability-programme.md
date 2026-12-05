@@ -4289,3 +4289,393 @@ time. The early deaths at ~205 checks during this pass were
 the guard defect above, not section 21's known intermittent
 AbortSignal.timeout flake; no flake was observed in the
 final gate runs.
+## A3.3 + A3.4 - coherent descriptor migration, branch transition, integrated remeasurement (2026-12-04, worktree C:\dev\nct-yt1 at 7090c6c, NO commit - parent lands)
+
+### Mechanism (validated by a standalone splice probe before product code)
+
+Probe (C:\dev\a33-probe, 16/16 against the certified DLL
+EB2ABB0F...DB52): JSObjectSetPrototype on a wrapper CLASS's
+prototype object (not an instance) preserves the class's static
+tables AND the parentClass table for instances (tables are
+consulted as the instance's own slot, ahead of the chain), while
+instances gain genuine chain lookup (accessors, data properties
+and native functions resolve through the chain; receiver private
+data flows into chain functions; patching/restoring the spliced
+prototype governs lookup; private data intact). A name LEFT in a
+class table shadows the chain (so migration requires removal);
+absent from the table, the chain answers. Probe-side finding:
+JSStaticValue.name is a raw UTF-8 char*, NOT a JSStringRef (the
+managed mirror of the C headers makes the two look alike;
+DomBindings' AllocUtf8 was already correct).
+
+Construction: the A2 EventTarget pattern generalized. Class
+prototypes are spliced onto the authoritative interface
+prototypes (elementClass -> Element.prototype, whose chain the
+A2 construction already built as Element -> Node -> EventTarget;
+documentClass -> Document.prototype; shadowRootClass ->
+ShadowRoot's interface prototype, whose MakeInterface parent was
+corrected from Node to DocumentFragment per spec:
+ShadowRoot -> DocumentFragment -> Node). Members are defined
+through a general descriptor registry beside EventTarget's
+dedicated DefineRegisteredMembers path (one discipline, two
+definition paths; EventTarget's path untouched, section 134 pins
+it): DefineRegisteredMethods / DefineRegisteredAccessors on
+DomBindings, dispatching through brand-validating adapters
+(InvokeRegisteredMethod/Getter/Setter) to the SAME managed
+implementations that served the class tables. Methods are real
+function objects via the existing MakeRegisteredFunction (Web
+IDL name/length, attribute set 0); accessors are defined via an
+evaluated defineProperty helper (enumerable + configurable,
+spec shape). Brand = the wrapper's private data via SafeTargetOf,
+never the chain (ReceiverBrand: Node = any node wrapper;
+Document = document-node kind; Fragment = tracked fragmentIds
+membership or a shadow-root host) - an invalid receiver throws
+TypeError "Illegal invocation" from getters, setters and methods
+alike. Migrated names were removed from the class tables in the
+same change (ElementValues -10, ElementFunctions -13,
+DocumentValues -1, DocumentFunctions -4, ShadowRootValues -7,
+ShadowRootFunctions -5). Detached documents deliberately NOT
+spliced or migrated (zero risk to section 129; recorded
+boundary). A DocumentFragment/ShadowRoot surface is registered
+on the DocumentFragment interface prototype (brand Fragment);
+ShadowRoot.innerHTML is registered on the ShadowRoot interface
+prototype itself (its own spec member; the first migrated gate
+run caught its absence via section 118).
+
+### What migrated (by group; existing implementations preserved)
+
+1. Node traversal: parentNode, parentElement, firstChild,
+   lastChild, previousSibling, nextSibling, childNodes,
+   textContent - plus isConnected (beyond the 71: the polyfill
+   extracts that getter when present, inventory Table 2; the
+   implementation is the bindings' composed-tree
+   IsEffectivelyConnected, NOT the facade's parent-only walk).
+2. Node mutation: appendChild, insertBefore, removeChild,
+   cloneNode + NEW replaceChild (spec reference adjustment:
+   reference = oldChild.nextSibling, adjusted when it equals
+   newChild; self-replace is a no-op returning oldChild;
+   insertion rides InsertChild so fragment splicing and
+   adoption apply) + NEW contains (inclusive light-tree
+   ancestor walk; null -> false).
+3. Element traversal: children, innerHTML, NEW className
+   (get/set the class attribute), NEW firstElementChild,
+   lastElementChild, childElementCount, previousElementSibling,
+   nextElementSibling.
+4. Element attributes: getAttribute, setAttribute, hasAttribute,
+   removeAttribute, NEW toggleAttribute (force honoured;
+   FireAttributeChanged discipline mirrors set/removeAttribute),
+   querySelector, querySelectorAll, append, prepend, NEW
+   replaceChildren (CallAppend's conversion over an emptied
+   parent), focus, NEW blur.
+5. Document operations: children, firstElementChild,
+   lastElementChild, childElementCount, activeElement,
+   importNode, getElementById, querySelector, querySelectorAll,
+   append, prepend, replaceChildren, NEW elementFromPoint /
+   elementsFromPoint (layout-bridge border boxes through
+   ClientRectOf, viewport coordinates; candidates are light-tree
+   elements with non-empty rects; topmost = LAST in document
+   order, the recorded paint-order approximation; no layout ->
+   honestly null / []). NOT migrated: the creation family (no
+   creation member is in the inventory's Document saves),
+   adoptNode, getElementsByTagName/ClassName.
+6. HTMLElement base: the inventory's duplicate saves
+   (parentElement, contains, children, innerHTML, className,
+   focus, blur) as own descriptors on HTMLElement.prototype.
+Plus: DocumentFragment ParentNode surface (group 3/4 analogues,
+brand Fragment) and HTMLTemplateElement.innerHTML.
+blur seam: IControlBridge gained BlurControl(nodeId); the
+BrowserPageView bridge implementation clears the host focus
+state when the named node holds it (focus had a host seam;
+blur had none). children keeps its existing snapshot-array
+implementation (preserved, not made a live HTMLCollection).
+
+NOT migrated (recorded as the next slice's scope): nodeType,
+nodeName, nodeValue, ownerDocument, tagName and the rest of the
+element table (id, src, dataset, classList, the value/checked
+family, style, shadowRoot, content, assignedSlot...), the NS
+attribute variants, the getAttributeNode family, attachShadow,
+getAnimations, CharacterData data methods, ChildNode.remove,
+insertAdjacentHTML, click, the form/dialog methods.
+
+### Advisor findings A / B / C (landed-implementation review)
+
+A. PROTOTYPE-ESTABLISHMENT EXCEPTIONS - FIXED. SetWrapper-
+Prototype and RepairWrapperStatics now return bool (helper
+missing or exception out -> false); EstablishCustomPrototype
+propagates. The class bridge (ConstructHTMLElementFromHost): on
+failure the prototype is rolled back if the set half-landed, a
+TypeError is recorded as the pending host exception, and
+undefined is returned WITHOUT the wrapper - super() throws
+inside the derived constructor, the body never runs, and
+UpgradeElement's exception path marks the element failed. The
+legacy path skips the constructor invocation entirely on
+establishment failure, marks failed, records a scheduler error.
+Section 140 pins it via the closest constructible failure:
+Object.preventExtensions on a pre-existing element before
+define (Object.setPrototypeOf then throws): constructor body
+counter 0, no lifecycle, prototype not adopted - on BOTH the
+class and legacy paths; the same class constructs normally on
+an extensible element.
+
+B. CONSTRUCTOR RETURN IDENTITY - MEASURED IN CHROME, THEN
+PINNED. Chrome for Testing 158 (C:\dev\bprobe, CDP harness):
+a constructor returning a DIFFERENT OBJECT - no exception
+reaches page code on either path; the createElement product is
+uncustomized (its prototype is neither the class's nor
+HTMLElement.prototype's - it reads as an unknown element); the
+parser product keeps the class-prototype residue but is equally
+uncustomized in effect (connectedCallback never fires for
+either; insertion does not retry). A PRIMITIVE return is
+failed by Chrome too (constructor ran, element uncustomized,
+no connectedCallback). NCT: UpgradeElement's class path now
+captures the JSObjectCallAsConstructor return; a different
+object fails the construction exactly as a throw does
+(prototype rolled back, failed state, scheduler error) -
+section 140 pins both NCT paths. The primitive case also lands
+failed in NCT (section 140): the JSC [[Construct]] result for
+a primitive-returning derived constructor is an object other
+than the wrapper - so NCT matches the measured Chrome
+behaviour on both return kinds. (An earlier draft of this
+paragraph framed the primitive case as a bounded deviation;
+the section 140 measurement corrected it.)
+
+C. REPAIR MEASUREMENT + THE SETTER CASE. Section 139 pins the
+advisor's completion measure: a customized element carries NO
+repaired own property for any migrated name (16 names measured
+across all groups) while an unmigrated table function
+(getElementsByTagName / click) still repairs - per-group
+repair dependence is ELIMINATED for every migrated group.
+Custom method shadowing is REMOVED for migrated names (the
+chain wins) and stands as a limitation for unmigrated names.
+The previously unverified custom-SETTER case produced a real
+fix: section 138's WrapStaticGet decline-to-chain guard
+covered static GETTERS only, leaving setters bare, so the
+table's id setter pre-empted a class-chain set id. BuildStatic-
+Values now wraps every static setter in WrapStaticSet (decline
+= return false, JSC continues the [[Set]] into the chain;
+wrappers rooted in staticSetWrappers). Section 140's setter
+fixture passes with the fix: the class setter runs and the
+attribute is NOT written.
+
+### Defect found by the new fixtures: contains(null) native crash
+
+The first section 139 run died 0xC0000005 at the mutation
+check. Bisection (C:\dev\a33-mutprobe, stepwise BrowserPageView
+probe): contains(null) -> TargetOf(null) -> JSObjectGetPrivate
+dereferences the null immediate (no cell) -> native fault.
+CallContains and CallReplaceChild (both new implementations)
+now guard null/undefined arguments BEFORE TargetOf. Recorded
+as a latent hazard under every pre-existing implementation
+that TargetOf's a possibly-null argument; contains met it
+first because contains(null) is spec'd, common input. One
+section 139 check was also the test's own artefact:
+querySelectorAll('p, span') throws "Unsupported selector
+syntax" - a PRE-EXISTING selector-engine limitation (comma
+lists unsupported; CallQuerySelectorAll unchanged); the check
+was rewritten to single selectors.
+
+### Checks
+
+Section 139 (33 checks): per group - descriptor ownership and
+shape on the authoritative prototype, not-own-on-instances,
+inherited lookup and behaviour, patch-and-restore in
+lookup-effect form (Node firstChild, Node appendChild including
+saved-native invocation, Element getAttribute, Document
+getElementById, DocumentFragment querySelector through a
+shadow-root receiver), invalid-receiver TypeErrors (plain
+object; forged Object.create(Node.prototype) - get AND set;
+Document brand against an element receiver; Fragment brand
+against an element receiver), the item-C repair measurement
+and contrast. Section 140 (6 checks): item A x3, item B x2
+(object return, primitive return), the setter fixture x1.
+
+GATES (mig8 series, loaded JSC hash EB2ABB0F...DB52 verified
+in the gate meta): defaults 2092/0, three-opt-out 2090/0,
+FRAG_INDEX=0 2092/0, ParityChecks 0. Baselines 2053/2051/2053/0
+-> delta +39 = section 139 (33) + section 140 (6) exactly,
+zero pre-existing losses. The section 21 AbortSignal.timeout
+flake fired ONCE during this tranche's runs (mig6 died at 212
+ok); re-run passed - the standing tolerated non-determinism.
+
+### Branch transition (advisor Q4) - the census, re-run
+
+Fixture-controlled, the diagnosis fixture unchanged
+(C:\dev\sdprobe\sd.html + sd2.html, served over HTTP - see the
+harness note below), Release app from this tree:
+
+- Ta probe: Node.prototype.firstChild own descriptor exists,
+  configurable, has a getter - Ta is now TRUE (was false).
+  ShadyDOM.inUse = true; Wrapper = function; nativeMethods /
+  nativeTree = objects; window.__shady_native_addEventListener
+  is a function (the Gb read-back pattern works).
+- Three-state counts: (a) saved + lookup-effective 3 -> 51
+  (EventTarget 3, Node 14/14, Element 20/20, Document 14/14);
+  (b) 24 -> 17; (c) absent 44 -> 3.
+- The (b) group changed MEANING. In the diagnosis it held
+  TreeWalker synthetics installed by the legacy branch. Now it
+  holds real natives whose lookup from the FIXTURE's chosen
+  instance resolves through a different prototype of the union
+  chain: HTMLElement's 7 + HTMLTemplateElement.innerHTML (a
+  plain div's chain reaches Element.prototype's descriptor,
+  not HTMLElement.prototype's - the saves ARE effective for
+  receivers whose chain passes through HTMLElement.prototype,
+  e.g. customized elements) and DocumentFragment's 9 (a
+  createDocumentFragment instance resolves Element.prototype's
+  members first; through a SHADOW ROOT receiver the
+  DocumentFragment descriptors govern - section 139's patch
+  test proves exactly that path).
+- The (c) group is Window's three - absent BY THE INSTALLER'S
+  OWN DESIGN, as in Chrome: step 1 saves addEventListener via
+  inheritance (the read-back is a function), so step 2's guard
+  skips the window saves. Not a gap.
+- Q4 - what the non-legacy branch additionally exercises:
+  sd2.html compares, per member, the saved descriptor against
+  the prototype's CURRENT descriptor: all 68 saved members are
+  NATIVE-IN-PLACE (the prototype's descriptor IS the saved
+  native; the installer substitutes nothing on the prototypes
+  in this force/noPatch configuration). The operational
+  difference from the legacy branch: Xa()'s synthetic
+  TreeWalker getters are gone; nativeMethods / nativeTree now
+  wrap NCT's REAL traversal and mutation natives - the saves
+  that previously held shims (24) or were skipped entirely
+  (41 methods: Node mutation 6, the Element attribute/query/
+  append family, Document operations, focus/blur, the
+  HTMLElement duplicates, template innerHTML) now hold the
+  registered implementations, and the polyfill's tree layer
+  consumes them.
+- Harness note (measurement artefact, recorded so it is not
+  re-hit): served over file://, the app does not fetch the
+  fixture's external script subresource, and the census reads
+  all-absent (the installer's bundle never executes). The
+  diagnosis-era fixture evidently ran over HTTP; all counts
+  above are from the HTTP-served fixture on the Release app.
+
+### Reclassification (advisor, A3.1 follow-up)
+
+document.visibilityState and document.hasFocus() are PARTIAL
+implementations for the current host model: constant answers
+("visible" / true) with no actual visibility or focus tracking
+behind them - distinct from document.readyState, whose
+transitions are real (loading -> interactive -> complete,
+driven by the view's lifecycle steps).
+
+### A3.4 - integrated remeasurement (per build, never aggregated)
+
+Runs: ladder a33-base1..6 (stable settle) + census a34-census1..3
++ windowed debug-server probes (5 navigations) + marker attempts
+a34-m2/m3 (base), a34-m4 (kevlar), a34-d1 (kevlar), a34-p2
+(kevlar), a34-c1 (kevlar). Release app EXE_SHA 1F64220E...CD79A
+from this tree; certified JSC EB2ABB0F...DB52; pinned UA,
+1280x800, NCT_REJECTION_TRACE=1. Served build identified per
+run from bundle URLs in the debug delta. The marker attempts
+use the app's own settle-marker evaluation (a JS expression
+polled in-page; the run ends early when it turns true, or at
+the 45s settle timeout) - the markers ARE the probes below.
+
+BASE build (base_module_set; ladder x4, census x1, windowed x5,
+marker x2):
+- document.scripts stage: unchanged from A3.1 (no rejection;
+  the A3.1 ladder result stands).
+- Registration never starts: customElements.get('ytd-app')
+  === undefined after full settle on every windowed
+  navigation; the composite marker (defined && upgraded &&
+  shadowRoot) times out at 45s.
+- DOM census: 417 elements / 471 nodes (skeleton; ytd-app +
+  ytd-masthead parsed only), 40 script elements, 0 shadow
+  roots, 0 renderers. Layout compare: incomparable (1 of 201
+  elements correspond; different page states, not a layout
+  mismatch).
+- CONFIRMED, as the brief expected: the base build still
+  stalls at the dynamic-script stage - dynamically inserted
+  scripts are neither fetched nor executed (the A3.1 stage-3
+  finding). No new base blocker ahead of it; ladder stages
+  4-6 unreached. The dynamic-script tranche remains the base
+  path's next work.
+
+KEVLAR build (kevlar; ladder x2, census x1, markers x3):
+- Registration completes: marker !!customElements.get(
+  'ytd-app') OBSERVED (run a34-d1 settled at 10.1s on the
+  marker). The define phase runs on the real bundle.
+- Fresh construction through the real class completes:
+  marker (createElement('ytd-app') carries the class
+  prototype) OBSERVED (a34-c1, 14.1s). A constructor throw
+  anywhere in the chain would roll the prototype back and the
+  marker would never fire - so the ytd-app constructor,
+  including Polymer's post-super() property initialization,
+  runs to completion on a fresh element. Q2 ANSWERED YES at
+  application level: kevlar constructors invoking
+  Polymer-defined and inherited native methods immediately
+  after super() now complete (fixture-level in section 138;
+  here on the served bundle's own class).
+- The PRE-EXISTING ytd-app never upgrades: marker (the parsed
+  ytd-app's prototype === the class prototype) TIMED OUT at
+  45s (a34-p2); the composite marker including shadowRoot
+  TIMED OUT (a34-m4). connectedCallback never observably
+  runs; 0 shadow roots; no youtubei requests in any delta;
+  final light DOM 1,236 elements / 1,623 nodes (the parsed
+  skeleton; the --dom dump is light-tree only, so shadow
+  content is not observable through it either way - the
+  markers above are the upgrade evidence, not the dump).
+  Painted state is the raw skeleton, visually identical to
+  the pre-A3.2 census screenshot. Layout compare:
+  incomparable, 1 of 201 correspond - no correspondence
+  improvement claimable yet. Q3 ANSWERED NO.
+- NEW KEVLAR FIRST BLOCKER, staged by the markers: define()
+  completes and fresh-element construction through the same
+  class completes, but the define-time upgrade of the
+  already-parsed elements does not land. The sweep itself
+  exists (CustomElementsDefine upgrades every matching
+  pre-existing element; MaybeUpgradeOnWrap is the second
+  path) and is fixture-proven at sections 118/138 - so the
+  failure is specific to the real elements/content, not the
+  mechanism's absence. Leading candidate, recorded as a
+  candidate: the constructor, run against the PARSER element
+  (full attribute set, light-DOM children - unlike the bare
+  createElement product), throws during initialization and
+  the element is marked failed with its prototype rolled
+  back. The discriminating evidence - the scheduler's
+  recorded constructor error for the real element - is not
+  surfaced by any headless output (scheduler.Errors /
+  engine.TaskErrors reach only the in-app diagnostics
+  surface); surfacing it is the next tranche's first
+  instrumentation step. This blocker is causally downstream
+  of the diagnosis's constructor-visibility wall, which the
+  c1 marker shows is now passed; slot distribution remains
+  unreached behind it, as the advisor's ordering predicted.
+
+### Pipeline structure (advisor's question for the dynamic-script consultation)
+
+From BrowserPageView.RunScriptsAsync as landed: the
+orchestration is FUNDAMENTALLY ONE-SHOT - the script inventory
+is a single Descendants snapshot taken once at the start of
+the pass, context.ScriptsRun latches the context against any
+second pass, and DOMContentLoaded/load fire once at the end
+of the pass. A script element inserted after the snapshot is
+never revisited by any execution path; nothing observes
+insertions for execution purposes.
+
+Inside that one-shot frame, the per-script machinery IS
+factored as reusable units (local functions closing over the
+context and engine): ExecuteSource(idx, source, label,
+sourceUrl) evaluates one classic source with tracing and
+diagnostics; FetchAndExecuteInOrder(script, idx) fetches one
+external classic script through the checked transport and
+executes it (draining completed async fetches first);
+FetchAsyncScript / DrainAsync manage async fetch +
+completion-order execution; ExecuteModuleElementAsync(script,
+idx) + DiscoverModuleAsync perform per-element module graph
+discovery (fetch-once, final-URL identity, alias recording),
+registration (engine.SetModuleSources/SetModuleAliases) and
+entry evaluation with a task-queue pump while the module
+settles.
+
+So the dynamic-script tranche's shape, from the structure: an
+EXTRACTION plus a TRIGGER, not a rewrite - lift the
+per-element units out of the closure (or add a public
+run-one-element entry that reuses them), observe script
+insertions post-pass (the mutation journal already records
+them), and define ordering/defer semantics for late scripts
+outside the already-fired lifecycle frame. The one-shot latch
+and the snapshot inventory are the two orchestration facts a
+design must confront; the fetch/decode/execute and module
+preparation steps themselves carry over unchanged.

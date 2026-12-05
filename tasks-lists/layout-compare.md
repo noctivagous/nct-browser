@@ -836,3 +836,39 @@ tasks-lists/youtube-capability-programme.md, A3.1.
 - New base-path first blocker: the silent post-scan stall
   (stage 3). Kevlar remeasurement waits for A3.2/A3.3
   (integrated, per build, in A3.4).
+
+
+## A3.3 + A3.4 remeasurement - both builds (2026-12-04)
+
+A3.3 (coherent descriptor migration; sections 139/140)
+landed Checks-green on this tree: gates 2092 defaults /
+2090 three-opt-out / 2092 FRAG_INDEX=0 / ParityChecks 0
+(baselines 2053/2051/2053/0; delta +39 = the two new
+sections exactly). Remeasurement per build, never
+aggregated (Release app EXE_SHA 1F64220E...CD79A; certified
+JSC EB2ABB0F...DB52; pinned UA, 1280x800). Full record:
+tasks-lists/youtube-capability-programme.md, A3.3 + A3.4.
+
+- BASE build (ladder a33-base1/2/4/5, census a34-census2,
+  marker a34-m2/m3): unchanged state. NCT capture = the
+  parsed skeleton (417 elements); layout compare
+  INCOMPARABLE - 1 of 201 elements on the smaller side
+  correspond; the captures are different page states, not a
+  layout mismatch. ytd-app never defined (the
+  dynamic-script stall, confirmed again). No correspondence
+  counts are meaningful for this build yet.
+- KEVLAR build (ladder a33-base3/6, census a34-census3,
+  markers a34-d1/p2/c1/m4): registration completes and
+  fresh-element construction through the real ytd-app class
+  completes (settle markers observed), but the parsed
+  ytd-app never upgrades (prototype marker timed out at
+  45s), so the NCT capture remains the skeleton state
+  (1,236 elements) and the compare is likewise
+  INCOMPARABLE at 1 of 201. First constructed renderer:
+  none, either build.
+- Correspondence position: NO movement claimable in A3.4.
+  The milestone moved underneath the layout layer -
+  construction machinery now completes against the real
+  class; the define-time upgrade of pre-existing elements
+  is the staged next blocker (kevlar), ahead of any
+  constructed state whose boxes could correspond.
