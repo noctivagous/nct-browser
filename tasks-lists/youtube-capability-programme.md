@@ -6656,3 +6656,173 @@ execution coordinator owned by PageContext, element-owned preparation
 state, one execution owner, persistent realm-owned module registries,
 full-lifetime load-delay accounting at the single lifecycle firing point,
 and one shared request-configuration path for classic and module scripts.
+DS FOLLOW-UP ITEMS (advisor, recorded at DS closure review 2026-12-05 --
+bounded post-closure qualifications; recorded, NOT built):
+
+(A) CORS ANONYMOUS CREDENTIALS MAPPING. FetchClassicScript selects
+Include for UseCredentials and Omit otherwise, while the module path
+uses SameOrigin. Expected: anonymous = same-origin semantics
+(same-origin credentials included, cross-origin omitted). Verify with
+a same-origin cookie-bearing script fixture when the follow-up is
+taken.
+
+(B) SRI ELIGIBILITY. VerifyScriptIntegrity checks the fetched bytes
+but not whether a cross-origin response is ELIGIBLE for integrity
+verification (a matching hash does not authorize executing an opaque
+cross-origin resource). Fixture set when taken: same-origin
+match/mismatch; cross-origin with grant + match; cross-origin missing
+authorization; strongest-algorithm selection across strengths;
+integrity metadata separated by non-space ASCII whitespace (the
+parser splits on literal spaces).
+
+(C) REGISTRY BULK REPLACEMENT = INTEGRATION DEBT. The bulk
+replacement semantics (demotion of entries whose sources a
+replacement removes) are documented behaviour, not a verified
+persistence invariant; the mixed parser/dynamic registration fixture
+remains outstanding.
+
+
+#### KEVLAR CONSTRUCTION DIAGNOSIS (2026-12-05): the first post-boot
+divergence is ANIMATION-FRAME STARVATION in headless operation.
+Fixed; the app now constructs. Recorded by the diagnosis tranche
+(matched NCT/Chrome captures; harness C:\dev\operand-probe kc-*
+modes + C:\dev\kc-chrome CDP probe; product fix + Checks 151 in
+the worktree, landing is the parent's).
+
+MATCHED COMPARISON (kevlar servings both sides, pinned UA,
+pre-boot instrumentation in both engines: fetch/XHR/beacon
+wrappers, error/rejection capture, 2.5s census series with
+mutation counts and pending-network counts):
+- P0(a) EMBEDDED DATA: the SAME. NCT's ytInitialData carries the
+  identical top-level key set as the matched Chrome kevlar
+  serving (responseContext, contents, header, trackingParams,
+  topbar, frameworkUpdates), JSON length 15,985 vs Chrome's
+  15,750 (per-request variance); ytcfg data_ keys 97 vs 103.
+  The stall is NOT a served-data divergence.
+- CHROME (kevlar): by the first census point (~2.5s) the tree is
+  complete: 2,042 elements, ytd-app.data = the navigation object
+  (keys page, endpoint, response, url, expirationTime), 944
+  mutation records, all post-boot network settled. Post-boot
+  JS-level network: youtubei/v1/player x5 (~1.1s),
+  youtubei/v1/guide (200), feedback, att/log, the icon SVG
+  batches; CDP additionally shows the two dynamic chunk scripts
+  (exm=.../m=QlbBce,De8mUc and m=yTIahe) requested @1.7s and the
+  player base.js. Chrome populates from BOTH embedded data and
+  subsequent requests (P0(b)).
+- NCT (kevlar, pre-fix): the census is FROZEN from the first
+  point (~1s) to 30s: 1,344 elements, ONE mutation batch total,
+  ZERO JS-level network (no youtubei, no icon fetches), ZERO
+  dynamic script insertions, ZERO errors/rejections (window
+  handlers and NCT_REJECTION_TRACE both silent), cetrace clean
+  (79 upgrades SUCCESS, 87 connectedCallback DELIVER). ytd-app
+  exists with its skeleton children (DIV#content present,
+  masthead stamped, page-manager EMPTY), but ytd-app.data is
+  NEVER ASSIGNED (P0(d): the data-consumption step does not
+  execute) and no browse/rich-grid/watch renderer family stamps
+  (P0(c): effectively every post-boot family; the divergence is
+  the single data-application step, not a per-family failure).
+
+THE LADDER: rung 1 (operation requested) is never reached for
+any post-boot work -- and the reason is below the ladder's data
+path entirely. The app's post-boot initialization is
+FRAME-SCHEDULED, and NCT delivered no frames:
+- A marker probe in the stalled realm: setTimeout fires,
+  setInterval beats, IntersectionObserver delivers -- and a
+  self-re-registering requestAnimationFrame callback fires ZERO
+  times across 8s of pumping, even with an unconditional
+  Relayout every 60ms.
+- Source mechanism: DomBindings queues rAF callbacks behind a
+  ONE-SHOT frame request on the PageContext (IAnimationBridge.
+  RequestFrame). The presentation pulse that fires it
+  (BrowserPageView.PulseFrameCallback) is invoked ONLY from
+  inside an actual layout run (after the animation overlay) and
+  from the explicit PulseAnimationFrame host hook (Checks).
+  Relayout short-circuits on a clean document, so a clean page
+  gets no layouts and therefore no frames. The product's own
+  headless settle (LayoutCompare.SettleNctAsync) pumps tasks
+  and relayouts only on resource arrival -- it never pulses,
+  and can report "settled" over a frame-starved page.
+- CAUSATION: delivering 23 pulses (the internal hook, via the
+  harness) unstuck the app in one census interval: data
+  assigned (obj:5), browse stamped, census 1,343 -> 1,711,
+  mutations 1 -> 538, JS network 0 -> 90. Timers/observers
+  were never the gate; frames were.
+- ADVISOR P1 (slots): not implicated on this path. The serving
+  runs the polyfill's shady emulation in BOTH engines (no
+  native shadow roots; distribution is the polyfill's own JS),
+  and with frames delivered the app constructs through it. The
+  recorded remainders were checked, not assumed:
+  attachShadow/getRootNode prototype absence and
+  document.createComment's absence on the main Document
+  produced no error and no stall in this run (err count 0).
+
+THE FIX (BrowserPageView): the task pump turns the pulse.
+PumpScriptTasks and PumpScriptTasksNonBlocking now call
+PulseFrameIfRequested (both owner and direct branches, before
+the task turn / owner signal): if the current context holds a
+pending one-shot frame callback, the pump fires the pulse --
+which only POSTS the delivery to the page scheduler, so rAF
+delivery remains a page task on the execution owner. The pulse
+rides the host's existing pump cadence (settle loop, shell
+timer); no new clock; the one-shot slot makes pump pulses and
+layout pulses compose without double delivery. Section 122's
+contract is preserved (no synchronous delivery; explicit-pulse
+semantics unchanged).
+
+FIXTURE: Checks 151 (6 checks) drives a frame-gated page with
+PumpScriptTasks ALONE (no explicit pulse, no relayout): no
+delivery before the first pump; delivery by pump alone;
+generations in order; timestamps non-decreasing; frame-gated
+DOM construction completes; cancellation honoured through the
+pump path. (One fixture artefact of record: the generations
+check first asserted the EXACT array '0,1,2' and failed in the
+owner regime, where the owner thread had already run further
+generations -- a test bug, corrected to a prefix assertion;
+the non-owner regime had passed the exact form by timing.)
+
+GATES (worktree at 3655967 + the fix; certified JSC
+EB2ABB0F...DB52 verified in the output directory): defaults
+2317 / 0, three-opt-out 2315 / 0, NCT_FRAG_INDEX=0 2317 / 0,
+ParityChecks exit 0 -- baselines 2311/2309/2311/0, +6 for
+section 151 exactly. Product diff: zero non-ASCII bytes.
+
+REMEASUREMENT (the product fix; STANDARD harness driving --
+PumpScriptTasks + relayout-on-resource-arrival only, no
+reflection, no forced frames): the frozen state breaks by the
+second census point: t=3.3s data assigned (obj:5, the same five
+keys as Chrome), browse stamped, 1,399 elements; t=6.5s 1,700;
+t=11s 1,713 elements, 98 JS-level network calls, mutations
+537, then quiet at the constructed state. ytd-app descendants
+523 (Chrome 1,132); YT-ICON 12 (Chrome 17). The construction
+stall is closed; what remains is downstream divergence,
+recorded next.
+
+DOWNSTREAM DIVERGENCES (measured, NOT chased in this tranche):
+1. youtubei/v1/guide returns 400 in NCT vs 200 in Chrome, and
+   it is the ONLY youtubei call NCT makes: Chrome also makes
+   youtubei/v1/player x5, feedback and att/log calls; NCT
+   makes none of them. NCT does insert the player base.js.
+2. The home-feed family never stamps: no
+   YTD-RICH-GRID-RENDERER / YTD-RICH-SECTION-RENDERER /
+   rich items, no YTD-MINI-GUIDE-ENTRY-RENDERER, no
+   YTD-BUTTON-RENDERER -- while the two-column browse results
+   shell and the watch-flavoured renderers (present in both
+   servings' initial data) do stamp. Total 1,713 vs Chrome
+   2,042, the gap concentrated in the app subtree.
+3. THE COMPARE PATH'S OWN FIRST BLOCKER: the product's
+   headless layout compare of the constructed page reports
+   INCOMPLETE (exit 2): "FormatException: Invalid declaration
+   'top:'". Localized to the NCT capture side -- an NCT-only
+   --layout capture of the same page throws the identical
+   exception -- a CSS declaration-parsing robustness defect on
+   the live page's styles, hit by the capture path. No boxed
+   comparison exists yet for the constructed tree; boxed
+   metrics were therefore NOT measured in this tranche (the
+   census above is DOM-side only, kept separate as the
+   advisor's method requires). The comparison suite scripts
+   remain absent from this worktree (standing verification
+   debt); the compare attempted here is the product binary's
+   own --headless --layout-compare (stable settle, pinned UA,
+   interactive-session launch), recorded as such, not as suite
+   equivalence.
+
