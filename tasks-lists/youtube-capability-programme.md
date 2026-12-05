@@ -6120,3 +6120,252 @@ matrix cells, each cell Chrome-measured.
 - The boot gate is narrowed to S1/S2/S3 with the instrument
   built; the mechanism is NOT established, so no boot fix was
   attempted. DS3 is the next programme step after this record.
+---
+
+## 2026-12-05 — Dynamic scripts step 3 built: dynamic module scripts + the persistent realm-owned module registry (Checks §149, 36 checks; gates 2276/2274/2276, ParityChecks 0) [BUILT, gates green, awaiting landing]
+
+Step 3 lands the advisor's DS3 design on the DS2 coordinator: a
+dynamic `type="module"` script (inline or external) is prepared
+through the same per-element module path as the pass's parser
+modules, against a registry that is persistent for the realm's
+lifetime, and the two DS2 qualifications are closed by Chrome
+measurement (qualification 1 — with an implementation correction)
+and by record (qualification 2).
+
+### The registry, as built
+
+- **Owner:** the engine's realm — `JavaScriptCoreEngine` implements
+  `IModuleScriptHost`, and the bindings receive it at bind time.
+  Registry state lives beside the native module sources, under the
+  engine gate. A new realm starts with an empty registry; navigation
+  retires the old engine (and its registry) whole — no cross-realm
+  leakage of sources, aliases, or states.
+- **Key:** `ModuleRegistryKey(string Url, string Type = "")` — the
+  URL today, with a type slot carried in the key from the start so
+  module-type/fetch-policy identity can join the key later without
+  reshaping the registry (the advisor's "not URL alone forever").
+- **States:** `ModuleRegistryState { NotRequested, Fetching,
+  Available, Failed }` per key, plus a failure message for the
+  Failed state. Availability is DERIVED from the native source
+  tables (a key whose source a replacement registration removed
+  demotes to NotRequested), so the registry can never claim
+  available what the loader cannot serve. Fetching is a distinct
+  state from Available (invariant 4): a graph-local walk that meets
+  a Fetching key parks on `WhenModuleSettled`; it never treats
+  in-flight as ready.
+- **Additive registration, and the pass's tool left alone:**
+  `SetModuleSources` / `SetModuleAliases` KEEP their replacement
+  semantics — they are the navigation pass's bulk tool, invoked
+  with the pass's full set, and DS3 deliberately does not change
+  them. Coherence is achieved around them instead:
+  `SetModuleSources` also marks its keys Available in the registry,
+  and availability is derived from the sources actually present
+  (the demotion rule above), so a pass replacement that removes a
+  source is reflected honestly rather than leaving a stale
+  Available behind. The INCREMENTAL path — the one dynamic
+  registration uses — is additive with first-registration-wins:
+  `RegisterModuleSource` (inline modules, provider-supplied
+  sources) and `CompleteModuleFetch` (fetched modules) never
+  overwrite an existing registration, so no incremental
+  registration can lose module state (invariant 1).
+- **Redirect aliases persist:** a completed fetch registers its
+  source under the FINAL URL (first registration wins) and writes
+  the requested→final alias into the same alias map the native
+  shim canonicalizes through — so the loader's own resolution,
+  not just the registry's, treats the final URL as the module's
+  identity. Both keys become Available, and both later resolve
+  from the registry without a second fetch (fixtured: the final
+  URL is never fetched directly when reached via the alias).
+- **Shared fetch records:** the first walk to meet a NotRequested
+  key claims it (`TryBeginModuleFetch`); concurrent walks meeting
+  the same key park on the shared claim and wake together when it
+  settles. A claim ALWAYS settles the registry — even when the
+  claiming element has retired by completion time — so no key can
+  strand in Fetching.
+- **Failure is a state:** a failed fetch or a CORS refusal marks the
+  key Failed; later walks read the failure and complete their
+  elements with error — no retry, no indefinite wait (fixtured: the
+  failing dependency is fetched exactly once for two waiting
+  elements, and both error).
+
+### The dynamic module execution path
+
+`PrepareScript`'s module branch (`PrepareModuleScript`) drives a
+per-element graph walk (`ModuleWalk`): the element's own module and
+its statically imported specifiers, resolved against each module's
+canonical URL with the pass's own resolver, are claimed/fetched
+through the checked module transport
+(`IPageNetworkBridge.FetchModuleScript` — the view's CORS-mode
+module fetch; a CORS refusal is a resource failure). The walk's
+visited set is graph-local (invariant 4/6): cycles terminate the
+walk, not the registry. When every reachable key is Available, the
+walk KICKS the native entry (`IModuleScriptHost.StartModuleEntry` →
+`EvaluateModuleEntryAsync`): linking, cycles, live bindings and
+evaluation identity are the native loader's, for element-inserted
+and runtime-imported modules alike — import() after an element and
+an element after import() share one evaluation (both fixtured).
+Inline dynamic modules take the same path with an empty discovery
+set (registered source, no fetch).
+
+Completion is per element (invariant 7): the element's load dispatch
+is posted as a follow-up task at kick time — so the module's
+synchronous prefix runs at the microtask checkpoint first, matching
+Chrome's measured order — and the entry promise's settlement is
+observed for the failure record only. Graph failure delivers an
+error event to EVERY waiting element via the DS2 non-bubbling
+dispatch. Module fetches join the coordinator's load-delay counter
+(`pendingDynamicScriptFetches`), so DS4's lifecycle accounting sees
+them. `document.currentScript` is null inside module evaluation
+(fixtured). Navigation retires walks with their realm: a gated fetch
+completing after navigation evaluates nothing in the replacement
+realm (fixtured with the §147 localStorage technique).
+
+Scheduling categories apply to modules: an ordered (async = false)
+dynamic module's kick is gated on the previous ordered module's
+kick; initiation order is insertion order (fixtured against the
+async contrast, where initiation follows graph-completion order).
+
+### Chrome measurements that shaped the tranche (CfT 158, local servers)
+
+- **Dynamic INLINE classic scripts fire NEITHER load NOR error in
+  Chrome** — in every form (text set before insertion, text assigned
+  after insertion, handler attached after insertion, throwing body).
+  See qualification 1 below: DS2's behaviour was corrected.
+- A module whose evaluation THROWS fires **load**, not error (the
+  throw surfaces as an uncaught page error).
+- A module whose entry or dependency FETCH fails fires **error**.
+- A module's load fires at **evaluation initiation**: with a
+  top-level await, Chrome's timeline was prefix-run → load → (310ms)
+  → continuation. Load does not wait for TLA settlement.
+- Two elements naming one module: one evaluation, both elements
+  fire load. `document.currentScript` inside a module is null.
+
+### DS2 qualification 1 — inline load events: MEASURED, DS2 corrected
+
+The advisor's doubt was right. DS2 dispatched a synchronous load
+event after executing a dynamically inserted inline classic script;
+Chrome fires no event at all for such scripts (measurement above,
+four forms). The implementation is corrected in this tranche (the
+dispatch is removed from the coordinator), and §147's fixture now
+asserts the measured behaviour — no load in the inserting operation
+and none after a pump (§147: 32 → 33 checks). Recorded plainly:
+DS2's §147 inline-load check asserted behaviour the platform does
+not have; the tranche that built it measured the external case
+against Chrome but not the inline one.
+
+### DS2 qualification 2 — classic-script CORS: recorded as incomplete request-policy integration
+
+Alongside SRI, classic-script request policy is incompletely
+integrated. The DS2 bridge receives only a URL and a completion
+callback: without a `crossorigin` attribute a classic script is an
+ordinary fetch, but `crossorigin="anonymous"` and
+`crossorigin="use-credentials"` change the request's requirements,
+and where CORS authorization is required, a missing or invalid
+grant must be a resource failure (an error event, no execution).
+None of that reaches the transport today. Per the advisor, DS3 does
+NOT grow a second request path for classics; the shared
+request-configuration resolution is DS3/DS4 scope. The MODULE path
+built in this tranche is correct on this axis by construction:
+module fetches are CORS-gated through the checked transport, and
+§149 fixtures both directions (grant → loads; no grant → error,
+source never used).
+
+### The pre-pass Evaluate / bindings-replacement observation (advisor item, recorded)
+
+The base page runs a pre-pass `Evaluate` for its early scripts and
+later replaces the script bindings wholesale. What survives that
+transition, by construction: the DOCUMENT and its element wrappers
+are re-bound (new bindings object, new coordinator — DS1's
+preparation state is coordinator-owned, so any element prepared
+under the old bindings and not yet executed would lose its state at
+the swap; in the observed base flow the swap happens before dynamic
+insertion begins, so nothing was lost in practice, but the hazard
+is structural, not hypothetical); page-level state installed by the
+early scripts on the global object survives (it lives in the realm,
+not the bindings); listeners registered through the old bindings on
+elements are re-registered by the new bindings' install, while
+listeners a page script added to elements it created itself ride on
+the wrappers, which are recreated — the kevlar census (upgrade and
+connectedCallback counts unchanged across the swap in the DS1/DS2
+remeasurements) is the standing evidence that the observable surface
+survives. DS4's lifecycle work should treat preparation-state
+survival across a bindings replacement as an explicit question if
+the base diagnosis ever shows an insertion straddling the swap.
+
+### Base capture requirements (advisor item, recorded; no further active capture attempts)
+
+When a base serving is next available to capture, capture it whole,
+once: the full HTML; the exact response bytes; requested AND final
+URLs; status and headers; the user agent, viewport and
+configuration used; hashes of the original AND of any instrumented
+variant; and replay the UNMODIFIED capture first, before any
+instrumentation. Per the advisor, no engineering time goes to
+re-requesting the homepage to manufacture a capture opportunity;
+the base-boot diagnosis proceeds from the three recorded suspects
+when it resumes.
+
+### Fixture coverage (§149, 36 checks)
+
+Dynamic external module (not synchronous; load; one evaluation;
+currentScript null); dynamic inline module; two DISTINCT inline
+modules in one document (both evaluate — the per-element key);
+shared dependency identity (one fetch, one evaluation, same token);
+concurrent overlapping graphs (shared slow dependency fetched once,
+both complete); cyclic graph (completes; live binding reads the
+cycle partner's assigned export); two elements / one module (both
+load, one evaluation); runtime import after element (same module,
+no second evaluation); element after runtime import (loads, no
+re-evaluation); redirected module (import.meta is the final URL,
+siblings resolve against it, both URL forms resolve from the
+registry, final URL never fetched directly); failed dependency
+propagation (every waiting element errors, no dependent evaluates,
+failing dependency fetched exactly once); entry 404 → error;
+evaluation throw → load (Chrome-measured); top-level await (load at
+initiation with only the prefix run; continuation lands after);
+ordered dynamic modules (insertion-order initiation) with the async
+contrast; cross-origin module with and without a CORS grant;
+lifecycle counts unmoved by module completions; navigation during a
+gated fetch (fetch started; replacement page live; the retired
+module never evaluated). The existing native-module and Promise
+sections are retained at full count in the suite totals.
+
+### Regression spot-checks (post-gates, same tree)
+
+Kevlar remeasurement (operand-probe pattern, pinned UA, live
+network): the kevlar build was served on the first attempt; the
+post-settle census was 1,346 elements and the NCT_CE_TRACE census
+held exactly — **79 upgrades SUCCESS / 0 FAILED, 87
+connectedCallback DELIVER / 0 THREW**, ytd-app defined, present and
+upgraded, readyState complete. Base build spot-check: the base
+serving was reached on the second attempt; the post-settle census
+was **418 elements — identical to the DS2-era base baseline**, with
+ytd-app still undefined: the base stall is UNCHANGED, as expected
+(it is upstream of modules — the WIZ boot chain, three suspects
+recorded at `0ba940c` — and DS3 touched nothing on that path). The
+probe's manual-insert liveness probe inserted and settled.
+
+### What DS4 inherits
+
+- The load-delay counter now includes module fetches; DS4's
+  integrated lifecycle verification should fixture a dynamic module
+  delaying the window load event end-to-end (the counter's
+  consultation at the pass's single firing point is DS2's; the
+  module side is proven at the coordinator, not yet at the event).
+- Shared request-configuration resolution (qualification 2):
+  crossorigin/SRI for classic scripts through the same
+  configuration path the module transport uses — one request path,
+  no second bridge.
+- Preparation-state survival across a bindings replacement (above)
+  if the base diagnosis ever shows an insertion straddling the swap.
+- The registry key's Type slot is reserved for module-type
+  (import-attribute) identity; import attributes themselves are not
+  implemented.
+- Inline dynamic modules register under a per-element synthetic
+  entry key — the page URL plus `#module-dyn-` plus the element's
+  node id — with their specifiers resolved against the page URL.
+  Two distinct inline modules in one document therefore never
+  collide in the registry (fixtured: both evaluate, each fires
+  its own load). The cost is that `import.meta.url` inside a
+  dynamic inline module reports the synthetic key, where Chrome
+  reports the document URL — recorded as a known, deliberate
+  difference.
