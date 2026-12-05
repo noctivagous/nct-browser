@@ -2418,6 +2418,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private async Task CollectAuthorStylesAsync(PageContext context, Uri? baseUri, CancellationToken cancellationToken, bool includeFonts = true)
     {
         context.AuthorSheets.Clear();
+        context.AuthorSheetOrigins.Clear();
+        context.AuthorSheetTexts.Clear();
+        // The apply loop below re-syncs each applied element's
+        // dynamic-state key; until it does, no state may claim a
+        // sheet the cascade no longer holds.
+        foreach (var dynamicState in context.DynamicSheets.Values) dynamicState.AppliedKey = null;
         context.StyleDiagnostics.Clear();
         var document = context.Document;
         if (document is null) return;
@@ -2436,6 +2442,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // (null for <style> slots), so the apply loop can settle the
         // element's load/error event with the fetch's outcome.
         var slotLinks = new List<(BrowserDocument.Node Element, string Href)?>();
+        // Parallel to slots: the element each slot belongs to,
+        // recorded as the sheet's cascade origin (see PageContext).
+        var slotOrigins = new List<string>();
         var outstanding = new List<WorkHandle<FetchedPage>>();
 
         async Task<(CssStylesheet?, string?, string?)> FetchSheetLegacyAsync(Uri target, string href)
@@ -2495,6 +2504,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var sheet = CssStylesheetParser.Parse(cssText);
                 slots.Add(Task.FromResult<(CssStylesheet?, string?, string?)>((sheet, null, cssText)));
                 slotLinks.Add(null);
+                slotOrigins.Add(element.Id);
             }
             else if (string.Equals(element.Name, "link", StringComparison.OrdinalIgnoreCase)
                      && (element.GetAttribute("rel")?.Contains("stylesheet", StringComparison.OrdinalIgnoreCase) ?? false)
@@ -2502,7 +2512,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 if (baseUri is null) { context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
                 var target = new Uri(baseUri, href);
-                if (!WorkSchedulerEnabled) { slots.Add(FetchSheetLegacyAsync(target, href)); slotLinks.Add((element, href)); continue; }
+                if (!WorkSchedulerEnabled) { slots.Add(FetchSheetLegacyAsync(target, href)); slotLinks.Add((element, href)); slotOrigins.Add(element.Id); continue; }
                 // Incremental admission, as in the image pass: a
                 // page with more sheets than the queue bound is
                 // still collected in full.
@@ -2515,6 +2525,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (context.Token.IsCancellationRequested) return;
                 slots.Add(FetchSheetScheduledAsync(target, href));
                 slotLinks.Add((element, href));
+                slotOrigins.Add(element.Id);
             }
         }
         var applied = 0;
@@ -2534,7 +2545,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (slotIndex < slotLinks.Count && slotLinks[slotIndex] is { } settledLink)
                 context.JsEngine?.NotifyLinkSettled(settledLink.Element, settledLink.Href, sheet is not null);
             if (error is not null) { context.StyleDiagnostics.Add(error); continue; }
-            if (sheet is not null) context.AuthorSheets.Add(sheet);
+            if (sheet is not null)
+            {
+                context.AuthorSheets.Add(sheet);
+                context.AuthorSheetOrigins.Add(slotOrigins[slotIndex]);
+                context.AuthorSheetTexts.Add(cssText ?? "");
+                // Sync the dynamic path's per-element state to
+                // what the collection applied: the key is the href
+                // for a link slot, the text for a style slot.
+                GetOrCreateDynamicSheetState(context, slotOrigins[slotIndex]).AppliedKey =
+                    slotLinks[slotIndex] is { } appliedLink ? appliedLink.Href : cssText;
+            }
             if (cssText is not null) keyframesTexts.Add(cssText);
         }
         // @keyframes live in the same text the engine parses (which
@@ -2547,6 +2568,278 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         BrowserDebugLog.Log("style", $"collected {context.AuthorSheets.Count} author sheet(s), {context.AuthorSheets.Sum(sh => sh.Rules.Count)} rule(s), {context.StyleDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.StyleDiagnostics) BrowserDebugLog.Log("style", diagnostic);
         context.StyleRevision++;
+    }
+
+    // ---- Post-pass dynamic stylesheets -------------------------
+    //
+    // The host's half of the dynamic-stylesheet path (the
+    // bindings' candidate collector is the other half). The pass
+    // collects stylesheets only while it runs; this path
+    // reconciles ONE element at a time, at any page time, the way
+    // a collection would treat that element: a connected
+    // stylesheet link is fetched through the checked transport,
+    // its sheet enters the cascade at the element's document
+    // position, and the element settles through the engine; a
+    // <style> element's sheet is its text, applied synchronously;
+    // an element that leaves the document, or stops being a
+    // stylesheet link while idle, retracts its sheet. The
+    // lifecycle semantics are Chrome-measured (CfT 158, this
+    // tranche's probe record in the capability ledger): removal
+    // mid-flight makes the completion inert (no apply, no
+    // event); an href change opens a new cycle at once -- the
+    // old sheet stays applied while the new fetch is in flight,
+    // a success replaces it, a failure leaves the element with
+    // no sheet; a rel change mid-flight does NOT disturb the
+    // cycle (the completion revalidates connectedness and href,
+    // never rel). @import inside a dynamic sheet behaves exactly
+    // as in a collected one: the shared parser skips it with a
+    // diagnostic -- no import resolution exists on either path.
+
+    private static PageContext.DynamicSheetState GetOrCreateDynamicSheetState(PageContext context, string nodeId)
+    {
+        if (!context.DynamicSheets.TryGetValue(nodeId, out var state))
+            context.DynamicSheets[nodeId] = state = new PageContext.DynamicSheetState();
+        return state;
+    }
+
+    private static bool IsInMainDocument(BrowserDocument document, BrowserDocument.Node node)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+            if (current.Id == document.DocumentNode.Id) return true;
+        return false;
+    }
+
+    /// <summary>Reconciles one stylesheet-bearing element
+    /// against the document's current state (the network
+    /// bridge's entry point for the bindings' candidates).</summary>
+    private void ReconcileStylesheetElement(PageContext context, string nodeId)
+    {
+        if (context.IsDisposed || context.Token.IsCancellationRequested) return;
+        var document = context.Document;
+        if (document is null) return;
+        var node = document.GetById(nodeId);
+        if (node is null)
+        {
+            // Released from the store: retract by id, drop state.
+            RetractDynamicSheet(context, nodeId);
+            context.DynamicSheets.Remove(nodeId);
+            return;
+        }
+        var isLink = node.Kind == BrowserNodeKind.Element && string.Equals(node.Name, "link", StringComparison.OrdinalIgnoreCase);
+        var isStyle = node.Kind == BrowserNodeKind.Element && string.Equals(node.Name, "style", StringComparison.OrdinalIgnoreCase);
+        if (!isLink && !isStyle) { RetractDynamicSheet(context, nodeId); return; }
+        context.DynamicSheets.TryGetValue(nodeId, out var state);
+        if (!IsInMainDocument(document, node))
+        {
+            // Disconnected -- or in a shadow tree or template,
+            // whose sheets are not the document cascade's:
+            // retract any applied sheet and abandon interest in
+            // a flight (its completion revalidates, lands inert).
+            RetractDynamicSheet(context, nodeId);
+            if (state is not null) { state.FetchingHref = null; state.AppliedKey = null; }
+            return;
+        }
+        if (isStyle)
+        {
+            var text = TextOf(node);
+            if (state is not null && state.AppliedKey == text && context.AuthorSheetOrigins.Contains(nodeId)) return;
+            InsertDynamicSheet(context, document, node, CssStylesheetParser.Parse(text), text);
+            GetOrCreateDynamicSheetState(context, nodeId).AppliedKey = text;
+            return;
+        }
+        // A stylesheet link: the desired state is its href under
+        // a stylesheet rel (the collection's own test).
+        var href = node.GetAttribute("href");
+        var relIsStylesheet = node.GetAttribute("rel")?.Contains("stylesheet", StringComparison.OrdinalIgnoreCase) ?? false;
+        if (!relIsStylesheet)
+        {
+            // Rel leaving "stylesheet" retracts an applied, idle
+            // sheet at once; a fetch already in flight completes
+            // undisturbed.
+            if (state?.FetchingHref is null)
+            {
+                RetractDynamicSheet(context, nodeId);
+                if (state is not null) state.AppliedKey = null;
+            }
+            return;
+        }
+        if (string.IsNullOrEmpty(href))
+        {
+            RetractDynamicSheet(context, nodeId);
+            if (state is not null) { state.AppliedKey = null; state.FetchingHref = null; }
+            return;
+        }
+        state ??= GetOrCreateDynamicSheetState(context, nodeId);
+        if (state.FetchingHref == href) return;
+        if (state.AppliedKey == href && context.AuthorSheetOrigins.Contains(nodeId)) return;
+        StartDynamicSheetFetch(context, node, href, state);
+    }
+
+    private void StartDynamicSheetFetch(PageContext context, BrowserDocument.Node node, string href, PageContext.DynamicSheetState state)
+    {
+        if (context.Uri is not { } baseUri)
+        {
+            // The collection's answer for the same case: a
+            // diagnostic and no fetch (a LoadBytes page has no
+            // base to resolve against).
+            context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}");
+            return;
+        }
+        if (!Uri.TryCreate(baseUri, href, out var target))
+        {
+            context.StyleDiagnostics.Add($"linked stylesheet not fetched (unresolvable href): {href}");
+            return;
+        }
+        state.FetchingHref = href;
+        context.NoteDynamicStylesheetStarted();
+        // A new load cycle opens for (element, href): an earlier
+        // delivery for the same pair must not suppress this
+        // cycle's event.
+        context.JsEngine?.ResetLinkLoad(node, href);
+        _ = RunAsync();
+        async Task RunAsync()
+        {
+            CssStylesheet? sheet = null;
+            string? cssText = null;
+            string? error = null;
+            try
+            {
+                var fetched = await FetchCheckedForContextAsync(context, target, context.Token);
+                // The dynamic path is new, so it takes the
+                // measured behaviour rather than inheriting the
+                // collection's recorded asymmetry (which settles
+                // any completed response as load): Chrome fires
+                // error for a non-2xx stylesheet, applies nothing.
+                if (fetched.StatusCode is < 200 or >= 300) error = $"HTTP {fetched.StatusCode}";
+                else
+                {
+                    cssText = Decode(fetched);
+                    sheet = CssStylesheetParser.Parse(cssText);
+                }
+            }
+            catch (Exception ex) { error = ex.Message; }
+            QueueStylesheetCompletion(context, node.Id, href, sheet, cssText, error);
+        }
+    }
+
+    /// <summary>Delivers a dynamic stylesheet fetch's outcome
+    /// onto the page's task queue (the QueueScriptFetchCompletion
+    /// rule: never on the transport's continuation thread; a
+    /// disposed page never receives it -- its obligation counter
+    /// dies with its context, and every drop path settles the
+    /// counter exactly once).</summary>
+    private void QueueStylesheetCompletion(PageContext context, string nodeId, string href, CssStylesheet? sheet, string? cssText, string? error)
+    {
+        if (context.IsDisposed || context.JsEngine is null) { context.NoteDynamicStylesheetSettled(); return; }
+        try
+        {
+            context.JsEngine.QueueTask(() =>
+            {
+                if (context.IsDisposed) { context.NoteDynamicStylesheetSettled(); return; }
+                ApplyDynamicSheet(context, nodeId, href, sheet, cssText, error);
+            });
+        }
+        catch (ObjectDisposedException) { context.NoteDynamicStylesheetSettled(); }
+    }
+
+    private void ApplyDynamicSheet(PageContext context, string nodeId, string href, CssStylesheet? sheet, string? cssText, string? error)
+    {
+        context.NoteDynamicStylesheetSettled();
+        if (context.IsDisposed || context.Token.IsCancellationRequested) return;
+        var document = context.Document;
+        if (document is null) return;
+        if (!context.DynamicSheets.TryGetValue(nodeId, out var state)) return;
+        if (state.FetchingHref != href) return; // superseded or retracted while in flight
+        state.FetchingHref = null;
+        var node = document.GetById(nodeId);
+        // Completion revalidation, Chrome-measured: the element
+        // must still be in the document (removal mid-flight
+        // makes the completion inert -- no apply, no event) and
+        // its href must still be the fetched one (an href change
+        // opened a newer cycle; this one is abandoned silently).
+        if (node is null || !IsInMainDocument(document, node)) return;
+        if (!string.Equals(node.GetAttribute("href"), href, StringComparison.Ordinal)) return;
+        if (error is not null || sheet is null)
+        {
+            // A failed cycle leaves the element with no sheet:
+            // the old sheet, which stayed applied during the
+            // flight, is retracted now.
+            RetractDynamicSheet(context, nodeId);
+            state.AppliedKey = null;
+            context.StyleDiagnostics.Add($"stylesheet fetch failed ({href}): {error}");
+            context.JsEngine?.NotifyLinkSettled(node, href, success: false);
+            return;
+        }
+        InsertDynamicSheet(context, document, node, sheet, cssText ?? "");
+        state.AppliedKey = href;
+        context.JsEngine?.NotifyLinkSettled(node, href, success: true);
+    }
+
+    /// <summary>Places a dynamically obtained sheet in the
+    /// cascade: at the element's existing slot when it already
+    /// has one (an href or text change never moves it -- its
+    /// position is its element's), else at the element's
+    /// document position among the sheet-bearing elements, so a
+    /// later collection rebuild finds the same order and a
+    /// dynamic sheet is never simply appended after the
+    /// pass-collected ones.</summary>
+    private void InsertDynamicSheet(PageContext context, BrowserDocument document, BrowserDocument.Node node, CssStylesheet sheet, string cssText)
+    {
+        var existing = context.AuthorSheetOrigins.IndexOf(node.Id);
+        if (existing >= 0)
+        {
+            context.AuthorSheets[existing] = sheet;
+            context.AuthorSheetTexts[existing] = cssText;
+        }
+        else
+        {
+            var at = ComputeSheetInsertIndex(context, document, node);
+            context.AuthorSheets.Insert(at, sheet);
+            context.AuthorSheetOrigins.Insert(at, node.Id);
+            context.AuthorSheetTexts.Insert(at, cssText);
+        }
+        RefreshSheetDerived(context, sheet);
+    }
+
+    /// <summary>Removes an element's sheet from the cascade, if
+    /// it has one (by origin id; collection-applied sheets
+    /// retract exactly as dynamic ones do).</summary>
+    private void RetractDynamicSheet(PageContext context, string nodeId)
+    {
+        var at = context.AuthorSheetOrigins.IndexOf(nodeId);
+        if (at < 0) return;
+        context.AuthorSheets.RemoveAt(at);
+        context.AuthorSheetOrigins.RemoveAt(at);
+        context.AuthorSheetTexts.RemoveAt(at);
+        RefreshSheetDerived(context, null);
+    }
+
+    private static int ComputeSheetInsertIndex(PageContext context, BrowserDocument document, BrowserDocument.Node node)
+    {
+        var order = new Dictionary<string, int>(StringComparer.Ordinal);
+        var i = 0;
+        foreach (var n in document.Descendants(document.DocumentNode)) order[n.Id] = i++;
+        if (!order.TryGetValue(node.Id, out var mine)) return context.AuthorSheets.Count;
+        var at = 0;
+        foreach (var origin in context.AuthorSheetOrigins)
+            if (order.TryGetValue(origin, out var position) && position < mine) at++;
+        return at;
+    }
+
+    /// <summary>Recomputes what derives from the sheet set
+    /// after a dynamic apply or retract: @keyframes (rebuilt
+    /// from the sheet texts, as a collection rebuilds them),
+    /// @font-face seeding (plus a background font collection
+    /// when the new sheet declares faces), the style revision
+    /// the layout cache keys on, and the content-change
+    /// signal.</summary>
+    private void RefreshSheetDerived(PageContext context, CssStylesheet? addedSheet)
+    {
+        context.Animations.SetKeyframes(context.AuthorSheetTexts.SelectMany(KeyframesParser.Parse));
+        SeedFontFaces(context);
+        context.StyleRevision++;
+        if (addedSheet is { FontFaces.Count: > 0 }) StartFontCollection(context);
+        if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
     }
 
     /// <summary>Fetches and registers the context's @font-face faces.
@@ -3099,7 +3392,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // the pending-script obligation only; it is not the
             // document's readiness (the readyState transitions
             // bracket it), not any application bootstrap gate,
-            // and not a settle or layout condition.
+            // and not a settle or layout condition. (The
+            // dynamic-stylesheet tranche extends the wait to
+            // stylesheet obligations at the same firing point:
+            // Chrome delays load for a sheet inserted before it
+            // fires, so the obligation kind widened, not the
+            // firing point.)
             await WaitForDynamicScriptObligationsAsync(context, engine, cancellationToken);
             if (!ReferenceEquals(current, context) || context.IsDisposed)
             {
@@ -3120,7 +3418,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     /// <summary>DS4's load-delay wait: holds the navigation pass
     /// at its lifecycle firing point while the coordinator's
-    /// dynamic-script obligations are outstanding. The wait
+    /// dynamic-script obligations are outstanding. The dynamic-
+    /// stylesheet path's obligations consult the same wait (a
+    /// stylesheet inserted before load delays it in Chrome,
+    /// measured at DOMContentLoaded and at a post-DCL timer --
+    /// the sheet's landing, not the image's, set the load time);
+    /// the boundaries stay distinct in kind -- each counter is
+    /// its own resource's obligation, held from its fetch's
+    /// start to its terminal disposition. The wait
     /// pumps the page's task queue on this thread -- the pass
     /// runs under navigation control (the settled owner does not
     /// exist yet; the module settle loop in this same pass is
@@ -3137,14 +3442,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private async Task WaitForDynamicScriptObligationsAsync(PageContext context, JavaScriptCoreEngine engine, CancellationToken cancellationToken)
     {
         var waited = false;
-        while (engine.PendingDynamicScriptObligations > 0)
+        while (engine.PendingDynamicScriptObligations > 0 || context.PendingDynamicStylesheets > 0)
         {
             if (cancellationToken.IsCancellationRequested || context.IsDisposed || !ReferenceEquals(current, context)) return;
             if (engine.RunTasks(64) == 0)
                 await Task.Delay(10, cancellationToken);
             waited = true;
         }
-        if (waited) BrowserDebugLog.Log("script", $"the load event waited for dynamic script obligations (gen={context.Generation})");
+        if (waited) BrowserDebugLog.Log("script", $"the load event waited for dynamic obligations (gen={context.Generation})");
     }
 
     /// <summary>Pumps the current page's script task queue (due timers and
@@ -3678,6 +3983,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private sealed class PageNetworkBridge(BrowserPageView view, PageContext context) : IPageNetworkBridge
     {
+        /// <summary>A stylesheet-bearing element may have
+        /// changed (the bindings' candidate drain): forward to
+        /// the view's reconcile, which owns the fetch, the
+        /// cascade position and the settle for sheets the pass
+        /// never collected.</summary>
+        public void ReconcileStylesheetElement(string nodeId) => view.ReconcileStylesheetElement(context, nodeId);
+
         public void Fetch(PageFetchRequest request, Action<PageFetchResult?, PageFetchFailure?> completion)
         {
             if (context.Token.IsCancellationRequested) return;

@@ -122,4 +122,22 @@ public interface IPageNetworkBridge
     /// </summary>
     void FetchModuleScript(string url, Action<PageModuleFetchResult?, PageFetchFailure?> completion)
         => completion(null, new PageFetchFailure("This host does not serve module script fetches."));
+
+    /// <summary>Notifies the host that a stylesheet-bearing
+    /// element (a &lt;link&gt; or a &lt;style&gt;) may have changed
+    /// state: inserted, removed, or its href/rel/text mutated.
+    /// The bindings collect candidates from the mutation journal
+    /// and forward them at the post-operation boundary (the DS1
+    /// trigger model), validating nothing themselves -- the host
+    /// reconciles the element against the document's CURRENT
+    /// state and owns every consequence: fetching a newly
+    /// connected stylesheet link through the checked transport,
+    /// applying its sheet to the cascade at document position,
+    /// retracting a sheet whose element left the document or
+    /// stopped being a stylesheet link, and settling the
+    /// element's load/error through the engine. The id may name
+    /// a node that has since been released; the host cleans up
+    /// by id. The default ignores the notification: a host with
+    /// no cascade of its own has nothing to reconcile.</summary>
+    void ReconcileStylesheetElement(string nodeId) { }
 }

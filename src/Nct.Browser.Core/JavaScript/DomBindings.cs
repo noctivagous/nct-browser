@@ -146,6 +146,8 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, ScriptState> scriptStates = new(StringComparer.Ordinal);
     private readonly Queue<string> scriptCandidates = new();
     private readonly HashSet<string> scriptCandidateSet = new(StringComparer.Ordinal);
+    private readonly Queue<string> stylesheetCandidates = new();
+    private readonly HashSet<string> stylesheetCandidateSet = new(StringComparer.Ordinal);
     private int scriptOperationDepth;
     // DS2: the preparation sequence and the ordered queue (in
     // preparation order). DS4: the load-delay accounting the
@@ -1408,6 +1410,7 @@ internal sealed class DomBindings : IDisposable
         if (navigation?.Timing is { NavigationStart: > 0 } timing0) timeOriginMs = timing0.NavigationStart;
         this.blobUrls = blobUrls;
         document.Mutated += OnDocumentMutatedForScripts;
+        document.Mutated += OnDocumentMutatedForStylesheets;
         InstallRealmInfrastructure();
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions(), eventTargetClass);
         scriptElementClass = CreateScriptElementClass();
@@ -4896,7 +4899,20 @@ internal sealed class DomBindings : IDisposable
     /// defines the name, the setter declines (a false return
     /// makes JavaScriptCore continue the [[Set]] into the chain),
     /// and the chain's own accessor answers with the wrapper as
-    /// receiver. Non-customized receivers never decline.</summary>
+    /// receiver. Non-customized receivers never decline.
+    ///
+    /// The wrapper also runs the raw setter inside the script
+    /// operation boundary (Begin/EndScriptOperation), as every
+    /// registered-member dispatch does: a class-table setter is
+    /// a member dispatch, and a mutation it makes (an href or
+    /// src write above all) must drain the candidate queues at
+    /// its own boundary. Without the boundary the candidate
+    /// waited for some later registered dispatch to drain it --
+    /// and a property set that was the last operation before an
+    /// async wait never drained at all (the section-155 finding:
+    /// link.href = ... on a connected stylesheet link never
+    /// refetched). WrapStaticGet carries the same boundary for
+    /// uniformity with the registered getters.</summary>
     private SetPropertyCallback WrapStaticSet(string name, SetPropertyCallback raw)
     {
         SetPropertyCallback wrapped = (ctx, obj, propertyName, value, out exception) =>
@@ -4906,7 +4922,11 @@ internal sealed class DomBindings : IDisposable
                 exception = IntPtr.Zero;
                 return false;
             }
-            return raw(ctx, obj, propertyName, value, out exception);
+            var bindings = SafeTargetOf(obj)?.Bindings;
+            if (bindings is null) return raw(ctx, obj, propertyName, value, out exception);
+            bindings.BeginScriptOperation();
+            try { return raw(ctx, obj, propertyName, value, out exception); }
+            finally { bindings.EndScriptOperation(); }
         };
         staticSetWrappers.Add(wrapped);
         return wrapped;
@@ -4941,7 +4961,11 @@ internal sealed class DomBindings : IDisposable
                 exception = IntPtr.Zero;
                 return IntPtr.Zero;
             }
-            return raw(ctx, obj, propertyName, out exception);
+            var bindings = SafeTargetOf(obj)?.Bindings;
+            if (bindings is null) return raw(ctx, obj, propertyName, out exception);
+            bindings.BeginScriptOperation();
+            try { return raw(ctx, obj, propertyName, out exception); }
+            finally { bindings.EndScriptOperation(); }
         };
         staticGetWrappers.Add(wrapped);
         return wrapped;
@@ -4992,6 +5016,28 @@ internal sealed class DomBindings : IDisposable
         return array;
     }
 
+    private readonly List<CallAsFunctionCallback> staticCallWrappers = new();
+
+    /// <summary>The function-table half of the class-table
+    /// dispatch boundary (see WrapStaticSet): a table function
+    /// (el.remove(), setAttributeNS, appendData, ...) is a
+    /// member dispatch like any registered method, so it runs
+    /// inside the same operation boundary and its mutations
+    /// drain at its own end.</summary>
+    private CallAsFunctionCallback WrapStaticCall(CallAsFunctionCallback raw)
+    {
+        CallAsFunctionCallback wrapped = (ctx, function, thisObject, count, arguments, out exception) =>
+        {
+            var bindings = SafeTargetOf(thisObject)?.Bindings;
+            if (bindings is null) return raw(ctx, function, thisObject, count, arguments, out exception);
+            bindings.BeginScriptOperation();
+            try { return raw(ctx, function, thisObject, count, arguments, out exception); }
+            finally { bindings.EndScriptOperation(); }
+        };
+        staticCallWrappers.Add(wrapped);
+        return wrapped;
+    }
+
     private IntPtr BuildStaticFunctions((string Name, CallAsFunctionCallback Call, uint Attributes)[] entries)
     {
         var size = Marshal.SizeOf<JSStaticFunction>();
@@ -5002,7 +5048,7 @@ internal sealed class DomBindings : IDisposable
             var entry = new JSStaticFunction
             {
                 name = AllocUtf8(entries[i].Name),
-                callAsFunction = Marshal.GetFunctionPointerForDelegate(entries[i].Call),
+                callAsFunction = Marshal.GetFunctionPointerForDelegate(WrapStaticCall(entries[i].Call)),
                 attributes = entries[i].Attributes
             };
             Marshal.StructureToPtr(entry, array + i * size, false);
@@ -12746,6 +12792,7 @@ internal sealed class DomBindings : IDisposable
     {
         if (scriptOperationDepth > 0) scriptOperationDepth--;
         if (scriptOperationDepth == 0) DrainScriptCandidates();
+        if (scriptOperationDepth == 0) DrainStylesheetCandidates();
     }
 
     /// <summary>The candidate collector: a synchronous Mutated
@@ -12825,6 +12872,102 @@ internal sealed class DomBindings : IDisposable
             // moved on since the mutation that queued it.
             if (document.GetById(nodeId) is { } node && IsScriptElement(node))
                 PrepareScript(node);
+        }
+    }
+
+    // ---- Post-pass dynamic stylesheets: the candidate collector --
+    //
+    // The bindings' half of the dynamic-stylesheet path. The
+    // navigation pass collects stylesheets only while it runs, so
+    // a <link> or <style> inserted at page time was never fetched
+    // or applied at all (the player trace: kevlar's player-css
+    // link, inserted seconds after the pass, gated the player on
+    // a load event no collection would ever settle). Candidates
+    // ride the script coordinator's machinery -- the journal's
+    // synchronous event collects at fire time, the drain at the
+    // post-operation boundary forwards -- but the bindings
+    // validate nothing and own nothing here: the host reconciles
+    // each candidate against the document's current state and
+    // owns the fetch, the cascade position and the settle (see
+    // IPageNetworkBridge.ReconcileStylesheetElement). Forwarding
+    // an id whose node has since been released is deliberate:
+    // the host retracts by id.
+    private static bool IsStylesheetLinkElement(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element
+        && string.Equals(node.Name, "link", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsStyleElement(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element
+        && string.Equals(node.Name, "style", StringComparison.OrdinalIgnoreCase);
+
+    private void OnDocumentMutatedForStylesheets(BrowserMutation mutation)
+    {
+        if (disposed) return;
+        switch (mutation.Kind)
+        {
+            case "create":
+                if (document.GetById(mutation.NodeId) is { } created) EnqueueStylesheetCandidate(created);
+                break;
+            case "move":
+                if (document.GetById(mutation.NodeId) is not { } moved) break;
+                EnqueueStylesheetCandidate(moved);
+                if (moved.Kind == BrowserNodeKind.Element)
+                    foreach (var descendant in document.Descendants(moved))
+                        EnqueueStylesheetCandidate(descendant);
+                // A node landing inside a <style> element is that
+                // element's content trigger (its text is the sheet).
+                if (mutation.NewParentId is { } moveParentId && document.GetById(moveParentId) is { } moveParent && IsStyleElement(moveParent))
+                    EnqueueStylesheetCandidate(moveParent);
+                break;
+            case "detach":
+                if (document.GetById(mutation.NodeId) is { } detached)
+                {
+                    EnqueueStylesheetCandidate(detached);
+                    if (detached.Kind == BrowserNodeKind.Element)
+                        foreach (var descendant in document.Descendants(detached))
+                            EnqueueStylesheetCandidate(descendant);
+                }
+                // A node leaving a <style> element changes its text.
+                if (mutation.OldParentId is { } detachParentId && document.GetById(detachParentId) is { } detachParent && IsStyleElement(detachParent))
+                    EnqueueStylesheetCandidate(detachParent);
+                break;
+            case "text":
+                if (document.GetById(mutation.NodeId)?.Parent is { } textParent && IsStyleElement(textParent))
+                    EnqueueStylesheetCandidate(textParent);
+                break;
+            case "attribute":
+                // href/rel are the link's load-bearing attributes:
+                // an href change opens a new load cycle, a rel
+                // change can open one or retract an applied sheet.
+                if (document.GetById(mutation.NodeId) is { } attributed && IsStylesheetLinkElement(attributed)
+                    && (string.Equals(mutation.Attribute, "href", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(mutation.Attribute, "rel", StringComparison.OrdinalIgnoreCase)))
+                    EnqueueStylesheetCandidate(attributed);
+                break;
+            case "release":
+                EnqueueStylesheetCandidateId(mutation.NodeId);
+                break;
+        }
+    }
+
+    private void EnqueueStylesheetCandidate(BrowserDocument.Node node)
+    {
+        if (IsStylesheetLinkElement(node) || IsStyleElement(node)) EnqueueStylesheetCandidateId(node.Id);
+    }
+
+    private void EnqueueStylesheetCandidateId(string nodeId)
+    {
+        if (stylesheetCandidateSet.Add(nodeId)) stylesheetCandidates.Enqueue(nodeId);
+    }
+
+    private void DrainStylesheetCandidates()
+    {
+        if (disposed) return;
+        while (stylesheetCandidates.Count > 0)
+        {
+            var nodeId = stylesheetCandidates.Dequeue();
+            stylesheetCandidateSet.Remove(nodeId);
+            network?.ReconcileStylesheetElement(nodeId);
         }
     }
 
@@ -13316,6 +13459,18 @@ internal sealed class DomBindings : IDisposable
             if (!linkLoadsDelivered.Add(node.Id + "\n" + href)) return;
             DispatchScriptEvent(node, success ? "load" : "error");
         });
+    }
+
+    /// <summary>Opens a new load cycle for (element, href): the
+    /// host's dynamic-stylesheet path calls this when it starts
+    /// a fetch, clearing the pair's delivered record so the new
+    /// cycle's settle fires its own event (an href round trip,
+    /// a rel toggle or a remove/reinsert is a new load in a
+    /// browser). Recollection settles, which open no cycle, keep
+    /// deduping against whatever the last delivery recorded.</summary>
+    internal void ResetLinkLoad(BrowserDocument.Node node, string href)
+    {
+        linkLoadsDelivered.Remove(node.Id + "\n" + href);
     }
 
     // ---- DS3: dynamic module scripts ------------------------
@@ -18658,6 +18813,7 @@ internal sealed class DomBindings : IDisposable
         document.Mutated -= OnDocumentMutated;
         document.Mutated -= OnDocumentMutatedForCustomElements;
         document.Mutated -= OnDocumentMutatedForScripts;
+        document.Mutated -= OnDocumentMutatedForStylesheets;
         foreach (var definition in customElementRegistry.Values)
             if (definition.Ctor != IntPtr.Zero) JSValueUnprotect(context, definition.Ctor);
         customElementRegistry.Clear();

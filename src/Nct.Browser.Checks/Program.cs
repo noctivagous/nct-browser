@@ -11658,6 +11658,208 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Rich-grid / player diagnosis fix checks passed");
 }
 else Console.WriteLine("154: skipped (no Lexbor/JSC)");
+// ==== 155: post-pass dynamic stylesheets ====
+// The recorded follow-on to 154C: the pass's collections settle
+// the links they fetch, but a link or <style> inserted AFTER the
+// pass was never collected at all -- no fetch, no cascade entry,
+// no event (kevlar's player-css link, inserted seconds after the
+// pass, gates the player bootstrap's Promise.all). The dynamic
+// path: the bindings forward mutation candidates at the
+// post-operation boundary; the host reconciles each element
+// against the document's current state, fetches through the
+// checked transport, applies at document position, retracts on
+// removal, and settles through the engine. Lifecycle semantics
+// are Chrome-measured (CfT 158): removal mid-flight lands the
+// completion inert; an href change opens a new cycle at once
+// (the old sheet stays during the flight; success replaces,
+// failure retracts); a rel toggle off retracts an idle sheet
+// and back on refetches and refires; a dynamic sheet inserted
+// before window load delays it.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher155 = new DS155Fetcher();
+    using var view155 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher155), fetcher155, networkGrant);
+    string S155(string expr) => view155.Evaluate(expr)?.ToString() ?? "";
+    bool B155(string expr) => S155(expr) == "yes";
+    async Task<bool> Wait155(string expr, int timeoutMs = 15000)
+    {
+        var sw155 = System.Diagnostics.Stopwatch.StartNew();
+        while (sw155.ElapsedMilliseconds < timeoutMs)
+        {
+            view155.PumpScriptTasks();
+            if (B155(expr)) return true;
+            await Task.Delay(15);
+        }
+        return B155(expr);
+    }
+    async Task PumpFor155(int ms)
+    {
+        var sw155 = System.Diagnostics.Stopwatch.StartNew();
+        while (sw155.ElapsedMilliseconds < ms) { view155.PumpScriptTasks(); await Task.Delay(15); }
+    }
+    int Count155(string path)
+    {
+        lock (fetcher155.Requests)
+        {
+            var n = 0;
+            foreach (var r in fetcher155.Requests) if (r == path) n++;
+            return n;
+        }
+    }
+    async Task Load155(string url)
+    {
+        await view155.NavigateAsync(new Uri(url));
+        await view155.RunScriptsAsync();
+    }
+    string Margin155() { view155.Relayout(1024); return S155("getComputedStyle(document.getElementById('t')).marginTop"); }
+
+    // -- Post-pass link insertion: fetch, load, application.
+    await Load155("https://example.com/ds155/main");
+    view155.Evaluate("window.__base = getComputedStyle(document.getElementById('t')).marginTop;");
+    view155.Evaluate("window.__l1 = window.__mk('/ds155/a.css'); document.head.appendChild(window.__l1);");
+    Check(await Wait155("window.__s.loads.join(',') === '/ds155/a.css' ? 'yes' : 'no'"),
+        "155: a post-pass stylesheet link fires load (the player-css shape, after the pass)");
+    Check(Margin155() == "11px",
+        "155: the post-pass sheet is applied to the cascade (margin-top 11px)");
+    Check(Count155("/ds155/a.css") == 1,
+        "155: the post-pass sheet was fetched exactly once");
+
+    // -- Cascade position is the element's document position.
+    await Load155("https://example.com/ds155/pos");
+    Check(Margin155() == "22px",
+        "155: position page baseline: the second static sheet wins (22px)");
+    view155.Evaluate("var lg = window.__mk('/ds155/green.css'); document.head.insertBefore(lg, document.getElementById('s2'));");
+    Check(await Wait155("window.__s.loads.indexOf('/ds155/green.css') >= 0 ? 'yes' : 'no'"),
+        "155: a link inserted before a static sheet loads");
+    Check(Margin155() == "22px",
+        "155: a dynamic sheet inserted BEFORE a static sheet loses to it (document position, not arrival)");
+    view155.Evaluate("var lo = window.__mk('/ds155/orange.css'); document.head.appendChild(lo);");
+    Check(await Wait155("window.__s.loads.indexOf('/ds155/orange.css') >= 0 ? 'yes' : 'no'"),
+        "155: a link appended after the static sheets loads");
+    Check(Margin155() == "44px",
+        "155: a dynamic sheet after the static sheets wins (44px)");
+
+    // -- Inserted and removed before the fetch lands: Chrome
+    // starts the fetch at insertion but the completion is inert
+    // (no load, no application).
+    await Load155("https://example.com/ds155/main");
+    view155.Evaluate("window.__base = getComputedStyle(document.getElementById('t')).marginTop;");
+    view155.Evaluate("var l3 = window.__mk('/ds155/slowred.css'); document.head.appendChild(l3); l3.remove();");
+    await PumpFor155(1100);
+    Check(B155("window.__s.loads.length === 0 && window.__s.errors.length === 0 ? 'yes' : 'no'"),
+        "155: a link removed before its fetch lands fires neither load nor error");
+    Check(Margin155() == S155("window.__base"),
+        "155: a link removed before its fetch lands applies nothing");
+    Check(Count155("/ds155/slowred.css") == 1,
+        "155: the fetch still started at insertion (Chrome starts it too; the completion is what lands inert)");
+
+    // -- Disconnected insertion: nothing until connected.
+    view155.Evaluate("window.__holder = document.createElement('div'); window.__l4 = window.__mk('/ds155/d.css'); window.__holder.appendChild(window.__l4);");
+    await PumpFor155(400);
+    Check(Count155("/ds155/d.css") == 0 && B155("window.__s.loads.length === 0 ? 'yes' : 'no'"),
+        "155: a link in a detached subtree is not fetched");
+    view155.Evaluate("document.body.appendChild(window.__holder);");
+    Check(await Wait155("window.__s.loads.join(',') === '/ds155/d.css' ? 'yes' : 'no'"),
+        "155: connecting the subtree starts the fetch and fires load");
+    Check(Margin155() == "14px",
+        "155: the connected link's sheet applies (14px)");
+
+    // -- href change: new cycle at once; the old sheet stays
+    // during the flight; success replaces; failure retracts.
+    await Load155("https://example.com/ds155/main");
+    view155.Evaluate("window.__base = getComputedStyle(document.getElementById('t')).marginTop;");
+    view155.Evaluate("window.__l5 = window.__mk('/ds155/h1.css'); document.head.appendChild(window.__l5);");
+    Check(await Wait155("window.__s.loads.join(',') === '/ds155/h1.css' ? 'yes' : 'no'") && Margin155() == "15px",
+        "155: the first href cycle loads and applies (15px)");
+    view155.Evaluate("window.__l5.href = '/ds155/h2.css';");
+    await PumpFor155(120);
+    Check(Margin155() == "15px",
+        "155: during the new href's flight the OLD sheet stays applied");
+    Check(await Wait155("window.__s.loads.join(',') === '/ds155/h1.css,/ds155/h2.css' ? 'yes' : 'no'") && Margin155() == "16px",
+        "155: the href change fires a second load and the new sheet replaces the old (16px)");
+    view155.Evaluate("window.__l5.href = 'http://127.0.0.1:1/dead.css';");
+    Check(await Wait155("window.__s.errors.join(',') === 'http://127.0.0.1:1/dead.css' ? 'yes' : 'no'"),
+        "155: an href change to a failing URL fires error");
+    Check(Margin155() == S155("window.__base"),
+        "155: a failed href cycle retracts the old sheet (the element is left with none)");
+
+    // -- Removal: after application retracts; before completion
+    // lands inert (covered above for the same-task case; here
+    // the removal is a separate operation mid-flight).
+    await Load155("https://example.com/ds155/main");
+    view155.Evaluate("window.__base = getComputedStyle(document.getElementById('t')).marginTop;");
+    view155.Evaluate("window.__l6 = window.__mk('/ds155/r.css'); document.head.appendChild(window.__l6);");
+    Check(await Wait155("window.__s.loads.join(',') === '/ds155/r.css' ? 'yes' : 'no'") && Margin155() == "17px",
+        "155: the removal-case sheet loads and applies (17px)");
+    view155.Evaluate("window.__l6.remove();");
+    await PumpFor155(60);
+    Check(Margin155() == S155("window.__base"),
+        "155: removing an applied link retracts its sheet from the cascade");
+    view155.Evaluate("var l6b = window.__mk('/ds155/rslow.css'); document.head.appendChild(l6b); l6b.remove();");
+    await PumpFor155(1000);
+    Check(B155("window.__s.loads.length === 1 && window.__s.errors.length === 0 ? 'yes' : 'no'"),
+        "155: a link removed mid-flight (separate operation) never fires load");
+
+    // -- The player-shaped gate: a load handler inserts a script
+    // and a stylesheet link together and Promise.all()s them.
+    await Load155("https://example.com/ds155/player");
+    Check(await Wait155("window.__player === 'ready' ? 'yes' : 'no'"),
+        "155: the player-shaped Promise.all(script load, link load) resolves READY");
+    Check(Margin155() == "23px" && B155("window.__playerJs === true ? 'yes' : 'no'"),
+        "155: the player sheet applied (23px) and the player script executed");
+
+    // -- A dynamic <style>: its sheet joins the cascade at the
+    // insertion drain; a text change replaces it; removal
+    // retracts it. (Chrome applies a dynamic <style>
+    // synchronously enough that a same-task computed read sees
+    // it; here the cascade inputs update at the drain and the
+    // computed reflection follows the product's standing
+    // layout-snapshot model, as for every style mutation.)
+    await Load155("https://example.com/ds155/main");
+    view155.Evaluate("window.__base = getComputedStyle(document.getElementById('t')).marginTop;");
+    view155.Evaluate("window.__st = document.createElement('style'); window.__st.textContent = '#t{margin-top:31px}'; document.head.appendChild(window.__st);");
+    Check(Margin155() == "31px",
+        "155: a dynamic <style> element's sheet joins the cascade (31px)");
+    view155.Evaluate("window.__st.textContent = '#t{margin-top:32px}';");
+    Check(Margin155() == "32px",
+        "155: a <style> text change re-applies (32px)");
+    view155.Evaluate("window.__st.remove();");
+    Check(Margin155() == S155("window.__base"),
+        "155: removing a dynamic <style> retracts its sheet");
+
+    // -- Load delay: a sheet inserted by a DOMContentLoaded
+    // handler holds window load until it lands; an insertion
+    // after load restarts nothing.
+    await Load155("https://example.com/ds155/delay");
+    Check(B155("window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "155: the delay page's window load fires exactly once");
+    Check(B155("window.__stamps.sheet > 0 && window.__stamps.winload >= window.__stamps.sheet ? 'yes' : 'no'"),
+        "155: window load WAITED for the DOMContentLoaded-inserted sheet (its stamp precedes load's)");
+    view155.Evaluate("var l9 = window.__mk('/ds155/a.css'); document.head.appendChild(l9);");
+    Check(await Wait155("window.__s.loads.indexOf('/ds155/a.css') >= 0 ? 'yes' : 'no'"),
+        "155: a post-load insertion still loads");
+    await PumpFor155(300);
+    Check(B155("window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "155: a post-load insertion does not re-fire window load");
+
+    // -- rel toggle: off retracts an idle sheet; back on
+    // refetches and fires load again (a new cycle).
+    await Load155("https://example.com/ds155/main");
+    view155.Evaluate("window.__base = getComputedStyle(document.getElementById('t')).marginTop;");
+    view155.Evaluate("window.__l7 = window.__mk('/ds155/t.css'); document.head.appendChild(window.__l7);");
+    Check(await Wait155("window.__s.loads.join(',') === '/ds155/t.css' ? 'yes' : 'no'") && Margin155() == "19px",
+        "155: the rel-case sheet loads and applies (19px)");
+    view155.Evaluate("window.__l7.rel = 'alternate';");
+    await PumpFor155(60);
+    Check(Margin155() == S155("window.__base"),
+        "155: rel leaving 'stylesheet' retracts an applied, idle sheet");
+    view155.Evaluate("window.__l7.rel = 'stylesheet';");
+    Check(await Wait155("window.__s.loads.length === 2 ? 'yes' : 'no'") && Margin155() == "19px" && Count155("/ds155/t.css") == 2,
+        "155: rel returning to 'stylesheet' refetches, re-applies and fires load again");
+    Console.WriteLine("Post-pass dynamic stylesheet checks passed");
+}
+else Console.WriteLine("155: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -14201,6 +14403,132 @@ insm('/ds150/tla-timer.js', 'timer', window.__tlaTimer);
                 new KeyValuePair<string, string>("Access-Control-Allow-Credentials", "true")),
             _ => new FetchedPage(scriptRequest.Uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
         });
+    }
+}
+
+
+/// <summary>Serves the section-155 fixture: four pages and a
+/// stylesheet/script table with deterministic delays. Every
+/// checked (subresource) request is recorded in Requests --
+/// stylesheet fetches, the collection's and the dynamic path's
+/// alike, travel FetchCheckedAsync, as do dynamic classic
+/// scripts in no-CORS mode.</summary>
+sealed class DS155Fetcher : PageFetcher
+{
+    public readonly List<string> Requests = new();
+
+    private const string MainHtml = """
+        <!DOCTYPE html><html><head><title>155</title></head><body>
+        <div id="t">x</div>
+        <script>
+        window.__s = { loads: [], errors: [] };
+        window.__mk = function(href) {
+          var l = document.createElement('link');
+          l.rel = 'stylesheet'; l.href = href;
+          l.addEventListener('load', function(){ window.__s.loads.push(l.getAttribute('href')); });
+          l.addEventListener('error', function(){ window.__s.errors.push(l.getAttribute('href')); });
+          return l;
+        };
+        </script>
+        </body></html>
+        """;
+
+    private const string PosHtml = """
+        <!DOCTYPE html><html><head><title>155pos</title>
+        <style id="s1">#t{margin-top:11px}</style>
+        <style id="s2">#t{margin-top:22px}</style>
+        </head><body>
+        <div id="t">x</div>
+        <script>
+        window.__s = { loads: [], errors: [] };
+        window.__mk = function(href) {
+          var l = document.createElement('link');
+          l.rel = 'stylesheet'; l.href = href;
+          l.addEventListener('load', function(){ window.__s.loads.push(l.getAttribute('href')); });
+          l.addEventListener('error', function(){ window.__s.errors.push(l.getAttribute('href')); });
+          return l;
+        };
+        </script>
+        </body></html>
+        """;
+
+    private const string PlayerHtml = """
+        <!DOCTYPE html><html><head><title>155player</title></head><body>
+        <div id="t">x</div>
+        <script>
+        window.__player = 'pending'; window.__playerJs = false;
+        window.addEventListener('load', function() {
+          var s = document.createElement('script'); s.src = '/ds155/player.js';
+          var l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/ds155/player.css';
+          var ps = new Promise(function(res, rej){ s.addEventListener('load', res); s.addEventListener('error', rej); });
+          var pl = new Promise(function(res, rej){ l.addEventListener('load', res); l.addEventListener('error', rej); });
+          document.head.appendChild(l); document.head.appendChild(s);
+          Promise.all([ps, pl]).then(function(){ window.__player = 'ready'; }, function(){ window.__player = 'failed'; });
+        });
+        </script>
+        </body></html>
+        """;
+
+    private const string DelayHtml = """
+        <!DOCTYPE html><html><head><title>155delay</title></head><body>
+        <div id="t">x</div>
+        <script>
+        window.__s = { loads: [], errors: [] };
+        window.__mk = function(href) {
+          var l = document.createElement('link');
+          l.rel = 'stylesheet'; l.href = href;
+          l.addEventListener('load', function(){ window.__s.loads.push(l.getAttribute('href')); });
+          l.addEventListener('error', function(){ window.__s.errors.push(l.getAttribute('href')); });
+          return l;
+        };
+        window.__stamps = {}; window.__counts = { winload: 0 };
+        document.addEventListener('DOMContentLoaded', function(){
+          var l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/ds155/delay.css';
+          l.addEventListener('load', function(){ window.__stamps.sheet = Date.now(); });
+          document.head.appendChild(l);
+        });
+        window.addEventListener('load', function(){ window.__counts.winload++; window.__stamps.winload = Date.now(); });
+        </script>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var html = uri.AbsolutePath switch
+        {
+            "/ds155/main" => MainHtml,
+            "/ds155/pos" => PosHtml,
+            "/ds155/player" => PlayerHtml,
+            "/ds155/delay" => DelayHtml,
+            _ => null,
+        };
+        return Task.FromResult(html is null
+            ? new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""))
+            : new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html)));
+    }
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (Requests) Requests.Add(uri.AbsolutePath);
+        FetchedPage Css(int status, string body) => new(uri, status, "text/css", "utf-8", Encoding.UTF8.GetBytes(body));
+        switch (uri.AbsolutePath)
+        {
+            case "/ds155/a.css": return Css(200, "#t{margin-top:11px}");
+            case "/ds155/d.css": return Css(200, "#t{margin-top:14px}");
+            case "/ds155/h1.css": return Css(200, "#t{margin-top:15px}");
+            case "/ds155/h2.css": await Task.Delay(350, cancellationToken); return Css(200, "#t{margin-top:16px}");
+            case "/ds155/r.css": return Css(200, "#t{margin-top:17px}");
+            case "/ds155/t.css": return Css(200, "#t{margin-top:19px}");
+            case "/ds155/green.css": return Css(200, "#t{margin-top:33px}");
+            case "/ds155/orange.css": return Css(200, "#t{margin-top:44px}");
+            case "/ds155/player.css": return Css(200, "#t{margin-top:23px}");
+            case "/ds155/slowred.css": await Task.Delay(600, cancellationToken); return Css(200, "#t{margin-top:12px}");
+            case "/ds155/rslow.css": await Task.Delay(600, cancellationToken); return Css(200, "#t{margin-top:18px}");
+            case "/ds155/delay.css": await Task.Delay(600, cancellationToken); return Css(200, "#t{margin-top:13px}");
+            case "/ds155/player.js": return new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("window.__playerJs = true;"));
+            default: return Css(404, "");
+        }
     }
 }
 

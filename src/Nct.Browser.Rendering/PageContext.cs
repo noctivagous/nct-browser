@@ -140,6 +140,50 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     // ---- Collected resources (this navigation's own) ----
 
     internal List<CssStylesheet> AuthorSheets { get; } = [];
+    /// <summary>The element node id that produced each
+    /// AuthorSheets entry (parallel list, same order): the
+    /// dynamic-stylesheet path addresses sheets by their element
+    /// -- replace at the element's existing slot on an href or
+    /// text change, retract on removal -- and computes a new
+    /// sheet's cascade position from the elements' document
+    /// order. Maintained by every collection and by the dynamic
+    /// path's applies and retractions.</summary>
+    internal List<string> AuthorSheetOrigins { get; } = [];
+    /// <summary>The source text of each AuthorSheets entry
+    /// (parallel list): @keyframes live in the sheet texts (the
+    /// engine parser skips them), so the animation state's
+    /// keyframes are recomputed from these whenever the sheet
+    /// set changes.</summary>
+    internal List<string> AuthorSheetTexts { get; } = [];
+
+    /// <summary>One stylesheet element's dynamic-path state:
+    /// the href a fetch is in flight for (links only) and the
+    /// key -- href for a link, text for a &lt;style&gt; -- whose
+    /// sheet the cascade currently holds for the element.
+    /// Collections sync AppliedKey for every sheet they apply;
+    /// the dynamic path keeps it from there.</summary>
+    internal sealed class DynamicSheetState
+    {
+        public string? FetchingHref;
+        public string? AppliedKey;
+    }
+
+    internal Dictionary<string, DynamicSheetState> DynamicSheets { get; } = new(StringComparer.Ordinal);
+
+    private int pendingDynamicStylesheets;
+
+    /// <summary>Dynamic stylesheet fetches currently in flight
+    /// for this page: like a dynamic script's obligation (DS4),
+    /// a stylesheet a page inserted before the window load event
+    /// delays that event in a browser (Chrome-measured: a link
+    /// inserted at DOMContentLoaded held load until the sheet
+    /// landed), so the navigation pass consults this counter at
+    /// the same single lifecycle firing point.</summary>
+    public int PendingDynamicStylesheets => System.Threading.Volatile.Read(ref pendingDynamicStylesheets);
+
+    internal void NoteDynamicStylesheetStarted() => System.Threading.Interlocked.Increment(ref pendingDynamicStylesheets);
+
+    internal void NoteDynamicStylesheetSettled() => System.Threading.Interlocked.Decrement(ref pendingDynamicStylesheets);
     /// <summary>@font-face rules already fetched for this context
     /// (identity: family + sources + weight range + style), so the
     /// post-script style re-collection does not refetch them.</summary>
@@ -360,6 +404,14 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
         {
             var cur = (OwnerLifecycleState)ownerState;
             if (cur is not (OwnerLifecycleState.Uncreated or OwnerLifecycleState.PendingTransfer or OwnerLifecycleState.Retired)) return false;
+            // PendingTransfer with a live owner is the claim
+            // window, not an empty slot: creating here would
+            // replace the owner's signal hook and this reference
+            // with a second owner that can never claim, and the
+            // claimed owner would sleep unsignalled while work
+            // queued behind it. The no-owner settle replay is
+            // the case above with ExecutionOwner still null.
+            if (cur == OwnerLifecycleState.PendingTransfer && ExecutionOwner is not null) return false;
             if (cur == OwnerLifecycleState.Retired) ownerSettleRequested = false;
             ownerState = (int)OwnerLifecycleState.Creating;
             return true;

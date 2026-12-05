@@ -373,6 +373,26 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         }
     }
 
+    /// <summary>Opens a new load cycle for a stylesheet link
+    /// (the host's dynamic-stylesheet path calls this when it
+    /// starts a fetch): the bindings' delivered record for the
+    /// (element, href) pair is cleared, so the new cycle's
+    /// settle can fire even when an earlier cycle for the same
+    /// href already delivered -- an href round trip or a
+    /// remove/reinsert is a new load in a browser, with its own
+    /// event. A recollection re-settling a pair whose cycle it
+    /// did not open still dedups as before.</summary>
+    public void ResetLinkLoad(BrowserDocument.Node node, string href)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        ArgumentNullException.ThrowIfNull(href);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.ResetLinkLoad(node, href);
+        }
+    }
+
     /// <summary>Advances the document's script-visible ready state
     /// (A3.1): the view sets "interactive" at its DOMContentLoaded
     /// step and "complete" at its load step, in dispatch order, so
