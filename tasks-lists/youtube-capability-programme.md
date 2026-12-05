@@ -5956,3 +5956,167 @@ UA, NCT_CE_TRACE on, 30s settle-style pump).
    unbuilt (D8b tolerates via onload); SRI remains
    explicitly unsupported. Both stay build-only-on-
    measurement.
+
+
+---
+
+## Base-boot diagnosis tranche (2026-12-05, worktree nct-yt1 at 837c17c; async fix + section 148 UNCOMMITTED, for the parent to land)
+
+Question (advisor's order): on the base build the pass evaluates all
+40 navigation scripts cleanly and the loader then inserts nothing —
+what does the WIZ boot chain wait on?
+
+### Item 1 — initial script completion events: a real platform gap, consumption by the gate NOT established
+
+The navigation pass fires NO per-script load events. Source:
+BrowserPageView.ExecuteSource evaluates each collected parser
+source and marks it executed; fetch failures only add diagnostics.
+Fixture-confirmed (bb-fixture): a parser script's own
+document-capture load listener recorded nothing for an external
+parser script, while its DOMContentLoaded (readyState=interactive)
+and window load (readyState=complete) listeners fired. Chrome
+fires load for parser-inserted classic scripts. Whether the base
+bootstrap's gate consumes any initial-script completion signal is
+NOT established — the static chain analysis below found no such
+consumption on the boot path (RMb consumes load events only for
+late chunks, to stopPropagation them). Recorded as a platform gap
+independent of this diagnosis; fixing it speculatively was NOT
+done (advisor: no lifecycle/completion changes without the
+mechanism).
+
+### Item 3 (taken early) — the WIZ gate, from the captured bundle
+
+Static analysis of the captured base bundle (yt4-bundles/base.js,
+1,064,150 bytes) plus settled-page measurements on the live base
+build (baseboot-probe, 2026-12-05 ~03:35 CST):
+
+- Tail async IIFE: `l(await M(tFa)); GJ6(); mtw();` — tFa is a
+  deferred (`mag.promise`); `mag.resolve()` is called from the
+  module manager's initialization callback.
+- GJ6 registers RMb (capture-phase document load listener for
+  m=late script elements) and an app-module callback, then calls
+  `jA().loadMultiple(["late","app"])` — directly when `lVX()`
+  returns undefined, else in that promise's finally.
+- lVX loads unavailable requiredByLateChunk polyfills by dynamic
+  insertion. Measured on the settled NCT base page:
+  custom-elements-es5-adapter NOT available but also NOT findable
+  in document.scripts (KT6 returns null -> skipped, not loaded);
+  webcomponents available (ShadyDOM.Wrapper is a function,
+  inUse/noPatch) -> skipped. Consequence: IF GJ6 ran, lVX returned
+  undefined and loadMultiple was called synchronously. The stall
+  is therefore in {tFa never resolves} or {inside the manager's
+  load path before any script-element creation} — NOT in lVX.
+- The initialization callback chain: `_ModuleManager_initialize`
+  is called at the bundle tail with an EMPTY initial-module list
+  ([], vs kevlar's ~100 ids). Two manager implementations exist
+  in the bundle: NQ (graph manager; empty list fires
+  initialModulesLoaded_ immediately) and v_1 (facade installed by
+  the boot IIFE via VA_); v_1.setAllModuleInfoString fires
+  initialization only if its currentlyLoadingModule_ is still the
+  "{base}" module info at that moment. The initialization callback
+  itself runs IW1() (creates the script loader, JSC$13279_loader_)
+  BEFORE mag.resolve(); IW1 can throw (e.g. Error("Rd") when
+  _F_cssRowKey is set but window._F_installCss is not a function —
+  _F_installCss is installed only when the web_enable_lazy_css
+  experiment flag is on), and a throw there skips mag.resolve().
+- The load path below loadMultiple (v_1): jbb enqueue -> LOu
+  dequeue -> a2b -> dv6 -> sJ_ -> NV1.load -> Exh (creates the
+  script element) -> S9b (insert + wire). dv6 defers silently if
+  pendingModuleGraphUpdate_ is set.
+- window._ is absent as a window property on the settled page
+  (the bundle's `_` is a lexical global) — an early trace design
+  that assumed window._ was discarded for that reason.
+
+Surviving suspects, in order: S1 IW1 throws inside the
+initialization callback (mag.resolve skipped); S2 v_1's "{base}"
+check fails (currentlyLoadingModule_ changed between manager
+installation and the initialize call — e.g. by a queued gpX
+registration invoking beforeLoadModuleCode); S3 loadMultiple is
+reached but the queue/loader stalls before Exh. S4 (lVX gate) is
+eliminated by measurement.
+
+### Item 2 — lifecycle ordering / traced comparison: NOT completed (capture-blocked)
+
+The discriminating instrument is built and validated, but the
+base build stopped being served: after the 03:35 CST baseboot
+run, ~200 consecutive documents over ~2.5 hours were kevlar
+(plain fetcher, recording fetcher, two capture loops). A slow
+capture loop (60s rounds) was left running on the rig
+(C:\dev\bb-capture\capture-loop2.ps1, log loop2.log); a
+background-exec completion notice claiming a round-6 base
+capture was NOT corroborated by files on disk
+(C:\dev\baseboot-capture\current is empty) and is treated as no
+capture.
+
+Validated and ready (bb-replay, C:\dev\bb-replay): a stub-fetcher
+replay of a captured document + resources through the real pass.
+Kevlar replay (paired capture, C:\dev\baseboot-capture\kevlar)
+boots identically to the live page: ytd-app defined, 40 scripts,
+readyState complete, 0 pass diagnostics. When a base capture
+lands, the protocol is: patch the captured base bundle at the
+chain points (initialization-callback entry, IW1 in/out,
+mag.resolve, v_1.setAllModuleInfoString with the
+currently-loading id, GJ6 entry, loadMultiple entry, NV1.load,
+Exh) with self-contained window.__bbt pushes; replay in NCT and
+in Chrome (CDP Fetch interception, bb-chrome pattern); the first
+divergent transition discriminates S1/S2/S3. Note the observability
+constraint found this tranche: listeners registered from a
+pre-pass view.Evaluate hook do NOT receive the pass's own event
+dispatches (different bindings registry) — traces must ride a
+parser script or patched bundle bytes, never a hook.
+
+### Verification item 1 — currentScript microtask boundary: NO DIVERGENCE
+
+The advisor's fixture (inserted inline script records
+document.currentScript in its body, then in Promise.resolve().then
+and queueMicrotask callbacks), measured in NCT (bb-verify) and in
+Chrome for Testing 158 via CDP (bb-chrome):
+NCT ["body:target","body-end","after-insert","promise:outer",
+"micro:outer"] — byte-identical to Chrome. The microtasks queued
+by the nested script observe the OUTER script as currentScript:
+the checkpoint falls between the nested pop and the outer pop.
+The null hypothesis (our native evaluation drains Promise jobs
+before the coordinator pops) is refuted by Chrome measurement.
+Pinned as checks in section 148.
+
+### Verification item 2 — async setter matrix: THREE divergences, all ours, FIXED
+
+Chrome's model (measured, bb-chrome, 12 cells): the async getter
+is force-async OR content-attribute presence; the setter clears
+force-async AND reflects into the content attribute; any async
+attribute change through any path (setAttribute/removeAttribute,
+no setter involved) also clears force-async. NCT divergences:
+createdSetTrue (setter did not reflect to the attribute),
+parserAttrSetFalse (parser-created script with async attribute,
+setter false: NCT kept prop/attr true), createdAttrThenRemovedNoSetter
+(attribute removal without the setter left force-async set, so the
+getter stayed true). Fix (DomBindings.cs, uncommitted):
+SetScriptAsync clears ForceAsync then sets/removes the attribute;
+the script mutation trigger clears ForceAsync on any async
+attribute change; PrepareScript's scheduling stamp uses the
+combined getter expression (ForceAsync || hasAttribute). Section
+148 (Checks, uncommitted): 14 checks — 2 currentScript + 12
+matrix cells, each cell Chrome-measured.
+
+### Gates (async fix + section 148, explicit worktree paths, build/run separate)
+
+- Checks defaults: 2239 ok / 0 failed (baseline 2225 + 14).
+- Checks three-opt-out: 2237 / 0 (baseline 2223 + 14).
+- Checks FRAG_INDEX=0: 2239 / 0.
+- ParityChecks: build + run exit 0 (an exit=1 in the batch script
+  was the script's own cmd quoting; direct run exits 0).
+- JSC in the Checks output verified EB2ABB0F...DB52.
+- Kevlar regression via the baseboot harness was NOT re-run after
+  the fix (the fix touches only script async semantics; DS2's
+  kevlar numbers — 79 upgrades / 0 failed, 87 connectedCallback
+  delivers / 0 threw — stand as the pre-fix baseline; re-run owed
+  when the parent lands).
+
+### State left
+
+- DomBindings.cs + Checks/Program.cs modified, uncommitted, in
+  C:\dev\nct-yt1 at 837c17c. Nothing else touched; the user's
+  main checkout untouched.
+- The boot gate is narrowed to S1/S2/S3 with the instrument
+  built; the mechanism is NOT established, so no boot fix was
+  attempted. DS3 is the next programme step after this record.
