@@ -11454,6 +11454,212 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("153: skipped (no Lexbor/JSC)");
 
+// ---- 154. Rich-grid contents / player insertion diagnosis
+// fixes (YouTube parity programme, 2026-12-05). Three bounded
+// platform defects, each isolated against Chrome on the live
+// kevlar page before it was fixed:
+// (A) CSSStyleDeclaration's method surface read as "": the
+// style wrapper's dynamic getter answered EVERY name from the
+// declaration store, so setProperty / getPropertyValue /
+// removeProperty / getPropertyPriority / item were empty
+// strings and any caller invoking one threw -- kevlar's
+// renderer stamper calls el.style.setProperty while stamping
+// and aborted the stamp mid-construction. The method surface
+// (plus length / parentRule / indexed names) now resolves
+// before the named declaration lookup, host-backed through
+// realm-level shims; the computed-style wrapper's remaining
+// method names are stubbed the same way (it already shimmed
+// getPropertyValue alone).
+// (B) clientWidth / clientHeight / clientLeft / clientTop did
+// not exist (undefined): kevlar's rich grid gates its whole
+// reflow on hostElement.clientWidth -- refreshGridLayout
+// computes containerWidth from it and returns early when it
+// is falsy -- so the grid never populated shownItems and its
+// contents never stamped, though data, registry and the
+// section element itself were all proven good. The layout
+// engine's fragments now carry the padding box layout itself
+// computed, and the bridge answers the client geometry from
+// it (no scrollbar space is reserved inside element boxes by
+// this layout, so none is deducted).
+// (C) A stylesheet link's load/error never fired: the style
+// collection settled every fetch silently. Kevlar's player
+// bootstrap Promise.all()s the player script's load (which
+// fired) with the player-css link's load (which never did),
+// so the player never initialized. The collection now settles
+// each link through the engine and the bindings deliver the
+// non-bubbling event on the page scheduler, once per
+// (element, href). Scope: links the pass-era collections fetch
+// (parser-inserted and pass-script-inserted). A link inserted
+// after the pass is not yet collected at all -- no post-pass
+// stylesheet collection exists; that is the recorded
+// follow-on, not this fix.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // (A) The style method surface, at the shapes the diagnosis
+    // isolated (a fresh element with no style attribute is the
+    // stamper's case).
+    using var server154a = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok154"));
+    server154a.SetRoot("""
+        <html><head><title>154a</title></head><body>
+        <div id="a" style="top: 1px"></div>
+        <script>
+        window.__a = {};
+        var el = document.getElementById('a');
+        window.__a.types = [typeof el.style.setProperty, typeof el.style.getPropertyValue,
+          typeof el.style.getPropertyPriority, typeof el.style.removeProperty, typeof el.style.item].join(',');
+        el.style.setProperty('color', 'red');
+        window.__a.readback = el.style.getPropertyValue('color');
+        el.style.setProperty('margin-top', '3px', 'important');
+        window.__a.prio = el.style.getPropertyPriority('margin-top');
+        window.__a.prioValue = el.style.getPropertyValue('margin-top');
+        window.__a.len = el.style.length;
+        window.__a.items = el.style.item(0) + '|' + el.style.item(1) + '|' + el.style.item(2) + '|' + el.style.item(9);
+        window.__a.indexed = el.style[0] + '|' + el.style[1];
+        window.__a.namedRead = el.style.marginTop;
+        window.__a.parentRule = el.style.parentRule === null ? 'null' : typeof el.style.parentRule;
+        window.__a.removed = el.style.removeProperty('color');
+        window.__a.afterRemove = el.style.getPropertyValue('color') + ':' + el.style.length;
+        el.style.color = 'blue';
+        window.__a.namedWrite = el.style.getPropertyValue('color');
+        var fresh = document.createElement('div');
+        window.__a.freshType = typeof fresh.style.setProperty;
+        fresh.style.setProperty('width', '10px');
+        window.__a.freshRead = fresh.style.getPropertyValue('width') + ':' + fresh.style.cssText;
+        var cs = getComputedStyle(el);
+        window.__a.computedTypes = [typeof cs.setProperty, typeof cs.removeProperty,
+          typeof cs.getPropertyPriority, typeof cs.item, typeof cs.getPropertyValue].join(',');
+        window.__a.computedRead = cs.getPropertyValue('top');
+        </script></body></html>
+        """);
+    var fetcher154a = new PageFetcher();
+    using var view154a = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher154a), fetcher154a, networkGrant);
+    await view154a.NavigateAsync(new Uri($"http://127.0.0.1:{server154a.Port}/"));
+    await view154a.RunScriptsAsync();
+    string AS154(string key) => view154a.Evaluate($"window.__a.{key}") as string ?? "";
+    double AN154(string key) => view154a.Evaluate($"window.__a.{key}") is double v ? v : -1;
+    Check(AS154("types") == "function,function,function,function,function",
+        "154A: the CSSStyleDeclaration methods are functions, not empty strings (the stamper's crash)");
+    Check(AS154("readback") == "red",
+        "154A: setProperty stores and getPropertyValue reads back");
+    Check(AS154("prio") == "important" && AS154("prioValue") == "3px",
+        "154A: setProperty with priority records it; getPropertyValue returns the value without the flag");
+    Check(AN154("len") == 3 && AS154("items") == "top|color|margin-top|",
+        "154A: length counts the declarations and item(i) names them in order (out of range is empty)");
+    Check(AS154("indexed") == "top|color",
+        "154A: indexed access answers the declaration name, as in a browser");
+    Check(AS154("namedRead") == "3px",
+        "154A: camelCase named access still reads the declaration (the pre-existing dynamic path)");
+    Check(AS154("parentRule") == "null",
+        "154A: parentRule is null for an element style declaration");
+    Check(AS154("removed") == "red" && AS154("afterRemove") == ":2",
+        "154A: removeProperty returns the old value and the declaration is gone");
+    Check(AS154("namedWrite") == "blue",
+        "154A: a named write (style.color =) lands in the same store the methods read");
+    Check(AS154("freshType") == "function" && AS154("freshRead") == "10px:width: 10px",
+        "154A: a fresh element with no style attribute takes setProperty (the stamper's exact case)");
+    Check(AS154("computedTypes") == "function,function,function,function,function",
+        "154A: the computed-style declaration's method names are functions too (same defect class, sibling wrapper)");
+    Check(AS154("computedRead") == "1px",
+        "154A: computed getPropertyValue still answers through its bridge (the parsed top: 1px)");
+
+    // (B) Client geometry from the layout's own padding boxes.
+    using var server154b = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok154"));
+    server154b.SetRoot("""
+        <html><head><title>154b</title><style>
+        #a { width: 100px; height: 50px; padding: 10px; border: 5px solid black; }
+        #b { box-sizing: border-box; width: 130px; height: 80px; padding: 10px; border: 5px solid black; }
+        #c { width: 77px; height: 33px; }
+        #d { display: none; width: 44px; }
+        </style></head><body>
+        <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>
+        </body></html>
+        """);
+    var fetcher154b = new PageFetcher();
+    using var view154b = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher154b), fetcher154b, networkGrant);
+    await view154b.NavigateAsync(new Uri($"http://127.0.0.1:{server154b.Port}/"));
+    await view154b.RunScriptsAsync();
+    view154b.Relayout(1024);
+    double G154(string expr) => view154b.Evaluate(expr) is double v ? v : -999;
+    Check(G154("document.getElementById('a').offsetWidth") == 130 && G154("document.getElementById('a').offsetHeight") == 80,
+        "154B: offset size is the border box (control for the client assertions)");
+    Check(G154("document.getElementById('a').clientWidth") == 120 && G154("document.getElementById('a').clientHeight") == 70,
+        "154B: clientWidth/clientHeight are the padding box (border box minus border) - the grid's gate value");
+    Check(G154("document.getElementById('a').clientLeft") == 5 && G154("document.getElementById('a').clientTop") == 5,
+        "154B: clientLeft/clientTop are the border widths");
+    Check(G154("document.getElementById('b').clientWidth") == 120 && G154("document.getElementById('b').offsetWidth") == 130
+        && G154("document.getElementById('b').clientHeight") == 70 && G154("document.getElementById('b').clientLeft") == 5,
+        "154B: border-box sizing answers the same padding box");
+    Check(G154("document.getElementById('c').clientWidth") == 77 && G154("document.getElementById('c').clientHeight") == 33
+        && G154("document.getElementById('c').clientLeft") == 0,
+        "154B: a borderless element's client size equals its offset size");
+    Check(G154("document.getElementById('d').clientWidth") == 0,
+        "154B: a display:none element answers 0, as in a browser");
+    Check(view154b.Evaluate("typeof document.getElementById('c').clientWidth") as string == "number",
+        "154B: clientWidth is a number, never undefined (the exact gate kevlar reads)");
+
+    // (C) Link load/error settle, for the links the pass-era
+    // collections fetch: two links a pass script inserts (the
+    // post-script recollection settles those; a parser-inserted
+    // link settles through the same apply loop, with the same
+    // race a browser has -- a listener attached after the event
+    // is delivered misses it). The error case is a refused
+    // connection -- an unambiguous fetch failure in any engine.
+    using var server154c = new MiniHttpServer(path => path switch
+    {
+        "/ok.css" => (200, "Content-Type: text/css", ".c154 { margin-top: 17px; }"),
+        _ => (404, "Content-Type: text/plain", "nope"),
+    });
+    server154c.SetRoot("""
+        <html><head><title>154c</title>
+        <script>
+        window.__l = { okLoad: 0, okError: 0, badLoad: 0, badError: 0, fired: 0 };
+        </script></head><body>
+        <div class="c154" id="tgt154"></div>
+        <script>
+        var rp = document.createElement('link');
+        rp.rel = 'stylesheet'; rp.href = '/ok.css';
+        window.__l.relAttr = rp.getAttribute('rel');
+        window.__l.hrefAttr = rp.getAttribute('href');
+        window.__l.hrefProp = rp.href;
+        var l1 = document.createElement('link');
+        l1.rel = 'stylesheet'; l1.href = '/ok.css';
+        l1.addEventListener('load', function () { window.__l.okLoad++; window.__l.fired++; });
+        l1.addEventListener('error', function () { window.__l.okError++; window.__l.fired++; });
+        document.head.appendChild(l1);
+        var l2 = document.createElement('link');
+        l2.rel = 'stylesheet'; l2.href = 'http://127.0.0.1:1/nope.css';
+        l2.addEventListener('load', function () { window.__l.badLoad++; window.__l.fired++; });
+        l2.addEventListener('error', function () { window.__l.badError++; window.__l.fired++; });
+        document.head.appendChild(l2);
+        </script></body></html>
+        """);
+    var fetcher154c = new PageFetcher();
+    using var view154c = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher154c), fetcher154c, networkGrant);
+    await view154c.NavigateAsync(new Uri($"http://127.0.0.1:{server154c.Port}/"));
+    await view154c.RunScriptsAsync();
+    for (int i = 0; i < 240; i++)
+    {
+        if (view154c.Evaluate("window.__l && window.__l.fired") is double f154 && f154 >= 2) break;
+        view154c.PumpScriptTasks(); await Task.Delay(25);
+    }
+    double L154(string key) => view154c.Evaluate($"window.__l.{key}") is double v ? v : -1;
+    Check(view154c.Evaluate("window.__l.relAttr") as string == "stylesheet"
+        && view154c.Evaluate("window.__l.hrefAttr") as string == "/ok.css",
+        "154C: link.rel / link.href property writes reflect into the attributes (without this the collection cannot see the link at all)");
+    Check((view154c.Evaluate("window.__l.hrefProp") as string ?? "").EndsWith("/ok.css"),
+        "154C: the link.href getter answers the resolved absolute URL, as in a browser");
+    Check(L154("okLoad") == 1 && L154("okError") == 0,
+        "154C: a pass-script-inserted stylesheet link fires load (the player-css shape)");
+    Check(L154("badError") == 1 && L154("badLoad") == 0,
+        "154C: a stylesheet link whose fetch fails fires error, not load");
+    view154c.Relayout(1024);
+    Check(view154c.Evaluate("getComputedStyle(document.getElementById('tgt154')).marginTop") as string == "17px",
+        "154C: the dynamically inserted sheet is also applied to the cascade by the recollection (read after the recompute the pass's publication performs)");
+    Console.WriteLine("Rich-grid / player diagnosis fix checks passed");
+}
+else Console.WriteLine("154: skipped (no Lexbor/JSC)");
+
+
 
 
 

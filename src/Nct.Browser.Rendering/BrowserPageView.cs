@@ -2432,6 +2432,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // semaphore path, as with images.
         var fetchGate = new SemaphoreSlim(4);
         var slots = new List<Task<(CssStylesheet? Sheet, string? Error, string? CssText)>>();
+        // Parallel to slots: the link element each slot fetched for
+        // (null for <style> slots), so the apply loop can settle the
+        // element's load/error event with the fetch's outcome.
+        var slotLinks = new List<(BrowserDocument.Node Element, string Href)?>();
         var outstanding = new List<WorkHandle<FetchedPage>>();
 
         async Task<(CssStylesheet?, string?, string?)> FetchSheetLegacyAsync(Uri target, string href)
@@ -2490,6 +2494,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var cssText = TextOf(element);
                 var sheet = CssStylesheetParser.Parse(cssText);
                 slots.Add(Task.FromResult<(CssStylesheet?, string?, string?)>((sheet, null, cssText)));
+                slotLinks.Add(null);
             }
             else if (string.Equals(element.Name, "link", StringComparison.OrdinalIgnoreCase)
                      && (element.GetAttribute("rel")?.Contains("stylesheet", StringComparison.OrdinalIgnoreCase) ?? false)
@@ -2497,7 +2502,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 if (baseUri is null) { context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
                 var target = new Uri(baseUri, href);
-                if (!WorkSchedulerEnabled) { slots.Add(FetchSheetLegacyAsync(target, href)); continue; }
+                if (!WorkSchedulerEnabled) { slots.Add(FetchSheetLegacyAsync(target, href)); slotLinks.Add((element, href)); continue; }
                 // Incremental admission, as in the image pass: a
                 // page with more sheets than the queue bound is
                 // still collected in full.
@@ -2509,16 +2514,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
                 if (context.Token.IsCancellationRequested) return;
                 slots.Add(FetchSheetScheduledAsync(target, href));
+                slotLinks.Add((element, href));
             }
         }
         var applied = 0;
         var keyframesTexts = new List<string>();
-        foreach (var slot in slots)
+        for (var slotIndex = 0; slotIndex < slots.Count; slotIndex++)
         {
+            var slot = slots[slotIndex];
             if (context.Token.IsCancellationRequested) return;
             var (sheet, error, cssText) = await slot;
             applied++;
             ReportProgress(context, "Loading styles and fonts", $"stylesheet {applied} of {slots.Count}");
+            // Settle the link element's load/error with the fetch's
+            // outcome (the bindings deliver it on the page scheduler,
+            // once per element+href). Pages gate real work on this
+            // event -- kevlar's player bootstrap waits on the
+            // player-css link's load before creating the player.
+            if (slotIndex < slotLinks.Count && slotLinks[slotIndex] is { } settledLink)
+                context.JsEngine?.NotifyLinkSettled(settledLink.Element, settledLink.Href, sheet is not null);
             if (error is not null) { context.StyleDiagnostics.Add(error); continue; }
             if (sheet is not null) context.AuthorSheets.Add(sheet);
             if (cssText is not null) keyframesTexts.Add(cssText);
@@ -4118,6 +4132,34 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         public (double Width, double Height)? GetOffsetSize(string nodeId) =>
             GetBorderBoxRect(nodeId) is { } rect ? (rect.Width, rect.Height) : null;
+
+        public (double Width, double Height)? GetClientSize(string nodeId)
+        {
+            if (context.Layout is not { } layout) return null;
+            double left = double.PositiveInfinity, top = double.PositiveInfinity;
+            double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
+            foreach (var fragment in layout.Fragments)
+            {
+                if (fragment.SourceNodeId != nodeId || fragment.PaddingBox is not { } pad) continue;
+                left = Math.Min(left, pad.X); top = Math.Min(top, pad.Y);
+                right = Math.Max(right, pad.X + pad.Width); bottom = Math.Max(bottom, pad.Y + pad.Height);
+            }
+            // Fragments that carry no padding box (table structure,
+            // inline unions) leave the element unanswered here; the
+            // offset size is the standing fallback for those.
+            return double.IsFinite(left) ? (right - left, bottom - top) : GetOffsetSize(nodeId);
+        }
+
+        public (double X, double Y) GetClientOffset(string nodeId)
+        {
+            if (context.Layout is not { } layout) return (0, 0);
+            foreach (var fragment in layout.Fragments)
+            {
+                if (fragment.SourceNodeId != nodeId || fragment.PaddingBox is not { } pad) continue;
+                return (pad.X - fragment.BorderBox.X, pad.Y - fragment.BorderBox.Y);
+            }
+            return (0, 0);
+        }
 
         public (double X, double Y, double Width, double Height)? GetBorderBoxRect(string nodeId)
         {

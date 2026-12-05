@@ -14,6 +14,20 @@ public interface IElementLayoutBridge
 {
     (double Width, double Height)? GetOffsetSize(string nodeId);
 
+    /// <summary>The element's padding-box size (the border box minus
+    /// the border edges) in the current layout snapshot: backs
+    /// clientWidth / clientHeight. The default answers the offset
+    /// size, which is exact for borderless boxes; hosts with real
+    /// fragment geometry override it. NCT's layout reserves no
+    /// scrollbar space inside element boxes, so no scrollbar width
+    /// is deducted (a browser with classic scrollbars deducts it).</summary>
+    (double Width, double Height)? GetClientSize(string nodeId) => GetOffsetSize(nodeId);
+
+    /// <summary>The element's padding-box origin relative to its
+    /// border-box origin (the used border-left / border-top widths):
+    /// backs clientLeft / clientTop.</summary>
+    (double X, double Y) GetClientOffset(string nodeId) => (0, 0);
+
     /// <summary>SVG-internal geometry (GEOMETRY-CONTRACT class 2): the
     /// element's getBBox() bounds in its local SVG coordinate space,
     /// answered by the host's paint-layer geometry service — SVG

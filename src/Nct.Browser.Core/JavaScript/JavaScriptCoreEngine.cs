@@ -357,6 +357,22 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         }
     }
 
+    /// <summary>Settles a stylesheet link's fetch (the view's style
+    /// collection calls this once per fetched link element): the
+    /// bindings deliver the element's load or error event on the
+    /// page scheduler. Quiet on disposal: a settle can race the
+    /// page's teardown from the collection's async flow.</summary>
+    public void NotifyLinkSettled(BrowserDocument.Node node, string href, bool success)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        ArgumentNullException.ThrowIfNull(href);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.NotifyLinkSettled(node, href, success);
+        }
+    }
+
     /// <summary>Advances the document's script-visible ready state
     /// (A3.1): the view sets "interactive" at its DOMContentLoaded
     /// step and "complete" at its load step, in dispatch order, so

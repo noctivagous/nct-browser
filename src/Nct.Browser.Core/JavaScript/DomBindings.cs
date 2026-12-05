@@ -746,7 +746,11 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getId = GetId;
     private static readonly SetPropertyCallback setId = SetId;
     private static readonly GetPropertyCallback getSrc = GetSrc;
+    private static readonly GetPropertyCallback getHref = GetHref;
+    private static readonly GetPropertyCallback getRel = GetRel;
     private static readonly SetPropertyCallback setSrc = SetSrc;
+    private static readonly SetPropertyCallback setHref = SetHref;
+    private static readonly SetPropertyCallback setRel = SetRel;
     private static readonly GetPropertyCallback getTextContent = GetTextContent;
     private static readonly SetPropertyCallback setTextContent = SetTextContent;
     private static readonly GetPropertyCallback getInnerHTML = GetInnerHTML;
@@ -959,6 +963,10 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getActiveElement = GetActiveElement;
     private static readonly GetPropertyCallback getOffsetWidth = GetOffsetWidth;
     private static readonly GetPropertyCallback getOffsetHeight = GetOffsetHeight;
+    private static readonly GetPropertyCallback getClientWidth = GetClientWidth;
+    private static readonly GetPropertyCallback getClientHeight = GetClientHeight;
+    private static readonly GetPropertyCallback getClientLeft = GetClientLeft;
+    private static readonly GetPropertyCallback getClientTop = GetClientTop;
     private static readonly GetPropertyCallback getStyle = GetStyle;
     private static readonly HasPropertyCallback styleHasProperty = StyleHasProperty;
     private static readonly GetPropertyCallback styleGetProperty = StyleGetProperty;
@@ -1490,6 +1498,11 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("getSelection", MakeHostFunction("getSelection"));
         SetGlobal("getComputedStyle", MakeHostFunction("getComputedStyle"));
         SetGlobal("__nctComputedGetPropertyValue", MakeHostFunction("computedGetPropertyValue"));
+        SetGlobal("__nctStyleSetProperty", MakeHostFunction("styleSetPropertyCall"));
+        SetGlobal("__nctStyleGetPropertyValue", MakeHostFunction("styleGetPropertyValueCall"));
+        SetGlobal("__nctStyleGetPropertyPriority", MakeHostFunction("styleGetPropertyPriorityCall"));
+        SetGlobal("__nctStyleRemoveProperty", MakeHostFunction("styleRemovePropertyCall"));
+        SetGlobal("__nctStyleItem", MakeHostFunction("styleItemCall"));
         queueMicrotaskFunction = CreateQueueMicrotaskFunction();
         if (queueMicrotaskFunction != IntPtr.Zero) SetGlobal("queueMicrotask", queueMicrotaskFunction);
         InstallAbortAndFetch();
@@ -1661,6 +1674,11 @@ internal sealed class DomBindings : IDisposable
             "getSelection" => bindings.MakeSelectionObject(),
             "getComputedStyle" => bindings.CallGetComputedStyle(ctx, args),
         "computedGetPropertyValue" => bindings.CallComputedGetPropertyValue(ctx, args),
+                "styleSetPropertyCall" => bindings.CallStyleSetProperty(ctx, args),
+                "styleGetPropertyValueCall" => bindings.CallStyleGetPropertyValue(ctx, args),
+                "styleGetPropertyPriorityCall" => bindings.CallStyleGetPropertyPriority(ctx, args),
+                "styleRemovePropertyCall" => bindings.CallStyleRemoveProperty(ctx, args),
+                "styleItemCall" => bindings.CallStyleItem(ctx, args),
                 "fetch" => bindings.StartFetch(ctx, args),
             "fetchAbort" => bindings.FetchAbort(ctx, host),
             "canvasFillRect" => bindings.CanvasRect(ctx, host, args, stroke: false),
@@ -5148,6 +5166,8 @@ internal sealed class DomBindings : IDisposable
         ("contentWindow", getIframeRealm, null, 2),
         ("id", getId, setId, 0),
         ("src", getSrc, setSrc, 0),
+        ("href", getHref, setHref, 0),
+        ("rel", getRel, setRel, 0),
         // A3.3: textContent, innerHTML, parentElement, children,
         // firstChild, lastChild, childNodes, parentNode,
         // nextSibling and previousSibling left this table -- they
@@ -5194,6 +5214,10 @@ internal sealed class DomBindings : IDisposable
         ("returnValue", getReturnValue, setReturnValue, 0),
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
+        ("clientWidth", getClientWidth, null, 2),
+        ("clientHeight", getClientHeight, null, 2),
+        ("clientLeft", getClientLeft, null, 2),
+        ("clientTop", getClientTop, null, 2),
         ("shadowRoot", getShadowRoot, null, 2),
         ("content", getTemplateContent, null, 2),
         ("name", getSlotName, setSlotName, 0),
@@ -5325,6 +5349,60 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null || !IsSrcElement(target.Node)) return false;
         return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "src", ToManagedString(ctx, value)));
+    }
+
+    // The href IDL reflection for the elements whose content
+    // attribute is href (link, a, area, base): the getter
+    // resolves the attribute against the document URL (a browser
+    // returns the absolute URL), the setter writes the attribute
+    // verbatim -- the GetSrc shape. rel likewise reflects on
+    // link / a / area. Without these, the app's player-css
+    // bootstrap (createElement('link'); link.rel = 'stylesheet';
+    // link.href = url) left both as expandos, and the stylesheet
+    // collection -- which reads attributes -- never saw a
+    // stylesheet link at all.
+    private static bool IsHrefElement(BrowserDocument.Node node) =>
+        node.Name is "link" or "a" or "area" or "base";
+
+    private static IntPtr GetHref(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsHrefElement(target.Node)) return JSValueMakeUndefined(ctx);
+        var attribute = target.Node.GetAttribute("href");
+        if (attribute is null) return MakeString(ctx, "");
+        if (target.Bindings.navigation?.CurrentUrl is { } baseUrl
+            && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
+            && Uri.TryCreate(baseUri, attribute, out var resolved))
+            return MakeString(ctx, resolved.AbsoluteUri);
+        return MakeString(ctx, attribute);
+    }
+
+    private static bool SetHref(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsHrefElement(target.Node)) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "href", ToManagedString(ctx, value)));
+    }
+
+    private static bool IsRelElement(BrowserDocument.Node node) =>
+        node.Name is "link" or "a" or "area";
+
+    private static IntPtr GetRel(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsRelElement(target.Node)) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, target.Node.GetAttribute("rel") ?? "");
+    }
+
+    private static bool SetRel(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsRelElement(target.Node)) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "rel", ToManagedString(ctx, value)));
     }
 
     // ---- form controls: value / focus / activation through the bridge ----
@@ -5854,6 +5932,45 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Height) : 0);
     }
 
+    // clientWidth/clientHeight answer the padding-box size and
+    // clientLeft/clientTop the border widths, all from the layout
+    // bridge. These were simply absent before: kevlar's rich grid
+    // gates its whole reflow on hostElement.clientWidth, so the
+    // grid never populated shownItems and its contents never
+    // stamped (the CSSStyleDeclaration defect below was the second
+    // blocker on the same path).
+    private static IntPtr GetClientWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var size = target?.Bindings.layout?.GetClientSize(target.Node.Id);
+        return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Width) : 0);
+    }
+
+    private static IntPtr GetClientHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var size = target?.Bindings.layout?.GetClientSize(target.Node.Id);
+        return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Height) : 0);
+    }
+
+    private static IntPtr GetClientLeft(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var offset = target?.Bindings.layout?.GetClientOffset(target.Node.Id);
+        return JSValueMakeNumber(ctx, offset is { } o ? Math.Round(o.X) : 0);
+    }
+
+    private static IntPtr GetClientTop(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var offset = target?.Bindings.layout?.GetClientOffset(target.Node.Id);
+        return JSValueMakeNumber(ctx, offset is { } o ? Math.Round(o.Y) : 0);
+    }
+
 
     // ---- the style object (a minimal CSSStyleDeclaration) ---------------
     // Properties are dynamic: any camelCase name maps to the kebab-case
@@ -5900,10 +6017,31 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
         var name = FromName(propertyName);
-        if (name == "cssText") return MakeString(ctx, target.Node.GetAttribute("style") ?? "");
+        // The CSSStyleDeclaration method surface and structural members
+        // resolve BEFORE the named declaration lookup below: that lookup
+        // answers every name with a declaration value ("" when unset),
+        // so setProperty and its siblings read as empty strings and any
+        // caller invoking one throws (the kevlar renderer stamper calls
+        // el.style.setProperty while stamping and aborted the stamp).
+        switch (name)
+        {
+            case "cssText": return MakeString(ctx, target.Node.GetAttribute("style") ?? "");
+            case "setProperty": return target.Bindings.GetStyleMethodFn("setProperty");
+            case "getPropertyValue": return target.Bindings.GetStyleMethodFn("getPropertyValue");
+            case "getPropertyPriority": return target.Bindings.GetStyleMethodFn("getPropertyPriority");
+            case "removeProperty": return target.Bindings.GetStyleMethodFn("removeProperty");
+            case "item": return target.Bindings.GetStyleMethodFn("item");
+            case "length": return JSValueMakeNumber(ctx, ParseDeclarations(target.Node.GetAttribute("style")).Count);
+            case "parentRule": return JSValueMakeNull(ctx);
+        }
+        if (IsCanonicalIndex(name, out var index))
+        {
+            var declarations = ParseDeclarations(target.Node.GetAttribute("style"));
+            return index < (uint)declarations.Count ? MakeString(ctx, declarations[(int)index].Name) : IntPtr.Zero;
+        }
         var kebab = CamelToKebab(name);
         foreach (var (declName, declValue) in ParseDeclarations(target.Node.GetAttribute("style")))
-            if (declName == kebab) return MakeString(ctx, declValue);
+            if (declName == kebab) return MakeString(ctx, StripImportant(declValue));
         return MakeString(ctx, "");
     }
 
@@ -5913,6 +6051,10 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null) return false;
         var name = FromName(propertyName);
+        // Method names and structural members are not declarations:
+        // declining keeps an assignment from writing a bogus
+        // "set-property" declaration into the style attribute.
+        if (name is "setProperty" or "getPropertyValue" or "getPropertyPriority" or "removeProperty" or "item" or "length" or "parentRule") return false;
         var text = ToManagedString(ctx, value);
         if (name == "cssText")
         {
@@ -5926,6 +6068,108 @@ internal sealed class DomBindings : IDisposable
         target.Bindings.document.SetAttribute(target.Node, "style",
             string.Join("; ", declarations.Select(d => $"{d.Name}: {d.Value}")));
         return true;
+    }
+
+    // ---- CSSStyleDeclaration methods (host-backed) ----------------------
+    // One realm-level JS shim per method (the GetComputedGetPropertyValueFn
+    // pattern): the shim forwards `this` to a __nct* host function, which
+    // resolves the wrapper's Target. Function identity is stable across
+    // accesses and shared by every style wrapper in the realm.
+
+    private readonly Dictionary<string, IntPtr> styleMethodFns = new();
+
+    private IntPtr GetStyleMethodFn(string method)
+    {
+        if (styleMethodFns.TryGetValue(method, out var cached)) return cached;
+        var source = method switch
+        {
+            "setProperty" => "(function (name, value, priority) { return __nctStyleSetProperty(this, name, value, priority); })",
+            "getPropertyValue" => "(function (name) { return __nctStyleGetPropertyValue(this, name); })",
+            "getPropertyPriority" => "(function (name) { return __nctStyleGetPropertyPriority(this, name); })",
+            "removeProperty" => "(function (name) { return __nctStyleRemoveProperty(this, name); })",
+            "item" => "(function (index) { return __nctStyleItem(this, index); })",
+            _ => null,
+        };
+        if (source is null) return JSValueMakeUndefined(context);
+        var fn = EvaluateFunction(source);
+        if (fn != IntPtr.Zero) JSValueProtect(context, fn);
+        styleMethodFns[method] = fn;
+        return fn;
+    }
+
+    private static (List<(string Name, string Value)> Declarations, int Index) StyleDeclarationOf(Target target, string name)
+    {
+        var declarations = ParseDeclarations(target.Node.GetAttribute("style"));
+        var key = name.Trim().ToLowerInvariant();
+        return (declarations, declarations.FindIndex(d => d.Name == key));
+    }
+
+    private static void WriteStyleDeclarations(Target target, List<(string Name, string Value)> declarations)
+        => target.Bindings.document.SetAttribute(target.Node, "style",
+            string.Join("; ", declarations.Select(d => $"{d.Name}: {d.Value}")));
+
+    private static string StripImportant(string value)
+        => value.EndsWith("!important", StringComparison.OrdinalIgnoreCase)
+            ? value[..^"!important".Length].TrimEnd() : value;
+
+    private IntPtr CallStyleSetProperty(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 3) return JSValueMakeUndefined(ctx);
+        var target = TargetOf(args[0]);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var name = ToManagedString(ctx, args[1]).Trim().ToLowerInvariant();
+        if (name.Length == 0) return JSValueMakeUndefined(ctx);
+        var value = ToManagedString(ctx, args[2]).Trim();
+        var priority = args.Length > 3 && !JSValueIsUndefined(ctx, args[3]) && !JSValueIsNull(ctx, args[3])
+            ? ToManagedString(ctx, args[3]).Trim() : "";
+        var (declarations, index) = StyleDeclarationOf(target, name);
+        if (index >= 0) declarations.RemoveAt(index);
+        if (value.Length > 0)
+            declarations.Add((name, string.Equals(priority, "important", StringComparison.OrdinalIgnoreCase)
+                ? value + " !important" : value));
+        WriteStyleDeclarations(target, declarations);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CallStyleGetPropertyValue(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeString(ctx, "");
+        var target = TargetOf(args[0]);
+        if (target is null) return MakeString(ctx, "");
+        var (declarations, index) = StyleDeclarationOf(target, ToManagedString(ctx, args[1]));
+        return MakeString(ctx, index >= 0 ? StripImportant(declarations[index].Value) : "");
+    }
+
+    private IntPtr CallStyleGetPropertyPriority(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeString(ctx, "");
+        var target = TargetOf(args[0]);
+        if (target is null) return MakeString(ctx, "");
+        var (declarations, index) = StyleDeclarationOf(target, ToManagedString(ctx, args[1]));
+        return MakeString(ctx, index >= 0 && declarations[index].Value.EndsWith("!important", StringComparison.OrdinalIgnoreCase) ? "important" : "");
+    }
+
+    private IntPtr CallStyleRemoveProperty(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeString(ctx, "");
+        var target = TargetOf(args[0]);
+        if (target is null) return MakeString(ctx, "");
+        var (declarations, index) = StyleDeclarationOf(target, ToManagedString(ctx, args[1]));
+        if (index < 0) return MakeString(ctx, "");
+        var old = StripImportant(declarations[index].Value);
+        declarations.RemoveAt(index);
+        WriteStyleDeclarations(target, declarations);
+        return MakeString(ctx, old);
+    }
+
+    private IntPtr CallStyleItem(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeString(ctx, "");
+        var target = TargetOf(args[0]);
+        if (target is null) return MakeString(ctx, "");
+        var declarations = ParseDeclarations(target.Node.GetAttribute("style"));
+        var index = (int)JSValueToNumber(ctx, args[1], out _);
+        return MakeString(ctx, index >= 0 && index < declarations.Count ? declarations[index].Name : "");
     }
 
     private static List<(string Name, string Value)> ParseDeclarations(string? style)
@@ -6073,6 +6317,13 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return JSValueMakeUndefined(ctx);
         var name = FromName(propertyName);
         if (name == "getPropertyValue") return target.Bindings.GetComputedGetPropertyValueFn();
+        // The remaining CSSStyleDeclaration method names must not fall
+        // through to the computed-value lookup (they read as "" there --
+        // the same defect class the inline style object had). A computed
+        // declaration is read-only: setProperty is a no-op and
+        // removeProperty/getPropertyPriority/item answer empty.
+        if (name is "setProperty" or "removeProperty" or "getPropertyPriority" or "item")
+            return target.Bindings.GetComputedStyleStubFn(name);
         var value = target.Bindings.animations?.GetComputedProperty(target.Node.Id, CamelToKebab(name));
         return MakeString(ctx, value ?? "");
     }
@@ -6094,6 +6345,17 @@ internal sealed class DomBindings : IDisposable
             if (computedGetPropertyValueJsFn != IntPtr.Zero) JSValueProtect(context, computedGetPropertyValueJsFn);
         }
         return computedGetPropertyValueJsFn;
+    }
+
+    private readonly Dictionary<string, IntPtr> computedStyleStubFns = new();
+
+    private IntPtr GetComputedStyleStubFn(string method)
+    {
+        if (computedStyleStubFns.TryGetValue(method, out var cached)) return cached;
+        var fn = EvaluateFunction(method == "setProperty" ? "(function () { return undefined; })" : "(function () { return ''; })");
+        if (fn != IntPtr.Zero) JSValueProtect(context, fn);
+        computedStyleStubFns[method] = fn;
+        return fn;
     }
 
     private IntPtr CallComputedGetPropertyValue(IntPtr ctx, IntPtr[] args)
@@ -13026,6 +13288,34 @@ internal sealed class DomBindings : IDisposable
         var handle = GCHandle.Alloc(state);
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
         DispatchEventObject(state, eventObject, honorBubbles: true);
+    }
+
+    // ---- stylesheet link load/error delivery ----------------------
+    // The view settles every <link rel=stylesheet> fetch through
+    // the engine's NotifyLinkSettled. Delivery is posted to the
+    // page scheduler (never made from a fetch continuation) and
+    // fires once per (element, href): a recollection re-settling
+    // the same href does not re-fire, a detached element receives
+    // nothing, and an element whose href changed since the fetch
+    // belongs to a new load cycle the next collection settles.
+    // The event reuses the script path's non-bubbling delivery --
+    // a link's load does not bubble in a browser either. Kevlar's
+    // player bootstrap Promise.all()s exactly this event (the
+    // player-css link) with the player script's load; the script
+    // half already fired, the link half never did, and the player
+    // never initialized.
+    private readonly HashSet<string> linkLoadsDelivered = new(StringComparer.Ordinal);
+
+    public void NotifyLinkSettled(BrowserDocument.Node node, string href, bool success)
+    {
+        scheduler.Post(() =>
+        {
+            if (disposed) return;
+            if (!ReferenceEquals(document.GetById(node.Id), node)) return;
+            if (!string.Equals(node.GetAttribute("href"), href, StringComparison.Ordinal)) return;
+            if (!linkLoadsDelivered.Add(node.Id + "\n" + href)) return;
+            DispatchScriptEvent(node, success ? "load" : "error");
+        });
     }
 
     // ---- DS3: dynamic module scripts ------------------------
