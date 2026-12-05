@@ -70,6 +70,45 @@ internal sealed class DomBindings : IDisposable
     private IntPtr mainImplementationObject;
     private readonly record struct ListenerEntry(IntPtr Function, bool Capture, bool Once, bool IsHandlerProp = false);
     private readonly Dictionary<string, Dictionary<string, List<ListenerEntry>>> listeners = new(StringComparer.Ordinal);
+    // DS1: the script execution coordinator (design record:
+    // tasks-lists/youtube-capability-programme.md, DS1). The
+    // coordinator is document-scoped: it lives here, in the
+    // per-document bindings, and PageContext owns it in the
+    // design's terms (the bindings instance is created per
+    // context and executes through the context's existing
+    // execution owner -- the callbacks the drain runs inside
+    // already execute under the owner's claim in owner mode).
+    private enum ScriptProvenance { Parser, Created, Fragment }
+    private enum ScriptPreparation { Unprepared, Prepared, NotExecutable, ModuleDeferred }
+    private enum ScriptFetchState { NotRequested }
+
+    /// <summary>The element-owned script state record (DS1): one
+    /// per script element the coordinator has seen, keyed by node
+    /// id in scriptStates. A script element with NO record reads
+    /// as the default record -- parser provenance, not started,
+    /// no force-async: the coordinator never prepares parser
+    /// scripts (the navigation pass owns them outright, including
+    /// when page code moves them), so no record is needed until
+    /// one of the record's facts changes.</summary>
+    private sealed class ScriptState
+    {
+        public ScriptProvenance Provenance = ScriptProvenance.Parser;
+        public bool AlreadyStarted;
+        public bool ForceAsync;
+        public ScriptPreparation Preparation = ScriptPreparation.Unprepared;
+        public string? PreparationDocumentKey;
+        public ScriptFetchState FetchState = ScriptFetchState.NotRequested;
+        public string? LastError;
+    }
+
+    private readonly Dictionary<string, ScriptState> scriptStates = new(StringComparer.Ordinal);
+    private readonly Queue<string> scriptCandidates = new();
+    private readonly HashSet<string> scriptCandidateSet = new(StringComparer.Ordinal);
+    private int scriptOperationDepth;
+    private readonly Stack<BrowserDocument.Node> currentScriptStack = new();
+    private readonly Dictionary<string, IntPtr> scriptHandlerValues = new(StringComparer.Ordinal);
+    private IntPtr scriptElementClass;
+    private IntPtr scriptElementPrototype;
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
     private IntPtr eventClass;
@@ -1274,8 +1313,10 @@ internal sealed class DomBindings : IDisposable
         TraceMt("registered");
         if (navigation?.Timing is { NavigationStart: > 0 } timing0) timeOriginMs = timing0.NavigationStart;
         this.blobUrls = blobUrls;
+        document.Mutated += OnDocumentMutatedForScripts;
         InstallRealmInfrastructure();
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions(), eventTargetClass);
+        scriptElementClass = CreateScriptElementClass();
         styleClass = CreateStyleClass();
         computedStyleClass = CreateComputedStyleClass();
             animationClass = CreateAnimationClass();
@@ -4681,7 +4722,15 @@ internal sealed class DomBindings : IDisposable
 
     internal IntPtr WrapElement(BrowserDocument.Node node)
     {
-        var wrapper = MakeWrapper(elementClass, node);
+        // Script elements take the dedicated HTMLScriptElement
+        // class (DS1), so the registered interface members are in
+        // their chain; every other node takes the shared element
+        // class. SVG-subtree scripts keep the shared class: they
+        // are SVGScriptElement territory, not HTML scripts.
+        var wrapper = node.Kind == BrowserNodeKind.Element && scriptElementClass != IntPtr.Zero
+            && string.Equals(node.Name, "script", StringComparison.OrdinalIgnoreCase) && !InSvgSubtree(node)
+            ? MakeWrapper(scriptElementClass, node)
+            : MakeWrapper(elementClass, node);
         MaybeUpgradeOnWrap(node);
         return wrapper;
     }
@@ -4965,6 +5014,22 @@ internal sealed class DomBindings : IDisposable
     }
 
     // ---- element surface ------------------------------------------------------
+
+    /// <summary>The dedicated HTMLScriptElement wrapper class
+    /// (DS1): InstallMigratedMembers splices its prototype onto
+    /// HTMLScriptElement.prototype, so the registered script
+    /// members are genuinely in a script element's chain (the
+    /// Document / ShadowRoot dedicated-class precedent). The
+    /// class is named for the interface, following the
+    /// interface-named collection classes. Its value table is
+    /// the element table MINUS src: a name left in a class table
+    /// is consulted ahead of the chain and would shadow the
+    /// registered src accessor on the interface prototype (the
+    /// A3.3 shadowing rule).</summary>
+    private IntPtr CreateScriptElementClass() =>
+        CreateClass("HTMLScriptElement",
+            ElementValues().Where(value => value.Item1 != "src").ToArray(),
+            ElementFunctions(), eventTargetClass);
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ElementValues() =>
     [
@@ -6328,7 +6393,10 @@ internal sealed class DomBindings : IDisposable
             foreach (var child in fill.Children) document.Remove(fill, child);
             var html = ToManagedString(ctx, value);
             if (html.Length > 0)
-                InsertFragment(document, fill, 0, node, html, "innerHTML");
+            {
+                var inserted = InsertFragment(document, fill, 0, node, html, "innerHTML");
+                target.Bindings.NoteFragmentScripts(inserted, fill);
+            }
         });
     }
 
@@ -6651,6 +6719,7 @@ internal sealed class DomBindings : IDisposable
         Guard(ctx, ref exception, () =>
         {
             clone = CloneNodeTree(target.Bindings.document, target.Node, deep);
+            target.Bindings.CarryScriptStateToClone(target.Node, clone);
             if (target.Bindings.fragmentIds.Contains(target.Node.Id)) target.Bindings.fragmentIds.Add(clone.Id);
         });
         return clone is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(clone);
@@ -6967,6 +7036,7 @@ internal sealed class DomBindings : IDisposable
         Guard(ctx, ref exception, () =>
         {
             clone = CloneNodeTree(document, source.Node, deep);
+            CarryScriptStateToClone(source.Node, clone);
             if (fragmentIds.Contains(source.Node.Id) || document.TemplateHostOf(source.Node) is not null)
                 fragmentIds.Add(clone.Id);
             SetSubtreeDocumentKey(clone, adopterKey);
@@ -7260,6 +7330,13 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || count < 2) return JSValueMakeUndefined(ctx);
+        // Table-served, so it takes the coordinator's operation
+        // scope explicitly (DS1): the registered-member adapters
+        // carry it for their operations; this is the one
+        // table-served mutator that can insert a script.
+        target.Bindings.BeginScriptOperation();
+        try
+        {
         Guard(ctx, ref exception, () =>
         {
             var document = target.Bindings.document;
@@ -7292,18 +7369,22 @@ internal sealed class DomBindings : IDisposable
                 default:
                     throw new ArgumentException($"insertAdjacentHTML: unsupported position '{position}'.");
             }
-            InsertFragment(document, parent, index, contextNode, html, "insertAdjacentHTML");
+            var inserted = InsertFragment(document, parent, index, contextNode, html, "insertAdjacentHTML");
+            target.Bindings.NoteFragmentScripts(inserted, parent);
         });
+        }
+        finally { target.Bindings.EndScriptOperation(); }
         return JSValueMakeUndefined(ctx);
     }
 
     /// <summary>Parses an HTML fragment in the context node's context,
     /// imports it into the document and inserts the roots at the index.
     /// Shared by insertAdjacentHTML and the innerHTML setter.</summary>
-    private static void InsertFragment(BrowserDocument document, BrowserDocument.Node parent, int index, BrowserDocument.Node contextNode, string html, string logTag)
+    private static List<BrowserDocument.Node> InsertFragment(BrowserDocument document, BrowserDocument.Node parent, int index, BrowserDocument.Node contextNode, string html, string logTag)
     {
         var parsed = new LexborHtmlParser().ParseFragment(html, contextNode.Name ?? "body");
         var diagnostics = new List<string>(parsed.Diagnostics);
+        var inserted = new List<BrowserDocument.Node>();
         int at = index;
         foreach (var root in parsed.Nodes)
         {
@@ -7311,9 +7392,11 @@ internal sealed class DomBindings : IDisposable
             if (created is null) continue;
             if (at >= parent.Children.Count) document.Insert(parent, created);
             else document.Insert(parent, created, at);
+            inserted.Add(created);
             at++;
         }
         foreach (var diagnostic in diagnostics) BrowserDebugLog.Log("dom", $"{logTag}: {diagnostic}");
+        return inserted;
     }
 
     /// <summary>ParentNode.append: inserts nodes (or strings, as
@@ -9687,7 +9770,7 @@ internal sealed class DomBindings : IDisposable
     /// wrapper's chain and by forged .call from any wrapper);
     /// Fragment adds fragment-ness (a tracked fragment id or a
     /// shadow root), for the same reason.</summary>
-    private enum ReceiverBrand { Node, Document, Fragment, ElementStrict }
+    private enum ReceiverBrand { Node, Document, Fragment, ElementStrict, ScriptElement }
 
     private static Target? BrandTarget(ReceiverBrand brand, IntPtr receiver)
     {
@@ -9716,6 +9799,12 @@ internal sealed class DomBindings : IDisposable
                 && !target.Bindings.fragmentIds.Contains(target.Node.Id)
                 && target.Bindings.document.HostOf(target.Node) is null ? target : null,
             ReceiverBrand.Document => target.Node.Kind == BrowserNodeKind.Document ? target : null,
+            // The HTMLScriptElement brand (DS1): an Element-kind
+            // script node outside any SVG subtree -- the same
+            // population WrapElement gives the dedicated class.
+            ReceiverBrand.ScriptElement => target.Node.Kind == BrowserNodeKind.Element
+                && string.Equals(target.Node.Name, "script", StringComparison.OrdinalIgnoreCase)
+                && !InSvgSubtree(target.Node) ? target : null,
             ReceiverBrand.Fragment => target.Bindings.fragmentIds.Contains(target.Node.Id) || target.Bindings.document.HostOf(target.Node) is not null ? target : null,
             _ => null,
         };
@@ -9816,7 +9905,8 @@ internal sealed class DomBindings : IDisposable
     private IntPtr InvokeRegisteredGetter(IntPtr ctx, IntPtr receiver, string name, GetPropertyCallback impl, ReceiverBrand brand, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BrandTarget(brand, receiver) is null)
+        var brandTarget = BrandTarget(brand, receiver);
+        if (brandTarget is null)
         {
             if (QsTraceEnabled)
                 BrowserDebugLog.Log("qstrace", $"b#{InstanceId} member=get {name} brand={brand} REJECT");
@@ -9824,15 +9914,21 @@ internal sealed class DomBindings : IDisposable
             return JSValueMakeUndefined(ctx);
         }
         var nameRef = JSStringCreateWithUTF8CString(name);
+        // DS1: every registered-member dispatch is a potential
+        // post-operation boundary for the script coordinator (see
+        // BeginScriptOperation) -- getters included, uniformly,
+        // so the boundary has exactly one definition.
+        brandTarget.Bindings.BeginScriptOperation();
         try { return impl(ctx, receiver, nameRef, out exception); }
         catch (Exception ex) { exception = MakeString(ctx, ex.Message); return JSValueMakeUndefined(ctx); }
-        finally { JSStringRelease(nameRef); }
+        finally { JSStringRelease(nameRef); brandTarget.Bindings.EndScriptOperation(); }
     }
 
     private bool InvokeRegisteredSetter(IntPtr ctx, IntPtr receiver, string name, SetPropertyCallback impl, ReceiverBrand brand, IntPtr value, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BrandTarget(brand, receiver) is null)
+        var brandTarget = BrandTarget(brand, receiver);
+        if (brandTarget is null)
         {
             if (QsTraceEnabled)
                 BrowserDebugLog.Log("qstrace", $"b#{InstanceId} member=set {name} brand={brand} REJECT");
@@ -9840,15 +9936,17 @@ internal sealed class DomBindings : IDisposable
             return true;
         }
         var nameRef = JSStringCreateWithUTF8CString(name);
+        brandTarget.Bindings.BeginScriptOperation();
         try { return impl(ctx, receiver, nameRef, value, out exception); }
         catch (Exception ex) { exception = MakeString(ctx, ex.Message); return true; }
-        finally { JSStringRelease(nameRef); }
+        finally { JSStringRelease(nameRef); brandTarget.Bindings.EndScriptOperation(); }
     }
 
     private IntPtr InvokeRegisteredMethod(IntPtr ctx, IntPtr function, IntPtr receiver, CallAsFunctionCallback impl, ReceiverBrand brand, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BrandTarget(brand, receiver) is null)
+        var brandTarget = BrandTarget(brand, receiver);
+        if (brandTarget is null)
         {
             if (QsTraceEnabled)
             {
@@ -9865,8 +9963,10 @@ internal sealed class DomBindings : IDisposable
             exception = MakeNamedError("TypeError", "Illegal invocation");
             return JSValueMakeUndefined(ctx);
         }
+        brandTarget.Bindings.BeginScriptOperation();
         try { return impl(ctx, function, receiver, count, arguments, out exception); }
         catch (Exception ex) { exception = MakeString(ctx, ex.Message); return JSValueMakeUndefined(ctx); }
+        finally { brandTarget.Bindings.EndScriptOperation(); }
     }
 
     /// <summary>Defines migrated operations as real own data
@@ -10349,12 +10449,40 @@ internal sealed class DomBindings : IDisposable
         // HTMLTemplateElement.innerHTML (one inventory save).
         DefineRegisteredAccessors(templateElementPrototype, ReceiverBrand.Node,
             ("innerHTML", GetInnerHTML, SetInnerHTML));
+        // (7) HTMLScriptElement (DS1): the genuine interface
+        // surface, registered on the interface prototype under
+        // the ScriptElement brand -- before DS1 the prototype
+        // carried no own members at all and was not in a script
+        // element's chain (the DS1 step-0 census). src reuses the
+        // shared table implementation (the same reflection,
+        // reached through the brand-validating adapter now that
+        // the dedicated class's table omits the name). integrity
+        // is attribute reflection only: no SRI enforcement
+        // exists anywhere in the fetch pipeline, and none is
+        // implied by the surface (recorded DS1 scope).
+        DefineRegisteredAccessors(scriptElementPrototype, ReceiverBrand.ScriptElement,
+            ("src", GetSrc, SetSrc),
+            ("async", GetScriptAsync, SetScriptAsync),
+            ("defer", GetScriptDefer, SetScriptDefer),
+            ("type", GetScriptType, SetScriptType),
+            ("text", GetScriptText, SetScriptText),
+            ("crossOrigin", GetScriptCrossOrigin, SetScriptCrossOrigin),
+            ("referrerPolicy", GetScriptReferrerPolicy, SetScriptReferrerPolicy),
+            ("integrity", GetScriptIntegrity, SetScriptIntegrity),
+            ("noModule", GetScriptNoModule, SetScriptNoModule),
+            ("onload", GetScriptOnload, SetScriptOnload),
+            ("onerror", GetScriptOnerror, SetScriptOnerror));
+        // document.currentScript (DS1): the coordinator-owned
+        // stack's top, or null outside classic script execution.
+        DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
+            ("currentScript", GetCurrentScript, null));
         // The splices: element and document wrappers now resolve
         // through the interface prototypes. The shadow wrapper
         // class splices in InstallCustomElements (its class is
         // created there, after this runs).
         SpliceClassPrototype(elementClass, elementPrototype);
         SpliceClassPrototype(documentClass, documentPrototype);
+        SpliceClassPrototype(scriptElementClass, scriptElementPrototype);
     }
 
     /// <summary>Installs the EventTarget interface from the
@@ -10471,7 +10599,11 @@ internal sealed class DomBindings : IDisposable
         {
             if (name is "HTMLMediaElement") continue;
             var parent = name is "HTMLAudioElement" or "HTMLVideoElement" ? mediaPrototype : htmlElementPrototype;
-            MakeInterface(name, parent, InterfaceKind.Illegal);
+            var prototype = MakeInterface(name, parent, InterfaceKind.Illegal);
+            // DS1: the script interface prototype is captured --
+            // InstallMigratedMembers registers the genuine
+            // members on it and splices the dedicated class.
+            if (name is "HTMLScriptElement") scriptElementPrototype = prototype;
         }
         MakeInterface("HTMLUnknownElement", htmlElementPrototype, InterfaceKind.Illegal);
         // Referenced by the kevlar build's decorator metadata only;
@@ -12170,6 +12302,540 @@ internal sealed class DomBindings : IDisposable
         while (top.Parent is not null) top = top.Parent;
         return document.HostOf(top) is { } host && IsEffectivelyConnected(host);
     }
+
+    // ---- DS1: the script execution coordinator -------------------
+    //
+    // Preparation is driven by the mutation journal's synchronous
+    // event (step 0, Q1: the journal exposes individual entries
+    // only -- there is no compound-operation boundary at engine
+    // level), with candidates collected at fire time and drained
+    // at the post-operation boundary the bindings themselves
+    // define: the operation-depth counter wrapped around every
+    // registered-member dispatch (InvokeRegisteredMethod /
+    // Getter / Setter), plus the one table-served mutator that
+    // can carry a script trigger (insertAdjacentHTML). A drain
+    // may evaluate a script whose own DOM operations drain again,
+    // nested -- the standard's ordering (an inline script
+    // inserted by a running script executes inside the insertion
+    // call), and safe here because the engine gate is a
+    // reentrant Monitor (step 0, Q2).
+
+    private static bool IsScriptElement(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element
+        && string.Equals(node.Name, "script", StringComparison.OrdinalIgnoreCase);
+
+    private ScriptState ScriptStateOf(BrowserDocument.Node node) =>
+        scriptStates.TryGetValue(node.Id, out var state) ? state : new ScriptState();
+
+    private ScriptState GetOrCreateScriptState(BrowserDocument.Node node)
+    {
+        if (!scriptStates.TryGetValue(node.Id, out var state))
+            scriptStates[node.Id] = state = new ScriptState();
+        return state;
+    }
+
+    private void BeginScriptOperation() => scriptOperationDepth++;
+
+    private void EndScriptOperation()
+    {
+        if (scriptOperationDepth > 0) scriptOperationDepth--;
+        if (scriptOperationDepth == 0) DrainScriptCandidates();
+    }
+
+    /// <summary>The candidate collector: a synchronous Mutated
+    /// subscription resolving scope at fire time (the B0 probe's
+    /// rule -- lazy journal resolution loses exactly the
+    /// ReleaseDetached case). It never prepares anything itself;
+    /// preparation waits for the post-operation boundary.</summary>
+    private void OnDocumentMutatedForScripts(BrowserMutation mutation)
+    {
+        if (disposed) return;
+        switch (mutation.Kind)
+        {
+            case "create":
+                // Provenance stamping: a script the bindings see
+                // created was NOT parser-inserted (the initial
+                // import records no mutations), so it is a
+                // script-created script: force-async until its
+                // async state says otherwise. Fragment parsing
+                // re-stamps its scripts in NoteFragmentScripts
+                // and cloning carries state in
+                // CarryScriptStateToClone; both run later in the
+                // same operation, ahead of the drain.
+                if (document.GetById(mutation.NodeId) is { } created && IsScriptElement(created))
+                {
+                    var state = GetOrCreateScriptState(created);
+                    state.Provenance = ScriptProvenance.Created;
+                    state.ForceAsync = true;
+                }
+                break;
+            case "move":
+                if (document.GetById(mutation.NodeId) is not { } moved) break;
+                if (IsScriptElement(moved)) EnqueueScriptCandidate(moved);
+                else if (moved.Kind == BrowserNodeKind.Element)
+                    foreach (var descendant in document.Descendants(moved))
+                        if (IsScriptElement(descendant)) EnqueueScriptCandidate(descendant);
+                // A node landing inside a script element is the
+                // script's child-text trigger.
+                if (mutation.NewParentId is { } parentId && document.GetById(parentId) is { } newParent && IsScriptElement(newParent))
+                    EnqueueScriptCandidate(newParent);
+                break;
+            case "text":
+                if (document.GetById(mutation.NodeId)?.Parent is { } textParent && IsScriptElement(textParent))
+                    EnqueueScriptCandidate(textParent);
+                break;
+            case "attribute":
+                if (string.Equals(mutation.Attribute, "src", StringComparison.OrdinalIgnoreCase)
+                    && document.GetById(mutation.NodeId) is { } attributed && IsScriptElement(attributed))
+                    EnqueueScriptCandidate(attributed);
+                break;
+            case "release":
+                scriptStates.Remove(mutation.NodeId);
+                break;
+        }
+    }
+
+    private void EnqueueScriptCandidate(BrowserDocument.Node node)
+    {
+        if (scriptCandidateSet.Add(node.Id)) scriptCandidates.Enqueue(node.Id);
+    }
+
+    private void DrainScriptCandidates()
+    {
+        if (disposed) return;
+        while (scriptCandidates.Count > 0)
+        {
+            var nodeId = scriptCandidates.Dequeue();
+            scriptCandidateSet.Remove(nodeId);
+            // Full revalidation per candidate: the tree may have
+            // moved on since the mutation that queued it.
+            if (document.GetById(nodeId) is { } node && IsScriptElement(node))
+                PrepareScript(node);
+        }
+    }
+
+    /// <summary>Prepares one candidate script element, in the
+    /// HTML standard's prepare-a-script shape as far as DS1
+    /// reaches: eligibility and state here, synchronous execution
+    /// for inline classic scripts, and for external classic
+    /// scripts a prepared record DS2 fetches from (DS1 does not
+    /// fetch). Module scripts are classified and deferred to
+    /// DS3's registry work.</summary>
+    private void PrepareScript(BrowserDocument.Node node)
+    {
+        var state = GetOrCreateScriptState(node);
+        if (state.AlreadyStarted) return;
+        // Parser-inserted scripts belong to the navigation pass,
+        // unconditionally: page code moving one does not make it
+        // dynamic (the pass owns its one execution).
+        if (state.Provenance == ScriptProvenance.Parser) return;
+        if (!IsEffectivelyConnected(node)) return;
+        if (DocumentKeyOf(node).Length != 0) return;
+        var typeAttribute = node.GetAttribute("type")?.Trim();
+        var isModule = string.Equals(typeAttribute, "module", StringComparison.OrdinalIgnoreCase);
+        if (!isModule && !IsClassicScriptType(typeAttribute))
+        {
+            // Not a script at all in the executable sense (data
+            // block, importmap, unknown type): the classification
+            // is recorded but the element is NOT marked started,
+            // so a later type change reconsiders it.
+            state.Preparation = ScriptPreparation.NotExecutable;
+            return;
+        }
+        if (isModule)
+        {
+            state.Preparation = ScriptPreparation.ModuleDeferred;
+            return;
+        }
+        state.Preparation = ScriptPreparation.Prepared;
+        state.PreparationDocumentKey = DocumentKeyOf(node);
+        var src = node.GetAttribute("src");
+        if (!string.IsNullOrEmpty(src))
+        {
+            // External classic: preparation marks the element
+            // started (a later src change does not re-prepare)
+            // and records the outcome distinctly; DS2 owns the
+            // fetch, the async / ordered queues and load/error.
+            state.AlreadyStarted = true;
+            state.FetchState = ScriptFetchState.NotRequested;
+            return;
+        }
+        var source = ScriptTextOf(node);
+        // An empty inline script is NOT marked started: it has
+        // nothing to run yet, and a later src assignment or text
+        // change must reconsider it (the create -> append ->
+        // set src sequence depends on this).
+        if (string.IsNullOrWhiteSpace(source)) return;
+        state.AlreadyStarted = true;
+        ExecuteDynamicInlineScript(node, source);
+    }
+
+    /// <summary>The classic-script type test, mirroring the
+    /// navigation pass's IsExecutableScriptType (BrowserPageView):
+    /// an empty or missing type and the JavaScript MIME spellings
+    /// are executable classic types. Kept in step with the pass
+    /// by the section-146 fixtures, which exercise the
+    /// classification on the dynamic path.</summary>
+    private static bool IsClassicScriptType(string? typeAttribute)
+    {
+        if (string.IsNullOrEmpty(typeAttribute)) return true;
+        return typeAttribute.ToLowerInvariant() is
+            "text/javascript" or "application/javascript" or "text/ecmascript" or "application/ecmascript"
+            or "text/jscript" or "text/livescript" or "text/x-javascript" or "application/x-javascript";
+    }
+
+    private string ScriptTextOf(BrowserDocument.Node node)
+    {
+        var builder = new StringBuilder();
+        foreach (var descendant in document.Descendants(node))
+            if (descendant.Kind == BrowserNodeKind.Text) builder.Append(descendant.Text);
+        return builder.ToString();
+    }
+
+    /// <summary>Executes a dynamic inline classic script
+    /// synchronously, on the inserting operation's stack: a
+    /// nested JSEvaluateScript inside the host callback that
+    /// triggered preparation -- supported by the engine gate's
+    /// reentrancy (step 0, Q2) and proven by the section-146
+    /// ordering fixture. A throw is the page's uncaught error:
+    /// recorded on the state record and logged; it does not
+    /// propagate into the DOM operation, and no element error
+    /// event fires for it (error events are resource failures;
+    /// DS2's result type keeps the two apart).</summary>
+    private void ExecuteDynamicInlineScript(BrowserDocument.Node node, string source)
+    {
+        var state = GetOrCreateScriptState(node);
+        PushCurrentScript(node);
+        try
+        {
+            var jsSource = JSStringCreateWithUTF8CString(source);
+            var jsUrl = navigation?.CurrentUrl is { } url ? JSStringCreateWithUTF8CString(url) : IntPtr.Zero;
+            try
+            {
+                JSEvaluateScript(context, jsSource, IntPtr.Zero, jsUrl, 1, out var exception);
+                if (exception != IntPtr.Zero)
+                {
+                    state.LastError = ToManagedString(context, exception);
+                    BrowserDebugLog.Log("script", $"dynamic inline script threw: {state.LastError}");
+                }
+            }
+            finally
+            {
+                JSStringRelease(jsSource);
+                if (jsUrl != IntPtr.Zero) JSStringRelease(jsUrl);
+            }
+        }
+        finally { PopCurrentScript(); }
+    }
+
+    /// <summary>The coordinator-owned currentScript stack:
+    /// pushed for the duration of every classic script execution
+    /// (the navigation pass's, through the engine, and dynamic
+    /// inline execution here) and popped on completion, so a
+    /// script that synchronously inserts another script sees its
+    /// own association restored afterwards. Module evaluation
+    /// never pushes; timer and event callbacks run unpushed and
+    /// read null.</summary>
+    internal void PushCurrentScript(BrowserDocument.Node node) => currentScriptStack.Push(node);
+
+    internal void PopCurrentScript()
+    {
+        if (currentScriptStack.Count > 0) currentScriptStack.Pop();
+    }
+
+    private static IntPtr GetCurrentScript(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var bindings = target.Bindings;
+        return bindings.currentScriptStack.Count > 0
+            ? bindings.WrapElement(bindings.currentScriptStack.Peek())
+            : JSValueMakeNull(ctx);
+    }
+
+    /// <summary>Records that the navigation pass executed this
+    /// script element (called through the engine from the pass's
+    /// execution path): the already-started flag is what a later
+    /// clone carries, so a clone of an executed parser script
+    /// does not execute either.</summary>
+    internal void MarkScriptExecuted(BrowserDocument.Node node)
+    {
+        var state = GetOrCreateScriptState(node);
+        state.AlreadyStarted = true;
+        if (state.Preparation == ScriptPreparation.Unprepared)
+            state.Preparation = ScriptPreparation.Prepared;
+    }
+
+    /// <summary>Fragment-parsing provenance (innerHTML,
+    /// insertAdjacentHTML): scripts the fragment parser produces
+    /// are marked already-started at creation -- they must never
+    /// execute, however they are later inserted -- EXCEPT inside
+    /// template content, where inertness comes from
+    /// connectedness instead, so a stamped clone of template
+    /// content executes (the Chrome shape). Called at the two
+    /// InsertFragment call sites with exactly the roots that
+    /// parse inserted, inside the same operation -- ahead of
+    /// the drain.</summary>
+    private void NoteFragmentScripts(IReadOnlyList<BrowserDocument.Node> insertedRoots, BrowserDocument.Node insertionScope)
+    {
+        void Visit(BrowserDocument.Node node, bool inertZone)
+        {
+            if (IsScriptElement(node))
+            {
+                var state = GetOrCreateScriptState(node);
+                state.Provenance = ScriptProvenance.Fragment;
+                if (!inertZone) state.AlreadyStarted = true;
+            }
+            foreach (var child in node.Children) Visit(child, inertZone);
+            if (document.TemplateContentOf(node) is { } content)
+                foreach (var child in content.Children) Visit(child, true);
+        }
+        var scopeInert = InTemplateContent(insertionScope);
+        foreach (var root in insertedRoots) Visit(root, scopeInert);
+    }
+
+    /// <summary>Cloning carries the source's already-started
+    /// flag (the standard's cloning steps for script elements):
+    /// a clone of a started script never executes; a clone of an
+    /// unstarted one is a fresh script-created element (its
+    /// creation was stamped by the create case in the mutation
+    /// handler) and executes on insertion.</summary>
+    private void CarryScriptStateToClone(BrowserDocument.Node source, BrowserDocument.Node clone)
+    {
+        void Carry(BrowserDocument.Node sourceNode, BrowserDocument.Node cloneNode)
+        {
+            if (IsScriptElement(sourceNode) && IsScriptElement(cloneNode))
+            {
+                var sourceState = ScriptStateOf(sourceNode);
+                var cloneState = GetOrCreateScriptState(cloneNode);
+                cloneState.AlreadyStarted = sourceState.AlreadyStarted;
+                cloneState.Preparation = ScriptPreparation.Unprepared;
+            }
+            var sourceChildren = sourceNode.Children;
+            var cloneChildren = cloneNode.Children;
+            for (int i = 0; i < sourceChildren.Count && i < cloneChildren.Count; i++)
+                Carry(sourceChildren[i], cloneChildren[i]);
+            if (document.TemplateContentOf(sourceNode) is { } sourceContent && document.TemplateContentOf(cloneNode) is { } cloneContent)
+            {
+                var sourceContentChildren = sourceContent.Children;
+                var cloneContentChildren = cloneContent.Children;
+                for (int i = 0; i < sourceContentChildren.Count && i < cloneContentChildren.Count; i++)
+                    Carry(sourceContentChildren[i], cloneContentChildren[i]);
+            }
+        }
+        Carry(source, clone);
+    }
+
+    // ---- DS1: the HTMLScriptElement members ----------------------
+    // Class-table-shaped callbacks registered on the interface
+    // prototype by InstallMigratedMembers group (7), dispatched
+    // through the brand-validating adapters (ScriptElement
+    // brand). src is the exception: it reuses the shared table
+    // implementation (GetSrc / SetSrc) directly.
+
+    private static IntPtr GetScriptReflectedAttribute(IntPtr ctx, IntPtr obj, string name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Node.GetAttribute(name) ?? "");
+    }
+
+    private static bool SetScriptReflectedAttribute(IntPtr ctx, IntPtr obj, string name, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, name, ToManagedString(ctx, value)));
+    }
+
+    private static IntPtr GetScriptBooleanAttribute(IntPtr ctx, IntPtr obj, string name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return JSValueMakeBoolean(ctx, target is not null && target.Node.GetAttribute(name) is not null);
+    }
+
+    private static bool SetScriptBooleanAttribute(IntPtr ctx, IntPtr obj, string name, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            if (JSValueToBoolean(ctx, value)) target.Bindings.document.SetAttribute(target.Node, name, "");
+            else target.Bindings.document.RemoveAttribute(target.Node, name);
+        });
+    }
+
+    /// <summary>script.async: the getter is the force-async
+    /// state OR the content attribute (the standard's rule); the
+    /// setter mutates the internal state only -- it never
+    /// touches the content attribute. Recorded edge (DS1): a
+    /// parser-inserted script carrying the attribute whose
+    /// async property is set false still reads true here,
+    /// because the state record keeps no parser-side force-async
+    /// distinction; Chrome reads false. The loader-relevant
+    /// population (created scripts, attribute-less) is exact.</summary>
+    private static IntPtr GetScriptAsync(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx,
+            target.Bindings.ScriptStateOf(target.Node).ForceAsync || target.Node.GetAttribute("async") is not null);
+    }
+
+    private static bool SetScriptAsync(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        target.Bindings.GetOrCreateScriptState(target.Node).ForceAsync = JSValueToBoolean(ctx, value);
+        return true;
+    }
+
+    private static IntPtr GetScriptDefer(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetScriptBooleanAttribute(ctx, obj, "defer", out exception);
+
+    private static bool SetScriptDefer(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
+        SetScriptBooleanAttribute(ctx, obj, "defer", value, out exception);
+
+    private static IntPtr GetScriptNoModule(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetScriptBooleanAttribute(ctx, obj, "nomodule", out exception);
+
+    private static bool SetScriptNoModule(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
+        SetScriptBooleanAttribute(ctx, obj, "nomodule", value, out exception);
+
+    private static IntPtr GetScriptType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetScriptReflectedAttribute(ctx, obj, "type", out exception);
+
+    private static bool SetScriptType(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
+        SetScriptReflectedAttribute(ctx, obj, "type", value, out exception);
+
+    private static IntPtr GetScriptReferrerPolicy(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetScriptReflectedAttribute(ctx, obj, "referrerpolicy", out exception);
+
+    private static bool SetScriptReferrerPolicy(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
+        SetScriptReflectedAttribute(ctx, obj, "referrerpolicy", value, out exception);
+
+    /// <summary>script.integrity: content-attribute reflection
+    /// only. No SRI enforcement exists anywhere in the fetch
+    /// pipeline (step 0, Q6); the surface does not imply any.</summary>
+    private static IntPtr GetScriptIntegrity(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetScriptReflectedAttribute(ctx, obj, "integrity", out exception);
+
+    private static bool SetScriptIntegrity(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
+        SetScriptReflectedAttribute(ctx, obj, "integrity", value, out exception);
+
+    /// <summary>script.text: the concatenated child text (the
+    /// same walk as textContent); the setter replaces all
+    /// children with one text node -- its mutations re-enter
+    /// preparation through the journal like any other text
+    /// change.</summary>
+    private static IntPtr GetScriptText(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target is null ? "" : target.Bindings.ScriptTextOf(target.Node));
+    }
+
+    private static bool SetScriptText(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            var node = target.Node;
+            foreach (var child in node.Children) document.Remove(node, child);
+            var text = ToManagedString(ctx, value);
+            if (text.Length > 0) document.Insert(node, document.CreateText(text));
+        });
+    }
+
+    /// <summary>script.crossOrigin: the CORS settings attribute
+    /// reflection -- absent reads null, "use-credentials" (any
+    /// case) reads "use-credentials", anything else present
+    /// reads "anonymous"; the setter sanitizes the same way and
+    /// null removes the attribute.</summary>
+    private static IntPtr GetScriptCrossOrigin(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var attribute = target.Node.GetAttribute("crossorigin");
+        if (attribute is null) return JSValueMakeNull(ctx);
+        return MakeString(ctx, string.Equals(attribute, "use-credentials", StringComparison.OrdinalIgnoreCase) ? "use-credentials" : "anonymous");
+    }
+
+    private static bool SetScriptCrossOrigin(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            if (JSValueIsNull(ctx, value) || JSValueIsUndefined(ctx, value))
+                target.Bindings.document.RemoveAttribute(target.Node, "crossorigin");
+            else
+            {
+                var text = ToManagedString(ctx, value);
+                target.Bindings.document.SetAttribute(target.Node, "crossorigin",
+                    string.Equals(text, "use-credentials", StringComparison.OrdinalIgnoreCase) ? "use-credentials" : "anonymous");
+            }
+        });
+    }
+
+    /// <summary>The script event-handler attributes (onload /
+    /// onerror): the handler-property half of the one listeners
+    /// registry, mirroring the window handler properties
+    /// (WindowHandlerSet) -- replacing the property removes the
+    /// old IsHandlerProp registration, a callable value is
+    /// protected and registered, anything else clears the slot.
+    /// The value store is per (node, type). Delivery of load /
+    /// error is DS2's; the attribute surface and its
+    /// registration land now.</summary>
+    private static IntPtr GetScriptHandler(IntPtr ctx, IntPtr obj, string type, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        return target.Bindings.scriptHandlerValues.TryGetValue(target.Node.Id + "\n" + type, out var fn) ? fn : JSValueMakeNull(ctx);
+    }
+
+    private static bool SetScriptHandler(IntPtr ctx, IntPtr obj, string type, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var bindings = target.Bindings;
+        if (!bindings.listeners.TryGetValue(target.Node.Id, out var byType)) bindings.listeners[target.Node.Id] = byType = new(StringComparer.Ordinal);
+        if (!byType.TryGetValue(type, out var list)) byType[type] = list = [];
+        var old = list.FindIndex(e => e.IsHandlerProp);
+        if (old >= 0) { JSValueUnprotect(bindings.context, list[old].Function); list.RemoveAt(old); }
+        bindings.scriptHandlerValues.Remove(target.Node.Id + "\n" + type);
+        if (JSValueIsObject(ctx, value) && JSObjectIsFunction(ctx, value))
+        {
+            JSValueProtect(bindings.context, value);
+            list.Add(new ListenerEntry(value, false, false, true));
+            bindings.scriptHandlerValues[target.Node.Id + "\n" + type] = value;
+        }
+        return true;
+    }
+
+    private static IntPtr GetScriptOnload(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetScriptHandler(ctx, obj, "load", out exception);
+
+    private static bool SetScriptOnload(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
+        SetScriptHandler(ctx, obj, "load", value, out exception);
+
+    private static IntPtr GetScriptOnerror(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetScriptHandler(ctx, obj, "error", out exception);
+
+    private static bool SetScriptOnerror(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
+        SetScriptHandler(ctx, obj, "error", value, out exception);
 
     private void ForEachInComposedTree(BrowserDocument.Node node, Action<BrowserDocument.Node> action)
     {
@@ -16796,6 +17462,7 @@ internal sealed class DomBindings : IDisposable
         abortSignals.Clear();
         document.Mutated -= OnDocumentMutated;
         document.Mutated -= OnDocumentMutatedForCustomElements;
+        document.Mutated -= OnDocumentMutatedForScripts;
         foreach (var definition in customElementRegistry.Values)
             if (definition.Ctor != IntPtr.Zero) JSValueUnprotect(context, definition.Ctor);
         customElementRegistry.Clear();

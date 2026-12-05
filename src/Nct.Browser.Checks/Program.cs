@@ -10288,6 +10288,89 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("145: skipped (no Lexbor/JSC)");
 
+// ---- 146. Dynamic scripts DS1: script-element state, the
+// genuine HTMLScriptElement interface, preparation triggers,
+// synchronous inline execution, document.currentScript.
+// (Design + step-0 evidence: tasks-lists/
+// youtube-capability-programme.md, DS1.) DS1 prepares external
+// scripts but does NOT fetch them: the fetcher records every
+// request, and the section asserts the dynamic external URLs
+// are never requested, while the parser async script (the
+// navigation pass's own fetch) demonstrably is.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ds146Fetch = new DS146Fetcher();
+    using var view146 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ds146Fetch), ds146Fetch, networkGrant);
+    await view146.NavigateAsync(new Uri("https://ds146.test/"));
+    await view146.RunScriptsAsync();
+    string S146(string s) => view146.Evaluate(s) as string ?? "";
+    bool B146(string s) => S146(s) == "yes";
+    Check(B146("window.__cs1ok === true ? 'yes' : 'no'"),
+        "146: a parser script sees document.currentScript === itself during the navigation pass");
+    Check(S146("window.__order.join(',')") == "parser2,parserAsync",
+        "146: the pass runs the inline and async parser scripts (async fetched by the pass, in-order otherwise)");
+    Check(S146("window.__csAsync") == "https://ds146.test/parser-async.js",
+        "146: an async parser script also executes with currentScript set to its element");
+    Check(B146("document.currentScript === null ? 'yes' : 'no'"),
+        "146: document.currentScript is null outside script execution");
+    view146.Evaluate("window.__timerCs = 'unset'; setTimeout(function(){ window.__timerCs = document.currentScript === null ? 'null' : 'set'; }, 0);");
+    view146.PumpScriptTasks();
+    var timerCs146 = "";
+    for (var i = 0; i < 300 && timerCs146 != "null"; i++) { timerCs146 = S146("window.__timerCs"); if (timerCs146 != "null") await Task.Delay(10); }
+    Check(timerCs146 == "null",
+        "146: document.currentScript is null inside a timer callback (no stale association)");
+    Check(B146("(function(){ var s = document.createElement('script'); s.textContent = 'window.__unconnected = 1;'; return typeof window.__unconnected === 'undefined' ? 'yes' : 'no'; })()"),
+        "146: a created-but-unconnected inline script does not execute");
+    Check(B146("(function(){ window.__log = []; window.__sDyn = null; var s = document.createElement('script'); window.__sDyn = s; s.textContent = \"window.__log.push('script'); window.__csDyn = document.currentScript === window.__sDyn;\"; window.__log.push('before'); document.body.appendChild(s); window.__log.push('after'); return (window.__log.join(',') === 'before,script,after' && window.__csDyn === true && document.currentScript === null) ? 'yes' : 'no'; })()"),
+        "146: a connected inline script executes SYNCHRONOUSLY at insertion (before/script/after), with currentScript === itself, restored to null afterwards");
+    Check(B146("(function(){ var s = document.createElement('script'); document.body.appendChild(s); var before = typeof window.__textTrig; s.textContent = 'window.__textTrig = 1;'; return (before === 'undefined' && window.__textTrig === 1) ? 'yes' : 'no'; })()"),
+        "146: an empty connected script is reconsidered when its child text changes (textContent)");
+    Check(B146("(function(){ var s = document.createElement('script'); document.body.appendChild(s); s.text = 'window.__textTrig2 = 2;'; return (window.__textTrig2 === 2 && s.text === 'window.__textTrig2 = 2;') ? 'yes' : 'no'; })()"),
+        "146: script.text sets the child text (and reads it back), and the change triggers execution");
+    Check(B146("(function(){ var s = document.createElement('script'); document.body.appendChild(s); s.src = 'https://ds146.test/dynamic-ext.js'; return s.getAttribute('src') === 'https://ds146.test/dynamic-ext.js' ? 'yes' : 'no'; })()"),
+        "146: create -> append -> set src (the base loader's property path) prepares the element: the attribute lands");
+    Check(B146("(function(){ var s = document.createElement('script'); s.src = 'https://ds146.test/dynamic-ext2.js'; document.body.appendChild(s); return s.src === 'https://ds146.test/dynamic-ext2.js' ? 'yes' : 'no'; })()"),
+        "146: src set before insertion also prepares (and the getter resolves it absolutely)");
+    Check(B146("(function(){ var list = document.scripts; for (var i = 0; i < list.length; i++) if (list[i].src === 'https://ds146.test/dynamic-ext.js') return 'yes'; return 'no'; })()"),
+        "146: document.scripts includes the dynamically inserted external script");
+    Check(B146("(function(){ var d = document.createElement('div'); var s = document.createElement('script'); s.textContent = 'window.__subtree = 1;'; d.appendChild(s); var detached = typeof window.__subtree; document.body.appendChild(d); return (detached === 'undefined' && window.__subtree === 1) ? 'yes' : 'no'; })()"),
+        "146: inserting a connected subtree executes its descendant inline scripts (and not before, while detached)");
+    Check(B146("(function(){ var h = document.getElementById('host'); h.innerHTML = '<script>window.__ihRan = 1;</' + 'script>'; var sc = h.querySelector('script'); document.body.appendChild(sc); return typeof window.__ihRan === 'undefined' ? 'yes' : 'no'; })()"),
+        "146: an innerHTML-created script never executes -- not at insertion, and not when the same element is later moved into the body (fragment provenance, not a blanket rule)");
+    Check(B146("(function(){ window.__dupCount = 0; var s = document.createElement('script'); s.textContent = 'window.__dupCount++;'; document.body.appendChild(s); s.remove(); document.body.appendChild(s); return window.__dupCount === 1 ? 'yes' : 'no'; })()"),
+        "146: remove + reinsert of a started script does not execute it again (removal does not clear started state)");
+    Check(B146("(function(){ window.__cloneSrc = 0; var s = document.createElement('script'); s.textContent = 'window.__cloneSrc++;'; document.body.appendChild(s); var c = s.cloneNode(true); document.body.appendChild(c); var afterStartedClone = window.__cloneSrc; var s2 = document.createElement('script'); s2.textContent = 'window.__cloneSrc += 10;'; var c2 = s2.cloneNode(true); document.body.appendChild(c2); return (afterStartedClone === 1 && window.__cloneSrc === 11) ? 'yes' : 'no'; })()"),
+        "146: cloning carries already-started (a started script's clone does not execute; an unstarted script's clone does)");
+    Check(B146("(function(){ var s = document.createElement('script'); s.type = 'text/plain'; s.textContent = 'window.__plainRan = 1;'; document.body.appendChild(s); return typeof window.__plainRan === 'undefined' ? 'yes' : 'no'; })()"),
+        "146: a non-JavaScript type is not evaluated");
+    Check(B146("(function(){ var s = document.createElement('script'); s.type = 'module'; s.textContent = 'window.__modRan = 1;'; document.body.appendChild(s); return typeof window.__modRan === 'undefined' ? 'yes' : 'no'; })()"),
+        "146: a dynamic module script is classified and deferred in DS1 (not executed; DS3 owns module preparation)");
+    Check(B146("typeof window.__tplRan === 'undefined' ? 'yes' : 'no'"),
+        "146: a template content script stays inert (never prepared while in the template)");
+    Check(B146("(function(){ var tpl = document.getElementById('tpl'); document.body.appendChild(tpl.content.cloneNode(true)); return window.__tplRan === 1 ? 'yes' : 'no'; })()"),
+        "146: a stamped clone of template content DOES execute on insertion (inertness is connectedness, not the started flag)");
+    Check(B146("(function(){ window.__nest = []; var a = document.createElement('script'); window.__nestA = a; a.textContent = \"window.__nest.push(document.currentScript === window.__nestA ? 1 : -1); var b = document.createElement('script'); window.__nestB = b; b.textContent = 'window.__nest.push(document.currentScript === window.__nestB ? 2 : -2)'; document.body.appendChild(b); window.__nest.push(document.currentScript === window.__nestA ? 3 : -3);\"; document.body.appendChild(a); window.__nest.push(document.currentScript === null ? 4 : -4); return window.__nest.join(',') === '1,2,3,4' ? 'yes' : 'no'; })()"),
+        "146: the currentScript stack nests (an inline script inserting another inline script: inner sees itself, outer's association is restored, top level is null)");
+    Check(B146("(function(){ var names = ['src','async','type','text','defer','crossOrigin','referrerPolicy','integrity','noModule','onload','onerror']; for (var i = 0; i < names.length; i++) { var d = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, names[i]); if (!d || typeof d.get !== 'function' || typeof d.set !== 'function') return 'no'; } return 'yes'; })()"),
+        "146: HTMLScriptElement.prototype carries own accessor descriptors for all eleven DS1 members");
+    Check(B146("(function(){ var s = document.createElement('script'); return (HTMLScriptElement.prototype.isPrototypeOf(s) && s instanceof HTMLScriptElement && Object.prototype.toString.call(s) === '[object HTMLScriptElement]') ? 'yes' : 'no'; })()"),
+        "146: the interface prototype is genuinely in a script element's chain (isPrototypeOf, instanceof, @@toStringTag)");
+    Check(B146("(function(){ var created = document.createElement('script'); var out = []; out.push(created.async === true); created.async = false; out.push(created.async === false); out.push(created.getAttribute('async') === null); var withAttr = document.createElement('script'); withAttr.setAttribute('async', ''); out.push(withAttr.async === true); out.push(document.getElementById('self').async === false); out.push(document.getElementById('pasync').async === true); return out.every(function(x){ return x; }) ? 'yes' : 'no'; })()"),
+        "146: async semantics -- created scripts start force-async, the setter mutates state only (no attribute), the attribute alone reads true, a parser script without the attribute reads false");
+    Check(B146("(function(){ var s = document.createElement('script'); s.type = 'text/plain'; var t1 = s.getAttribute('type') === 'text/plain' && s.type === 'text/plain'; s.defer = true; var d1 = s.getAttribute('defer') === '' && s.defer === true; s.defer = false; var d2 = s.getAttribute('defer') === null && s.defer === false; s.noModule = true; var n1 = s.hasAttribute('nomodule') && s.noModule === true; s.crossOrigin = 'use-credentials'; var c1 = s.getAttribute('crossorigin') === 'use-credentials' && s.crossOrigin === 'use-credentials'; s.crossOrigin = 'bogus'; var c2 = s.crossOrigin === 'anonymous'; s.crossOrigin = null; var c3 = s.crossOrigin === null && s.getAttribute('crossorigin') === null; s.referrerPolicy = 'no-referrer'; var r1 = s.getAttribute('referrerpolicy') === 'no-referrer' && s.referrerPolicy === 'no-referrer'; s.integrity = 'sha384-x'; var i1 = s.getAttribute('integrity') === 'sha384-x' && s.integrity === 'sha384-x'; return (t1 && d1 && d2 && n1 && c1 && c2 && c3 && r1 && i1) ? 'yes' : 'no'; })()"),
+        "146: reflection round-trips -- type, defer, noModule, crossOrigin (CORS sanitization), referrerPolicy, integrity");
+    Check(B146("(function(){ var s = document.createElement('script'); if (s.onload !== null || s.onerror !== null) return 'no'; var f = function(){}; s.onload = f; var a = s.onload === f; s.onload = null; var b = s.onload === null; var g = function(){}; s.onerror = g; var c = s.onerror === g; return (a && b && c) ? 'yes' : 'no'; })()"),
+        "146: onload / onerror are working event-handler attributes (round-trip, null clears; delivery is DS2's)");
+    Check(B146("(function(){ var s = document.createElement('script'); var empty = s.src === ''; s.src = '/rel.js'; return (empty && s.src === 'https://ds146.test/rel.js' && s.getAttribute('src') === '/rel.js') ? 'yes' : 'no'; })()"),
+        "146: src reflection -- empty reads '', the getter resolves against the document URL, the setter writes the attribute verbatim");
+    Check(ds146Fetch.Requested.Exists(u => u.Contains("parser-async")),
+        "146: fetcher sanity -- the navigation pass DID fetch the parser async script");
+    Check(!ds146Fetch.Requested.Exists(u => u.Contains("dynamic-ext")),
+        "146: DS1 does not fetch dynamic external scripts (preparation is recorded; fetching is DS2's)");
+    Console.WriteLine("Dynamic scripts DS1 checks passed");
+}
+else Console.WriteLine("146: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -12541,4 +12624,38 @@ sealed class GC144Fetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class DS146Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"host\"></div>"
+        + "<template id=\"tpl\"><script>window.__tplRan = (window.__tplRan || 0) + 1;</script></template>"
+        + "<script id=\"self\">window.__cs1ok = document.currentScript === document.getElementById('self');</script>"
+        + "<script>window.__order = []; window.__order.push('parser2');</script>"
+        + "<script id=\"pasync\" src=\"https://ds146.test/parser-async.js\" async></script>"
+        + "</body></html>";
+
+    public readonly List<string> Requested = new();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        lock (Requested) Requested.Add(uri.AbsoluteUri);
+        return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+    }
+
+    // Subresources travel the checked path (the stub-transport
+    // pattern of the ordering sections): the policy check runs,
+    // the request is recorded, and only the parser async script
+    // exists. A dynamic-script fetch in DS1 would land here and
+    // be caught by the section's never-requested assertion.
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (Requested) Requested.Add(uri.AbsoluteUri);
+        if (uri.AbsolutePath == "/parser-async.js")
+            return Task.FromResult(new FetchedPage(uri, 200, "text/javascript", "utf-8",
+                Encoding.UTF8.GetBytes("window.__order = window.__order || []; window.__order.push('parserAsync'); window.__csAsync = document.currentScript ? document.currentScript.getAttribute('src') : 'none';")));
+        return Task.FromResult(new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")));
+    }
 }

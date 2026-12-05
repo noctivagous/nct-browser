@@ -2729,7 +2729,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         // Executes one fetched/inline source. Returns false when the
         // run must stop (the page's context was disposed mid-flight).
-        bool ExecuteSource(int idx, string source, string label = "inline", string? sourceUrl = null)
+        bool ExecuteSource(BrowserDocument.Node scriptNode, int idx, string source, string label = "inline", string? sourceUrl = null)
         {
             var scriptTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
             if (string.IsNullOrWhiteSpace(source)) { context.Trace.End(scriptTrace, TraceState.Skipped, "Empty script"); return true; }
@@ -2737,9 +2737,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var evalWatch = System.Diagnostics.Stopwatch.StartNew();
             if (Environment.GetEnvironmentVariable("NCT_SPIN_TRACE") == "1")
                 BrowserDebugLog.Log("spin", $"script {idx} ({label}) evaluate start");
-            try { engine.Evaluate(source, sourceUrl); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
-            catch (JavaScriptException ex) { context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
+            // DS1: the pass's classic executions carry the
+            // coordinator's currentScript association, and each
+            // executed element is marked on the script state
+            // record (a later clone inherits already-started). A
+            // throw still counts as executed: the script ran.
+            engine.PushCurrentScript(scriptNode);
+            try { engine.Evaluate(source, sourceUrl); engine.MarkScriptExecuted(scriptNode); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
+            catch (JavaScriptException ex) { engine.MarkScriptExecuted(scriptNode); context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
             catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {idx}: the page's script context was disposed (page replaced)"); return false; }
+            finally { engine.PopCurrentScript(); }
         }
 
         // Module scripts (native — the custom JavaScriptCore
@@ -2886,6 +2893,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch (OperationCanceledException) { context.Trace.End(moduleTrace, TraceState.Cancelled, "navigation stopped"); return false; }
             catch (ObjectDisposedException) { context.Trace.End(moduleTrace, TraceState.Cancelled, "Page disposed"); return false; }
+            // DS1: an evaluated module element is started on the
+            // state record too (success or evaluation error --
+            // the element ran; cancellation and disposal return
+            // above without marking).
+            engine.MarkScriptExecuted(script);
             if (error is not null)
             {
                 context.Trace.End(moduleTrace, TraceState.Failed, error);
@@ -2903,11 +2915,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // while an in-order fetch is outstanding (the parser-blocking
         // window, in this architecture), and in completion order at
         // the end of the pass.
-        var pendingAsync = new List<Task<(int Index, string Src, string? Source, string? Error)>>();
-        async Task<(int, string, string?, string?)> FetchAsyncScript(int idx, string src)
+        var pendingAsync = new List<Task<(int Index, string Src, string? Source, string? Error, BrowserDocument.Node Node)>>();
+        async Task<(int, string, string?, string?, BrowserDocument.Node)> FetchAsyncScript(BrowserDocument.Node script, int idx, string src)
         {
-            try { var target = new Uri(context.Uri!, src); return (idx, src, Decode(await FetchCheckedForContextAsync(context, target, cancellationToken)), null); }
-            catch (Exception ex) { return (idx, src, null, ex.Message); }
+            try { var target = new Uri(context.Uri!, src); return (idx, src, Decode(await FetchCheckedForContextAsync(context, target, cancellationToken)), null, script); }
+            catch (Exception ex) { return (idx, src, null, ex.Message, script); }
         }
         async Task<bool> DrainAsync(bool waitForAll)
         {
@@ -2922,10 +2934,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 foreach (var t in completed) pendingAsync.Remove(t);
                 foreach (var t in completed)
                 {
-                    var (idx, src, source, error) = await t;
+                    var (idx, src, source, error, node) = await t;
                     if (!ReferenceEquals(current, context)) { diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded"); return false; }
                     if (error is not null) { diagnostics.Add($"script {idx}: fetch failed ({src}): {error}"); continue; }
-                    if (!ExecuteSource(idx, source!, src, context.Uri is null ? null : new Uri(context.Uri, src).AbsoluteUri)) return false;
+                    if (!ExecuteSource(node, idx, source!, src, context.Uri is null ? null : new Uri(context.Uri, src).AbsoluteUri)) return false;
                 }
             }
             return true;
@@ -2966,7 +2978,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
             }
             else source = TextOf(script);
-            return ExecuteSource(idx, source, script.GetAttribute("src") ?? "inline", sourceUrl);
+            return ExecuteSource(script, idx, source, script.GetAttribute("src") ?? "inline", sourceUrl);
         }
 
         int index = 0;
@@ -2999,7 +3011,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (script.GetAttribute("src") is { Length: > 0 } asyncSrc && script.GetAttribute("async") is not null)
             {
                 if (context.Uri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {asyncSrc}"); continue; }
-                pendingAsync.Add(FetchAsyncScript(index, asyncSrc));
+                pendingAsync.Add(FetchAsyncScript(script, index, asyncSrc));
                 continue;
             }
             if (!await DrainAsync(waitForAll: false)) return diagnostics;

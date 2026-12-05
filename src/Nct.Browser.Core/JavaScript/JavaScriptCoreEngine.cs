@@ -363,6 +363,45 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    /// <summary>Pushes the script element a classic script
+    /// execution belongs to onto the bindings' currentScript
+    /// stack (DS1): the view's script pass pushes around every
+    /// classic Evaluate; dynamic inline execution pushes inside
+    /// the bindings themselves. Module evaluation never
+    /// pushes.</summary>
+    public void PushCurrentScript(BrowserDocument.Node node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.PushCurrentScript(node);
+        }
+    }
+
+    public void PopCurrentScript()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.PopCurrentScript();
+        }
+    }
+
+    /// <summary>Marks a script element executed (DS1): the
+    /// navigation pass reports each parser script it runs, so
+    /// the coordinator's state record carries the
+    /// already-started fact a later clone inherits.</summary>
+    public void MarkScriptExecuted(BrowserDocument.Node node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.MarkScriptExecuted(node);
+        }
+    }
+
     /// <summary>Fires a lifecycle event at the window (DOMContentLoaded's
     /// window step, load) through the DOM bindings.</summary>
     public bool DispatchWindowEvent(string type)
