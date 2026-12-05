@@ -11158,6 +11158,55 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("150: skipped (no Lexbor/JSC)");
 
+// ---- 151. Animation frames under the task pump (kevlar
+// construction diagnosis). The presentation pulse fired only
+// from inside a layout run (and from explicit host pulses), so
+// a clean document in headless operation received NO frames:
+// frame-scheduled work starved while timers and observers ran
+// (the kevlar app's post-boot initialization never ran; its
+// ytd-app.data was never assigned and the browse tree never
+// stamped). The pump now turns the pulse when a frame callback
+// is pending. These checks drive the page with PumpScriptTasks
+// ALONE - no PulseAnimationFrame, no Relayout - the exact
+// driving the headless settle performs.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher151 = new KC151Fetcher();
+    using var view151 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher151), fetcher151, networkGrant);
+    string S151(string expr) => view151.Evaluate(expr)?.ToString() ?? "";
+    bool B151(string expr) => S151(expr) == "yes";
+    async Task<bool> Wait151(string expr, int timeoutMs = 15000)
+    {
+        var sw151 = System.Diagnostics.Stopwatch.StartNew();
+        while (sw151.ElapsedMilliseconds < timeoutMs)
+        {
+            view151.PumpScriptTasks();
+            if (B151(expr)) return true;
+            await Task.Delay(15);
+        }
+        return B151(expr);
+    }
+    await view151.NavigateAsync(new Uri("https://kc151.test/"));
+    await view151.RunScriptsAsync();
+    Check(B151("typeof window.__frames !== 'undefined' && window.__frames.length === 0 ? 'yes' : 'no'"),
+        "151: a registered rAF callback has not run before the first pump turn (no synchronous delivery)");
+    Check(await Wait151("window.__frames.length >= 3 ? 'yes' : 'no'"),
+        "151: rAF callbacks are delivered by PumpScriptTasks alone (no explicit pulse, no relayout)");
+    Check(B151("window.__frames.slice(0, 3).map(function (f) { return parseInt(f.split('@')[0], 10); }).join(',') === '0,1,2' ? 'yes' : 'no'"),
+        "151: frame generations run in registration order, one generation per frame");
+    Check(B151("(function () { var ts = window.__frames.map(function (f) { return parseInt(f.split('@')[1], 10); }); for (var i = 1; i < ts.length; i++) if (ts[i] < ts[i - 1]) return 'no'; return 'yes'; })()"),
+        "151: frame timestamps are non-decreasing under pump driving");
+    Check(await Wait151("!!document.getElementById('frame-built') ? 'yes' : 'no'"),
+        "151: frame-gated DOM construction completes under pump driving (the kevlar starvation shape)");
+    // Cancellation through the pump path.
+    view151.Evaluate("window.__cx151 = []; window.__cxId151 = requestAnimationFrame(function () { window.__cx151.push('x'); }); cancelAnimationFrame(window.__cxId151); requestAnimationFrame(function () { window.__cx151.push('y'); }); 'ok'");
+    Check(await Wait151("window.__cx151.length >= 1 ? 'yes' : 'no'") && B151("window.__cx151.join(',') === 'y' ? 'yes' : 'no'"),
+        "151: a cancelled callback never runs under pump driving; its successor does");
+    Console.WriteLine("Animation-frame pump checks passed");
+}
+else Console.WriteLine("151: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -13841,4 +13890,20 @@ sealed class DS147Fetcher : PageFetcher
             default: return Page(404, "");
         }
     }
+}
+sealed class KC151Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body><div id=\"host\"></div><script>"
+        + "window.__frames = []; window.__gen = 0;"
+        + "function step(t) {"
+        + " window.__frames.push(window.__gen + '@' + Math.round(t));"
+        + " window.__gen++;"
+        + " if (window.__gen === 3) { var d = document.createElement('div'); d.id = 'frame-built'; d.textContent = 'built'; document.getElementById('host').appendChild(d); }"
+        + " if (window.__gen < 6) requestAnimationFrame(step);"
+        + "}"
+        + "requestAnimationFrame(step);"
+        + "</" + "script></body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }

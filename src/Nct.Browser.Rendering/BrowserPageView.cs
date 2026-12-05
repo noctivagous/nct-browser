@@ -3145,12 +3145,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // wakes it and does the view-level image-discovery tail.
         if (OwnerPumpEnabled && context.ExecutionOwner is { } owner)
         {
+            PulseFrameIfRequested(context);
             owner.Signal();
             if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } ownerDoc && ownerDoc.Version != context.ImageDiscoveryVersion)
                 StartImageCollection(context, context.Uri, postScript: true);
             return 0;
         }
         var pumpWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+        PulseFrameIfRequested(context);
         var count = context.JsEngine?.RunTasks(maxTasks) ?? 0;
         if (pumpWatch is not null) WheelTrace.Log($"pump ran {count} task(s) in {pumpWatch.ElapsedMilliseconds}ms");
         if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } document && document.Version != context.ImageDiscoveryVersion)
@@ -3170,10 +3172,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context is null) return 0;
         if (OwnerPumpEnabled && context.ExecutionOwner is { } ownerSignal)
         {
+            PulseFrameIfRequested(context);
             ownerSignal.Signal();
             return 0;
         }
         if (context.JsEngine is not { } engine) return 0;
+        PulseFrameIfRequested(context);
         if (!engine.TryRunTasks(maxTasks, out var count))
         {
             WheelTrace.Log("pump skipped: gate busy");
@@ -4174,6 +4178,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal void PulseAnimationFrame()
     {
         if (current is { } context) PulseFrameCallback(context);
+    }
+
+    /// <summary>The presentation pulse, turned by the task pump:
+    /// when the page has requested an animation frame (the bindings
+    /// hold a one-shot frame callback on the context), a pump turn
+    /// fires it - the pulse only POSTS the callback delivery to the
+    /// page scheduler, so delivery itself remains a page task on
+    /// the execution owner. Before this, the pulse fired only from
+    /// inside a layout run (and from explicit host pulses): a page
+    /// whose document was clean - no layout invalidation, no
+    /// resources in flight - never received frames at all in
+    /// headless operation, so frame-scheduled work (the kevlar
+    /// app's post-boot initialization is the measured case) starved
+    /// while timers and observers ran normally. The pulse rides the
+    /// host's existing pump cadence (the settle loop, the shell
+    /// timer); it creates no new clock, and the one-shot slot makes
+    /// pump pulses and layout pulses compose without double
+    /// delivery. (YouTube parity programme, kevlar construction
+    /// diagnosis.)</summary>
+    private void PulseFrameIfRequested(PageContext context)
+    {
+        if (context.FrameCallback is not null && ReferenceEquals(current, context) && !context.IsDisposed)
+            PulseFrameCallback(context);
     }
 
     private sealed class AnimationBridge(BrowserPageView view, PageContext context) : IAnimationBridge
