@@ -3753,6 +3753,41 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
         }
 
+        /// <summary>A dynamic classic script fetch (DS2): the
+        /// checked transport alone - the per-hop policy check and
+        /// the private-network address gate with subresource
+        /// cookies, composed by FetchCheckedForContextAsync - and
+        /// no CORS evaluation: classic scripts are not CORS-gated,
+        /// so the final status, URL and bytes are delivered as
+        /// they arrived, and the bindings decide resource success
+        /// from the status. The completion rides the engine's
+        /// task queue through the view's queue helper, never
+        /// inline and never on the transport's continuation
+        /// thread.</summary>
+        public void FetchClassicScript(string url, Action<PageScriptFetchResult?, PageFetchFailure?> completion)
+        {
+            if (context.Token.IsCancellationRequested) return;
+            if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, url, out var target))
+            {
+                view.QueueScriptFetchCompletion(context, completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
+                return;
+            }
+            _ = RunAsync();
+            async Task RunAsync()
+            {
+                try
+                {
+                    var fetched = await view.FetchCheckedForContextAsync(context, target, context.Token);
+                    view.QueueScriptFetchCompletion(context, completion,
+                        new PageScriptFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.Bytes, fetched.CharacterSet), null);
+                }
+                catch (Exception ex)
+                {
+                    view.QueueScriptFetchCompletion(context, completion, null, new PageFetchFailure(ex.Message));
+                }
+            }
+        }
+
         /// <summary>Whether the transport's final URL is the
         /// requested target: scheme, authority, path and query must
         /// match. The fragment is ignored — fetch strips it before
@@ -3769,6 +3804,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.IsDisposed) return;
         try { context.JsEngine?.QueueTask(() => { if (!context.IsDisposed) completion(result, failure); }); }
         catch (ObjectDisposedException) { /* the page is gone; its promise never settles */ }
+    }
+
+    /// <summary>The classic-script sibling of
+    /// QueueFetchCompletion (DS2): the same delivery rule - a
+    /// disposed (replaced or torn-down) page never receives a
+    /// late result, and the completion runs as a task on the
+    /// page's engine queue, never on the transport's continuation
+    /// thread, so a fetch completion can never evaluate anything
+    /// from an arbitrary thread.</summary>
+    private void QueueScriptFetchCompletion(PageContext context, Action<PageScriptFetchResult?, PageFetchFailure?> completion, PageScriptFetchResult? result, PageFetchFailure? failure)
+    {
+        if (context.IsDisposed) return;
+        try { context.JsEngine?.QueueTask(() => { if (!context.IsDisposed) completion(result, failure); }); }
+        catch (ObjectDisposedException) { /* the page is gone; the script simply never completes */ }
     }
 
     private sealed class ControlBridge(BrowserPageView owner, PageContext context) : IControlBridge

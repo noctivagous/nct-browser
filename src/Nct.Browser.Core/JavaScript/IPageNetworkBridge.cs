@@ -16,6 +16,16 @@ public sealed record PageFetchResult(int Status, string FinalUrl, string? Conten
 /// page-visible terms.</summary>
 public sealed record PageFetchFailure(string Message);
 
+/// <summary>The outcome of a dynamic classic script fetch (DS2):
+/// the checked transport's final status and URL and the response
+/// bytes with their declared charset, unfiltered - a classic
+/// script is not CORS-gated, so no header set is exposed or
+/// evaluated and no origin grant is required for the source to
+/// execute. The bindings decode the bytes through the shared
+/// text-decoding boundary, exactly as the navigation pass does
+/// for its own script fetches.</summary>
+public sealed record PageScriptFetchResult(int Status, string FinalUrl, byte[] Bytes, string? CharacterSet);
+
 /// <summary>One fetch() call as the bindings parsed it (P3,
 /// extended by the Tier-2 slice): the URL (unresolved — the bridge
 /// resolves it against the page), the method, the author headers,
@@ -40,4 +50,20 @@ public sealed record PageFetchRequest(string Url, string Method, IReadOnlyList<K
 public interface IPageNetworkBridge
 {
     void Fetch(PageFetchRequest request, Action<PageFetchResult?, PageFetchFailure?> completion);
+
+    /// <summary>Starts a dynamic classic script fetch (DS2): a
+    /// GET through the host's checked transport (the per-hop
+    /// policy check and the private-network address gate, with
+    /// subresource cookies), with NO CORS evaluation - a classic
+    /// script executes whatever the checked transport delivers,
+    /// and the response's status alone decides resource success.
+    /// The URL is unresolved; the host resolves it against the
+    /// page, as for Fetch. The completion is invoked on the
+    /// engine's task queue, never inline and never on a transport
+    /// continuation thread; a page torn down before completion
+    /// simply never completes. The default fails closed: a host
+    /// that cannot serve classic scripts reports a resource
+    /// failure for every request.</summary>
+    void FetchClassicScript(string url, Action<PageScriptFetchResult?, PageFetchFailure?> completion)
+        => completion(null, new PageFetchFailure("This host does not serve classic script fetches."));
 }

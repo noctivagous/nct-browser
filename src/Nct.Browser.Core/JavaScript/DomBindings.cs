@@ -80,7 +80,18 @@ internal sealed class DomBindings : IDisposable
     // already execute under the owner's claim in owner mode).
     private enum ScriptProvenance { Parser, Created, Fragment }
     private enum ScriptPreparation { Unprepared, Prepared, NotExecutable, ModuleDeferred }
-    private enum ScriptFetchState { NotRequested }
+    private enum ScriptFetchState { NotRequested, Fetching, Fetched, Failed }
+
+    /// <summary>DS2's scheduling categories, fixed at preparation
+    /// from the record's force-async state: an async script's
+    /// delivery is posted the moment its fetch completes; an
+    /// ordered script (async = false assigned before preparation)
+    /// is delivered only when every ordered script prepared
+    /// before it has reached its own delivery. A later
+    /// async-property change does not move a prepared script
+    /// between categories -- preparation is when the standard
+    /// places the script on its list.</summary>
+    private enum ScriptScheduling { Async, Ordered }
 
     /// <summary>The element-owned script state record (DS1): one
     /// per script element the coordinator has seen, keyed by node
@@ -99,12 +110,42 @@ internal sealed class DomBindings : IDisposable
         public string? PreparationDocumentKey;
         public ScriptFetchState FetchState = ScriptFetchState.NotRequested;
         public string? LastError;
+        // DS2: the external-classic fetch record. Scheduling and
+        // Sequence are fixed at preparation; RequestUrl is the
+        // resolved URL captured at preparation (the fetch's
+        // identity -- a later src change cannot move it);
+        // FinalUrl is the response URL after redirects (the
+        // executed script's source URL); FetchedSource holds a
+        // completed fetch an ordered script is still queued
+        // behind; FetchError is the resource-failure message when
+        // FetchState is Failed. The evaluation outcome stays in
+        // LastError: a fetched script that throws is an uncaught
+        // page error, never a resource failure -- the advisor's
+        // Q4 taxonomy, kept apart in the record itself.
+        public ScriptScheduling Scheduling;
+        public long Sequence;
+        public string? RequestUrl;
+        public string? FinalUrl;
+        public string? FetchedSource;
+        public string? FetchError;
     }
 
     private readonly Dictionary<string, ScriptState> scriptStates = new(StringComparer.Ordinal);
     private readonly Queue<string> scriptCandidates = new();
     private readonly HashSet<string> scriptCandidateSet = new(StringComparer.Ordinal);
     private int scriptOperationDepth;
+    // DS2: the preparation sequence, the ordered queue (in
+    // preparation order), and the load-delay contribution
+    // counter. The counter is the coordinator's half of the DS4
+    // accounting design (step 0, Q7): it counts dynamic fetches
+    // in flight, and a completion, a failure and a retirement
+    // each release the contribution. Nothing here fires
+    // lifecycle events -- the pass's single firing point is
+    // where DS4 consults the accounting; DS2 only maintains it,
+    // so no second firing path can grow.
+    private long scriptSequence;
+    private readonly List<(BrowserDocument.Node Node, ScriptState State)> orderedScriptQueue = [];
+    private int pendingDynamicScriptFetches;
     private readonly Stack<BrowserDocument.Node> currentScriptStack = new();
     private readonly Dictionary<string, IntPtr> scriptHandlerValues = new(StringComparer.Ordinal);
     private IntPtr scriptElementClass;
@@ -12418,9 +12459,9 @@ internal sealed class DomBindings : IDisposable
     /// HTML standard's prepare-a-script shape as far as DS1
     /// reaches: eligibility and state here, synchronous execution
     /// for inline classic scripts, and for external classic
-    /// scripts a prepared record DS2 fetches from (DS1 does not
-    /// fetch). Module scripts are classified and deferred to
-    /// DS3's registry work.</summary>
+    /// scripts the start of the checked fetch, whose completion
+    /// DS2 delivers asynchronously. Module scripts are
+    /// classified and deferred to DS3's registry work.</summary>
     private void PrepareScript(BrowserDocument.Node node)
     {
         var state = GetOrCreateScriptState(node);
@@ -12452,12 +12493,23 @@ internal sealed class DomBindings : IDisposable
         var src = node.GetAttribute("src");
         if (!string.IsNullOrEmpty(src))
         {
-            // External classic: preparation marks the element
-            // started (a later src change does not re-prepare)
-            // and records the outcome distinctly; DS2 owns the
-            // fetch, the async / ordered queues and load/error.
+            // External classic (DS2): preparation marks the
+            // element started (a later src change does not
+            // re-prepare), captures the fetch identity and the
+            // scheduling category, and starts the checked fetch.
+            // Execution and the load/error delivery happen when
+            // the fetch completes, posted onto the page's task
+            // queue -- never inline in the inserting operation,
+            // and never on the transport's continuation thread.
             state.AlreadyStarted = true;
-            state.FetchState = ScriptFetchState.NotRequested;
+            state.Scheduling = state.ForceAsync ? ScriptScheduling.Async : ScriptScheduling.Ordered;
+            state.Sequence = ++scriptSequence;
+            state.RequestUrl = ResolveScriptUrl(src);
+            state.FetchState = ScriptFetchState.Fetching;
+            if (state.Scheduling == ScriptScheduling.Ordered)
+                orderedScriptQueue.Add((node, state));
+            pendingDynamicScriptFetches++;
+            StartDynamicScriptFetch(node, state);
             return;
         }
         var source = ScriptTextOf(node);
@@ -12468,6 +12520,13 @@ internal sealed class DomBindings : IDisposable
         if (string.IsNullOrWhiteSpace(source)) return;
         state.AlreadyStarted = true;
         ExecuteDynamicInlineScript(node, source);
+        // The load event is part of the same synchronous
+        // preparation (DS2's delivery): an inline script that
+        // executed has loaded -- including one that threw, whose
+        // error is the page's uncaught error, already recorded
+        // by the evaluation. An error event never fires for an
+        // inline script: error events are resource failures.
+        DispatchScriptEvent(node, "load");
     }
 
     /// <summary>The classic-script type test, mirroring the
@@ -12502,21 +12561,31 @@ internal sealed class DomBindings : IDisposable
     /// propagate into the DOM operation, and no element error
     /// event fires for it (error events are resource failures;
     /// DS2's result type keeps the two apart).</summary>
-    private void ExecuteDynamicInlineScript(BrowserDocument.Node node, string source)
+    private void ExecuteDynamicInlineScript(BrowserDocument.Node node, string source) =>
+        EvaluateDynamicScript(node, source, navigation?.CurrentUrl, "inline");
+
+    /// <summary>Evaluates one dynamic classic script's source
+    /// under the coordinator's currentScript association (the
+    /// shared evaluation both dynamic paths use; the navigation
+    /// pass has its own, in BrowserPageView). A throw is the
+    /// page's uncaught error: recorded on the state record
+    /// (LastError) and logged; it never propagates to the caller
+    /// and never becomes an element error event.</summary>
+    private void EvaluateDynamicScript(BrowserDocument.Node node, string source, string? sourceUrl, string kindLabel)
     {
         var state = GetOrCreateScriptState(node);
         PushCurrentScript(node);
         try
         {
             var jsSource = JSStringCreateWithUTF8CString(source);
-            var jsUrl = navigation?.CurrentUrl is { } url ? JSStringCreateWithUTF8CString(url) : IntPtr.Zero;
+            var jsUrl = sourceUrl is { } url ? JSStringCreateWithUTF8CString(url) : IntPtr.Zero;
             try
             {
                 JSEvaluateScript(context, jsSource, IntPtr.Zero, jsUrl, 1, out var exception);
                 if (exception != IntPtr.Zero)
                 {
                     state.LastError = ToManagedString(context, exception);
-                    BrowserDebugLog.Log("script", $"dynamic inline script threw: {state.LastError}");
+                    BrowserDebugLog.Log("script", $"dynamic {kindLabel} script threw: {state.LastError}");
                 }
             }
             finally
@@ -12526,6 +12595,199 @@ internal sealed class DomBindings : IDisposable
             }
         }
         finally { PopCurrentScript(); }
+    }
+
+    // ---- DS2: dynamic external classic scripts ------------------
+    // Preparation (above) starts the fetch; everything from here
+    // is delivered on the page's task queue. The fetch rides the
+    // network bridge (the host's checked transport: per-hop
+    // policy, the private-network address gate, subresource
+    // cookies -- step 0, Q6), whose completion contract delivers
+    // on the engine's task queue, never inline and never on a
+    // transport continuation thread. There is no second
+    // task-pumping authority: a fetch completion never evaluates
+    // anything itself -- it records the outcome and posts the
+    // delivery (an execution, or an error event) as a task of
+    // its own, and the page's existing owner/pump runs it.
+
+    /// <summary>Resolves a script's src attribute against the
+    /// page URL -- the src getter's own rule: the fetch's
+    /// identity is the resolved URL, captured at preparation (a
+    /// later src change does not re-prepare, so it cannot move
+    /// the fetch).</summary>
+    private string ResolveScriptUrl(string src)
+    {
+        if (navigation?.CurrentUrl is { } baseUrl
+            && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
+            && Uri.TryCreate(baseUri, src, out var resolved))
+            return resolved.AbsoluteUri;
+        return src;
+    }
+
+    private void StartDynamicScriptFetch(BrowserDocument.Node node, ScriptState state)
+    {
+        BrowserDebugLog.Log("script", $"dynamic script fetch started: {state.RequestUrl} (seq={state.Sequence}, {(state.Scheduling == ScriptScheduling.Ordered ? "ordered" : "async")})");
+        if (network is null)
+        {
+            // No network bridge in this context (a bare engine):
+            // the fetch fails as a resource failure, delivered
+            // through the queue like any other completion --
+            // never inline in the inserting operation.
+            scheduler.Post(() => CompleteDynamicScriptFetch(node, state, null,
+                new PageFetchFailure("dynamic script fetch has no network bridge in this context")));
+            return;
+        }
+        network.FetchClassicScript(state.RequestUrl!, (result, failure) => CompleteDynamicScriptFetch(node, state, result, failure));
+    }
+
+    /// <summary>The fetch completion: runs as a task on the
+    /// page's queue (the bridge's delivery contract). It records
+    /// the outcome on the state record and posts the terminal
+    /// delivery; it never evaluates. Staleness is rejected on
+    /// identity, not on ids: the state record instance and the
+    /// node wrapper must both be the ones preparation captured
+    /// (a released node's record is gone from scriptStates and
+    /// its wrapper no longer resolves, so a completion for a
+    /// retired element is discarded here -- no evaluation in a
+    /// replacement realm, no event on a dead element). Removal
+    /// from the tree is NOT retirement: a detached-but-live
+    /// element's fetch still completes and its script still
+    /// executes, as in browsers.</summary>
+    private void CompleteDynamicScriptFetch(BrowserDocument.Node node, ScriptState state, PageScriptFetchResult? result, PageFetchFailure? failure)
+    {
+        if (state.FetchState != ScriptFetchState.Fetching) return; // a duplicate or late completion has nothing to release twice
+        // The fetch is over, whatever its outcome: its load-delay
+        // contribution is released (failures and retirements
+        // release it alike; DS4's accounting reads the counter).
+        pendingDynamicScriptFetches--;
+        if (!DynamicDeliveryLive(node, state))
+        {
+            // Retired while the fetch was in flight: the outcome
+            // is discarded, but an ordered entry must still
+            // release its position or the queue behind it would
+            // hold forever.
+            state.FetchState = ScriptFetchState.Failed;
+            state.FetchError = "the script element was retired while its fetch was in flight";
+            if (state.Scheduling == ScriptScheduling.Ordered) DrainOrderedScriptQueue();
+            return;
+        }
+        if (failure is not null || result is null || result.Status is < 200 or > 299)
+        {
+            // Resource failure: a transport or policy error, or
+            // a response whose status is not an ok status (a 404
+            // body is not a script, and never executes). The
+            // terminal delivery is the element error event.
+            state.FetchState = ScriptFetchState.Failed;
+            state.FetchError = failure?.Message
+                ?? (result is null ? "the fetch produced no result" : $"HTTP {result.Status}");
+            BrowserDebugLog.Log("script", $"dynamic script fetch failed: {state.RequestUrl}: {state.FetchError}");
+        }
+        else
+        {
+            state.FetchState = ScriptFetchState.Fetched;
+            state.FinalUrl = result.FinalUrl;
+            state.FetchedSource = TextDecoding.DecodeBytes(result.Bytes, result.CharacterSet);
+            BrowserDebugLog.Log("script", $"dynamic script fetched: {state.RequestUrl} -> {result.FinalUrl} ({result.Bytes.Length} bytes)");
+        }
+        if (state.Scheduling == ScriptScheduling.Ordered) DrainOrderedScriptQueue();
+        else if (state.FetchState == ScriptFetchState.Fetched)
+            scheduler.Post(() => ExecuteDynamicExternalScript(node, state));
+        else
+            scheduler.Post(() => DeliverDynamicScriptError(node, state));
+    }
+
+    /// <summary>Releases the ordered queue's runnable prefix:
+    /// entries whose fetch has reached an outcome, in
+    /// preparation order. A failed entry releases its position
+    /// (its delivery is the error event) and the next entry
+    /// proceeds; an entry still fetching holds every entry
+    /// behind it. Each delivery is posted as its own task, so
+    /// executions keep the queue's one-script-per-task shape and
+    /// the microtask checkpoint falls between them, as it does
+    /// between the navigation pass's scripts.</summary>
+    private void DrainOrderedScriptQueue()
+    {
+        while (orderedScriptQueue.Count > 0)
+        {
+            var (node, state) = orderedScriptQueue[0];
+            if (state.FetchState == ScriptFetchState.Fetching) return;
+            orderedScriptQueue.RemoveAt(0);
+            if (state.FetchState == ScriptFetchState.Fetched)
+                scheduler.Post(() => ExecuteDynamicExternalScript(node, state));
+            else if (state.FetchState == ScriptFetchState.Failed)
+                scheduler.Post(() => DeliverDynamicScriptError(node, state));
+            // Any other state is an entry whose fetch never
+            // started or whose record was superseded: drop it
+            // and keep draining -- a dead head must not hold
+            // the queue.
+        }
+    }
+
+    /// <summary>The staleness revalidation every posted delivery
+    /// runs first: the bindings live, the state record is still
+    /// the preparation instance, and the node wrapper still
+    /// resolves to the same node. This is the coordinator's
+    /// generation stamp: identity, not ids, so a recycled node
+    /// id can never receive a retired script's delivery.</summary>
+    private bool DynamicDeliveryLive(BrowserDocument.Node node, ScriptState state) =>
+        !disposed
+        && scriptStates.TryGetValue(node.Id, out var current) && ReferenceEquals(current, state)
+        && ReferenceEquals(document.GetById(node.Id), node);
+
+    /// <summary>Executes one fetched dynamic classic script, as
+    /// its own task on the page's queue: the navigation pass's
+    /// shape (currentScript pushed around the evaluation; the
+    /// source URL is the response's final URL, the script's base
+    /// URL after redirects) through the coordinator's evaluation
+    /// path. The load event follows the execution in the same
+    /// task -- including when the script threw: the throw is the
+    /// page's uncaught error (recorded as LastError by the
+    /// evaluation), and the error event is reserved for resource
+    /// failures.</summary>
+    private void ExecuteDynamicExternalScript(BrowserDocument.Node node, ScriptState state)
+    {
+        if (!DynamicDeliveryLive(node, state)) return;
+        var source = state.FetchedSource ?? "";
+        state.FetchedSource = null;
+        BrowserDebugLog.Log("script", $"dynamic script executing: {state.RequestUrl} (seq={state.Sequence})");
+        EvaluateDynamicScript(node, source, state.FinalUrl ?? state.RequestUrl, "external");
+        DispatchScriptEvent(node, "load");
+    }
+
+    /// <summary>Delivers a resource failure: the element error
+    /// event, as its own task. The fetched body (if the failure
+    /// carried one, like a 404 page) never executes.</summary>
+    private void DeliverDynamicScriptError(BrowserDocument.Node node, ScriptState state)
+    {
+        if (!DynamicDeliveryLive(node, state)) return;
+        BrowserDebugLog.Log("script", $"dynamic script error event: {state.RequestUrl}: {state.FetchError}");
+        DispatchScriptEvent(node, "error");
+    }
+
+    /// <summary>Dispatches a script load/error event: the
+    /// platform's non-bubbling dispatch, built on the existing
+    /// event machinery with the bubbles flag honored
+    /// (DispatchEventObject's honorBubbles path) rather than a
+    /// parallel mechanism. The capture phase runs from the root,
+    /// so document capture listeners are reached with the
+    /// element as target -- the base loader's RMb watchdog is
+    /// exactly that shape, and its stopPropagation call then
+    /// prevents the target delivery, as in browsers; the target
+    /// phase delivers to the element's listeners and its
+    /// handler property; and there is no bubble phase. This is
+    /// the general mechanism for non-bubbling events, not a
+    /// script special case; the historical DispatchEvent keeps
+    /// its always-bubbles behaviour for the pipeline's existing
+    /// callers. One standing subset limit, unchanged: window
+    /// listeners are not on a node's propagation path in this
+    /// codebase, so a window capture listener does not see
+    /// resource events here as it would in a browser.</summary>
+    private void DispatchScriptEvent(BrowserDocument.Node node, string type)
+    {
+        var state = new EventState { Type = type, TargetNode = node, Bindings = this, Bubbles = false, Cancelable = false };
+        var handle = GCHandle.Alloc(state);
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        DispatchEventObject(state, eventObject, honorBubbles: true);
     }
 
     /// <summary>The coordinator-owned currentScript stack:

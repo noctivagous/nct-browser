@@ -10365,11 +10365,218 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "146: src reflection -- empty reads '', the getter resolves against the document URL, the setter writes the attribute verbatim");
     Check(ds146Fetch.Requested.Exists(u => u.Contains("parser-async")),
         "146: fetcher sanity -- the navigation pass DID fetch the parser async script");
-    Check(!ds146Fetch.Requested.Exists(u => u.Contains("dynamic-ext")),
-        "146: DS1 does not fetch dynamic external scripts (preparation is recorded; fetching is DS2's)");
+    Check(ds146Fetch.Requested.Exists(u => u.Contains("dynamic-ext")),
+        "146: dynamic external scripts ARE fetched (DS1 recorded preparation only; DS2 owns the fetch -- this check supersedes DS1's not-fetched assertion)");
     Console.WriteLine("Dynamic scripts DS1 checks passed");
 }
 else Console.WriteLine("146: skipped (no Lexbor/JSC)");
+
+// ---- 147. Dynamic scripts DS2: external classic scripts --
+// the checked fetch, the async (completion-order) and ordered
+// (async = false) queues, load/error delivery over the
+// non-bubbling dispatch, and the retirement invariants.
+// (Design + DS1 inheritance: tasks-lists/
+// youtube-capability-programme.md, DS2.) The fetcher is the
+// section's deterministic server: per-path delays and outcomes,
+// every request recorded. Where DS1 asserted dynamic external
+// URLs are NEVER requested, DS2 asserts they are fetched,
+// executed and evented in the standard's order.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ds147Fetch = new DS147Fetcher();
+    using var view147 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ds147Fetch), ds147Fetch, networkGrant);
+    await view147.NavigateAsync(new Uri("https://ds147.test/"));
+    await view147.RunScriptsAsync();
+    string S147(string s) => view147.Evaluate(s) as string ?? "";
+    bool B147(string s) => S147(s) == "yes";
+    async Task<bool> Wait147(string expr, int timeoutMs = 9000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            view147.PumpScriptTasks();
+            if (S147(expr) == "yes") return true;
+            await Task.Delay(15);
+        }
+        return S147(expr) == "yes";
+    }
+    async Task PumpFor147(int ms)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < ms)
+        {
+            view147.PumpScriptTasks();
+            await Task.Delay(15);
+        }
+    }
+
+    Check(B147("window.__dcl === 1 && window.__winload === 1 ? 'yes' : 'no'"),
+        "147: lifecycle baseline -- the pass fired DOMContentLoaded and load exactly once each");
+
+    // Async queue: execution in fetch-completion order.
+    view147.Evaluate("window.__asyncExec = [];"
+        + "var a = document.createElement('script'); a.src = '/slow-a.js'; document.body.appendChild(a);"
+        + "var b = document.createElement('script'); b.src = '/fast-b.js'; document.body.appendChild(b);");
+    Check(await Wait147("window.__asyncExec.length === 2 ? 'yes' : 'no'"),
+        "147: two default (async) dynamic scripts both execute");
+    Check(S147("window.__asyncExec.join(',')") == "B,A",
+        "147: the async queue executes in completion order (fast B at 200ms before slow A at 800ms, though A was inserted and requested first)");
+    Check(ds147Fetch.Requested.FindIndex(u => u.Contains("slow-a")) >= 0
+        && ds147Fetch.Requested.FindIndex(u => u.Contains("slow-a")) < ds147Fetch.Requested.FindIndex(u => u.Contains("fast-b")),
+        "147: DS2 fetches dynamic external scripts through the checked path, in insertion order (the section-146 contrast)");
+
+    // An instantly-available response still never executes
+    // synchronously at insertion.
+    view147.Evaluate("window.__immExec = [];"
+        + "var s = document.createElement('script'); s.src = '/imm.js'; document.body.appendChild(s);"
+        + "window.__immSync = window.__immExec.length;");
+    Check(B147("window.__immSync === 0 ? 'yes' : 'no'"),
+        "147: an external classic script never executes synchronously at insertion, even with an immediate response");
+    Check(await Wait147("window.__immExec.length === 1 ? 'yes' : 'no'"),
+        "147: the immediate-response script executes from the task queue");
+
+    // Ordered queue: async = false executes in insertion order;
+    // an async script interleaved between them keeps its own
+    // completion-order delivery.
+    view147.Evaluate("window.__ordExec = [];"
+        + "function ord(src) { var s = document.createElement('script'); s.async = false; s.src = src; document.body.appendChild(s); }"
+        + "ord('/ord-a.js');"
+        + "var f = document.createElement('script'); f.src = '/fast-c.js'; document.body.appendChild(f);"
+        + "ord('/ord-b.js');");
+    await PumpFor147(450);
+    Check(S147("window.__ordExec.join(',')") == "FAST",
+        "147: at 450ms the async script (150ms) has executed, the first ordered script (800ms) has not, and the second ordered script (fetched at 200ms) is held behind it");
+    Check(await Wait147("window.__ordExec.length === 3 ? 'yes' : 'no'"),
+        "147: both ordered scripts eventually execute");
+    Check(S147("window.__ordExec.join(',')") == "FAST,OA,OB",
+        "147: the ordered queue executes in insertion order, not fetch-completion order");
+
+    // Ordered failure: the error event is the failed entry's
+    // delivery, it releases the position, and the next ordered
+    // script proceeds.
+    view147.Evaluate("window.__ord2Exec = []; window.__err = {};"
+        + "var a = document.createElement('script'); a.async = false; a.src = '/fail404.js'; window.__errEl = a;"
+        + "a.addEventListener('error', function(e) { window.__err.listener = (e.target === a) ? 'target-ok' : 'target-bad'; window.__ord2Exec.push('ERR-A'); });"
+        + "a.onerror = function() { window.__err.prop = 'fired'; };"
+        + "document.addEventListener('error', function(e) { if (e.target === a) window.__err.docCapture = 'seen'; }, true);"
+        + "document.addEventListener('error', function(e) { if (e.target === a) window.__err.docBubble = 'seen'; }, false);"
+        + "document.body.appendChild(a);"
+        + "var b = document.createElement('script'); b.async = false; b.src = '/ord-c.js'; document.body.appendChild(b);");
+    Check(await Wait147("window.__ord2Exec.length === 2 ? 'yes' : 'no'"),
+        "147: a failed ordered script delivers its error and the next ordered script still executes");
+    Check(S147("window.__ord2Exec.join(',')") == "ERR-A,OC",
+        "147: the failed entry's error delivery precedes the successor's execution (the position is released in order)");
+    Check(B147("window.__err.listener === 'target-ok' && window.__err.prop === 'fired' ? 'yes' : 'no'"),
+        "147: the error event reaches the element's listener (target === the element) and its onerror handler property");
+    Check(B147("window.__err.docCapture === 'seen' && typeof window.__err.docBubble === 'undefined' ? 'yes' : 'no'"),
+        "147: the error event reaches document CAPTURE listeners and has NO bubble phase (a document bubble listener never sees it)");
+    Check(B147("typeof window.__fail404Ran === 'undefined' ? 'yes' : 'no'"),
+        "147: a 404 response body never executes (a non-ok status is a resource failure)");
+
+    // Load event shape: after execution, target the element,
+    // handler property and listeners, document capture reached,
+    // no bubble phase (the RMb watchdog's shape).
+    view147.Evaluate("window.__loadInfo = {};"
+        + "var s = document.createElement('script'); s.src = '/load.js'; window.__loadEl = s;"
+        + "s.addEventListener('load', function(e) { window.__loadInfo.listener = (e.target === s && window.__loadExec === 'ran') ? 'after-exec' : 'bad'; });"
+        + "s.onload = function() { window.__loadInfo.prop = 'fired'; };"
+        + "document.addEventListener('load', function(e) { if (e.target === s) window.__loadInfo.docCapture = 'seen'; }, true);"
+        + "document.addEventListener('load', function(e) { if (e.target === s) window.__loadInfo.docBubble = 'seen'; }, false);"
+        + "document.body.appendChild(s);");
+    Check(await Wait147("window.__loadInfo.listener ? 'yes' : 'no'"),
+        "147: the load event fires for a fetched dynamic script");
+    Check(B147("window.__loadInfo.listener === 'after-exec' && window.__loadInfo.prop === 'fired' ? 'yes' : 'no'"),
+        "147: load fires AFTER execution, at the element, to both the listener and the onload handler property");
+    Check(B147("window.__loadInfo.docCapture === 'seen' && typeof window.__loadInfo.docBubble === 'undefined' ? 'yes' : 'no'"),
+        "147: the load event reaches document capture listeners with the element as target and does not bubble (the RMb shape)");
+
+    // A fetched script that throws: the throw is an uncaught
+    // page error -- load still fires, the error event does not.
+    view147.Evaluate("window.__throwInfo = {};"
+        + "var s = document.createElement('script'); s.src = '/throw.js';"
+        + "s.addEventListener('load', function() { window.__throwInfo.load = 'fired'; });"
+        + "s.addEventListener('error', function() { window.__throwInfo.error = 'fired'; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait147("window.__throwInfo.load ? 'yes' : 'no'"),
+        "147: a fetched script that throws still fires load (its execution completed)");
+    Check(B147("window.__throwRan === true && typeof window.__throwInfo.error === 'undefined' ? 'yes' : 'no'"),
+        "147: a throwing fetched script produces NO element error event (execution errors are not resource failures)");
+
+    // A network-level failure (the transport throws): the error
+    // event fires, nothing executes.
+    view147.Evaluate("window.__netErr = {};"
+        + "var s = document.createElement('script'); s.src = '/failnet.js';"
+        + "s.addEventListener('error', function() { window.__netErr.fired = 'yes'; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait147("window.__netErr.fired ? 'yes' : 'no'"),
+        "147: a network failure delivers the error event");
+
+    // currentScript inside a dynamic external execution.
+    view147.Evaluate("var s = document.createElement('script'); window.__csEl = s; s.src = '/cs.js'; document.body.appendChild(s);");
+    Check(await Wait147("typeof window.__csOk !== 'undefined' ? 'yes' : 'no'"),
+        "147: a dynamic external script executes");
+    Check(B147("window.__csOk === true && document.currentScript === null ? 'yes' : 'no'"),
+        "147: document.currentScript is the element during a dynamic external execution and null again afterwards");
+
+    // Promise.all over two load events settles.
+    view147.Evaluate("window.__allState = 'pending';"
+        + "function lp(src) { return new Promise(function(res) { var s = document.createElement('script'); s.src = src; s.addEventListener('load', function() { res(1); }); document.body.appendChild(s); }); }"
+        + "Promise.all([lp('/pa.js'), lp('/pb.js')]).then(function(v) { window.__allState = 'done:' + v.length; });");
+    Check(await Wait147("window.__allState === 'done:2' ? 'yes' : 'no'"),
+        "147: Promise.all over two dynamic scripts' load promises settles");
+
+    // A script inserting another script: nested scheduling.
+    view147.Evaluate("window.__nestExec = [];"
+        + "var s = document.createElement('script'); s.src = '/inserter.js'; document.body.appendChild(s);");
+    Check(await Wait147("window.__nestExec.length === 2 ? 'yes' : 'no'"),
+        "147: a dynamic script that inserts another dynamic script sees it execute (nested scheduling)");
+    Check(S147("window.__nestExec.join(',')") == "INS,NESTED",
+        "147: the nested script executes after its inserter");
+
+    // Removal after preparation does not cancel the fetch or
+    // the execution.
+    view147.Evaluate("var s = document.createElement('script'); window.__remEl = s; s.src = '/rem.js'; document.body.appendChild(s); s.remove();");
+    Check(await Wait147("window.__remRan === true ? 'yes' : 'no'"),
+        "147: removing the element after preparation does not cancel its execution");
+
+    // DS2's delivery on the DS1 path: an inline script's load
+    // event, synchronous with its execution.
+    Check(B147("(function() { window.__inlOrder = []; var s = document.createElement('script');"
+        + " s.onload = function() { window.__inlOrder.push('load'); };"
+        + " s.textContent = \"window.__inlOrder.push('exec');\";"
+        + " document.body.appendChild(s);"
+        + " return window.__inlOrder.join(',') === 'exec,load' ? 'yes' : 'no'; })()"),
+        "147: a dynamic inline script fires its load event as part of the synchronous preparation, after executing");
+
+    // Insertion after document completion: executes, and the
+    // lifecycle events do not re-fire.
+    view147.Evaluate("var s = document.createElement('script'); s.src = '/late.js'; document.body.appendChild(s);");
+    Check(await Wait147("window.__lateRan === true ? 'yes' : 'no'"),
+        "147: a script inserted after document completion still fetches and executes");
+    Check(B147("window.__dcl === 1 && window.__winload === 1 ? 'yes' : 'no'"),
+        "147: dynamic completions never re-fire DOMContentLoaded or load");
+
+    // Navigation during a fetch: the completion is retired
+    // with its context -- no evaluation in the replacement
+    // realm. The gated body writes through localStorage (the
+    // fetcher's store is shared across the navigation), so a
+    // stale execution would be visible from the new page.
+    view147.Evaluate("var s = document.createElement('script'); s.src = '/gated.js'; document.body.appendChild(s);");
+    for (var i = 0; i < 300 && !ds147Fetch.Requested.Exists(u => u.Contains("gated")); i++) await Task.Delay(10);
+    Check(ds147Fetch.Requested.Exists(u => u.Contains("gated")),
+        "147: the gated fetch started before navigation");
+    await view147.NavigateAsync(new Uri("https://ds147.test/page2"));
+    await view147.RunScriptsAsync();
+    ds147Fetch.ReleaseGate();
+    await PumpFor147(800);
+    Check(B147("window.__page2 === true && typeof window.__gatedRan === 'undefined' ? 'yes' : 'no'"),
+        "147: after navigation the new page is live and the retired fetch never executed in it");
+    Check(B147("localStorage.getItem('__gated') === null ? 'yes' : 'no'"),
+        "147: navigation during a fetch retires the completion (no stale execution against the replacement realm)");
+    Console.WriteLine("Dynamic scripts DS2 checks passed");
+}
+else Console.WriteLine("147: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -12657,5 +12864,62 @@ sealed class DS146Fetcher : PageFetcher
             return Task.FromResult(new FetchedPage(uri, 200, "text/javascript", "utf-8",
                 Encoding.UTF8.GetBytes("window.__order = window.__order || []; window.__order.push('parserAsync'); window.__csAsync = document.currentScript ? document.currentScript.getAttribute('src') : 'none';")));
         return Task.FromResult(new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")));
+    }
+}
+
+/// <summary>Serves the section-147 fixture: two pages (the
+/// second is the navigation-during-fetch target) and a table of
+/// script responses with deterministic delays and outcomes.
+/// Subresources travel the checked path (the DS146 pattern):
+/// the policy check runs and every request is recorded. The
+/// gated script's fetch completes only when the section
+/// releases the gate.</summary>
+sealed class DS147Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<script>window.__dcl = 0; window.__winload = 0;"
+        + "document.addEventListener('DOMContentLoaded', function(){ window.__dcl++; });"
+        + "window.addEventListener('load', function(){ window.__winload++; });</script>"
+        + "</body></html>";
+    private const string Html2 = "<html><head></head><body>"
+        + "<script>window.__page2 = true;</script>"
+        + "</body></html>";
+
+    public readonly List<string> Requested = new();
+    private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void ReleaseGate() => gate.TrySetResult();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes(uri.AbsolutePath == "/page2" ? Html2 : Html)));
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (Requested) Requested.Add(uri.AbsoluteUri);
+        FetchedPage Page(int status, string body) => new(uri, status, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(body));
+        switch (uri.AbsolutePath)
+        {
+            case "/slow-a.js": await Task.Delay(800); return Page(200, "window.__asyncExec.push('A');");
+            case "/fast-b.js": await Task.Delay(200); return Page(200, "window.__asyncExec.push('B');");
+            case "/imm.js": return Page(200, "window.__immExec.push('IMM');");
+            case "/ord-a.js": await Task.Delay(800); return Page(200, "window.__ordExec.push('OA');");
+            case "/ord-b.js": await Task.Delay(200); return Page(200, "window.__ordExec.push('OB');");
+            case "/fast-c.js": await Task.Delay(150); return Page(200, "window.__ordExec.push('FAST');");
+            case "/fail404.js": await Task.Delay(50); return Page(404, "window.__fail404Ran = true;");
+            case "/ord-c.js": await Task.Delay(100); return Page(200, "window.__ord2Exec.push('OC');");
+            case "/load.js": await Task.Delay(50); return Page(200, "window.__loadExec = 'ran';");
+            case "/throw.js": await Task.Delay(50); return Page(200, "window.__throwRan = true; throw new Error('boom');");
+            case "/cs.js": await Task.Delay(50); return Page(200, "window.__csOk = document.currentScript === window.__csEl;");
+            case "/pa.js": await Task.Delay(120); return Page(200, "window.__paRan = true;");
+            case "/pb.js": await Task.Delay(60); return Page(200, "window.__pbRan = true;");
+            case "/inserter.js": await Task.Delay(50); return Page(200, "window.__nestExec.push('INS'); var s = document.createElement('script'); s.src = '/nested.js'; document.body.appendChild(s);");
+            case "/nested.js": await Task.Delay(50); return Page(200, "window.__nestExec.push('NESTED');");
+            case "/late.js": await Task.Delay(50); return Page(200, "window.__lateRan = true;");
+            case "/rem.js": await Task.Delay(300); return Page(200, "window.__remRan = true;");
+            case "/gated.js": await gate.Task; return Page(200, "localStorage.setItem('__gated', 'ran'); window.__gatedRan = true;");
+            case "/failnet.js": await Task.Delay(50); throw new System.Net.Http.HttpRequestException("simulated network failure");
+            default: return Page(404, "");
+        }
     }
 }
