@@ -797,3 +797,42 @@ stage 9.
   the player bundle's stack-only throw at base.js
   5670:42 persists (same species as tranche 4;
   attribution not obtainable from the served copy).
+
+
+## A3.1 remeasurement — base build ladder (2026-12-04)
+
+A3.1 (document.scripts + readyState/visibilityState/
+hasFocus) landed Checks-green (section 137; gates 2043
+defaults / 2041 opt-out / 2043 index-off against the
+lifetime-corrected baselines 2031/2029/2031; ParityChecks
+0). Remeasurement is the advisor's milestone ladder on the
+BASE build only, per stage; runs a31-base1, a31-base2,
+a31-census2 (all served base_module_set; Release app
+EXE_SHA E53DB957...255B, certified JSC EB2ABB0F...DB52;
+UA pinned, 1280x800, stable settle;
+NCT_REJECTION_TRACE=1). Full record:
+tasks-lists/youtube-capability-programme.md, A3.1.
+
+- Stage 1 (document.scripts reads): PASS — the diagnosis's
+  one unhandled rejection per base run is absent in all
+  three runs; a positive-control fixture proved the
+  rejection-reporting path live in this harness, so the
+  silence is a result, not a gap.
+- Stage 2 (locator selects): the scan's inputs are the real
+  served scripts in tree order (final-DOM census: exactly
+  the 40 served script elements); no rejection at the gate.
+- Stage 3 (late-chunk requests issued): NO — no chunk
+  fetches, no youtubei request, no dynamically-inserted
+  script elements in the final DOM. The bootstrap stalls
+  silently after the scan; the gate's Promise.all pends on
+  a step that never settles/starts (LBt's load path is the
+  recorded candidate; attribution needs new instrumentation
+  and is not guessed here).
+- Stages 4–6: not reached / no registration / no
+  construction. Final DOM 418 elements (skeleton), ytd-app
+  + ytd-masthead parsed only. No layout comparison is
+  meaningful yet (no constructed state to compare), so no
+  correspondence counts are reported for this step.
+- New base-path first blocker: the silent post-scan stall
+  (stage 3). Kevlar remeasurement waits for A3.2/A3.3
+  (integrated, per build, in A3.4).

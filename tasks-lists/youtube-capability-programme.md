@@ -3753,3 +3753,539 @@ the polyfill's patch table AND its installer. The next
 blocker is silent and sits between installer completion and
 first construction; slot distribution is its leading
 candidate.
+
+## DIAGNOSIS — the silent construction block (evidence only, 2026-12-04)
+
+Diagnosis pass on the landed tree (browser 0e0d58c, certified JSC
+EB2ABB0F…DB52). No fixes. Instrumentation: env-gated tracing added
+to DomBindings.cs only (uncommitted, +91/−8): NCT_CE_TRACE=1 logs
+the custom-element registration/upgrade boundary (define entry /
+acceptance / rejection, sweep candidates, pending-constructor
+bridge, constructor completion/exception, prototype adoption
+before/after, connectedCallback, first post-upgrade mutation and
+shadow attach); NCT_DISPATCH_TRACE=1 keeps the CallHostFunction
+silent-drop census; NCT_REJECTION_TRACE=1 additionally logs the
+unhandled-rejection reason text and stack. The instrumentation
+was verified live on a fixture (C:\dev\cefix.html) before any
+YouTube conclusion was drawn from it: the full boundary trace
+fires, in order, for a healthy define/upgrade/connected cycle.
+
+### The headline: there are two served builds, and each dies at its own first blocker
+
+YouTube serves (at least) two app builds per-request under the
+pinned UA, and single-run comparisons across builds are invalid —
+this invalidates the framing of the stage-9 record, which was a
+base_module_set run. Sample this pass (headless, pinned UA,
+1280×800, stable settle): 7 instrumented homepage attempts —
+base_module_set ×5 (home-diag, home-diag3, home-diag5/6/7),
+kevlar_base ×2 (home-diag2, home-diag4). Chrome's baseline run
+(below) was also served base_module_set. Behaviour is perfectly
+build-correlated in every measurement taken:
+
+| | base_module_set | kevlar_base |
+|---|---|---|
+| define() calls | **0** (every run) | **1,032, all accepted, 0 rejected** |
+| unhandled rejections | **exactly 1** (every run) | **0** |
+| upgrade attempts | n/a (nothing registers) | 31 (skeleton-resident elements) |
+| DOM elements at settle | ~418 (skeleton only) | 1,234 (app HTML parsed; still no renderers) |
+
+### Area 1 — registry census at managed-boundary granularity
+
+KEVLAR: define() is called for the full element set, ending with
+ytd-app (16:25:13.322 in home-diag2). Every define was accepted;
+the ytd-app sweep found the skeleton's element (ytd-app#84,
+candidates=1); the pending-constructor bridge consumed exactly
+the expected node. The failure is INSIDE initialization:
+
+- 31 upgrade entries; **29 constructor exceptions**, all the same
+  species: `TypeError: this._initializeProperties is not a
+  function` (28 in home-diag4; all 29 in home-diag2) plus one
+  `TypeError: this.createElement is not a function`
+  (home-diag4). ytd-app's own constructor died with
+  `_initializeProperties` at 16:25:13.325, 1ms after its upgrade
+  entry.
+- Exactly 1 upgrade completed (custom-style, whose constructor
+  does not call prototype methods). **0 connectedCallbacks**
+  (entry or completion) in either run. No shadow root was ever
+  attached; the first post-upgrade mutation was a template
+  creation from the library code, not app construction.
+- Mechanism, from the trace order and the stage-8 record: the
+  upgrade path runs the user constructor against the served
+  wrapper and adopts the class prototype onto the wrapper only
+  AFTER the constructor returns (protoBefore ≠ ctorProto ≠
+  protoAfter, adoption verified in the fixture run). Polymer
+  constructors call prototype methods on `this` during
+  construction (`_initializeProperties` is the Polymer
+  LegacyElement/PolymerElement constructor chain's own call), so
+  the lookup misses and the constructor throws. This is the
+  recorded A3 defect (stage 8, ProbeElement), now observed as
+  the load-bearing failure on the real page. The legacy
+  (non-class) constructor path fails identically
+  (`x._initializeProperties` in the windowed session's
+  iron-iconset-svg retries).
+- After ytd-app's failed upgrade nothing else is pending: the
+  remaining 1,031 definitions' instances are created by ytd-app's
+  own initialization, which never runs. The app is not waiting
+  for anything; it is dead at this element.
+
+BASE_MODULE_SET: define() is never called (cetrace empty across
+all 39–40 scripts, instrumentation fixture-proven). See Area 5
+for what its bootstrap dies on.
+
+### Area 2 — script completion / bootstrap globals
+
+All scripts evaluate without synchronous throws in both builds
+(stage-9 result, reconfirmed). On the live page (windowed debug
+session): window.yt is an object, ytcfg is present with
+INNERTUBE_CONTEXT populated (92 config keys), Polymer is a
+function. The base bundle evaluates in ~75ms; the kevlar bundle's
+registration spans its evaluation window (~1.5s of define calls).
+The registry the page sees is NCT's own and is functional: a
+live customElements.define('x-diag-probe', …) from the debug
+console registered immediately (customElements.get → the ctor).
+
+### Area 3 — network
+
+NCT issued NO youtubei request and NO module-chunk request in
+any run: the pipeline log's fetches are the document, stylesheets,
+fonts and images only. (Observability limit, recorded: NCT's
+performance resource timing is unpopulated — getEntriesByType(
+'resource') returns 0 entries — so JS-issued requests are
+visible only through the pipeline log and their absent effects.)
+Chrome, same build (base_module_set): after the base script, the
+loader fetches chunk variants `exm=app,base,late` (~+700ms) and
+further module chunks, then youtubei/v1/guide, /feedback,
+/att/log (~+1.2s). NCT's base runs never reach the chunk fetch —
+the loader dies before it (Area 5); NCT's kevlar runs need no
+chunks (monolithic build) and die before any data fetch (Area 1).
+
+### Area 4 — async surface census (live windowed session, post-settle)
+
+- setTimeout(0) and setTimeout(100): fired. MutationObserver:
+  delivered (2 records for a probe mutation). ResizeObserver:
+  fired. IntersectionObserver: delivered, but reported the
+  ytd-app element as isIntersecting=false (its unconstructed
+  skeleton box; Chrome's constructed app root intersects).
+- requestAnimationFrame: **did not fire within ~6s** in the
+  windowed debug session. Unverified as a product property —
+  the session's window may not have been presenting; recorded
+  as an open observation, not a conclusion.
+- Absent surface (live probes): document.readyState is
+  **undefined**, document.visibilityState is **undefined**,
+  document.hasFocus does not exist, element.getAttributeNames
+  does not exist, requestIdleCallback does not exist,
+  document.scripts is **undefined** (Area 5).
+- Lifecycle (managed record): NCT dispatches DOMContentLoaded
+  (document, then window step) and load (window) synchronously
+  AFTER the entire script batch and style recollection
+  (BrowserPageView.cs:3034–3035). Its timing stamps reflect
+  that shape: domInteractive/DCL-start at +340ms, DCL-end and
+  load both stamped at +3,873ms (the batch + settle window).
+  Chrome's shape for the same build: readyState=interactive and
+  DOMContentLoaded at +514ms (an instant: start=end=515),
+  defines begin +543ms, ytd-app defined +1,047ms, load at
+  +1,281ms. The ordering difference is real and standing, but
+  no observed failure in this pass names it: the base build
+  dies on Area 5 before ordering can matter, and kevlar
+  registers during evaluation, before either engine's DCL.
+
+### Area 5 — async failures: the base build's one rejection, attributed
+
+Every base_module_set run produces exactly ONE unhandled
+rejection; every kevlar run produces none. Reason (captured
+16:28–16:29, home-diag5/6/7, identical): `TypeError: Array.from
+requires an array-like object - not null or undefined`. The
+reason's stack is a single native frame (`from@[native code]`) —
+JSC does not expose the caller — so the call site was found by
+bundle analysis instead: the served base bundle contains
+exactly one DOM-collection Array.from call site,
+`Array.from(document.scripts)` in function p03, the module
+loader's late-chunk locator: it scans the document's script
+elements for a same-origin `/s/desktop/<build>/jsbin/<name>
+.vflset/<name>.js` URL to construct chunk URLs for features
+that are not yet available (xZZ: the "initialized"-phase gate —
+features with requiredByLateChunk are loaded via p03/LBt and
+initialization waits on Promise.all of the results). In NCT,
+document.scripts is undefined (fixture-verified:
+C:\dev\fix2.html — typeof document.scripts === 'undefined',
+and Array.from(document.scripts) throws the byte-identical
+TypeError; querySelectorAll/getElementsByTagName paths work).
+The throw lands inside the gate's promise chain → the one
+unhandled rejection → initialization never completes → no chunk
+fetches, no defines, no construction. In Chrome the same scan
+reads 47 script elements and the chunks follow (Area 3). The
+kevlar bundle contains zero occurrences of `document.scripts`
+(grep of the served 9.9MB build) — which is why the kevlar path
+never hits this. Open sub-question, recorded: whether
+document.scripts alone unblocks the base bootstrap — LBt's
+fetch path (script/image load with timed retries) is
+unexercised in NCT, so the gate may have further steps.
+
+### Area 6 — silent dispatch census (advisor item 2): REFUTED for this surface
+
+NCT_DISPATCH_TRACE census at bindings disposal, every
+instrumented homepage run (both builds, 7 runs): **zero=0,
+mismatch=0, disposed=0** — no private-data-zero, no
+receiver-identity-mismatch, and no disposed-bindings drops in
+CallHostFunction during the attempts. The stage-4 validation
+never silently ate a call on this page. (Scope note: the census
+covers the three validation returns only; the dispatch switch's
+default arm, which returns undefined for an unimplemented host
+name, is a separate surface and produced no observable symptom
+in this pass.)
+
+### Area 7 — descriptor re-census, three states (advisor item 3)
+
+Fixture-controlled (C:\dev\sdprobe\: plain page vs the same
+page with YouTube's config + the captured webcomponents-sd.js,
+build 83407742; census = the inventory's 71 saves):
+
+- Plain NCT page: **68 of 71 members have NO own descriptor**
+  on their interface prototype. Only EventTarget.prototype's
+  three methods carry own descriptors (the §134 construction).
+  Everything else is served through the wrapper class tables
+  without a JS-visible own property on the prototype object.
+- With the installer run to completion (ShadyDOM.inUse=true,
+  Wrapper/nativeMethods/nativeTree present, the Gb read-back a
+  function): **(a) saved + lookup-effective: 3** — EventTarget's
+  dispatchEvent/addEventListener/removeEventListener.
+  **(b) saved but not native-effective: 24** — exactly the F2
+  fallback group: the installer's Ta probe (own descriptor of
+  Node.prototype.firstChild) is false in NCT, so bb() takes the
+  legacy branch and Xa() installs synthetic TreeWalker-based
+  getters under the __shady_native_* names for the accessor
+  groups (Node 8, Element 8, DocumentFragment 4, Document 4).
+  The saves exist; what they hold is shims, not natives, and
+  the polyfill runs in its legacy tree mode.
+  **(c) absent, save skipped: 44** — every method save
+  (appendChild/insertBefore/…, setAttribute/…, querySelector/…,
+  focus/blur, Document's importNode/getElementById/…) plus
+  Window's three: E() found no own descriptor and skipped
+  silently, as designed.
+- The live YouTube page shows the same !nodesc pattern (68/71);
+  its save dimension varies with how far that session's
+  installer got, which is why the fixture is the controlled
+  measurement. No failure in this pass is named by the
+  descriptor gaps — kevlar registration proceeded past the
+  install — but the polyfill's operating mode in NCT is
+  measurably the legacy fallback, and any later app behaviour
+  that consumes the 44 missing natives is unproven ground.
+
+### Area 8 — ShadyDOM path
+
+The installer completes in NCT (fixture + headless stage-9
+evidence; the Gb pattern is §134-proven). The page force-enables
+ShadyDOM (force/noPatch), so construction — when it is reached —
+exercises the polyfill's distribution, not NCT's native shadow
+machinery. In NCT no element ever reaches attachShadow in these
+attempts (0 shadow hosts in every census), because construction
+dies at Areas 1/5 first. In Chrome's baseline, renderers exist
+by ~2s under the same forced-ShadyDOM configuration (the
+polyfill's own roots; a native attachShadow hook does not
+observe them).
+
+### Chrome behavioural baseline (area 7 of the brief; CDP, pinned UA, 1280×800, base_module_set served)
+
+Milestone ladder: DOMContentLoaded +514ms → first define
+(dom-module) +543ms → define(ytd-app) +1,047ms → load +1,281ms
+→ 1,032 defines total → youtubei/v1/guide ~+1.2s → 2,046
+elements and first renderers present at the ~2s snapshot;
+document.scripts = 47 entries; visibilityState 'visible';
+hasFocus true; ShadyDOM inUse with Wrapper. NCT's corresponding
+ladder stops at: scripts evaluated (both builds), then either
+the Area 5 rejection (base) or the Area 1 constructor wall
+(kevlar). First construction step in Chrome is module-chunk
+fetch + registration — neither is a shadow/slot event.
+
+### Sort
+
+DESIGN:
+- Constructor-time prototype visibility (A3): the upgrade
+  bridge's adoption-after-construction is a design property of
+  the current construction, and it is incompatible with
+  constructors that use their prototype during construction —
+  Polymer's, i.e. this page's entire element set.
+- Descriptor registration scope: the realm construction
+  descriptor-registers EventTarget only; the other interfaces'
+  members exist as class-table entries, not prototype own
+  properties. That single fact produces both the (c) skips and
+  the Ta=false legacy branch.
+- Script/lifecycle model: all-scripts-then-DCL+load (batch)
+  vs Chrome's incremental model with the bootstrap running
+  between DCL and load. Standing difference; not indicted by
+  this pass's failures.
+
+IMPLEMENTATION (bounded gaps):
+- document.scripts absent (a live HTMLCollection of script
+  elements) — the base build's proven blocker.
+- document.readyState / document.visibilityState undefined;
+  document.hasFocus, element.getAttributeNames,
+  requestIdleCallback absent; performance resource timing
+  unpopulated (also an observability gap for this programme).
+
+KNOWLEDGE:
+- Serving variance (two builds, per-request, both UAs sampled)
+  invalidates single-run stage comparisons; the stage-9
+  "installer completes, nothing constructs, slot distribution
+  is the leading candidate" record was a base_module_set run
+  and its candidate was never exercised by that evidence.
+- Slot distribution is NOT the current block on either build:
+  no shadow root is ever attached in NCT, because construction
+  dies two causal steps earlier. It remains the expected wall
+  after first construction (phase-5 fixture evidence), demoted
+  to last here on evidence, matching the advisor's ordering.
+- The windowed debug session (default UA, 43 scripts)
+  registered only the 62 library defines and stopped — a
+  third served variant; recorded as a variant observation,
+  not used as primary evidence.
+
+### Ranked first-blocker candidates (from this evidence)
+
+1. **Kevlar path — constructor-time prototype visibility
+   (A3).** Proven on the real page: 29/31 upgrades throw
+   inside the constructor on prototype-method lookups
+   (_initializeProperties ×28, createElement ×1), ytd-app
+   among them; 0 connectedCallbacks; adoption trace shows the
+   prototype arriving only after the constructor returns.
+   Against: nothing observed. The single completion
+   (custom-style) fits the rule.
+2. **Base path — document.scripts absent → late-chunk gate
+   rejection.** Proven chain: bundle call site (p03) →
+   fixture-identical TypeError → exactly one unhandled
+   rejection per base run (zero per kevlar run) → no chunk
+   fetches (Chrome: chunks at ~+700ms) → no registration.
+   Residual uncertainty: the gate's later steps (LBt fetch
+   path) are unexercised, so this may be the first of a small
+   series on this path rather than the whole of it.
+3. **Descriptor gaps (44 skipped saves; Ta=false legacy
+   mode).** Measured precisely (Area 7); no observed failure
+   names them yet — registration proceeded past the install
+   in kevlar. They decide the polyfill's operating mode and
+   are the most likely next wall once construction starts
+   consuming saved natives.
+4. **Lifecycle/ordering model** (batch DCL+load vs
+   incremental). Real, standing, unindicted by this pass.
+5. **Async/visibility surface** (rAF unobserved firing in
+   the windowed session; IO isIntersecting=false on the
+   skeleton root; visibilityState/hasFocus absent). No
+   bootstrap gate names them in the headless evidence;
+   timers/MO/RO/IO all deliver. Environment-sensitive —
+   needs a presenting-window test before it can rise.
+6. **Silent native dispatch failure** — REFUTED for the
+   CallHostFunction validation surface (census 0/0/0, all
+   runs).
+7. **Slot distribution** — not reached on either build;
+   demoted to last on evidence (advisor's order agreed).
+
+What the app is waiting for, per build: base_module_set —
+nothing external; its initialized gate's promise rejected and
+the bootstrap is dead, not waiting. kevlar_base — nothing;
+registration completed and the app died at ytd-app's upgrade,
+upstream of every later step.
+
+---
+
+## A3.1 — document.scripts landed; base-build ladder remeasured (2026-12-04)
+
+Sequencing per the advisor's A3 refinement: item 2 of the A3
+brief landed alone, Checks-green, before items 1/3, and the
+base build was remeasured through the milestone ladder stage
+by stage. (Concurrent-work note: the lifetime correction --
+finalize on chain roots only, the live allocation record,
+section 136 -- is in this worktree uncommitted alongside this
+work; its gated baselines on this tree are 2031 defaults /
+2029 opt-out / 2031 index-off, and every A3 delta below
+accounts from those numbers. The advisor's standing invariant
+for the rest of A3: no new wrapper class bypasses the central
+allocation path or registers a finalize at a chained level.
+A3.2/A3.3 introduce no new wrapper classes.)
+
+### What landed
+
+- `document.scripts`: a genuine live DOM HTMLCollection of
+  the document's script elements in tree order -- the
+  LiveCollection machinery (the getElementsByTagName
+  mechanism) scoped at the document node, cached per
+  (scope, kind, query) so identity is stable across reads.
+  Entries are the shared per-node wrappers; indexed / item() /
+  namedItem() access as the other collections; Array.from
+  works over it. Leakage boundaries are structural:
+  Descendants walks the light tree only, so shadow-tree
+  scripts never appear and template-content scripts appear
+  only once stamped into the light tree. The navigation
+  pipeline's script inventory (BrowserPageView's own
+  Descendants scan at RunScriptsAsync) is untouched and
+  unrelated -- two concepts, kept separate as directed.
+  Detached documents get their own collection scoped at
+  their root element, over the same machinery.
+- Lifecycle companions, recorded as UNINDICTED completeness
+  (no observed failure names them; they are not blocker
+  fixes): document.readyState with the real transitions --
+  "loading" from bindings construction (what page scripts
+  observe while they run), "interactive" set by the view at
+  its DOMContentLoaded step, "complete" at its load step, in
+  dispatch order, so the values read correctly inside the
+  handlers themselves; detached documents read "complete".
+  document.visibilityState reads "visible"; document.hasFocus()
+  reports true (the single page surface is the focused one --
+  the Chrome baseline's answer on this page).
+- Checks section 137 (12 checks): existence, count excluding
+  template content, the byte-identical Array.from locator
+  pattern in tree order, src-based locator selection with the
+  gate proceeding, stable identity + HTMLCollection
+  instanceof, wrapper identity with getElementById /
+  querySelector, item/namedItem (by name and by id), live
+  insertion/removal with tree-order placement, shadow
+  non-leakage + template appearance on stamping, the
+  readyState sequence (loading during execution, interactive
+  in DOMContentLoaded, complete in load and after),
+  visibilityState/hasFocus, and the detached document's own
+  live collection + complete readyState with no cross-talk.
+- Gates (Checks exe SHA-256 AB59758F...EE1F0, certified JSC
+  EB2ABB0F...DB52): production defaults 2043 ok / 0 failed
+  (2031 + 12), three-opt-out 2041 (2029 + 12), FRAG_INDEX=0
+  2043, ParityChecks exit 0. Every delta is section 137.
+
+### Base-build ladder (per stage; runs a31-base1, a31-base2,
+a31-census2 -- all served base_module_set, identified from
+the served bundle URLs; Release app EXE_SHA E53DB957...255B;
+UA pinned, 1280x800, stable settle; NCT_REJECTION_TRACE=1)
+
+1. **document.scripts reads -- PASS.** The diagnosis's
+   exactly-one unhandled rejection per base run (Array.from
+   over undefined) is absent in all three runs. The silence
+   is meaningful, not a reporting gap: a positive-control
+   fixture (a31-posctl: a page with a deliberate
+   Promise.reject) run through the identical headless harness
+   produced the full tracker -> notify ->
+   DeliverRejectionNotification trace, so the reporting path
+   is live in this configuration.
+2. **Locator selects the intended scripts -- PASS at the
+   surface the fixture can prove, not directly observable on
+   the page.** The scan's inputs are the real served script
+   elements in tree order (final-DOM census: exactly the 40
+   served script elements, the jsbin set among them), and
+   section 137 proves src-based selection over the identical
+   Array.from pattern. No rejection occurs at the gate.
+3. **Late-chunk requests issued -- NO.** No chunk fetches in
+   any run's log, no youtubei request, and no
+   dynamically-inserted script elements in the final DOM
+   (the census holds exactly the served 40). The bootstrap
+   no longer dies at the gate; it stalls silently after the
+   scan -- the gate's Promise.all now pends on a step that
+   never settles or never starts. The diagnosis flagged the
+   candidate in advance: LBt's load path (script/image load
+   with timed retries) is unexercised in NCT, and dynamically
+   inserted script elements are neither fetched nor executed
+   by the pipeline's one-shot script collection. With
+   current instrumentation the exact pending input is not
+   attributable; that attribution is the base path's next
+   diagnostic step, not a guess recorded here.
+4. **Chunks evaluate and settle -- not reached.**
+5. **ytd-app registers -- NO.** No define() activity is
+   observable; the final DOM's only ytd-* elements are the
+   parsed ytd-app and ytd-masthead (418 elements, the
+   skeleton, as in the diagnosis).
+6. **Components construct -- NO.** No renderers, no
+   connectedCallbacks, no shadow roots.
+
+New first blocker, base path: **silent stall after the
+document.scripts scan -- no late-chunk requests are issued**
+(stage 3). The rejection species that defined this path is
+closed. Kevlar is untouched by this item and is remeasured
+in A3.4 after items 1/3.
+
+## A3.2 fix pass -- the section 118 failed-state failure: diagnosis and fix
+
+Diagnosis was probe-driven (standalone harness at
+C:\dev\a32-probe against the worktree build, loaded JSC
+verified EB2ABB0F...DB52), not inferred from the suite.
+
+**Section 118 mechanism -- the rollback never ran, on either
+path.** `instanceof` is plain prototype-chain membership; it
+did not lie. The A3.2 rollback in UpgradeElement reads the
+pre-construction prototype through GetWrapperPrototype, whose
+backing helper was installed by evaluating a source literal
+carrying THREE closing parens (`...getPrototypeOf(o);})))`)
+where its sibling setPrototypeHelper carries two -- a syntax
+error. JSEvaluateScript returned NULL, EvaluateFunction
+swallowed the exception, the helper field stayed zero
+forever, and every GetWrapperPrototype call silently
+returned zero, so the rollback guard (`PreviousPrototype !=
+Zero`) never passed. The failure path itself was taken
+correctly (the element was recorded failed, never marked
+customized, no lifecycle callbacks fired); only the
+prototype was left at the class prototype. Probe evidence,
+pre-fix: after a throwing createElement construction,
+`Object.getPrototypeOf(el) === BadCtor.prototype` was true
+and `===` a plain element's prototype false; post-fix both
+reverse, and the failed element's chain is identical to a
+plain element's. Section 138 standalone (its first complete
+verification) initially passed 9/10 on the strength of the
+same fix; its throwing-constructor case (138-6, the
+parser/upgrade path) pins the identical rollback.
+
+**Section 138-3 mechanism -- a second, pre-existing defect.**
+The single shared element class's static-value table claims
+its names as OWN properties of every wrapper, ahead of the
+[[Prototype]] walk (pinned WebKit source:
+JSCallbackObject::getOwnPropertySlot consults the class
+tables before the prototype chain). For a customized element
+whose class chain defines an accessor under a table name
+(the fixture's `value` on a mid-chain prototype), [[Get]]
+returned the table's synthesized undefined and never reached
+the accessor. [[Set]] was already correct (WebKit's put path
+finds the prototype setter); plain objects on the same
+prototype read the accessor fine; the accessor invoked
+manually with the wrapper as receiver returned the right
+value. Probe evidence: getOwnPropertyDescriptor(el, name)
+returned a non-enumerable DATA descriptor for exactly the
+table names (value, id, lang, textContent, innerHTML) and
+none for non-table names.
+
+**Fixes (DomBindings.cs, both in this pass's uncommitted
+tree).**
+1. GetWrapperPrototype now calls the native
+   JSObjectGetPrototype (already P/Invoked, already trusted
+   by the A2 chain assertions); the dead helper field and
+   its broken assignment are removed.
+2. Static-value getters are wrapped at BuildStaticValues,
+   the single construction point for every class's value
+   table: when the receiver is a customized element -- or
+   one whose upgrade is in flight, the construction window
+   itself, since the prototype is established before the
+   constructor body runs -- whose prototype chain defines
+   the entry's name, the getter returns null, and
+   getStaticValue's documented fall-through continues the
+   lookup into the chain, where the class accessor or data
+   property answers with the wrapper as receiver.
+   Non-customized receivers never decline; no static-value
+   name collides with an Object.prototype member (verified
+   across all tables), so the chain test is exact. The
+   guard resolves its receiver through SafeTargetOf: plain
+   TargetOf's unchecked cast throws for the other
+   private-data target types (collections, class lists,
+   ...), and an early version of the guard using it killed
+   the full suite silently at ~205 checks -- exit
+   0xE0434352, no printed exception, the signature of an
+   exception escaping a JavaScriptCore callback -- bisected
+   by toggling the guard (guard inert: the suite ran to
+   section 138-3 at 2045 ok). Recorded limitation: static
+   FUNCTIONS cannot decline (the function table claims by
+   name), so a custom method named like a platform method
+   remains shadowed; untested by section 138 and unchanged
+   by this fix.
+
+**Gates on the fixed tree** (Checks built and run as
+separate steps with explicit worktree paths; JSC hash
+verified in the Checks output directory): defaults **2053
+ok, exit 0**; three-opt-out (NCT_OWNER_PUMP=0,
+NCT_SNAPSHOT_PAINT=0, NCT_OWNER_INPUT=0) **2051 ok, exit
+0**; NCT_FRAG_INDEX=0 **2053 ok, exit 0**; ParityChecks
+**all passed, exit 0**. Expected counts met exactly (2026
+baseline + 5 section 136 + 12 section 137 + 10 section
+138); section 138 completes a full-suite run for the first
+time. The early deaths at ~205 checks during this pass were
+the guard defect above, not section 21's known intermittent
+AbortSignal.timeout flake; no flake was observed in the
+final gate runs.
