@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NCT Browser — programme Gantt</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --ink: #1c2430;
+    --muted: #5b6675;
+    --grid: #d9dee6;
+    --done: #2e7d4f;
+    --prog: #c07a12;
+    --plan: #8fa3bd;
+    --today: #c22f2f;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px 24px 28px;
+    font: 14px/1.45 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    color: var(--ink); background: #fbfcfd;
+  }
+  h1 { font-size: 19px; margin: 0 0 2px; font-weight: 650; }
+  .sub { color: var(--muted); font-size: 12.5px; margin-bottom: 12px; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); margin-bottom: 8px; }
+  .legend .sw { display: inline-block; width: 22px; height: 10px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .sw.done { background: var(--done); }
+  .sw.prog { background: var(--prog); }
+  .sw.plan {
+    background:
+      repeating-linear-gradient(45deg, var(--plan) 0 3px, #e7edf4 3px 6px);
+    border: 1px solid var(--plan);
+  }
+  .sw.today { background: var(--today); width: 3px; height: 12px; border-radius: 0; }
+  #chart { overflow-x: auto; }
+  svg text { font-family: inherit; }
+  .group-label { font-size: 12px; font-weight: 650; fill: var(--ink); letter-spacing: .02em; }
+  .row-label { font-size: 12px; fill: var(--ink); }
+  .bar-done { fill: var(--done); }
+  .bar-prog { fill: var(--prog); }
+  .bar-plan { fill: url(#hatch); stroke: var(--plan); stroke-width: 1; }
+  .dep { stroke: #97a3b4; stroke-width: 1.2; fill: none; }
+  .today-line { stroke: var(--today); stroke-width: 1.6; }
+  .today-text { fill: var(--today); font-size: 11px; font-weight: 650; }
+  #detail {
+    margin-top: 10px; padding: 9px 12px; min-height: 38px;
+    border: 1px solid var(--grid); border-radius: 6px; background: #fff;
+    font-size: 13px; color: var(--ink);
+  }
+  #detail .dname { font-weight: 650; }
+  #detail .ddates { color: var(--muted); margin-left: 8px; font-size: 12px; }
+  #detail .dnote { display: block; margin-top: 2px; }
+  .tooltip {
+    position: fixed; pointer-events: none; opacity: 0; z-index: 10;
+    max-width: 340px; padding: 7px 9px; border-radius: 5px;
+    background: rgba(24, 30, 40, .94); color: #f2f5f8; font-size: 12px; line-height: 1.4;
+  }
+  .tooltip .tname { font-weight: 650; display: block; }
+  .tooltip .tdates { color: #b9c4d2; }
+</style>
+</head>
+<body>
+<h1>NCT Browser — programme Gantt</h1>
+<div class="sub">State as of 2026-12-05. Sources: facts.md and status.md in this directory. Planned rows carry placeholder spans and are undated intentions, not schedule commitments.</div>
+<div class="legend">
+  <span><span class="sw done"></span>Done</span>
+  <span><span class="sw prog"></span>In progress</span>
+  <span><span class="sw plan"></span>Planned / undated</span>
+  <span><span class="sw today"></span>Today (2026-12-05)</span>
+  <span>Arrows: dependency order recorded in the programme record. Hover or click a bar for its note.</span>
+</div>
+<div id="chart"></div>
+<div id="detail"><span class="dnote">No item selected.</span></div>
+<div class="tooltip" id="tip"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
+<script src="gantt-data.js"></script>
+<script>
+(function () {
+  var tasks = window.GANTT_TASKS.slice();
+  var parse = d3.timeParse("%Y-%m-%d");
+  tasks.forEach(function (t) {
+    t.startD = parse(t.start);
+    t.endD = d3.timeDay.offset(parse(t.end), 1); // end date is inclusive
+  });
+
+  // Group rows in first-appearance order.
+  var groups = [];
+  tasks.forEach(function (t) { if (groups.indexOf(t.group) < 0) groups.push(t.group); });
+
+  var labelW = 305, axisH = 26, groupH = 22, rowH = 21, barH = 13;
+  var rows = []; // {type: 'group'|'task', task?}
+  groups.forEach(function (g) {
+    rows.push({ type: "group", group: g });
+    tasks.filter(function (t) { return t.group === g; })
+         .forEach(function (t) { rows.push({ type: "task", task: t }); });
+  });
+  var height = axisH + rows.length * rowH + groups.length * (groupH - rowH) + 8;
+  var width = Math.max(980, Math.min(1420, window.innerWidth - 60));
+  var plotW = width - labelW - 16;
+
+  var x = d3.scaleTime()
+    .domain([parse("2026-11-28"), parse("2027-05-03")])
+    .range([0, plotW]);
+
+  var svg = d3.select("#chart").append("svg")
+    .attr("width", width).attr("height", height)
+    .attr("viewBox", "0 0 " + width + " " + height);
+
+  svg.append("defs").append("pattern")
+    .attr("id", "hatch").attr("patternUnits", "userSpaceOnUse")
+    .attr("width", 6).attr("height", 6).attr("patternTransform", "rotate(45)")
+    .html('<rect width="6" height="6" fill="#e7edf4"></rect><line x1="0" y1="0" x2="0" y2="6" stroke="#8fa3bd" stroke-width="2"></line>');
+
+  var plot = svg.append("g").attr("transform", "translate(" + labelW + "," + axisH + ")");
+
+  // Axis
+  var axis = d3.axisTop(x).ticks(d3.timeMonth.every(1)).tickFormat(d3.timeFormat("%b %Y")).tickSize(5);
+  plot.append("g").attr("class", "axis").call(axis)
+    .selectAll("text").style("font-size", "11px").style("fill", "#5b6675");
+
+  // Rows: positions
+  var y = 4;
+  rows.forEach(function (r) {
+    if (r.type === "group") { r.y = y; y += groupH; }
+    else { r.task.y = y; r.y = y; y += rowH; }
+  });
+  var plotH = y;
+
+  // Vertical gridlines (months)
+  x.ticks(d3.timeMonth.every(1)).forEach(function (d) {
+    plot.append("line")
+      .attr("x1", x(d)).attr("x2", x(d)).attr("y1", 0).attr("y2", plotH)
+      .attr("stroke", "#e3e8ef").attr("stroke-width", 1);
+  });
+
+  // Group bands + labels, row labels
+  rows.forEach(function (r) {
+    if (r.type === "group") {
+      svg.append("rect")
+        .attr("x", 0).attr("y", axisH + r.y - 3).attr("width", width - 8).attr("height", groupH)
+        .attr("fill", "#eef1f5");
+      svg.append("text").attr("class", "group-label")
+        .attr("x", 4).attr("y", axisH + r.y + 11).text(r.group);
+    } else {
+      svg.append("text").attr("class", "row-label")
+        .attr("x", labelW - 8).attr("y", axisH + r.task.y + 13)
+        .attr("text-anchor", "end")
+        .text(truncate(r.task.name, 46));
+    }
+  });
+  function truncate(s, n) { return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+
+  var byId = {};
+  tasks.forEach(function (t) { byId[t.id] = t; });
+
+  // Bars
+  var tip = d3.select("#tip"), detail = d3.select("#detail");
+  function showDetail(t) {
+    detail.html(
+      '<span class="dname">' + escapeHtml(t.name) + '</span>' +
+      '<span class="ddates">' + t.start + ' → ' + t.end + ' · ' + statusWord(t.status) +
+      (t.status === "planned" ? " · planned/undated" : "") + '</span>' +
+      '<span class="dnote">' + escapeHtml(t.note) + '</span>');
+  }
+  function statusWord(s) { return s === "done" ? "Done" : s === "in-progress" ? "In progress" : "Planned"; }
+  function escapeHtml(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  var bars = plot.selectAll(".bar").data(tasks).enter().append("rect")
+    .attr("class", function (d) { return "bar-" + (d.status === "in-progress" ? "prog" : d.status); })
+    .attr("x", function (d) { return x(d.startD); })
+    .attr("y", function (d) { return d.y + 3; })
+    .attr("width", function (d) { return Math.max(3, x(d.endD) - x(d.startD)); })
+    .attr("height", barH).attr("rx", 2)
+    .style("cursor", "pointer")
+    .on("mouseover", function (event, d) {
+      tip.style("opacity", 1)
+        .html('<span class="tname">' + escapeHtml(d.name) + '</span>' +
+              '<span class="tdates">' + d.start + ' → ' + d.end + ' · ' + statusWord(d.status) + '</span><br>' +
+              escapeHtml(d.note));
+      showDetail(d);
+    })
+    .on("mousemove", function (event) {
+      tip.style("left", (event.clientX + 14) + "px").style("top", (event.clientY + 14) + "px");
+    })
+    .on("mouseout", function () { tip.style("opacity", 0); })
+    .on("click", function (event, d) { showDetail(d); });
+
+  // Dependency arrows (drawn after bars so they sit on top, routed in the
+  // gutter between the predecessor's end and the successor's start).
+  var marker = svg.select("defs").append("marker")
+    .attr("id", "arrow").attr("viewBox", "0 0 10 10")
+    .attr("refX", 9).attr("refY", 5).attr("markerWidth", 6).attr("markerHeight", 6)
+    .attr("orient", "auto-start-reverse");
+  marker.append("path").attr("d", "M 0 0 L 10 5 L 0 10 z").attr("fill", "#97a3b4");
+
+  tasks.forEach(function (t) {
+    (t.deps || []).forEach(function (depId) {
+      var p = byId[depId];
+      if (!p) return;
+      var x1 = x(p.endD), y1 = p.y + 3 + barH / 2;
+      var x2 = x(t.startD), y2 = t.y + 3 + barH / 2;
+      var midX = Math.max(x1 + 6, x2 - 6);
+      var d = "M " + x1 + " " + y1 +
+              " L " + midX + " " + y1 +
+              " L " + midX + " " + y2 +
+              " L " + x2 + " " + y2;
+      plot.append("path").attr("class", "dep").attr("d", d).attr("marker-end", "url(#arrow)");
+    });
+  });
+
+  // Today marker at 2026-12-05
+  var todayX = x(parse("2026-12-05")) + (x(parse("2026-12-06")) - x(parse("2026-12-05"))) / 2;
+  plot.append("line").attr("class", "today-line")
+    .attr("x1", todayX).attr("x2", todayX).attr("y1", 0).attr("y2", plotH);
+  plot.append("text").attr("class", "today-text")
+    .attr("x", todayX + 4).attr("y", 12).text("2026-12-05");
+
+  // Default detail: the in-progress item, else the first task.
+  var current = tasks.filter(function (t) { return t.status === "in-progress"; })[0] || tasks[0];
+  if (current) showDetail(current);
+})();
+</script>
+</body>
+</html>

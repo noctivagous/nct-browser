@@ -1,0 +1,128 @@
+// Gantt data for the NCT Browser programme tracker.
+// Source: facts.md and status.md in this directory (drawn from the
+// programme record, memory logs 2026-12-03 – 2026-12-05).
+// Actual items carry their real dates. Planned items carry sequential
+// placeholder spans after 2026-12-05 and are undated intentions, not
+// schedule commitments. `deps` lists item ids this item depends on.
+window.GANTT_TASKS = [
+  // ── Foundations & scrolling ──────────────────────────────────────────
+  { id: "arch", group: "Foundations & scrolling", name: "Browser architecture & engine build-out",
+    start: "2026-11-30", end: "2026-12-03", status: "done", deps: [],
+    note: "DOM-as-data-tree on nct-layout-engine; lexbor, JavaScriptCore, HarfBuzz/Skia, MAUI shell. Decided 2026-11-30." },
+  { id: "scroll", group: "Foundations & scrolling", name: "Scrolling programme, Reports 1–9",
+    start: "2026-12-01", end: "2026-12-04", status: "done", deps: ["arch"],
+    note: "Owner/snapshot architecture proven through nine reports; final fix state 3fbf0e8, Checks 1574/0." },
+  { id: "isolation", group: "Foundations & scrolling", name: "Test-isolation correction",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["scroll"],
+    note: "Feature-switch save/restore in Checks; main 1623333, Checks 1580/0." },
+  { id: "activation", group: "Foundations & scrolling", name: "Owner+snapshot activation",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["isolation"],
+    note: "Commit e717167; owner pump, snapshot paint, owner-input default-on with independent opt-outs. Workstream closed." },
+
+  // ── Tier 3 ───────────────────────────────────────────────────────────
+  { id: "t3-anim", group: "Tier 3", name: "Animations merge to integration/next (§107)",
+    start: "2026-12-03", end: "2026-12-03", status: "done", deps: [],
+    note: "Merge commit fccfdf2 on integration/next." },
+  { id: "t3-slices", group: "Tier 3", name: "Five priority slices A–E (§108–112)",
+    start: "2026-12-03", end: "2026-12-03", status: "done", deps: ["t3-anim"],
+    note: "CSS Color, Custom Elements + Shadow DOM, Font Loading, Geometry, Visual Effects. Branch tip 1e6ab6b, Checks 1622/0." },
+  { id: "t3-main", group: "Tier 3", name: "Tier 3 landing on main",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["t3-slices", "activation"],
+    note: "f9aaef6; sections renumbered §116–121; integrated Checks 1818/0." },
+
+  // ── Measurement ──────────────────────────────────────────────────────
+  { id: "audit", group: "Measurement", name: "Headless layout-compare audit & rebuild",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: [],
+    note: "6dcb8e0; like-for-like geometry, verdict ladder, adversarial suite 20/20." },
+  { id: "parity", group: "Measurement", name: "YouTube layout-box parity measurement",
+    start: "2026-12-20", end: "2027-01-09", status: "planned", deps: ["kevlar-init"],
+    note: "Planned/undated. First box comparison on a constructed app; the programme's next big threshold." },
+
+  // ── YouTube phase 5 & tranches ───────────────────────────────────────
+  { id: "phase5", group: "YouTube phase 5 & tranches", name: "Phase 5: first instrumented YouTube attempt",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["audit", "t3-main"],
+    note: "Records fd02d26. No served-state problem; NCT rendered the 205-element skeleton; eight ordered blockers." },
+  { id: "tr1", group: "YouTube phase 5 & tranches", name: "Tranche 1: platform APIs (§122–128)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["phase5"],
+    note: "rAF, NodeFilter, performance.timing, MessageChannel, WOFF2/WOFF1, NaN parser fix, @supports. Checks 1898/0." },
+  { id: "tr2", group: "YouTube phase 5 & tranches", name: "Tranche 2: templates, DOMImplementation (§129)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["tr1"],
+    note: "HTMLTemplateElement + createHTMLDocument with real semantics; §121 corrected to a harness assumption. Checks 1939/0." },
+  { id: "tr3", group: "YouTube phase 5 & tranches", name: "Tranche 3: UI events, matchMedia, namespaces (§130–132)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["tr2"],
+    note: "MouseEvent and UI event constructors, window.matchMedia, setAttributeNS and the namespace surface." },
+  { id: "tr4", group: "YouTube phase 5 & tranches", name: "Tranche 4: interface census & exposure (§133)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["tr3"],
+    note: "Missing-interface census and exposure; Checks 2001/0 at browser 7845e08." },
+
+  // ── Realm programme A0–A3 ────────────────────────────────────────────
+  { id: "a0", group: "Realm programme A0–A3", name: "A0 construction spike + B0 slot architecture",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["tr4"],
+    note: "Cluster-opening consultation held first; spike candidates and the slot design recorded in the ledger." },
+  { id: "opte", group: "Realm programme A0–A3", name: "Option E native construction + N1–N5 certification",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["a0"],
+    note: "NCTJSCCreateRealmContext added to the JSC shim; rebuilt runtime certified 90/0 independently." },
+  { id: "a12", group: "Realm programme A0–A3", name: "A1/A2 reintegration (§134, §135)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["opte"],
+    note: "Landed 0e0d58c; Checks 2026/0. Authoritative EventTarget.prototype; microtask generation contract pinned." },
+  { id: "lifetime", group: "Realm programme A0–A3", name: "Lifetime correction: finalize ownership (§136)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["a12"],
+    note: "Own commit 749da70. Chain-level finalize defect replaced by chain-root registration + live allocation record." },
+  { id: "a31", group: "Realm programme A0–A3", name: "A3.1 document.scripts (§137)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["lifetime"],
+    note: "Genuine live HTMLCollection; landed in 7090c6c. Base build's first blocker removed." },
+  { id: "a32", group: "Realm programme A0–A3", name: "A3.2 constructor-time prototype (§138)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["a31"],
+    note: "Prototype established at the host-bridge boundary before construction; landed in 7090c6c." },
+  { id: "a33", group: "Realm programme A0–A3", name: "A3.3 descriptor migration + A3.4 remeasurement",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["a32"],
+    note: "Landed 52b8337. Real descriptors on genuine chains; ShadyDOM saved-and-effective census 3/71 → 51." },
+  { id: "nnm", group: "Realm programme A0–A3", name: "NamedNodeMap / Element.attributes (§141)",
+    start: "2026-12-04", end: "2026-12-04", status: "done", deps: ["a33"],
+    note: "Landed 74a0c21; Checks 2103/0. The parsed ytd-app's construction blocker." },
+  { id: "iter", group: "Realm programme A0–A3", name: "Iteration protocols tranche",
+    start: "2026-12-04", end: "2026-12-05", status: "done", deps: ["nnm"],
+    note: "Landed 53a4008; Symbol.iterator across DOMTokenList, NodeList, HTMLCollection, NamedNodeMap." },
+  { id: "rooting", group: "Realm programme A0–A3", name: "Prototype rooting + node constants/matches",
+    start: "2026-12-05", end: "2026-12-05", status: "done", deps: ["iter"],
+    note: "feea755 (§144) and 58c3105. Kevlar milestone: connectedCallback completes, 87 delivered, 79 upgrades, census 205 → 1,345." },
+
+  // ── Dynamic scripts DS1–DS4 ─────────────────────────────────────────
+  { id: "ds1", group: "Dynamic scripts DS1–DS4", name: "DS1: script coordinator + HTMLScriptElement",
+    start: "2026-12-05", end: "2026-12-05", status: "done", deps: ["rooting"],
+    note: "Landed 32724b4; gates 2193/2191/2193. PageContext-owned coordinator; synchronous inline execution." },
+  { id: "ds2", group: "Dynamic scripts DS1–DS4", name: "DS2: external classics + scheduling queues",
+    start: "2026-12-05", end: "2026-12-05", status: "done", deps: ["ds1"],
+    note: "Landed 837c17c; gates 2225/2223/2225. Checked fetch, async + ordered queues, load/error delivery." },
+  { id: "baseboot", group: "Dynamic scripts DS1–DS4", name: "Base-boot diagnosis (WIZ gate)",
+    start: "2026-12-05", end: "2026-12-05", status: "in-progress", deps: ["ds2"],
+    note: "Diagnosis complete, landing in flight. WIZ gate narrowed to three suspects; discrimination awaits a base serving capture (~200 kevlar servings in a row); replay harness built." },
+  { id: "ds3", group: "Dynamic scripts DS1–DS4", name: "DS3: dynamic module scripts",
+    start: "2026-12-08", end: "2026-12-13", status: "planned", deps: ["ds2"],
+    note: "Planned/undated. Follows the base-boot diagnosis landing, with the advisor's registry invariants." },
+  { id: "ds4", group: "Dynamic scripts DS1–DS4", name: "DS4: script lifecycle verification",
+    start: "2026-12-14", end: "2026-12-18", status: "planned", deps: ["ds3"],
+    note: "Planned/undated." },
+
+  // ── Composed rendering (slots) ───────────────────────────────────────
+  { id: "slots", group: "Composed rendering (slots)", name: "Slot consultation, then B1–B3 build-out",
+    start: "2026-12-19", end: "2027-01-02", status: "planned", deps: ["a0"],
+    note: "Planned/undated. Assignment as document-owned derived state (B0 design done); B1 relationships → B2 scoped cascade → B3 rendering." },
+  { id: "cq", group: "Composed rendering (slots)", name: "Container-query consultation + implementation",
+    start: "2027-01-03", end: "2027-01-16", status: "planned", deps: ["slots"],
+    note: "Planned/undated. Consultation after slots, before dependent geometry corrections." },
+  { id: "kevlar-init", group: "Composed rendering (slots)", name: "Kevlar initialization completion",
+    start: "2026-12-08", end: "2026-12-19", status: "planned", deps: ["rooting"],
+    note: "Planned/undated. connectedCallback completes; full initialization into the rendered page is the remaining step before parity measurement." },
+
+  // ── Browsing contexts & platform breadth ─────────────────────────────
+  { id: "frames", group: "Browsing contexts & platform breadth", name: "Browsing-context architecture (iframes, realms)",
+    start: "2027-01-17", end: "2027-02-06", status: "planned", deps: ["opte"],
+    note: "Planned/undated. Iframes/embedded in scope (user decision 2026-12-04); inventory proceeds in parallel; realm factory already anticipates it." },
+  { id: "breadth", group: "Browsing contexts & platform breadth", name: "Platform breadth: workers, storage, fetch/CORS, WebSocket",
+    start: "2027-02-07", end: "2027-03-06", status: "planned", deps: ["frames"],
+    note: "Planned/undated. Standing capability inventory; promoted on observed evidence or architectural dependency." },
+  { id: "media", group: "Browsing contexts & platform breadth", name: "Media & graphics: MSE, Canvas/SVG breadth, accessibility",
+    start: "2027-03-07", end: "2027-04-03", status: "planned", deps: ["breadth"],
+    note: "Planned/undated. Media capabilities are in the inventory; implementation order deferrable. The product shell (tabs, downloads, settings) follows after the engine work." }
+];
