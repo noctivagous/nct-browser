@@ -4679,3 +4679,151 @@ outside the already-fired lifecycle frame. The one-shot latch
 and the snapshot inventory are the two orchestration facts a
 design must confront; the fetch/decode/execute and module
 preparation steps themselves carry over unchanged.
+
+## Kevlar diagnosis: the parsed ytd-app's define-time upgrade (2026-12-04, post-A3.4)
+
+### Step 1 -- the error, surfaced
+
+New env-gated instrumentation (kept; a diagnosability
+improvement, no behaviour change when unset): NCT_CE_TRACE=1
+traces the custom-elements machinery at the managed boundaries
+(define entry/acceptance/rejection, sweep candidates, upgrade
+entry/success/every failure kind with the exception's
+name/message/stack, bridge serve/reject, connectedCallback
+delivery, lifecycle throws) to the debug log's cetrace channel,
+following the NCT_REJECTION_TRACE pattern. This closes the gap
+A3.4 named: the scheduler's recorded constructor errors
+previously reached no headless-readable output.
+
+Traced kevlar attempt kd-ce2 (served build
+ytmainappweb.kevlar_base.en_US.1NYyrKxGiHU, the A3.4 kevlar
+build): 1,032 define calls, all accepted, zero rejected; 32
+upgrade entries, 31 SUCCESS, 30 connectedCallback deliveries,
+exactly ONE failure -- the parsed ytd-app (node 86, attrs=0,
+children=15):
+
+- define ACCEPTED name='ytd-app' (57 observed attributes)
+- define SWEEP name='ytd-app' candidates=1 [86]
+- upgrade ENTRY node=86 -> bridge SERVED node=86
+- upgrade FAILED node=86 kind=constructor-exception
+  error=TypeError: undefined is not an object (evaluating
+  'N.attributes.length') | stack:
+  _parseTemplateChildNodes@.../m=kevlar_base_module,
+  kevlar_main_module,kevlar_base_sync_mod_chunk:7530:126
+
+### Step 2 -- discrimination: hypothesis (a), with a precise missing surface
+
+The exact served chunk was read at the stack frame.
+_parseTemplateChildNodes (Polymer's template-content parse)
+walks a template's child nodes; for a nested
+<template is="dom-if"|"dom-repeat"> child it clones the element
+and migrates its attributes in a loop whose condition is
+N.attributes.length (chunk line 7530, col 126). Every preceding
+operation on the same node in that function (removeAttribute,
+ownerDocument.createElement, parentNode.replaceChild,
+appendChild) succeeded; JSC's error wording names the full
+member expression, so the undefined base is N.attributes
+itself.
+
+Element.prototype.attributes (NamedNodeMap) was not implemented
+at all: no NamedNodeMap anywhere in src, no "attributes"
+property exposure; el.attributes read undefined on every
+element. (The function's sibling reads are guarded and safe:
+hasAttributes was also absent but is called as
+x.hasAttributes && x.hasAttributes();
+_parseTemplateNodeAttributes' Array.from(x.attributes) is
+unguarded -- same root cause, unreached.)
+
+Why the parsed element only: the parse runs over the
+component's light-DOM template child during construction. The
+parsed ytd-app carries that child (15 children); a fresh
+createElement('ytd-app') has no light DOM, so the parse never
+runs during its construction -- exactly A3.4's split (fresh
+construction marker passed, parsed upgrade failed). Ruled out
+on the trace: (b) the sweep demonstrably visits node 86; (c)
+the failure is inside the constructor, before any later step;
+(d) the same registry/definition serves fresh construction.
+
+Probe confirmation (standalone harness): typeof div.attributes
+=== undefined; the exact expression
+document.getElementById('tpl').attributes.length threw the
+byte-identical TypeError species; a miniature of the bundle
+shape (parsed element + nested dom-if template + the
+constructor parse) reproduced the failure (construction never
+completed, no connectedCallback, not instanceof).
+
+### Step 3 -- fix (in this worktree, uncommitted; parent lands)
+
+- NamedNodeMap + Element.attributes (DomBindings.cs): a
+  dedicated callback class NctNamedNodeMap mirroring the
+  LiveCollection class shape -- hasProperty/getProperty over a
+  per-element target, allocated through the recording
+  JSObjectMake wrapper, finalized by the shared root finalize
+  (no parentClass: single owner; the lifetime-correction
+  invariant is preserved). length, item, getNamedItem(+NS),
+  setNamedItem(+NS), removeNamedItem(+NS), indexed access and
+  named access all resolve live against the facade's attribute
+  store on every access; one cached, protected map per element,
+  so el.attributes === el.attributes; entries are the same
+  snapshot Attr wrappers getAttributeNode returns. setNamedItem
+  reuses the element-side SetAttributeNodeCore; removeNamedItem
+  throws NotFoundError when absent (staged through the
+  host-exception channel). window.NamedNodeMap installed as an
+  interface global with a brand-based instanceof predicate.
+  Recorded boundaries: enumeration covers the facade's plain
+  attribute snapshot -- namespace attributes stored under
+  encoded keys do not enumerate (they stay reachable via
+  getNamedItemNS / getAttributeNodeNS), the same boundary the
+  facade's own serialization snapshot observes; and the fixed
+  member names win over a same-named attribute in the dynamic
+  lookup (an attribute literally named "length" or "item" is
+  reachable through getNamedItem).
+- Element.hasAttributes() (companion, same bundle function):
+  the guarded sibling read in _parseTemplateChildNodes --
+  without it the per-child attribute parse is silently skipped,
+  diverging from Chrome in the very function that failed.
+  Registered on Element.prototype beside hasAttribute.
+- Checks section 141 (11 checks): the discriminated condition
+  (parsed element, define-time upgrade, the Polymer-shaped
+  parse in the constructor, its recorded reads verified) plus
+  the direct map surface (identity, instanceof, enumeration
+  order, item/named access, liveness, set/remove round-trip,
+  NotFoundError, hasAttributes, bare-construction read).
+- Gates: defaults 2103/0, three-opt-out 2101/0,
+  FRAG_INDEX=0 2103/0 (the 2092/2090/2092 baselines + 11 in
+  each regime), ParityChecks 0; the Checks output directory
+  carried the certified JSC (EB2ABB0F...DB52). Probe post-fix:
+  the exact expression reads len=3; the miniature upgrades
+  (constructor completes, connectedCallback runs, instanceof
+  true); the full surface checks pass.
+
+### Remeasurement (per build, traced; NCT_CE_TRACE)
+
+- Kevlar (kd-fix2): 1,032 defines accepted, 0 rejected; 49
+  upgrade SUCCESS, 0 FAILED (was 31/1); the parsed ytd-app
+  upgrades -- upgrade SUCCESS node=84 connected=True,
+  connectedCallback DELIVERED. NEW KEVLAR FIRST BLOCKER, one
+  step later: ytd-app's connectedCallback throws
+  TypeError: {} is not iterable at
+  ufQ@...kevlar_base_sync_mod_chunk:2812:86 -- ufQ builds an
+  element path string (a diagnostics helper) and iterates
+  for (let x of p.classList): DOMTokenList is not iterable in
+  NCT (no Symbol.iterator on the classList object). The
+  upgrade machinery is no longer the wall; the wall is now
+  the iteration-protocol surface of the collection classes,
+  starting with DOMTokenList. Not fixed here -- a distinct
+  surface, recorded as the next kevlar blocker. Layout
+  compare remains incomparable (only 4 of 200 elements on the
+  smaller side correspond; different page states -- the app
+  constructs and connects but does not reach rendering).
+- Base (kd-fix1): unchanged -- 0 defines; still stalled at
+  the dynamic-script stage, as expected (this fix does not
+  touch the base path). The dynamic-script design
+  consultation remains the base path's next step.
+
+Correction to the A3.4 record, stated plainly: A3.4's Q3
+answer (no) now has its cause. The constructor DID throw
+against the parser element, but not over the element's own
+attributes -- the parsed ytd-app is attributeless (attrs=0).
+The throw was the missing NamedNodeMap surface inside
+Polymer's template parse over the element's light DOM.
