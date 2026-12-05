@@ -19,7 +19,7 @@ public sealed class JavaScriptException(string message) : Exception(message);
 /// The native DLLs are not committed (JavaScriptCore.dll alone is ~35 MB);
 /// see JavaScript/native/README.md for how to obtain them.
 /// </summary>
-public sealed class JavaScriptCoreEngine : IJsEngine
+public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
 {
     private const string Lib = "JavaScriptCore";
 
@@ -308,6 +308,15 @@ public sealed class JavaScriptCoreEngine : IJsEngine
     private readonly Dictionary<string, string> moduleSources = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> moduleAliases = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> ondemandModuleSources = new(StringComparer.Ordinal);
+    // DS3: the persistent module registry's bookkeeping (the
+    // sources themselves live in moduleSources /
+    // ondemandModuleSources above, which the native loader's
+    // fetch callback reads). States and errors are keyed by
+    // registry key; waiters are single registrations released
+    // when their key leaves the Fetching state.
+    private readonly Dictionary<ModuleRegistryKey, ModuleRegistryState> moduleRegistry = new();
+    private readonly Dictionary<ModuleRegistryKey, string> moduleRegistryErrors = new();
+    private readonly List<(ModuleRegistryKey Key, Action<ModuleRegistryState> Continuation)> moduleWaiters = [];
     private readonly Dictionary<int, TaskCompletionSource<string?>> moduleCompletions = new();
     private int moduleCompletionSeq;
     private ModuleSettleCallback? settleDelegate;
@@ -330,7 +339,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             if (dom is not null && ReferenceEquals(boundDocument, document)) return;
             dom?.Dispose();
             boundDocument = document;
-            dom = new DomBindings(context, realmGlobalThis, realmWindowPrototype, realmEventTargetPrototype, document, scheduler, controls, layout, network, navigation, cookies, storage, sessionStorage, canvas, blobUrls, animations, fonts);
+            dom = new DomBindings(context, realmGlobalThis, realmWindowPrototype, realmEventTargetPrototype, document, scheduler, controls, layout, network, navigation, cookies, storage, sessionStorage, canvas, blobUrls, animations, fonts, this);
         }
     }
 
@@ -586,6 +595,16 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             ObjectDisposedException.ThrowIf(disposed, this);
             moduleSources.Clear();
             foreach (var (key, source) in sources) moduleSources[key] = source;
+            // DS3 coherence: a source the pass registers is
+            // Available in the persistent registry too, so a
+            // dynamic walk (or a state query) sees one realm
+            // state whichever path registered the module.
+            foreach (var key in sources.Keys)
+            {
+                var registryKey = new ModuleRegistryKey(key);
+                moduleRegistry[registryKey] = ModuleRegistryState.Available;
+                moduleRegistryErrors.Remove(registryKey);
+            }
         }
         TraceModule($"sources registered: {sources.Count} modules");
     }
@@ -608,6 +627,198 @@ public sealed class JavaScriptCoreEngine : IJsEngine
             foreach (var (requested, final) in aliases) moduleAliases[requested] = final;
         }
     }
+
+    // ---- DS3: the persistent realm-owned module registry ----
+    // The registry is an index and a fetch-sharing ledger over
+    // the native loader's source store (moduleSources /
+    // ondemandModuleSources), owned by this engine for its
+    // realm's lifetime. It never links or evaluates anything:
+    // the native loader does that, from the registered sources,
+    // with its own cycle and live-binding semantics. The
+    // navigation pass's replacement registration above stays
+    // the pass's own tool; the registry derives availability
+    // from the sources actually present, so the two paths read
+    // one coherent realm state.
+
+    private string CanonicalModuleUrlLocked(string url) =>
+        moduleAliases.TryGetValue(url, out var canonical) ? canonical : url;
+
+    /// <inheritdoc/>
+    public bool ModulesReady => ModulesAvailable;
+
+    /// <inheritdoc/>
+    public ModuleRegistryState GetModuleState(ModuleRegistryKey key)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            var canonical = CanonicalModuleUrlLocked(key.Url);
+            var present = moduleSources.ContainsKey(canonical) || ondemandModuleSources.ContainsKey(canonical);
+            // Availability is derived from the sources actually
+            // registered: a source the pass or the on-demand
+            // path registered reads Available with no DS3
+            // bookkeeping at all, and a stored Available whose
+            // source a replacement registration removed reads
+            // NotRequested again (a later walk refetches).
+            if (present) return ModuleRegistryState.Available;
+            var stored = moduleRegistry.TryGetValue(key with { Url = canonical }, out var s) ? s
+                : moduleRegistry.TryGetValue(key, out var rs) ? rs
+                : ModuleRegistryState.NotRequested;
+            return stored == ModuleRegistryState.Available ? ModuleRegistryState.NotRequested : stored;
+        }
+    }
+
+    /// <inheritdoc/>
+    public string? GetModuleError(ModuleRegistryKey key)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (moduleRegistryErrors.TryGetValue(key, out var error)) return error;
+            var canonical = CanonicalModuleUrlLocked(key.Url);
+            return moduleRegistryErrors.TryGetValue(key with { Url = canonical }, out var canonicalError) ? canonicalError : null;
+        }
+    }
+
+    /// <inheritdoc/>
+    public bool TryGetModuleSource(ModuleRegistryKey key, out string source, out string canonicalUrl)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            canonicalUrl = CanonicalModuleUrlLocked(key.Url);
+            if (moduleSources.TryGetValue(canonicalUrl, out var registered)) { source = registered; return true; }
+            if (ondemandModuleSources.TryGetValue(canonicalUrl, out var ondemand)) { source = ondemand; return true; }
+            source = "";
+            return false;
+        }
+    }
+
+    /// <inheritdoc/>
+    public bool TryBeginModuleFetch(ModuleRegistryKey key)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (GetModuleState(key) != ModuleRegistryState.NotRequested) return false;
+            moduleRegistry[key] = ModuleRegistryState.Fetching;
+            var canonical = CanonicalModuleUrlLocked(key.Url);
+            if (!string.Equals(canonical, key.Url, StringComparison.Ordinal))
+                moduleRegistry[key with { Url = canonical }] = ModuleRegistryState.Fetching;
+            TraceModule($"registry: fetch claimed for {key.Url}");
+            return true;
+        }
+    }
+
+    /// <inheritdoc/>
+    public void CompleteModuleFetch(ModuleRegistryKey requestedKey, string source, string finalUrl)
+    {
+        List<Action<ModuleRegistryState>> release;
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            var finalKey = requestedKey with { Url = finalUrl };
+            // The first registration wins: another request may
+            // have reached the same final URL first, and module
+            // identity must not change under it.
+            if (!moduleSources.ContainsKey(finalUrl)) moduleSources[finalUrl] = source;
+            if (!string.Equals(finalUrl, requestedKey.Url, StringComparison.Ordinal))
+                moduleAliases[requestedKey.Url] = finalUrl;
+            moduleRegistry[finalKey] = ModuleRegistryState.Available;
+            moduleRegistryErrors.Remove(finalKey);
+            moduleRegistry[requestedKey] = ModuleRegistryState.Available;
+            moduleRegistryErrors.Remove(requestedKey);
+            release = TakeModuleWaitersLocked(requestedKey, finalKey);
+            TraceModule($"registry: {requestedKey.Url} -> available (final={finalUrl}, {source.Length} chars)");
+        }
+        PostModuleWaiters(release, ModuleRegistryState.Available);
+    }
+
+    /// <inheritdoc/>
+    public void FailModuleFetch(ModuleRegistryKey key, string error)
+    {
+        List<Action<ModuleRegistryState>> release;
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            var canonical = CanonicalModuleUrlLocked(key.Url);
+            var canonicalKey = key with { Url = canonical };
+            moduleRegistry[key] = ModuleRegistryState.Failed;
+            moduleRegistryErrors[key] = error;
+            moduleRegistry[canonicalKey] = ModuleRegistryState.Failed;
+            moduleRegistryErrors[canonicalKey] = error;
+            release = TakeModuleWaitersLocked(key, canonicalKey);
+            TraceModule($"registry: {key.Url} -> failed ({error})");
+        }
+        PostModuleWaiters(release, ModuleRegistryState.Failed);
+    }
+
+    /// <inheritdoc/>
+    public void RegisterModuleSource(ModuleRegistryKey key, string source)
+    {
+        List<Action<ModuleRegistryState>> release;
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (!moduleSources.ContainsKey(key.Url)) moduleSources[key.Url] = source;
+            moduleRegistry[key] = ModuleRegistryState.Available;
+            moduleRegistryErrors.Remove(key);
+            release = TakeModuleWaitersLocked(key, key);
+        }
+        PostModuleWaiters(release, ModuleRegistryState.Available);
+    }
+
+    /// <inheritdoc/>
+    public void WhenModuleSettled(ModuleRegistryKey key, Action<ModuleRegistryState> continuation)
+    {
+        ArgumentNullException.ThrowIfNull(continuation);
+        ModuleRegistryState state;
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            state = GetModuleState(key);
+            if (state == ModuleRegistryState.Fetching)
+            {
+                moduleWaiters.Add((key, continuation));
+                return;
+            }
+        }
+        // Not fetching: the continuation still runs as a queued
+        // task, never inline on the caller's stack.
+        scheduler.Post(() => continuation(state));
+    }
+
+    private List<Action<ModuleRegistryState>> TakeModuleWaitersLocked(ModuleRegistryKey first, ModuleRegistryKey second)
+    {
+        var release = new List<Action<ModuleRegistryState>>();
+        for (var i = moduleWaiters.Count - 1; i >= 0; i--)
+        {
+            var entry = moduleWaiters[i];
+            // A waiter registered under either the requested or
+            // the canonical key names the same module; each
+            // registration is released exactly once.
+            var canonical = CanonicalModuleUrlLocked(entry.Key.Url);
+            if (entry.Key.Equals(first) || entry.Key.Equals(second)
+                || string.Equals(canonical, first.Url, StringComparison.Ordinal)
+                || string.Equals(canonical, second.Url, StringComparison.Ordinal))
+            {
+                release.Add(entry.Continuation);
+                moduleWaiters.RemoveAt(i);
+            }
+        }
+        release.Reverse();
+        return release;
+    }
+
+    private void PostModuleWaiters(List<Action<ModuleRegistryState>> waiters, ModuleRegistryState state)
+    {
+        foreach (var continuation in waiters)
+            scheduler.Post(() => continuation(state));
+    }
+
+    /// <inheritdoc/>
+    public Task<string?> StartModuleEntry(string key, string baseSourceUrl) =>
+        EvaluateModuleEntryAsync(key, baseSourceUrl);
 
     /// <summary>Kicks a native module entry by its resolved key and
     /// completes when the module (and its graph) has evaluated:

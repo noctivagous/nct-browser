@@ -10344,7 +10344,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(B146("(function(){ var s = document.createElement('script'); s.type = 'text/plain'; s.textContent = 'window.__plainRan = 1;'; document.body.appendChild(s); return typeof window.__plainRan === 'undefined' ? 'yes' : 'no'; })()"),
         "146: a non-JavaScript type is not evaluated");
     Check(B146("(function(){ var s = document.createElement('script'); s.type = 'module'; s.textContent = 'window.__modRan = 1;'; document.body.appendChild(s); return typeof window.__modRan === 'undefined' ? 'yes' : 'no'; })()"),
-        "146: a dynamic module script is classified and deferred in DS1 (not executed; DS3 owns module preparation)");
+        "146: a dynamic module script is classified at preparation and does NOT execute synchronously at insertion (modules are deferred by nature; DS3 owns module preparation -- the graph walk runs and the kick is posted as a task)");
     Check(B146("typeof window.__tplRan === 'undefined' ? 'yes' : 'no'"),
         "146: a template content script stays inert (never prepared while in the template)");
     Check(B146("(function(){ var tpl = document.getElementById('tpl'); document.body.appendChild(tpl.content.cloneNode(true)); return window.__tplRan === 1 ? 'yes' : 'no'; })()"),
@@ -10541,12 +10541,25 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 
     // DS2's delivery on the DS1 path: an inline script's load
     // event, synchronous with its execution.
-    Check(B147("(function() { window.__inlOrder = []; var s = document.createElement('script');"
-        + " s.onload = function() { window.__inlOrder.push('load'); };"
-        + " s.textContent = \"window.__inlOrder.push('exec');\";"
-        + " document.body.appendChild(s);"
-        + " return window.__inlOrder.join(',') === 'exec,load' ? 'yes' : 'no'; })()"),
-        "147: a dynamic inline script fires its load event as part of the synchronous preparation, after executing");
+    // DS3 correction, on Chrome measurement (the ds3-chrome
+    // probe): a dynamically inserted INLINE classic script
+    // fires NEITHER load nor error, in every insertion form
+    // measured. DS2's synchronous load dispatch was removed
+    // from the product on that evidence; this fixture now
+    // asserts the absence, including after the queue drains.
+    view147.Evaluate("window.__inlEvents = [];"
+        + "var s = document.createElement('script');"
+        + "s.onload = function() { window.__inlEvents.push('load-prop'); };"
+        + "s.onerror = function() { window.__inlEvents.push('error-prop'); };"
+        + "s.addEventListener('load', function() { window.__inlEvents.push('load'); });"
+        + "s.addEventListener('error', function() { window.__inlEvents.push('error'); });"
+        + "s.textContent = 'window.__inlEvents.push(\"exec\");';"
+        + "document.body.appendChild(s);");
+    Check(B147("window.__inlEvents.join(',') === 'exec' ? 'yes' : 'no'"),
+        "147: a dynamic inline script executes synchronously and fires no completion event in the inserting operation (DS3 Chrome-measurement correction)");
+    await PumpFor147(400);
+    Check(B147("window.__inlEvents.join(',') === 'exec' ? 'yes' : 'no'"),
+        "147: a dynamic inline script fires NEITHER load nor error even after the queue drains (Chrome fires no completion events for dynamic inline classics)");
 
     // Insertion after document completion: executes, and the
     // lifecycle events do not re-fire.
@@ -10666,6 +10679,282 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Base-boot verification checks passed");
 }
 else Console.WriteLine("148: skipped (no Lexbor/JSC)");
+
+// ---- 149. Dynamic scripts DS3: dynamic module scripts --
+// the persistent realm-owned module registry, per-element
+// graph walks over the checked CORS-mode module transport,
+// native-loader evaluation with per-element completion, and
+// the registry's sharing with runtime imports. (Design +
+// DS1/DS2 inheritance: tasks-lists/
+// youtube-capability-programme.md, DS3.) Chrome-measured
+// semantics pinned here: a module element's load fires at
+// evaluation initiation (a throwing module still fires load;
+// a top-level await does not hold the event), a fetch or
+// graph failure fires error on every waiting element, and
+// two elements naming one module share one evaluation while
+// keeping distinct completions.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ds149Fetch = new DS149Fetcher();
+    using var view149 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ds149Fetch), ds149Fetch, networkGrant);
+    await view149.NavigateAsync(new Uri("https://ds149.test/"));
+    await view149.RunScriptsAsync();
+    string S149(string s) => view149.Evaluate(s) as string ?? "";
+    bool B149(string s) => S149(s) == "yes";
+    async Task<bool> Wait149(string expr, int timeoutMs = 9000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            view149.PumpScriptTasks();
+            if (S149(expr) == "yes") return true;
+            await Task.Delay(15);
+        }
+        return S149(expr) == "yes";
+    }
+    async Task PumpFor149(int ms)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < ms)
+        {
+            view149.PumpScriptTasks();
+            await Task.Delay(15);
+        }
+    }
+    int ModCount149(string path) { lock (ds149Fetch.ModuleRequests) return ds149Fetch.ModuleRequests.FindAll(u => u.Contains(path)).Count; }
+
+    Check(B149("window.__dcl === 1 && window.__winload === 1 ? 'yes' : 'no'"),
+        "149: lifecycle baseline -- the pass fired DOMContentLoaded and load exactly once each");
+
+    // Dynamic external module: evaluates through the native
+    // loader, load at initiation, currentScript null inside.
+    view149.Evaluate("window.__extLoad = 0;"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = '/mod-ext.js';"
+        + "s.addEventListener('load', function() { window.__extLoad++; });"
+        + "document.body.appendChild(s);"
+        + "window.__extSync = typeof window.__extMod;");
+    Check(B149("window.__extSync === 'undefined' ? 'yes' : 'no'"),
+        "149: a dynamic external module does NOT execute synchronously at insertion (modules are deferred by nature)");
+    Check(await Wait149("window.__extLoad === 1 ? 'yes' : 'no'"),
+        "149: a dynamic external module fires its load event");
+    Check(B149("window.__extMod === 1 && window.__extCS === null ? 'yes' : 'no'"),
+        "149: the external module evaluated once, and document.currentScript inside a module is null");
+
+    // Dynamic inline module: registered locally, kicked as a
+    // task, evaluates and loads.
+    view149.Evaluate("window.__inlLoad = 0;"
+        + "var s = document.createElement('script'); s.type = 'module';"
+        + "s.textContent = 'window.__inlMod = (window.__inlMod || 0) + 1;';"
+        + "s.addEventListener('load', function() { window.__inlLoad++; });"
+        + "document.body.appendChild(s);"
+        + "window.__inlSync = typeof window.__inlMod;");
+    Check(B149("window.__inlSync === 'undefined' ? 'yes' : 'no'"),
+        "149: a dynamic inline module does NOT execute synchronously at insertion");
+    Check(await Wait149("window.__inlLoad === 1 && window.__inlMod === 1 ? 'yes' : 'no'"),
+        "149: a dynamic inline module evaluates and fires its load event");
+
+    // Two DISTINCT inline modules inserted back to back: each
+    // has its own per-element entry key, so neither overwrites
+    // the other's registered source -- both evaluate, each
+    // fires its own load.
+    view149.Evaluate("window.__inlLoads2 = 0;"
+        + "function mkInl(txt) { var s = document.createElement('script'); s.type = 'module'; s.textContent = txt;"
+        + " s.addEventListener('load', function() { window.__inlLoads2++; }); document.body.appendChild(s); }"
+        + "mkInl('window.__inlA = 11;'); mkInl('window.__inlB = 22;');");
+    Check(await Wait149("window.__inlA === 11 && window.__inlB === 22 && window.__inlLoads2 === 2 ? 'yes' : 'no'"),
+        "149: two DISTINCT inline modules in one document both evaluate and each fires load (per-element module identity)");
+
+    // Shared dependency identity: two modules importing one
+    // dependency -- one fetch, one evaluation, one token.
+    view149.Evaluate("window.__sharedLoads = 0;"
+        + "function uses(src) { var s = document.createElement('script'); s.type = 'module'; s.src = src;"
+        + " s.addEventListener('load', function() { window.__sharedLoads++; }); document.body.appendChild(s); }"
+        + "uses('/uses-a.js'); uses('/uses-b.js');");
+    Check(await Wait149("window.__sharedLoads === 2 ? 'yes' : 'no'"),
+        "149: two modules sharing a dependency both complete");
+    Check(ModCount149("/dep-shared.js") == 1,
+        "149: the shared dependency was fetched exactly once (the registry shares the fetch)");
+    Check(B149("window.__depEvals === 1 && window.__usesA === 42 && window.__usesB === 42 ? 'yes' : 'no'"),
+        "149: the shared dependency evaluated once and both importers saw the same module (token identity)");
+
+    // Concurrent overlapping graphs: two walks racing on one
+    // slow shared dependency -- no duplicate fetch, no lost
+    // sources, both complete.
+    view149.Evaluate("window.__ovLoads = 0;"
+        + "function ov(src) { var s = document.createElement('script'); s.type = 'module'; s.src = src;"
+        + " s.addEventListener('load', function() { window.__ovLoads++; }); document.body.appendChild(s); }"
+        + "ov('/ov-a.js'); ov('/ov-b.js');");
+    Check(await Wait149("window.__ovLoads === 2 ? 'yes' : 'no'"),
+        "149: two concurrently prepared overlapping graphs both complete (no deadlock, no lost sources)");
+    Check(ModCount149("/dep-slow-shared.js") == 1 && B149("window.__slowDepEvals === 1 && (window.__ovOrder || []).length === 2 ? 'yes' : 'no'"),
+        "149: the overlapping graphs shared the slow dependency's single fetch and evaluation");
+
+    // Cyclic graph: a <-> b with a live binding read across
+    // the cycle -- the native loader's semantics, no managed
+    // deadlock.
+    view149.Evaluate("window.__cycLoad = 0;"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = '/cyc/a.js';"
+        + "s.addEventListener('load', function() { window.__cycLoad++; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__cycLoad === 1 ? 'yes' : 'no'"),
+        "149: a cyclic module graph completes (no managed deadlock)");
+    Check(B149("window.__cyc === 'B/A-set' ? 'yes' : 'no'"),
+        "149: the cycle's live bindings read correctly (b reads a's assigned export)");
+
+    // Two elements, one module: one evaluation identity,
+    // distinct completion obligations.
+    view149.Evaluate("window.__oneLoads = 0;"
+        + "function oneEl() { var s = document.createElement('script'); s.type = 'module'; s.src = '/one.js';"
+        + " s.addEventListener('load', function() { window.__oneLoads++; }); document.body.appendChild(s); }"
+        + "oneEl(); oneEl();");
+    Check(await Wait149("window.__oneLoads === 2 ? 'yes' : 'no'"),
+        "149: two elements naming one module EACH fire their own load event");
+    Check(B149("window.__oneEvals === 1 ? 'yes' : 'no'"),
+        "149: the shared module still evaluated exactly once (resource identity is not element completion)");
+
+    // Runtime import AFTER a module element: the element's
+    // registration serves the import; no second evaluation.
+    view149.Evaluate("window.__dualLoad = 0;"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = '/dual.js';"
+        + "s.addEventListener('load', function() { window.__dualLoad++; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__dualLoad === 1 ? 'yes' : 'no'"),
+        "149: the dual-path module element completes");
+    view149.Evaluate("import('https://ds149.test/dual.js').then(function(m) { window.__dualTag = m.tag; }, function(e) { window.__dualTag = 'ERR'; });");
+    Check(await Wait149("typeof window.__dualTag !== 'undefined' ? 'yes' : 'no'") && B149("window.__dualTag === 'dual' && window.__dualEvals === 1 ? 'yes' : 'no'"),
+        "149: a runtime import after the element resolves the SAME module (no second evaluation)");
+
+    // Module element AFTER a runtime import: the on-demand
+    // registration serves the element; no second evaluation
+    // identity.
+    view149.Evaluate("import('https://ds149.test/dual2.js').then(function(m) { window.__dual2Tag = m.tag; }, function(e) { window.__dual2Tag = 'ERR'; });");
+    Check(await Wait149("window.__dual2Tag === 'dual2' ? 'yes' : 'no'"),
+        "149: a runtime import of an unregistered module resolves (the on-demand path)");
+    view149.Evaluate("window.__dual2Load = 0;"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = '/dual2.js';"
+        + "s.addEventListener('load', function() { window.__dual2Load++; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__dual2Load === 1 ? 'yes' : 'no'") && B149("window.__dual2Evals === 1 ? 'yes' : 'no'"),
+        "149: an element naming a runtime-imported module fires its load and does NOT re-evaluate it");
+
+    // Redirected module: identity is the final URL; the alias
+    // serves later imports of either form.
+    view149.Evaluate("window.__redirLoad = 0;"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = '/redir.js';"
+        + "s.addEventListener('load', function() { window.__redirLoad++; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__redirLoad === 1 ? 'yes' : 'no'")
+        && B149("window.__redirMeta === 'https://ds149.test/lib/final.js' && window.__redirSib === 'sib-ok' ? 'yes' : 'no'"),
+        "149: a redirected module evaluates under its final URL (import.meta.url) and resolves its siblings against it");
+    view149.Evaluate("import('https://ds149.test/lib/final.js').then(function() { window.__finalImport = 'ok'; }, function() { window.__finalImport = 'ERR'; });"
+        + "import('https://ds149.test/redir.js').then(function() { window.__redirImport = 'ok'; }, function() { window.__redirImport = 'ERR'; });");
+    Check(await Wait149("window.__finalImport === 'ok' && window.__redirImport === 'ok' ? 'yes' : 'no'")
+        && ModCount149("/redir.js") == 1 && ModCount149("/lib/final.js") == 0,
+        "149: later imports of the final URL and of the requested (aliased) URL both resolve from the registry -- the final URL was never fetched directly");
+
+    // Failed dependency propagation: two elements whose graphs
+    // share one failing dependency each complete with error;
+    // the failing module is fetched once and never retried.
+    view149.Evaluate("window.__failErrs = 0;"
+        + "function fails(src) { var s = document.createElement('script'); s.type = 'module'; s.src = src;"
+        + " s.addEventListener('error', function() { window.__failErrs++; }); document.body.appendChild(s); }"
+        + "fails('/fail-entry.js'); fails('/also-fails.js');");
+    Check(await Wait149("window.__failErrs === 2 ? 'yes' : 'no'"),
+        "149: a failed dependency completes EVERY waiting element with an error event");
+    Check(B149("typeof window.__failEntryRan === 'undefined' && typeof window.__alsoFailsRan === 'undefined' ? 'yes' : 'no'")
+        && ModCount149("/missing-dep.js") == 1,
+        "149: neither dependent module evaluated, and the failing dependency was fetched exactly once (failure is a recorded state, not a retry)");
+
+    // Entry fetch failure: the error event, nothing evaluates.
+    view149.Evaluate("window.__goneErr = 0;"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = '/gone.js';"
+        + "s.addEventListener('error', function() { window.__goneErr++; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__goneErr === 1 ? 'yes' : 'no'"),
+        "149: a module whose entry fetch fails (404) fires its error event");
+
+    // Evaluation throw: load, not error (the throw is the
+    // page's uncaught error -- Chrome-measured taxonomy).
+    view149.Evaluate("window.__throwEvt = {};"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = '/throw.js';"
+        + "s.addEventListener('load', function() { window.__throwEvt.load = 'fired'; });"
+        + "s.addEventListener('error', function() { window.__throwEvt.error = 'fired'; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__throwEvt.load ? 'yes' : 'no'")
+        && B149("window.__throwModRan === true && typeof window.__throwEvt.error === 'undefined' ? 'yes' : 'no'"),
+        "149: a module whose evaluation throws fires LOAD, not error (its body ran; the throw is an uncaught page error)");
+
+    // Top-level await: the load event fires at initiation --
+    // only the module's synchronous prefix has run -- and the
+    // await's continuation lands afterwards.
+    view149.Evaluate("window.__tlaAtLoad = 'unset';"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = '/tla.js';"
+        + "s.addEventListener('load', function() { window.__tlaAtLoad = (window.__tla || []).join(','); });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__tlaAtLoad !== 'unset' ? 'yes' : 'no'") && B149("window.__tlaAtLoad === 'start' ? 'yes' : 'no'"),
+        "149: a top-level-await module's load fires at evaluation initiation, with only its synchronous prefix run (Chrome-measured)");
+    await PumpFor149(700);
+    Check(B149("(window.__tla || []).join(',') === 'start,after' ? 'yes' : 'no'"),
+        "149: the top-level await's continuation lands after the load event (the module still settles)");
+
+    // Ordered dynamic modules (async = false): initiation in
+    // insertion order despite the second's graph arriving
+    // first. Default (async) modules: completion order.
+    view149.Evaluate("window.__ordLoads = 0;"
+        + "function ord(src) { var s = document.createElement('script'); s.async = false; s.type = 'module'; s.src = src;"
+        + " s.addEventListener('load', function() { window.__ordLoads++; }); document.body.appendChild(s); }"
+        + "ord('/ord-mod-a.js'); ord('/ord-mod-b.js');");
+    Check(await Wait149("window.__ordLoads === 2 ? 'yes' : 'no'") && B149("(window.__ordMods || []).join(',') === 'OA,OB' ? 'yes' : 'no'"),
+        "149: ordered (async = false) dynamic modules initiate in insertion order, not graph-completion order");
+    view149.Evaluate("window.__ordAsyncLoads = 0;"
+        + "function orda(src) { var s = document.createElement('script'); s.type = 'module'; s.src = src;"
+        + " s.addEventListener('load', function() { window.__ordAsyncLoads++; }); document.body.appendChild(s); }"
+        + "orda('/ord-async-a.js'); orda('/ord-async-b.js');");
+    Check(await Wait149("window.__ordAsyncLoads === 2 ? 'yes' : 'no'") && B149("(window.__ordAsync || []).join(',') === 'OB2,OA2' ? 'yes' : 'no'"),
+        "149: default (async) dynamic modules initiate in graph-completion order (the contrast)");
+
+    // Cross-origin modules: the CORS grant decides (modules
+    // are CORS-gated, through the checked module transport).
+    view149.Evaluate("window.__xoEvt = {};"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = 'https://xo149.test/xo.js';"
+        + "s.addEventListener('load', function() { window.__xoEvt.load = 'fired'; });"
+        + "s.addEventListener('error', function() { window.__xoEvt.error = 'fired'; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__xoEvt.load ? 'yes' : 'no'") && B149("window.__xoRan === true ? 'yes' : 'no'"),
+        "149: a cross-origin module WITH a CORS grant loads and evaluates");
+    view149.Evaluate("window.__xoNoEvt = {};"
+        + "var s = document.createElement('script'); s.type = 'module'; s.src = 'https://xo149.test/xo-nocors.js';"
+        + "s.addEventListener('load', function() { window.__xoNoEvt.load = 'fired'; });"
+        + "s.addEventListener('error', function() { window.__xoNoEvt.error = 'fired'; });"
+        + "document.body.appendChild(s);");
+    Check(await Wait149("window.__xoNoEvt.error ? 'yes' : 'no'") && B149("typeof window.__xoNoRan === 'undefined' && typeof window.__xoNoEvt.load === 'undefined' ? 'yes' : 'no'"),
+        "149: a cross-origin module WITHOUT a CORS grant is a resource failure (error event, source never used)");
+
+    // Lifecycle: no dynamic module completion re-fires the
+    // document lifecycle events.
+    Check(B149("window.__dcl === 1 && window.__winload === 1 ? 'yes' : 'no'"),
+        "149: dynamic module completions never re-fire DOMContentLoaded or load");
+
+    // Navigation during preparation: the gated fetch's
+    // completion is retired with its context -- no evaluation
+    // in the replacement realm (the localStorage store is
+    // shared across the navigation, so a stale execution
+    // would be visible from the new page).
+    view149.Evaluate("var s = document.createElement('script'); s.type = 'module'; s.src = '/gated-mod.js'; document.body.appendChild(s);");
+    for (var i = 0; i < 300 && ModCount149("/gated-mod.js") == 0; i++) await Task.Delay(10);
+    Check(ModCount149("/gated-mod.js") == 1,
+        "149: the gated module fetch started before navigation");
+    await view149.NavigateAsync(new Uri("https://ds149.test/page2"));
+    await view149.RunScriptsAsync();
+    ds149Fetch.ReleaseGate();
+    await PumpFor149(800);
+    Check(B149("window.__page2 === true && typeof window.__gatedModRan === 'undefined' ? 'yes' : 'no'"),
+        "149: after navigation the new page is live and the retired module never evaluated in it");
+    Check(B149("localStorage.getItem('__gatedMod') === null ? 'yes' : 'no'"),
+        "149: navigation during module preparation retires the walk (no stale evaluation against the replacement realm)");
+    Console.WriteLine("Dynamic scripts DS3 checks passed");
+}
+else Console.WriteLine("149: skipped (no Lexbor/JSC)");
 
 
 
@@ -12990,6 +13279,107 @@ sealed class DS148Fetcher : PageFetcher
     {
         check(uri);
         return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section-149 fixture: two pages (the
+/// second is the navigation-during-preparation target) and a
+/// module table with deterministic delays, a redirect, CORS
+/// variants and a gated fetch. Module requests travel
+/// FetchForScriptAsync (the module transport the pass's
+/// discovery and the DS3 bridge both use); every module
+/// request is recorded in ModuleRequests.</summary>
+sealed class DS149Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<script>window.__dcl = 0; window.__winload = 0;"
+        + "document.addEventListener('DOMContentLoaded', function(){ window.__dcl++; });"
+        + "window.addEventListener('load', function(){ window.__winload++; });</script>"
+        + "</body></html>";
+    private const string Html2 = "<html><head></head><body>"
+        + "<script>window.__page2 = true;</script>"
+        + "</body></html>";
+
+    public readonly List<string> ModuleRequests = new();
+    private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void ReleaseGate() => gate.TrySetResult();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes(uri.AbsolutePath == "/page2" ? Html2 : Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    private static FetchedPage Mod(Uri final, string source, bool cors = false) =>
+        new(final, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(source))
+        { Headers = cors ? [new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*")] : [] };
+
+    public override async Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (ModuleRequests) ModuleRequests.Add(uri.AbsoluteUri);
+        if (uri.Host == "xo149.test")
+        {
+            return uri.AbsolutePath switch
+            {
+                "/xo.js" => Mod(uri, "window.__xoRan = true;", cors: true),
+                "/xo-nocors.js" => Mod(uri, "window.__xoNoRan = true;"),
+                _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+            };
+        }
+        switch (uri.AbsolutePath)
+        {
+            case "/gated-mod.js":
+                await gate.Task;
+                return Mod(uri, "localStorage.setItem('__gatedMod', 'ran'); window.__gatedModRan = true;");
+            case "/dep-slow-shared.js":
+                await Task.Delay(600);
+                return Mod(uri, "window.__slowDepEvals = (window.__slowDepEvals || 0) + 1; export const slow = 1;");
+            case "/dep-ord-slow.js":
+                await Task.Delay(600);
+                return Mod(uri, "export const x = 1;");
+            case "/dep-async-slow.js":
+                await Task.Delay(600);
+                return Mod(uri, "export const y = 1;");
+            case "/dep-shared.js":
+                await Task.Delay(80);
+                return Mod(uri, "window.__depEvals = (window.__depEvals || 0) + 1; export const token = { id: 42 };");
+            case "/dep-ord-fast.js":
+                await Task.Delay(50);
+                return Mod(uri, "export const x = 2;");
+            case "/dep-async-fast.js":
+                await Task.Delay(50);
+                return Mod(uri, "export const y = 2;");
+        }
+        return uri.AbsolutePath switch
+        {
+            "/mod-ext.js" => Mod(uri, "window.__extMod = (window.__extMod || 0) + 1; window.__extCS = document.currentScript;"),
+            "/uses-a.js" => Mod(uri, "import { token } from './dep-shared.js'; window.__usesA = token.id;"),
+            "/uses-b.js" => Mod(uri, "import { token } from './dep-shared.js'; window.__usesB = token.id;"),
+            "/ov-a.js" => Mod(uri, "import './dep-slow-shared.js'; window.__ovOrder = window.__ovOrder || []; window.__ovOrder.push('OVA');"),
+            "/ov-b.js" => Mod(uri, "import './dep-slow-shared.js'; window.__ovOrder = window.__ovOrder || []; window.__ovOrder.push('OVB');"),
+            "/cyc/a.js" => Mod(uri, "import { bval, readA } from './b.js'; export let aval = 'unset'; aval = 'A-set'; window.__cyc = bval + '/' + readA();"),
+            "/cyc/b.js" => Mod(uri, "import { aval } from './a.js'; export const bval = 'B'; export function readA() { return aval; }"),
+            "/one.js" => Mod(uri, "window.__oneEvals = (window.__oneEvals || 0) + 1;"),
+            "/dual.js" => Mod(uri, "window.__dualEvals = (window.__dualEvals || 0) + 1; export const tag = 'dual';"),
+            "/dual2.js" => Mod(uri, "window.__dual2Evals = (window.__dual2Evals || 0) + 1; export const tag = 'dual2';"),
+            "/redir.js" => Mod(new Uri("https://ds149.test/lib/final.js"), "import { s } from './sib.js'; window.__redirMeta = import.meta.url; window.__redirSib = s;"),
+            "/lib/final.js" => Mod(uri, "import { s } from './sib.js'; window.__redirMeta = import.meta.url; window.__redirSib = s;"),
+            "/lib/sib.js" => Mod(uri, "export const s = 'sib-ok';"),
+            "/fail-entry.js" => Mod(uri, "import './missing-dep.js'; window.__failEntryRan = true;"),
+            "/also-fails.js" => Mod(uri, "import './missing-dep.js'; window.__alsoFailsRan = true;"),
+            "/throw.js" => Mod(uri, "window.__throwModRan = true; throw new Error('mod boom');"),
+            "/tla.js" => Mod(uri, "window.__tla = window.__tla || []; window.__tla.push('start'); await new Promise(function(r) { setTimeout(r, 300); }); window.__tla.push('after');"),
+            "/ord-mod-a.js" => Mod(uri, "import './dep-ord-slow.js'; window.__ordMods = window.__ordMods || []; window.__ordMods.push('OA');"),
+            "/ord-mod-b.js" => Mod(uri, "import './dep-ord-fast.js'; window.__ordMods = window.__ordMods || []; window.__ordMods.push('OB');"),
+            "/ord-async-a.js" => Mod(uri, "import './dep-async-slow.js'; window.__ordAsync = window.__ordAsync || []; window.__ordAsync.push('OA2');"),
+            "/ord-async-b.js" => Mod(uri, "import './dep-async-fast.js'; window.__ordAsync = window.__ordAsync || []; window.__ordAsync.push('OB2');"),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        };
     }
 }
 

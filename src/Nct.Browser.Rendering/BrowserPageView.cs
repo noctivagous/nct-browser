@@ -3788,6 +3788,43 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
         }
 
+        /// <summary>A dynamic module script fetch (DS3): the
+        /// module transport itself -- FetchModuleAsync, the
+        /// checked transport in CORS mode that the navigation
+        /// pass's graph discovery uses (per-hop policy, the
+        /// private-network address gate, and a cross-origin
+        /// response refused before its source is used when it
+        /// carries no CORS grant for the page origin). The
+        /// status, final URL, bytes and content type are
+        /// delivered as they arrived; the bindings decide
+        /// resource success, as the pass's discovery does. The
+        /// completion rides the engine's task queue through the
+        /// view's queue helper, never inline and never on the
+        /// transport's continuation thread.</summary>
+        public void FetchModuleScript(string url, Action<PageModuleFetchResult?, PageFetchFailure?> completion)
+        {
+            if (context.Token.IsCancellationRequested) return;
+            if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, url, out var target))
+            {
+                view.QueueModuleFetchCompletion(context, completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
+                return;
+            }
+            _ = RunAsync();
+            async Task RunAsync()
+            {
+                try
+                {
+                    var fetched = await view.FetchModuleAsync(context, target, context.Token);
+                    view.QueueModuleFetchCompletion(context, completion,
+                        new PageModuleFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.Bytes, fetched.CharacterSet, fetched.ContentType), null);
+                }
+                catch (Exception ex)
+                {
+                    view.QueueModuleFetchCompletion(context, completion, null, new PageFetchFailure(ex.Message));
+                }
+            }
+        }
+
         /// <summary>Whether the transport's final URL is the
         /// requested target: scheme, authority, path and query must
         /// match. The fragment is ignored — fetch strips it before
@@ -3814,6 +3851,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// thread, so a fetch completion can never evaluate anything
     /// from an arbitrary thread.</summary>
     private void QueueScriptFetchCompletion(PageContext context, Action<PageScriptFetchResult?, PageFetchFailure?> completion, PageScriptFetchResult? result, PageFetchFailure? failure)
+    {
+        if (context.IsDisposed) return;
+        try { context.JsEngine?.QueueTask(() => { if (!context.IsDisposed) completion(result, failure); }); }
+        catch (ObjectDisposedException) { /* the page is gone; the script simply never completes */ }
+    }
+
+    /// <summary>The module-script sibling of
+    /// QueueScriptFetchCompletion (DS3): the same delivery rule
+    /// -- a disposed (replaced or torn-down) page never receives
+    /// a late result, and the completion runs as a task on the
+    /// page's engine queue, never on the transport's
+    /// continuation thread, so a module fetch completion can
+    /// never evaluate anything from an arbitrary thread.</summary>
+    private void QueueModuleFetchCompletion(PageContext context, Action<PageModuleFetchResult?, PageFetchFailure?> completion, PageModuleFetchResult? result, PageFetchFailure? failure)
     {
         if (context.IsDisposed) return;
         try { context.JsEngine?.QueueTask(() => { if (!context.IsDisposed) completion(result, failure); }); }

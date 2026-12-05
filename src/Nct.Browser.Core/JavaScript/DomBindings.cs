@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using Nct.Layout.Browser;
 using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.Lexbor;
@@ -1092,6 +1093,11 @@ internal sealed class DomBindings : IDisposable
     private readonly List<UrlSearchParamsState> urlParamsStates = [];
     private readonly IPageNetworkBridge? network;
     private readonly INavigationBridge? navigation;
+    // DS3: the realm's module host (the engine): the persistent
+    // module registry and the native entry kick the coordinator's
+    // module path consumes. Null only in a bindings instance no
+    // engine built, which cannot occur through BindDocument.
+    private readonly IModuleScriptHost? moduleHost;
     private readonly CookieJar? cookies;
     private readonly WebStorage? storage;
     private readonly WebStorage? sessionStorage;
@@ -1330,7 +1336,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null)
+    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -1343,6 +1349,7 @@ internal sealed class DomBindings : IDisposable
         this.layout = layout;
         this.animations = animations;
         this.fonts = fonts;
+        this.moduleHost = modules;
         this.network = network;
         this.navigation = navigation;
         this.cookies = cookies;
@@ -12493,7 +12500,7 @@ internal sealed class DomBindings : IDisposable
         }
         if (isModule)
         {
-            state.Preparation = ScriptPreparation.ModuleDeferred;
+            PrepareModuleScript(node, state);
             return;
         }
         state.Preparation = ScriptPreparation.Prepared;
@@ -12529,13 +12536,17 @@ internal sealed class DomBindings : IDisposable
         if (string.IsNullOrWhiteSpace(source)) return;
         state.AlreadyStarted = true;
         ExecuteDynamicInlineScript(node, source);
-        // The load event is part of the same synchronous
-        // preparation (DS2's delivery): an inline script that
-        // executed has loaded -- including one that threw, whose
-        // error is the page's uncaught error, already recorded
-        // by the evaluation. An error event never fires for an
-        // inline script: error events are resource failures.
-        DispatchScriptEvent(node, "load");
+        // No completion event follows: Chrome measurement (DS3,
+        // the ds3-chrome probe) shows a dynamically inserted
+        // INLINE classic script fires NEITHER load nor error, in
+        // every form measured (text set before insertion, text
+        // set after insertion, handler assigned after insertion,
+        // a throwing body) -- DS2's synchronous load dispatch
+        // here was removed on that evidence, and section 147's
+        // fixture now asserts the absence. A throw stays the
+        // page's uncaught error, recorded by the evaluation;
+        // error events are resource failures, and an inline
+        // script has no resource.
     }
 
     /// <summary>The classic-script type test, mirroring the
@@ -12797,6 +12808,391 @@ internal sealed class DomBindings : IDisposable
         var handle = GCHandle.Alloc(state);
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
         DispatchEventObject(state, eventObject, honorBubbles: true);
+    }
+
+    // ---- DS3: dynamic module scripts ------------------------
+    // Preparation classifies a module script to this path (the
+    // record's Preparation stays ModuleDeferred: the marker now
+    // means the module path owns the record, where DS1 left the
+    // path unbuilt). A per-element graph walk discovers the
+    // module graph through the persistent realm-owned registry
+    // (IModuleScriptHost, implemented by the engine): each
+    // module is fetched at most once per realm through the
+    // module bridge (the checked CORS-mode transport), the
+    // fetch is shared with every other walk and with runtime
+    // imports, and the entry is kicked through the native
+    // loader only when the walk's whole transitive closure is
+    // registered -- the loader links and evaluates; the
+    // coordinator never does.
+    //
+    // The walk's traversal state is its own: the visited set
+    // and the pending queue are graph-local (cycle safety lives
+    // there) and are never conflated with registry availability,
+    // which other walks and the on-demand path also move. A
+    // module is registered BEFORE its specifiers are scanned
+    // (the navigation pass's order), so a cycle back-edge reads
+    // Available, never Fetching: two walks discovering
+    // overlapping cyclic graphs cannot wait on each other in a
+    // circle, because at most one direction of any cycle can be
+    // in flight.
+    //
+    // Element completion is per element, never per module: two
+    // elements naming one module share its single native
+    // evaluation identity, and each still kicks (the loader
+    // returns the already-evaluated module) and fires its own
+    // load. A module graph's failure completes every element
+    // waiting on it with an error: a walk parked on a shared
+    // fetch wakes to the Failed state and fails in turn.
+    private sealed class ModuleWalk
+    {
+        public required BrowserDocument.Node Node;
+        public required ScriptState State;
+        public required string EntryKey;
+        public readonly Queue<(string Key, Uri? Base)> Pending = new();
+        public readonly HashSet<string> Visited = new(StringComparer.Ordinal);
+        public string? Failure;
+        public bool DiscoveryDone;
+        public bool Completed;
+    }
+
+    private readonly Dictionary<string, ModuleWalk> moduleWalks = new(StringComparer.Ordinal);
+    private readonly List<ModuleWalk> orderedModuleQueue = [];
+
+    /// <summary>Prepares one dynamic module script: the
+    /// scheduling category is snapshotted exactly as for classic
+    /// scripts (force-async, or an async attribute, delivers on
+    /// graph completion; async = false joins the ordered module
+    /// queue, whose entries initiate in preparation order), the
+    /// entry is captured, and the graph walk starts. Evaluation
+    /// is never synchronous at insertion -- modules are deferred
+    /// by nature, and the kick is posted as a task when the
+    /// graph is ready.</summary>
+    private void PrepareModuleScript(BrowserDocument.Node node, ScriptState state)
+    {
+        state.Preparation = ScriptPreparation.ModuleDeferred;
+        state.PreparationDocumentKey = DocumentKeyOf(node);
+        state.Scheduling = state.ForceAsync || node.GetAttribute("async") is not null
+            ? ScriptScheduling.Async : ScriptScheduling.Ordered;
+        state.Sequence = ++scriptSequence;
+        if (moduleHost is null || !moduleHost.ModulesReady)
+        {
+            state.AlreadyStarted = true;
+            state.FetchState = ScriptFetchState.Failed;
+            state.FetchError = "native modules are unavailable in this JavaScriptCore build (the module shim export is missing)";
+            scheduler.Post(() => { if (DynamicDeliveryLive(node, state)) DispatchScriptEvent(node, "error"); });
+            return;
+        }
+        var src = node.GetAttribute("src");
+        if (!string.IsNullOrEmpty(src))
+        {
+            state.AlreadyStarted = true;
+            state.FetchState = ScriptFetchState.Fetching;
+            state.RequestUrl = ResolveScriptUrl(src);
+            var walk = new ModuleWalk { Node = node, State = state, EntryKey = state.RequestUrl };
+            moduleWalks[node.Id] = walk;
+            if (state.Scheduling == ScriptScheduling.Ordered) orderedModuleQueue.Add(walk);
+            walk.Pending.Enqueue((state.RequestUrl, null));
+            ProcessModuleWalk(walk);
+            return;
+        }
+        var source = ScriptTextOf(node);
+        // An empty inline module is NOT marked started, the
+        // classic rule: it has nothing to run yet, and a later
+        // text change must reconsider it.
+        if (string.IsNullOrWhiteSpace(source)) return;
+        state.AlreadyStarted = true;
+        state.FetchState = ScriptFetchState.Fetching;
+        if (navigation?.CurrentUrl is not { } pageUrl || !Uri.TryCreate(pageUrl, UriKind.Absolute, out var pageUri))
+        {
+            state.FetchState = ScriptFetchState.Failed;
+            state.FetchError = "an inline module has no base URI";
+            scheduler.Post(() => { if (DynamicDeliveryLive(node, state)) DispatchScriptEvent(node, "error"); });
+            return;
+        }
+        // An inline module's entry key is synthetic and unique
+        // to the element; its specifiers resolve against the
+        // page URL (the pending item's base), as the navigation
+        // pass's inline modules resolve against the document.
+        var entryKey = pageUrl + "#module-dyn-" + node.Id;
+        state.RequestUrl = entryKey;
+        var inlineWalk = new ModuleWalk { Node = node, State = state, EntryKey = entryKey };
+        moduleWalks[node.Id] = inlineWalk;
+        if (state.Scheduling == ScriptScheduling.Ordered) orderedModuleQueue.Add(inlineWalk);
+        moduleHost.RegisterModuleSource(new ModuleRegistryKey(entryKey), source);
+        inlineWalk.Pending.Enqueue((entryKey, pageUri));
+        ProcessModuleWalk(inlineWalk);
+    }
+
+    /// <summary>Advances one graph walk as far as the registry
+    /// lets it: available modules are scanned (their specifiers
+    /// join the pending queue, resolved against the module's
+    /// canonical URL), a failed module fails the walk, a module
+    /// another walk is fetching parks this one on the registry's
+    /// waiter, and a not-yet-requested module is claimed and its
+    /// fetch started (the completion resumes the walk). When
+    /// the pending queue drains, discovery is done: the walk's
+    /// completion is posted (or, for an ordered module, the
+    /// ordered queue is drained).</summary>
+    private void ProcessModuleWalk(ModuleWalk walk)
+    {
+        if (walk.Completed || walk.DiscoveryDone || moduleHost is not { } host) return;
+        while (walk.Pending.Count > 0)
+        {
+            var (key, baseOverride) = walk.Pending.Peek();
+            var registryKey = new ModuleRegistryKey(key);
+            switch (host.GetModuleState(registryKey))
+            {
+                case ModuleRegistryState.Available:
+                {
+                    walk.Pending.Dequeue();
+                    if (!host.TryGetModuleSource(registryKey, out var source, out var canonical))
+                    {
+                        // Available on the state read, sourceless
+                        // on this one (a replacement registration
+                        // removed it in between): fail the walk
+                        // rather than kick a graph the loader
+                        // cannot serve.
+                        walk.Failure ??= $"the module {key} is registered as available but has no source";
+                        continue;
+                    }
+                    if (!walk.Visited.Add(canonical)) continue;
+                    walk.Visited.Add(key);
+                    ScanModuleSpecifiers(walk, source, baseOverride ?? new Uri(canonical));
+                    continue;
+                }
+                case ModuleRegistryState.Failed:
+                    walk.Pending.Dequeue();
+                    walk.Failure ??= host.GetModuleError(registryKey) ?? $"the module {key} failed to load";
+                    continue;
+                case ModuleRegistryState.Fetching:
+                    // Another walk (or the pass, or the on-demand
+                    // path) owns this fetch: park until the
+                    // registry settles the key. The key stays at
+                    // the head of the queue; resumption
+                    // reprocesses it in its settled state.
+                    host.WhenModuleSettled(registryKey, _ => scheduler.Post(() =>
+                    {
+                        if (!walk.Completed) ProcessModuleWalk(walk);
+                    }));
+                    return;
+                case ModuleRegistryState.NotRequested:
+                    if (!host.TryBeginModuleFetch(registryKey))
+                        continue; // lost a claim race: re-read the state
+                    walk.Pending.Dequeue();
+                    StartModuleFetch(walk, key);
+                    return; // the fetch completion resumes the walk
+            }
+        }
+        walk.DiscoveryDone = true;
+        if (walk.State.Scheduling == ScriptScheduling.Ordered) DrainOrderedModuleQueue();
+        else if (walk.Failure is not null) scheduler.Post(() => DeliverModuleError(walk));
+        else scheduler.Post(() => KickModuleWalk(walk));
+    }
+
+    /// <summary>Scans one registered module's static specifiers
+    /// into the walk's pending queue, resolved against the
+    /// module's own URL -- the navigation pass's discovery rules
+    /// (a bare specifier without an import map fails; a
+    /// specifier that does not resolve fails).</summary>
+    private void ScanModuleSpecifiers(ModuleWalk walk, string source, Uri baseUri)
+    {
+        foreach (var specifier in ModuleGraphScanner.Specifiers(source))
+        {
+            if (!Uri.TryCreate(specifier, UriKind.Absolute, out _) && !specifier.StartsWith('/') && !specifier.StartsWith("./", StringComparison.Ordinal) && !specifier.StartsWith("../", StringComparison.Ordinal))
+            {
+                walk.Failure ??= $"the bare specifier '{specifier}' needs an import map, which is not supported; the module was not executed";
+                return;
+            }
+            Uri depUri;
+            try { depUri = new Uri(baseUri, specifier); }
+            catch (Exception ex) { walk.Failure ??= $"the specifier '{specifier}' does not resolve: {ex.Message}"; return; }
+            var dep = depUri.AbsoluteUri;
+            if (!walk.Visited.Contains(dep)) walk.Pending.Enqueue((dep, null));
+        }
+    }
+
+    private void StartModuleFetch(ModuleWalk walk, string key)
+    {
+        BrowserDebugLog.Log("script", $"dynamic module fetch started: {key} (seq={walk.State.Sequence})");
+        // DS3 joins DS2's load-delay accounting: module fetches
+        // count in the same counter the classic fetches use, so
+        // DS4 consults one number.
+        pendingDynamicScriptFetches++;
+        if (network is null)
+        {
+            // No network bridge in this context: the fetch fails
+            // as a resource failure, delivered through the queue
+            // like any other completion -- never inline in the
+            // inserting operation.
+            scheduler.Post(() => CompleteModuleFetchForWalk(walk, key, null,
+                new PageFetchFailure("dynamic module fetch has no network bridge in this context")));
+            return;
+        }
+        network.FetchModuleScript(key, (result, failure) => CompleteModuleFetchForWalk(walk, key, result, failure));
+    }
+
+    /// <summary>A dynamic module fetch's completion: runs as a
+    /// task on the page's queue (the bridge's delivery
+    /// contract). The REGISTRY settles first, whatever became of
+    /// the element that claimed the fetch -- a claim must always
+    /// be settled, because other walks may be parked on the key,
+    /// and a retired element must not take their completion down
+    /// with it. Only then does the claiming walk resume: a
+    /// fetched module is scanned (registered under its final
+    /// URL; its specifiers resolve against that URL) and
+    /// discovery continues. Removal from the tree is not
+    /// retirement, the classic rule; a released element retires
+    /// its walk silently.</summary>
+    private void CompleteModuleFetchForWalk(ModuleWalk walk, string requestedKey, PageModuleFetchResult? result, PageFetchFailure? failure)
+    {
+        if (moduleHost is not { } host) return;
+        pendingDynamicScriptFetches--;
+        var registryKey = new ModuleRegistryKey(requestedKey);
+        string? fetchedSource = null;
+        string? finalUrl = null;
+        try
+        {
+            if (failure is not null || result is null)
+                host.FailModuleFetch(registryKey, failure?.Message ?? "the fetch produced no result");
+            else if (result.Status is < 200 or > 299)
+                host.FailModuleFetch(registryKey, $"HTTP {result.Status}");
+            else if (result.ContentType is { } contentType && !IsJavaScriptModuleMime(contentType))
+                host.FailModuleFetch(registryKey, $"the response MIME type '{contentType}' is not a JavaScript MIME type; the module was not executed");
+            else
+            {
+                fetchedSource = TextDecoding.DecodeBytes(result.Bytes, result.CharacterSet);
+                finalUrl = result.FinalUrl;
+                host.CompleteModuleFetch(registryKey, fetchedSource, finalUrl);
+            }
+        }
+        catch (ObjectDisposedException) { return; } // the realm went away mid-settle; nothing may complete
+        if (walk.Completed || disposed) return;
+        if (!DynamicDeliveryLive(walk.Node, walk.State)) { RetireModuleWalk(walk); return; }
+        if (fetchedSource is not null && finalUrl is not null)
+        {
+            // The fetched module was registered (under its final
+            // URL) BEFORE its specifiers are scanned, so a cycle
+            // back-edge to it reads Available, never Fetching.
+            if (walk.Visited.Add(finalUrl))
+            {
+                walk.Visited.Add(requestedKey);
+                ScanModuleSpecifiers(walk, fetchedSource, new Uri(finalUrl));
+            }
+        }
+        else if (host.GetModuleState(registryKey) == ModuleRegistryState.Failed)
+        {
+            walk.Failure ??= host.GetModuleError(registryKey) ?? $"the module {requestedKey} failed to load";
+        }
+        ProcessModuleWalk(walk);
+    }
+
+    /// <summary>The module MIME test, mirroring the navigation
+    /// pass's IsJavaScriptMime (BrowserPageView): a module
+    /// response whose content type is present and not a
+    /// JavaScript type is a resource failure and never
+    /// registers.</summary>
+    private static bool IsJavaScriptModuleMime(string contentType) =>
+        contentType.Trim().ToLowerInvariant() is
+            "text/javascript" or "application/javascript"
+            or "text/ecmascript" or "application/ecmascript"
+            or "text/jscript" or "application/x-javascript" or "text/x-javascript"
+            or "application/x-ecmascript" or "text/x-ecmascript";
+
+    /// <summary>Retires a walk whose element is gone: no kick,
+    /// no event, and an ordered queue behind it is released.</summary>
+    private void RetireModuleWalk(ModuleWalk walk)
+    {
+        walk.Completed = true;
+        moduleWalks.Remove(walk.Node.Id);
+        if (orderedModuleQueue.Remove(walk)) DrainOrderedModuleQueue();
+    }
+
+    /// <summary>Releases the ordered module queue's runnable
+    /// head: an entry whose discovery has finished, in
+    /// preparation order. A head still discovering holds every
+    /// entry behind it; a failed head delivers its error and
+    /// releases its position. Each completion is posted as its
+    /// own task, the classic queues' shape.</summary>
+    private void DrainOrderedModuleQueue()
+    {
+        while (orderedModuleQueue.Count > 0)
+        {
+            var head = orderedModuleQueue[0];
+            if (head.Completed) { orderedModuleQueue.RemoveAt(0); continue; }
+            if (!head.DiscoveryDone) return;
+            orderedModuleQueue.RemoveAt(0);
+            if (head.Failure is not null) scheduler.Post(() => DeliverModuleError(head));
+            else scheduler.Post(() => KickModuleWalk(head));
+        }
+    }
+
+    /// <summary>Delivers a module graph failure: the element
+    /// error event, as its own task. Every element whose walk
+    /// depended on the failed module delivers its own -- a
+    /// shared failure is not one element's event.</summary>
+    private void DeliverModuleError(ModuleWalk walk)
+    {
+        if (walk.Completed) return;
+        if (!DynamicDeliveryLive(walk.Node, walk.State)) { RetireModuleWalk(walk); return; }
+        walk.Completed = true;
+        moduleWalks.Remove(walk.Node.Id);
+        walk.State.FetchState = ScriptFetchState.Failed;
+        walk.State.FetchError = walk.Failure;
+        BrowserDebugLog.Log("script", $"dynamic module error event: {walk.EntryKey}: {walk.Failure}");
+        DispatchScriptEvent(walk.Node, "error");
+    }
+
+    /// <summary>Kicks one prepared dynamic module element
+    /// through the native loader, as its own task on the page's
+    /// queue. The kick's initiation is the completion the
+    /// element observes: Chrome measurement (DS3, the
+    /// ds3-chrome probe) puts the load event AT evaluation
+    /// initiation -- a module whose evaluation throws still
+    /// fires load (the throw is the page's uncaught error), and
+    /// a top-level await does not hold the event (load fired
+    /// with only the module's synchronous prefix run; the
+    /// await's continuation landed some 300ms later). The
+    /// settlement is still observed: an evaluation rejection is
+    /// recorded on the state record as the page's uncaught
+    /// error, the classic taxonomy. currentScript is never
+    /// pushed for module evaluation, so a module reads null --
+    /// DS1's contract, fixture-verified on this path in section
+    /// 149.</summary>
+    private void KickModuleWalk(ModuleWalk walk)
+    {
+        if (walk.Completed) return;
+        if (!DynamicDeliveryLive(walk.Node, walk.State)) { RetireModuleWalk(walk); return; }
+        if (moduleHost is not { } host) { RetireModuleWalk(walk); return; }
+        walk.Completed = true;
+        moduleWalks.Remove(walk.Node.Id);
+        walk.State.FetchState = ScriptFetchState.Fetched;
+        Task<string?> evaluation;
+        try { evaluation = host.StartModuleEntry(walk.EntryKey, navigation?.CurrentUrl ?? ""); }
+        catch (ObjectDisposedException) { return; }
+        // The load delivery is posted, not fired inline: the
+        // native evaluation's synchronous prefix runs as the
+        // queue's jobs turn (the microtask checkpoint between
+        // this task and the next), and Chrome's order is the
+        // prefix first, the event second -- both inside the
+        // same turn, some 300ms before a top-level await's
+        // continuation in the measured fixture.
+        var loadNode = walk.Node;
+        var loadState = walk.State;
+        scheduler.Post(() => { if (DynamicDeliveryLive(loadNode, loadState)) DispatchScriptEvent(loadNode, "load"); });
+        _ = evaluation.ContinueWith(t =>
+        {
+            var error = t.Status == TaskStatus.RanToCompletion ? t.Result
+                : t.Exception?.GetBaseException().Message ?? "the module evaluation faulted";
+            if (error is not null) scheduler.Post(() => RecordModuleEvaluationError(walk, error));
+        }, TaskScheduler.Default);
+    }
+
+    private void RecordModuleEvaluationError(ModuleWalk walk, string error)
+    {
+        if (disposed) return;
+        if (!DynamicDeliveryLive(walk.Node, walk.State)) return;
+        walk.State.LastError = error;
+        BrowserDebugLog.Log("script", $"dynamic module evaluation error (the page's uncaught error): {walk.EntryKey}: {error}");
     }
 
     /// <summary>The coordinator-owned currentScript stack:

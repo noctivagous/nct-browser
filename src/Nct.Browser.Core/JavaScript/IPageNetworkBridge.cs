@@ -26,6 +26,18 @@ public sealed record PageFetchFailure(string Message);
 /// for its own script fetches.</summary>
 public sealed record PageScriptFetchResult(int Status, string FinalUrl, byte[] Bytes, string? CharacterSet);
 
+/// <summary>The outcome of a dynamic module script fetch (DS3):
+/// the module transport's final status and URL, the response
+/// bytes with their declared charset, and the response's
+/// content type. Unlike a classic script, a module script IS
+/// CORS-gated: the host's module transport (the same one the
+/// navigation pass's discovery uses) refuses a cross-origin
+/// response without a CORS grant before it ever reaches this
+/// record, so a result here is a response the page may use; the
+/// bindings still decide resource success from the status and
+/// the content type, as the pass's discovery does.</summary>
+public sealed record PageModuleFetchResult(int Status, string FinalUrl, byte[] Bytes, string? CharacterSet, string? ContentType);
+
 /// <summary>One fetch() call as the bindings parsed it (P3,
 /// extended by the Tier-2 slice): the URL (unresolved — the bridge
 /// resolves it against the page), the method, the author headers,
@@ -66,4 +78,21 @@ public interface IPageNetworkBridge
     /// failure for every request.</summary>
     void FetchClassicScript(string url, Action<PageScriptFetchResult?, PageFetchFailure?> completion)
         => completion(null, new PageFetchFailure("This host does not serve classic script fetches."));
+
+    /// <summary>Starts a dynamic module script fetch (DS3): a
+    /// GET through the host's module transport -- the checked
+    /// transport in CORS mode (per-hop policy and the
+    /// private-network address gate; a cross-origin response
+    /// must carry a CORS grant for the page origin before its
+    /// source is used), the same transport the navigation pass's
+    /// module discovery uses. The URL is unresolved; the host
+    /// resolves it against the page, as for Fetch. The
+    /// completion is invoked on the engine's task queue, never
+    /// inline and never on a transport continuation thread; a
+    /// page torn down before completion simply never completes.
+    /// The default fails closed: a host that cannot serve module
+    /// scripts reports a resource failure for every request.
+    /// </summary>
+    void FetchModuleScript(string url, Action<PageModuleFetchResult?, PageFetchFailure?> completion)
+        => completion(null, new PageFetchFailure("This host does not serve module script fetches."));
 }
