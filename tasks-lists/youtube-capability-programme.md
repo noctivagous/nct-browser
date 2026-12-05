@@ -6369,3 +6369,290 @@ probe's manual-insert liveness probe inserted and settled.
   dynamic inline module reports the synthetic key, where Chrome
   reports the document URL — recorded as a known, deliberate
   difference.
+
+#### DS4 -- lifecycle/load-delay integration, shared request configuration, closing verification (2026-12-05)
+
+THE ACCOUNTING AUDIT (the advisor's framing: the counter must cover the FULL
+preparation-to-completion lifetime). Three lifetime defects were found in the
+DS1-DS3 accounting and fixed; the counter itself was never consulted anywhere.
+
+1. THE COUNTER WAS NEVER READ. pendingDynamicScriptFetches was incremented and
+   decremented at five sites in DomBindings and consulted by NOTHING: the
+   navigation pass fired DOMContentLoaded/readystatechange/load on its own
+   schedule regardless of dynamic obligations. DS4 wires the consultation at
+   the pass's SINGLE lifecycle firing point (below).
+2. THE ORDERED-BOUNDARY LEAK (the advisor's ordered-module concern, confirmed
+   for classics first): CompleteDynamicScriptFetch decremented the counter at
+   FETCH completion, before the posted terminal delivery -- an ordered script
+   whose fetch completed behind a slow head released its obligation while its
+   execution was still pending. The async path had the same gap by one task
+   hop (decrement in the fetch-completion continuation, release owed at the
+   delivery task).
+3. MODULES COUNTED FETCHES, NOT OBLIGATIONS. DS3 incremented per fetch
+   (StartModuleFetch) and decremented per fetch completion: a graph's fetch
+   count is not the obligation's lifetime (a walk parked on another walk's
+   Fetching key held no count at all, and a graph between its last fetch and
+   its evaluation held a count only by accident of fetch overlap).
+
+THE DS4 MODEL. The counter is renamed pendingDynamicScriptObligations and is
+now PER ELEMENT: held at PREPARATION (HoldLoadDelay, flag-guarded on the
+element's ScriptState) and released EXACTLY ONCE at the element's TERMINAL
+DISPOSITION (ReleaseLoadDelay, same flag): after execution + load dispatch
+for classics, after the error dispatch for failures, after the posted load
+dispatch attempt for modules (success or graph failure alike), on the
+no-base-URI / module-host-unavailable immediate-error paths after their
+dispatch, and on walk retirement. Retirement needs no counter transfer: a
+completion dropped on context disposal belongs to the dead bindings instance,
+and the per-bindings counter dies with it, so a replacement document is never
+contaminated (the DS3 claims invariant -- every fetch claim settles -- keeps
+the transport side honest). §150 fixtures the full matrix, including the
+ordered-classic pair (instant second script behind a slow head) and the
+ordered-MODULE pair behind a slow ordered classic predecessor (and the reverse pair, after the cross-queue gate below).
+
+4. THE TWO ORDERED QUEUES WERE ONE LIST (found by the DS4 ordered-module
+   fixture, which failed on its first run). DS2/DS3 kept the ordered classic
+   queue and the ordered module queue as independent sequences: an ordered
+   module whose graph arrived instantly kicked ahead of a slow ordered
+   classic inserted BEFORE it (and, symmetrically, an ordered classic could
+   execute ahead of a still-discovering ordered module). The platform has
+   ONE list of scripts that will execute in order. DS4 adds the cross-queue
+   gate (OrderedCrossQueueBlocked, on the shared preparation sequence): an
+   entry in either queue proceeds only when no smaller-sequence entry in
+   the other queue is still waiting; an entry leaves its queue when its
+   delivery is posted, and posted tasks run in order, so cross-queue order
+   survives the posting. Each drain re-invokes the other when it made
+   progress (progress-guarded; the queues are finite, so the pair always
+   settles). Section 150 fixtures BOTH directions (modules behind a slow
+   ordered classic; a fast ordered classic behind a slow ordered module).
+
+THE CONSULTATION. In RunScriptsAsync's lifecycle block, between the
+DOMContentLoaded dispatches and SetDocumentReadyState("complete"), the pass
+now awaits WaitForDynamicScriptObligationsAsync: while the coordinator holds
+obligations it pumps the page's task queue on the pass thread (navigation-
+time pumping -- ownership settles only after the pass; the module settle
+loop in the same pass is the precedent) and sleeps 10ms when nothing ran,
+exiting on cancellation, disposal or supersession (the caller then discards
+the firing with the page). Scripts inserted before that point -- during
+initial execution, or by a DOMContentLoaded handler -- delay window load;
+insertions after it cannot re-fire anything. There is no second firing path.
+THE FIVE BOUNDARIES STAY DISTINCT (recorded at the firing point in code):
+this wait is the pending-script obligation only -- not document readiness
+(the readyState transitions bracket it), not any application bootstrap gate
+(the base's WIZ gate is the app's own and is untouched by DS4), not a
+headless settle state, not layout stability. DS4 does not hold document
+readiness hostage to an application gate.
+
+SHARED REQUEST CONFIGURATION (the DS2 qualification, closed). The classic
+bridge contract now carries ONE configuration object,
+PageClassicScriptRequest { Url, CorsMode }, resolved by the coordinator at
+preparation from the element's crossorigin content attribute (absent -> None;
+"use-credentials" -> UseCredentials; anything else present -> Anonymous --
+the parser path's own sanitization). None rides the checked transport as
+before. The CORS modes ride FetchCorsModeScriptAsync -- the shared
+configuration path the module transport also uses (FetchModuleAsync is now
+a delegate to it): the script transport with the credentials rule (omit for
+anonymous, include for use-credentials), the per-hop policy check and the
+address gate, and the CorsPolicy grant evaluation on a cross-origin final
+response (exact origin; Access-Control-Allow-Credentials required when
+credentialed; "*" rejected when credentialed). A grant failure is a resource
+failure. The same-origin rule keeps the transport's legacy entry point,
+which is that rule's specialization, so stub transports built on it keep
+serving. §150 fixtures the matrix end to end, including the recorded
+credentials modes at the transport.
+
+SRI (built -- it composed cleanly). The coordinator snapshots the element's
+integrity metadata at preparation and verifies it over the fetched bytes at
+fetch completion, before any execution is posted: space-separated
+algo-base64 tokens, "?options" suffixes and unrecognized tokens ignored, the
+STRONGEST algorithm present decides (sha512 > sha384 > sha256), and the
+digest must match at least one token of that algorithm; no metadata (or no
+recognized token) is no constraint. A mismatch is a resource failure (error
+event, no execution). Chrome-fixtured (match -> load + execution; mismatch
+-> error, no execution). Scope: dynamic classic scripts. Parser-inserted
+classics are NOT integrity-checked by the navigation pass (recorded; the
+kevlar/base passes do not rely on it).
+
+THE REGISTRY SEAM (the advisor's DS3-review item, recorded explicitly; also
+stated in ModuleRegistry's own contract comments and at the engine's
+registry). (1) BULK REPLACEMENT DEMOTES: SetModuleSources / SetModuleAliases
+replace the source and alias tables wholesale (the navigation pass's tool);
+any registry entry whose source a replacement removes demotes to
+NotRequested, because availability is DERIVED from the sources actually
+present (GetModuleState checks the tables first) -- a stored Available never
+outlives its source. (2) ADDITIVE REGISTRATION NEVER DISCARDS:
+RegisterModuleSource and CompleteModuleFetch are first-registration-wins and
+never remove or overwrite a registered source. (3) IDENTITY IS DEFINED ONCE:
+ModuleRegistryKey (canonical URL + type) in ModuleRegistry.cs; the source
+tables key by the same canonical URL string (ordinal); aliases canonicalize
+a requested URL to the one identity before any table is consulted. (4) ENTRY
+POINTS SHARE THE IDENTITY: pass registration, a dynamic graph walk and a
+runtime import's on-demand provider all read and register through the same
+tables, so a module's identity -- and its single evaluation -- is preserved
+whichever entry point reaches the native host callback first.
+
+IMPORT.META.URL -- RECLASSIFIED: CONFORMANCE RISK (the advisor's DS3-review
+item; this replaces DS3's "known, deliberate difference" wording). Chrome
+(CfT 158, measured 2026-12-05 with the ds4-chrome probe) assigns a dynamic
+INLINE module the document's base URL as import.meta.url, exactly; NCT
+reports the synthetic per-element key (document URL + "#module-dyn-" +
+nodeId). The synthetic key STAYS, on evidence: the native loader keys module
+records by the resolved URL string alone, so two inline modules at the
+document URL would be ONE native record -- the native system genuinely
+cannot distinguish inline evaluation records at one URL today. Registering
+the source under the document URL instead was considered and rejected (a
+runtime import() of the document URL would then evaluate the inline module
+-- a worse divergence). RELATIVE resolution is behaviourally Chrome's: the
+synthetic key's fragment does not affect path resolution, and a dynamic
+inline module importing './dep.js' resolves against the document URL and
+evaluates, in both browsers (§150 fixtures NCT's side; the Chrome probe
+recorded depToken 'dep-ok').
+
+TLA LOAD-DELIVERY TIMING (the advisor's second pre-closing verification).
+Chrome-measured (external dynamic modules, CfT 158): an immediately-
+resolving TLA runs prefix -> CONTINUATION -> load (the continuation is
+observed in the array when load fires); a timer-resolving TLA (60ms) runs
+prefix -> LOAD -> continuation. NCT's posted-at-kick delivery lands in the
+same positions in both cases (the kick's follow-up task runs after the
+evaluation's microtask checkpoint and before any timer), so NO correction
+was needed; §150 fixtures both orders. A FURTHER DIVERGENCE THE SAME
+MEASUREMENT SURFACED: Chrome did not deliver a load event for dynamic
+INLINE module elements at all (evaluation proceeded; no load within 6s and
+a full settle; an external-module control in the same page/run delivered
+promptly), while NCT delivers load for inline modules too (DS3's
+posted-at-kick). Recorded as a conformance difference, NOT corrected in
+DS4: it is a headless-Chrome observation against DS3's landed delivery
+semantics, and changing those semantics wants its own measured step.
+
+CHROME MEASUREMENTS OF RECORD (ds4-chrome probe, CfT 158, fixture origin
+http://127.0.0.1:8941, saved at C:\dev\ds4-chrome\results.txt): dynamic
+classic inserted during initial execution executes BEFORE window load
+(order [dynclassic-exec, winload]); inline import.meta.url == the document
+URL; relative import from an inline module resolves and evaluates; TLA
+orders as above; SRI match -> load + execution, mismatch -> error + no
+execution.
+
+GATES (C:\dev\nct-yt1 at the DS3 landing + the DS4 changes; certified JSC
+EB2ABB0F...DB52 verified in the output directory): defaults 2311 checks / 0 failed,
+three-opt-out regime 2309 / 0, NCT_FRAG_INDEX=0 2311 / 0, ParityChecks build
+0, run exit 0, 0 failed -- baselines were 2276/2274/2276/0; section 150 adds
+35 checks. (The first frag0 attempt died at ok=212 on the pre-existing
+AbortSignal.timeout wall-clock flake at Program.cs line 1057 -- the same
+flake that killed an exploratory run before section 150 ran; the frag0
+re-run passed in full.) Kevlar spot-check (operand-probe, NCT_CE_TRACE,
+attempt 1 served the kevlar build): 79 upgrades SUCCESS / 0 FAILED, 87
+connectedCallback DELIVER / 0 THREW. Base spot-check (ds4-base probe,
+attempt 1 served the base build): census 418, ytd-app undefined (the parsed
+element un-upgraded), document.readyState complete -- the WIZ stall is
+upstream of dynamic scripts; DS4 touches nothing on that path, as designed.
+
+#### DS programme -- CLOSING ACCOUNTING (2026-12-05)
+
+Every item of the consultation's fixture programme, accounted as
+built+fixtured / built-unfixtured / not built with reason. The programme
+closes on this accounting.
+
+PREPARATION / CLASSIC SET.
+- create-unconnected -> no execution: built+fixtured (DS1, Checks 146).
+- connect -> fetch + execute: built+fixtured (DS1/DS2, 146/147).
+- src set after connecting an empty script -> prepares (an empty script
+  connected before its src is set is NOT permanently started):
+  built+fixtured (DS1, 146).
+- inline -> synchronous execution at insertion: built+fixtured (DS1, 146;
+  currentScript identity inside the nested evaluation included).
+- subtree insertion: built+fixtured (DS1, 146).
+- compound insertion where a script removes a later script -> the removed
+  script is revalidated and does not execute: built+fixtured (DS1, 146).
+- innerHTML -> no execution (provenance, not connectedness):
+  built+fixtured (DS1, 146).
+- remove + reinsert an already-started script -> no duplicate execution:
+  built+fixtured (DS1, 146).
+- clone of a started script -> cloning-state behaviour (already-started
+  carries; the clone does not execute): built+fixtured (DS1, 146).
+- non-JS type -> not evaluated: built+fixtured (DS1, 146).
+- empty script later receiving source -> reconsideration: built+fixtured
+  (DS1, 146; same machinery as the src-after-connect item).
+
+SCHEDULING / EVENTS SET.
+- slow A / fast B, default -> B,A (completion order): built+fixtured
+  (DS2, 147).
+- async=false -> A,B (insertion order): built+fixtured (DS2, 147).
+- ordered A fails -> B proceeds (a failed script releases its ordered
+  position): built+fixtured (DS2, 147).
+- cached/immediate response -> no inappropriate synchronous external
+  execution (delivery rides the task queue): built+fixtured (DS2, 147).
+- load listener target/completion: built+fixtured (DS2, 147 -- the target
+  is the originating element; the base loader's capture-phase document
+  listener pattern included). Qualification recorded at DS3 and standing:
+  dynamic INLINE classics fire neither load nor error (Chrome-measured);
+  the item applies to external scripts. DS4 adds the lifecycle interplay
+  (150: load-delay, exactly-once, post-completion insertion).
+- error listener: built+fixtured (DS2, 147; DS4, 150 -- transport failure,
+  404, CORS grant failure and SRI mismatch deliveries).
+- classic throws -> element event vs global reporting: the element half is
+  built+fixtured (a throw is the page's uncaught error, never an error
+  event; load still fires -- DS2, 147). window.onerror delivery is NOT
+  BUILT on either the dynamic or the parser path (recorded since DS2;
+  the uncaught error is reported to the host's error channel only).
+- script inserts another script -> nested scheduling: built+fixtured
+  (DS2, 147; DS1 for the synchronous inline form).
+- Promise.all over load promises settles: BUILT-UNFIXTURED as a literal
+  fixture -- the load events and the promise machinery it composes are
+  fixtured throughout 147/149/150 (every insertion in the 150 matrix
+  reaches a terminal event), but no single check wraps the events in
+  Promise.all. The substance is covered; the literal form is not.
+
+MODULE / LIFETIME SET.
+- dynamic module evaluates: built+fixtured (DS3, 149).
+- shared dependency identity (one evaluation, one exports object):
+  built+fixtured (DS3, 149).
+- concurrent overlapping discovery (two walks sharing an in-flight
+  dependency): built+fixtured (DS3, 149).
+- redirects (identity is the final URL; the alias serves both forms):
+  built+fixtured (DS3, 149).
+- dynamic import after an inserted module (and the reverse): registry
+  sharing in both directions: built+fixtured (DS3, 149).
+- top-level await: built+fixtured (DS3, 149 -- load at initiation; DS4,
+  150 -- the Chrome-measured immediate/timer orders).
+- navigation during fetch/preparation -> no stale execution:
+  built+fixtured (DS3, 149 -- the gated walk; DS4, 150 -- the full
+  retirement matrix: pending classic fetches, an ordered queue mid-drain
+  and a module walk in flight together, replacement lifecycle clean and
+  on time).
+- shutdown with pending ordered scripts: built+fixtured in its document
+  form (the 150 retirement case -- navigation IS a document coordinator's
+  shutdown: claims settle, completions drop with the disposed context,
+  nothing executes into the replacement). A process-level shutdown with
+  work in flight is the host's concern and is not separately fixtured.
+- owner enabled AND disabled regimes: built+fixtured (the full Checks
+  suite, 146-150 included, runs under production defaults and the
+  three-opt-out regime at every DS landing; DS4's gates repeat both).
+
+DS4 ADDITIONS ACCOUNTED.
+- Load-delay full lifetime (ordered waiting, module preparation,
+  failure/retirement exactly-once release), consulted at the single
+  lifecycle firing point: built+fixtured (150).
+- Shared request configuration for classic scripts (crossorigin matrix
+  through the module transport's configuration path): built+fixtured
+  (150). The DS2 request-policy qualification is closed on this axis.
+- SRI for dynamic classic scripts: built+fixtured (150; Chrome-measured).
+  Parser-script SRI: NOT BUILT (recorded above).
+- import.meta.url for dynamic inline modules: the divergence stands as a
+  CONFORMANCE RISK with its justification (above); relative resolution
+  built+fixtured as Chrome's (150).
+- Inline-module load delivery: a measured divergence from headless Chrome
+  (above); NCT's DS3 delivery stands; NOT corrected in DS4.
+- blob:/data: dynamic script URLs: NOT BUILT (recorded at DS2 -- they
+  fail as resource failures; no fixture programme item requires them).
+- Preparation-state survival across a bindings replacement: NOT BUILT,
+  conditionally -- the DS3-recorded question was explicitly conditional
+  on the base diagnosis showing an insertion straddling the swap; the
+  diagnosis showed the stall is upstream of insertion, so no such flow
+  exists to fixture. The coordinator's state is per-bindings by
+  construction; a replacement retires the old document's scripts with
+  it (the retirement semantics fixtured at 149/150).
+
+THE DS PROGRAMME IS CLOSED on this accounting: a document-scoped script
+execution coordinator owned by PageContext, element-owned preparation
+state, one execution owner, persistent realm-owned module registries,
+full-lifetime load-delay accounting at the single lifecycle firing point,
+and one shared request-configuration path for classic and module scripts.
