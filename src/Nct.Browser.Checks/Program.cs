@@ -10187,6 +10187,52 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("143: skipped (no Lexbor/JSC)");
 
+// ---- 144. Collection iteration survives garbage collection.
+// The kevlar "{} is not iterable" mechanism, reduced by the
+// operand diagnosis (tasks-lists/youtube-capability-programme.md):
+// a class's prototype object is materialized per context by JSC
+// and is NOT rooted by the class definition. InstallCollection-
+// Iteration splices the collection classes' prototypes onto the
+// genuine interface prototypes; a garbage collection that runs
+// while no instance of a collection class is alive reclaims the
+// spliced prototype object, and the next instance materializes
+// with a fresh prototype whose [[Prototype]] is the default --
+// the splice silently gone, while the interface prototypes
+// (reachable from the global constructors) survive and look
+// installed. YouTube's boot allocates heavily before its
+// components iterate classList / attributes, which is why the
+// app realm threw while every lightly-allocating harness realm
+// iterated correctly. The fix roots the spliced class
+// prototypes for the bindings' lifetime (DomBindings). This
+// section applies heavy allocation pressure BEFORE any
+// collection is created in the realm, then checks all four
+// collection classes -- and the EventTarget splice beneath every
+// element -- still work.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var gc144Fetch = new GC144Fetcher();
+    using var view144 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gc144Fetch), gc144Fetch, networkGrant);
+    await view144.NavigateAsync(new Uri("https://gc144.test/"));
+    await view144.RunScriptsAsync();
+    string S144(string s) => view144.Evaluate(s) as string ?? "";
+    bool B144(string s) => S144(s) == "yes";
+    Check(B144("(function(){ var n = 0; for (var i = 0; i < 80; i++) { var a = []; for (var j = 0; j < 200000; j++) a.push({ x: j, s: 'v' + j }); n += a.length; a = null; } return n > 0 ? 'yes' : 'no'; })()"),
+        "144: allocation pressure applied (16M transient objects) before any collection exists in the realm");
+    Check(B144("(function(){ try { var out = []; for (var t of document.getElementById('host').classList) out.push(t); return out.join(',') === 'a,b' ? 'yes' : 'no'; } catch (e) { return 'no'; } })()"),
+        "144: DOMTokenList still iterates after GC pressure with no prior live instance (the kevlar classList throw site)");
+    Check(B144("(function(){ try { return ([...document.getElementById('host').attributes].map(function (a) { return a.name; }).join(',') === 'id,class,title') ? 'yes' : 'no'; } catch (e) { return 'no'; } })()"),
+        "144: NamedNodeMap still iterates after GC pressure (the kevlar attributes throw site)");
+    Check(B144("(function(){ try { var n = 0; for (var s of document.scripts) n++; return n === 1 ? 'yes' : 'no'; } catch (e) { return 'no'; } })()"),
+        "144: HTMLCollection (document.scripts) still iterates after GC pressure");
+    Check(B144("(function(){ try { var n = 0; for (var c of document.getElementById('host').childNodes) n++; return n === 1 ? 'yes' : 'no'; } catch (e) { return 'no'; } })()"),
+        "144: NodeList (childNodes) still iterates after GC pressure");
+    Check(B144("(function(){ var el = document.createElement('div'); return (typeof el.addEventListener === 'function' && typeof el.appendChild === 'function') ? 'yes' : 'no'; })()"),
+        "144: the EventTarget class-prototype splice beneath every element also survives GC pressure");
+    Console.WriteLine("GC-survival iteration checks passed");
+}
+else Console.WriteLine("144: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -12416,4 +12462,15 @@ sealed class CE138Fetcher : PageFetcher
         check(uri);
         return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
     }
+}
+
+sealed class GC144Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"host\" class=\"a b\" title=\"t\">x</div>"
+        + "<script>var one = 1;</script>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }

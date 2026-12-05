@@ -1152,6 +1152,32 @@ internal sealed class DomBindings : IDisposable
     private IntPtr domTokenListPrototype;
     private IntPtr nodeListPrototype;
     private IntPtr htmlCollectionPrototype;
+
+    // Class prototype objects that received a prototype splice
+    // (SpliceClassPrototype; the EventTarget splice in
+    // InstallRealmInfrastructure). A class's prototype object is
+    // materialized per context by JSC and is NOT rooted by the
+    // class definition: while no instance of the class is alive,
+    // the garbage collector can reclaim it, and the next instance
+    // materializes with a FRESH prototype whose [[Prototype]] is
+    // the default -- the splice silently gone. That is the kevlar
+    // "{} is not iterable" mechanism, reduced in the operand
+    // diagnosis (tasks-lists/youtube-capability-programme.md):
+    // YouTube's boot allocates heavily before its components
+    // iterate classList / attributes, the collection classes'
+    // spliced prototypes are collected in that window, and the
+    // interface prototypes -- reachable from the global
+    // constructors -- survive and look installed. Rooted here
+    // for the bindings' lifetime and unprotected in Dispose,
+    // like every other protected value the bindings own.
+    private readonly List<IntPtr> splicedClassPrototypes = new();
+
+    private void RootSplicedClassPrototype(IntPtr classPrototype)
+    {
+        if (classPrototype == IntPtr.Zero || splicedClassPrototypes.Contains(classPrototype)) return;
+        JSValueProtect(context, classPrototype);
+        splicedClassPrototypes.Add(classPrototype);
+    }
     private IntPtr namedNodeMapPrototype;
     private IntPtr arrayValuesIntrinsic;
     private IntPtr arrayKeysIntrinsic;
@@ -9493,6 +9519,7 @@ internal sealed class DomBindings : IDisposable
         var probe = JSObjectMake(context, eventTargetClass, IntPtr.Zero);
         var classPrototype = JSObjectGetPrototype(context, probe);
         JSObjectSetPrototype(context, classPrototype, eventTargetPrototype);
+        RootSplicedClassPrototype(classPrototype);
         DefineRegisteredMembers(eventTargetPrototype, EventTargetMembers);
     }
 
@@ -9752,6 +9779,7 @@ internal sealed class DomBindings : IDisposable
         var probe = JSObjectMake(context, jsClass, IntPtr.Zero);
         var classPrototype = JSObjectGetPrototype(context, probe);
         JSObjectSetPrototype(context, classPrototype, interfacePrototype);
+          RootSplicedClassPrototype(classPrototype);
     }
 
     /// <summary>A standalone EventTarget (new EventTarget()): its
@@ -16453,6 +16481,8 @@ internal sealed class DomBindings : IDisposable
             if (state.ContextObject != IntPtr.Zero) JSValueUnprotect(context, state.ContextObject);
         }
         canvasStates.Clear();
+        foreach (var proto in splicedClassPrototypes) JSValueUnprotect(context, proto);
+        splicedClassPrototypes.Clear();
         foreach (var obj in wrappers.Values) JSValueUnprotect(context, obj);
         wrappers.Clear();
         foreach (var obj in classLists.Values) JSValueUnprotect(context, obj);
