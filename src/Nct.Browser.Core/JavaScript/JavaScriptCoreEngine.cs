@@ -639,6 +639,18 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
     // the pass's own tool; the registry derives availability
     // from the sources actually present, so the two paths read
     // one coherent realm state.
+    //
+    // THE SEAM (DS4 -- the full statement is the registry's own
+    // contract in ModuleRegistry.cs): bulk replacement demotes
+    // every entry whose source it removes to NotRequested
+    // (availability is derived, never stored past its source);
+    // additive registration never discards an existing source;
+    // ModuleRegistryKey (canonical URL + type) is the one
+    // identity, and the source tables key by the same canonical
+    // URL string, so the native host callback reached through
+    // any entry point (pass registration, a dynamic walk, the
+    // on-demand provider below) preserves one source identity
+    // per module.
 
     private string CanonicalModuleUrlLocked(string url) =>
         moduleAliases.TryGetValue(url, out var canonical) ? canonical : url;
@@ -910,6 +922,14 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
     }
 
     // ---- the scheduling contract (see IJsEngine) ----
+
+    /// <summary>The dynamic-script load-delay obligations the
+    /// bound document's coordinator currently holds (DS4): one
+    /// per prepared dynamic script element, from its preparation
+    /// until its terminal disposition. The navigation pass
+    /// consults this at its single lifecycle firing point; zero
+    /// when no document is bound.</summary>
+    public int PendingDynamicScriptObligations => dom?.PendingDynamicScriptObligations ?? 0;
 
     public void QueueTask(Action task)
     {

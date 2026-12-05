@@ -129,24 +129,60 @@ internal sealed class DomBindings : IDisposable
         public string? FinalUrl;
         public string? FetchedSource;
         public string? FetchError;
+        // DS4: the request configuration snapshotted at
+        // preparation, like the scheduling category -- the
+        // crossorigin mode the classic fetch resolves through
+        // the shared CORS configuration path (None = the
+        // ordinary checked fetch, no CORS evaluation), and
+        // whether this element's load-delay obligation is
+        // currently held (set at preparation, cleared exactly
+        // once by the terminal disposition: execution + event,
+        // error delivery, or retirement).
+        public PageScriptCorsMode CorsMode;
+        public string? Integrity;
+        public bool LoadDelayHeld;
     }
 
     private readonly Dictionary<string, ScriptState> scriptStates = new(StringComparer.Ordinal);
     private readonly Queue<string> scriptCandidates = new();
     private readonly HashSet<string> scriptCandidateSet = new(StringComparer.Ordinal);
     private int scriptOperationDepth;
-    // DS2: the preparation sequence, the ordered queue (in
-    // preparation order), and the load-delay contribution
-    // counter. The counter is the coordinator's half of the DS4
-    // accounting design (step 0, Q7): it counts dynamic fetches
-    // in flight, and a completion, a failure and a retirement
-    // each release the contribution. Nothing here fires
-    // lifecycle events -- the pass's single firing point is
-    // where DS4 consults the accounting; DS2 only maintains it,
-    // so no second firing path can grow.
+    // DS2: the preparation sequence and the ordered queue (in
+    // preparation order). DS4: the load-delay accounting the
+    // step-0 Q7 design placed here -- a counter of OBLIGATIONS,
+    // one per prepared dynamic script element (classic external
+    // or module), held from preparation until the element's
+    // terminal disposition (execution + its event, its error
+    // delivery, or its retirement). It deliberately does NOT
+    // count fetches: a fetched script still queued behind an
+    // ordered head, and a module whose graph is still being
+    // prepared, both carry their obligation until they complete.
+    // Nothing here fires lifecycle events -- the pass consults
+    // the counter at its single lifecycle firing point, so no
+    // second firing path can grow.
     private long scriptSequence;
     private readonly List<(BrowserDocument.Node Node, ScriptState State)> orderedScriptQueue = [];
-    private int pendingDynamicScriptFetches;
+    private int pendingDynamicScriptObligations;
+
+    /// <summary>The dynamic-script load-delay obligations
+    /// currently held (DS4): the navigation pass reads this at
+    /// its single lifecycle firing point and waits for it to
+    /// reach zero before firing the window load event.</summary>
+    internal int PendingDynamicScriptObligations => pendingDynamicScriptObligations;
+
+    private void HoldLoadDelay(ScriptState state)
+    {
+        if (state.LoadDelayHeld) return;
+        state.LoadDelayHeld = true;
+        pendingDynamicScriptObligations++;
+    }
+
+    private void ReleaseLoadDelay(ScriptState state)
+    {
+        if (!state.LoadDelayHeld) return;
+        state.LoadDelayHeld = false;
+        pendingDynamicScriptObligations--;
+    }
     private readonly Stack<BrowserDocument.Node> currentScriptStack = new();
     private readonly Dictionary<string, IntPtr> scriptHandlerValues = new(StringComparer.Ordinal);
     private IntPtr scriptElementClass;
@@ -12521,10 +12557,17 @@ internal sealed class DomBindings : IDisposable
                 ? ScriptScheduling.Async : ScriptScheduling.Ordered;
             state.Sequence = ++scriptSequence;
             state.RequestUrl = ResolveScriptUrl(src);
+            // DS4: the request configuration is snapshotted at
+            // preparation, like the scheduling category -- the
+            // crossorigin mode and the integrity metadata are
+            // the element's at preparation; a later attribute
+            // change does not move the fetch.
+            state.CorsMode = CrossOriginModeOf(node);
+            state.Integrity = node.GetAttribute("integrity");
             state.FetchState = ScriptFetchState.Fetching;
             if (state.Scheduling == ScriptScheduling.Ordered)
                 orderedScriptQueue.Add((node, state));
-            pendingDynamicScriptFetches++;
+            HoldLoadDelay(state);
             StartDynamicScriptFetch(node, state);
             return;
         }
@@ -12630,6 +12673,65 @@ internal sealed class DomBindings : IDisposable
     // delivery (an execution, or an error event) as a task of
     // its own, and the page's existing owner/pump runs it.
 
+    /// <summary>The crossorigin mode a script element's fetch
+    /// resolves through (DS4): the CORS settings attribute's
+    /// rule, the same sanitization the crossOrigin reflection
+    /// applies -- an absent attribute is no CORS mode at all
+    /// (the ordinary checked fetch); "use-credentials" (any
+    /// case) is the credentialed CORS mode; anything else
+    /// present is the anonymous CORS mode.</summary>
+    private static PageScriptCorsMode CrossOriginModeOf(BrowserDocument.Node node)
+    {
+        var attribute = node.GetAttribute("crossorigin");
+        if (attribute is null) return PageScriptCorsMode.None;
+        return string.Equals(attribute, "use-credentials", StringComparison.OrdinalIgnoreCase)
+            ? PageScriptCorsMode.UseCredentials : PageScriptCorsMode.Anonymous;
+    }
+
+    /// <summary>Subresource Integrity for a fetched dynamic
+    /// classic script (DS4): the integrity metadata's tokens
+    /// (algorithm-base64, an optional ?options suffix ignored)
+    /// are parsed, the STRONGEST recognized algorithm present
+    /// decides (sha512 over sha384 over sha256), and the
+    /// response bytes' digest must match at least one token of
+    /// that algorithm. No metadata -- or no recognized token --
+    /// is no constraint, the platform rule. A mismatch is a
+    /// resource failure: the caller makes the error event the
+    /// terminal delivery and the bytes never execute.</summary>
+    private static bool VerifyScriptIntegrity(ScriptState state, byte[] bytes)
+    {
+        var metadata = state.Integrity;
+        if (string.IsNullOrWhiteSpace(metadata)) return true;
+        string? strongest = null;
+        var digests = new List<(string Algorithm, byte[] Digest)>();
+        foreach (var token in metadata.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var core = token.Split('?')[0];
+            var dash = core.IndexOf('-');
+            if (dash <= 0) continue;
+            var algorithm = core[..dash].ToLowerInvariant();
+            if (algorithm is not ("sha256" or "sha384" or "sha512")) continue;
+            byte[] digest;
+            try { digest = Convert.FromBase64String(core[(dash + 1)..]); }
+            catch (FormatException) { continue; }
+            digests.Add((algorithm, digest));
+            if (strongest is null || SriStrength(algorithm) > SriStrength(strongest)) strongest = algorithm;
+        }
+        if (strongest is null) return true;
+        var computed = strongest switch
+        {
+            "sha512" => System.Security.Cryptography.SHA512.HashData(bytes),
+            "sha384" => System.Security.Cryptography.SHA384.HashData(bytes),
+            _ => System.Security.Cryptography.SHA256.HashData(bytes),
+        };
+        foreach (var (algorithm, digest) in digests)
+            if (algorithm == strongest && digest.AsSpan().SequenceEqual(computed)) return true;
+        BrowserDebugLog.Log("script", $"dynamic script integrity mismatch: {state.RequestUrl} ({strongest})");
+        return false;
+
+        static int SriStrength(string algorithm) => algorithm switch { "sha512" => 3, "sha384" => 2, _ => 1 };
+    }
+
     /// <summary>Resolves a script's src attribute against the
     /// page URL -- the src getter's own rule: the fetch's
     /// identity is the resolved URL, captured at preparation (a
@@ -12657,7 +12759,7 @@ internal sealed class DomBindings : IDisposable
                 new PageFetchFailure("dynamic script fetch has no network bridge in this context")));
             return;
         }
-        network.FetchClassicScript(state.RequestUrl!, (result, failure) => CompleteDynamicScriptFetch(node, state, result, failure));
+        network.FetchClassicScript(new PageClassicScriptRequest(state.RequestUrl!, state.CorsMode), (result, failure) => CompleteDynamicScriptFetch(node, state, result, failure));
     }
 
     /// <summary>The fetch completion: runs as a task on the
@@ -12676,16 +12778,20 @@ internal sealed class DomBindings : IDisposable
     private void CompleteDynamicScriptFetch(BrowserDocument.Node node, ScriptState state, PageScriptFetchResult? result, PageFetchFailure? failure)
     {
         if (state.FetchState != ScriptFetchState.Fetching) return; // a duplicate or late completion has nothing to release twice
-        // The fetch is over, whatever its outcome: its load-delay
-        // contribution is released (failures and retirements
-        // release it alike; DS4's accounting reads the counter).
-        pendingDynamicScriptFetches--;
+        // The fetch is over, whatever its outcome -- but the
+        // load-delay obligation is NOT released here (DS4): it
+        // is released by the terminal disposition (the posted
+        // execution or error delivery), so a fetched script
+        // still queued behind an ordered head keeps holding it.
+        // Only the retirement path below releases here, because
+        // no terminal delivery will be posted for it.
         if (!DynamicDeliveryLive(node, state))
         {
             // Retired while the fetch was in flight: the outcome
-            // is discarded, but an ordered entry must still
-            // release its position or the queue behind it would
-            // hold forever.
+            // is discarded and the obligation ends here, but an
+            // ordered entry must still release its position or
+            // the queue behind it would hold forever.
+            ReleaseLoadDelay(state);
             state.FetchState = ScriptFetchState.Failed;
             state.FetchError = "the script element was retired while its fetch was in flight";
             if (state.Scheduling == ScriptScheduling.Ordered) DrainOrderedScriptQueue();
@@ -12701,6 +12807,17 @@ internal sealed class DomBindings : IDisposable
             state.FetchError = failure?.Message
                 ?? (result is null ? "the fetch produced no result" : $"HTTP {result.Status}");
             BrowserDebugLog.Log("script", $"dynamic script fetch failed: {state.RequestUrl}: {state.FetchError}");
+        }
+        else if (!VerifyScriptIntegrity(state, result.Bytes))
+        {
+            // Subresource Integrity (DS4): the response's bytes
+            // do not match the element's integrity metadata --
+            // a resource failure, in the same taxonomy as a
+            // transport failure: the error event is the terminal
+            // delivery and the bytes never execute.
+            state.FetchState = ScriptFetchState.Failed;
+            state.FetchError = "the response's bytes do not match the element's integrity metadata (SRI); the source was not used";
+            BrowserDebugLog.Log("script", $"dynamic script integrity failure: {state.RequestUrl}");
         }
         else
         {
@@ -12727,11 +12844,14 @@ internal sealed class DomBindings : IDisposable
     /// between the navigation pass's scripts.</summary>
     private void DrainOrderedScriptQueue()
     {
+        var progressed = false;
         while (orderedScriptQueue.Count > 0)
         {
             var (node, state) = orderedScriptQueue[0];
-            if (state.FetchState == ScriptFetchState.Fetching) return;
+            if (state.FetchState == ScriptFetchState.Fetching) break;
+            if (OrderedCrossQueueBlocked(state)) break;
             orderedScriptQueue.RemoveAt(0);
+            progressed = true;
             if (state.FetchState == ScriptFetchState.Fetched)
                 scheduler.Post(() => ExecuteDynamicExternalScript(node, state));
             else if (state.FetchState == ScriptFetchState.Failed)
@@ -12741,6 +12861,36 @@ internal sealed class DomBindings : IDisposable
             // and keep draining -- a dead head must not hold
             // the queue.
         }
+        // A classic delivery posted here may release an ordered
+        // module queued behind it (the cross-queue gate below).
+        if (progressed) DrainOrderedModuleQueue();
+    }
+
+    /// <summary>The cross-queue half of the ordered gate (DS4,
+    /// the ordered-boundary completion): the platform has ONE
+    /// list of scripts that will execute in order, and this
+    /// coordinator keeps it as two queues -- the ordered classic
+    /// queue and the ordered module queue. An entry may proceed
+    /// only when no entry with a smaller preparation sequence in
+    /// the OTHER queue is still waiting: an ordered module does
+    /// not kick ahead of a slow ordered classic inserted before
+    /// it, and an ordered classic does not execute ahead of an
+    /// ordered module inserted before it that is still
+    /// discovering its graph. An entry leaves its queue when its
+    /// delivery is POSTED, and the scheduler runs posted tasks
+    /// in order, so a successor posted after its cross-queue
+    /// predecessor's delivery still runs after it. Each drain
+    /// re-invokes the other when it made progress, so a release
+    /// on either side re-tests both heads; the re-invocation is
+    /// progress-guarded and the queues are finite, so the pair
+    /// always settles.</summary>
+    private bool OrderedCrossQueueBlocked(ScriptState state)
+    {
+        foreach (var (_, otherState) in orderedScriptQueue)
+            if (otherState.Sequence < state.Sequence) return true;
+        foreach (var walk in orderedModuleQueue)
+            if (walk.State.Sequence < state.Sequence) return true;
+        return false;
     }
 
     /// <summary>The staleness revalidation every posted delivery
@@ -12766,6 +12916,11 @@ internal sealed class DomBindings : IDisposable
     /// failures.</summary>
     private void ExecuteDynamicExternalScript(BrowserDocument.Node node, ScriptState state)
     {
+        // The terminal disposition (DS4): the element's
+        // load-delay obligation ends with this task, whether or
+        // not the element is still live to be executed -- the
+        // obligation was the coordinator's, not the element's.
+        ReleaseLoadDelay(state);
         if (!DynamicDeliveryLive(node, state)) return;
         var source = state.FetchedSource ?? "";
         state.FetchedSource = null;
@@ -12779,6 +12934,9 @@ internal sealed class DomBindings : IDisposable
     /// carried one, like a 404 page) never executes.</summary>
     private void DeliverDynamicScriptError(BrowserDocument.Node node, ScriptState state)
     {
+        // The terminal disposition (DS4): as for execution, the
+        // load-delay obligation ends with this task.
+        ReleaseLoadDelay(state);
         if (!DynamicDeliveryLive(node, state)) return;
         BrowserDebugLog.Log("script", $"dynamic script error event: {state.RequestUrl}: {state.FetchError}");
         DispatchScriptEvent(node, "error");
@@ -12879,7 +13037,8 @@ internal sealed class DomBindings : IDisposable
             state.AlreadyStarted = true;
             state.FetchState = ScriptFetchState.Failed;
             state.FetchError = "native modules are unavailable in this JavaScriptCore build (the module shim export is missing)";
-            scheduler.Post(() => { if (DynamicDeliveryLive(node, state)) DispatchScriptEvent(node, "error"); });
+            HoldLoadDelay(state);
+            scheduler.Post(() => { if (DynamicDeliveryLive(node, state)) DispatchScriptEvent(node, "error"); ReleaseLoadDelay(state); });
             return;
         }
         var src = node.GetAttribute("src");
@@ -12887,6 +13046,7 @@ internal sealed class DomBindings : IDisposable
         {
             state.AlreadyStarted = true;
             state.FetchState = ScriptFetchState.Fetching;
+            HoldLoadDelay(state);
             state.RequestUrl = ResolveScriptUrl(src);
             var walk = new ModuleWalk { Node = node, State = state, EntryKey = state.RequestUrl };
             moduleWalks[node.Id] = walk;
@@ -12902,11 +13062,12 @@ internal sealed class DomBindings : IDisposable
         if (string.IsNullOrWhiteSpace(source)) return;
         state.AlreadyStarted = true;
         state.FetchState = ScriptFetchState.Fetching;
+        HoldLoadDelay(state);
         if (navigation?.CurrentUrl is not { } pageUrl || !Uri.TryCreate(pageUrl, UriKind.Absolute, out var pageUri))
         {
             state.FetchState = ScriptFetchState.Failed;
             state.FetchError = "an inline module has no base URI";
-            scheduler.Post(() => { if (DynamicDeliveryLive(node, state)) DispatchScriptEvent(node, "error"); });
+            scheduler.Post(() => { if (DynamicDeliveryLive(node, state)) DispatchScriptEvent(node, "error"); ReleaseLoadDelay(state); });
             return;
         }
         // An inline module's entry key is synthetic and unique
@@ -13014,10 +13175,12 @@ internal sealed class DomBindings : IDisposable
     private void StartModuleFetch(ModuleWalk walk, string key)
     {
         BrowserDebugLog.Log("script", $"dynamic module fetch started: {key} (seq={walk.State.Sequence})");
-        // DS3 joins DS2's load-delay accounting: module fetches
-        // count in the same counter the classic fetches use, so
-        // DS4 consults one number.
-        pendingDynamicScriptFetches++;
+        // No load-delay increment here (DS4): the obligation is
+        // per ELEMENT -- held at preparation, released at the
+        // element's terminal disposition -- so a graph's fetch
+        // count never was the obligation's lifetime. DS3 counted
+        // fetches in this counter; DS4's accounting replaces
+        // that with the element obligation.
         if (network is null)
         {
             // No network bridge in this context: the fetch fails
@@ -13046,7 +13209,6 @@ internal sealed class DomBindings : IDisposable
     private void CompleteModuleFetchForWalk(ModuleWalk walk, string requestedKey, PageModuleFetchResult? result, PageFetchFailure? failure)
     {
         if (moduleHost is not { } host) return;
-        pendingDynamicScriptFetches--;
         var registryKey = new ModuleRegistryKey(requestedKey);
         string? fetchedSource = null;
         string? finalUrl = null;
@@ -13103,6 +13265,7 @@ internal sealed class DomBindings : IDisposable
     private void RetireModuleWalk(ModuleWalk walk)
     {
         walk.Completed = true;
+        ReleaseLoadDelay(walk.State);
         moduleWalks.Remove(walk.Node.Id);
         if (orderedModuleQueue.Remove(walk)) DrainOrderedModuleQueue();
     }
@@ -13115,15 +13278,21 @@ internal sealed class DomBindings : IDisposable
     /// own task, the classic queues' shape.</summary>
     private void DrainOrderedModuleQueue()
     {
+        var progressed = false;
         while (orderedModuleQueue.Count > 0)
         {
             var head = orderedModuleQueue[0];
-            if (head.Completed) { orderedModuleQueue.RemoveAt(0); continue; }
-            if (!head.DiscoveryDone) return;
+            if (head.Completed) { orderedModuleQueue.RemoveAt(0); progressed = true; continue; }
+            if (!head.DiscoveryDone) break;
+            if (OrderedCrossQueueBlocked(head.State)) break;
             orderedModuleQueue.RemoveAt(0);
+            progressed = true;
             if (head.Failure is not null) scheduler.Post(() => DeliverModuleError(head));
             else scheduler.Post(() => KickModuleWalk(head));
         }
+        // A module kick posted here may release an ordered
+        // classic queued behind it (the cross-queue gate above).
+        if (progressed) DrainOrderedScriptQueue();
     }
 
     /// <summary>Delivers a module graph failure: the element
@@ -13140,6 +13309,7 @@ internal sealed class DomBindings : IDisposable
         walk.State.FetchError = walk.Failure;
         BrowserDebugLog.Log("script", $"dynamic module error event: {walk.EntryKey}: {walk.Failure}");
         DispatchScriptEvent(walk.Node, "error");
+        ReleaseLoadDelay(walk.State);
     }
 
     /// <summary>Kicks one prepared dynamic module element
@@ -13178,7 +13348,7 @@ internal sealed class DomBindings : IDisposable
         // continuation in the measured fixture.
         var loadNode = walk.Node;
         var loadState = walk.State;
-        scheduler.Post(() => { if (DynamicDeliveryLive(loadNode, loadState)) DispatchScriptEvent(loadNode, "load"); });
+        scheduler.Post(() => { if (DynamicDeliveryLive(loadNode, loadState)) DispatchScriptEvent(loadNode, "load"); ReleaseLoadDelay(loadState); });
         _ = evaluation.ContinueWith(t =>
         {
             var error = t.Status == TaskStatus.RanToCompletion ? t.Result

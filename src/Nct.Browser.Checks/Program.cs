@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -10956,6 +10957,207 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("149: skipped (no Lexbor/JSC)");
 
+// ==== 150: DS4 -- load-delay integration, shared request
+// configuration (crossorigin + SRI), retirement, and the
+// advisor's pre-closing verifications (import.meta.url, TLA
+// load-delivery timing, the ordered-module boundary) ====
+// The fixture pages insert their dynamic scripts from parser
+// scripts, so the insertions land inside the navigation pass
+// itself: the pass's single lifecycle firing point must wait
+// for the coordinator's obligations (DS4's load-delay
+// consultation) -- execution and event disposition, not mere
+// downloads.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher150 = new DS150Fetcher();
+    using var view150 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher150), fetcher150, networkGrant);
+    string S150(string expr) => view150.Evaluate(expr)?.ToString() ?? "";
+    bool B150(string expr) => S150(expr) == "yes";
+    async Task<bool> Wait150(string expr, int timeoutMs = 15000)
+    {
+        var sw150 = System.Diagnostics.Stopwatch.StartNew();
+        while (sw150.ElapsedMilliseconds < timeoutMs)
+        {
+            view150.PumpScriptTasks();
+            if (B150(expr)) return true;
+            await Task.Delay(15);
+        }
+        return B150(expr);
+    }
+    async Task PumpFor150(int ms)
+    {
+        var sw150 = System.Diagnostics.Stopwatch.StartNew();
+        while (sw150.ElapsedMilliseconds < ms) { view150.PumpScriptTasks(); await Task.Delay(15); }
+    }
+    int ClassicCount150(string path)
+    {
+        lock (fetcher150.ClassicRequests)
+        {
+            var n = 0;
+            foreach (var p in fetcher150.ClassicRequests) if (p == path) n++;
+            return n;
+        }
+    }
+    async Task Load150(string url)
+    {
+        await view150.NavigateAsync(new Uri(url));
+        await view150.RunScriptsAsync();
+    }
+    string CredOf150(string path)
+    {
+        lock (fetcher150.ScriptRequests)
+        {
+            foreach (var r in fetcher150.ScriptRequests) if (r.Path == path) return r.Credentials;
+            return "";
+        }
+    }
+
+    // -- Load delay: a dynamic classic inserted during initial
+    // execution delays window load until it has EXECUTED; a
+    // script inserted by the DOMContentLoaded handler (after
+    // DCL, before load) also lands before load; the lifecycle
+    // events fire exactly once each.
+    await Load150("https://example.com/ds150/main");
+    Check(await Wait150("window.__counts && window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "150: the main page's window load fires (the pass waited out the dynamic obligations)");
+    Check(B150("window.__log.indexOf('dyn-exec') >= 0 && window.__log.indexOf('dyn-exec') < window.__log.indexOf('winload') ? 'yes' : 'no'"),
+        "150: a dynamic classic inserted during initial execution EXECUTES before window load (load-delay covers execution, not just the download)");
+    Check(B150("window.__log.indexOf('dcldyn-exec') >= 0 && window.__log.indexOf('dcldyn-exec') < window.__log.indexOf('winload') ? 'yes' : 'no'"),
+        "150: a dynamic classic inserted by a DOMContentLoaded handler also executes before window load");
+    Check(B150("window.__counts.dcl === 1 && window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "150: DOMContentLoaded and load each fire exactly once");
+    // Insertion after completion: executes, but restarts nothing.
+    view150.Evaluate("var s = document.createElement('script'); s.src = '/ds150/late.js'; document.body.appendChild(s);");
+    Check(await Wait150("window.__lateExec === 1 ? 'yes' : 'no'"),
+        "150: a dynamic classic inserted after load still executes");
+    await PumpFor150(400);
+    Check(B150("window.__counts.dcl === 1 && window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "150: insertion after completion does not re-fire or restart the lifecycle");
+
+    // -- A dynamic module inserted before load delays load
+    // end to end (graph fetch + evaluation).
+    await Load150("https://example.com/ds150/modpage");
+    Check(await Wait150("window.__counts && window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "150: the module page's window load fires");
+    Check(B150("window.__modBeforeLoad === true ? 'yes' : 'no'"),
+        "150: a dynamic module inserted before load EVALUATES before the load event (load-delay covers module preparation)");
+
+    // -- Ordered pair: the second script downloads instantly
+    // but waits behind the slow head; load waits for BOTH
+    // executions.
+    await Load150("https://example.com/ds150/ordered");
+    Check(await Wait150("window.__counts && window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "150: the ordered page's window load fires");
+    Check(B150("window.__log.join(',') === 'ord-a,ord-b,winload' ? 'yes' : 'no'"),
+        "150: an ordered pair executes in insertion order and load waits for the SECOND execution too (the fetched-but-queued obligation)");
+
+    // -- The ordered-MODULE boundary (the advisor's audit
+    // priority): two ordered modules whose graphs arrive
+    // instantly still carry their obligation behind a slow
+    // ordered classic predecessor; load waits for the last
+    // module's disposition.
+    await Load150("https://example.com/ds150/ordmod");
+    Check(await Wait150("window.__counts && window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "150: the ordered-module page's window load fires");
+    Check(B150("window.__log.join(',') === 'ordslow,om1,om2,winload' ? 'yes' : 'no'"),
+        "150: ordered modules kicked behind a slow ordered predecessor keep their obligation until they complete (load is last)");
+
+    // -- The reverse boundary: an ordered classic whose fetch
+    // completes instantly still waits behind a slow ordered
+    // module inserted before it (the one ordered list, both
+    // directions).
+    await Load150("https://example.com/ds150/ordmod2");
+    Check(await Wait150("window.__counts && window.__counts.winload === 1 ? 'yes' : 'no'"),
+        "150: the reverse ordered-boundary page's window load fires");
+    Check(B150("window.__log.join(',') === 'modslow,fastclassic,winload' ? 'yes' : 'no'"),
+        "150: an ordered classic does not execute ahead of a slow ordered module inserted before it (the cross-queue gate, both directions)");
+
+    // -- Failure releases: a failed dynamic script delivers
+    // its error and does not hold load.
+    await Load150("https://example.com/ds150/failpage");
+    Check(await Wait150("window.__counts && window.__counts.winload === 1 ? 'yes' : 'no'", 8000),
+        "150: a failed dynamic script does not hold window load");
+    Check(B150("window.__err === 1 ? 'yes' : 'no'"),
+        "150: the failed script's error event was delivered");
+
+    // -- Retirement: navigation with a pending classic fetch,
+    // an ordered queue mid-drain and a module walk in flight.
+    // The replacement page's lifecycle fires cleanly and on
+    // time; nothing stale executes into it.
+    await view150.NavigateAsync(new Uri("https://example.com/ds150/nav-a"));
+    var passA150 = view150.RunScriptsAsync();
+    await PumpFor150(500);
+    Check(ClassicCount150("/ds150/navslow.js") == 1 && ClassicCount150("/ds150/navord1.js") == 1,
+        "150: page A's dynamic fetches are in flight before the navigation");
+    await view150.NavigateAsync(new Uri("https://example.com/ds150/nav-b"));
+    var passB150 = view150.RunScriptsAsync();
+    Check(await Wait150("window.__counts && window.__counts.winload === 1 ? 'yes' : 'no'", 1400),
+        "150: the replacement page's load fires on time (not held by the retired page's obligations)");
+    Check(B150("window.__counts.dcl === 1 && typeof window.__aExec === 'undefined' && typeof window.__aOrd === 'undefined' && typeof window.__aMod === 'undefined' ? 'yes' : 'no'"),
+        "150: the replacement lifecycle is clean and no retired script executed into it");
+    try { await passB150; } catch { }
+    try { await passA150; } catch { }
+
+    // -- Shared request configuration: the crossorigin matrix.
+    // The no-attribute classic rides the checked transport;
+    // the CORS modes ride the script transport with the
+    // recorded credentials rule, and the grant decides.
+    await Load150("https://example.com/ds150/corspage");
+    Check(await Wait150("window.__corsEvt && window.__corsEvt.credStar ? 'yes' : 'no'"),
+        "150: the crossorigin matrix settles (every insertion reaches a terminal event)");
+    Check(B150("window.__corsEvt.plain === 'load' && window.__corsEvt.anonOk === 'load' && window.__corsEvt.credOk === 'load' ? 'yes' : 'no'"),
+        "150: no-attribute, anonymous-with-grant and use-credentials-with-grant classics all load");
+    Check(B150("window.__corsEvt.anonNone === 'error' && window.__corsEvt.credStar === 'error' ? 'yes' : 'no'"),
+        "150: anonymous without a grant and use-credentials with a wildcard grant are resource failures (error events)");
+    Check(B150("window.__corsLog.slice().sort().join(',') === 'anon-ok,cred-ok,plain' ? 'yes' : 'no'"),
+        "150: only the granted responses executed (the ungranted sources were never used)");
+    Check(CredOf150("/ds150/anon-ok.js") == "Omit" && CredOf150("/ds150/anon-none.js") == "Omit"
+        && CredOf150("/ds150/cred-ok.js") == "Include" && CredOf150("/ds150/cred-star.js") == "Include"
+        && ClassicCount150("/ds150/plain.js") == 1,
+        "150: the request configurations are the module transport's own (omit for anonymous, include for use-credentials, the checked transport for no attribute)");
+
+    // -- SRI over the fetched bytes (strongest-algorithm rule).
+    await Load150("https://example.com/ds150/sripage");
+    Check(await Wait150("window.__sriEvt && window.__sriEvt.weak && window.__sriEvt.badprop ? 'yes' : 'no'"),
+        "150: the SRI matrix settles");
+    Check(B150("window.__sriEvt.ok === 'load' && window.__sriEvt.strong === 'load' ? 'yes' : 'no'"),
+        "150: SRI match executes (property-set metadata; and sha512 decides over a wrong sha256)");
+    Check(B150("window.__sriEvt.bad === 'error' && window.__sriEvt.weak === 'error' && window.__sriEvt.badprop === 'error' ? 'yes' : 'no'"),
+        "150: SRI mismatch is a resource failure (attribute- and property-set alike; a wrong sha512 defeats a right sha256 -- the strongest algorithm decides)");
+    Check(B150("window.__sriLog.slice().sort().join(',') === 'ok,strong' ? 'yes' : 'no'"),
+        "150: mismatched sources never executed");
+
+    // -- import.meta.url for dynamic inline modules (the
+    // advisor's pre-closing verification): NCT's synthetic key
+    // is recorded as a CONFORMANCE RISK against Chrome's
+    // document URL; relative resolution is behaviourally
+    // Chrome's.
+    await Load150("https://example.com/ds150/metapage");
+    Check(await Wait150("window.__metaDone === 2 ? 'yes' : 'no'"),
+        "150: both dynamic inline modules evaluate");
+    Check(B150("typeof window.__metaUrl === 'string' && window.__metaUrl.split('#')[0] === 'https://example.com/ds150/metapage' && window.__metaUrl.indexOf('#module-dyn-') > 0 ? 'yes' : 'no'"),
+        "150: a dynamic inline module's import.meta.url is the document URL plus the synthetic per-element fragment (Chrome: the bare document URL -- the recorded conformance risk)");
+    Check(B150("window.__relToken === 'rel-ok' ? 'yes' : 'no'"),
+        "150: a dynamic inline module's RELATIVE specifier resolves against the document URL and evaluates (Chrome's behaviour)");
+
+    // -- TLA load-delivery timing (Chrome-measured orders):
+    // immediate TLA -- continuation before load; timer TLA --
+    // load before continuation. NCT's posted-at-kick delivery
+    // must land in the same positions.
+    await Load150("https://example.com/ds150/tlapage");
+    Check(await Wait150("window.__tlaAtLoad && window.__tlaAtLoad.timer ? 'yes' : 'no'"),
+        "150: both TLA modules deliver their load events");
+    Check(B150("window.__tlaAtLoad.imm === 'prefix,continuation' ? 'yes' : 'no'"),
+        "150: immediate TLA -- the continuation runs BEFORE the load event (Chrome-measured order)");
+    Check(B150("window.__tlaAtLoad.timer === 'prefix' ? 'yes' : 'no'"),
+        "150: timer TLA -- the load event fires BEFORE the continuation (Chrome-measured order)");
+    await PumpFor150(300);
+    Check(B150("window.__tlaTimer.join(',') === 'prefix,continuation' && window.__tlaImm.join(',') === 'prefix,continuation' ? 'yes' : 'no'"),
+        "150: both TLA continuations land after their load events");
+    Console.WriteLine("Dynamic scripts DS4 checks passed");
+}
+else Console.WriteLine("150: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -13289,6 +13491,214 @@ sealed class DS148Fetcher : PageFetcher
 /// FetchForScriptAsync (the module transport the pass's
 /// discovery and the DS3 bridge both use); every module
 /// request is recorded in ModuleRequests.</summary>
+sealed class DS150Fetcher : PageFetcher
+{
+    public readonly List<string> ClassicRequests = new();
+    public readonly List<string> ModuleRequests = new();
+    public readonly List<(string Path, string Credentials)> ScriptRequests = new();
+
+    private const string SriOkBody = "window.__sriLog.push('ok');";
+    private const string SriBadBody = "window.__sriLog.push('bad');";
+    private const string SriStrongBody = "window.__sriLog.push('strong');";
+    private const string SriWeakBody = "window.__sriLog.push('weak');";
+    private const string SriBadPropBody = "window.__sriLog.push('badprop');";
+    private static string Sri(string body, bool sha512) =>
+        (sha512 ? "sha512-" : "sha256-") + Convert.ToBase64String(sha512
+            ? SHA512.HashData(Encoding.UTF8.GetBytes(body))
+            : SHA256.HashData(Encoding.UTF8.GetBytes(body)));
+
+    private const string MainHtml = @"<!DOCTYPE html><html><body><script>
+window.__log = []; window.__stamps = {}; window.__counts = { dcl: 0, winload: 0 };
+document.addEventListener('DOMContentLoaded', function(){ window.__counts.dcl++; window.__stamps.dcl = Date.now(); var s = document.createElement('script'); s.src = '/ds150/dcl.js'; document.body.appendChild(s); });
+window.addEventListener('load', function(){ window.__counts.winload++; window.__stamps.winload = Date.now(); window.__log.push('winload'); });
+var s = document.createElement('script'); s.src = '/ds150/slow.js'; document.body.appendChild(s);
+</script></body></html>";
+
+    private const string ModHtml = @"<!DOCTYPE html><html><body><script>
+window.__counts = { winload: 0 }; window.__modBeforeLoad = false;
+window.addEventListener('load', function(){ window.__counts.winload++; window.__modBeforeLoad = typeof window.__modExec === 'number'; });
+var s = document.createElement('script'); s.type = 'module'; s.src = '/ds150/mod.js'; document.body.appendChild(s);
+</script></body></html>";
+
+    private const string OrderedHtml = @"<!DOCTYPE html><html><body><script>
+window.__log = []; window.__stamps = {}; window.__counts = { winload: 0 };
+window.addEventListener('load', function(){ window.__counts.winload++; window.__stamps.winload = Date.now(); window.__log.push('winload'); });
+function ins(src){ var s = document.createElement('script'); s.async = false; s.src = src; document.body.appendChild(s); }
+ins('/ds150/ord-a.js'); ins('/ds150/ord-b.js');
+</script></body></html>";
+
+    private const string OrdModHtml = @"<!DOCTYPE html><html><body><script>
+window.__log = []; window.__stamps = {}; window.__counts = { winload: 0 };
+window.addEventListener('load', function(){ window.__counts.winload++; window.__stamps.winload = Date.now(); window.__log.push('winload'); });
+var c = document.createElement('script'); c.async = false; c.src = '/ds150/ordslow.js'; document.body.appendChild(c);
+function insm(src){ var s = document.createElement('script'); s.async = false; s.type = 'module'; s.src = src; document.body.appendChild(s); }
+insm('/ds150/om1.js'); insm('/ds150/om2.js');
+</script></body></html>";
+
+    private const string OrdMod2Html = @"<!DOCTYPE html><html><body><script>
+window.__log = []; window.__counts = { winload: 0 };
+window.addEventListener('load', function(){ window.__counts.winload++; window.__log.push('winload'); });
+var m = document.createElement('script'); m.async = false; m.type = 'module'; m.src = '/ds150/modslow.js'; document.body.appendChild(m);
+var c = document.createElement('script'); c.async = false; c.src = '/ds150/fastclassic.js'; document.body.appendChild(c);
+</script></body></html>";
+
+    private const string FailHtml = @"<!DOCTYPE html><html><body><script>
+window.__counts = { winload: 0 }; window.__err = 0;
+window.addEventListener('load', function(){ window.__counts.winload++; });
+var s = document.createElement('script'); s.src = '/ds150/missing.js'; s.addEventListener('error', function(){ window.__err++; }); document.body.appendChild(s);
+</script></body></html>";
+
+    private const string NavAHtml = @"<!DOCTYPE html><html><body><script>
+var s1 = document.createElement('script'); s1.src = '/ds150/navslow.js'; document.body.appendChild(s1);
+var o1 = document.createElement('script'); o1.async = false; o1.src = '/ds150/navord1.js'; document.body.appendChild(o1);
+var o2 = document.createElement('script'); o2.async = false; o2.src = '/ds150/navord2.js'; document.body.appendChild(o2);
+var m = document.createElement('script'); m.type = 'module'; m.src = '/ds150/navmod.js'; document.body.appendChild(m);
+</script></body></html>";
+
+    private const string NavBHtml = @"<!DOCTYPE html><html><body><script>
+window.__counts = { dcl: 0, winload: 0 };
+document.addEventListener('DOMContentLoaded', function(){ window.__counts.dcl++; });
+window.addEventListener('load', function(){ window.__counts.winload++; });
+</script></body></html>";
+
+    private const string CorsHtml = @"<!DOCTYPE html><html><body><script>
+window.__corsLog = []; window.__corsEvt = {};
+function ins(src, co, key){ var s = document.createElement('script'); if (co !== null) s.crossOrigin = co; s.src = src; s.addEventListener('load', function(){ window.__corsEvt[key] = 'load'; }); s.addEventListener('error', function(){ window.__corsEvt[key] = 'error'; }); document.body.appendChild(s); }
+ins('/ds150/plain.js', null, 'plain');
+ins('https://cdn.other/ds150/anon-ok.js', 'anonymous', 'anonOk');
+ins('https://cdn.other/ds150/anon-none.js', 'anonymous', 'anonNone');
+ins('https://cdn.other/ds150/cred-ok.js', 'use-credentials', 'credOk');
+ins('https://cdn.other/ds150/cred-star.js', 'use-credentials', 'credStar');
+</script></body></html>";
+
+    private const string MetaHtml = @"<!DOCTYPE html><html><body><script>
+var s = document.createElement('script'); s.type = 'module';
+s.textContent = 'window.__metaUrl = import.meta.url; window.__metaDone = (window.__metaDone || 0) + 1;';
+document.body.appendChild(s);
+var t = document.createElement('script'); t.type = 'module';
+t.textContent = 'import { relToken } from \'./rel-dep.js\'; window.__relToken = relToken; window.__metaDone = (window.__metaDone || 0) + 1;';
+document.body.appendChild(t);
+</script></body></html>";
+
+    private const string TlaHtml = @"<!DOCTYPE html><html><body><script>
+window.__tlaImm = []; window.__tlaTimer = []; window.__tlaAtLoad = {};
+function insm(src, key, arr){ var s = document.createElement('script'); s.type = 'module'; s.src = src; s.addEventListener('load', function(){ window.__tlaAtLoad[key] = arr.join(','); }); document.body.appendChild(s); }
+insm('/ds150/tla-imm.js', 'imm', window.__tlaImm);
+insm('/ds150/tla-timer.js', 'timer', window.__tlaTimer);
+</script></body></html>";
+
+    private static string SriPageHtml()
+    {
+        var wrong256 = Sri("unrelated bytes", false);
+        var wrong512 = Sri("unrelated bytes", true);
+        return "<!DOCTYPE html><html><body><script>"
+            + "window.__sriLog = []; window.__sriEvt = {};"
+            + "function ins(src, integrity, key, byProp) { var s = document.createElement('script');"
+            + " if (byProp) s.integrity = integrity; else s.setAttribute('integrity', integrity);"
+            + " s.src = src;"
+            + " s.addEventListener('load', function(){ window.__sriEvt[key] = 'load'; });"
+            + " s.addEventListener('error', function(){ window.__sriEvt[key] = 'error'; });"
+            + " document.body.appendChild(s); }"
+            + $"ins('/ds150/sri-ok.js', '{Sri(SriOkBody, false)}', 'ok', true);"
+            + $"ins('/ds150/sri-bad.js', '{wrong256}', 'bad', false);"
+            + $"ins('/ds150/sri-strong.js', '{wrong256} {Sri(SriStrongBody, true)}', 'strong', false);"
+            + $"ins('/ds150/sri-weak.js', '{wrong512} {Sri(SriWeakBody, false)}', 'weak', false);"
+            + $"ins('/ds150/sri-badprop.js', '{wrong256}', 'badprop', true);"
+            + "</script></body></html>";
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var html = uri.AbsolutePath switch
+        {
+            "/ds150/main" => MainHtml,
+            "/ds150/modpage" => ModHtml,
+            "/ds150/ordered" => OrderedHtml,
+            "/ds150/ordmod" => OrdModHtml,
+            "/ds150/ordmod2" => OrdMod2Html,
+            "/ds150/failpage" => FailHtml,
+            "/ds150/nav-a" => NavAHtml,
+            "/ds150/nav-b" => NavBHtml,
+            "/ds150/corspage" => CorsHtml,
+            "/ds150/sripage" => SriPageHtml(),
+            "/ds150/metapage" => MetaHtml,
+            "/ds150/tlapage" => TlaHtml,
+            _ => null,
+        };
+        return Task.FromResult(html is null
+            ? new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""))
+            : new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html)));
+    }
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (ClassicRequests) ClassicRequests.Add(uri.AbsolutePath);
+        FetchedPage Page(int status, string body) => new(uri, status, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(body));
+        switch (uri.AbsolutePath)
+        {
+            case "/ds150/slow.js": await Task.Delay(500, cancellationToken); return Page(200, "window.__log.push('dyn-exec'); window.__stamps.dynExec = Date.now();");
+            case "/ds150/dcl.js": await Task.Delay(100, cancellationToken); return Page(200, "window.__log.push('dcldyn-exec');");
+            case "/ds150/late.js": return Page(200, "window.__lateExec = (window.__lateExec || 0) + 1;");
+            case "/ds150/ord-a.js": await Task.Delay(500, cancellationToken); return Page(200, "window.__log.push('ord-a'); window.__stamps.orda = Date.now();");
+            case "/ds150/ord-b.js": return Page(200, "window.__log.push('ord-b'); window.__stamps.ordb = Date.now();");
+            case "/ds150/ordslow.js": await Task.Delay(600, cancellationToken); return Page(200, "window.__log.push('ordslow'); window.__stamps.ordslow = Date.now();");
+            case "/ds150/missing.js": await Task.Delay(50, cancellationToken); return Page(404, "");
+            case "/ds150/navslow.js": await Task.Delay(2000, cancellationToken); return Page(200, "window.__aExec = true;");
+            case "/ds150/navord1.js": await Task.Delay(2000, cancellationToken); return Page(200, "window.__aOrd = 1;");
+            case "/ds150/navord2.js": return Page(200, "window.__aOrd = 2;");
+            case "/ds150/plain.js": return Page(200, "window.__corsLog.push('plain');");
+            case "/ds150/fastclassic.js": return Page(200, "window.__log.push('fastclassic');");
+            case "/ds150/sri-ok.js": return Page(200, SriOkBody);
+            case "/ds150/sri-bad.js": return Page(200, SriBadBody);
+            case "/ds150/sri-strong.js": return Page(200, SriStrongBody);
+            case "/ds150/sri-weak.js": return Page(200, SriWeakBody);
+            case "/ds150/sri-badprop.js": return Page(200, SriBadPropBody);
+            default: return Page(404, "");
+        }
+    }
+
+    public override async Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (ModuleRequests) ModuleRequests.Add(uri.AbsolutePath);
+        FetchedPage Mod(string source) => new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(source));
+        switch (uri.AbsolutePath)
+        {
+            case "/ds150/mod.js": await Task.Delay(300, cancellationToken); return Mod("window.__modExec = Date.now();");
+            case "/ds150/om1.js": return Mod("window.__log.push('om1'); window.__stamps.om1 = Date.now();");
+            case "/ds150/om2.js": return Mod("window.__log.push('om2'); window.__stamps.om2 = Date.now();");
+            case "/ds150/navmod.js": await Task.Delay(2000, cancellationToken); return Mod("import './navdep.js'; window.__aMod = true;");
+            case "/ds150/navdep.js": await Task.Delay(2000, cancellationToken); return Mod("export const nd = 1;");
+            case "/ds150/rel-dep.js": return Mod("export const relToken = 'rel-ok';");
+            case "/ds150/tla-imm.js": return Mod("window.__tlaImm.push('prefix'); await Promise.resolve(); window.__tlaImm.push('continuation');");
+            case "/ds150/modslow.js": await Task.Delay(600, cancellationToken); return Mod("window.__log.push('modslow');");
+            case "/ds150/tla-timer.js": return Mod("window.__tlaTimer.push('prefix'); await new Promise(function(r) { setTimeout(r, 60); }); window.__tlaTimer.push('continuation');");
+            default: return new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""));
+        }
+    }
+
+    public override Task<FetchedPage> FetchForScriptRequestAsync(ScriptFetchRequest scriptRequest, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(scriptRequest.Uri);
+        lock (ScriptRequests) ScriptRequests.Add((scriptRequest.Uri.AbsolutePath, scriptRequest.Credentials.ToString()));
+        FetchedPage Res(string body, params KeyValuePair<string, string>[] headers) =>
+            new(scriptRequest.Uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(body)) { Headers = headers };
+        return Task.FromResult(scriptRequest.Uri.AbsolutePath switch
+        {
+            "/ds150/anon-ok.js" => Res("window.__corsLog.push('anon-ok');", new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*")),
+            "/ds150/anon-none.js" => Res("window.__corsLog.push('anon-none');"),
+            "/ds150/cred-ok.js" => Res("window.__corsLog.push('cred-ok');",
+                new KeyValuePair<string, string>("Access-Control-Allow-Origin", "https://example.com"),
+                new KeyValuePair<string, string>("Access-Control-Allow-Credentials", "true")),
+            "/ds150/cred-star.js" => Res("window.__corsLog.push('cred-star');",
+                new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*"),
+                new KeyValuePair<string, string>("Access-Control-Allow-Credentials", "true")),
+            _ => new FetchedPage(scriptRequest.Uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+    }
+}
+
 sealed class DS149Fetcher : PageFetcher
 {
     private const string Html = "<html><head></head><body>"

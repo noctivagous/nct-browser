@@ -516,28 +516,55 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     }
 
     /// <summary>A module-script fetch: module scripts load in CORS
-    /// mode. A same-origin module takes the ordinary checked
-    /// transport (the jar's cookies apply — same-origin module
-    /// fetches are credentialed); a cross-origin module takes the
-    /// script transport (Origin header, no credentials) and its
-    /// response must carry a CORS grant for the page origin before
-    /// the source is used. Both paths run the per-hop policy check
-    /// composed with the private-network address gate.</summary>
-    private async Task<FetchedPage> FetchModuleAsync(PageContext context, Uri target, CancellationToken cancellationToken)
+    /// mode, through the shared CORS configuration path
+    /// (FetchCorsModeScriptAsync) with the same-origin credentials
+    /// rule and the uncredentialed grant test -- a cross-origin
+    /// module's response must carry a CORS grant for the page
+    /// origin before its source is used.</summary>
+    private Task<FetchedPage> FetchModuleAsync(PageContext context, Uri target, CancellationToken cancellationToken) =>
+        FetchCorsModeScriptAsync(context, target, ScriptCredentials.SameOrigin, credentialedGrant: false, cancellationToken);
+
+    /// <summary>The one CORS-mode script configuration path (DS4):
+    /// every CORS-mode script fetch -- module scripts and classic
+    /// scripts carrying a crossorigin mode alike -- resolves its
+    /// request configuration here, so there is no second,
+    /// classic-only request path. The request rides the script
+    /// transport: the Origin header on cross-origin hops, the
+    /// caller's credentials rule (omit: never credentialed;
+    /// same-origin: credentialed on same-origin hops only;
+    /// include: credentialed on every hop, SameSite-filtered
+    /// against the page initiator), the per-hop policy check and
+    /// the private-network address gate. A cross-origin final
+    /// response must then carry a CORS grant for the page origin
+    /// (an exact-origin grant, plus Access-Control-Allow-
+    /// Credentials when the request was credentialed) before its
+    /// source is used; a missing or invalid grant throws, which
+    /// every caller surfaces as a resource failure. The
+    /// same-origin credentials rule takes the transport's legacy
+    /// entry point, which is that rule's specialization (a plain
+    /// GET, same-origin credentials) -- stub transports built on
+    /// the legacy entry keep serving it.</summary>
+    private async Task<FetchedPage> FetchCorsModeScriptAsync(PageContext context, Uri target, ScriptCredentials credentials, bool credentialedGrant, CancellationToken cancellationToken)
     {
         if (PageOrigin.Of(context.Uri) is null)
-            throw new InvalidOperationException("Module fetch is unavailable: the page has no establishable origin.");
+            throw new InvalidOperationException("CORS-mode script fetch is unavailable: the page has no establishable origin.");
         var serializedOrigin = PageOrigin.Serialize(context.Uri)!;
         FetchedPage fetched;
         using (Nct.Browser.Core.PageFetcher.BeginAddressGate(AddressGateFor(context.Uri)))
         {
-            fetched = await fetcher.FetchForScriptAsync(target,
-                hop => !PageOrigin.SameOrigin(context.Uri, hop),
-                serializedOrigin,
-                uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
+            fetched = credentials == ScriptCredentials.SameOrigin
+                ? await fetcher.FetchForScriptAsync(target,
+                    hop => !PageOrigin.SameOrigin(context.Uri, hop),
+                    serializedOrigin,
+                    uri => PageNetworkPolicy.Check(context, uri), cancellationToken)
+                : await fetcher.FetchForScriptRequestAsync(
+                    new ScriptFetchRequest(target, "GET", [], null, null, credentials, context.Uri),
+                    hop => !PageOrigin.SameOrigin(context.Uri, hop),
+                    serializedOrigin,
+                    uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
         }
-        if (!PageOrigin.SameOrigin(context.Uri, fetched.FinalUri) && !CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentials: false))
-            throw new InvalidOperationException("CORS: the cross-origin module response carries no Access-Control-Allow-Origin grant for this origin; the source is not used.");
+        if (!PageOrigin.SameOrigin(context.Uri, fetched.FinalUri) && !CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentialedGrant))
+            throw new InvalidOperationException("CORS: the cross-origin script response carries no Access-Control-Allow-Origin grant for this origin; the source is not used.");
         return fetched;
     }
 
@@ -3045,6 +3072,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             engine.SetDocumentReadyState("interactive");
             engine.DispatchEvent(document.DocumentNode, "DOMContentLoaded");
             engine.DispatchWindowEvent("DOMContentLoaded");
+            // DS4: the load-delay consultation, at this single
+            // firing point only. A dynamic script inserted before
+            // this moment -- during initial execution, or by a
+            // DOMContentLoaded handler just now -- holds an
+            // obligation with the coordinator until its terminal
+            // disposition, and the window load event waits for
+            // those obligations as it waited for the pass's own
+            // scripts. An insertion after this point cannot
+            // contribute: the lifecycle events never re-fire.
+            // The five boundaries stay distinct -- this wait is
+            // the pending-script obligation only; it is not the
+            // document's readiness (the readyState transitions
+            // bracket it), not any application bootstrap gate,
+            // and not a settle or layout condition.
+            await WaitForDynamicScriptObligationsAsync(context, engine, cancellationToken);
+            if (!ReferenceEquals(current, context) || context.IsDisposed)
+            {
+                diagnostics.Add("the page was replaced while dynamic scripts were pending; its load event is discarded with it");
+                return diagnostics;
+            }
             engine.SetDocumentReadyState("complete");
             engine.DispatchWindowEvent("load");
         }
@@ -3055,6 +3102,35 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (ReferenceEquals(current, context)) CompleteHistoryRestore(context);
         ScriptDiagnostics = diagnostics;
         return diagnostics;
+    }
+
+    /// <summary>DS4's load-delay wait: holds the navigation pass
+    /// at its lifecycle firing point while the coordinator's
+    /// dynamic-script obligations are outstanding. The wait
+    /// pumps the page's task queue on this thread -- the pass
+    /// runs under navigation control (the settled owner does not
+    /// exist yet; the module settle loop in this same pass is
+    /// the precedent), so fetch completions and their terminal
+    /// deliveries process while the pass waits, and the queue's
+    /// other due work (timers above all) turns over as it does
+    /// in a browser whose load event is delayed. The wait ends
+    /// when the obligations drain, or when the navigation is
+    /// superseded or cancelled (the caller then discards the
+    /// firing with the page); a completion the context's
+    /// disposal dropped belongs to a bindings instance that
+    /// died with its context, so it can never hold a
+    /// replacement page's lifecycle.</summary>
+    private async Task WaitForDynamicScriptObligationsAsync(PageContext context, JavaScriptCoreEngine engine, CancellationToken cancellationToken)
+    {
+        var waited = false;
+        while (engine.PendingDynamicScriptObligations > 0)
+        {
+            if (cancellationToken.IsCancellationRequested || context.IsDisposed || !ReferenceEquals(current, context)) return;
+            if (engine.RunTasks(64) == 0)
+                await Task.Delay(10, cancellationToken);
+            waited = true;
+        }
+        if (waited) BrowserDebugLog.Log("script", $"the load event waited for dynamic script obligations (gen={context.Generation})");
     }
 
     /// <summary>Pumps the current page's script task queue (due timers and
@@ -3753,21 +3829,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
         }
 
-        /// <summary>A dynamic classic script fetch (DS2): the
-        /// checked transport alone - the per-hop policy check and
-        /// the private-network address gate with subresource
-        /// cookies, composed by FetchCheckedForContextAsync - and
-        /// no CORS evaluation: classic scripts are not CORS-gated,
-        /// so the final status, URL and bytes are delivered as
-        /// they arrived, and the bindings decide resource success
-        /// from the status. The completion rides the engine's
-        /// task queue through the view's queue helper, never
-        /// inline and never on the transport's continuation
-        /// thread.</summary>
-        public void FetchClassicScript(string url, Action<PageScriptFetchResult?, PageFetchFailure?> completion)
+        /// <summary>A dynamic classic script fetch (DS2,
+        /// configuration DS4): the request configuration the
+        /// coordinator resolved is honored through the one
+        /// configuration path. With no CORS mode it is the
+        /// checked transport alone - the per-hop policy check
+        /// and the private-network address gate with subresource
+        /// cookies, composed by FetchCheckedForContextAsync -
+        /// and no CORS evaluation, so the final status, URL and
+        /// bytes are delivered as they arrived and the bindings
+        /// decide resource success from the status. With a CORS
+        /// mode it resolves through FetchCorsModeScriptAsync,
+        /// the configuration path the module transport uses:
+        /// anonymous takes the omit credentials rule with the
+        /// uncredentialed grant test, use-credentials takes the
+        /// include rule with the credentialed grant test, and a
+        /// grant failure arrives here as an exception and is
+        /// delivered as a resource failure. The completion
+        /// rides the engine's task queue through the view's
+        /// queue helper, never inline and never on the
+        /// transport's continuation thread.</summary>
+        public void FetchClassicScript(PageClassicScriptRequest request, Action<PageScriptFetchResult?, PageFetchFailure?> completion)
         {
             if (context.Token.IsCancellationRequested) return;
-            if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, url, out var target))
+            if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, request.Url, out var target))
             {
                 view.QueueScriptFetchCompletion(context, completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
                 return;
@@ -3777,7 +3862,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 try
                 {
-                    var fetched = await view.FetchCheckedForContextAsync(context, target, context.Token);
+                    var fetched = request.CorsMode == PageScriptCorsMode.None
+                        ? await view.FetchCheckedForContextAsync(context, target, context.Token)
+                        : await view.FetchCorsModeScriptAsync(context, target,
+                            request.CorsMode == PageScriptCorsMode.UseCredentials ? ScriptCredentials.Include : ScriptCredentials.Omit,
+                            credentialedGrant: request.CorsMode == PageScriptCorsMode.UseCredentials,
+                            context.Token);
                     view.QueueScriptFetchCompletion(context, completion,
                         new PageScriptFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.Bytes, fetched.CharacterSet), null);
                 }

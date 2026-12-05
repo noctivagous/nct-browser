@@ -34,7 +34,41 @@ public readonly record struct ModuleRegistryKey(string Url, string Type = "");
 /// The registry is an index and a fetch-sharing ledger over the
 /// native loader's source store -- it is NOT a module system:
 /// linking, cycles, live bindings and evaluation identity remain
-/// the native loader's alone.</summary>
+/// the native loader's alone.
+///
+/// THE REGISTRY SEAM (DS4, recorded explicitly because the next
+/// programme stage builds on it -- these rules must not drift
+/// implicitly):
+/// 1. BULK REPLACEMENT DEMOTES. SetModuleSources /
+///    SetModuleAliases REPLACE the source and alias tables
+///    wholesale (they are the navigation pass's tool, invoked
+///    with the pass's full set). Any registry entry whose source
+///    a replacement removes DEMOTES to NotRequested: availability
+///    is derived from the sources actually present
+///    (GetModuleState checks the tables first), so a stored
+///    Available can never outlive its source. A later walk
+///    refetches a demoted module; it never reads a stale
+///    Available.
+/// 2. ADDITIVE REGISTRATION NEVER DISCARDS. The incremental
+///    path -- RegisterModuleSource and CompleteModuleFetch --
+///    is first-registration-wins and never removes or
+///    overwrites a registered source, so no incremental
+///    registration can lose module state another path is using.
+/// 3. IDENTITY IS DEFINED ONCE. A module's registry identity is
+///    ModuleRegistryKey (canonical URL + type), defined here;
+///    its source-table identity is the same canonical URL
+///    string (ordinal) in the engine's source tables. There is
+///    no second keying anywhere: aliases canonicalize a
+///    requested URL to the one identity before any table is
+///    consulted.
+/// 4. ENTRY POINTS SHARE THE IDENTITY. Whichever entry point
+///    reaches the native host callback -- the pass's bulk
+///    registration, a dynamic graph walk, or a runtime import
+///    served on demand -- the source it finds (or registers) is
+///    keyed by the same canonical URL in the same tables, so a
+///    module's identity is preserved across entry points: an
+///    element's module and a later import() of it are one
+///    module, with one evaluation.</summary>
 public interface IModuleScriptHost
 {
     /// <summary>Whether the native module system is available in

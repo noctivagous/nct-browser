@@ -17,14 +17,36 @@ public sealed record PageFetchResult(int Status, string FinalUrl, string? Conten
 public sealed record PageFetchFailure(string Message);
 
 /// <summary>The outcome of a dynamic classic script fetch (DS2):
-/// the checked transport's final status and URL and the response
-/// bytes with their declared charset, unfiltered - a classic
-/// script is not CORS-gated, so no header set is exposed or
-/// evaluated and no origin grant is required for the source to
-/// execute. The bindings decode the bytes through the shared
-/// text-decoding boundary, exactly as the navigation pass does
-/// for its own script fetches.</summary>
+/// the transport's final status and URL and the response bytes
+/// with their declared charset, unfiltered - no header set is
+/// exposed to the page. When the request carried a CORS mode
+/// (DS4), the host has already evaluated the grant: a result
+/// here is a response the page may use, and a grant failure
+/// arrives as a PageFetchFailure instead. The bindings decode
+/// the bytes through the shared text-decoding boundary, exactly
+/// as the navigation pass does for its own script fetches.</summary>
 public sealed record PageScriptFetchResult(int Status, string FinalUrl, byte[] Bytes, string? CharacterSet);
+
+/// <summary>The CORS mode a dynamic classic script's fetch
+/// resolves through (DS4): the element's crossorigin state,
+/// snapshotted at preparation. None is no CORS mode at all --
+/// the ordinary checked fetch, whose response executes
+/// whatever the transport delivers. Anonymous is a CORS-mode
+/// request without credentials (an Origin header, no cookies);
+/// UseCredentials is a CORS-mode request with credentials. In
+/// both CORS modes a cross-origin response must carry a CORS
+/// grant for the page origin before its source may execute --
+/// a missing or invalid grant is a resource failure.</summary>
+public enum PageScriptCorsMode { None, Anonymous, UseCredentials }
+
+/// <summary>One dynamic classic script request as the
+/// coordinator resolved it (DS4): the URL (unresolved -- the
+/// host resolves it against the page, as for Fetch) and the
+/// request configuration the fetch must use. This is the one
+/// configuration object for classic script fetches: the host
+/// resolves it through the same configuration path the module
+/// transport uses, never a parallel classic-only path.</summary>
+public sealed record PageClassicScriptRequest(string Url, PageScriptCorsMode CorsMode);
 
 /// <summary>The outcome of a dynamic module script fetch (DS3):
 /// the module transport's final status and URL, the response
@@ -63,20 +85,25 @@ public interface IPageNetworkBridge
 {
     void Fetch(PageFetchRequest request, Action<PageFetchResult?, PageFetchFailure?> completion);
 
-    /// <summary>Starts a dynamic classic script fetch (DS2): a
-    /// GET through the host's checked transport (the per-hop
-    /// policy check and the private-network address gate, with
-    /// subresource cookies), with NO CORS evaluation - a classic
-    /// script executes whatever the checked transport delivers,
-    /// and the response's status alone decides resource success.
-    /// The URL is unresolved; the host resolves it against the
-    /// page, as for Fetch. The completion is invoked on the
-    /// engine's task queue, never inline and never on a transport
-    /// continuation thread; a page torn down before completion
-    /// simply never completes. The default fails closed: a host
-    /// that cannot serve classic scripts reports a resource
-    /// failure for every request.</summary>
-    void FetchClassicScript(string url, Action<PageScriptFetchResult?, PageFetchFailure?> completion)
+    /// <summary>Starts a dynamic classic script fetch (DS2,
+    /// configuration DS4): a GET whose request configuration the
+    /// host resolves through the same configuration path the
+    /// module transport uses. With no CORS mode it is the
+    /// checked transport alone (the per-hop policy check and
+    /// the private-network address gate, with subresource
+    /// cookies) and NO CORS evaluation - the response's status
+    /// alone decides resource success. With a CORS mode it is
+    /// the script transport in CORS mode (Origin header, the
+    /// mode's credentials rule, the same per-hop policy and
+    /// address gate), and a cross-origin response without a
+    /// CORS grant for the page origin is a resource failure
+    /// before its source is used. The completion is invoked on
+    /// the engine's task queue, never inline and never on a
+    /// transport continuation thread; a page torn down before
+    /// completion simply never completes. The default fails
+    /// closed: a host that cannot serve classic scripts reports
+    /// a resource failure for every request.</summary>
+    void FetchClassicScript(PageClassicScriptRequest request, Action<PageScriptFetchResult?, PageFetchFailure?> completion)
         => completion(null, new PageFetchFailure("This host does not serve classic script fetches."));
 
     /// <summary>Starts a dynamic module script fetch (DS3): a
