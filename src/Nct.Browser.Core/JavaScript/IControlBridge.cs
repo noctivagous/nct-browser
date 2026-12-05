@@ -59,6 +59,10 @@ public interface IControlBridge
     string? FocusedControlId { get; }
     void FocusControl(string nodeId);
 
+    /// <summary>Clears the host focus when the named node holds it
+    /// (element.blur()); a no-op when another node holds it.</summary>
+    void BlurControl(string nodeId);
+
     /// <summary>The page-level text selection (never a control's
     /// internal selection), or null when there is none.</summary>
     PageSelectionInfo? GetPageSelection();

@@ -3883,6 +3883,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
         }
 
+        public void BlurControl(string nodeId)
+        {
+            // A3.3: element.blur() -- clears whichever focus slot
+            // names this node; the other slot is untouched, and a
+            // node that does not hold the focus changes nothing.
+            if (context.FocusedControlId == nodeId) context.FocusedControlId = null;
+            if (context.FocusedElementId == nodeId) context.FocusedElementId = null;
+        }
+
         public PageSelectionInfo? GetPageSelection()
         {
             if (context.PageSelection is not { } selection || context.Document is not { } document || context.Layout is not { } layout) return null;

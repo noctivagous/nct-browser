@@ -1083,6 +1083,21 @@ internal sealed class DomBindings : IDisposable
     private IntPtr elementPrototype;
     private IntPtr htmlElementPrototype;
     private IntPtr documentPrototype;
+    // A3.3 descriptor migration: the DocumentFragment and
+    // HTMLTemplateElement interface prototypes, captured at
+    // InstallInterfaces (both were previously created and
+    // discarded) so migrated members can be defined on them, and
+    // the ShadowRoot interface prototype, captured at
+    // InstallCustomElements for the shadow wrapper chain splice.
+    private IntPtr documentFragmentPrototype;
+    private IntPtr templateElementPrototype;
+    private IntPtr shadowRootInterfacePrototype;
+    private IntPtr accessorDefineHelper;
+    // Rooting for the A3.3 registry adapters: every adapter
+    // delegate handed to JSObjectMakeFunctionWithCallback is held
+    // here for the bindings' lifetime (the same discipline as
+    // staticGetWrappers for the class-table getters).
+    private readonly List<CallAsFunctionCallback> registeredAdapters = [];
     // Agenda A realm infrastructure (A1): the EventTarget class,
     // its JSC-generated prototype object (the ONE authoritative
     // EventTarget.prototype for this realm, shared by the adopted
@@ -4591,6 +4606,34 @@ internal sealed class DomBindings : IDisposable
     }
 
     private readonly List<GetPropertyCallback> staticGetWrappers = new();
+    private readonly List<SetPropertyCallback> staticSetWrappers = new();
+
+    /// <summary>Wraps a static-value setter with the same
+    /// custom-element prototype guard as WrapStaticGet (A3.3,
+    /// completing the pair section 138's fix left half done: it
+    /// wrapped getters only, and a custom SETTER under a table
+    /// name -- a class-chain `set id` against the table's id
+    /// setter -- was silently pre-empted by the table, verified
+    /// by section 140's fixture before this fix). When the
+    /// receiver is a customized element whose prototype chain
+    /// defines the name, the setter declines (a false return
+    /// makes JavaScriptCore continue the [[Set]] into the chain),
+    /// and the chain's own accessor answers with the wrapper as
+    /// receiver. Non-customized receivers never decline.</summary>
+    private SetPropertyCallback WrapStaticSet(string name, SetPropertyCallback raw)
+    {
+        SetPropertyCallback wrapped = (ctx, obj, propertyName, value, out exception) =>
+        {
+            if (DeclinesToCustomPrototype(ctx, obj, name))
+            {
+                exception = IntPtr.Zero;
+                return false;
+            }
+            return raw(ctx, obj, propertyName, value, out exception);
+        };
+        staticSetWrappers.Add(wrapped);
+        return wrapped;
+    }
 
     /// <summary>Wraps a static-value getter with the custom-element
     /// prototype guard. A wrapper's class table is consulted as the
@@ -4663,7 +4706,7 @@ internal sealed class DomBindings : IDisposable
             {
                 name = AllocUtf8(entries[i].Name),
                 getProperty = entries[i].Get is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(WrapStaticGet(entries[i].Name, entries[i].Get!)),
-                setProperty = entries[i].Set is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(entries[i].Set),
+                setProperty = entries[i].Set is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(WrapStaticSet(entries[i].Name, entries[i].Set!)),
                 attributes = entries[i].Attributes
             };
             Marshal.StructureToPtr(entry, array + i * size, false);
@@ -4816,21 +4859,17 @@ internal sealed class DomBindings : IDisposable
         ("contentWindow", getIframeRealm, null, 2),
         ("id", getId, setId, 0),
         ("src", getSrc, setSrc, 0),
-        ("textContent", getTextContent, setTextContent, 0),
-        ("innerHTML", getInnerHTML, setInnerHTML, 0),
-        ("parentElement", getParentElement, null, 2),
-        ("children", getChildren, null, 2),
+        // A3.3: textContent, innerHTML, parentElement, children,
+        // firstChild, lastChild, childNodes, parentNode,
+        // nextSibling and previousSibling left this table -- they
+        // are registered as real descriptors on the Node and
+        // Element interface prototypes (InstallMigratedMembers),
+        // and a name left in the table would shadow the chain.
         ("nodeType", getNodeType, null, 2),
         ("nodeName", getNodeName, null, 2),
         ("nodeValue", getNodeValue, setNodeValue, 0),
         ("data", getData, setData, 0),
         ("length", getDataLength, null, 2),
-        ("firstChild", getFirstChild, null, 2),
-        ("lastChild", getLastChild, null, 2),
-        ("childNodes", getChildNodes, null, 2),
-        ("parentNode", getParentNode, null, 2),
-        ("nextSibling", getNextSibling, null, 2),
-        ("previousSibling", getPreviousSibling, null, 2),
         ("dataset", getDataset, null, 2),
         ("control", getLabelControl, null, 2),
         ("labels", getLabels, null, 2),
@@ -4868,7 +4907,11 @@ internal sealed class DomBindings : IDisposable
         ("assignedNodes", callSlotAssignedNodes, 0),
         ("assignedElements", callSlotAssignedElements, 0),
         ("toDataURL", callCanvasToDataUrl, 0),
-        ("getAttribute", callGetAttribute, 0),
+        // A3.3: getAttribute, setAttribute, hasAttribute,
+        // removeAttribute, appendChild, cloneNode, insertBefore,
+        // removeChild, querySelector, querySelectorAll, prepend,
+        // append and focus left this table -- registered on the
+        // Node and Element interface prototypes instead.
         ("getAttributeNS", callGetAttributeNS, 0),
         ("setAttributeNS", callSetAttributeNS, 0),
         ("hasAttributeNS", callHasAttributeNS, 0),
@@ -4878,16 +4921,7 @@ internal sealed class DomBindings : IDisposable
         ("setAttributeNode", callSetAttributeNode, 0),
         ("setAttributeNodeNS", callSetAttributeNodeNS, 0),
         ("getBBox", callGetBBox, 0),
-        ("setAttribute", callSetAttribute, 0),
-        ("removeAttribute", callRemoveAttribute, 0),
-        ("hasAttribute", callHasAttribute, 0),
-        ("appendChild", callAppendChild, 0),
         ("remove", callRemove, 0),
-        ("cloneNode", callCloneNode, 0),
-        ("insertBefore", callInsertBefore, 0),
-        ("removeChild", callRemoveChild, 0),
-        ("querySelector", callQuerySelector, 0),
-        ("querySelectorAll", callQuerySelectorAll, 0),
         ("getElementsByTagName", callGetElementsByTagName, 0),
         ("getElementsByClassName", callGetElementsByClassName, 0),
         ("getBoundingClientRect", callGetBoundingClientRect, 0),
@@ -4901,9 +4935,6 @@ internal sealed class DomBindings : IDisposable
         ("replaceData", callReplaceData, 0),
         ("splitText", callSplitText, 0),
         ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
-        ("prepend", callPrepend, 0),
-        ("append", callAppend, 0),
-        ("focus", callFocus, 0),
         ("click", callClickElement, 0),
         ("checkValidity", callCheckValidity, 0),
         ("reportValidity", callReportValidity, 0),
@@ -5896,6 +5927,19 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    /// <summary>HTMLElement.blur (A3.3, new): the counterpart of
+    /// focus -- when the receiver holds the host focus (a control
+    /// or a summary element), the bridge clears it, and
+    /// document.activeElement falls back to the body.</summary>
+    private static IntPtr CallBlur(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is not null && target.Bindings.controls?.FocusedControlId == target.Node.Id)
+            target.Bindings.controls?.BlurControl(target.Node.Id);
+        return JSValueMakeUndefined(ctx);
+    }
+
     private static IntPtr CallClickElement(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -6240,6 +6284,35 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeBoolean(ctx, target.Node.GetAttribute(ToManagedString(ctx, ReadArg(arguments, 0))) is not null);
     }
 
+    /// <summary>Element.toggleAttribute (A3.3, new): removes the
+    /// attribute and returns false when present (unless force is
+    /// true), sets it to the empty string and returns true when
+    /// absent (unless force is false). Attribute-change
+    /// notification follows setAttribute/removeAttribute's
+    /// discipline.</summary>
+    private static IntPtr CallToggleAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeBoolean(ctx, false);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        bool? force = count >= 2 && !JSValueIsUndefined(ctx, ReadArg(arguments, 1)) ? JSValueToBoolean(ctx, ReadArg(arguments, 1)) : null;
+        var oldValue = target.Node.GetAttribute(name);
+        var present = oldValue is not null;
+        if (present && force != true)
+        {
+            var removed = false;
+            Guard(ctx, ref exception, () => removed = target.Bindings.document.RemoveAttribute(target.Node, name));
+            if (exception == IntPtr.Zero && removed) { target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null); present = false; }
+        }
+        else if (!present && force != false)
+        {
+            Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, name, ""));
+            if (exception == IntPtr.Zero) { target.Bindings.FireAttributeChanged(target.Node, name, null, ""); present = true; }
+        }
+        return JSValueMakeBoolean(ctx, present);
+    }
+
     /// <summary>Inserts a node into a parent at an optional index,
     /// splicing a document fragment's children in its place (the
     /// fragment is left empty), as the DOM insertion algorithm
@@ -6321,6 +6394,73 @@ internal sealed class DomBindings : IDisposable
             target.Bindings.document.Remove(target.Node, child.Node);
         });
         return childObject;
+    }
+
+    /// <summary>Node.replaceChild (A3.3: the one Node mutation
+    /// operation with no prior implementation). Replaces oldChild
+    /// with newChild and returns oldChild; the insertion goes
+    /// through InsertChild, so fragment splicing, template-content
+    /// redirection and adoption behave as appendChild's do. The
+    /// insertion reference is oldChild's next sibling, adjusted
+    /// when that sibling is newChild itself; newChild === oldChild
+    /// is a no-op returning oldChild.</summary>
+    private static IntPtr CallReplaceChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeNull(ctx);
+        var newObject = ReadArg(arguments, 0);
+        var oldObject = ReadArg(arguments, 1);
+        // A null/undefined argument is not a node (TargetOf on the
+        // null immediate faults inside JSObjectGetPrivate -- the
+        // hazard CallContains' note records).
+        if (JSValueIsNull(ctx, newObject) || JSValueIsUndefined(ctx, newObject) || JSValueIsNull(ctx, oldObject) || JSValueIsUndefined(ctx, oldObject)) return JSValueMakeNull(ctx);
+        var newChild = TargetOf(newObject);
+        var oldChild = TargetOf(oldObject);
+        if (newChild is null || oldChild is null) return JSValueMakeNull(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            var parent = target.Node;
+            if (oldChild.Node.Parent?.Id != parent.Id) throw new InvalidOperationException("replaceChild: the node to be replaced is not a child of this node.");
+            if (newChild.Node.Id == oldChild.Node.Id) return;
+            var siblings = parent.Children;
+            int oldAt = IndexOfChild(parent, oldChild.Node);
+            BrowserDocument.Node? reference = oldAt + 1 < siblings.Count ? siblings[oldAt + 1] : null;
+            if (reference is not null && reference.Id == newChild.Node.Id)
+                reference = oldAt + 2 < siblings.Count ? siblings[oldAt + 2] : null;
+            document.Remove(parent, oldChild.Node);
+            int? index = reference is null ? null : IndexOfChild(parent, reference);
+            InsertChild(document, parent, newChild.Node, index, target.Bindings);
+        });
+        return oldObject;
+    }
+
+    /// <summary>Node.contains (A3.3, new): an inclusive ancestor
+    /// walk over the light tree; contains(null) is false. Shadow
+    /// content is not contained by its host under this walk (the
+    /// composed-tree relation is isConnected's business).</summary>
+    private static IntPtr CallContains(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeBoolean(ctx, false);
+        // contains(null) is spec'd input (false), and the null
+        // immediate must never reach TargetOf: JSObjectGetPrivate
+        // dereferences the value cell, and the null/undefined
+        // immediates have none -- a hard native fault, measured
+        // (section 139's first run died here, 0xC0000005 in
+        // JSObjectGetPrivate via TargetOf). The same latent hazard
+        // sits under every pre-existing implementation that
+        // TargetOf's a possibly-null argument; contains is the
+        // first to meet it because null is a named input here.
+        var arg = ReadArg(arguments, 0);
+        if (JSValueIsNull(ctx, arg) || JSValueIsUndefined(ctx, arg)) return JSValueMakeBoolean(ctx, false);
+        var other = TargetOf(arg);
+        if (other is null) return JSValueMakeBoolean(ctx, false);
+        for (var current = other.Node; current is not null; current = current.Parent)
+            if (current.Id == target.Node.Id) return JSValueMakeBoolean(ctx, true);
+        return JSValueMakeBoolean(ctx, false);
     }
 
     private static IntPtr CallCreateDocumentFragment(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -7089,6 +7229,31 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    /// <summary>ParentNode.replaceChildren (A3.3, new): removes
+    /// every child, then inserts the converted arguments (nodes,
+    /// or strings as text nodes) in order -- CallAppend's
+    /// conversion over an emptied parent.</summary>
+    private static IntPtr CallReplaceChildren(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            var parent = target.Node;
+            if (document.TemplateContentOf(parent) is { } content) parent = content;
+            foreach (var child in parent.Children.ToArray()) document.Remove(parent, child);
+            for (int i = 0; i < (int)count; i++)
+            {
+                var arg = ReadArg(arguments, i);
+                var child = TargetOf(arg)?.Node ?? document.CreateText(ToManagedString(ctx, arg));
+                InsertChild(document, target.Node, child, null, target.Bindings);
+            }
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
     // ---- document surface -----------------------------------------------------
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DocumentValues() =>
@@ -7101,7 +7266,8 @@ internal sealed class DomBindings : IDisposable
         ("documentElement", getDocumentElement, null, 2),
         ("body", getBody, null, 2),
         ("head", getHead, null, 2),
-        ("activeElement", getActiveElement, null, 2),
+        // A3.3: activeElement left this table -- registered on
+        // Document.prototype (InstallMigratedMembers).
         ("scripts", getDocumentScripts, null, 2),
         ("readyState", getDocumentReadyState, null, 2),
         ("visibilityState", getDocumentVisibilityState, null, 2),
@@ -7112,20 +7278,21 @@ internal sealed class DomBindings : IDisposable
 
     private (string, CallAsFunctionCallback, uint)[] DocumentFunctions() =>
     [
-        ("getElementById", callGetElementById, 0),
+        // A3.3: getElementById, querySelector, querySelectorAll
+        // and importNode left this table -- registered on
+        // Document.prototype (InstallMigratedMembers). Creation
+        // stays table-served in this tranche (the inventory's
+        // Document saves name no creation member).
         ("createElement", callCreateElement, 0),
         ("createDocumentFragment", callCreateDocumentFragment, 0),
         ("createElementNS", callCreateElementNS, 0),
         ("createAttribute", callCreateAttribute, 0),
         ("createAttributeNS", callCreateAttributeNS, 0),
         ("createTextNode", callCreateTextNode, 0),
-        ("querySelector", callQuerySelector, 0),
-        ("querySelectorAll", callQuerySelectorAll, 0),
         ("getElementsByTagName", callGetElementsByTagName, 0),
         ("getElementsByClassName", callGetElementsByClassName, 0),
         ("getSelection", callDocumentGetSelection, 0),
         ("getAnimations", callDocumentGetAnimations, 0),
-        ("importNode", callImportNode, 0),
         ("adoptNode", callAdoptNode, 0),
         ("hasFocus", callDocumentHasFocus, 0)
     ];
@@ -7519,6 +7686,90 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
         var elements = target.Node.Children.Where(c => c.Kind == BrowserNodeKind.Element).Select(c => target.Bindings.WrapNode(c)).ToArray();
         return target.Bindings.MakeArray(elements);
+    }
+
+    // ---- Element traversal + className (A3.3, new) -------------------------
+    // The ParentNode/Element traversal accessors the descriptor
+    // inventory requires. children above is the snapshot shape;
+    // these follow it (fresh reads of the facade child list,
+    // element-kind filtered).
+
+    private static IntPtr GetFirstElementChild(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var first = target?.Node.Children.FirstOrDefault(c => c.Kind == BrowserNodeKind.Element);
+        return first is null || target is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(first);
+    }
+
+    private static IntPtr GetLastElementChild(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var last = target?.Node.Children.LastOrDefault(c => c.Kind == BrowserNodeKind.Element);
+        return last is null || target is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(last);
+    }
+
+    private static IntPtr GetChildElementCount(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return JSValueMakeNumber(ctx, target?.Node.Children.Count(c => c.Kind == BrowserNodeKind.Element) ?? 0);
+    }
+
+    private static IntPtr ElementSiblingOf(IntPtr ctx, IntPtr obj, int delta)
+    {
+        var target = TargetOf(obj);
+        if (target?.Node.Parent is not { } parent) return JSValueMakeNull(ctx);
+        var siblings = parent.Children;
+        int at = IndexOfChild(parent, target.Node);
+        if (at < 0) return JSValueMakeNull(ctx);
+        for (int i = at + delta; i >= 0 && i < siblings.Count; i += delta)
+            if (siblings[i].Kind == BrowserNodeKind.Element) return target.Bindings.WrapNode(siblings[i]);
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetPreviousElementSibling(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return ElementSiblingOf(ctx, obj, -1);
+    }
+
+    private static IntPtr GetNextElementSibling(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return ElementSiblingOf(ctx, obj, 1);
+    }
+
+    /// <summary>Element.className (A3.3, new): the class attribute
+    /// as a string, empty when absent.</summary>
+    private static IntPtr GetClassName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Node.GetAttribute("class") ?? "");
+    }
+
+    private static bool SetClassName(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "class", ToManagedString(ctx, value)));
+    }
+
+    /// <summary>Node.isConnected (A3.3, new; beyond the 71-save
+    /// inventory -- the polyfill extracts this getter when present,
+    /// inventory Table 2). The composed-tree relation: the light
+    /// tree reaches the document, or the shadow tree's host does --
+    /// IsEffectivelyConnected, the same predicate custom-element
+    /// lifecycle uses. The facade's own IsConnected walks parents
+    /// only and would read false for shadow content.</summary>
+    private IntPtr GetIsConnected(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return JSValueMakeBoolean(ctx, target is not null && IsEffectivelyConnected(target.Node));
     }
 
     // ---- core Node surface: nodeType, child/sibling navigation, dataset ---
@@ -8892,6 +9143,176 @@ internal sealed class DomBindings : IDisposable
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
+    // ---- A3.3 general descriptor registry --------------------------------
+    // DefineRegisteredMembers above is the dedicated EventTarget
+    // instance of the descriptor pattern (Agenda A, A2). A3.3
+    // generalizes it to the Node / Element / Document groups: the
+    // same descriptor discipline (real own descriptors on the
+    // authoritative interface prototypes, Web IDL attributes,
+    // receiver brand from private data -- never from the prototype
+    // chain), with the existing managed implementations preserved
+    // behind brand-validating adapters. The two definition paths
+    // (EventTarget's name switch, this general registry) are one
+    // discipline; new groups register here.
+
+    /// <summary>Receiver brands for migrated members. The brand is
+    /// the wrapper's private data (a genuine bindings Target),
+    /// independent of the receiver's prototype chain, so a forged
+    /// Object.create(Node.prototype) resolves to null and the
+    /// operation throws Illegal invocation -- the A2 rule. Node is
+    /// any node wrapper; Document adds the document-node kind (the
+    /// Document prototype is reachable from the one document
+    /// wrapper's chain and by forged .call from any wrapper);
+    /// Fragment adds fragment-ness (a tracked fragment id or a
+    /// shadow root), for the same reason.</summary>
+    private enum ReceiverBrand { Node, Document, Fragment }
+
+    private static Target? BrandTarget(ReceiverBrand brand, IntPtr receiver)
+    {
+        var target = SafeTargetOf(receiver);
+        if (target is null) return null;
+        return brand switch
+        {
+            ReceiverBrand.Node => target,
+            ReceiverBrand.Document => target.Node.Kind == BrowserNodeKind.Document ? target : null,
+            ReceiverBrand.Fragment => target.Bindings.fragmentIds.Contains(target.Node.Id) || target.Bindings.document.HostOf(target.Node) is not null ? target : null,
+            _ => null,
+        };
+    }
+
+    private IntPtr InvokeRegisteredGetter(IntPtr ctx, IntPtr receiver, string name, GetPropertyCallback impl, ReceiverBrand brand, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BrandTarget(brand, receiver) is null)
+        {
+            exception = MakeNamedError("TypeError", "Illegal invocation");
+            return JSValueMakeUndefined(ctx);
+        }
+        var nameRef = JSStringCreateWithUTF8CString(name);
+        try { return impl(ctx, receiver, nameRef, out exception); }
+        catch (Exception ex) { exception = MakeString(ctx, ex.Message); return JSValueMakeUndefined(ctx); }
+        finally { JSStringRelease(nameRef); }
+    }
+
+    private bool InvokeRegisteredSetter(IntPtr ctx, IntPtr receiver, string name, SetPropertyCallback impl, ReceiverBrand brand, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BrandTarget(brand, receiver) is null)
+        {
+            exception = MakeNamedError("TypeError", "Illegal invocation");
+            return true;
+        }
+        var nameRef = JSStringCreateWithUTF8CString(name);
+        try { return impl(ctx, receiver, nameRef, value, out exception); }
+        catch (Exception ex) { exception = MakeString(ctx, ex.Message); return true; }
+        finally { JSStringRelease(nameRef); }
+    }
+
+    private IntPtr InvokeRegisteredMethod(IntPtr ctx, IntPtr function, IntPtr receiver, CallAsFunctionCallback impl, ReceiverBrand brand, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BrandTarget(brand, receiver) is null)
+        {
+            exception = MakeNamedError("TypeError", "Illegal invocation");
+            return JSValueMakeUndefined(ctx);
+        }
+        try { return impl(ctx, function, receiver, count, arguments, out exception); }
+        catch (Exception ex) { exception = MakeString(ctx, ex.Message); return JSValueMakeUndefined(ctx); }
+    }
+
+    /// <summary>Defines migrated operations as real own data
+    /// properties of the interface prototype: a genuine function
+    /// object (JSObjectMakeFunctionWithCallback via
+    /// MakeRegisteredFunction, correct name and Web IDL length),
+    /// stored with attribute set 0 (writable / enumerable /
+    /// configurable -- the Web IDL shape), dispatching through a
+    /// brand-validating adapter to the existing implementation.</summary>
+    private void DefineRegisteredMethods(IntPtr prototype, ReceiverBrand brand, params (string Name, CallAsFunctionCallback Call, int Length)[] members)
+    {
+        foreach (var (name, call, length) in members)
+        {
+            var impl = call;
+            var memberBrand = brand;
+            CallAsFunctionCallback adapter = (c, fn, self, n, args, out ex) => InvokeRegisteredMethod(c, fn, self, impl, memberBrand, n, args, out ex);
+            registeredAdapters.Add(adapter);
+            SetProp(prototype, name, MakeRegisteredFunction(name, adapter, length));
+        }
+    }
+
+    /// <summary>Defines migrated attributes as real own accessor
+    /// properties of the interface prototype (enumerable,
+    /// configurable -- the Web IDL shape), the getter/setter being
+    /// genuine function objects dispatching through
+    /// brand-validating adapters to the existing implementations.</summary>
+    private void DefineRegisteredAccessors(IntPtr prototype, ReceiverBrand brand, params (string Name, GetPropertyCallback? Get, SetPropertyCallback? Set)[] members)
+    {
+        foreach (var (name, get, set) in members)
+        {
+            IntPtr getterFn = IntPtr.Zero, setterFn = IntPtr.Zero;
+            if (get is not null)
+            {
+                var impl = get;
+                var memberBrand = brand;
+                var memberName = name;
+                CallAsFunctionCallback adapter = (c, fn, self, n, args, out ex) => InvokeRegisteredGetter(c, self, memberName, impl, memberBrand, out ex);
+                registeredAdapters.Add(adapter);
+                getterFn = MakeRegisteredFunction(name, adapter, 0);
+            }
+            if (set is not null)
+            {
+                var impl = set;
+                var memberBrand = brand;
+                var memberName = name;
+                CallAsFunctionCallback adapter = (c, fn, self, n, args, out ex) =>
+                {
+                    InvokeRegisteredSetter(c, self, memberName, impl, memberBrand, n >= 1 ? ReadArg(args, 0) : JSValueMakeUndefined(c), out ex);
+                    return JSValueMakeUndefined(c);
+                };
+                registeredAdapters.Add(adapter);
+                setterFn = MakeRegisteredFunction(name, adapter, 1);
+            }
+            DefineAccessor(prototype, name, getterFn, setterFn);
+        }
+    }
+
+    private void DefineAccessor(IntPtr prototype, string name, IntPtr getter, IntPtr setter)
+    {
+        if (accessorDefineHelper == IntPtr.Zero)
+            accessorDefineHelper = EvaluateFunction("((function (p, n, g, s) { var d = { enumerable: true, configurable: true }; if (g !== undefined) d.get = g; if (s !== undefined) d.set = s; Object.defineProperty(p, n, d); }))");
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 4);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, prototype);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, MakeString(context, name));
+            Marshal.WriteIntPtr(buffer, IntPtr.Size * 2, getter == IntPtr.Zero ? JSValueMakeUndefined(context) : getter);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size * 3, setter == IntPtr.Zero ? JSValueMakeUndefined(context) : setter);
+            JSObjectCallAsFunction(context, accessorDefineHelper, JSContextGetGlobalObject(context), 4, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Splices an interface prototype into a wrapper
+    /// class's chain: the class's own prototype object (read off a
+    /// throwaway instance) is re-prototyped onto the interface
+    /// prototype. The A3.3 probe (16/16 against the certified JSC)
+    /// measured that this preserves the class's static tables and
+    /// the parentClass table for instances -- the tables are
+    /// consulted as the instance's own slot ahead of the chain --
+    /// while instances gain genuine lookup through the interface
+    /// prototypes. This is the operation InstallRealmInfrastructure
+    /// performs on the EventTarget class prototype, generalized to
+    /// classes with non-empty tables. A name REMOVED from a class
+    /// table then resolves through the spliced chain; a name left
+    /// in a table still shadows the chain (also probe-measured),
+    /// which is why migration removes each migrated name from its
+    /// table in the same change.</summary>
+    private void SpliceClassPrototype(IntPtr jsClass, IntPtr interfacePrototype)
+    {
+        var probe = JSObjectMake(context, jsClass, IntPtr.Zero);
+        var classPrototype = JSObjectGetPrototype(context, probe);
+        JSObjectSetPrototype(context, classPrototype, interfacePrototype);
+    }
+
     /// <summary>A standalone EventTarget (new EventTarget()): its
     /// only state is its listener-bucket key in the one registry,
     /// unique per instance.</summary>
@@ -8991,8 +9412,8 @@ internal sealed class DomBindings : IDisposable
         htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.HtmlElement);
         documentPrototype = MakeInterface("Document", nodePrototype, InterfaceKind.Illegal);
         documentTypePrototype = MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
-        MakeInterface("HTMLTemplateElement", htmlElementPrototype, InterfaceKind.Illegal);
-        MakeInterface("DocumentFragment", nodePrototype, InterfaceKind.Illegal);
+        templateElementPrototype = MakeInterface("HTMLTemplateElement", htmlElementPrototype, InterfaceKind.Illegal);
+        documentFragmentPrototype = MakeInterface("DocumentFragment", nodePrototype, InterfaceKind.Illegal);
         var characterDataPrototype = MakeInterface("CharacterData", nodePrototype, InterfaceKind.Illegal);
         var textPrototype = MakeInterface("Text", nodePrototype, InterfaceKind.Text);
         MakeInterface("Comment", nodePrototype, InterfaceKind.Comment);
@@ -9034,6 +9455,127 @@ internal sealed class DomBindings : IDisposable
         InstallDOMException();
         InstallCssNamespace();
         InstallWindowInterface(eventTargetPrototype);
+        InstallMigratedMembers();
+    }
+
+    /// <summary>A3.3: the descriptor migration proper. Every member
+    /// below is defined as a real own descriptor on its
+    /// authoritative interface prototype (the general registry),
+    /// dispatching to the SAME managed implementation that served
+    /// it from the class tables until this tranche, behind the
+    /// brand adapter; the corresponding names were removed from
+    /// the class tables in the same change (a table name shadows
+    /// the chain -- probe-measured), so lookup now genuinely
+    /// traverses the prototypes and a page patch of a prototype
+    /// member governs lookup (the A2 acceptance shape, generalized).
+    /// Groups follow the brief: (1) Node traversal, (2) Node
+    /// mutation, (3) Element traversal, (4) Element attributes,
+    /// (5) Document operations, (6) HTMLElement base -- plus the
+    /// DocumentFragment (ParentNode) surface the shadow chain
+    /// needs, HTMLTemplateElement.innerHTML, and Node.isConnected
+    /// (beyond the 71 saves: the polyfill extracts that getter
+    /// when present, inventory Table 2). Document creation members
+    /// stay table-served (no creation member is in the inventory's
+    /// Document saves); detached documents are not migrated (their
+    /// class is not spliced and their table is untouched).</summary>
+    private void InstallMigratedMembers()
+    {
+        // (1) Node traversal.
+        DefineRegisteredAccessors(nodePrototype, ReceiverBrand.Node,
+            ("parentNode", GetParentNode, null),
+            ("parentElement", GetParentElement, null),
+            ("firstChild", GetFirstChild, null),
+            ("lastChild", GetLastChild, null),
+            ("previousSibling", GetPreviousSibling, null),
+            ("nextSibling", GetNextSibling, null),
+            ("childNodes", GetChildNodes, null),
+            ("textContent", GetTextContent, SetTextContent),
+            ("isConnected", GetIsConnected, null));
+        // (2) Node mutation.
+        DefineRegisteredMethods(nodePrototype, ReceiverBrand.Node,
+            ("appendChild", CallAppendChild, 1),
+            ("insertBefore", CallInsertBefore, 2),
+            ("removeChild", CallRemoveChild, 1),
+            ("replaceChild", CallReplaceChild, 2),
+            ("cloneNode", CallCloneNode, 0),
+            ("contains", CallContains, 1));
+        // (3) Element traversal.
+        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Node,
+            ("children", GetChildren, null),
+            ("firstElementChild", GetFirstElementChild, null),
+            ("lastElementChild", GetLastElementChild, null),
+            ("childElementCount", GetChildElementCount, null),
+            ("previousElementSibling", GetPreviousElementSibling, null),
+            ("nextElementSibling", GetNextElementSibling, null),
+            ("innerHTML", GetInnerHTML, SetInnerHTML),
+            ("className", GetClassName, SetClassName));
+        // (4) Element attributes, ParentNode mutation, focus/blur.
+        DefineRegisteredMethods(elementPrototype, ReceiverBrand.Node,
+            ("getAttribute", CallGetAttribute, 1),
+            ("setAttribute", CallSetAttribute, 2),
+            ("hasAttribute", CallHasAttribute, 1),
+            ("removeAttribute", CallRemoveAttribute, 1),
+            ("toggleAttribute", CallToggleAttribute, 1),
+            ("querySelector", CallQuerySelector, 1),
+            ("querySelectorAll", CallQuerySelectorAll, 1),
+            ("append", CallAppend, 0),
+            ("prepend", CallPrepend, 0),
+            ("replaceChildren", CallReplaceChildren, 0),
+            ("focus", CallFocus, 0),
+            ("blur", CallBlur, 0));
+        // (5) Document operations.
+        DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
+            ("children", GetChildren, null),
+            ("firstElementChild", GetFirstElementChild, null),
+            ("lastElementChild", GetLastElementChild, null),
+            ("childElementCount", GetChildElementCount, null),
+            ("activeElement", GetActiveElement, null));
+        DefineRegisteredMethods(documentPrototype, ReceiverBrand.Document,
+            ("importNode", CallImportNode, 1),
+            ("getElementById", CallGetElementById, 1),
+            ("querySelector", CallQuerySelector, 1),
+            ("querySelectorAll", CallQuerySelectorAll, 1),
+            ("append", CallAppend, 0),
+            ("prepend", CallPrepend, 0),
+            ("replaceChildren", CallReplaceChildren, 0),
+            ("elementFromPoint", CallElementFromPoint, 2),
+            ("elementsFromPoint", CallElementsFromPoint, 2));
+        // DocumentFragment: the ParentNode surface, reached by
+        // shadow roots through the spliced shadow chain.
+        DefineRegisteredAccessors(documentFragmentPrototype, ReceiverBrand.Fragment,
+            ("children", GetChildren, null),
+            ("firstElementChild", GetFirstElementChild, null),
+            ("lastElementChild", GetLastElementChild, null),
+            ("childElementCount", GetChildElementCount, null));
+        DefineRegisteredMethods(documentFragmentPrototype, ReceiverBrand.Fragment,
+            ("querySelector", CallQuerySelector, 1),
+            ("querySelectorAll", CallQuerySelectorAll, 1),
+            ("append", CallAppend, 0),
+            ("prepend", CallPrepend, 0),
+            ("replaceChildren", CallReplaceChildren, 0));
+        // (6) HTMLElement base: the inventory's duplicate saves
+        // (parentElement, contains, children, innerHTML, className,
+        // focus, blur) get their own descriptors here, so a lookup
+        // starting at HTMLElement.prototype -- and the polyfill's
+        // saves against it -- meet real members.
+        DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.Node,
+            ("parentElement", GetParentElement, null),
+            ("children", GetChildren, null),
+            ("innerHTML", GetInnerHTML, SetInnerHTML),
+            ("className", GetClassName, SetClassName));
+        DefineRegisteredMethods(htmlElementPrototype, ReceiverBrand.Node,
+            ("contains", CallContains, 1),
+            ("focus", CallFocus, 0),
+            ("blur", CallBlur, 0));
+        // HTMLTemplateElement.innerHTML (one inventory save).
+        DefineRegisteredAccessors(templateElementPrototype, ReceiverBrand.Node,
+            ("innerHTML", GetInnerHTML, SetInnerHTML));
+        // The splices: element and document wrappers now resolve
+        // through the interface prototypes. The shadow wrapper
+        // class splices in InstallCustomElements (its class is
+        // created there, after this runs).
+        SpliceClassPrototype(elementClass, elementPrototype);
+        SpliceClassPrototype(documentClass, documentPrototype);
     }
 
     /// <summary>Installs the EventTarget interface from the
@@ -10217,7 +10759,21 @@ internal sealed class DomBindings : IDisposable
         repairStaticsHelper = EvaluateFunction("((function(w,t){for(var k in t){if(!(k in w)){try{w[k]=t[k];}catch(e){}}}}))");
         ordinaryInstanceOfHelper = EvaluateFunction("((function(o,c){try{return c.prototype.isPrototypeOf(o);}catch(e){return false;}}))");
         shadowRootClass = CreateClass("NctShadowRoot", ShadowRootValues(), ShadowRootFunctions(), eventTargetClass);
-        MakeInterface("ShadowRoot", nodePrototype, InterfaceKind.Illegal);
+        // A3.3: the ShadowRoot interface prototype chains through
+        // DocumentFragment (the spec chain), and the shadow wrapper
+        // class chain splices through it, so a shadow root resolves
+        // the migrated Node members and the DocumentFragment
+        // (ParentNode) members by genuine prototype lookup.
+        shadowRootInterfacePrototype = MakeInterface("ShadowRoot", documentFragmentPrototype, InterfaceKind.Illegal);
+        SpliceClassPrototype(shadowRootClass, shadowRootInterfacePrototype);
+        // ShadowRoot.innerHTML is its own spec member (the one
+        // member of the old shadow table the spliced chain does
+        // not otherwise provide: Node.prototype carries textContent
+        // and the traversal accessors, DocumentFragment.prototype
+        // the ParentNode surface, but innerHTML lives on Element /
+        // HTMLElement / HTMLTemplateElement and ShadowRoot).
+        DefineRegisteredAccessors(shadowRootInterfacePrototype, ReceiverBrand.Fragment,
+            ("innerHTML", GetInnerHTML, SetInnerHTML));
         // The registry object's prototype IS
         // CustomElementRegistry.prototype: the ShadyDOM bundle
         // defineProperty()s "define" onto that prototype right
@@ -10237,23 +10793,20 @@ internal sealed class DomBindings : IDisposable
         ("nodeType", getShadowNodeType, null, 2),
         ("nodeName", getNodeName, null, 2),
         ("host", getShadowHost, null, 2),
-        ("mode", getShadowMode, null, 2),
-        ("innerHTML", getInnerHTML, setInnerHTML, 0),
-        ("textContent", getTextContent, setTextContent, 0),
-        ("childNodes", getChildNodes, null, 2),
-        ("children", getChildren, null, 2),
-        ("parentNode", getParentNode, null, 2),
-        ("firstChild", getFirstChild, null, 2),
-        ("lastChild", getLastChild, null, 2),
+        ("mode", getShadowMode, null, 2)
+        // A3.3: innerHTML, textContent, childNodes, children,
+        // parentNode, firstChild and lastChild left this table --
+        // the shadow wrapper chain splices through the ShadowRoot
+        // and DocumentFragment interface prototypes, where the
+        // migrated members are registered.
     ];
 
     private (string, CallAsFunctionCallback, uint)[] ShadowRootFunctions() =>
     [
-        ("appendChild", callAppendChild, 0),
-        ("removeChild", callRemoveChild, 0),
-        ("insertBefore", callInsertBefore, 0),
-        ("querySelector", callQuerySelector, 0),
-        ("querySelectorAll", callQuerySelectorAll, 0),
+        // A3.3: appendChild, removeChild, insertBefore,
+        // querySelector and querySelectorAll left this table --
+        // served by the migrated Node / DocumentFragment
+        // registrations through the spliced shadow chain.
         ("getElementById", callGetElementById, 0),
         ("getElementsByTagName", callGetElementsByTagName, 0),
         ("getElementsByClassName", callGetElementsByClassName, 0),
@@ -10453,26 +11006,43 @@ internal sealed class DomBindings : IDisposable
     /// construction assertions use.</summary>
     private IntPtr GetWrapperPrototype(IntPtr wrapper) => JSObjectGetPrototype(context, wrapper);
 
-    private void SetWrapperPrototype(IntPtr wrapper, IntPtr proto)
+    /// <summary>Sets the wrapper's [[Prototype]] through the
+    /// evaluated helper. A3.3 (advisor finding A): the helper's
+    /// exception is REPORTED, not discarded -- a failed
+    /// establishment (Object.setPrototypeOf on a non-extensible
+    /// element throws) must surface to the construction bridge so
+    /// the construction fails instead of proceeding against the
+    /// wrong prototype. Returns false on any failure, including a
+    /// missing helper.</summary>
+    private bool SetWrapperPrototype(IntPtr wrapper, IntPtr proto)
     {
+        if (setPrototypeHelper == IntPtr.Zero) return false;
         var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
         try
         {
             Marshal.WriteIntPtr(buffer, 0, wrapper);
             Marshal.WriteIntPtr(buffer, IntPtr.Size, proto);
-            JSObjectCallAsFunction(context, setPrototypeHelper, JSContextGetGlobalObject(context), 2, buffer, out _);
+            JSObjectCallAsFunction(context, setPrototypeHelper, JSContextGetGlobalObject(context), 2, buffer, out var exception);
+            return exception == IntPtr.Zero;
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    private void RepairWrapperStatics(IntPtr wrapper)
+    /// <summary>Re-attaches class-static members the prototype
+    /// adoption dropped. The helper catches per-key errors itself,
+    /// so a false return means the repair pass did not run at all
+    /// (missing helper or template), which the bridge treats as an
+    /// establishment failure like any other (A3.3, finding A).</summary>
+    private bool RepairWrapperStatics(IntPtr wrapper)
     {
+        if (repairStaticsHelper == IntPtr.Zero || elementStaticsTemplate == IntPtr.Zero) return false;
         var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
         try
         {
             Marshal.WriteIntPtr(buffer, 0, wrapper);
             Marshal.WriteIntPtr(buffer, IntPtr.Size, elementStaticsTemplate);
-            JSObjectCallAsFunction(context, repairStaticsHelper, JSContextGetGlobalObject(context), 2, buffer, out _);
+            JSObjectCallAsFunction(context, repairStaticsHelper, JSContextGetGlobalObject(context), 2, buffer, out var exception);
+            return exception == IntPtr.Zero;
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
@@ -10481,13 +11051,18 @@ internal sealed class DomBindings : IDisposable
     /// re-attaches any class-static members the adoption dropped
     /// (missing names only, so a custom prototype member wins).
     /// Called by the host bridge at construction entry (A3.2) and
-    /// by the legacy-constructor path before invocation.</summary>
-    private void EstablishCustomPrototype(IntPtr wrapper, CustomElementDefinition definition)
+    /// by the legacy-constructor path before invocation. Returns
+    /// whether the establishment fully landed; a false return is a
+    /// failed construction, never a silent skip (A3.3, finding A:
+    /// the pre-A3.3 shape discarded the helpers' exceptions, so a
+    /// failed establishment let the constructor body run against
+    /// the pre-construction prototype).</summary>
+    private bool EstablishCustomPrototype(IntPtr wrapper, CustomElementDefinition definition)
     {
         var proto = GetNamedProp(context, definition.Ctor, "prototype");
-        if (proto == IntPtr.Zero || JSValueIsUndefined(context, proto) || JSValueIsNull(context, proto)) return;
-        SetWrapperPrototype(wrapper, proto);
-        RepairWrapperStatics(wrapper);
+        if (proto == IntPtr.Zero || JSValueIsUndefined(context, proto) || JSValueIsNull(context, proto)) return false;
+        if (!SetWrapperPrototype(wrapper, proto)) return false;
+        return RepairWrapperStatics(wrapper);
     }
 
     /// <summary>The host half of the HTMLElement constructor: the
@@ -10527,7 +11102,20 @@ internal sealed class DomBindings : IDisposable
             entry.Served = true;
             var wrapper = WrapElement(entry.Node);
             entry.PreviousPrototype = GetWrapperPrototype(wrapper);
-            EstablishCustomPrototype(wrapper, entry.Definition);
+            if (!EstablishCustomPrototype(wrapper, entry.Definition))
+            {
+                // A3.3 (finding A): establishment failed -- restore
+                // the pre-construction prototype if the set half
+                // landed, and fail the construction through the
+                // pending host exception, so super() throws inside
+                // the derived constructor and its body never runs
+                // against the wrong prototype. UpgradeElement's
+                // exception path then marks the element failed.
+                if (entry.PreviousPrototype != IntPtr.Zero && GetWrapperPrototype(wrapper) != entry.PreviousPrototype)
+                    SetWrapperPrototype(wrapper, entry.PreviousPrototype);
+                pendingHostException = MakeNamedError("TypeError", "Custom element construction: failed to establish the custom prototype on the element under construction.");
+                return JSValueMakeUndefined(ctx);
+            }
             return wrapper;
         }
         pendingHostException = MakeNamedError("TypeError", "Illegal constructor.");
@@ -10556,9 +11144,10 @@ internal sealed class DomBindings : IDisposable
             {
                 var entry = new PendingConstruction(node, definition);
                 pendingConstructionStack.Push(entry);
+                IntPtr constructed = IntPtr.Zero;
                 try
                 {
-                    JSObjectCallAsConstructor(context, definition.Ctor, 0, IntPtr.Zero, out exception);
+                    constructed = JSObjectCallAsConstructor(context, definition.Ctor, 0, IntPtr.Zero, out exception);
                 }
                 finally
                 {
@@ -10580,11 +11169,49 @@ internal sealed class DomBindings : IDisposable
                     scheduler.Errors.Add($"custom element '{definition.Name}': constructor did not initialize the upgraded element.");
                     return;
                 }
+                // A3.3 (advisor finding B): the construction's
+                // return value is inspected. A constructor that
+                // returns a different object has not constructed
+                // THIS element. Chrome for Testing 158 measured
+                // (C:\dev\bprobe): no exception reaches page code
+                // on either the createElement or the parser path;
+                // the element is left uncustomized -- no lifecycle
+                // callbacks, no retry on insertion -- the failed
+                // state, as for a throwing constructor (Chrome's
+                // two paths differ only in whether the class
+                // prototype residue remains; NCT has one upgrade
+                // path and rolls the prototype back, matching its
+                // createElement outcome and NCT's throwing-
+                // constructor shape). A primitive return lands in
+                // the same failed state: measured (section 140),
+                // the [[Construct]] result for a primitive-returning
+                // derived constructor is an object other than the
+                // wrapper (not the wrapper, not the primitive), so
+                // this guard catches it -- NCT matches Chrome on
+                // both return kinds.
+                if (constructed != IntPtr.Zero && JSValueIsObject(context, constructed) && constructed != wrapper)
+                {
+                    if (entry.PreviousPrototype != IntPtr.Zero)
+                        SetWrapperPrototype(wrapper, entry.PreviousPrototype);
+                    failedElementIds.Add(node.Id);
+                    scheduler.Errors.Add($"custom element '{definition.Name}': constructor returned a different object; the element was not constructed.");
+                    return;
+                }
             }
             else
             {
                 var previousPrototype = GetWrapperPrototype(wrapper);
-                EstablishCustomPrototype(wrapper, definition);
+                if (!EstablishCustomPrototype(wrapper, definition))
+                {
+                    // A3.3 (finding A): the legacy path fails the
+                    // construction the same way -- the constructor
+                    // is never invoked against the wrong prototype.
+                    if (previousPrototype != IntPtr.Zero && GetWrapperPrototype(wrapper) != previousPrototype)
+                        SetWrapperPrototype(wrapper, previousPrototype);
+                    failedElementIds.Add(node.Id);
+                    scheduler.Errors.Add($"custom element '{definition.Name}': failed to establish the custom prototype.");
+                    return;
+                }
                 JSObjectCallAsFunction(context, definition.Ctor, wrapper, 0, IntPtr.Zero, out exception);
                 if (exception != IntPtr.Zero)
                 {
@@ -14249,6 +14876,47 @@ internal sealed class DomBindings : IDisposable
             : bindings.MakeArray([bindings.MakeRectObject(bindings.ClientRectOf(target.Node))]);
     }
 
+    /// <summary>Document.elementFromPoint / elementsFromPoint
+    /// (A3.3, new): hit-testing over the layout bridge's border
+    /// boxes in viewport coordinates. Candidates are the
+    /// document's light-tree elements with non-empty rects
+    /// containing the point; the topmost is the LAST in document
+    /// order (the paint-order approximation this subset keeps --
+    /// no stacking-context resolution). Without a layout bridge
+    /// every rect is zero and the answer is honestly empty: null
+    /// and [] respectively. Shadow content is not a candidate;
+    /// its host is, which is the retargeted answer.</summary>
+    private List<BrowserDocument.Node> ElementsFromPoint(double x, double y)
+    {
+        var hits = new List<BrowserDocument.Node>();
+        foreach (var node in document.Descendants(document.DocumentNode))
+        {
+            if (node.Kind != BrowserNodeKind.Element) continue;
+            var rect = ClientRectOf(node);
+            if (rect.Width <= 0 || rect.Height <= 0) continue;
+            if (x >= rect.X && x < rect.X + rect.Width && y >= rect.Y && y < rect.Y + rect.Height) hits.Add(node);
+        }
+        hits.Reverse();
+        return hits;
+    }
+
+    private IntPtr CallElementFromPoint(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var x = count >= 1 ? JSValueToNumber(ctx, ReadArg(arguments, 0), out _) : 0;
+        var y = count >= 2 ? JSValueToNumber(ctx, ReadArg(arguments, 1), out _) : 0;
+        var hits = ElementsFromPoint(x, y);
+        return hits.Count == 0 ? JSValueMakeNull(ctx) : WrapNode(hits[0]);
+    }
+
+    private IntPtr CallElementsFromPoint(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var x = count >= 1 ? JSValueToNumber(ctx, ReadArg(arguments, 0), out _) : 0;
+        var y = count >= 2 ? JSValueToNumber(ctx, ReadArg(arguments, 1), out _) : 0;
+        return MakeArray(ElementsFromPoint(x, y).Select(n => WrapNode(n)).ToArray());
+    }
+
     // ---- observers ----
 
     private IntPtr MakeIntersectionObserverObject(IntPtr ctx, IntPtr[] args, out IntPtr exception)
@@ -15257,6 +15925,7 @@ internal sealed class DomBindings : IDisposable
         constructedRejectionValues.Clear();
         windowHandlerProps.Clear();
         if (descriptorFixupHelper != IntPtr.Zero) { JSValueUnprotect(context, descriptorFixupHelper); descriptorFixupHelper = IntPtr.Zero; }
+        if (accessorDefineHelper != IntPtr.Zero) { JSValueUnprotect(context, accessorDefineHelper); accessorDefineHelper = IntPtr.Zero; }
         if (interfaceIdentityHelper != IntPtr.Zero) { JSValueUnprotect(context, interfaceIdentityHelper); interfaceIdentityHelper = IntPtr.Zero; }
         if (eventTargetPrototype != IntPtr.Zero) { JSValueUnprotect(context, eventTargetPrototype); eventTargetPrototype = IntPtr.Zero; }
         if (windowPrototype != IntPtr.Zero) { JSValueUnprotect(context, windowPrototype); windowPrototype = IntPtr.Zero; }

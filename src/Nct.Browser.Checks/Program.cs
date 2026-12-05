@@ -9851,6 +9851,131 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("138: skipped (no Lexbor/JSC)");
 
+// ---- 139. A3.3 descriptor migration: the Node / Element /
+// Document / DocumentFragment / HTMLElement / HTMLTemplateElement
+// / ShadowRoot members of the ShadyDOM descriptor inventory are
+// real own descriptors on their authoritative interface
+// prototypes, dispatching through brand-validating adapters to
+// the implementations that previously served them from the
+// wrapper class tables (whose migrated names were removed in the
+// same change -- a table name shadows the chain). The checks pin,
+// per group: descriptor ownership and shape, actual inherited
+// lookup (behaviour through the spliced wrapper chains),
+// patch-and-restore in lookup-effect form, saved-native
+// invocation, and invalid-receiver TypeErrors. The repair
+// measurement (advisor finding C) pins that a customized element
+// carries NO repaired own property for any migrated name while
+// an unmigrated function still repairs.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var mig139Fetch = new Mig139Fetcher();
+    using var view139 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mig139Fetch), mig139Fetch, networkGrant);
+    await view139.NavigateAsync(new Uri("https://mig139.test/"));
+    await view139.RunScriptsAsync();
+    string S139(string s) => view139.Evaluate(s) as string ?? "";
+    bool B139(string s) => S139(s) == "yes";
+    Check(B139("(function(){ window.__m = { host: document.getElementById('host'), p1: document.getElementById('p1'), s1: document.getElementById('s1'), sib: document.getElementById('sib'), inp: document.getElementById('inp') }; return 'yes'; })()"),
+        "139: fixture setup resolves");
+    Check(B139("(function(){ var d = Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild'); var d2 = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent'); var d3 = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected'); return (d && typeof d.get === 'function' && d.set === undefined && d.configurable && d.enumerable && d2 && typeof d2.get === 'function' && typeof d2.set === 'function' && d3 && typeof d3.get === 'function') ? 'yes' : 'no'; })()"),
+        "139: Node.prototype carries own accessor descriptors (firstChild get-only, textContent get+set, isConnected) with Web IDL attributes");
+    Check(B139("(function(){ var a = Object.getOwnPropertyDescriptor(Node.prototype, 'appendChild'); var r = Object.getOwnPropertyDescriptor(Node.prototype, 'replaceChild'); var c = Object.getOwnPropertyDescriptor(Node.prototype, 'contains'); return (a && typeof a.value === 'function' && a.writable && a.enumerable && a.configurable && a.value.length === 1 && r && r.value.length === 2 && c && c.value.length === 1) ? 'yes' : 'no'; })()"),
+        "139: Node.prototype carries own data descriptors for the mutation operations with Web IDL lengths");
+    Check(B139("(function(){ var ch = Object.getOwnPropertyDescriptor(Element.prototype, 'children'); var ih = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML'); var cn = Object.getOwnPropertyDescriptor(Element.prototype, 'className'); var fec = Object.getOwnPropertyDescriptor(Element.prototype, 'firstElementChild'); var sa = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttribute'); var ta = Object.getOwnPropertyDescriptor(Element.prototype, 'toggleAttribute'); return (ch && typeof ch.get === 'function' && ih && typeof ih.get === 'function' && typeof ih.set === 'function' && cn && typeof cn.get === 'function' && typeof cn.set === 'function' && fec && typeof fec.get === 'function' && sa && sa.value.length === 2 && ta && typeof ta.value === 'function' && ta.value.length === 1) ? 'yes' : 'no'; })()"),
+        "139: Element.prototype carries the traversal accessors, innerHTML, className and the attribute operations as own descriptors");
+    Check(B139("(function(){ var ih = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerHTML'); var f = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'focus'); var c = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'contains'); var t = Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, 'innerHTML'); return (ih && typeof ih.get === 'function' && f && typeof f.value === 'function' && c && typeof c.value === 'function' && t && typeof t.get === 'function') ? 'yes' : 'no'; })()"),
+        "139: HTMLElement.prototype carries its own duplicate descriptors (innerHTML, focus, contains) and HTMLTemplateElement.prototype its innerHTML");
+    Check(B139("(function(){ var ae = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement'); var im = Object.getOwnPropertyDescriptor(Document.prototype, 'importNode'); var ef = Object.getOwnPropertyDescriptor(Document.prototype, 'elementFromPoint'); var gi = Object.getOwnPropertyDescriptor(Document.prototype, 'getElementById'); var fc = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'children'); var qs = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'querySelector'); var rc = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'replaceChildren'); var sr = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'innerHTML'); return (ae && typeof ae.get === 'function' && im && im.value.length === 1 && ef && ef.value.length === 2 && gi && typeof gi.value === 'function' && fc && typeof fc.get === 'function' && qs && typeof qs.value === 'function' && rc && typeof rc.value === 'function' && sr && typeof sr.get === 'function' && typeof sr.set === 'function') ? 'yes' : 'no'; })()"),
+        "139: Document.prototype, DocumentFragment.prototype and ShadowRoot.prototype carry their own descriptors");
+    Check(B139("(function(){ var m = window.__m; return (!m.host.hasOwnProperty('firstChild') && !m.host.hasOwnProperty('appendChild') && !m.host.hasOwnProperty('innerHTML') && !m.host.hasOwnProperty('getAttribute') && !m.host.hasOwnProperty('textContent') && !document.hasOwnProperty('getElementById') && !document.hasOwnProperty('activeElement')) ? 'yes' : 'no'; })()"),
+        "139: migrated names are not own properties of wrappers (no legacy per-instance exposure masks the prototypes)");
+    Check(B139("(function(){ var m = window.__m; return (m.host.firstChild === m.p1 && m.host.lastChild === m.s1 && m.p1.nextSibling.nodeType === 3 && m.s1.previousSibling.nodeType === 3 && m.host.childNodes.length === 3 && m.host.parentNode === document.body && m.p1.parentElement === m.host && m.host.textContent === 'onemidtwo') ? 'yes' : 'no'; })()"),
+        "139: Node traversal resolves through the spliced chain on real wrappers");
+    Check(B139("(function(){ var m = window.__m; return (m.host.children.length === 2 && m.host.firstElementChild === m.p1 && m.host.lastElementChild === m.s1 && m.host.childElementCount === 2 && m.s1.previousElementSibling === m.p1 && m.p1.nextElementSibling === m.s1 && m.p1.previousElementSibling === null && m.s1.nextElementSibling === null) ? 'yes' : 'no'; })()"),
+        "139: Element traversal accessors resolve through the chain");
+    Check(B139("(function(){ return (document.firstElementChild === document.documentElement && document.lastElementChild === document.documentElement && document.children.length === 1 && document.childElementCount === 1) ? 'yes' : 'no'; })()"),
+        "139: Document traversal accessors resolve through the document wrapper's spliced chain");
+    Check(B139("(function(){ var m = window.__m; var r1 = m.host.isConnected === true; var fresh = document.createElement('div'); var r2 = fresh.isConnected === false; document.body.appendChild(fresh); var r3 = fresh.isConnected === true; document.body.removeChild(fresh); return (r1 && r2 && r3) ? 'yes' : 'no'; })()"),
+        "139: isConnected tracks the composed-tree relation");
+    Check(B139("(function(){ var e = document.createElement('div'); e.textContent = 'abc'; var r1 = e.textContent === 'abc' && e.childNodes.length === 1 && e.firstChild.nodeType === 3; e.innerHTML = '<b id=\"inb\">x</b>'; var r2 = e.querySelector('b') !== null && e.innerHTML.indexOf('inb') >= 0; e.className = 'a b'; var r3 = e.getAttribute('class') === 'a b' && e.className === 'a b'; return (r1 && r2 && r3) ? 'yes' : 'no'; })()"),
+        "139: textContent, innerHTML and className read/write through the migrated accessors");
+    Check(B139("(function(){ var a = document.createElement('div'), b = document.createElement('span'), c = document.createElement('p'), d = document.createElement('em'); a.appendChild(b); var r1 = a.firstChild === b; a.insertBefore(c, b); var r2 = a.firstChild === c && a.lastChild === b; var ret = a.replaceChild(d, c); var r3 = ret === c && a.firstChild === d && a.childNodes.length === 2; var r4 = a.contains(b) && a.contains(a) && !a.contains(c) && a.contains(null) === false; var cl = a.cloneNode(true); var r5 = cl !== a && cl.childNodes.length === 2 && cl.firstChild.tagName === 'EM'; var rm = a.removeChild(b); var r6 = rm === b && a.childNodes.length === 1; return (r1 && r2 && r3 && r4 && r5 && r6) ? 'yes' : 'no'; })()"),
+        "139: Node mutation operations behave through the migrated descriptors (appendChild, insertBefore, replaceChild returns the replaced node, contains incl. null, deep cloneNode, removeChild)");
+    Check(B139("(function(){ var e = document.createElement('div'); e.setAttribute('data-x', '1'); var r1 = e.getAttribute('data-x') === '1' && e.hasAttribute('data-x'); var t1 = e.toggleAttribute('data-x'); var r2 = t1 === false && !e.hasAttribute('data-x'); var t2 = e.toggleAttribute('data-x'); var r3 = t2 === true && e.getAttribute('data-x') === ''; var t3 = e.toggleAttribute('data-x', true); var r4 = t3 === true && e.hasAttribute('data-x'); var t4 = e.toggleAttribute('data-x', false); var r5 = t4 === false && !e.hasAttribute('data-x'); e.setAttribute('data-y', 'z'); e.removeAttribute('data-y'); var r6 = e.getAttribute('data-y') === null; return (r1 && r2 && r3 && r4 && r5 && r6) ? 'yes' : 'no'; })()"),
+        "139: the attribute operations behave through the migrated descriptors, toggleAttribute in both directions with force honoured");
+    Check(B139("(function(){ var e = document.createElement('div'); var s = document.createElement('span'); e.append('a', s, 'b'); var r1 = e.childNodes.length === 3 && e.firstChild.nodeType === 3 && e.textContent === 'ab'; e.prepend('z'); var r2 = e.firstChild.textContent === 'z' && e.childNodes.length === 4; e.replaceChildren('only'); var r3 = e.childNodes.length === 1 && e.textContent === 'only'; e.replaceChildren(); var r4 = e.childNodes.length === 0; return (r1 && r2 && r3 && r4) ? 'yes' : 'no'; })()"),
+        "139: ParentNode append/prepend/replaceChildren behave through the migrated descriptors with string conversion");
+    Check(B139("(function(){ var m = window.__m; var r1 = m.host.querySelector('span') === m.s1 && m.host.querySelectorAll('p').length === 1 && m.host.querySelectorAll('span').length === 1; var frag = document.createDocumentFragment(); var fd = document.createElement('div'); frag.appendChild(fd); var r2 = frag.children.length === 1 && frag.firstElementChild === fd && frag.querySelector('div') === fd; return (r1 && r2) ? 'yes' : 'no'; })()"),
+        "139: querySelector/querySelectorAll and the fragment ParentNode surface behave through the migrated descriptors");
+    Check(B139("(function(){ var host = document.getElementById('shadowhost'); var sr = host.attachShadow({ mode: 'open' }); sr.innerHTML = '<i id=\"in1\">x</i>'; var r1 = sr.querySelector('i') !== null && sr.children.length === 1 && sr.childElementCount === 1; var r2 = sr.textContent === 'x' && sr.firstChild !== null && sr.firstElementChild.tagName === 'I'; var extra = document.createElement('u'); sr.appendChild(extra); var r3 = sr.lastChild === extra && sr.contains(extra); return (r1 && r2 && r3) ? 'yes' : 'no'; })()"),
+        "139: the shadow root resolves the migrated Node, DocumentFragment and ShadowRoot members through its spliced chain");
+    Check(B139("(function(){ var m = window.__m; var r1 = document.getElementById('sib') === m.sib; var imp = document.importNode(m.p1, true); var r2 = imp !== m.p1 && imp.tagName === 'P' && imp.isConnected === false && imp.textContent === 'one'; var one = document.elementFromPoint(5, 5); var all = document.elementsFromPoint(5, 5); var r3 = one !== null && all.length >= 1 && all[0] === one && document.elementFromPoint(100000, 100000) === null && document.elementsFromPoint(100000, 100000).length === 0; return (r1 && r2 && r3) ? 'yes' : 'no'; })()"),
+        "139: Document operations behave through the migrated descriptors (getElementById, importNode deep clone, elementFromPoint/elementsFromPoint hit logic with an honest empty far away)");
+    Check(B139("(function(){ var m = window.__m; m.inp.focus(); var r1 = document.activeElement === m.inp; m.inp.blur(); var r2 = document.activeElement === document.body; return (r1 && r2) ? 'yes' : 'no'; })()"),
+        "139: focus/blur behave through the migrated descriptors and document.activeElement follows");
+    Check(B139("(function(){ var m = window.__m; window.__savedFC = Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get; var marker = document.createElement('b'); window.__fcMarker = marker; Object.defineProperty(Node.prototype, 'firstChild', { get: function () { return marker; }, configurable: true, enumerable: true }); return (m.host.firstChild === marker) ? 'yes' : 'no'; })()"),
+        "139: patching Node.prototype.firstChild governs instance lookup (lookup-effect form)");
+    Check(B139("(function(){ var m = window.__m; Object.defineProperty(Node.prototype, 'firstChild', { get: window.__savedFC, configurable: true, enumerable: true }); return (m.host.firstChild === m.p1) ? 'yes' : 'no'; })()"),
+        "139: restoring Node.prototype.firstChild restores native lookup");
+    Check(B139("(function(){ var m = window.__m; var saved = Node.prototype.appendChild; var kid = document.createElement('u'); var calls = 0; Node.prototype.appendChild = function (n) { calls++; return n; }; var viaPatch = m.host.appendChild(kid); var r1 = calls === 1 && kid.parentNode === null; var savedRet = saved.call(m.host, kid); var r2 = savedRet === kid && kid.parentNode === m.host; m.host.removeChild(kid); Node.prototype.appendChild = saved; var kid2 = document.createElement('u'); m.host.appendChild(kid2); var r3 = kid2.parentNode === m.host; m.host.removeChild(kid2); return (r1 && r2 && r3) ? 'yes' : 'no'; })()"),
+        "139: patching Node.prototype.appendChild governs lookup, the saved native still invokes against the real receiver, and restore reinstates it");
+    Check(B139("(function(){ var m = window.__m; var saved = Object.getOwnPropertyDescriptor(Element.prototype, 'getAttribute') ? Element.prototype.getAttribute : null; var orig = Element.prototype.getAttribute; Element.prototype.getAttribute = function (n) { return 'patched'; }; var r1 = m.host.getAttribute('id') === 'patched'; Element.prototype.getAttribute = orig; var r2 = m.host.getAttribute('id') === 'host'; return (r1 && r2 && saved === orig) ? 'yes' : 'no'; })()"),
+        "139: patching Element.prototype.getAttribute governs lookup and restore reinstates the native");
+    Check(B139("(function(){ var m = window.__m; var orig = Document.prototype.getElementById; var marker = document.createElement('b'); Document.prototype.getElementById = function (id) { return marker; }; var r1 = document.getElementById('sib') === marker; Document.prototype.getElementById = orig; var r2 = document.getElementById('sib') === m.sib; return (r1 && r2) ? 'yes' : 'no'; })()"),
+        "139: patching Document.prototype.getElementById governs lookup and restore reinstates the native");
+    Check(B139("(function(){ var host = document.getElementById('shadowhost'); var sr = host.shadowRoot; var orig = DocumentFragment.prototype.querySelector; var marker = document.createElement('b'); DocumentFragment.prototype.querySelector = function (s) { return marker; }; var r1 = sr.querySelector('i') === marker; DocumentFragment.prototype.querySelector = orig; var r2 = sr.querySelector('i') !== null && sr.querySelector('i').tagName === 'I'; return (r1 && r2) ? 'yes' : 'no'; })()"),
+        "139: patching DocumentFragment.prototype.querySelector governs shadow-root lookup (the shadow chain genuinely traverses the fragment prototype) and restore reinstates it");
+    Check(B139("(function(){ try { Node.prototype.appendChild.call({}, document.createElement('div')); return 'no-throw'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'wrong'; } })()"),
+        "139: a migrated operation on a plain-object receiver throws TypeError (brand is private data, not the chain)");
+    Check(B139("(function(){ var f = Object.create(Node.prototype); try { void f.firstChild; return 'no-throw'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'wrong'; } })()"),
+        "139: reading a migrated accessor on a forged Object.create(Node.prototype) receiver throws TypeError");
+    Check(B139("(function(){ try { Element.prototype.setAttribute.call({}, 'a', 'b'); return 'no-throw'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'wrong'; } })()"),
+        "139: a migrated Element operation on a plain-object receiver throws TypeError");
+    Check(B139("(function(){ var m = window.__m; try { Document.prototype.getElementById.call(m.host, 'sib'); return 'no-throw'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'wrong'; } })()"),
+        "139: a Document operation invoked with an element receiver throws TypeError (the Document brand is the document node)");
+    Check(B139("(function(){ var m = window.__m; try { DocumentFragment.prototype.querySelector.call(m.host, 'div'); return 'no-throw'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'wrong'; } })()"),
+        "139: a DocumentFragment operation invoked with a plain element receiver throws TypeError (the Fragment brand is fragment-ness)");
+    Check(B139("(function(){ var f = Object.create(Node.prototype); try { f.textContent = 'x'; return 'no-throw'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'wrong'; } })()"),
+        "139: writing a migrated accessor on a forged receiver throws TypeError");
+    Check(B139("(function(){ class XMig extends HTMLElement {} customElements.define('x-mig139', XMig); var el = document.createElement('x-mig139'); var migrated = ['appendChild', 'insertBefore', 'removeChild', 'replaceChild', 'cloneNode', 'contains', 'firstChild', 'lastChild', 'childNodes', 'textContent', 'innerHTML', 'children', 'getAttribute', 'setAttribute', 'querySelector', 'append', 'focus']; var own = migrated.filter(function (n) { return el.hasOwnProperty(n); }); return own.length === 0 ? 'yes' : 'no'; })()"),
+        "139: repair measurement -- a customized element carries no repaired own property for any migrated name (the migration eliminates the group's dependence on repaired members)");
+    Check(B139("(function(){ var el = document.createElement('x-mig139'); return (el.hasOwnProperty('getElementsByTagName') || el.hasOwnProperty('click')) ? 'yes' : 'no'; })()"),
+        "139: repair contrast -- an unmigrated class-table function still repairs to an own property, so the measurement discriminates");
+    Console.WriteLine("Descriptor-migration checks passed");
+}
+else Console.WriteLine("139: skipped (no Lexbor/JSC)");
+
+// ---- 140. A3.3 advisor findings A and B, and the setter
+// verification (finding C): prototype establishment failure is a
+// failed construction (the constructor body never runs against
+// the wrong prototype); a constructor returning a different
+// object fails the construction (Chrome for Testing 158 measured
+// at C:\dev\bprobe: no exception reaches page code, the element
+// stays uncustomized, no lifecycle, no retry); a custom setter
+// under a class-table attribute name runs on assignment.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ce140Fetch = new CE140Fetcher();
+    using var view140 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ce140Fetch), ce140Fetch, networkGrant);
+    await view140.NavigateAsync(new Uri("https://ce140.test/"));
+    await view140.RunScriptsAsync();
+    string S140(string s) => view140.Evaluate(s) as string ?? "";
+    bool B140(string s) => S140(s) == "yes";
+    Check(B140("(function(){ window.__fz = { body: 0, conn: 0 }; class XF extends HTMLElement { constructor() { super(); window.__fz.body++; } connectedCallback() { window.__fz.conn++; } } window.__XF = XF; Object.preventExtensions(document.getElementById('fz')); customElements.define('x-freeze', XF); var el = document.getElementById('fz'); return (window.__fz.body === 0 && window.__fz.conn === 0 && !(el instanceof XF) && Object.getPrototypeOf(el) !== XF.prototype) ? 'yes' : 'no'; })()"),
+        "140: a failed prototype establishment (non-extensible element) is a failed construction -- the constructor body never runs, no lifecycle, prototype not adopted");
+    Check(B140("(function(){ var ok = document.createElement('x-freeze'); return (window.__fz.body === 1 && ok instanceof window.__XF) ? 'yes' : 'no'; })()"),
+        "140: the same class constructs normally on an extensible element (the failure was the establishment, not the class)");
+    Check(B140("(function(){ window.__lf = { body: 0 }; function LegF() { window.__lf.body++; } LegF.prototype = Object.create(HTMLElement.prototype); LegF.prototype.constructor = LegF; window.__LegF = LegF; Object.preventExtensions(document.getElementById('lfz')); customElements.define('x-legfrz', LegF); var el = document.getElementById('lfz'); return (window.__lf.body === 0 && !(el instanceof LegF)) ? 'yes' : 'no'; })()"),
+        "140: the legacy-constructor path also fails the construction on establishment failure (the constructor is never invoked)");
+    Check(B140("(function(){ window.__xr = { conn: 0 }; class XR extends HTMLElement { constructor() { super(); return document.createElement('div'); } connectedCallback() { window.__xr.conn++; } } customElements.define('x-ret', XR); var el = document.getElementById('xr'); var created = document.createElement('x-ret'); document.getElementById('host140').appendChild(created); return (!(el instanceof XR) && !(created instanceof XR) && window.__xr.conn === 0 && el.tagName === 'X-RET' && created.tagName === 'X-RET') ? 'yes' : 'no'; })()"),
+        "140: a constructor returning a different object fails the construction on both the parser and createElement paths (Chrome-measured outcome: uncustomized, no lifecycle, insertion does not retry)");
+    Check(B140("(function(){ window.__xpConn = 0; class XP extends HTMLElement { constructor() { super(); return 42; } connectedCallback() { window.__xpConn++; } } customElements.define('x-prim140', XP); var el = document.createElement('x-prim140'); document.getElementById('host140').appendChild(el); return (!(el instanceof XP) && Object.getPrototypeOf(el) !== XP.prototype && window.__xpConn === 0) ? 'yes' : 'no'; })()"),
+        "140: a primitive return also fails the construction (Chrome-matched: the JSC [[Construct]] result is an object other than the wrapper, so the return-identity guard catches both return kinds)");
+    Check(B140("(function(){ window.__setId = []; class XS extends HTMLElement { set id(v) { window.__setId.push(v); } } customElements.define('x-set140', XS); var el = document.createElement('x-set140'); el.id = 'sentinel140'; return (window.__setId.length === 1 && window.__setId[0] === 'sentinel140' && el.getAttribute('id') === null) ? 'yes' : 'no'; })()"),
+        "140: a custom setter under a class-table attribute name (id) runs on assignment and the table setter does not write the attribute");
+    Console.WriteLine("Establishment/return-identity checks passed");
+}
+else Console.WriteLine("140: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -11990,6 +12115,38 @@ sealed class Tpl129Fetcher : PageFetcher
 /// a pre-existing element to upgrade, a pre-existing element
 /// whose constructor will throw, a template holding an inert
 /// custom element, and a host div.</summary>
+/// <summary>Serves the section-139 fixture: a host div with mixed
+/// content (element, text, element), a sibling, a text input and
+/// a shadow host.</summary>
+sealed class Mig139Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"host\"><p id=\"p1\">one</p>mid<span id=\"s1\">two</span></div>"
+        + "<div id=\"sib\"></div>"
+        + "<input id=\"inp\" type=\"text\">"
+        + "<div id=\"shadowhost\"></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section-140 fixture: pre-existing elements
+/// for the establishment-failure and return-identity upgrades, and
+/// a host div.</summary>
+sealed class CE140Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<x-freeze id=\"fz\"></x-freeze>"
+        + "<x-ret id=\"xr\"></x-ret>"
+        + "<x-legfrz id=\"lfz\"></x-legfrz>"
+        + "<div id=\"host140\"></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
 sealed class CE138Fetcher : PageFetcher
 {
     private const string Html = "<html><head></head><body>"
