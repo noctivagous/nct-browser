@@ -11333,6 +11333,128 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("152: skipped (no Lexbor/JSC)");
 
+// ---- 153. Guide-400 / home-feed diagnosis fixes (YouTube
+// parity programme, 2026-12-05). (A) The script transport
+// dropped author ENTITY headers: kevlar gzips its youtubei
+// bodies and says so with Content-Encoding: gzip; .NET
+// classifies that as a content header, the request-header
+// collection refused it, and the server answered 400
+// "Invalid JSON payload received" to compressed bytes sent
+// as plain JSON. (B) CharacterData's data / length left the
+// shared element class table for a dedicated character-data
+// class plus registered accessors on CharacterData.prototype:
+// in the table they claimed the names for every node, so
+// `element.data = rendererData` -- kevlar's renderer-data
+// idiom -- was silently swallowed on any element whose class
+// chain defines no data accessor, and the renderer subtree
+// under it (ytd-two-column-browse-results-renderer and the
+// home feed below it) never stamped.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // (A) A fetch() POST whose author headers include an entity
+    // header must arrive WITH that header and its exact body.
+    using var server153 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok153"));
+    server153.SetRoot("""
+        <html><head><title>153</title></head><body><script>
+        window.__r153 = {};
+        (async () => {
+          try {
+            var r = await fetch('/probe', { method: 'POST', headers: { 'Content-Encoding': 'gzip', 'X-Probe': 'yes' }, body: 'probe-body' });
+            window.__r153.status = r.status;
+          } catch (e) { window.__r153.status = -1; }
+        })();
+        </script></body></html>
+        """);
+    var fetcher153 = new PageFetcher();
+    using var view153 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher153), fetcher153, networkGrant);
+    await view153.NavigateAsync(new Uri($"http://127.0.0.1:{server153.Port}/"));
+    for (int i = 0; i < 200 && view153.Evaluate("window.__r153 && window.__r153.status") is not double; i++)
+    { view153.PumpScriptTasks(); await Task.Delay(25); }
+    Check(view153.Evaluate("window.__r153 && window.__r153.status") is double st153 && st153 == 200,
+        "153A: a fetch POST carrying an author Content-Encoding header resolves");
+    var probe153 = server153.Requests.Where(r => r.Path == "/probe").ToList();
+    Check(probe153.Count == 1 && probe153[0].Headers.TryGetValue("Content-Encoding", out var ce153) && ce153 == "gzip",
+        "153A: the author Content-Encoding header reached the server - a content header is applied to the content, not dropped at composition");
+    Check(probe153.Count == 1 && probe153[0].Headers.TryGetValue("X-Probe", out var xp153) && xp153 == "yes",
+        "153A: ordinary author request headers travel as before");
+    Check(probe153.Count == 1 && System.Text.Encoding.UTF8.GetString(probe153[0].Body ?? []) == "probe-body",
+        "153A: the request body bytes are unchanged");
+
+    // (B) The data / length migration, at the plat-probe shapes
+    // the diagnosis isolated.
+    using var server153b = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok153"));
+    server153b.SetRoot("""
+        <html><head><title>153b</title></head><body>
+        <div id="d"></div>
+        <script>
+        window.__b = {};
+        var probe = { marker: 'probe153' };
+        var d = document.getElementById('d');
+        d.data = probe;
+        window.__b.divReadback = (d.data === probe) ? 1 : 0;
+        var dd = Object.getOwnPropertyDescriptor(d, 'data');
+        window.__b.divDesc = (dd && dd.writable === true && !dd.get && dd.value === probe) ? 1 : 0;
+        window.__b.divLength = (function () { d.length = 7; return d.length === 7 ? 1 : 0; })();
+        window.__b.elementProtoData = Object.getOwnPropertyDescriptor(Element.prototype, 'data') ? 1 : 0;
+        var cdDesc = Object.getOwnPropertyDescriptor(CharacterData.prototype, 'data');
+        window.__b.cdProtoData = (cdDesc && cdDesc.get && cdDesc.set) ? 1 : 0;
+        var t = document.createTextNode('hi');
+        window.__b.textBefore = t.data;
+        window.__b.textLen = t.length;
+        t.data = 'bye!';
+        window.__b.textAfter = t.data + ':' + t.length + ':' + t.nodeValue;
+        try { t.length = 99; } catch (e) { }
+        window.__b.textLenAfter = t.length;
+        var holder153 = document.createElement('div');
+        holder153.innerHTML = '<!--note-->';
+        var c = holder153.firstChild;
+        window.__b.commentData = c.data;
+        window.__b.commentLen = c.length;
+        class WithData extends HTMLElement { get data() { return this._d; } set data(v) { this._d = v; } }
+        customElements.define('x-with-data', WithData);
+        var w = document.createElement('x-with-data');
+        w.data = probe;
+        window.__b.customAccessor = (w._d === probe && w.data === probe && !Object.prototype.hasOwnProperty.call(w, 'data')) ? 1 : 0;
+        class Plain extends HTMLElement { }
+        customElements.define('x-plain', Plain);
+        var pl = document.createElement('x-plain');
+        pl.data = probe;
+        window.__b.customPlain = (pl.data === probe) ? 1 : 0;
+        </script></body></html>
+        """);
+    var fetcher153b = new PageFetcher();
+    using var view153b = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher153b), fetcher153b, networkGrant);
+    await view153b.NavigateAsync(new Uri($"http://127.0.0.1:{server153b.Port}/"));
+    await view153b.RunScriptsAsync();
+    double B153(string key) => view153b.Evaluate($"window.__b.{key}") is double v ? v : -1;
+    string BS153(string key) => view153b.Evaluate($"window.__b.{key}") as string ?? "";
+    Check(B153("divReadback") == 1,
+        "153B: element.data = object lands as an expando and reads back identical (the renderer-data idiom)");
+    Check(B153("divDesc") == 1,
+        "153B: after assignment the element's own data descriptor is a plain writable data descriptor, as in a browser");
+    Check(B153("divLength") == 1,
+        "153B: element.length assignment likewise creates a readable expando (no table claim remains)");
+    Check(B153("elementProtoData") == 0,
+        "153B: Element.prototype carries no data member - the name is unclaimed outside CharacterData");
+    Check(B153("cdProtoData") == 1,
+        "153B: CharacterData.prototype carries the genuine data accessor (get + set)");
+    Check(BS153("textBefore") == "hi" && B153("textLen") == 2,
+        "153B: text.data / text.length read through the dedicated character-data class chain");
+    Check(BS153("textAfter") == "bye!:4:bye!",
+        "153B: text.data assignment writes the node data (and nodeValue/length follow)");
+    Check(B153("textLenAfter") == 4,
+        "153B: text.length is read-only - an assignment attempt does not change it");
+    Check(BS153("commentData") == "note" && B153("commentLen") == 4,
+        "153B: comment.data / comment.length read through the same chain (a parsed comment - document.createComment on the main Document is a separately recorded gap, not this fix's scope)");
+    Check(B153("customAccessor") == 1,
+        "153B: a custom element whose class declares a data accessor keeps it - the class setter runs, no own property shadows it");
+    Check(B153("customPlain") == 1,
+        "153B: a custom element with no data accessor takes the expando (the ytd-two-column shape)");
+    Console.WriteLine("Guide-400 / home-feed fix checks passed");
+}
+else Console.WriteLine("153: skipped (no Lexbor/JSC)");
+
+
 
 
 

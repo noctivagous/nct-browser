@@ -306,10 +306,23 @@ public class PageFetcher : IResourceFetcher
             if (pinned is not null) request.Options.Set(PinnedAddressesKey, pinned);
             if (originHeader is not null && (cross || (method is not "GET" && method is not "HEAD")))
                 request.Headers.TryAddWithoutValidation("Origin", originHeader);
+            // Author headers split by .NET's header model: most are
+            // request headers, but the entity headers (Content-Encoding,
+            // Content-Language, ...) are CONTENT headers -- the request
+            // collection refuses them (TryAddWithoutValidation returns
+            // false) and they must be applied to the content below.
+            // Dropping one silently is a live defect class: kevlar's
+            // youtubei calls gzip their JSON body and say so with
+            // Content-Encoding: gzip; without the header the server
+            // received compressed bytes as plain JSON and answered
+            // 400 "Invalid JSON payload received" (guide-400
+            // diagnosis, 2026-12-05).
+            List<KeyValuePair<string, string>>? contentHeaders = null;
             foreach (var (name, value) in authorHeaders)
             {
                 if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) continue; // carried by the content, below
-                request.Headers.TryAddWithoutValidation(name, value);
+                if (!request.Headers.TryAddWithoutValidation(name, value))
+                    (contentHeaders ??= new()).Add(new(name, value));
             }
             if (credentialed)
             {
@@ -321,6 +334,9 @@ public class PageFetcher : IResourceFetcher
             {
                 request.Content = new ByteArrayContent(body);
                 if (contentType is not null) request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
+                if (contentHeaders is not null)
+                    foreach (var (name, value) in contentHeaders)
+                        request.Content.Headers.TryAddWithoutValidation(name, value);
             }
             using var response = await (credentialed ? withCookies : withoutCookies).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (credentialed) StoreResponseCookies(current, response);
