@@ -348,9 +348,25 @@ public sealed class JavaScriptCoreEngine : IJsEngine
         }
     }
 
+    /// <summary>Advances the document's script-visible ready state
+    /// (A3.1): the view sets "interactive" at its DOMContentLoaded
+    /// step and "complete" at its load step, in dispatch order, so
+    /// document.readyState reads correctly inside the handlers
+    /// themselves.</summary>
+    public void SetDocumentReadyState(string state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.SetDocumentReadyState(state);
+        }
+    }
+
     /// <summary>Fires a lifecycle event at the window (DOMContentLoaded's
     /// window step, load) through the DOM bindings.</summary>
     public bool DispatchWindowEvent(string type)
+
     {
         ArgumentNullException.ThrowIfNull(type);
         lock (gate)

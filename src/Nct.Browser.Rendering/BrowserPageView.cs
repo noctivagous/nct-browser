@@ -3030,10 +3030,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // version moves and the next paint relayouts as usual.
         try
         {
+            engine.SetDocumentReadyState("interactive");
             engine.DispatchEvent(document.DocumentNode, "DOMContentLoaded");
             engine.DispatchWindowEvent("DOMContentLoaded");
+            engine.SetDocumentReadyState("complete");
             engine.DispatchWindowEvent("load");
         }
+
         catch (ObjectDisposedException) { diagnostics.Add("the page's script context was disposed during lifecycle events (page replaced)"); return diagnostics; }
         if (ReferenceEquals(current, context) && document.Version != context.ImageDiscoveryVersion)
             StartImageCollection(context, context.Uri, postScript: true);

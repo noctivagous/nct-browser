@@ -626,6 +626,12 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callDetachedImportNode = CallDetachedImportNode;
     private static readonly CallAsFunctionCallback callDetachedAdoptNode = CallDetachedAdoptNode;
     private static readonly CallAsFunctionCallback callDetachedGetElementById = CallDetachedGetElementById;
+    private static readonly GetPropertyCallback getDocumentScripts = GetDocumentScripts;
+    private static readonly GetPropertyCallback getDocumentReadyState = GetDocumentReadyState;
+    private static readonly GetPropertyCallback getDocumentVisibilityState = GetDocumentVisibilityState;
+    private static readonly CallAsFunctionCallback callDocumentHasFocus = CallDocumentHasFocus;
+    private static readonly GetPropertyCallback getDetachedScripts = GetDetachedScripts;
+    private static readonly GetPropertyCallback getDetachedReadyState = GetDetachedReadyState;
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
     private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
     private static readonly CallAsFunctionCallback callQuerySelectorAll = CallQuerySelectorAll;
@@ -1096,11 +1102,13 @@ internal sealed class DomBindings : IDisposable
     private readonly List<MutationObserverState> mutationObservers = [];
     // ---- Custom Elements + Shadow DOM (slice 109) ---------------------------
     // Registry per document/context: tag name (lowercase) -> definition.
-    // Customized state per node id; upgrade runs the user constructor
-    // with the wrapper as this (pending-node bridge for classes, direct
-    // call for plain functions), then adopts ctor.prototype onto the
-    // wrapper with Object.setPrototypeOf plus a static-function repair
-    // for the class-object quirk the wrappers carry.
+    // Customized state per node id. Construction follows the A3.2
+    // boundary: the pending-node bridge establishes ctor.prototype
+    // on the wrapper (plus the static-function repair for the
+    // class-object quirk the wrappers carry) when super() reaches
+    // the host HTMLElement constructor, BEFORE the constructor
+    // body executes; plain-function constructors get the same
+    // establishment before invocation with the wrapper as this.
     private sealed class CustomElementDefinition(string name, IntPtr ctor, string[] observedAttributes, bool isClass)
     {
         public string Name = name;
@@ -1111,7 +1119,12 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, CustomElementDefinition> customElementRegistry = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CustomElementDefinition> customizedElements = new(StringComparer.Ordinal);
     private readonly HashSet<string> upgradingIds = new(StringComparer.Ordinal);
-    private readonly Stack<BrowserDocument.Node> pendingUpgradeStack = new();
+    // A3.2 construction stack: one entry per in-flight custom
+    // element construction (see PendingConstruction below, declared
+    // with the construction machinery). failedElementIds is the
+    // spec's failed state: a throwing constructor's element is
+    // never retried and receives no lifecycle callbacks.
+    private readonly HashSet<string> failedElementIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<(IntPtr Resolve, IntPtr Reject)>> whenDefinedWaiters = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> shadowModes = new(StringComparer.Ordinal);
     private IntPtr shadowRootClass;
@@ -4577,6 +4590,68 @@ internal sealed class DomBindings : IDisposable
         return ptr;
     }
 
+    private readonly List<GetPropertyCallback> staticGetWrappers = new();
+
+    /// <summary>Wraps a static-value getter with the custom-element
+    /// prototype guard. A wrapper's class table is consulted as the
+    /// object's OWN property slot, ahead of its [[Prototype]] chain,
+    /// so for a customized element a table entry shadows a member
+    /// the element's class chain defines under the same name -- a
+    /// class accessor named e.g. `value` read as the table's
+    /// undefined instead of invoking the getter (section 138's
+    /// multilevel fixture). In the platform order the class chain
+    /// comes first: the platform members the table emulates live on
+    /// the interface prototypes BELOW the custom chain. So when the
+    /// receiver is a customized element whose current prototype
+    /// chain defines the name, the getter declines (a null return
+    /// makes JavaScriptCore continue the lookup into the chain --
+    /// JSCallbackObject::getStaticValue), and the chain's own
+    /// accessor or data property answers with the wrapper as
+    /// receiver. Non-customized receivers never decline. Static
+    /// FUNCTIONS cannot decline (the function table claims by
+    /// name), so a custom method named like a platform method
+    /// remains shadowed -- a recorded limitation of the
+    /// single-class wrapper model.</summary>
+    private GetPropertyCallback WrapStaticGet(string name, GetPropertyCallback raw)
+    {
+        GetPropertyCallback wrapped = (ctx, obj, propertyName, out exception) =>
+        {
+            if (DeclinesToCustomPrototype(ctx, obj, name))
+            {
+                exception = IntPtr.Zero;
+                return IntPtr.Zero;
+            }
+            return raw(ctx, obj, propertyName, out exception);
+        };
+        staticGetWrappers.Add(wrapped);
+        return wrapped;
+    }
+
+    private bool DeclinesToCustomPrototype(IntPtr ctx, IntPtr obj, string name)
+    {
+        // SafeTargetOf, not TargetOf: this guard runs for EVERY
+        // class's value reads, including classes whose private data
+        // is another target type (collections, class lists, ...),
+        // where TargetOf's unchecked cast would throw inside the
+        // JavaScriptCore callback.
+        var target = SafeTargetOf(obj);
+        if (target is null) return false;
+        // "Customized" spans the construction window itself: the
+        // prototype is established at the construction boundary,
+        // before the constructor body runs, while the element is
+        // only marked customized after the constructor returns --
+        // so an in-flight upgrade (upgradingIds, which also covers
+        // the lifecycle-callback phase) qualifies alongside the
+        // completed state.
+        if (!target.Bindings.customizedElements.ContainsKey(target.Node.Id)
+            && !target.Bindings.upgradingIds.Contains(target.Node.Id)) return false;
+        var proto = JSObjectGetPrototype(ctx, obj);
+        if (proto == IntPtr.Zero) return false;
+        var nameRef = JSStringCreateWithUTF8CString(name);
+        try { return JSObjectHasProperty(ctx, proto, nameRef); }
+        finally { JSStringRelease(nameRef); }
+    }
+
     private IntPtr BuildStaticValues((string Name, GetPropertyCallback? Get, SetPropertyCallback? Set, uint Attributes)[] entries)
     {
         var size = Marshal.SizeOf<JSStaticValue>();
@@ -4587,7 +4662,7 @@ internal sealed class DomBindings : IDisposable
             var entry = new JSStaticValue
             {
                 name = AllocUtf8(entries[i].Name),
-                getProperty = entries[i].Get is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(entries[i].Get),
+                getProperty = entries[i].Get is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(WrapStaticGet(entries[i].Name, entries[i].Get!)),
                 setProperty = entries[i].Set is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(entries[i].Set),
                 attributes = entries[i].Attributes
             };
@@ -6669,7 +6744,9 @@ internal sealed class DomBindings : IDisposable
         ("head", getDetachedHead, null, 2),
         ("body", getDetachedBody, null, 2),
         ("title", getDetachedTitle, setDetachedTitle, 0),
-        ("implementation", getDetachedImplementation, null, 2)
+        ("implementation", getDetachedImplementation, null, 2),
+        ("scripts", getDetachedScripts, null, 2),
+        ("readyState", getDetachedReadyState, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] DetachedDocumentFunctions() =>
@@ -7025,6 +7102,9 @@ internal sealed class DomBindings : IDisposable
         ("body", getBody, null, 2),
         ("head", getHead, null, 2),
         ("activeElement", getActiveElement, null, 2),
+        ("scripts", getDocumentScripts, null, 2),
+        ("readyState", getDocumentReadyState, null, 2),
+        ("visibilityState", getDocumentVisibilityState, null, 2),
         ("cookie", getDocumentCookie, setDocumentCookie, 0),
         ("implementation", getImplementation, null, 2),
         ("ownerDocument", getDocumentOwnerDocument, null, 2)
@@ -7046,7 +7126,8 @@ internal sealed class DomBindings : IDisposable
         ("getSelection", callDocumentGetSelection, 0),
         ("getAnimations", callDocumentGetAnimations, 0),
         ("importNode", callImportNode, 0),
-        ("adoptNode", callAdoptNode, 0)
+        ("adoptNode", callAdoptNode, 0),
+        ("hasFocus", callDocumentHasFocus, 0)
     ];
 
     private static IntPtr GetDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -7058,7 +7139,83 @@ internal sealed class DomBindings : IDisposable
         return root is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(root);
     }
 
+    // ---- A3.1: document.scripts and the lifecycle surface ----------
+    //
+    // document.scripts is a live HTMLCollection of the document's
+    // script elements in tree order: the LiveCollection machinery
+    // scoped at the document node, so the same collection object
+    // reflects later insertions and removals on every read, its
+    // entries are the shared per-node wrappers every other DOM API
+    // hands out, and Array.from / indexed / item / namedItem access
+    // behave as they do for getElementsByTagName. It cannot leak
+    // shadow-tree or template-content scripts: Descendants walks
+    // the light tree only (shadow roots and template contents live
+    // in the engine's side maps, never as children). It is a DOM
+    // surface only -- the navigation pipeline keeps its own script
+    // inventory for execution, a different concept that neither
+    // reads nor feeds this collection.
+
+    private static IntPtr GetDocumentScripts(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        return target.Bindings.MakeLiveCollection(target.Node, "tag", "script");
+    }
+
+    private static IntPtr GetDetachedScripts(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        if (state is null) return JSValueMakeNull(ctx);
+        return state.Bindings.MakeLiveCollection(state.Html, "tag", "script");
+    }
+
+    /// <summary>The document's ready state, driven by the view's
+    /// lifecycle: "loading" from bindings construction (the state
+    /// page scripts observe while they run), "interactive" when
+    /// the view reaches its DOMContentLoaded step, "complete" at
+    /// its load step (BrowserPageView sets both through the
+    /// engine, in dispatch order). A detached document is complete
+    /// at creation and reports so through its own table.</summary>
+    internal string DocumentReadyState { get; private set; } = "loading";
+
+    internal void SetDocumentReadyState(string state) => DocumentReadyState = state;
+
+    private static IntPtr GetDocumentReadyState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Bindings.DocumentReadyState ?? "complete");
+    }
+
+    private static IntPtr GetDetachedReadyState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, "complete");
+    }
+
+    private static IntPtr GetDocumentVisibilityState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, "visible");
+    }
+
+    /// <summary>document.hasFocus(): the page document holds focus
+    /// while its window is the focused surface. NCT presents one
+    /// page surface per window, focused while it is the active one;
+    /// the headless and windowed hosts both present it that way,
+    /// matching the Chrome baseline the diagnosis recorded (hasFocus
+    /// true on the served page).</summary>
+    private static IntPtr CallDocumentHasFocus(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        return JSValueMakeBoolean(ctx, target is not null);
+    }
+
     private static IntPtr GetBody(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
@@ -10033,7 +10190,19 @@ internal sealed class DomBindings : IDisposable
     private IntPtr elementStaticsTemplate;
     private IntPtr repairStaticsHelper;
     private IntPtr ordinaryInstanceOfHelper;
-    private readonly Stack<BrowserDocument.Node> servedUpgradeStack = new();
+    /// <summary>One in-flight custom-element construction (A3.2):
+    /// the pending node, its definition, whether the host bridge
+    /// has served it (super() reached the bridge exactly once),
+    /// and the wrapper's pre-construction prototype, restored if
+    /// the constructor fails.</summary>
+    private sealed class PendingConstruction(BrowserDocument.Node node, CustomElementDefinition definition)
+    {
+        public BrowserDocument.Node Node = node;
+        public CustomElementDefinition Definition = definition;
+        public bool Served;
+        public IntPtr PreviousPrototype = IntPtr.Zero;
+    }
+    private readonly Stack<PendingConstruction> pendingConstructionStack = new();
 
     private void InstallCustomElements()
     {
@@ -10272,96 +10441,159 @@ internal sealed class DomBindings : IDisposable
         catch { return true; }
     }
 
-    /// <summary>The host half of the HTMLElement constructor: during
-    /// an upgrade (a pending node is on the stack) it returns the
-    /// pending node's wrapper, so `new Ctor()` runs the derived
-    /// constructor with the wrapper as this. Any other construction
-    /// is the platform's illegal-constructor TypeError.</summary>
+    /// <summary>The wrapper's current [[Prototype]], read through
+    /// the native API. The script-helper version of this read was
+    /// silently dead: its source literal carried an extra closing
+    /// parenthesis, so the helper never evaluated, every read came
+    /// back Zero, and the failed-construction prototype rollback
+    /// in UpgradeElement (which restores the pre-construction
+    /// prototype only when it is non-Zero) never ran -- a throwing
+    /// constructor left the element wearing the class prototype
+    /// (section 118). The native call is the same one the realm
+    /// construction assertions use.</summary>
+    private IntPtr GetWrapperPrototype(IntPtr wrapper) => JSObjectGetPrototype(context, wrapper);
+
+    private void SetWrapperPrototype(IntPtr wrapper, IntPtr proto)
+    {
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, wrapper);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, proto);
+            JSObjectCallAsFunction(context, setPrototypeHelper, JSContextGetGlobalObject(context), 2, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private void RepairWrapperStatics(IntPtr wrapper)
+    {
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, wrapper);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, elementStaticsTemplate);
+            JSObjectCallAsFunction(context, repairStaticsHelper, JSContextGetGlobalObject(context), 2, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Establishes the custom prototype on a wrapper and
+    /// re-attaches any class-static members the adoption dropped
+    /// (missing names only, so a custom prototype member wins).
+    /// Called by the host bridge at construction entry (A3.2) and
+    /// by the legacy-constructor path before invocation.</summary>
+    private void EstablishCustomPrototype(IntPtr wrapper, CustomElementDefinition definition)
+    {
+        var proto = GetNamedProp(context, definition.Ctor, "prototype");
+        if (proto == IntPtr.Zero || JSValueIsUndefined(context, proto) || JSValueIsNull(context, proto)) return;
+        SetWrapperPrototype(wrapper, proto);
+        RepairWrapperStatics(wrapper);
+    }
+
+    /// <summary>The host half of the HTMLElement constructor: the
+    /// JS shim forwards new.target. At the A3.2 construction
+    /// boundary the bridge validates the construction state -- the
+    /// innermost pending construction must belong to new.target's
+    /// definition and must not have been served yet -- then
+    /// establishes the custom prototype on the pending node's
+    /// wrapper and returns the branded wrapper, so the constructor
+    /// body executes with the class prototype already in place.
+    /// Recorded deviations of this bridge: autonomous construction
+    /// (new on a custom constructor outside an upgrade) stays the
+    /// illegal-constructor TypeError, and a construction whose
+    /// new.target is not the definition's constructor (for example
+    /// Reflect.construct with a substituted new.target, or one
+    /// custom element's constructor constructing another) is
+    /// rejected rather than served the wrong wrapper -- the old
+    /// bridge silently served the pending wrapper in that case.
+    /// Any other construction is the platform's illegal-constructor
+    /// TypeError.</summary>
     private IntPtr ConstructHTMLElementFromHost(IntPtr ctx, IntPtr[] args)
     {
-        if (!disposed && pendingUpgradeStack.Count > 0)
+        if (!disposed && pendingConstructionStack.Count > 0)
         {
-            var node = pendingUpgradeStack.Peek();
-            servedUpgradeStack.Push(node);
-            return WrapElement(node);
+            var entry = pendingConstructionStack.Peek();
+            var newTarget = args.Length >= 1 ? args[0] : IntPtr.Zero;
+            if (newTarget == IntPtr.Zero || !JSValueIsStrictEqual(ctx, newTarget, entry.Definition.Ctor))
+            {
+                pendingHostException = MakeNamedError("TypeError", "Custom element construction: new.target does not match the element under construction.");
+                return JSValueMakeUndefined(ctx);
+            }
+            if (entry.Served)
+            {
+                pendingHostException = MakeNamedError("TypeError", "Custom element construction: the element under construction was already initialized.");
+                return JSValueMakeUndefined(ctx);
+            }
+            entry.Served = true;
+            var wrapper = WrapElement(entry.Node);
+            entry.PreviousPrototype = GetWrapperPrototype(wrapper);
+            EstablishCustomPrototype(wrapper, entry.Definition);
+            return wrapper;
         }
         pendingHostException = MakeNamedError("TypeError", "Illegal constructor.");
         return JSValueMakeUndefined(ctx);
     }
 
     /// <summary>Runs the user constructor for one element and marks
-    /// it customized. Classes construct via `new Ctor()` through the
-    /// pending-node bridge; plain functions are called with the
-    /// wrapper as this. A throwing constructor leaves the element
-    /// uncustomized and its exception is reported through the
-    /// engine's normal error reporting.</summary>
+    /// it customized. Classes construct via `new Ctor()` through
+    /// the pending-node bridge, which establishes the class
+    /// prototype at construction entry (A3.2); plain functions are
+    /// called with the wrapper as this after the same
+    /// establishment. A throwing constructor leaves the element in
+    /// the spec's failed state: the pre-construction prototype is
+    /// restored, the element is marked failed (never retried, no
+    /// lifecycle callbacks), and the exception is reported through
+    /// the engine's normal error reporting.</summary>
     private void UpgradeElement(BrowserDocument.Node node, CustomElementDefinition definition)
     {
-        if (disposed || customizedElements.ContainsKey(node.Id) || !upgradingIds.Add(node.Id)) return;
+        if (disposed || customizedElements.ContainsKey(node.Id) || failedElementIds.Contains(node.Id) || !upgradingIds.Add(node.Id)) return;
         try
         {
             if (disposed) return;
             var wrapper = WrapElement(node);
-            var servedBase = servedUpgradeStack.Count;
-            pendingUpgradeStack.Push(node);
             IntPtr exception = IntPtr.Zero;
-            try
-            {
-                if (definition.IsClass)
-                    JSObjectCallAsConstructor(context, definition.Ctor, 0, IntPtr.Zero, out exception);
-                else
-                    JSObjectCallAsFunction(context, definition.Ctor, wrapper, 0, IntPtr.Zero, out exception);
-            }
-            finally
-            {
-                if (pendingUpgradeStack.Count > 0 && ReferenceEquals(pendingUpgradeStack.Peek(), node))
-                    pendingUpgradeStack.Pop();
-            }
-            BrowserDocument.Node? served = null;
             if (definition.IsClass)
             {
-                served = servedUpgradeStack.Count == servedBase + 1 ? servedUpgradeStack.Pop() : null;
-                while (servedUpgradeStack.Count > servedBase) servedUpgradeStack.Pop();
+                var entry = new PendingConstruction(node, definition);
+                pendingConstructionStack.Push(entry);
+                try
+                {
+                    JSObjectCallAsConstructor(context, definition.Ctor, 0, IntPtr.Zero, out exception);
+                }
+                finally
+                {
+                    if (pendingConstructionStack.Count > 0 && ReferenceEquals(pendingConstructionStack.Peek(), entry))
+                        pendingConstructionStack.Pop();
+                }
+                if (exception != IntPtr.Zero)
+                {
+                    if (entry.Served && entry.PreviousPrototype != IntPtr.Zero)
+                        SetWrapperPrototype(wrapper, entry.PreviousPrototype);
+                    failedElementIds.Add(node.Id);
+                    scheduler.Errors.Add($"custom element '{definition.Name}' constructor: {ToManagedString(context, exception)}");
+                    return;
+                }
+                if (disposed) return;
+                if (!entry.Served)
+                {
+                    failedElementIds.Add(node.Id);
+                    scheduler.Errors.Add($"custom element '{definition.Name}': constructor did not initialize the upgraded element.");
+                    return;
+                }
             }
             else
             {
-                while (servedUpgradeStack.Count > servedBase) servedUpgradeStack.Pop();
-            }
-            if (exception != IntPtr.Zero)
-            {
-                scheduler.Errors.Add($"custom element '{definition.Name}' constructor: {ToManagedString(context, exception)}");
-                return;
-            }
-            if (disposed) return;
-            if (definition.IsClass && !ReferenceEquals(served, node))
-            {
-                scheduler.Errors.Add($"custom element '{definition.Name}': constructor did not initialize the upgraded element.");
-                return;
-            }
-            // The wrapper gains the custom prototype so prototype
-            // methods resolve; the repair pass re-attaches any
-            // static element functions the adoption dropped.
-            var proto = GetNamedProp(context, definition.Ctor, "prototype");
-            if (proto != IntPtr.Zero && !JSValueIsUndefined(context, proto) && !JSValueIsNull(context, proto))
-            {
-                var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
-                try
+                var previousPrototype = GetWrapperPrototype(wrapper);
+                EstablishCustomPrototype(wrapper, definition);
+                JSObjectCallAsFunction(context, definition.Ctor, wrapper, 0, IntPtr.Zero, out exception);
+                if (exception != IntPtr.Zero)
                 {
-                    Marshal.WriteIntPtr(buffer, 0, wrapper);
-                    Marshal.WriteIntPtr(buffer, IntPtr.Size, proto);
-                    JSObjectCallAsFunction(context, setPrototypeHelper, JSContextGetGlobalObject(context), 2, buffer, out var setEx);
-                    if (setEx != IntPtr.Zero)
-                    {
-                        scheduler.Errors.Add($"custom element '{definition.Name}' prototype adoption: {ToManagedString(context, setEx)}");
-                        return;
-                    }
-                    Marshal.WriteIntPtr(buffer, 0, wrapper);
-                    Marshal.WriteIntPtr(buffer, IntPtr.Size, elementStaticsTemplate);
-                    JSObjectCallAsFunction(context, repairStaticsHelper, JSContextGetGlobalObject(context), 2, buffer, out var repairEx);
-                    if (repairEx != IntPtr.Zero)
-                        scheduler.Errors.Add($"custom element '{definition.Name}' static repair: {ToManagedString(context, repairEx)}");
+                    if (previousPrototype != IntPtr.Zero) SetWrapperPrototype(wrapper, previousPrototype);
+                    failedElementIds.Add(node.Id);
+                    scheduler.Errors.Add($"custom element '{definition.Name}' constructor: {ToManagedString(context, exception)}");
+                    return;
                 }
-                finally { Marshal.FreeHGlobal(buffer); }
+                if (disposed) return;
             }
             customizedElements[node.Id] = definition;
             // Attributes already present replay as (name, null, value).
@@ -15109,6 +15341,7 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeFunctionWithCallback(IntPtr ctx, IntPtr name, CallAsFunctionCallback callAsFunction);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetPrototype(IntPtr ctx, IntPtr obj, IntPtr prototype);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPrototype(IntPtr ctx, IntPtr obj);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern bool JSObjectHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithCharacters([MarshalAs(UnmanagedType.LPArray)] ushort[] chars, nuint numChars);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int JSValueGetTypedArrayType(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetTypedArrayBytesPtr(IntPtr ctx, IntPtr obj, out nuint byteLength);
@@ -15147,6 +15380,7 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsString(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsUndefined(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsNull(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsStrictEqual(IntPtr ctx, IntPtr a, IntPtr b);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern bool JSObjectIsFunction(IntPtr ctx, IntPtr obj);

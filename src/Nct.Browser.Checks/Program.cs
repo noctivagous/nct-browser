@@ -9683,8 +9683,8 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check((view134b.Evaluate("(function(){ var el = document.getElementById('d'); var n = 0; el.addEventListener('x', function () { n++; }); el.dispatchEvent(new Event('x')); return (typeof window.__hits134 === 'undefined' && n === 1 && EventTarget.prototype.addEventListener !== window.__orig134) ? 'yes' : 'no'; })()") as string) == "yes",
         "134: realm separation - a second realm's EventTarget.prototype is a different object, untouched by the first realm's patch");
     var probe134 = S134Ev("(function(){ window.__pctor134 = 'unset'; class ProbeEl extends HTMLElement { constructor() { super(); window.__pctor134 = (Object.getPrototypeOf(this) === ProbeEl.prototype) ? 'ctor-visible' : 'ctor-not-visible'; } } customElements.define('x-probe134', ProbeEl); var el = document.createElement('x-probe134'); return window.__pctor134 + '/' + (Object.getPrototypeOf(el) === ProbeEl.prototype ? 'after-proto' : 'after-other'); })()");
-    Check(probe134.StartsWith("ctor-"),
-        $"134: ProbeElement probe (A3 input, recorded not fixed): constructor-time prototype visibility = {probe134}");
+    Check(probe134 == "ctor-visible/after-proto",
+        $"134: ProbeElement: the class prototype is established at construction entry (visible inside the constructor immediately after super()) and kept after return = {probe134}");
     Console.WriteLine("Browser realm-acceptance checks passed");
 }
 else Console.WriteLine("134: skipped (no Lexbor/JSC)");
@@ -9754,6 +9754,106 @@ if (JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser private-data lifetime checks passed");
 }
 else Console.WriteLine("136: skipped (no JSC)");
+
+// ---- 137. document.scripts + lifecycle surface (YouTube parity
+// programme, A3.1): document.scripts is a live HTMLCollection of
+// the document's script elements in tree order -- the surface the
+// base build's module loader scans (Array.from(document.scripts))
+// to locate its late chunks, whose absence was the base build's
+// proven first blocker. The checks pin: tree order, the exact
+// Array.from locator pattern, stable identity, indexed / item /
+// namedItem access, insertion and removal liveness, no shadow-tree
+// or template-content leakage (and appearance once stamped into
+// the light tree), and wrapper identity with the other DOM APIs.
+// The lifecycle companions are recorded as unindicted
+// completeness, not blocker fixes: readyState transitions
+// loading -> interactive (at DOMContentLoaded) -> complete (at
+// load), visibilityState, hasFocus.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var scripts137Fetch = new Scripts137Fetcher();
+    using var view137 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), scripts137Fetch), scripts137Fetch, networkGrant);
+    await view137.NavigateAsync(new Uri("https://scripts137.test/"));
+    await view137.RunScriptsAsync();
+    string S137(string s) => view137.Evaluate(s) as string ?? "";
+    bool B137(string s) => S137(s) == "yes";
+    Check(B137("typeof document.scripts === 'object' && document.scripts !== null ? 'yes' : 'no'"),
+        "137: document.scripts exists and is an object");
+    Check(B137("document.scripts.length === 4 ? 'yes' : 'no'"),
+        "137: the collection counts the document's four light-tree scripts (the template-content script is not counted)");
+    Check(B137("Array.from(document.scripts).map(function (s) { return s.id; }).join(',') === 's1,s2,s3,s4' ? 'yes' : 'no'"),
+        "137: Array.from(document.scripts) yields the script elements in tree order (the base build's locator pattern, no throw)");
+    Check(B137("(function(){ var hits = Array.from(document.scripts).filter(function (s) { return (s.getAttribute('src') || '').indexOf('/b.js') >= 0; }); window.__gate137 = hits.length === 1 && hits[0] === document.getElementById('s3'); return window.__gate137 ? 'yes' : 'no'; })()"),
+        "137: the locator selects the intended script by its src and the gate proceeds");
+    Check(B137("document.scripts === document.scripts && (document.scripts instanceof HTMLCollection) ? 'yes' : 'no'"),
+        "137: the collection object is stable across reads and is an HTMLCollection");
+    Check(B137("document.scripts[0] === document.getElementById('s1') && document.scripts[2] === document.querySelector('#s3') ? 'yes' : 'no'"),
+        "137: collection entries are the same wrappers the other DOM APIs hand out");
+    Check(B137("document.scripts.item(0).id === 's1' && document.scripts.item(99) === null && document.scripts.namedItem('named3').id === 's3' && document.scripts.namedItem('s2').id === 's2' && document.scripts.namedItem('nope') === null ? 'yes' : 'no'"),
+        "137: item() and namedItem() (by name and by id) resolve; misses read null");
+    Check(B137("(function(){ var s = document.createElement('script'); s.id = 's5'; document.body.appendChild(s); var grew = document.scripts.length === 5 && document.scripts[4] === s; var h = document.createElement('script'); h.id = 's0'; document.head.insertBefore(h, document.getElementById('s1')); var ordered = document.scripts.length === 6 && document.scripts[0] === h; document.body.removeChild(s); document.head.removeChild(h); var shrank = document.scripts.length === 4 && document.scripts[0].id === 's1'; return (grew && ordered && shrank) ? 'yes' : 'no'; })()"),
+        "137: insertion and removal are live, and order follows the tree (head insertion lands first)");
+    Check(B137("(function(){ var host = document.getElementById('host'); var root = host.attachShadow({ mode: 'open' }); var ss = document.createElement('script'); root.appendChild(ss); var noShadow = document.scripts.length === 4; document.body.appendChild(document.getElementById('tpl').content); var stamped = document.scripts.length === 5 && Array.from(document.scripts).some(function (s) { return s.id === 'tscript'; }); return (noShadow && stamped) ? 'yes' : 'no'; })()"),
+        "137: shadow-tree scripts never leak in; template-content scripts appear only once stamped into the light tree");
+    Check(B137("window.__rsDuring === 'loading' && window.__rsDcl === 'interactive' && window.__rsLoad === 'complete' && document.readyState === 'complete' ? 'yes' : 'no'"),
+        "137: readyState reads loading during script execution, interactive inside DOMContentLoaded, complete inside load and after");
+    Check(B137("document.visibilityState === 'visible' && typeof document.hasFocus === 'function' && document.hasFocus() === true ? 'yes' : 'no'"),
+        "137: visibilityState reads 'visible' and hasFocus() reports true (unindicted completeness)");
+    Check(B137("(function(){ var before = document.scripts.length; var d = document.implementation.createHTMLDocument('t'); var empty = d.scripts.length === 0 && d.readyState === 'complete'; var sc = d.createElement('script'); d.body.appendChild(sc); var live = d.scripts.length === 1 && d.scripts[0] === sc; return (empty && live && document.scripts.length === before) ? 'yes' : 'no'; })()"),
+        "137: a detached document has its own live scripts collection and a complete readyState; the page's collection is unaffected");
+    Console.WriteLine("Browser document-scripts checks passed");
+}
+else Console.WriteLine("137: skipped (no Lexbor/JSC)");
+
+// ---- 138. Constructor-time prototype visibility (YouTube parity
+// programme, A3.2): the advisor's construction boundary -- the
+// host HTMLElement bridge validates the construction state and
+// establishes the custom prototype on the wrapper BEFORE the
+// constructor body executes. The fixtures are the acceptance
+// list: ProbeElement correctness immediately after super(), a
+// Polymer-shaped constructor calling inherited init methods,
+// multilevel subclassing, native method invocation and
+// getter/setter inheritance during construction, upgrade
+// identity, nested construction without identity crossing,
+// constructor failure semantics (failed state, no lifecycle),
+// repeated-construction rejection, template inertness, the
+// autonomous-construction ban, and the legacy function
+// constructor path.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher138 = new CE138Fetcher();
+    using var view138 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher138), fetcher138);
+    await view138.NavigateAsync(new Uri("https://ce138.test/"));
+    await view138.RunScriptsAsync();
+    string S138(string s) => view138.Evaluate(s) as string ?? "";
+    bool B138(string s) => S138(s) == "yes";
+    Check(B138("(function(){ window.__r138 = {}; class Probe extends HTMLElement { constructor() { super(); var r = window.__r138; r.inst = (this instanceof Probe); r.proto = (Object.getPrototypeOf(this) === Probe.prototype); r.method = (typeof this.initThing === 'function') ? this.initThing() : 'missing'; this.appendChild(document.createTextNode('t')); r.native = (this.childNodes.length === 1); } initThing() { return 'init-ok'; } } customElements.define('x-probe138', Probe); var el = document.createElement('x-probe138'); var r = window.__r138; return (r.inst && r.proto && r.method === 'init-ok' && r.native && el instanceof Probe) ? 'yes' : 'no'; })()"),
+        "138: immediately after super() the wrapper is instanceof the class, carries the class prototype, resolves class-prototype methods, and native methods (appendChild) work during construction");
+    Check(B138("(function(){ window.__poly138 = {}; class Poly extends HTMLElement { constructor() { super(); this._initializeProperties(); } _initializeProperties() { this._props = { a: 1 }; this.attachShadow({ mode: 'open' }); } connectedCallback() { window.__poly138.connected = (this._props && this._props.a === 1); } } customElements.define('x-poly138', Poly); var el = document.createElement('x-poly138'); document.getElementById('host').appendChild(el); return (window.__poly138.connected === true && el.shadowRoot !== null) ? 'yes' : 'no'; })()"),
+        "138: a Polymer-shaped constructor calls an inherited init method that touches native state (attachShadow) during construction; connectedCallback then runs with the initialized state");
+    Check(B138("(function(){ window.__ml138 = {}; class Mid extends HTMLElement { midMethod() { return 'mid'; } get value() { return this._v; } set value(v) { this._v = v; } } class Leaf extends Mid { constructor() { super(); this.value = 42; window.__ml138 = { m: this.midMethod(), v: this.value, backed: this._v === 42 }; } } customElements.define('x-leaf138', Leaf); var el = document.createElement('x-leaf138'); var r = window.__ml138; return (r.m === 'mid' && r.v === 42 && r.backed && el instanceof Leaf && el instanceof Mid && el instanceof HTMLElement && Object.getPrototypeOf(el) === Leaf.prototype) ? 'yes' : 'no'; })()"),
+        "138: a multilevel subclass resolves through the full chain during construction, including an inherited getter/setter pair");
+    Check(B138("(function(){ var before = document.getElementById('pre'); class Pre extends HTMLElement { constructor() { super(); window.__pre138 = this; } } customElements.define('x-pre', Pre); return (document.getElementById('pre') === before && window.__pre138 === before && before instanceof Pre) ? 'yes' : 'no'; })()"),
+        "138: upgrade preserves the original wrapper identity (the constructor's this IS the pre-existing wrapper)");
+    Check(B138("(function(){ window.__nest138 = {}; class Inner extends HTMLElement { constructor() { super(); window.__nest138.innerThis = this; window.__nest138.innerOk = (this instanceof Inner); } } class Outer extends HTMLElement { constructor() { super(); this.inner = document.createElement('x-inner138'); window.__nest138.outerOk = (this instanceof Outer) && (Object.getPrototypeOf(this) === Outer.prototype); } } customElements.define('x-inner138', Inner); customElements.define('x-outer138', Outer); var o = document.createElement('x-outer138'); var r = window.__nest138; return (r.outerOk && r.innerOk && r.innerThis === o.inner && o.inner instanceof Inner && !(o.inner instanceof Outer)) ? 'yes' : 'no'; })()"),
+        "138: nested custom-element creation inside a constructor constructs the inner element with its own identity; the outer construction is undisturbed (construction-stack identities do not cross)");
+    Check(B138("(function(){ window.__th138 = { connected: false }; class Th extends HTMLElement { constructor() { super(); throw new Error('boom138'); } connectedCallback() { window.__th138.connected = true; } } customElements.define('x-throw', Th); var el = document.getElementById('th'); document.getElementById('host').appendChild(el); return (!window.__th138.connected && !(el instanceof Th) && Object.getPrototypeOf(el) !== Th.prototype) ? 'yes' : 'no'; })()"),
+        "138: a throwing constructor leaves the element in the failed state -- prototype rolled back (not instanceof), no lifecycle callbacks, and re-insertion does not retry the construction");
+    Check(B138("(function(){ window.__sn138 = ''; class Sneaky extends HTMLElement { constructor() { super(); try { Reflect.construct(HTMLElement, [], Sneaky); window.__sn138 = 'no-throw'; } catch (e) { window.__sn138 = 'threw'; } } } customElements.define('x-sneaky138', Sneaky); var el = document.createElement('x-sneaky138'); return (window.__sn138 === 'threw' && el instanceof Sneaky) ? 'yes' : 'no'; })()"),
+        "138: a repeated construction attempt for the element already under construction is rejected (bridge double-serve), and the outer construction still completes");
+    Check(B138("(function(){ window.__in138 = 0; class Inert extends HTMLElement { constructor() { super(); window.__in138++; } } customElements.define('x-inert', Inert); var beforeCount = window.__in138; var tpl = document.getElementById('tpl'); var stamped = document.importNode(tpl.content, true); document.getElementById('host').appendChild(stamped); return (beforeCount === 0 && window.__in138 === 1) ? 'yes' : 'no'; })()"),
+        "138: template-inert guarantees intact under the new construction path -- the template-content element is not constructed at define time and constructs exactly once when stamped into the light tree");
+    Check(B138("(function(){ class Auto extends HTMLElement {} customElements.define('x-auto138', Auto); try { var a = new Auto(); return 'no-throw'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'wrong'; } })()"),
+        "138: autonomous construction outside an upgrade remains the illegal-constructor TypeError");
+    Check(B138("(function(){ window.__leg138 = {}; function Legacy() { window.__leg138.thisOk = (this instanceof Legacy); window.__leg138.greetOk = (typeof this.greet === 'function') ? (this.greet() === 'hi') : false; } Legacy.prototype = Object.create(HTMLElement.prototype); Legacy.prototype.greet = function () { return 'hi'; }; Legacy.prototype.constructor = Legacy; customElements.define('x-legacy138', Legacy); var el = document.createElement('x-legacy138'); var r = window.__leg138; return (r.thisOk && r.greetOk && el instanceof Legacy && el.greet() === 'hi') ? 'yes' : 'no'; })()"),
+        "138: a legacy function constructor is invoked with the wrapper as receiver AFTER the prototype relationship is established (instanceof and prototype methods resolve inside the call)");
+    Console.WriteLine("Browser constructor-visibility checks passed");
+}
+else Console.WriteLine("138: skipped (no Lexbor/JSC)");
+
+
+
+
 
 
 
@@ -9926,7 +10026,32 @@ sealed class FlexColumnFetcher : PageFetcher
 /// <summary>Serves the section-118 fixture: a parser-created custom
 /// element (upgraded at define), a closed host, and light controls
 /// proving document rules still apply to light content.</summary>
+/// <summary>Serves the section-137 fixture: a page whose head and
+/// body carry four light-tree scripts (two external, two inline --
+/// the inline pair also records the readyState sequence), a
+/// template holding a fifth script in its content, and a host div
+/// for the shadow-leakage check. Non-page fetches return an empty
+/// script body.</summary>
+sealed class Scripts137Fetcher : PageFetcher
+{
+    private const string Html = "<html><head>"
+        + "<script id=\"s1\" src=\"https://scripts137.test/a.js\"></script>"
+        + "<script id=\"s2\">window.__order = [];</script>"
+        + "</head><body>"
+        + "<div id=\"host\"></div>"
+        + "<template id=\"tpl\"><script id=\"tscript\"></script></template>"
+        + "<script id=\"s3\" name=\"named3\" src=\"https://scripts137.test/b.js\"></script>"
+        + "<script id=\"s4\">window.__rsDuring = document.readyState; document.addEventListener('DOMContentLoaded', function(){ window.__rsDcl = document.readyState; }); window.addEventListener('load', function(){ window.__rsLoad = document.readyState; });</script>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(uri.AbsolutePath == "/"
+            ? new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html))
+            : new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("")));
+}
+
 sealed class ShadowDomFetcher : PageFetcher
+
 {
     private const string Html = "<html><head><style>"
         + ".tint { color: #0000ff; }"
@@ -11860,4 +11985,26 @@ sealed class Tpl129Fetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+/// <summary>Serves the section-138 constructor-visibility page:
+/// a pre-existing element to upgrade, a pre-existing element
+/// whose constructor will throw, a template holding an inert
+/// custom element, and a host div.</summary>
+sealed class CE138Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<x-pre id=\"pre\"></x-pre>"
+        + "<x-throw id=\"th\"></x-throw>"
+        + "<template id=\"tpl\"><x-inert id=\"inert1\"></x-inert></template>"
+        + "<div id=\"host\"></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+    }
 }
