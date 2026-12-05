@@ -5212,3 +5212,171 @@ recurrence, and no cause was established -- recorded as an
 unexplained, unreproduced anomaly, not a gate result.
 Diagnosis infrastructure left on the rig: C:\dev\operand-probe
 (harness + probes), C:\dev\iter-eval (beacon/fixture files).
+
+
+---
+
+ILLEGAL-INVOCATION DIAGNOSIS, CONTINUATION (2026-12-05): the
+receiver was the global Window; the chain that produced it is
+fully traced, and the mechanism is TWO missing platform surfaces
+the webcomponents bundle reads at load -- the Node interface
+constants and Element.prototype.matches. Both are fixed; the
+wall is down. Worktree C:\dev\nct-yt1 at feea755 + uncommitted
+changes (parent lands). The previous run's NCT_QS_TRACE
+instrumentation was kept and extended (a mutation-journal trace
+handler, same env gate); disposition follows the NCT_CE_TRACE
+precedent.
+
+Q1 -- _.rb / _.iB semantics (decoded from the captured bundle,
+kevlar_base_sync_mod_chunk). _.rb(p) wraps a node in kevlar's
+yf class (ShadyDOM-aware host/root forwarder; root = the
+element's shady root, host = its host). _.iB(p) wraps in QQW
+unless already wrapped or a Document; QQW's constructor sets
+this.node = p (or p.host for a ShadowRoot), and QQW.prototype
+.querySelector calls HTMLElement.prototype.querySelector with
+this.node as receiver. The throwing expression is
+_.iB(_.rb(this.hostElement).querySelector("#button"))
+.querySelector("yt-icon"). For the second call's receiver to be
+the global Window, _.iB's node must be null/undefined -- i.e.
+the FIRST query returned null/undefined, QQW stored it, and
+JSC's host-function this-substitution presented the null this
+as the global object at the native boundary (the QS trace's
+receiver description matches: the Window, chain
+Window>Window>EventTarget>Object). The brand rejection itself
+was correct behaviour.
+
+Q4 -- Chrome matrix (C:\dev\qs-chrome, output saved): Chrome's
+brand contract is per-interface and NOT interchangeable, and
+Window/null/undefined receivers throw "Illegal invocation" for
+every method source. NCT's rejection of the Window receiver
+matches Chrome exactly; the divergence is upstream, in what the
+chain produces. The brand check was never the defect.
+
+Q5 -- the element class is yt-icon-button (bundle class vI,
+Polymer Sr-registered: a plain class with a separate controller;
+this.hostElement is the host element; onPressedChanged_ is the
+"pressed" property observer, flushed from _flushProperties
+inside ytd-app's connectedCallback cascade).
+
+Q3 -- the dump discrepancy is RESOLVED, and the premise was
+wrong in an instructive way: there are no native shadow roots
+in EITHER browser for this page (Chrome baseline, live:
+ytd-app.shadowRoot = null, ytd-app.root = a DocumentFragment;
+the page runs the polyfill's shady emulation in both). The
+"shadowRoots=0" dump line was true and irrelevant. The real
+question was whether the shady stamp lands. The mutation
+journal (new QS-trace handler on document.Mutated) caught it in
+the act for yt-icon-button #1903: its 3 served children detach,
+then 5 template-clone children move in from the clone fragment
+-- comments, BUTTON #2043, yt-interaction -- ~3ms before the
+reject. Chrome's init-script capture shows the identical
+sequence (clear, then a 5-child fragment append). The stamp
+RUNS in NCT. What fails is the polyfill's own JS-level query
+over its logical tree: in neither browser does the first query
+reach a native querySelector (NCT QS trace + prototype hooks;
+Chrome init-script capture agrees), and in Chrome it returns
+the button while in NCT it returns null.
+
+Minimal reproduction (operand-probe, real app realm): a fresh
+host + ShadyDOM.wrap(host).attachShadow (emulated root) +
+template-clone stamp throws INSIDE the bundle --
+appendChild -> insertBefore -> Xb -> Qb -> Be:
+"a.getAttribute is not a function (In 'a.getAttribute('class')')"
+-- for ANY inserted node (element, fragment, text). Be is
+ShadyCSS's scope-name extractor; Xb guards it with
+a.nodeType !== Node.ELEMENT_NODE.
+
+ROOT CAUSE: Node.ELEMENT_NODE -- and all twelve Node
+constants -- were UNDEFINED in NCT (never installed on the
+interface). The bundle classifies nodes with
+node.nodeType === Node.ELEMENT_NODE everywhere (composed-tree
+walk pc(), scope guards Xb/Wb, sibling walks, textContent
+switches). With the constant undefined: (1) every real element
+(nodeType 1) FAILS the === test, so the composed querySelector
+search classifies every candidate as a non-element and returns
+null -- the first query's null, hence the Window receiver,
+hence the Illegal invocation; (2) the polyfill's own root
+objects, whose nodeType is likewise undefined, PASS the !==
+guard into Be, which calls getAttribute on them -- the stamp
+append throw (in the app the physical moves land first; the
+framework's flow reaches the flush anyway and dies at the
+query). One missing surface explains both observed failures.
+
+SECOND LAYER (revealed by fixing the first): the composed
+search matches candidates with na.call(node, selector), where
+na = Element.prototype.matches || ... captured at bundle load.
+Element.prototype.matches did not exist in NCT at all (no
+implementation anywhere), so na was undefined and the search
+threw "undefined is not an object (evaluating 'na.call')" once
+the constants let it walk. With both fixed, the fixture's
+root.querySelector('#button') returns the stamped button.
+
+FIXES (DomBindings.cs):
+- InstallNodeConstants: the twelve WebIDL nodeType constants
+  on the Node interface object and Node.prototype, WebIDL
+  constant descriptors (read-only, enumerable,
+  non-configurable), installed at realm setup.
+- Element.matches: new CallMatches over
+  BrowserSelector.Matches (document-node ancestor boundary),
+  registered on the Element prototype with a new
+  ReceiverBrand.ElementStrict (Element-kind, excluding the
+  fragment/shadow-root nodes the engine models as elements --
+  Chrome puts no matches on DocumentFragment at all).
+- The rest of the Element surface deliberately KEEPS the
+  A3.3 Node brand. An intermediate broadening of the brand to
+  the whole Element/HTMLElement/template groups was tried and
+  REVERTED on remeasurement evidence: Polymer's template walk
+  calls hasAttributes() on COMMENT nodes, NCT's wrappers serve
+  it, and the strict brand rejected it -- ytd-app's upgrade
+  failed with that rejection (4 rejects, 1 upgrade failure).
+  The suite did not catch this; the kevlar remeasurement did.
+  Recorded as the standing caution for brand work: NCT's
+  per-node service is broader than Chrome's per-interface
+  brands, and frameworks depend on the broader service.
+
+Fixture: Checks section 145 (12 checks) -- the constants'
+values/descriptors/prototype read-through, nodeType coherence,
+matches existence and dispatch identity, selector forms,
+ancestor context, detached elements, both brand rejections,
+and the reduced kevlar shape (template-clone stamp, then a
+composed walk in the bundle's own form: nodeType-constant gate
++ matches). One check records a PRE-EXISTING engine gap found
+on the way: BrowserSelector.Parse rejects comma selector lists
+("Unsupported selector syntax"), identically from matches and
+querySelector -- not a matches divergence; list support is an
+engine-parser item for a later tranche.
+
+Gates (worktree, explicit paths, build/run separate):
+Checks 2164/0 defaults, 2162/0 opt-out, 2164/0 FRAG_INDEX=0
+(baselines 2152/2150/2152 + 12 new). ParityChecks passed (the
+engine submodule is untouched by this tranche). Diff: two
+files (DomBindings.cs, Checks/Program.cs), zero new non-ASCII
+bytes.
+
+Kevlar remeasurement (final tree, single attempt): QS rejects
+0 (was 8); custom elements 79 upgrades SUCCESS / 0 FAILED (was
+50/0 at the rooting milestone); 87 connectedCallback DELIVER /
+0 THREW -- ytd-app's connectedCallback COMPLETES. Post-settle
+census: 1,345 elements (was 1,205), and the composed walk finds
+a yt-icon-button whose light children are the stamped template
+content ([#comment, #comment, #comment, BUTTON#button,
+YT-INTERACTION#interaction]) -- the Chrome end-state shape for
+that component. What this does NOT show: the full app tree
+(ytd-app's light children are still close to the served
+skeleton; renderer construction beyond the boot cascade is the
+next territory, with the dynamic-script stall the recorded
+prime suspect). Next candidates in the same defect class,
+measured but deliberately NOT changed in this tranche:
+Element.prototype.attachShadow and Node.prototype.getRootNode
+are both absent from the prototypes (instance dispatch works
+via class tables) -- they are the polyfill's two native-support
+detection inputs, and flipping them changes the bundle's mode
+detection, so they get their own measured step. Also recorded:
+NodeFilter's constants exist on the constructor object only
+(the polyfill reads them there; WebIDL would put them on the
+prototype too), and document.createComment is still absent on
+the main Document (pre-existing, from the iteration tranche).
+Diagnosis infrastructure added: operand-probe modes evalfile /
+eval2 / prehook + caphook/capdump, qs-chrome init-script
+support + caphook capture on the Chrome side
+(C:\dev\qs-chrome\cap-chrome-output.txt).
