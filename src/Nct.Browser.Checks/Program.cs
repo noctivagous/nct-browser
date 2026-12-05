@@ -10232,6 +10232,62 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("144: skipped (no Lexbor/JSC)");
 
+// ---- 145. Node constants and Element.matches.
+// The kevlar "Illegal invocation" mechanism, reduced by the QS
+// diagnosis (tasks-lists/youtube-capability-programme.md): the
+// webcomponents bundle classifies every node with
+// node.nodeType === Node.ELEMENT_NODE and matches candidates with
+// a matcher captured at load from Element.prototype.matches. NCT
+// had neither surface: the Node constants were undefined (so every
+// element failed the === test, the polyfill's composed-tree
+// querySelector search found nothing, the first scoped query in
+// yt-icon-button's onPressedChanged_ returned null, and the chain
+// _.iB(null).querySelector threw Illegal invocation on a
+// null-this receiver JSC presented as the global object), and
+// Element.matches did not exist at all (the composed search threw
+// "na.call" once the constants were fixed). The emulated
+// shadow-root stamp also threw inside the bundle: its scope guard
+// nodeType !== Node.ELEMENT_NODE passed the polyfill's own root
+// object (whose nodeType is likewise undefined) into a getAttribute
+// call. This section pins both surfaces and the reduced lifecycle
+// shape: a template-clone stamp followed by a composed walk in the
+// bundle's own form (nodeType-constant gate + matches).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var nc145Fetch = new NC145Fetcher();
+    using var view145 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), nc145Fetch), nc145Fetch, networkGrant);
+    await view145.NavigateAsync(new Uri("https://nc145.test/"));
+    await view145.RunScriptsAsync();
+    string S145(string s) => view145.Evaluate(s) as string ?? "";
+    bool B145(string s) => S145(s) == "yes";
+    Check(B145("(function(){ var names = ['ELEMENT_NODE','ATTRIBUTE_NODE','TEXT_NODE','CDATA_SECTION_NODE','ENTITY_REFERENCE_NODE','ENTITY_NODE','PROCESSING_INSTRUCTION_NODE','COMMENT_NODE','DOCUMENT_NODE','DOCUMENT_TYPE_NODE','DOCUMENT_FRAGMENT_NODE','NOTATION_NODE']; var values = [1,2,3,4,5,6,7,8,9,10,11,12]; for (var i = 0; i < names.length; i++) if (Node[names[i]] !== values[i]) return 'no'; return 'yes'; })()"),
+        "145: Node carries all twelve WebIDL nodeType constants with their standard values");
+    Check(B145("(function(){ var d = Object.getOwnPropertyDescriptor(Node, 'ELEMENT_NODE'); return (d && d.value === 1 && d.writable === false && d.enumerable === true && d.configurable === false) ? 'yes' : 'no'; })()"),
+        "145: a Node constant has the WebIDL constant descriptor (read-only, enumerable, non-configurable)");
+    Check(B145("(function(){ var el = document.createElement('div'); return (Node.prototype.ELEMENT_NODE === 1 && el.ELEMENT_NODE === 1 && el.DOCUMENT_FRAGMENT_NODE === 11) ? 'yes' : 'no'; })()"),
+        "145: the constants are on Node.prototype and read through to instances");
+    Check(B145("(function(){ var b = document.getElementById('button'); var f = document.createDocumentFragment(); var t = document.createTextNode('x'); return (b.nodeType === Node.ELEMENT_NODE && f.nodeType === Node.DOCUMENT_FRAGMENT_NODE && t.nodeType === Node.TEXT_NODE && document.nodeType === Node.DOCUMENT_NODE) ? 'yes' : 'no'; })()"),
+        "145: nodeType values cohere with the constants (the polyfill's classification comparisons)");
+    Check(B145("(function(){ return (typeof Element.prototype.matches === 'function' && document.getElementById('button').matches === Element.prototype.matches) ? 'yes' : 'no'; })()"),
+        "145: Element.prototype.matches exists and is the function instances dispatch to (the bundle captures it from the prototype)");
+    Check(B145("(function(){ var b = document.getElementById('button'); return (b.matches('button') && b.matches('#button') && b.matches('.style-scope') && b.matches('button.style-scope.yt-icon-button')) ? 'yes' : 'no'; })()"),
+        "145: matches() accepts tag, id, class and compound selectors");
+    Check(B145("(function(){ var b = document.getElementById('button'); try { return (b.matches('#outer #button') && b.matches('div.wrap > button') && !b.matches('a') && !b.matches('#ic')) ? 'yes' : 'no'; } catch (e) { return 'no'; } })()"),
+        "145: matches() honours ancestor context and non-matches");
+    Check(B145("(function(){ var b = document.getElementById('button'); var m = 'no', q = 'no'; try { b.matches('span, button'); } catch (e) { m = 'yes'; } try { document.querySelector('span, button'); } catch (e) { q = 'yes'; } return (m === 'yes' && q === 'yes') ? 'yes' : 'no'; })()"),
+        "145: a selector LIST throws from matches() exactly as from querySelector -- BrowserSelector has no list support (pre-existing engine gap, recorded in the ledger; not a matches divergence");
+    Check(B145("(function(){ var el = document.createElement('yt-icon-button'); el.setAttribute('class', 'style-scope'); return (el.matches('yt-icon-button.style-scope') && !el.matches('#button')) ? 'yes' : 'no'; })()"),
+        "145: matches() works on a detached element");
+    Check(B145("(function(){ try { Element.prototype.matches.call(document, 'div'); return 'no'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'no'; } })()"),
+        "145: matches() on a foreign receiver throws Illegal invocation (the registered brand check)");
+    Check(B145("(function(){ try { Element.prototype.matches.call(document.getElementById('tpl').content, 'div'); return 'no'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'no'; } })()"),
+        "145: matches() on a template-content fragment receiver also throws -- matches carries the strict Element brand, excluding NCT's fragment/shadow-root nodes, which the engine models as Element-kind (the rest of the Element surface keeps the Node brand -- Polymer's template walk calls hasAttributes() on comment nodes and NCT serves it");
+    Check(B145("(function(){ var host = document.getElementById('host'); var tpl = document.getElementById('tpl'); host.appendChild(tpl.content.cloneNode(true)); function walk(n) { for (var c = n.firstChild; c; c = c.nextSibling) { if (c.nodeType === Node.ELEMENT_NODE && c.matches('#stamped')) return c; var r = walk(c); if (r) return r; } return null; } var found = walk(host); return (found && found.id === 'stamped') ? 'yes' : 'no'; })()"),
+        "145: the reduced kevlar shape -- a template-clone stamp, then a composed walk gated on Node.ELEMENT_NODE testing matches('#stamped'), finds the stamped button");
+    Console.WriteLine("Node constants + Element.matches checks passed");
+}
+else Console.WriteLine("145: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -12462,6 +12518,18 @@ sealed class CE138Fetcher : PageFetcher
         check(uri);
         return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
     }
+}
+
+sealed class NC145Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"outer\" class=\"wrap\"><button id=\"button\" class=\"style-scope yt-icon-button\"><span id=\"ic\"></span></button></div>"
+        + "<template id=\"tpl\"><button id=\"stamped\" class=\"style-scope yt-icon-button\"></button></template>"
+        + "<div id=\"host\"></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
 sealed class GC144Fetcher : PageFetcher

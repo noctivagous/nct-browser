@@ -154,6 +154,15 @@ internal sealed class DomBindings : IDisposable
         if (CeTraceEnabled) BrowserDebugLog.Log("cetrace", $"b#{InstanceId} ctx=0x{context:X} {message}");
     }
 
+    // Registered-member brand trace (NCT_QS_TRACE=1, inert by
+    // default): every brand REJECTION in the A3.3 registry is
+    // logged with the receiver classification, so an Illegal
+    // invocation splits into an identity failure (SafeTargetOf
+    // null: the receiver carries no Target private data) and a
+    // classification failure (a recognized target the brand
+    // rejects), with the exact inputs the brand consulted.
+    private static bool QsTraceEnabled => Environment.GetEnvironmentVariable("NCT_QS_TRACE") == "1";
+
     /// <summary>Renders a JS exception value for the CE trace:
     /// name, message and stack when the value carries them (an
     /// Error object), else its plain string form. Never throws;
@@ -681,6 +690,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getDetachedReadyState = GetDetachedReadyState;
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
     private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
+    private static readonly CallAsFunctionCallback callMatches = CallMatches;
     private static readonly CallAsFunctionCallback callQuerySelectorAll = CallQuerySelectorAll;
     private static readonly CallAsFunctionCallback callGetElementsByTagName = CallGetElementsByTagName;
     private static readonly CallAsFunctionCallback callGetElementsByClassName = CallGetElementsByClassName;
@@ -7601,6 +7611,27 @@ internal sealed class DomBindings : IDisposable
 
     private static BrowserDocument.Node? ScopeOf(IntPtr thisObject) => TargetOf(thisObject)?.Node;
 
+    /// <summary>Element.matches: single-node selector matching
+    /// against the document-wide ancestor boundary. Registered on
+    /// the Element interface prototype (group 4) -- it was absent
+    /// entirely, and prototype-capturing consumers (the
+    /// webcomponents bundle captures Element.prototype.matches at
+    /// load as its composed-tree matcher) read undefined and threw
+    /// on first use.</summary>
+    private static IntPtr CallMatches(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeBoolean(ctx, false);
+        var matched = false;
+        Guard(ctx, ref exception, () =>
+        {
+            var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
+            matched = selector.Matches(target.Bindings.document, target.Bindings.document.DocumentNode, target.Node);
+        });
+        return JSValueMakeBoolean(ctx, matched);
+    }
+
     private static IntPtr CallQuerySelector(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -7612,6 +7643,23 @@ internal sealed class DomBindings : IDisposable
             var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
             found = selector.QueryAll(target.Bindings.document, target.Node).FirstOrDefault();
         });
+        if (QsTraceEnabled)
+        {
+            var sel = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (true)
+            {
+                var node = target.Node;
+                var doc = target.Bindings.document;
+                var shadow = node.Kind == BrowserNodeKind.Element ? doc.ShadowRootOf(node) : null;
+                var shadowInfo = "shadow=n/a";
+                if (shadow is not null)
+                {
+                    var inShadow = BrowserSelector.Parse(sel).QueryAll(doc, shadow).FirstOrDefault();
+                    shadowInfo = $"shadowChildren={shadow.Children.Count} inShadow={(inShadow is null ? "null" : inShadow.Name + "#" + inShadow.Id)}";
+                }
+                BrowserDebugLog.Log("qstrace", $"QS sel={(sel.Length > 40 ? sel.Substring(0, 40) : sel)} recv kind={node.Kind} name={node.Name ?? "<null>"} id={node.Id} isShadow={(doc.HostOf(node) is not null)} isFrag={target.Bindings.fragmentIds.Contains(node.Id)} hasShadow={(shadow is not null)} {shadowInfo} found={(found is null ? "null" : found.Name + "#" + found.Id)}");
+            }
+        }
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(found);
     }
 
@@ -7626,6 +7674,12 @@ internal sealed class DomBindings : IDisposable
             var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
             found = selector.QueryAll(target.Bindings.document, target.Node);
         });
+        if (QsTraceEnabled)
+        {
+            var selAll = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (selAll.Length > 40) selAll = selAll.Substring(0, 40);
+            BrowserDebugLog.Log("qstrace", $"QSA sel={selAll} recv kind={target.Node.Kind} name={target.Node.Name ?? "<null>"} id={target.Node.Id} found={found.Count}");
+        }
         return target.Bindings.MakeNodeList(found.Select(n => target.Bindings.WrapNode(n)).ToArray());
     }
 
@@ -9633,19 +9687,130 @@ internal sealed class DomBindings : IDisposable
     /// wrapper's chain and by forged .call from any wrapper);
     /// Fragment adds fragment-ness (a tracked fragment id or a
     /// shadow root), for the same reason.</summary>
-    private enum ReceiverBrand { Node, Document, Fragment }
+    private enum ReceiverBrand { Node, Document, Fragment, ElementStrict }
 
     private static Target? BrandTarget(ReceiverBrand brand, IntPtr receiver)
     {
         var target = SafeTargetOf(receiver);
-        if (target is null) return null;
-        return brand switch
+        if (target is null)
+        {
+            if (QsTraceEnabled)
+                BrowserDebugLog.Log("qstrace", $"brand={brand} REJECT identity: SafeTargetOf=null (receiver carries no Target private data)");
+            return null;
+        }
+        var accepted = brand switch
         {
             ReceiverBrand.Node => target,
+            // ElementStrict is the pure Element brand: an
+            // Element-kind node that is neither a fragment nor a
+            // shadow root. It is used only by members Chrome does
+            // not put on non-element nodes at all (matches is the
+            // first). The rest of the Element surface keeps the
+            // Node brand: NCT's wrappers resolve it for every node
+            // kind, and frameworks depend on that service --
+            // Polymer's template walk calls hasAttributes() on
+            // comment nodes and the A3.3 state served it (the
+            // strict brand rejected it and ytd-app's upgrade
+            // failed on the rejection; see the ledger).
+            ReceiverBrand.ElementStrict => target.Node.Kind == BrowserNodeKind.Element
+                && !target.Bindings.fragmentIds.Contains(target.Node.Id)
+                && target.Bindings.document.HostOf(target.Node) is null ? target : null,
             ReceiverBrand.Document => target.Node.Kind == BrowserNodeKind.Document ? target : null,
             ReceiverBrand.Fragment => target.Bindings.fragmentIds.Contains(target.Node.Id) || target.Bindings.document.HostOf(target.Node) is not null ? target : null,
             _ => null,
         };
+        if (accepted is null && QsTraceEnabled)
+            BrowserDebugLog.Log("qstrace", $"brand={brand} REJECT classification: b#{target.Bindings.InstanceId} kind={target.Node.Kind} name={target.Node.Name ?? "<null>"} id={target.Node.Id} inFragmentIds={target.Bindings.fragmentIds.Contains(target.Node.Id)} hostOf={(target.Bindings.document.HostOf(target.Node) is not null)} templateHostOf={(target.Bindings.document.TemplateHostOf(target.Node) is not null)}");
+        return accepted;
+    }
+
+    /// <summary>QS-trace only: describes a receiver that carries
+    /// no Target private data, from inside the realm at the moment
+    /// of rejection (tag, node fields, own keys, prototype chain,
+    /// JS stack), so a foreign receiver can be told apart from a
+    /// null one and from a platform wrapper. Never throws.</summary>
+    private string DescribeForeignReceiver(IntPtr receiver)
+    {
+        try
+        {
+            if (qsDescribeHelper == IntPtr.Zero)
+                qsDescribeHelper = EvaluateFunction("((function (o) { function tag(x) { try { return Object.prototype.toString.call(x); } catch (e) { return '<err>'; } } function cn(x) { try { var c = x && x.constructor; return c && c.name ? c.name : ''; } catch (e) { return '<err>'; } } var parts = []; parts.push('tag=' + tag(o)); parts.push('typeof=' + typeof o); try { parts.push('nodeType=' + o.nodeType); } catch (e) { parts.push('nodeType=<err>'); } try { parts.push('nodeName=' + o.nodeName); } catch (e) { parts.push('nodeName=<err>'); } try { parts.push('own=' + Object.getOwnPropertyNames(o).slice(0, 24).join(',')); } catch (e) { parts.push('own=<err>'); } var chain = []; var p = o; var d = 0; while (p && d < 8) { chain.push(cn(p) || tag(p)); p = Object.getPrototypeOf(p); d++; } parts.push('chain=' + chain.join('>')); try { parts.push('hasNodeProp=' + ('node' in o)); } catch (e) { } try { if (o && typeof o === 'object' && 'node' in o) parts.push('o.node tag=' + tag(o.node) + ' nodeName=' + o.node.nodeName); } catch (e) { parts.push('o.node=<err>'); } try { parts.push('stack=' + String(new Error().stack).split('\\n').slice(1, 7).join(' | ')); } catch (e) { } return parts.join(' ;; '); }))");
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+            try
+            {
+                Marshal.WriteIntPtr(buffer, 0, receiver);
+                var result = JSObjectCallAsFunction(context, qsDescribeHelper, JSContextGetGlobalObject(context), 1, buffer, out _);
+                return result == IntPtr.Zero ? "<no result>" : ToManagedString(context, result);
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        catch (Exception ex) { return "<describe failed: " + ex.Message + ">"; }
+    }
+
+    /// <summary>QS-trace only: at the kevlar yt-icon rejection,
+    /// dump where #button and tp-yt-paper-button elements exist in
+    /// the composed tree (light DOM + every shadow tree), so a
+    /// query-scope divergence can be told apart from a template
+    /// that was never stamped. Never throws.</summary>
+    private void DumpComposedStateForQsTrace()
+    {
+        try
+        {
+            var doc = document;
+            var lightButton = BrowserSelector.Parse("#button").QueryAll(doc, doc.DocumentNode).FirstOrDefault();
+            BrowserDebugLog.Log("qstrace", $"composed: lightDOM #button={(lightButton is null ? "null" : lightButton.Name + "#" + lightButton.Id)} shadowRoots={doc.ShadowRoots.Count} templateContents={doc.TemplateContents.Count}");
+            foreach (var shadow in doc.ShadowRoots)
+            {
+                var host = doc.HostOf(shadow);
+                var inShadow = BrowserSelector.Parse("#button").QueryAll(doc, shadow).FirstOrDefault();
+                var childNames = string.Join(",", shadow.Children.Take(12).Select(c => c.Name ?? "?"));
+                BrowserDebugLog.Log("qstrace", $"composed: shadow of host={(host is null ? "?" : host.Name + "#" + host.Id)} children={shadow.Children.Count} [{childNames}] #button={(inShadow is null ? "null" : inShadow.Name + "#" + inShadow.Id)}");
+            }
+            foreach (var content in doc.TemplateContents)
+            {
+                var host = doc.TemplateHostOf(content);
+                var inContent = BrowserSelector.Parse("#button").QueryAll(doc, content).FirstOrDefault();
+                var icons = BrowserSelector.Parse("yt-icon-button").QueryAll(doc, content).Count;
+                var childNames = string.Join(",", content.Children.Take(12).Select(c => c.Name ?? "?"));
+                BrowserDebugLog.Log("qstrace", $"composed: template of host={(host is null ? "?" : host.Name + "#" + host.Id)} children={content.Children.Count} [{childNames}] #button={(inContent is null ? "null" : inContent.Name + "#" + inContent.Id)} icons={icons}");
+            }
+            var frags = doc.Descendants(doc.DocumentNode).Where(n => n.Name == "#document-fragment").ToArray();
+            foreach (var frag in frags.Take(10))
+            {
+                var th = doc.TemplateHostOf(frag);
+                var sh = doc.HostOf(frag);
+                var btn = BrowserSelector.Parse("#button").QueryAll(doc, frag).FirstOrDefault();
+                var childNames = string.Join(",", frag.Children.Take(10).Select(c => c.Name ?? "?"));
+                BrowserDebugLog.Log("qstrace", $"composed: fragment id={frag.Id} templateHost={(th is null ? "null" : th.Name + "#" + th.Id)} shadowHost={(sh is null ? "null" : sh.Name + "#" + sh.Id)} children={frag.Children.Count} [{childNames}] #button={(btn is null ? "null" : btn.Name + "#" + btn.Id)}");
+            }
+            BrowserDebugLog.Log("qstrace", $"composed: fragments reachable from document={frags.Length}");
+            var iconHosts = BrowserSelector.Parse("yt-icon-button").QueryAll(doc, doc.DocumentNode);
+            foreach (var icon in iconHosts.Take(6))
+            {
+                var sr = doc.ShadowRootOf(icon);
+                var parent = icon.Parent;
+                BrowserDebugLog.Log("qstrace", $"composed: iconbutton id={icon.Id} parent={(parent is null ? "null" : parent.Name + "#" + parent.Id)} shadowRoot={(sr is null ? "null" : sr.Id)} lightChildren={icon.Children.Count}");
+            }
+            BrowserDebugLog.Log("qstrace", $"composed: iconbuttons in light DOM={iconHosts.Count}");
+            var iconNodes = doc.Descendants(doc.DocumentNode).Where(n => n.Name == "yt-icon-button").ToArray();
+            foreach (var icon in iconNodes.Take(4))
+            {
+                var chain = new System.Collections.Generic.List<string>();
+                for (var n = icon; n is not null && chain.Count < 7; n = n.Parent)
+                    chain.Add(n.Name + "#" + n.Id);
+                var sr2 = doc.ShadowRootOf(icon);
+                BrowserDebugLog.Log("qstrace", $"composed: iconnode id={icon.Id} chain={string.Join(" <- ", chain)} shadowRoot={(sr2 is null ? "null" : sr2.Id)} children={icon.Children.Count} [{string.Join(",", icon.Children.Take(8).Select(c => c.Name ?? "?"))}]");
+            }
+            BrowserDebugLog.Log("qstrace", $"composed: iconnodes via Descendants={iconNodes.Length}");
+            var mast = doc.Descendants(doc.DocumentNode).FirstOrDefault(n => n.Name == "ytd-masthead");
+            if (mast is not null)
+            {
+                var sub = doc.Descendants(mast);
+                var hist = string.Join(",", sub.Where(n => n.Kind == BrowserNodeKind.Element).GroupBy(n => n.Name).OrderByDescending(g => g.Count()).Take(18).Select(g => g.Key + "x" + g.Count()));
+                BrowserDebugLog.Log("qstrace", $"composed: masthead id={mast.Id} descendants={sub.Count} [{hist}]");
+            }
+        }
+        catch (Exception ex) { BrowserDebugLog.Log("qstrace", "composed dump failed: " + ex.Message); }
     }
 
     private IntPtr InvokeRegisteredGetter(IntPtr ctx, IntPtr receiver, string name, GetPropertyCallback impl, ReceiverBrand brand, out IntPtr exception)
@@ -9653,6 +9818,8 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         if (BrandTarget(brand, receiver) is null)
         {
+            if (QsTraceEnabled)
+                BrowserDebugLog.Log("qstrace", $"b#{InstanceId} member=get {name} brand={brand} REJECT");
             exception = MakeNamedError("TypeError", "Illegal invocation");
             return JSValueMakeUndefined(ctx);
         }
@@ -9667,6 +9834,8 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         if (BrandTarget(brand, receiver) is null)
         {
+            if (QsTraceEnabled)
+                BrowserDebugLog.Log("qstrace", $"b#{InstanceId} member=set {name} brand={brand} REJECT");
             exception = MakeNamedError("TypeError", "Illegal invocation");
             return true;
         }
@@ -9681,6 +9850,18 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         if (BrandTarget(brand, receiver) is null)
         {
+            if (QsTraceEnabled)
+            {
+                var arg0 = count >= 1 && JSValueIsString(ctx, ReadArg(arguments, 0)) ? ToManagedString(ctx, ReadArg(arguments, 0)) : "<none>";
+                if (arg0.Length > 80) arg0 = arg0.Substring(0, 80);
+                BrowserDebugLog.Log("qstrace", $"b#{InstanceId} member={impl.Method.Name} brand={brand} REJECT arg0={arg0}");
+                if (SafeTargetOf(receiver) is null)
+                {
+                    BrowserDebugLog.Log("qstrace", "foreign receiver: " + DescribeForeignReceiver(receiver));
+                    if (impl.Method.Name == "CallQuerySelector")
+                        DumpComposedStateForQsTrace();
+                }
+            }
             exception = MakeNamedError("TypeError", "Illegal invocation");
             return JSValueMakeUndefined(ctx);
         }
@@ -9953,6 +10134,38 @@ internal sealed class DomBindings : IDisposable
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
+    /// <summary>The Node interface's WebIDL constants (nodeType
+    /// discriminants). Frameworks and polyfills branch on them
+    /// constantly -- the webcomponents bundle's composed-tree walk
+    /// tests node.nodeType === Node.ELEMENT_NODE for every node, so
+    /// with the constants absent (undefined) every comparison
+    /// misclassifies: real elements fail the === test (the composed
+    /// querySelector search finds nothing) and the polyfill's own
+    /// root objects, whose nodeType is also undefined, pass the !==
+    /// guard into code that calls getAttribute on them (the emulated
+    /// shadow-root append throws). Installed on the interface object
+    /// and the interface prototype with the WebIDL constant
+    /// descriptor (read-only, enumerable, non-configurable), so
+    /// instances read them through the prototype chain.</summary>
+    private void InstallNodeConstants()
+    {
+        RunScript("""
+            (function () {
+              var values = {
+                ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3,
+                CDATA_SECTION_NODE: 4, ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6,
+                PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
+                DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12
+              };
+              var descriptors = {};
+              for (var name in values)
+                descriptors[name] = { value: values[name], writable: false, enumerable: true, configurable: false };
+              Object.defineProperties(Node, descriptors);
+              Object.defineProperties(Node.prototype, descriptors);
+            })()
+            """);
+    }
+
     private void InstallInterfaces()
     {
         SetGlobal("postMessage", MakeHostFunction("windowPostMessage"));
@@ -9963,6 +10176,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("__nctConstructComment", MakeHostFunction("constructCommentHost"));
         var eventTargetPrototype = InstallEventTargetInterface();
         nodePrototype = MakeInterface("Node", eventTargetPrototype, InterfaceKind.Illegal);
+        InstallNodeConstants();
         elementPrototype = MakeInterface("Element", nodePrototype, InterfaceKind.Illegal);
         htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.HtmlElement);
         documentPrototype = MakeInterface("Document", nodePrototype, InterfaceKind.Illegal);
@@ -10083,6 +10297,11 @@ internal sealed class DomBindings : IDisposable
             ("replaceChildren", CallReplaceChildren, 0),
             ("focus", CallFocus, 0),
             ("blur", CallBlur, 0));
+        // Element.matches: the strict Element brand (see
+        // BrandTarget). Registered on the Element prototype, where
+        // prototype-capturing consumers read it.
+        DefineRegisteredMethods(elementPrototype, ReceiverBrand.ElementStrict,
+            ("matches", CallMatches, 1));
         // (5) Document operations.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
             ("children", GetChildren, null),
@@ -11360,6 +11579,7 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr elementStaticsTemplate;
     private IntPtr repairStaticsHelper;
+    private IntPtr qsDescribeHelper;
     private IntPtr ordinaryInstanceOfHelper;
     /// <summary>One in-flight custom-element construction (A3.2):
     /// the pending node, its definition, whether the host bridge
@@ -11378,6 +11598,7 @@ internal sealed class DomBindings : IDisposable
     private void InstallCustomElements()
     {
         document.Mutated += OnDocumentMutatedForCustomElements;
+        document.Mutated += OnDocumentMutatedForQsTrace;
         // A pristine element wrapper to copy static functions from:
         // setPrototypeOf on a class-object wrapper drops its static
         // function table on this build (see MakeWrapper), so an
@@ -11448,6 +11669,8 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null) return JSValueMakeNull(ctx);
+        if (QsTraceEnabled)
+            BrowserDebugLog.Log("qstrace", $"attachShadow host name={target.Node.Name ?? "<null>"} id={target.Node.Id} kind={target.Node.Kind}");
         if (target.Node.Kind != BrowserNodeKind.Element)
         { exception = target.Bindings.MakeNamedError("NotSupportedError", "attachShadow requires an element host."); return JSValueMakeUndefined(ctx); }
         string? mode = null;
@@ -11967,6 +12190,32 @@ internal sealed class DomBindings : IDisposable
     /// the connected boundary fires disconnected (for a connected
     /// old parent) then connected (for a connected new parent), as
     /// the removal-then-insertion steps do.</summary>
+    /// <summary>QS-trace only: watch the mutation journal for the
+    /// kevlar stamp moves -- fragment insertions and any mutation
+    /// whose node or parent is a yt-icon-button. Never throws.</summary>
+    private void OnDocumentMutatedForQsTrace(BrowserMutation mutation)
+    {
+        if (!QsTraceEnabled || disposed) return;
+        if (mutation.Kind is "attribute" or "text") return;
+        try
+        {
+            var node = document.GetById(mutation.NodeId);
+            if (node is null) return;
+            var newParent = mutation.NewParentId is { } np ? document.GetById(np) : null;
+            var oldParent = mutation.OldParentId is { } op ? document.GetById(op) : null;
+            var isFrag = node.Name == "#document-fragment";
+            var isIcon = node.Name == "yt-icon-button";
+            var parentIcon = newParent?.Name == "yt-icon-button" || oldParent?.Name == "yt-icon-button";
+            if (!isFrag && !isIcon && !parentIcon) return;
+            var kids = isFrag || isIcon
+                ? $" kids={node.Children.Count} [{string.Join(",", node.Children.Take(8).Select(c => c.Name ?? "?"))}]"
+                : "";
+            var btn = isFrag ? BrowserSelector.Parse("#button").QueryAll(document, node).FirstOrDefault() : null;
+            BrowserDebugLog.Log("qstrace", $"mut kind={mutation.Kind} node={node.Name}#{node.Id}{kids} oldParent={(oldParent is null ? "null" : oldParent.Name + "#" + oldParent.Id)} newParent={(newParent is null ? "null" : newParent.Name + "#" + newParent.Id)}" + (isFrag ? $" fragHasButton={(btn is null ? "no" : btn.Name + "#" + btn.Id)}" : ""));
+        }
+        catch { /* trace only */ }
+    }
+
     private void OnDocumentMutatedForCustomElements(BrowserMutation mutation)
     {
         if (disposed) return;
