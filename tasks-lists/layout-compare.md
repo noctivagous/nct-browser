@@ -1152,3 +1152,109 @@ tasks-lists/youtube-capability-programme.md, A3.3 + A3.4.
   headless-flag fixtures above are its verification.
   No engine change. NO commits by the agent - the parent
   lands.
+
+## Geometry backlog cluster 1: heights - the rem root font size (2026-12-05)
+
+Decomposition of the first equivalent-state comparison's height error
+(86 pairs; beyond-tolerance dominated by dh, median |dh| 23.6, NCT
+taller): the positive mass was a small set of UNIFORM per-subtree
+atoms, not noise - mini-guide entries +23.6 each (dy accumulating
++23.6 per entry down the stack), the feed-nudge chain +71.2, the
+page-manager chain +95.2, masthead title +17.0, subtitle +42.0. The
+atomic sources were rem-sized TEXT: the mini-guide label span
+measured 25.6 where Chrome measured 16.0. Structural outliers were
+identified separately and are NOT this cluster: the guide-drawer set
+(dh -800/-744; Chrome boxes the closed drawer at full viewport
+height, NCT at 0/content height) and ytd-app (dh -528.8; Chrome
+fills the viewport, NCT is content-height) - a different backlog
+item (app-shell/viewport sizing states).
+
+Discrimination (minimal pages, product headless compare, both
+engines): px-based pages covering multi-line text at 10-24px in
+Arial and the Roboto stack, line-height normal/px/unitless, nesting
+depth 5, sibling stacks, flex column, grid, padding-only blocks,
+fixed heights, buttons/inputs, inline spans, inline-block, strut
+and vertical-align probes ALL PASSED within tolerance - font
+metrics, line-height:normal resolution, strut/baseline, margin
+collapsing, and per-line/per-block/per-stack accumulation are
+exonerated for px lengths. The rem pages MISMATCHED exactly: with
+html{font-size:10px}, NCT rendered 1rem as 16px (line height 25.6,
+identical to its own px-16 control) where Chrome rendered 10px
+(16.0, its px-10 control); 1.4rem NCT 35.8 vs Chrome 22.4; 2rem
+51.2 vs 32.0; identical under a 62.5% root; em was correct in both.
+The live mini-guide span's numbers (25.6 vs 16.0) are the fixture's
+numbers verbatim. Accumulation class: per-LINE at the wrong size,
+compounding through stacks - not a per-block offset.
+
+MECHANISM: rem resolved against a constant 16 (or the element's own
+font size) everywhere, never the root element's computed font size.
+Sites: the engine cascade's font-size context (parentPx, 16,
+parentPx) - so font-size:1.4rem computed to 22.4px in the cascade
+itself on a 10px root - the cascade's line-height baking context,
+the layout context used for nearly all lengths, the clip-edge and
+line-height ad-hoc contexts, and the transform helpers (one read
+rem as em). YouTube's CSS is rem-based on a 10px root, so nearly
+every text element rendered at 1.6x: taller lines, wider text
+(extra wraps), taller stacks - while constrained container widths
+stayed exact (dw ~ 0). The engine owns the defect (cascade +
+layout contexts).
+
+FIX (engine): CssFontSize.Resolve takes the root size; the cascade
+tracks the root element's computed font size down its preorder
+walk (the root itself resolves against the initial 16, per CSS
+Values 4) and threads it into font-size and line-height
+resolution; layout learns the same root size at Layout() entry
+and every length context uses it (box lengths, clip edges,
+line-height, transform origin/steps/font-size). Recorded scope
+limits: shadow-scope cascade computations keep the initial 16
+(the document root size is not threaded into the shadow cascade;
+kevlar is shady/light-DOM so unaffected); media-query rem is
+untouched (spec: the initial value); the browser repo's PAINT-side
+parallel length resolvers (shadows, transforms, visual effects,
+animation timing, image source selection) carry the same
+hardcoded-16 pattern - they do not move layout boxes and are
+recorded as the same defect class for a later tranche; the
+engine's TypeScript port was not updated (programme precedent:
+engine fixes land C#-first).
+
+FIXTURES: Checks section 157 (14 checks): root at 10px - computed
+font-size strings resolve through the root (1rem -> "10px",
+1.4rem -> "14px"), rem in width/height/padding/line-height and
+text line heights match the Chrome-measured values; a root whose
+own font-size is in rem resolves against the initial 16 and
+re-bases rem below it (html{font-size:2rem}: root 32px, 1rem
+below = 51.2px line, 0.5rem = 25.6px); with no root rule the base
+stays 16. All Chrome values measured with the product compare on
+controlled pages before the fix. GATES (worktree, explicit paths,
+build/run separate): defaults 2436, three-opt-out 2434,
+FRAG_INDEX=0 2436, ParityChecks 0 - baselines 2422/2420/2422/0
+plus the 14 new checks; certified JSC verified in the output;
+no flakes.
+
+REMEASUREMENT (state settle, same predicate, same serving class;
+86 pairs, same correspondence, same clusters): within tolerance
+12 -> 13; median |dh| beyond tolerance 23.6 -> 8.0; median |dy|
+20.6 -> 14.0; dh = 0 pairs 23 -> 36; client edge-error median
+47.2 -> 31.5. The rem signature mass (+23.6 x16, +71.2 x6,
++95.2 x6, +42..+44) is GONE: every rem-driven text box measured
+is now exact - mini-guide label 16.0 = 16.0, nudge title 29 = 29,
+subtitle 17 = 17, text-container 64 = 64. Residual atoms for the
+backlog, all smaller and none of them rem: (a) yt-interaction
+inside each mini-guide entry is 90 tall where Chrome has 76 (the
+anchor itself is exact at 76; the entry follows the interaction
+in NCT, the anchor in Chrome) - a positioned-overlay sizing atom,
++14 x12 rows, and it alone drives the remaining mini-guide dy
+accumulation (+14/+28/+42); (b) a +8 atom inside the feed nudge
+below the text container and +24 in the rich-grid chain above
+#contents (chain total +32, was +95.2); (c) ytd-logo +43 -
+present before, unchanged by this fix; (d) the guide-drawer /
+ytd-app structural set (-800/-744/-592) - unchanged, the separate
+app-shell sizing cluster. One earlier NCT draw timed out at the
+application-state stage (the unconstructed serving state recorded
+before); the retry settled complete on both sides. Slashdot
+state-mode re-run: verdict MISMATCH as before (758 -> 751
+compared, serving variance; both sides settled complete) - no
+regression in kind on an ordinary page. Changed files (engine):
+CssValues.cs, Cascade.cs, DocumentLayout.cs; (browser):
+src/Nct.Browser.Checks/Program.cs, this list, the capability
+ledger. NO commits by the agent - the parent lands.

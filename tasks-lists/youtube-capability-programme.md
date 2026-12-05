@@ -7822,3 +7822,43 @@ output. Changed files:
 src/Nct.Browser.Rendering/BrowserPageView.cs,
 src/Nct.Browser.Checks/Program.cs, this list. NO engine
 change. NO commits by the agent -- the parent lands.
+- GEOMETRY BACKLOG CLUSTER 1 (HEIGHTS) CLOSED - THE MECHANISM WAS
+  REM, NOT FONT METRICS (2026-12-05, Checks section 157):
+  decomposition of the first equivalent-state comparison showed
+  the height error was uniform per-subtree atoms over rem-sized
+  text (mini-guide entries +23.6, nudge chain +71.2, page chain
+  +95.2; label span 25.6 vs Chrome 16.0), with the guide-drawer
+  (-800) and ytd-app (-528.8) outliers identified as a separate
+  app-shell sizing cluster. Minimal-page discrimination exonerated
+  font metrics, line-height:normal, strut/baseline, margin
+  collapsing and per-line/block/stack accumulation for px lengths
+  (nine controlled pages, all within tolerance in both engines)
+  and isolated rem: on a 10px root NCT resolved 1rem as 16px
+  everywhere - the cascade's font-size context, its line-height
+  baking, and essentially every layout length context carried a
+  hardcoded 16 (one transform path read rem as em). YouTube's CSS
+  is rem-based on a 10px root, so text rendered at 1.6x - taller
+  lines, extra wraps, taller stacks, exact container widths.
+  FIX (engine): the root element's computed font size is tracked
+  by the cascade (the root itself resolves against the initial
+  16) and threaded through font-size, line-height and all layout
+  length contexts. Section 157 (14 checks) pins the
+  Chrome-measured contract including the root-in-rem re-basing
+  rule and the no-root-rule default. Gates 2436/2434/2436/0
+  (baselines 2422/2420/2422/0 + 14). REMEASUREMENT (same 86-pair
+  state-settled comparison): median |dh| beyond tolerance
+  23.6 -> 8.0, dh = 0 pairs 23 -> 36, the rem signature mass
+  gone - every rem-driven text box exact (label 16.0, title 29,
+  subtitle 17). Residual atoms recorded in the layout-compare
+  record: yt-interaction +14 (positioned-overlay sizing),
+  nudge +8 / grid-chain +24, ytd-logo +43 (pre-existing),
+  guide-drawer/ytd-app structural set (separate cluster).
+  Recorded scope limits: shadow-scope cascade keeps the initial
+  16; the browser's paint-side parallel length resolvers carry
+  the same hardcoded-16 pattern (no box movement; later tranche);
+  engine TS port not updated (C#-first precedent). Slashdot
+  state-mode unchanged in kind (MISMATCH, its own backlog).
+  Changed files (engine): CssValues.cs, Cascade.cs,
+  DocumentLayout.cs; (browser): src/Nct.Browser.Checks/Program.cs,
+  tasks-lists/layout-compare.md, this list. NO commits by the
+  agent - the parent lands.
