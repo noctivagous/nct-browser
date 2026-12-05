@@ -10050,6 +10050,145 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("141: skipped (no Lexbor/JSC)");
 
+// ---- 142. Iteration protocols I: DOMTokenList + NodeList.
+// The kevlar ytd-app connectedCallback died on
+// "TypeError: {} is not iterable" iterating
+// for (let x of p.classList): DOMTokenList had no
+// Symbol.iterator (and no length / item / indexed access at
+// all). Chrome measurement (Chrome for Testing 158, fixtures
+// recorded in tasks-lists/youtube-capability-programme.md):
+// the collection prototypes hold the realm's OWN Array
+// iteration functions by identity, so their iterators are
+// genuine ArrayIterators over the list object -- index-based
+// LIVE semantics (an appended item is visited; removing the
+// visited item skips the next), forEach snapshots the length
+// at entry, and receivers are generic (no brand check).
+// NCT now captures the Array intrinsics at realm
+// initialization and installs them on the genuine interface
+// prototypes; DOMTokenList and childNodes became dedicated
+// callback classes serving live length + indexed access from
+// native storage, querySelectorAll NodeLists keep a static
+// snapshot storage.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var iter142Fetch = new Iter142Fetcher();
+    using var view142 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), iter142Fetch), iter142Fetch, networkGrant);
+    await view142.NavigateAsync(new Uri("https://iter142.test/"));
+    await view142.RunScriptsAsync();
+    string S142(string s) => view142.Evaluate(s) as string ?? "";
+    bool B142(string s) => S142(s) == "yes";
+    Check(B142("(function(){ var cl = document.getElementById('host').classList; return (typeof DOMTokenList === 'function' && cl instanceof DOMTokenList && DOMTokenList.prototype.isPrototypeOf(cl)) ? 'yes' : 'no'; })()"),
+        "142: DOMTokenList interface exists; classList is an instance with the genuine prototype in its chain");
+    Check(B142("(function(){ var P = DOMTokenList.prototype; return (P.values === Array.prototype.values && P[Symbol.iterator] === P.values && P.keys === Array.prototype.keys && P.entries === Array.prototype.entries && P.forEach === Array.prototype.forEach) ? 'yes' : 'no'; })()"),
+        "142: DOMTokenList.prototype holds the realm Array intrinsics by identity (Chrome-measured); Symbol.iterator === values");
+    Check(B142("(function(){ var di = Object.getOwnPropertyDescriptor(DOMTokenList.prototype, Symbol.iterator); var dv = Object.getOwnPropertyDescriptor(DOMTokenList.prototype, 'values'); return (di.writable && !di.enumerable && di.configurable && dv.writable && dv.enumerable && dv.configurable) ? 'yes' : 'no'; })()"),
+        "142: Symbol.iterator is a non-enumerable data property and values an enumerable one on DOMTokenList.prototype (Web IDL shapes)");
+    Check(B142("Object.prototype.toString.call(document.getElementById('host').classList) === '[object DOMTokenList]' ? 'yes' : 'no'"),
+        "142: Object.prototype.toString of a classList reads [object DOMTokenList]");
+    Check(B142("(function(){ var cl = document.getElementById('host').classList; return (cl.length === 3 && cl.item(0) === 'a' && cl.item(2) === 'c' && cl.item(3) === null && cl[0] === 'a' && cl[1] === 'b' && cl.value === 'a b c' && String(cl) === 'a b c') ? 'yes' : 'no'; })()"),
+        "142: DOMTokenList length / item / indexed access / value / stringifier over the class attribute");
+    Check(B142("(function(){ var h = document.getElementById('host'); return (h.classList === h.classList) ? 'yes' : 'no'; })()"),
+        "142: classList identity is stable across repeated access");
+    Check(B142("(function(){ var cl = document.getElementById('host').classList; var out = []; for (var x of cl) out.push(x); return (out.join(',') === 'a,b,c' && [...cl].join(',') === 'a,b,c' && Array.from(cl).join(',') === 'a,b,c') ? 'yes' : 'no'; })()"),
+        "142: for-of, spread and Array.from over classList all yield the token sequence (the kevlar iteration)");
+    Check(B142("(function(){ var cl = document.getElementById('host').classList; var e = [...cl.entries()]; return (e.length === 3 && e[0][0] === 0 && e[0][1] === 'a' && e[2][1] === 'c' && [...cl.keys()].join(',') === '0,1,2') ? 'yes' : 'no'; })()"),
+        "142: DOMTokenList entries yield [index, token] pairs and keys yield indices");
+    Check(B142("(function(){ var cl = document.getElementById('host').classList; var seen = []; var marker = {}; cl.forEach(function (v, i, l) { seen.push(v + i + (l === cl) + (this === marker)); }, marker); return (seen.join('|') === 'a0truetrue|b1truetrue|c2truetrue') ? 'yes' : 'no'; })()"),
+        "142: DOMTokenList forEach passes (value, index, the list) and the thisArg as receiver");
+    Check(B142("(function(){ var cl = document.getElementById('host').classList; var t = 'sentinel'; cl.forEach(function () { 'use strict'; if (t === 'sentinel') t = this; }); return (t === undefined) ? 'yes' : 'no'; })()"),
+        "142: DOMTokenList forEach with no thisArg gives an undefined receiver in strict mode");
+    Check(B142("(function(){ var e = document.createElement('div'); e.setAttribute('class', 'x x y'); return (e.classList.length === 2 && [...e.classList].join(',') === 'x,y' && e.classList[1] === 'y' && e.classList.item(1) === 'y') ? 'yes' : 'no'; })()"),
+        "142: duplicate tokens collapse at parse (ordered set): class='x x y' has length 2");
+    Check(B142("(function(){ var e = document.createElement('div'); e.className = 'a b c'; var it = e.classList[Symbol.iterator](); var out = [it.next().value]; e.classList.add('z'); var s; while (!(s = it.next()).done) out.push(s.value); return (out.join(',') === 'a,b,c,z') ? 'yes' : 'no'; })()"),
+        "142: mutation during iteration -- a token appended mid-iteration is visited (index-based live semantics, Chrome-measured)");
+    Check(B142("(function(){ var e = document.createElement('div'); e.className = 'a b c'; var it = e.classList[Symbol.iterator](); var out = [it.next().value]; e.classList.remove('a'); var s; while (!(s = it.next()).done) out.push(s.value); return (out.join(',') === 'a,c') ? 'yes' : 'no'; })()"),
+        "142: mutation during iteration -- removing the visited token skips the next (Chrome-measured)");
+    Check(B142("(function(){ var e = document.createElement('div'); e.className = 'a b c'; var it = e.classList[Symbol.iterator](); var out = [it.next().value]; e.classList.remove('b'); var s; while (!(s = it.next()).done) out.push(s.value); return (out.join(',') === 'a,c') ? 'yes' : 'no'; })()"),
+        "142: mutation during iteration -- removing the next token means it is never yielded (Chrome-measured)");
+    Check(B142("(function(){ var e = document.createElement('div'); e.className = 'p q r'; var out = []; e.classList.forEach(function (v) { out.push(v); e.classList.remove(v); }); return (out.join(',') === 'p,r' && e.classList.length === 1) ? 'yes' : 'no'; })()"),
+        "142: forEach removing the current token visits p then r (Array forEach hole-skipping, Chrome-measured)");
+    Check(B142("(function(){ var e = document.createElement('div'); e.className = 'p q'; var out = []; e.classList.forEach(function (v) { out.push(v); e.classList.add('r'); }); return (out.join(',') === 'p,q') ? 'yes' : 'no'; })()"),
+        "142: forEach snapshots the length at entry -- a token appended during forEach is not visited (Chrome-measured)");
+    Check(B142("(function(){ var it = DOMTokenList.prototype.values.call({}); return (it.next().done === true) ? 'yes' : 'no'; })()"),
+        "142: values on a plain-object receiver yields an immediately-done iterator (generic Array semantics, no brand check)");
+    Check(B142("(function(){ try { DOMTokenList.prototype.values.call(null); return 'no'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'no'; } })()"),
+        "142: values on a null receiver throws the Array TypeError (generic semantics, Chrome-measured)");
+    Check(B142("(function(){ var out = []; var it = DOMTokenList.prototype.values.call({ length: 2, 0: 'x', 1: 'y' }); var s; while (!(s = it.next()).done) out.push(s.value); var seen = []; DOMTokenList.prototype.forEach.call({ length: 2, 0: 'x', 1: 'y' }, function (v, i) { seen.push(v + i); }); return (out.join(',') === 'x,y' && seen.join(',') === 'x0,y1') ? 'yes' : 'no'; })()"),
+        "142: values / forEach on a plain array-like receiver iterate its length and indices (Chrome-measured)");
+    Check(B142("(function(){ var e = document.createElement('div'); var n = 0; for (var x of e.classList) n++; e.classList.forEach(function () { n += 100; }); return (n === 0 && e.classList.length === 0) ? 'yes' : 'no'; })()"),
+        "142: an empty classList iterates and forEach-es to completion with no yields");
+    Check(B142("(function(){ var e = document.createElement('div'); e.classList.value = 'x y'; return (e.getAttribute('class') === 'x y' && e.classList.length === 2) ? 'yes' : 'no'; })()"),
+        "142: the DOMTokenList value setter writes the class attribute");
+    Check(B142("(function(){ var cl = document.getElementById('host').classList; var orig = Array.prototype.values; Array.prototype.values = function () { return 'patched'; }; try { return ([...cl].join(',') === 'a,b,c') ? 'yes' : 'no'; } finally { Array.prototype.values = orig; } })()"),
+        "142: the installed iterator is the intrinsic captured at realm initialization -- patching Array.prototype.values afterwards does not reach it");
+    Check(B142("(function(){ var P = NodeList.prototype; return (P.values === Array.prototype.values && P[Symbol.iterator] === P.values && P.forEach === Array.prototype.forEach && Object.prototype.toString.call(document.getElementById('host').childNodes) === '[object NodeList]') ? 'yes' : 'no'; })()"),
+        "142: NodeList.prototype holds the realm Array intrinsics by identity; childNodes stringifies as [object NodeList]");
+    Check(B142("(function(){ var h = document.createElement('div'); h.innerHTML = '<i>1</i><i>2</i><i>3</i>'; document.body.appendChild(h); var cn = h.childNodes; var ok = (cn instanceof NodeList) && NodeList.prototype.isPrototypeOf(cn) && (h.childNodes === cn) && cn.length === 3 && cn[0].textContent === '1' && cn.item(1).textContent === '2' && cn.item(9) === null; document.body.removeChild(h); return ok ? 'yes' : 'no'; })()"),
+        "142: childNodes is a genuine NodeList with stable identity, length / item / indexed access");
+    Check(B142("(function(){ var h = document.createElement('div'); h.innerHTML = '<i>1</i><i>2</i>'; document.body.appendChild(h); var cn = h.childNodes; var b = cn.length; var el = document.createElement('i'); h.appendChild(el); var a = cn.length; h.removeChild(el); var ok = (b === 2 && a === 3 && cn.length === 2); document.body.removeChild(h); return ok ? 'yes' : 'no'; })()"),
+        "142: a held childNodes reference is LIVE -- it reflects later appends and removals (was a per-access snapshot)");
+    Check(B142("(function(){ var h = document.createElement('div'); h.innerHTML = '<i>1</i><i>2</i><i>3</i>'; document.body.appendChild(h); var cn = h.childNodes; var it = cn[Symbol.iterator](); var out = [it.next().value.textContent]; var el = document.createElement('i'); el.textContent = '4'; h.appendChild(el); var s; while (!(s = it.next()).done) out.push(s.value.textContent); var ok = (out.join(',') === '1,2,3,4'); document.body.removeChild(h); return ok ? 'yes' : 'no'; })()"),
+        "142: childNodes iteration is live -- a node appended mid-iteration is visited (Chrome-measured)");
+    Check(B142("(function(){ var h = document.createElement('div'); h.innerHTML = '<i>1</i><i>2</i><i>3</i>'; document.body.appendChild(h); var cn = h.childNodes; var it = cn[Symbol.iterator](); var out = [it.next().value.textContent]; h.removeChild(h.firstChild); var s; while (!(s = it.next()).done) out.push(s.value.textContent); var ok = (out.join(',') === '1,3'); document.body.removeChild(h); return ok ? 'yes' : 'no'; })()"),
+        "142: childNodes iteration -- removing the visited node skips the next (Chrome-measured)");
+    Check(B142("(function(){ var h = document.createElement('div'); h.innerHTML = '<i>1</i><i>2</i><i>3</i>'; document.body.appendChild(h); var out = []; h.childNodes.forEach(function (n) { out.push(n.textContent); h.appendChild(document.createElement('i')); }); var ok = (out.join(',') === '1,2,3' && h.childNodes.length === 6); document.body.removeChild(h); return ok ? 'yes' : 'no'; })()"),
+        "142: childNodes forEach snapshots the length at entry -- appended nodes are not visited (Chrome-measured)");
+    Check(B142("(function(){ var h = document.getElementById('host'); var q = document.querySelectorAll('#host i'); var b = q.length; var el = document.createElement('i'); h.appendChild(el); var a = q.length; var out = []; for (var n of q) out.push(n.textContent); h.removeChild(el); return (q instanceof NodeList && b === 3 && a === 3 && out.join(',') === '1,2,3' && typeof q.forEach === 'function') ? 'yes' : 'no'; })()"),
+        "142: querySelectorAll NodeList is STATIC -- a held reference and its iteration ignore later appends");
+    Console.WriteLine("DOMTokenList + NodeList iteration checks passed");
+}
+else Console.WriteLine("142: skipped (no Lexbor/JSC)");
+
+// ---- 143. Iteration protocols II: HTMLCollection + children
+// + NamedNodeMap. Per Web IDL + Chrome these two classes get
+// Symbol.iterator ONLY (no values / keys / entries / forEach);
+// children becomes a genuine live HTMLCollection (it was a
+// plain array snapshot). NamedNodeMap's iterator could live
+// on the genuine prototype after all -- the A3.3 splice
+// carries the dedicated class onto NamedNodeMap.prototype --
+// so no per-instance install and no migration remainder here.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var iter143Fetch = new Iter143Fetcher();
+    using var view143 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), iter143Fetch), iter143Fetch, networkGrant);
+    await view143.NavigateAsync(new Uri("https://iter143.test/"));
+    await view143.RunScriptsAsync();
+    string S143(string s) => view143.Evaluate(s) as string ?? "";
+    bool B143(string s) => S143(s) == "yes";
+    Check(B143("(function(){ var c = document.getElementsByTagName('i'); return (c instanceof HTMLCollection && HTMLCollection.prototype.isPrototypeOf(c)) ? 'yes' : 'no'; })()"),
+        "143: getElementsByTagName result is an HTMLCollection with the genuine prototype in its chain");
+    Check(B143("(function(){ var c = document.getElementsByTagName('i'); return (c.values === undefined && c.keys === undefined && c.entries === undefined && c.forEach === undefined && HTMLCollection.prototype.values === undefined && typeof c[Symbol.iterator] === 'function') ? 'yes' : 'no'; })()"),
+        "143: HTMLCollection carries Symbol.iterator ONLY -- no values / keys / entries / forEach (advisor matrix, Chrome-measured)");
+    Check(B143("(function(){ return (HTMLCollection.prototype[Symbol.iterator] === Array.prototype.values && Object.prototype.toString.call(document.getElementsByTagName('i')) === '[object HTMLCollection]') ? 'yes' : 'no'; })()"),
+        "143: HTMLCollection.prototype[Symbol.iterator] is the realm Array values intrinsic; stringifies as [object HTMLCollection]");
+    Check(B143("(function(){ var scope = document.createElement('div'); scope.innerHTML = '<b>1</b><b>2</b><b>3</b>'; document.body.appendChild(scope); var c = scope.getElementsByTagName('b'); var it = c[Symbol.iterator](); var out = [it.next().value.textContent]; var el = document.createElement('b'); el.textContent = '4'; scope.appendChild(el); var s; while (!(s = it.next()).done) out.push(s.value.textContent); document.body.removeChild(scope); return (out.join(',') === '1,2,3,4') ? 'yes' : 'no'; })()"),
+        "143: HTMLCollection iteration is live -- an element appended mid-iteration is visited (Chrome-measured)");
+    Check(B143("(function(){ var ss = [...document.scripts]; return (ss.length === 1 && ss[0].tagName === 'SCRIPT') ? 'yes' : 'no'; })()"),
+        "143: document.scripts (an HTMLCollection) spreads to its script element");
+    Check(B143("(function(){ return (document.getElementById('host').children instanceof HTMLCollection) ? 'yes' : 'no'; })()"),
+        "143: children is a genuine HTMLCollection (was a plain array snapshot)");
+    Check(B143("(function(){ var h = document.getElementById('host'); var kids = h.children; var same = (h.children === kids); var b = kids.length; var el = document.createElement('i'); h.appendChild(el); var a = kids.length; h.removeChild(el); return (same && b === 3 && a === 4 && kids.length === 3) ? 'yes' : 'no'; })()"),
+        "143: children identity is stable and a held reference is live");
+    Check(B143("(function(){ return ([...document.getElementById('host').children].map(function (e) { return e.textContent; }).join(',') === '1,2,3') ? 'yes' : 'no'; })()"),
+        "143: children spreads to the element children in order");
+    Check(B143("(function(){ var m = document.getElementById('attrs').attributes; return (m instanceof NamedNodeMap && NamedNodeMap.prototype.isPrototypeOf(m)) ? 'yes' : 'no'; })()"),
+        "143: attributes is a NamedNodeMap with the genuine prototype in its chain (the dedicated class, spliced)");
+    Check(B143("(function(){ var m = document.getElementById('attrs').attributes; return (m.values === undefined && m.keys === undefined && m.entries === undefined && m.forEach === undefined && typeof m[Symbol.iterator] === 'function') ? 'yes' : 'no'; })()"),
+        "143: NamedNodeMap carries Symbol.iterator ONLY -- no values / keys / entries / forEach (advisor matrix, Chrome-measured)");
+    Check(B143("(function(){ return (NamedNodeMap.prototype[Symbol.iterator] === Array.prototype.values && Object.prototype.toString.call(document.getElementById('attrs').attributes) === '[object NamedNodeMap]') ? 'yes' : 'no'; })()"),
+        "143: NamedNodeMap.prototype[Symbol.iterator] is the realm Array values intrinsic; stringifies as [object NamedNodeMap]");
+    Check(B143("(function(){ return ([...document.getElementById('attrs').attributes].map(function (a) { return a.name; }).join(',') === 'id,class,data-x,title') ? 'yes' : 'no'; })()"),
+        "143: NamedNodeMap for-of yields the Attr objects in attribute order");
+    Check(B143("(function(){ var e = document.getElementById('attrs'); var m = e.attributes; var it = m[Symbol.iterator](); var out = [it.next().value.name]; e.setAttribute('data-y', '2'); var s; while (!(s = it.next()).done) out.push(s.value.name); e.removeAttribute('data-y'); return (out.join(',') === 'id,class,data-x,title,data-y') ? 'yes' : 'no'; })()"),
+        "143: NamedNodeMap iteration is live -- an attribute set mid-iteration is visited at the end (Chrome-measured)");
+    Check(B143("(function(){ var e = document.getElementById('attrs'); var m = e.attributes; var it = m[Symbol.iterator](); var out = [it.next().value.name]; e.removeAttribute('id'); var s; while (!(s = it.next()).done) out.push(s.value.name); return (out.join(',') === 'id,data-x,title') ? 'yes' : 'no'; })()"),
+        "143: NamedNodeMap iteration -- removing the visited attribute skips the next (Chrome-measured)");
+    Console.WriteLine("HTMLCollection + NamedNodeMap iteration checks passed");
+}
+else Console.WriteLine("143: skipped (no Lexbor/JSC)");
+
+
+
 
 
 
@@ -12210,6 +12349,28 @@ sealed class Mig139Fetcher : PageFetcher
 /// element whose light DOM carries the Polymer template shape (a
 /// template child holding a nested template is="dom-if"), and a
 /// plain attributed div for the direct map surface.</summary>
+sealed class Iter142Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"host\" class=\"a b c\"><i>1</i><i>2</i><i>3</i></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class Iter143Fetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"host\"><i>1</i><i>2</i><i>3</i></div>"
+        + "<div id=\"attrs\" class=\"k\" data-x=\"1\" title=\"t\"></div>"
+        + "<script>var one = 1;</script>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
 sealed class CE141Fetcher : PageFetcher
 {
     private const string Html = "<html><head></head><body>"

@@ -50,6 +50,8 @@ internal sealed class DomBindings : IDisposable
     private IntPtr liveCollectionClass;
     private IntPtr namedNodeMapClass;
     private readonly Dictionary<string, IntPtr> namedNodeMaps = new(StringComparer.Ordinal);
+    private IntPtr nodeListClass;
+    private readonly Dictionary<string, IntPtr> nodeLists = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> datasets = new(StringComparer.Ordinal);
     private IntPtr datasetClass;
     private readonly HashSet<string> fragmentIds = new(StringComparer.Ordinal);
@@ -686,6 +688,11 @@ internal sealed class DomBindings : IDisposable
     private static readonly HasPropertyCallback hasCollectionProperty = CollectionHasProperty;
     private static readonly GetPropertyCallback getNamedNodeMapProperty = NamedNodeMapGetProperty;
     private static readonly HasPropertyCallback hasNamedNodeMapProperty = NamedNodeMapHasProperty;
+    private static readonly HasPropertyCallback hasClassListProperty = ClassListHasProperty;
+    private static readonly GetPropertyCallback getClassListProperty = ClassListGetProperty;
+    private static readonly SetPropertyCallback setClassListProperty = ClassListSetProperty;
+    private static readonly HasPropertyCallback hasNodeListProperty = NodeListHasProperty;
+    private static readonly GetPropertyCallback getNodeListProperty = NodeListGetProperty;
     private static readonly GetPropertyCallback getNodeType = GetNodeType;
     private static readonly GetPropertyCallback getNodeName = GetNodeName;
     private static readonly GetPropertyCallback getNodeValue = GetNodeValue;
@@ -732,10 +739,6 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getClassList = GetClassList;
     private static readonly CallAsFunctionCallback callAddEventListener = CallAddEventListener;
     private static readonly CallAsFunctionCallback callRemoveEventListener = CallRemoveEventListener;
-    private static readonly CallAsFunctionCallback callClassListAdd = CallClassListAdd;
-    private static readonly CallAsFunctionCallback callClassListRemove = CallClassListRemove;
-    private static readonly CallAsFunctionCallback callClassListContains = CallClassListContains;
-    private static readonly CallAsFunctionCallback callClassListToggle = CallClassListToggle;
     private static readonly CallAsFunctionCallback callInsertAdjacentHTML = CallInsertAdjacentHTML;
     private static readonly CallAsFunctionCallback callHostFunction = CallHostFunction;
     private static readonly CallAsFunctionCallback callPrepend = CallPrepend;
@@ -1140,6 +1143,21 @@ internal sealed class DomBindings : IDisposable
     private IntPtr documentFragmentPrototype;
     private IntPtr templateElementPrototype;
     private IntPtr shadowRootInterfacePrototype;
+    // Iteration protocols (collection-classes tranche): the four
+    // collection interface prototypes, captured so the iteration
+    // surface is installed on the genuine realm-local prototypes
+    // (the A3.3 direction), and the realm's Array iteration
+    // intrinsics, captured at realm initialization -- never
+    // re-looked-up from a possibly-patched Array.prototype.
+    private IntPtr domTokenListPrototype;
+    private IntPtr nodeListPrototype;
+    private IntPtr htmlCollectionPrototype;
+    private IntPtr namedNodeMapPrototype;
+    private IntPtr arrayValuesIntrinsic;
+    private IntPtr arrayKeysIntrinsic;
+    private IntPtr arrayEntriesIntrinsic;
+    private IntPtr arrayForEachIntrinsic;
+    private IntPtr symbolDefineHelper;
     private IntPtr accessorDefineHelper;
     // Rooting for the A3.3 registry adapters: every adapter
     // delegate handed to JSObjectMakeFunctionWithCallback is held
@@ -1242,9 +1260,10 @@ internal sealed class DomBindings : IDisposable
             ("toString", callSelectionToString, 0),
             ("removeAllRanges", callSelectionRemoveAllRanges, 0),
         ]);
-        classListClass = CreateClass("NctClassList", [], ClassListFunctions());
+        classListClass = CreateClassListClass();
         liveCollectionClass = CreateLiveCollectionClass();
         namedNodeMapClass = CreateNamedNodeMapClass();
+        nodeListClass = CreateNodeListClass();
         datasetClass = CreateDatasetClass();
         eventClass = CreateClass("NctEvent", EventValues(), EventFunctions());
         uiEventClass = CreateClass("NctUIEvent", UIEventValues(), EventFunctions());
@@ -1458,7 +1477,6 @@ internal sealed class DomBindings : IDisposable
             "customElements.define" => bindings.CustomElementsDefine(ctx, args, out exception),
             "customElements.get" => bindings.CustomElementsGet(ctx, args),
             "customElements.whenDefined" => bindings.CustomElementsWhenDefined(ctx, args),
-            "nodeListItem" => bindings.NodeListItem(ctx, host, args),
             "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
             "makeXhr" => bindings.MakeXhrObject(ctx),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
@@ -1497,6 +1515,13 @@ internal sealed class DomBindings : IDisposable
             "collectionItem" => bindings.CollectionItemCall(ctx, host, args),
             "collectionNamedItem" => bindings.CollectionNamedItemCall(ctx, host, args),
             "namedNodeMapItem" => bindings.NamedNodeMapItemCall(ctx, host, args),
+            "classListAdd" => bindings.ClassListAddCall(ctx, host, args),
+            "classListRemove" => bindings.ClassListRemoveCall(ctx, host, args),
+            "classListContains" => bindings.ClassListContainsCall(ctx, host, args),
+            "classListToggle" => bindings.ClassListToggleCall(ctx, host, args),
+            "classListItem" => bindings.ClassListItemCall(ctx, host, args),
+            "classListToString" => bindings.ClassListToStringCall(ctx, host, args),
+            "nodeListItemMethod" => bindings.NodeListItemCall(ctx, host, args),
             "namedNodeMapGetNamedItem" => bindings.NamedNodeMapGetNamedItemCall(ctx, host, args),
             "namedNodeMapGetNamedItemNS" => bindings.NamedNodeMapGetNamedItemNSCall(ctx, host, args),
             "namedNodeMapSetNamedItem" => bindings.NamedNodeMapSetNamedItemCall(ctx, host, args),
@@ -7612,6 +7637,7 @@ internal sealed class DomBindings : IDisposable
 
         public IReadOnlyList<BrowserDocument.Node> Current()
         {
+            if (Kind == "children") return Scope.Children.Where(n => n.Kind == BrowserNodeKind.Element).ToArray();
             var all = Bindings.document.Descendants(Scope).Where(n => n.Kind == BrowserNodeKind.Element);
             if (Kind == "tag")
             {
@@ -7634,7 +7660,7 @@ internal sealed class DomBindings : IDisposable
         var definition = new JSClassDefinition
         {
             version = 0,
-            className = AllocUtf8("NctHTMLCollection"),
+            className = AllocUtf8("HTMLCollection"),
             finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
             hasProperty = Marshal.GetFunctionPointerForDelegate(hasCollectionProperty),
             getProperty = Marshal.GetFunctionPointerForDelegate(getCollectionProperty),
@@ -7798,7 +7824,7 @@ internal sealed class DomBindings : IDisposable
         var definition = new JSClassDefinition
         {
             version = 0,
-            className = AllocUtf8("NctNamedNodeMap"),
+            className = AllocUtf8("NamedNodeMap"),
             finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
             hasProperty = Marshal.GetFunctionPointerForDelegate(hasNamedNodeMapProperty),
             getProperty = Marshal.GetFunctionPointerForDelegate(getNamedNodeMapProperty),
@@ -8007,8 +8033,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
-        var elements = target.Node.Children.Where(c => c.Kind == BrowserNodeKind.Element).Select(c => target.Bindings.WrapNode(c)).ToArray();
-        return target.Bindings.MakeArray(elements);
+        return target.Bindings.MakeLiveCollection(target.Node, "children", "");
     }
 
     // ---- Element traversal + className (A3.3, new) -------------------------
@@ -8136,7 +8161,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
-        return target.Bindings.MakeNodeList(target.Node.Children.Select(c => target.Bindings.WrapNode(c)).ToArray());
+        return target.Bindings.MakeLiveNodeList(target.Node);
     }
 
     private static IntPtr GetParentNode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -8739,7 +8764,16 @@ internal sealed class DomBindings : IDisposable
         return target.Bindings.MakeArray(labels);
     }
 
-    private sealed class ClassListTarget(Target element) { public Target Element = element; }
+    private sealed class ClassListTarget(Target element)
+    {
+        public Target Element = element;
+        public IntPtr AddFn;
+        public IntPtr RemoveFn;
+        public IntPtr ContainsFn;
+        public IntPtr ToggleFn;
+        public IntPtr ItemFn;
+        public IntPtr ToStringFn;
+    }
 
     private static ClassListTarget? ClassListTargetOf(IntPtr obj)
     {
@@ -8761,16 +8795,12 @@ internal sealed class DomBindings : IDisposable
         return list;
     }
 
-    private (string, CallAsFunctionCallback, uint)[] ClassListFunctions() =>
-    [
-        ("add", callClassListAdd, 0),
-        ("remove", callClassListRemove, 0),
-        ("contains", callClassListContains, 0),
-        ("toggle", callClassListToggle, 0)
-    ];
-
+    // The token set is the ordered-set parse of the class
+    // attribute: duplicates collapse at parse (Chrome: class="x x
+    // y" has classList.length 2), and every read re-parses the
+    // live attribute, so the list is live by construction.
     private static List<string> ClassesOf(BrowserDocument.Node node) =>
-        (node.GetAttribute("class") ?? "").Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).ToList();
+        (node.GetAttribute("class") ?? "").Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal).ToList();
 
     private static void SetClasses(DomBindings bindings, BrowserDocument.Node node, List<string> classes)
     {
@@ -8778,54 +8808,142 @@ internal sealed class DomBindings : IDisposable
         else bindings.document.SetAttribute(node, "class", string.Join(" ", classes));
     }
 
-    private static IntPtr CallClassListAdd(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    // DOMTokenList as a dedicated callback class (the
+    // NamedNodeMap / LiveCollection shape): the class attribute
+    // is the storage -- ClassesOf re-reads (and dedups) it on
+    // every access, so length / indexed access / item / value are
+    // live, and the realm Array iterator installed on
+    // DOMTokenList.prototype reads them step by step, which is
+    // Chrome's mutation-during-iteration semantics. replace /
+    // supports are not implemented (recorded remainder); add /
+    // remove keep their pre-existing single-token behaviour.
+    private IntPtr CreateClassListClass()
     {
-        exception = IntPtr.Zero;
-        var target = ClassListTargetOf(thisObject);
-        if (target is not null && count >= 1) Guard(ctx, ref exception, () =>
+        var definition = new JSClassDefinition
         {
-            var classes = ClassesOf(target.Element.Node);
-            var name = ToManagedString(ctx, ReadArg(arguments, 0));
-            if (!classes.Contains(name)) { classes.Add(name); SetClasses(target.Element.Bindings, target.Element.Node, classes); }
-        });
-        return JSValueMakeUndefined(ctx);
+            version = 0,
+            attributes = 1,
+            className = AllocUtf8("DOMTokenList"),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(hasClassListProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(getClassListProperty),
+            setProperty = Marshal.GetFunctionPointerForDelegate(setClassListProperty),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+        };
+        return JSClassCreate(ref definition);
     }
 
-    private static IntPtr CallClassListRemove(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    private static bool ClassListHasProperty(IntPtr ctx, IntPtr obj, IntPtr name)
+    {
+        var target = ClassListTargetOf(obj);
+        if (target is null) return false;
+        var prop = FromName(name);
+        if (prop is "length" or "item" or "value" or "toString" or "add" or "remove" or "contains" or "toggle") return true;
+        return IsCanonicalIndex(prop, out var index) && index < (uint)ClassesOf(target.Element.Node).Count;
+    }
+
+    private static IntPtr ClassListGetProperty(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = ClassListTargetOf(thisObject);
-        if (target is not null && count >= 1) Guard(ctx, ref exception, () =>
+        var target = ClassListTargetOf(obj);
+        if (target is null) return IntPtr.Zero;
+        var bindings = target.Element.Bindings;
+        var prop = FromName(name);
+        var classes = ClassesOf(target.Element.Node);
+        switch (prop)
         {
-            var classes = ClassesOf(target.Element.Node);
-            if (classes.Remove(ToManagedString(ctx, ReadArg(arguments, 0)))) SetClasses(target.Element.Bindings, target.Element.Node, classes);
-        });
-        return JSValueMakeUndefined(ctx);
+            case "length": return JSValueMakeNumber(ctx, classes.Count);
+            case "value": return MakeString(ctx, string.Join(" ", classes));
+            case "item":
+                return target.ItemFn = target.ItemFn != IntPtr.Zero ? target.ItemFn : bindings.MakeHostFunction("classListItem", target);
+            case "toString":
+                return target.ToStringFn = target.ToStringFn != IntPtr.Zero ? target.ToStringFn : bindings.MakeHostFunction("classListToString", target);
+            case "add":
+                return target.AddFn = target.AddFn != IntPtr.Zero ? target.AddFn : bindings.MakeHostFunction("classListAdd", target);
+            case "remove":
+                return target.RemoveFn = target.RemoveFn != IntPtr.Zero ? target.RemoveFn : bindings.MakeHostFunction("classListRemove", target);
+            case "contains":
+                return target.ContainsFn = target.ContainsFn != IntPtr.Zero ? target.ContainsFn : bindings.MakeHostFunction("classListContains", target);
+            case "toggle":
+                return target.ToggleFn = target.ToggleFn != IntPtr.Zero ? target.ToggleFn : bindings.MakeHostFunction("classListToggle", target);
+        }
+        if (IsCanonicalIndex(prop, out var index))
+            return index < (uint)classes.Count ? MakeString(ctx, classes[(int)index]) : IntPtr.Zero;
+        return IntPtr.Zero;
     }
 
-    private static IntPtr CallClassListContains(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    private static bool ClassListSetProperty(IntPtr ctx, IntPtr obj, IntPtr name, IntPtr value, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = ClassListTargetOf(thisObject);
-        if (target is null || count < 1) return JSValueMakeBoolean(ctx, false);
-        return JSValueMakeBoolean(ctx, ClassesOf(target.Element.Node).Contains(ToManagedString(ctx, ReadArg(arguments, 0))));
+        var target = ClassListTargetOf(obj);
+        if (target is null) return false;
+        if (FromName(name) != "value") return false;
+        var tokens = ToManagedString(ctx, value).Split([' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal).ToList();
+        SetClasses(target.Element.Bindings, target.Element.Node, tokens);
+        return true;
     }
 
-    private static IntPtr CallClassListToggle(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    private IntPtr ClassListAddCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
-        exception = IntPtr.Zero;
-        var target = ClassListTargetOf(thisObject);
-        if (target is null || count < 1) return JSValueMakeBoolean(ctx, false);
-        bool present = false;
+        if (host.State is not ClassListTarget target || args.Length < 1) return JSValueMakeUndefined(ctx);
+        var exception = IntPtr.Zero;
         Guard(ctx, ref exception, () =>
         {
             var classes = ClassesOf(target.Element.Node);
-            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            var name = ToManagedString(ctx, args[0]);
+            if (!classes.Contains(name)) { classes.Add(name); SetClasses(target.Element.Bindings, target.Element.Node, classes); }
+        });
+        if (exception != IntPtr.Zero) pendingHostException = exception;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr ClassListRemoveCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not ClassListTarget target || args.Length < 1) return JSValueMakeUndefined(ctx);
+        var exception = IntPtr.Zero;
+        Guard(ctx, ref exception, () =>
+        {
+            var classes = ClassesOf(target.Element.Node);
+            if (classes.Remove(ToManagedString(ctx, args[0]))) SetClasses(target.Element.Bindings, target.Element.Node, classes);
+        });
+        if (exception != IntPtr.Zero) pendingHostException = exception;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr ClassListContainsCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not ClassListTarget target || args.Length < 1) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, ClassesOf(target.Element.Node).Contains(ToManagedString(ctx, args[0])));
+    }
+
+    private IntPtr ClassListToggleCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not ClassListTarget target || args.Length < 1) return JSValueMakeBoolean(ctx, false);
+        bool present = false;
+        var exception = IntPtr.Zero;
+        Guard(ctx, ref exception, () =>
+        {
+            var classes = ClassesOf(target.Element.Node);
+            var name = ToManagedString(ctx, args[0]);
             if (classes.Remove(name)) present = false;
             else { classes.Add(name); present = true; }
             SetClasses(target.Element.Bindings, target.Element.Node, classes);
         });
+        if (exception != IntPtr.Zero) pendingHostException = exception;
         return JSValueMakeBoolean(ctx, present);
+    }
+
+    private IntPtr ClassListItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not ClassListTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        var classes = ClassesOf(target.Element.Node);
+        var index = (int)JSValueToNumber(ctx, args[0], out _);
+        return (uint)index < (uint)classes.Count ? MakeString(ctx, classes[index]) : JSValueMakeNull(ctx);
+    }
+
+    private IntPtr ClassListToStringCall(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        if (host.State is not ClassListTarget target) return MakeString(ctx, "");
+        return MakeString(ctx, string.Join(" ", ClassesOf(target.Element.Node)));
     }
 
     // ---- events -----------------------------------------------------------------
@@ -9721,6 +9839,92 @@ internal sealed class DomBindings : IDisposable
         InstallGeometryAndObservers();
     }
 
+    // Iteration protocols for the collection classes. Chrome
+    // measurement (Chrome for Testing 158, recorded in
+    // tasks-lists/youtube-capability-programme.md): the
+    // collection prototypes hold the realm's OWN Array iteration
+    // functions -- DOMTokenList.prototype.values ===
+    // Array.prototype.values (identity, not a wrapper), NodeList
+    // likewise, HTMLCollection.prototype[Symbol.iterator] ===
+    // Array.prototype.values, NamedNodeMap likewise, and forEach
+    // === Array.prototype.forEach where present -- so the
+    // iterators are genuine ArrayIterators over the list object,
+    // which is what produces Chrome's index-based live mutation
+    // semantics (an appended item is visited; removing the
+    // visited item skips the next) and its generic receiver
+    // behaviour (no brand check: null/undefined receivers throw
+    // the Array TypeError, a plain array-like iterates its
+    // length/indices). The surface matrix per Web IDL + Chrome:
+    // DOMTokenList and NodeList get values/keys/entries/forEach
+    // + Symbol.iterator (=== values); HTMLCollection and
+    // NamedNodeMap get Symbol.iterator ONLY. The intrinsics are
+    // captured here, at realm initialization, before any page
+    // script can patch Array.prototype; each collection class
+    // serves live length + indexed access from its native
+    // storage, so the shared ArrayIterator stepping is live for
+    // DOMTokenList / childNodes / HTMLCollection / NamedNodeMap
+    // and static for querySelectorAll NodeLists (whose storage
+    // is a creation-time snapshot). This is the one shared
+    // indexed-iteration abstraction: (current length, indexed
+    // value, position) read from the native collection storage.
+    // The Symbol.toStringTag definitions below are the spec
+    // surface; note the engine ALSO synthesizes an own
+    // @@toStringTag on callback-class objects from the C class
+    // name (Object.prototype.toString on any NCT host object
+    // reads "[object <class name>]" -- NctElement, NctDocument),
+    // so the four collection classes are named after their
+    // interfaces (DOMTokenList / NodeList / HTMLCollection /
+    // NamedNodeMap), which makes their Object.prototype.toString
+    // results match Chrome exactly.
+    private void InstallCollectionIteration()
+    {
+        var arrayPrototype = EvaluateFunction("(Array.prototype)");
+        arrayValuesIntrinsic = GetNamedProp(context, arrayPrototype, "values");
+        arrayKeysIntrinsic = GetNamedProp(context, arrayPrototype, "keys");
+        arrayEntriesIntrinsic = GetNamedProp(context, arrayPrototype, "entries");
+        arrayForEachIntrinsic = GetNamedProp(context, arrayPrototype, "forEach");
+        JSValueProtect(context, arrayValuesIntrinsic);
+        JSValueProtect(context, arrayKeysIntrinsic);
+        JSValueProtect(context, arrayEntriesIntrinsic);
+        JSValueProtect(context, arrayForEachIntrinsic);
+        SpliceClassPrototype(classListClass, domTokenListPrototype);
+        SpliceClassPrototype(nodeListClass, nodeListPrototype);
+        SpliceClassPrototype(liveCollectionClass, htmlCollectionPrototype);
+        SpliceClassPrototype(namedNodeMapClass, namedNodeMapPrototype);
+        foreach (var proto in new[] { domTokenListPrototype, nodeListPrototype })
+        {
+            SetProp(proto, "values", arrayValuesIntrinsic);
+            SetProp(proto, "keys", arrayKeysIntrinsic);
+            SetProp(proto, "entries", arrayEntriesIntrinsic);
+            SetProp(proto, "forEach", arrayForEachIntrinsic);
+            DefineSymbolProperty(proto, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
+        }
+        DefineSymbolProperty(htmlCollectionPrototype, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
+        DefineSymbolProperty(namedNodeMapPrototype, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
+        DefineSymbolProperty(domTokenListPrototype, "Symbol.toStringTag", MakeString(context, "DOMTokenList"), writable: false, enumerable: false);
+        DefineSymbolProperty(nodeListPrototype, "Symbol.toStringTag", MakeString(context, "NodeList"), writable: false, enumerable: false);
+        DefineSymbolProperty(htmlCollectionPrototype, "Symbol.toStringTag", MakeString(context, "HTMLCollection"), writable: false, enumerable: false);
+        DefineSymbolProperty(namedNodeMapPrototype, "Symbol.toStringTag", MakeString(context, "NamedNodeMap"), writable: false, enumerable: false);
+    }
+
+    private void DefineSymbolProperty(IntPtr obj, string symbolExpression, IntPtr value, bool writable, bool enumerable)
+    {
+        if (symbolDefineHelper == IntPtr.Zero)
+            symbolDefineHelper = EvaluateFunction("(function (o, s, v, w, e) { Object.defineProperty(o, s, { value: v, writable: w, enumerable: e, configurable: true }); })");
+        var symbol = EvaluateFunction("(" + symbolExpression + ")");
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 5);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, obj);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, symbol);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size * 2, value);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size * 3, JSValueMakeBoolean(context, writable));
+            Marshal.WriteIntPtr(buffer, IntPtr.Size * 4, JSValueMakeBoolean(context, enumerable));
+            JSObjectCallAsFunction(context, symbolDefineHelper, JSContextGetGlobalObject(context), 5, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
     private void InstallInterfaces()
     {
         SetGlobal("postMessage", MakeHostFunction("windowPostMessage"));
@@ -9758,9 +9962,11 @@ internal sealed class DomBindings : IDisposable
         // the ledger).
         var abstractRangePrototype = MakeInterface("AbstractRange", IntPtr.Zero, InterfaceKind.Illegal);
         MakeInterface("Range", abstractRangePrototype, InterfaceKind.Illegal);
-        MakeInterface("NodeList", IntPtr.Zero, InterfaceKind.Illegal);
-        MakeInterface("HTMLCollection", IntPtr.Zero, InterfaceKind.Illegal);
-        MakeInterface("NamedNodeMap", IntPtr.Zero, InterfaceKind.Illegal);
+        domTokenListPrototype = MakeInterface("DOMTokenList", IntPtr.Zero, InterfaceKind.Illegal);
+        nodeListPrototype = MakeInterface("NodeList", IntPtr.Zero, InterfaceKind.Illegal);
+        htmlCollectionPrototype = MakeInterface("HTMLCollection", IntPtr.Zero, InterfaceKind.Illegal);
+        namedNodeMapPrototype = MakeInterface("NamedNodeMap", IntPtr.Zero, InterfaceKind.Illegal);
+        InstallCollectionIteration();
         var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
         MakeInterface("CustomEvent", eventPrototype, InterfaceKind.CustomEvent);
         MakeInterface("PromiseRejectionEvent", eventPrototype, InterfaceKind.PromiseRejectionEvent);
@@ -10993,17 +11199,86 @@ internal sealed class DomBindings : IDisposable
     private IntPtr ConstructCommentFromHost(IntPtr ctx, IntPtr[] args) =>
         WrapNode(document.CreateComment(args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) ? ToManagedString(ctx, args[0]) : ""));
 
-    /// <summary>A static NodeList over the given wrappers: a real
-    /// array (so length, indexing, forEach and iteration behave as
-    /// pages expect from the array they can observe) carrying a
-    /// non-enumerable item() and the tag the NodeList
-    /// Symbol.hasInstance answers from.</summary>
+    // NodeList as a dedicated callback class over native storage:
+    // a STATIC target holds the wrapped values snapshotted at
+    // creation (querySelectorAll results never change), a LIVE
+    // target re-reads the scope's current children on every
+    // access (childNodes). The realm Array iterator installed on
+    // NodeList.prototype steps length + indexed access, so each
+    // target kind yields exactly its spec semantics under
+    // mutation during iteration. (The array-backed MakeNodeList
+    // this replaces could not express the live kind at all: a
+    // held childNodes reference never saw later mutations.)
+    private sealed class NodeListTarget
+    {
+        public required DomBindings Bindings;
+        public BrowserDocument.Node? Scope;
+        public IntPtr[]? Items;
+        public IntPtr ItemFn;
+        public int Count => Items is not null ? Items.Length : Scope!.Children.Count;
+        public IntPtr ValueAt(int index) => Items is not null ? Items[index] : Bindings.WrapNode(Scope!.Children[index]);
+    }
+
+    private static NodeListTarget? NodeListTargetOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as NodeListTarget;
+    }
+
+    private IntPtr CreateNodeListClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            attributes = 1,
+            className = AllocUtf8("NodeList"),
+            hasProperty = Marshal.GetFunctionPointerForDelegate(hasNodeListProperty),
+            getProperty = Marshal.GetFunctionPointerForDelegate(getNodeListProperty),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private static bool NodeListHasProperty(IntPtr ctx, IntPtr obj, IntPtr name)
+    {
+        var target = NodeListTargetOf(obj);
+        if (target is null) return false;
+        var prop = FromName(name);
+        if (prop is "length" or "item") return true;
+        return IsCanonicalIndex(prop, out var index) && index < (uint)target.Count;
+    }
+
+    private static IntPtr NodeListGetProperty(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = NodeListTargetOf(obj);
+        if (target is null) return IntPtr.Zero;
+        var prop = FromName(name);
+        switch (prop)
+        {
+            case "length": return JSValueMakeNumber(ctx, target.Count);
+            case "item":
+                return target.ItemFn = target.ItemFn != IntPtr.Zero ? target.ItemFn : target.Bindings.MakeHostFunction("nodeListItemMethod", target);
+        }
+        return IsCanonicalIndex(prop, out var index) && index < (uint)target.Count ? target.ValueAt((int)index) : IntPtr.Zero;
+    }
+
     private IntPtr MakeNodeList(IntPtr[] items)
     {
-        var array = MakeArray(items);
-        SetHiddenProp(array, "item", MakeHostFunction("nodeListItem", items));
-        SetHiddenProp(array, "__nctNodeList", JSValueMakeBoolean(context, true));
-        return array;
+        var target = new NodeListTarget { Bindings = this, Items = items };
+        var handle = GCHandle.Alloc(target);
+        return JSObjectMake(context, nodeListClass, GCHandle.ToIntPtr(handle));
+    }
+
+    private IntPtr MakeLiveNodeList(BrowserDocument.Node scope)
+    {
+        if (nodeLists.TryGetValue(scope.Id, out var cached)) return cached;
+        var target = new NodeListTarget { Bindings = this, Scope = scope };
+        var handle = GCHandle.Alloc(target);
+        var obj = JSObjectMake(context, nodeListClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        nodeLists[scope.Id] = obj;
+        return obj;
     }
 
     private void SetHiddenProp(IntPtr obj, string name, IntPtr value)
@@ -11013,11 +11288,11 @@ internal sealed class DomBindings : IDisposable
         finally { JSStringRelease(jsName); }
     }
 
-    private IntPtr NodeListItem(IntPtr ctx, HostFunction host, IntPtr[] args)
+    private IntPtr NodeListItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
-        if (host.State is not IntPtr[] items || args.Length < 1) return JSValueMakeNull(ctx);
-        var index = (long)JSValueToNumber(ctx, args[0], out _);
-        return index >= 0 && index < items.Length ? items[(int)index] : JSValueMakeNull(ctx);
+        if (host.State is not NodeListTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        var index = (int)JSValueToNumber(ctx, args[0], out _);
+        return (uint)index < (uint)target.Count ? target.ValueAt(index) : JSValueMakeNull(ctx);
     }
 
     /// <summary>Gives an interface constructor a working instanceof
@@ -11729,7 +12004,19 @@ internal sealed class DomBindings : IDisposable
         if (obj == JSContextGetGlobalObject(ctx))
             return JSValueMakeBoolean(ctx, name is "EventTarget" or "Window");
         if (name == "NodeList")
-            return JSValueMakeBoolean(ctx, JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctNodeList")));
+        {
+            if (JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctNodeList")))
+                return JSValueMakeBoolean(ctx, true);
+            NodeListTarget? listTarget = null;
+            try { listTarget = NodeListTargetOf(obj); } catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, listTarget is not null);
+        }
+        if (name == "DOMTokenList")
+        {
+            ClassListTarget? tokenTarget = null;
+            try { tokenTarget = ClassListTargetOf(obj); } catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, tokenTarget is not null);
+        }
         MqlState? mql = null;
         try { mql = MqlOf(obj); } catch (InvalidCastException) { }
         if (mql is not null)
@@ -16170,6 +16457,8 @@ internal sealed class DomBindings : IDisposable
         wrappers.Clear();
         foreach (var obj in classLists.Values) JSValueUnprotect(context, obj);
         classLists.Clear();
+        foreach (var obj in nodeLists.Values) JSValueUnprotect(context, obj);
+        nodeLists.Clear();
         foreach (var obj in liveCollections.Values) JSValueUnprotect(context, obj);
         liveCollections.Clear();
         foreach (var obj in namedNodeMaps.Values) JSValueUnprotect(context, obj);
@@ -16285,6 +16574,10 @@ internal sealed class DomBindings : IDisposable
         constructedRejectionValues.Clear();
         windowHandlerProps.Clear();
         if (descriptorFixupHelper != IntPtr.Zero) { JSValueUnprotect(context, descriptorFixupHelper); descriptorFixupHelper = IntPtr.Zero; }
+        if (symbolDefineHelper != IntPtr.Zero) { JSValueUnprotect(context, symbolDefineHelper); symbolDefineHelper = IntPtr.Zero; }
+        foreach (var intrinsic in new[] { arrayValuesIntrinsic, arrayKeysIntrinsic, arrayEntriesIntrinsic, arrayForEachIntrinsic })
+            if (intrinsic != IntPtr.Zero) JSValueUnprotect(context, intrinsic);
+        arrayValuesIntrinsic = arrayKeysIntrinsic = arrayEntriesIntrinsic = arrayForEachIntrinsic = IntPtr.Zero;
         if (accessorDefineHelper != IntPtr.Zero) { JSValueUnprotect(context, accessorDefineHelper); accessorDefineHelper = IntPtr.Zero; }
         if (interfaceIdentityHelper != IntPtr.Zero) { JSValueUnprotect(context, interfaceIdentityHelper); interfaceIdentityHelper = IntPtr.Zero; }
         if (eventTargetPrototype != IntPtr.Zero) { JSValueUnprotect(context, eventTargetPrototype); eventTargetPrototype = IntPtr.Zero; }
@@ -16295,6 +16588,7 @@ internal sealed class DomBindings : IDisposable
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
         if (navigatorClass != IntPtr.Zero) JSClassRelease(navigatorClass);
         if (classListClass != IntPtr.Zero) JSClassRelease(classListClass);
+        if (nodeListClass != IntPtr.Zero) JSClassRelease(nodeListClass);
         if (eventClass != IntPtr.Zero) JSClassRelease(eventClass);
         if (rejectionEventClass != IntPtr.Zero) JSClassRelease(rejectionEventClass);
         if (mutationObserverClass != IntPtr.Zero) JSClassRelease(mutationObserverClass);
