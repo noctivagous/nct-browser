@@ -5380,3 +5380,402 @@ Diagnosis infrastructure added: operand-probe modes evalfile /
 eval2 / prehook + caphook/capdump, qs-chrome init-script
 support + caphook capture on the Chrome side
 (C:\dev\qs-chrome\cap-chrome-output.txt).
+
+## DS1 - dynamic scripts: step 0, the advisor's opening questions (evidence, 2026-12-05)
+
+The dynamic-script consultation (recorded in the programme
+summary) opens DS1 by answering the advisor's questions from
+source and bundle. Q1-Q4 are DS1's foundation; Q5-Q7 are
+answered here too because the evidence was cheap, and their
+builds belong to DS3 / DS2 / DS4 respectively.
+
+### Q1 - the mutation journal's operation boundary: NONE at engine level; the boundary is a bindings-level fact
+
+BrowserDocument.Record appends ONE BrowserMutation per
+engine-level operation and raises Mutated synchronously,
+post-change. Kinds: create, move (insert AND move are the one
+kind), detach, text, attribute, shadow, template, release.
+There is no begin/end or compound-operation marker anywhere in
+the journal or the event stream: a DOM-level compound operation
+(append of several nodes, innerHTML, replaceChildren) decomposes
+into many engine calls, hence many entries, with nothing that
+names the whole. The B0 probe (slot design section 2) settled
+the adjacent question empirically: the synchronous event stream
+identifies every affected scope at fire time with O(1) side-map
+lookups and O(depth) ancestor walks, and LAZY resolution over
+the journal list fails exactly one case (attribution across a
+later ReleaseDetached). Both live consumers (MutationObserver,
+the custom-elements lifecycle handler) therefore ride the event
+and resolve at fire time.
+CONSEQUENCE FOR THE COORDINATOR: candidates are collected from
+a synchronous Mutated subscription (resolved at fire time, per
+the probe-N lesson), and the post-operation boundary is
+established where the operation is actually known to complete:
+the bindings' own dispatch. All migrated members pass through
+three adapter functions (InvokeRegisteredMethod / Getter /
+Setter in DomBindings); the coordinator keeps an operation-depth
+counter there and drains at the outermost return. The three
+table-served mutators that can carry a script trigger
+(el.remove(), insertAdjacentHTML, and the src value setter --
+the base loader assigns .src as a property, so the table path
+is load-bearing) take the same scope explicitly. One boundary
+concept, drained in one place; no per-operation notification
+scattering, no engine change.
+
+### Q2 - reentrant classic-script execution: SUPPORTED, by construction and by precedent
+
+- The engine gate is a Monitor (JavaScriptCoreEngine.gate;
+  SyncRoot's own comment: "re-entrant for code already running
+  under it"). Every engine entry point, Evaluate included, takes
+  it. A host DOM callback runs on a thread already holding the
+  gate; a nested Evaluate from inside the callback re-enters the
+  Monitor on the same thread. The module shim's fetch callback
+  documents the same flow in production ("The fetch runs on the
+  evaluating thread, which already holds the engine gate through
+  Evaluate -- Monitor is reentrant, so this cannot deadlock").
+- No non-reentrant lock is held across page-script invocation.
+  DomBindings' locks are short dictionary guards (microtaskGate,
+  privateDataGate, the FontFace set) never held across an
+  evaluation or a callback; the view holds no lock across
+  RunScriptsAsync; PageContext.LayoutGate is taken inside layout
+  operations only, is a Monitor, and the documented order is
+  engine gate outer / LayoutGate inner. The SemaphoreSlim
+  instances (image collection, fetch admission) are async
+  admission gates, never held across evaluation.
+- Precedent for nested VM entry from a host callback: custom
+  element constructors and lifecycle reactions are invoked with
+  JSObjectCallAsFunction from inside mutation host callbacks
+  while an outer evaluation is on the stack (the whole kevlar
+  boot cascade runs this way), and WebKit's own jsc shell exposes
+  evaluate() as a host function that calls JSEvaluateScript
+  inside an outer JSEvaluateScript.
+- The one composition NOT previously exercised is a second
+  JSEvaluateScript API entry from inside a DOM mutation
+  callback. DS1's ordering fixture (before / script / after
+  around an appendChild) is the by-construction verification on
+  this build; it is part of section 146, not an assumption.
+
+### Q3 - the base loader's actual gate dependencies (bundle evidence, C:\dev\yt4-bundles\base.js)
+
+- assign script.async = false: YES, as a property. The
+  polyfill loader (yv_): `var P = document.createElement(
+  "script"); P.async = !1; P.addEventListener("load", ...);
+  P.addEventListener("error", ...); bh(P, M);
+  document.head.appendChild(P)`. The module system's script
+  factory (Exh) does the same: `y.async = !1`. Other loaders
+  assign async = true (the "za" loader D8b, the GTM snippet).
+- src is assigned as a PROPERTY: bh(el, url) is
+  `M.src = nj(l)` (plus a nonce attribute). Se1 sets inline
+  text via textContent.
+- load events: BOTH forms. addEventListener("load"/"error")
+  (yv_, the player loader yos) AND the IDL properties
+  (D8b: `e.onload = e.onreadystatechange = ...`,
+  `e.onerror = ...`; D8b also reads e.readyState -- a surface
+  NCT does not have; recorded for DS2, not in DS1's list).
+- chunk-registration callbacks: YES for the app/late path.
+  jA().loadMultiple(["late", "app"]); modules report through
+  registerCallback / isLoaded(); the script elements come from
+  the Exh factory (async=false, `y.crossOrigin = <mode>` set
+  as a property). A capture-phase load listener on document
+  (RMb) watches event.target (instanceof HTMLScriptElement,
+  .src matching /\/m=late[,/]/) and calls stopPropagation --
+  so script load events must REACH document-level listeners
+  with the element as target.
+- the late-chunk locator (KT6, the A3.1 rejection site) scans
+  Array.from(document.scripts) reading P.src -- read-only;
+  document.scripts (A3.1) already serves it.
+- type="module" assignment: NONE in the base bundle (the
+  module system is a JS-level system over classic script
+  elements). document.currentScript reads: ZERO occurrences
+  in base.js. crossOrigin property assignment: YES (Exh).
+So DS2's acceptance shape is already concrete: ordered-queue
+semantics for async=false, load/error delivered to BOTH
+listener registrations and the IDL properties, load visible
+at document capture with the element as target, and the .src
+IDL setter as the preparation trigger (not setAttribute).
+
+### Q4 - HTMLScriptElement today: a shell over the shared element table (probe-measured, C:\dev\ds1-probe)
+
+The interface object exists (MakeInterface, Illegal
+constructor, prototype chained to HTMLElement.prototype) but:
+- HTMLScriptElement.prototype carries NO own members: src,
+  async, type, text, defer, crossOrigin, referrerPolicy,
+  integrity, noModule, onload, onerror are ALL absent as own
+  descriptors, and the prototype is NOT in a script element's
+  chain (HTMLScriptElement.prototype.isPrototypeOf(el) is
+  false; instanceof works through the tag-based
+  Symbol.hasInstance compensation).
+- On instances, only src exists: the shared element class
+  table's getSrc/setSrc (an own slot; the getter resolves the
+  attribute against the page URL, the setter writes the
+  attribute verbatim -- shared with img/iframe/input/audio/
+  video/source/track/embed).
+- async / type / text / defer / crossOrigin / referrerPolicy /
+  integrity / noModule / onload / onerror all read undefined
+  ('async' in el is false). Writes create plain own JS
+  properties with NO attribute reflection and NO behaviour
+  (el.type = 'text/plain' leaves getAttribute('type') null;
+  el.text = '...' leaves textContent unchanged; el.async =
+  false is attribute-independent). An inline parser script's
+  text reads undefined (its content is only in textContent).
+- document.currentScript does not exist (undefined).
+- Content attributes all work as plain attributes; the
+  navigation pass reads the async attribute (completion-order
+  fetch) and the type attribute (executability); defer is
+  honoured only in the pass's document-order sense.
+
+### Q5 - module registration: replacement semantics confirmed (DS3's item)
+
+JavaScriptCoreEngine.SetModuleSources / SetModuleAliases
+Clear() their dictionaries and copy the input. The navigation
+pass copes by re-registering its cumulative pass-local
+dictionaries at every module element. The engine dictionaries
+are plain Dictionary<string,string> under the gate and the
+alias map (requested -> final URL) is consulted by the
+shim's resolve callback, so an ADDITIVE registration path can
+be introduced for DS3 without disturbing redirect identity;
+the replacement methods stay for the pass.
+
+### Q6 - the checked fetch's distinctions (DS2's item)
+
+FetchCheckedForContextAsync composes the per-hop policy check
+(PageNetworkPolicy: capability, scheme, mixed content) with
+the private-network address gate, and fetches with
+CookieJar.RequestKind.Subresource. Every hop is checked (the
+check runs inside FetchCheckedAsync per redirect). It makes
+no classic-script-specific distinctions -- correctly: classic
+scripts are not CORS-gated, and there is no SRI enforcement
+anywhere in the pipeline (integrity is an attribute surface
+only in DS1; enforcement is explicitly out of scope until a
+design takes it up), no referrer-policy control, no
+credential-mode choice. What DS2 needs for dynamic classic
+scripts (GET, per-hop policy, subresource cookies) is present
+as-is.
+
+### Q7 - load-delay accounting placement (DS4's item)
+
+There is no accounting object today: the load delay IS the
+pass. RunScriptsAsync awaits every parser fetch before it
+fires DOMContentLoaded (readyState interactive) and load
+(complete) through engine.SetDocumentReadyState + the
+bindings' dispatch -- the only two ready-state transitions in
+the system. DS4's accounting therefore lives with the
+coordinator on PageContext (a pending dynamic-fetch count),
+and the single consultation point is the pass's lifecycle
+firing: insertions before it contribute, insertions after it
+cannot (the events never re-fire). Nothing in DS1-DS3 may
+grow a second firing path.
+
+### DS1 build decisions taken from this evidence
+
+- Script elements get a DEDICATED wrapper class (the
+  Document / ShadowRoot precedent: own class, class prototype
+  spliced onto the interface prototype), so the registered
+  HTMLScriptElement members are genuinely in the instance
+  chain. The class is named HTMLScriptElement, following the
+  collection-class precedent, so the engine-synthesized
+  @@toStringTag reads [object HTMLScriptElement]. Its static
+  tables are the element tables MINUS src (a table name would
+  shadow the registered accessor in the chain).
+- Provenance is the execution gate, per the standard's own
+  shape: the coordinator NEVER prepares a parser-inserted
+  script (the navigation pass owns those, including when page
+  code moves them), and fragment-parser scripts are marked
+  already-started at creation EXCEPT template content, whose
+  scripts are inert by connectedness, not by the started flag
+  (so a stamped clone executes, as in Chrome). Clones carry
+  the source's started flag through CloneNodeTree.
+- The state record lives in DomBindings (the document-scoped
+  bindings instance), keyed by node id -- the side-map pattern
+  of the slot design, at the layer that owns preparation.
+  PageContext owns the coordinator in the design's terms: the
+  bindings instance is created per context, dies with it, and
+  executes through the context's existing execution owner
+  (the callbacks it runs inside already execute under the
+  owner's claim in owner mode).
+
+## DS1 - built: state record, genuine HTMLScriptElement, triggers, synchronous inline execution (2026-12-05)
+
+Worktree C:\dev\nct-yt1 at 58c3105; five files changed
+(DomBindings.cs, JavaScriptCoreEngine.cs, BrowserPageView.cs,
+Checks Program.cs, this ledger). NOT committed -- the parent
+lands. Gates (explicit worktree paths, build and run as
+separate steps, certified JSC EB2ABB0F...DB52 verified in the
+output directory): Checks defaults 2193/0, three-opt-out
+2191/0, NCT_FRAG_INDEX=0 2193/0, ParityChecks all passed --
+in each regime exactly the 2164/2162/2164 baseline plus
+section 146's 29 checks. No section-21 flake fired.
+
+### What was built
+
+- THE STATE RECORD (DomBindings, per-document bindings
+  instance, keyed by node id): ScriptState { Provenance
+  (Parser / Created / Fragment), AlreadyStarted, ForceAsync,
+  Preparation (Unprepared / Prepared / NotExecutable /
+  ModuleDeferred), PreparationDocumentKey, FetchState
+  (NotRequested -- the DS2 stub), LastError }. No record =
+  the default record (Parser, unstarted, no force-async):
+  the coordinator NEVER prepares parser-provenance scripts,
+  so the navigation pass owns them outright, including when
+  page code moves them.
+- PROVENANCE STAMPING, all inside the operation, ahead of
+  the drain: the synchronous Mutated subscription stamps
+  "create" (Created + force-async); InsertFragment returns
+  its inserted roots and both call sites (innerHTML,
+  insertAdjacentHTML) re-stamp them Fragment +
+  already-started -- except inside template content, where
+  started stays false and inertness is connectedness, so a
+  stamped clone executes; CloneNodeTree's call sites
+  (cloneNode, importNode) carry the source's already-started
+  into the clone (the standard's cloning steps). The pass
+  reports each execution (engine.MarkScriptExecuted, from
+  ExecuteSource and the module path), so a clone of an
+  executed parser script does not execute either.
+- THE ONE BOUNDARY: an operation-depth counter wrapped
+  around InvokeRegisteredMethod / Getter / Setter (every
+  registered dispatch, getters included, uniformly), plus
+  the one table-served mutator that can carry a trigger
+  (insertAdjacentHTML takes the scope explicitly).
+  Candidates are collected by the Mutated subscription
+  (create / move incl. subtree descendants and text landing
+  in a script / text change under a script / src attribute),
+  and drained at the outermost return, with full
+  revalidation per candidate. Nested drains are by design:
+  a script inserted by a running script executes inside the
+  insertion call (Q2's reentrancy, fixture-proven below).
+- PREPARATION (PrepareScript): skip unless unstarted,
+  non-parser, effectively connected, page-document-owned.
+  Non-JS type -> NotExecutable, NOT started (a later trigger
+  reconsiders). type=module -> ModuleDeferred (DS3).
+  Classic with src -> Prepared + already-started +
+  FetchState NotRequested (DS1 does not fetch). Classic
+  inline -> executes synchronously via a nested
+  JSEvaluateScript under the coordinator's currentScript
+  push; a throw is logged and recorded (LastError), never
+  propagated into the DOM operation, and fires no element
+  error event. An EMPTY inline script is not marked
+  started: a later src or text change reconsiders it (the
+  create -> append -> set src sequence depends on this).
+- THE INTERFACE: a dedicated HTMLScriptElement wrapper
+  class (element tables MINUS src, so the registered
+  accessor is the instance path; class named for the
+  interface), WrapElement dispatching non-SVG script
+  elements to it, its prototype spliced onto
+  HTMLScriptElement.prototype (captured in
+  InstallElementInterfaces). Eleven members registered
+  under a new ReceiverBrand.ScriptElement: src (the shared
+  GetSrc/SetSrc logic through the brand adapter), async
+  (force-async state OR content attribute; the setter
+  mutates state only), defer / noModule (boolean attribute
+  reflection), type / referrerPolicy / integrity (verbatim
+  reflection; integrity is surface only -- no SRI
+  enforcement exists in the pipeline, recorded scope),
+  text (child-text walk; the setter replaces children and
+  re-triggers preparation), crossOrigin (CORS settings
+  reflection with sanitization, null removes), onload /
+  onerror (handler properties in the one listeners
+  registry, IsHandlerProp entries + a per-(node,type) value
+  store, mirroring WindowHandlerSet; delivery is DS2's).
+- document.currentScript: a coordinator-owned STACK in the
+  bindings; a registered Document-brand accessor returns
+  the top or null. The engine forwards Push/Pop; the pass's
+  ExecuteSource takes the script node (the async drain's
+  fetch tuple carries it too) and pushes around every
+  classic Evaluate, so parser, async-parser and dynamic
+  executions all carry the association, nested insertion
+  restores the outer script, and modules / timers / event
+  callbacks read null.
+
+### Fixtures (Checks section 146, 29 checks)
+
+Parser currentScript identity; pass order incl. the async
+parser script's currentScript; null after the pass and
+inside a timer; create-unconnected -> no execution; connect
+inline -> before/script/after synchronous ordering with
+currentScript === itself; empty connected script
+reconsidered on textContent and on .text (with readback);
+create -> append -> set src (property) and src-before-append
+both prepare; document.scripts includes the dynamic
+external; subtree insertion executes descendant inline
+scripts (not while detached); innerHTML scripts never
+execute, even moved into the body afterwards; remove +
+reinsert -> no duplicate; clone of started -> no execution,
+clone of unstarted -> executes; text/plain -> not
+evaluated; dynamic module -> deferred, not executed;
+template content inert, its stamped clone executes; the
+currentScript nesting sequence 1,2,3,4; all eleven own
+accessor descriptors on the prototype; isPrototypeOf /
+instanceof / [object HTMLScriptElement]; async semantics
+(created force-async, setter state-only, attribute reads,
+parser with/without attribute); reflection round-trips
+(type, defer, noModule, crossOrigin incl. sanitization and
+null-removal, referrerPolicy, integrity); onload/onerror
+round-trips; src reflection (empty, absolute resolution,
+verbatim attribute); fetcher sanity (the pass DID fetch
+the parser async script) + the dynamic external URLs were
+NEVER requested.
+
+One fixture lesson worth keeping: a stub fetcher serving a
+page's subresources must override FetchCheckedAsync (the
+checked path is real transport in the base class and never
+routes through FetchAsync -- the first DS1 gate run failed
+exactly there, "No such host is known", with the document
+itself served fine). The ordering sections' fetchers are
+the pattern; DS146Fetcher follows it, invoking the policy
+check and recording every checked request.
+
+### What DS2 inherits (explicit)
+
+1. The prepared-external work queue: every dynamic classic
+   script DS1 prepared sits in the state records with
+   Preparation=Prepared, AlreadyStarted=true, FetchState=
+   NotRequested, keyed by node id in the bindings. DS2's
+   fetch must go through FetchCheckedForContextAsync (Q6:
+   per-hop policy + address gate + Subresource cookies --
+   everything a classic script fetch needs is already
+   composed there).
+2. Scheduling state is maintained NOW: ForceAsync on every
+   record (created scripts true, the async setter mutates
+   it, parser scripts attribute-driven). DS2 builds the
+   async queue (execute on completion) and the ordered
+   queue (async=false, document order of insertion) on it.
+3. Event delivery: onload/onerror handler properties are
+   registered in the one listeners registry, and
+   addEventListener registrations work through the ordinary
+   path. What does NOT exist: a non-bubbling dispatch. The
+   bindings' internal DispatchEvent always bubbles; the
+   base loader's watchdog (Q3, RMb) is a CAPTURE-phase load
+   listener on document reading event.target -- DS2 must
+   deliver script load/error at the target with document
+   capture listeners reached and no bubble phase, or RMb's
+   shape silently never fires.
+4. Execution wrapping: DS2's executions must push/pop
+   currentScript through the engine methods (as the pass
+   now does) and must keep the error taxonomy apart --
+   resource failure fires the element error event; an
+   execution throw does not (it is the page's uncaught
+   error; today the dynamic path logs it and records
+   LastError -- window.onerror reporting for script errors
+   is not wired on either path).
+5. D8b's surface (Q3): it assigns onreadystatechange and
+   reads readyState on script elements. Neither exists;
+   the assignment is a harmless own property and the read
+   is undefined, which the loader tolerates via onload.
+   Not built; build only if a measurement says otherwise.
+6. integrity: attribute surface only; SRI enforcement is
+   explicitly unsupported scope until a design takes it up.
+7. The recorded async-getter edge: a parser-inserted
+   script carrying the attribute whose async property is
+   set false still reads true here (no parser-side
+   force-async distinction in the record); Chrome reads
+   false. The loader population (created, attribute-less)
+   is exact.
+8. DS3's hooks are in place: dynamic modules classify to
+   ModuleDeferred without starting; Q5's additive module
+   registration path is the DS3 build. DS4's accounting
+   (Q7) consults the coordinator at the pass's single
+   lifecycle firing point; nothing in DS1 fires
+   DOMContentLoaded / readystatechange / load for dynamic
+   completions, and DS2 must not grow a second firing path.
+9. Per the accepted sequence: base remeasurement comes
+   immediately after DS2 lands.
