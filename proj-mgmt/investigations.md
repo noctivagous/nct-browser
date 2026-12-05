@@ -93,11 +93,16 @@ Evidence reference.
 ## (d) Prototype rooting (kevlar)
 
 - **Status:** CLOSED.
-- **Outcome:** The spliced interface-prototype level was not surviving
-  in the real app realm — unrooted interface prototypes were collected
-  under real-app GC pressure while a test realm kept them. Fixed in
-  `feea755`; the standing rule is recorded: every modified native
-  class prototype has an explicit lifetime owner.
+- **Outcome:** The spliced prototype level was not surviving in the
+  real app realm — the unrooted objects were the JavaScriptCore-
+  generated class prototypes carrying the splice to the interface
+  prototypes, and they were collected under real-app GC pressure
+  while a test realm kept them; the interface prototypes themselves
+  survived through the global constructors. Fixed in `feea755`; the
+  standing rule is recorded: every modified native class prototype
+  has an explicit lifetime owner. (Terminology corrected on the
+  advisor's review, 2026-12-05: the lifetime rule applies
+  specifically to the modified class prototype objects.)
 - **Evidence reference:** §144; facts.md §5.
 
 ## (e) Kevlar querySelector rejection
@@ -142,6 +147,15 @@ Evidence reference.
   supported**.
 - **Remaining candidates:** not narrowed beyond the construction
   correlation.
-- **Next discriminating evidence:** not yet recorded.
+- **Next discriminating evidence:** not yet recorded as an adopted
+  plan. The advisor's suggested entry, recorded 2026-12-05 for when
+  this investigation next becomes active: analyze the preserved
+  crash dump with managed and native stack inspection against the
+  exact originating binaries and runtime; establish the exception
+  origin and construction-stage call stack before selecting another
+  implementation hypothesis. (Its accompanying caution: the
+  exception code alone does not establish a purely native failure
+  mechanism, and the absence of a managed diagnostic record is an
+  observation, not a classification of the crash.)
 - **Evidence reference:** stage-4 diagnosis record in the ledger
   (2026-12-04).
