@@ -118,11 +118,23 @@ regime unless stated.
 
 ## The kevlar milestone [measured]
 
-- ytd-app's **connectedCallback completes**: 87 connectedCallbacks
-  delivered, zero threw; **79 upgrades, zero failures**; zero
-  querySelector rejections.
-- DOM element census on the kevlar path grew **205 (served skeleton) →
-  1,345** — evidence of further application construction.
+The census quantities below are **separate measures from different
+instruments** and are not a single progression: the 205 is a
+boxed-element census from the layout capture of the served skeleton
+(Phase 5); the 1,345 is a DOM-element census on the kevlar path after
+application construction.
+
+| Quantity | Value | Source |
+|---|---|---|
+| Boxed elements (served skeleton) | 205 | layout capture, Phase 5 |
+| DOM elements (kevlar path, after construction) | 1,345 | DOM census at the milestone |
+| Successful upgrades | 79 (0 failures) | custom-element lifecycle |
+| connectedCallbacks delivered | 87 (0 threw) | custom-element lifecycle |
+| Lifecycle completion | ytd-app's `connectedCallback` **completes** | milestone run |
+
+- Zero querySelector rejections at the milestone.
+- The DOM census growth (skeleton → 1,345 elements) is evidence of
+  further application construction.
 - The application has **not** yet finished initializing into the full
   rendered page, and **layout-box parity has not yet been measured on a
   constructed app** — the boxes cannot be meaningfully compared until

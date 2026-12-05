@@ -59,18 +59,28 @@ between them, and most platform correctness lives or dies there.
   validation. Dispatch order (settled in the realm consultation,
   2026-12-04): real prototype lookup → the prototype's native
   function/accessor → receiver validation → the existing managed operation.
+  *Design: settled — receiver checks enforce the declaring interface.
+  Implementation: a known compromise remains — broad `Node`-branded
+  `Element` members do not yet all validate against the declaring
+  interface (part of the interface-exposure / receiver-brand coherence
+  debt below).*
 - **Prototypes and descriptors (current model).** Every DOM method is a real
   property **descriptor** on the correct interface prototype
   (`EventTarget.prototype`, `Node.prototype`, `Element.prototype`, …), and
   wrappers inherit their interface prototypes, so prototype patches by page
   code are *effective in lookup*, not merely stored.
+  *Design: settled — this is the target architecture. Implementation:
+  partial — the descriptor migration (A3.3) is complete for the migrated
+  exposure groups; not every interface/member has been migrated yet.*
 - **Host dispatch (retired model).** Previously, methods were not descriptors
   anywhere; a shared host class intercepted calls and dispatched them in
   managed code. Ordinary page code could not tell the difference; framework
   and polyfill code could, because it reads descriptors, patches prototypes,
   and depends on the patches taking effect. The descriptor migration
-  (A3.3, 2026-12-04) retired host dispatch as the exposure model; the managed
-  implementations behind the descriptors did not change.
+  (A3.3, 2026-12-04) retired host dispatch as the exposure model **for the
+  migrated exposure groups**; legacy class tables remain in place for
+  groups not yet migrated. The managed implementations behind the
+  descriptors did not change.
 - A related recorded debt: **interface-exposure / receiver-brand coherence** —
   the shared wrapper class historically exposed `Element` methods on
   non-Element wrappers (e.g. `Comment` objects), so page code could discover
@@ -171,6 +181,9 @@ between them, and most platform correctness lives or dies there.
   by a **document-scoped script-execution coordinator owned by
   PageContext** (advisor design, accepted in full, 2026-12-04) — not a
   second module loader, transport or execution path.
+  *Design: settled — PageContext-owned. Implementation: the coordinator
+  currently spans PageContext and DomBindings (the coordinator itself
+  sits in DomBindings); see source-map.md §4.*
   - Preparation state lives on the managed DOM side, keyed by node
     identity, so execution identity survives removal, reinsertion, cloning
     and re-wrapping. `already-started` is distinct from "succeeded".
@@ -187,6 +200,9 @@ between them, and most platform correctness lives or dies there.
   - The module registry is persistent and realm-owned; the earlier
     `SetModuleSources`/`SetModuleAliases` clear-on-call behaviour was a
     lost-state bug under incremental dynamic registration.
+    *Design: settled. Implementation: the persistent, realm-owned
+    registry lands with DS3 (dynamic module scripts); it is not yet
+    the behaviour of the shipped code.*
   - `HTMLScriptElement` is a genuine interface (the loader pattern is
     property assignment — `src`, `async = false` — not `setAttribute`).
 - Known recorded gap (not a boot cause — see status.md): the navigation

@@ -11,6 +11,7 @@
     --grid: #d9dee6;
     --done: #2e7d4f;
     --prog: #c07a12;
+    --blocked: #a02c4e;
     --plan: #8fa3bd;
     --today: #c22f2f;
   }
@@ -26,6 +27,11 @@
   .legend .sw { display: inline-block; width: 22px; height: 10px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
   .sw.done { background: var(--done); }
   .sw.prog { background: var(--prog); }
+  .sw.blocked {
+    background:
+      repeating-linear-gradient(-45deg, var(--blocked) 0 3px, #f3dde3 3px 6px);
+    border: 1px solid var(--blocked);
+  }
   .sw.plan {
     background:
       repeating-linear-gradient(45deg, var(--plan) 0 3px, #e7edf4 3px 6px);
@@ -38,6 +44,7 @@
   .row-label { font-size: 12px; fill: var(--ink); }
   .bar-done { fill: var(--done); }
   .bar-prog { fill: var(--prog); }
+  .bar-blocked { fill: url(#hatch-blocked); stroke: var(--blocked); stroke-width: 1; }
   .bar-plan { fill: url(#hatch); stroke: var(--plan); stroke-width: 1; }
   .dep { stroke: #97a3b4; stroke-width: 1.2; fill: none; }
   .today-line { stroke: var(--today); stroke-width: 1.6; }
@@ -65,6 +72,7 @@
 <div class="legend">
   <span><span class="sw done"></span>Done</span>
   <span><span class="sw prog"></span>In progress</span>
+  <span><span class="sw blocked"></span>Blocked (awaiting external evidence; work proceeds elsewhere)</span>
   <span><span class="sw plan"></span>Planned / undated</span>
   <span><span class="sw today"></span>Today (2026-12-05)</span>
   <span>Arrows: dependency order recorded in the programme record. Hover or click a bar for its note.</span>
@@ -111,6 +119,11 @@
     .attr("id", "hatch").attr("patternUnits", "userSpaceOnUse")
     .attr("width", 6).attr("height", 6).attr("patternTransform", "rotate(45)")
     .html('<rect width="6" height="6" fill="#e7edf4"></rect><line x1="0" y1="0" x2="0" y2="6" stroke="#8fa3bd" stroke-width="2"></line>');
+
+  svg.select("defs").append("pattern")
+    .attr("id", "hatch-blocked").attr("patternUnits", "userSpaceOnUse")
+    .attr("width", 6).attr("height", 6).attr("patternTransform", "rotate(-45)")
+    .html('<rect width="6" height="6" fill="#f3dde3"></rect><line x1="0" y1="0" x2="0" y2="6" stroke="#a02c4e" stroke-width="2"></line>');
 
   var plot = svg.append("g").attr("transform", "translate(" + labelW + "," + axisH + ")");
 
@@ -163,7 +176,7 @@
       (t.status === "planned" ? " · planned/undated" : "") + '</span>' +
       '<span class="dnote">' + escapeHtml(t.note) + '</span>');
   }
-  function statusWord(s) { return s === "done" ? "Done" : s === "in-progress" ? "In progress" : "Planned"; }
+  function statusWord(s) { return s === "done" ? "Done" : s === "in-progress" ? "In progress" : s === "blocked" ? "Blocked" : "Planned"; }
   function escapeHtml(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
@@ -218,8 +231,10 @@
   plot.append("text").attr("class", "today-text")
     .attr("x", todayX + 4).attr("y", 12).text("2026-12-05");
 
-  // Default detail: the in-progress item, else the first task.
-  var current = tasks.filter(function (t) { return t.status === "in-progress"; })[0] || tasks[0];
+  // Default detail: the in-progress item, else a blocked item, else the first task.
+  var current = tasks.filter(function (t) { return t.status === "in-progress"; })[0]
+    || tasks.filter(function (t) { return t.status === "blocked"; })[0]
+    || tasks[0];
   if (current) showDetail(current);
 })();
 </script>
