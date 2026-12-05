@@ -13,7 +13,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         "       --layout <json> (this browser's layout boxes, ALE snapshot format) --chrome-layout <json> (headless Chrome's, same format)\n" +
         "       --layout-compare <json> (both, joined per box with a verdict; exit 0 pass, 1 mismatch/partial, 2 invalid/incomplete/incomparable)\n" +
         "       [--chrome-path <chrome.exe>] [--layout-tolerance <px>] [--layout-max-elements <n; 0 = no cap>]\n" +
-        "       [--settle <load|stable|marker>] [--settle-timeout <seconds>] [--settle-marker <js expression | css:<selector>>]\n" +
+        "       [--settle <load|stable|marker|state>] [--settle-timeout <seconds>] [--settle-marker <js expression | css:<selector>>]\n" +
         "       [--user-agent <string>] (pin BOTH engines to this user agent, for served-state parity)\n" +
         "       --layout-compare <json> --nct-dump <json> --chrome-dump <json> (offline: compare two existing dumps, no page load)\n" +
         "       Nct.Browser.App --help";
@@ -64,7 +64,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
                     break;
                 case "--settle":
                     settleMode = Value("--settle").ToLowerInvariant();
-                    if (settleMode is not ("load" or "stable" or "marker")) throw new ArgumentException("--settle must be load, stable or marker.");
+                    if (settleMode is not ("load" or "stable" or "marker" or "state")) throw new ArgumentException("--settle must be load, stable, marker or state.");
                     break;
                 case "--settle-timeout":
                     if (!int.TryParse(Value("--settle-timeout"), out settleTimeoutSeconds) || settleTimeoutSeconds is < 1 or > 600)
@@ -107,7 +107,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
             if (string.Equals(Path.GetFullPath(nctDumpInput!), Path.GetFullPath(chromeDumpInput!), StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("--nct-dump and --chrome-dump must be different files.");
         }
-        if (settleMode == "marker" && settleMarker is null) throw new ArgumentException("--settle marker requires --settle-marker.");
+        if ((settleMode == "marker" || settleMode == "state") && settleMarker is null) throw new ArgumentException($"--settle {settleMode} requires --settle-marker.");
         if (screenshot is not null && !new[] { ".png", ".jpg", ".jpeg", ".webp" }.Contains(Path.GetExtension(screenshot), StringComparer.OrdinalIgnoreCase))
             throw new ArgumentException("Screenshot extension must be .png, .jpg, .jpeg, or .webp.");
         if (!help && headless && ((uri is null && nctDumpInput is null) || outputs.Length == 0)) throw new ArgumentException("--headless requires an input and at least one output option.");

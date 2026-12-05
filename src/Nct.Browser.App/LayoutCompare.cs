@@ -52,8 +52,15 @@ namespace Nct.Browser.App;
 /// `stable` = the milestone plus geometry unchanged across a
 /// bounded interval; `marker` = a caller-supplied completion
 /// marker (a JS expression, or css:&lt;selector&gt;) plus the
-/// stability check. A settle timeout produces an INCOMPLETE
-/// result, never a parity verdict.
+/// stability check; `state` = the state-qualified settle: the
+/// marker machinery restructured into explicit stages -
+/// (1) document loaded, (2) the supplied application-state
+/// predicate observed, (3) geometry stabilised afterwards,
+/// (4) the capture committed from one generation (enforced by
+/// the capture path itself). One timeout budget covers the
+/// stages in order; a stage timeout is an INCOMPLETE result
+/// whose settle record NAMES the unmet stage, never a parity
+/// verdict.
 ///
 /// VERDICTS. pass (exit 0) / mismatch, partial (exit 1) /
 /// invalid, incomplete, incomparable (exit 2). Invalid covers
@@ -66,19 +73,19 @@ namespace Nct.Browser.App;
 /// </summary>
 public static class LayoutCompare
 {
-    public enum SettleMode { Load, Stable, Marker }
+    public enum SettleMode { Load, Stable, Marker, State }
 
     public sealed record SettleOptions(SettleMode Mode, int TimeoutSeconds = 30, string? Marker = null)
     {
         public static SettleOptions From(string mode, int timeoutSeconds, string? marker) => new(
-            mode switch { "stable" => SettleMode.Stable, "marker" => SettleMode.Marker, _ => SettleMode.Load },
+            mode switch { "stable" => SettleMode.Stable, "marker" => SettleMode.Marker, "state" => SettleMode.State, _ => SettleMode.Load },
             timeoutSeconds, marker);
     }
 
-    public sealed record SettleInfo(string Mode, string Outcome, long ElapsedMs, string Detail)
+    public sealed record SettleInfo(string Mode, string Outcome, long ElapsedMs, string Detail, string Stage = "")
     {
         public static readonly SettleInfo NotRun = new("none", "not-run", 0, "");
-        public object ToJson() => new { mode = Mode, outcome = Outcome, elapsedMs = ElapsedMs, detail = Detail };
+        public object ToJson() => new { mode = Mode, outcome = Outcome, elapsedMs = ElapsedMs, detail = Detail, stage = Stage };
     }
 
     /// <summary>The document and the committed layout were not one
@@ -288,15 +295,31 @@ public static class LayoutCompare
         var timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
         long lastVersion = view.Document?.Version ?? -1;
         int quietMs = 0;
-        bool markerMet = options.Mode != SettleMode.Marker;
+        bool markerMet = options.Mode != SettleMode.Marker && options.Mode != SettleMode.State;
         string? lastHash = null;
         int stableSeen = 0;
         bool sawResources = false;
+        // State-qualified settle bookkeeping. The stages are
+        // (1) document loaded, (2) application state (the
+        // supplied predicate), (3) geometry stabilised; the
+        // stability tail below only counts once stages 1 and 2
+        // both hold. Stage 1 is verified by polling readyState,
+        // not assumed from the navigation pipeline's return. In
+        // the other modes both flags start satisfied and the
+        // behaviour is exactly the pre-state contract.
+        bool stateMode = options.Mode == SettleMode.State;
+        bool docLoaded = !stateMode;
+        long docLoadedMs = 0, markerMetMs = 0;
         while (watch.Elapsed < timeout)
         {
             int pumped = 0;
             try { pumped = view.PumpScriptTasks(512); } catch { /* the page was replaced mid-settle */ }
-            if (!markerMet && options.Marker is { } marker) markerMet = EvaluateMarker(view, marker);
+            if (!docLoaded && DocumentLoaded(view)) { docLoaded = true; docLoadedMs = watch.ElapsedMilliseconds; }
+            if (!markerMet && options.Marker is { } marker)
+            {
+                markerMet = EvaluateMarker(view, marker);
+                if (markerMet) markerMetMs = watch.ElapsedMilliseconds;
+            }
             // Resource quiescence: image/font/frame collection
             // runs on background tasks, invisible to the script
             // task queue. A page with resources in flight is not
@@ -323,24 +346,42 @@ public static class LayoutCompare
                     return new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
                         "task queue idle, no resource collection in flight, and document version unchanged for 500 ms after the navigation pipeline");
             }
-            else if (markerMet && quietMs >= 300)
+            else if (markerMet && docLoaded && quietMs >= 300)
             {
                 try { view.Relayout(width, height); } catch { /* page replaced */ }
                 var hash = LayoutHash(view);
                 if (hash is not null && hash == lastHash)
                 {
                     if (++stableSeen >= 2)
-                        return new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
-                            options.Mode == SettleMode.Marker
-                                ? "completion marker observed; resources drained; layout hash stable across two probes"
-                                : "resources drained; layout hash stable across two probes after the load milestone");
+                        return stateMode
+                            ? new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
+                                $"stage 1 document loaded at {docLoadedMs} ms; stage 2 application state observed at {markerMetMs} ms; stage 3 resources drained and layout hash stable across two probes; stage 4 capture is committed from one generation by the capture path",
+                                "complete")
+                            : new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
+                                options.Mode == SettleMode.Marker
+                                    ? "completion marker observed; resources drained; layout hash stable across two probes"
+                                    : "resources drained; layout hash stable across two probes after the load milestone");
                 }
                 else { stableSeen = 0; lastHash = hash; }
             }
             await Task.Delay(60);
         }
+        if (stateMode)
+        {
+            string stage = !docLoaded ? "document-loaded" : !markerMet ? "application-state" : "geometry-stable";
+            return new SettleInfo(mode, "timeout", watch.ElapsedMilliseconds,
+                $"state-qualified settle timed out at stage {stage} within {options.TimeoutSeconds}s " +
+                $"(documentLoaded={(docLoaded ? docLoadedMs + "ms" : "never")}, applicationState={(markerMet ? markerMetMs + "ms" : "never")}, quietMs={quietMs}, resourcesPending={sawResources}); the capture is incomplete, not a parity verdict",
+                stage);
+        }
         return new SettleInfo(mode, "timeout", watch.ElapsedMilliseconds,
             $"no settle within {options.TimeoutSeconds}s (markerMet={markerMet}, quietMs={quietMs}, resourcesPending={sawResources}); the capture is incomplete, not a parity verdict");
+    }
+
+    private static bool DocumentLoaded(BrowserPageView view)
+    {
+        try { return view.Evaluate("document.readyState") is string s && s == "complete"; }
+        catch { return false; }
     }
 
     private static string? LayoutHash(BrowserPageView view)
@@ -491,6 +532,7 @@ public static class LayoutCompare
     private static async Task<SettleInfo> SettleChromeAsync(CdpConnection cdp, string session, SettleOptions options, Stopwatch watch, CancellationToken token)
     {
         string mode = options.Mode.ToString().ToLowerInvariant();
+        bool stateMode = options.Mode == SettleMode.State;
         var deadline = TimeSpan.FromSeconds(options.TimeoutSeconds);
         bool PastDeadline() => watch.Elapsed >= deadline;
 
@@ -506,7 +548,10 @@ public static class LayoutCompare
         }
         if (!loadFired || !readyComplete)
             return new SettleInfo(mode, "timeout", watch.ElapsedMilliseconds,
-                $"load milestone not reached within {options.TimeoutSeconds}s (loadEventFired={loadFired}, readyStateComplete={readyComplete}); the capture is incomplete, not a parity verdict");
+                stateMode
+                    ? $"state-qualified settle timed out at stage document-loaded within {options.TimeoutSeconds}s (loadEventFired={loadFired}, readyStateComplete={readyComplete}); the capture is incomplete, not a parity verdict"
+                    : $"load milestone not reached within {options.TimeoutSeconds}s (loadEventFired={loadFired}, readyStateComplete={readyComplete}); the capture is incomplete, not a parity verdict",
+                stateMode ? "document-loaded" : "");
 
         if (options.Mode == SettleMode.Load)
         {
@@ -545,9 +590,9 @@ public static class LayoutCompare
                 $"network did not quiesce within {options.TimeoutSeconds}s; the capture is incomplete, not a parity verdict");
         }
 
-        // stable / marker: (marker first, when asked) then geometry
-        // stability across a bounded interval.
-        if (options.Mode == SettleMode.Marker)
+        // stable / marker / state: (predicate first, when asked)
+        // then geometry stability across a bounded interval.
+        if (options.Mode is SettleMode.Marker or SettleMode.State)
         {
             string marker = options.Marker ?? "";
             string expression = marker.StartsWith("css:", StringComparison.Ordinal)
@@ -569,7 +614,10 @@ public static class LayoutCompare
             }
             if (!met)
                 return new SettleInfo(mode, "timeout", watch.ElapsedMilliseconds,
-                    $"completion marker not observed within {options.TimeoutSeconds}s; the capture is incomplete, not a parity verdict");
+                    stateMode
+                        ? $"state-qualified settle timed out at stage application-state within {options.TimeoutSeconds}s: the supplied predicate was not observed; the capture is incomplete, not a parity verdict"
+                        : $"completion marker not observed within {options.TimeoutSeconds}s; the capture is incomplete, not a parity verdict",
+                    stateMode ? "application-state" : "");
         }
         const string probe = "(() => { const els = document.querySelectorAll('*'); let h = els.length * 2654435761; " +
             "for (const el of els) { const r = el.getBoundingClientRect(); " +
@@ -584,13 +632,19 @@ public static class LayoutCompare
             if (current != lastProbe) { lastProbe = current; lastChange = watch.Elapsed; }
             else if ((watch.Elapsed - lastChange).TotalMilliseconds >= 600)
                 return new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
-                    options.Mode == SettleMode.Marker
-                        ? "completion marker observed; geometry probe unchanged for 600 ms"
-                        : "load milestone reached; geometry probe unchanged for 600 ms");
+                    stateMode
+                        ? "stage 1 document loaded; stage 2 application state observed; stage 3 geometry probe unchanged for 600 ms; stage 4 capture is committed from one generation by the capture path"
+                        : options.Mode == SettleMode.Marker
+                            ? "completion marker observed; geometry probe unchanged for 600 ms"
+                            : "load milestone reached; geometry probe unchanged for 600 ms",
+                    stateMode ? "complete" : "");
             await Task.Delay(400, token);
         }
         return new SettleInfo(mode, "timeout", watch.ElapsedMilliseconds,
-            $"geometry did not stabilise within {options.TimeoutSeconds}s; the capture is incomplete, not a parity verdict");
+            stateMode
+                ? $"state-qualified settle timed out at stage geometry-stable within {options.TimeoutSeconds}s: geometry did not stabilise after the earlier stages were reached; the capture is incomplete, not a parity verdict"
+                : $"geometry did not stabilise within {options.TimeoutSeconds}s; the capture is incomplete, not a parity verdict",
+            stateMode ? "geometry-stable" : "");
     }
 
     private static string LoadCaptureScript()
@@ -694,6 +748,7 @@ public static class LayoutCompare
         public double? Dpr;
         public bool Truncated;
         public string? SettleOutcome;
+        public string? SettleStage;
         public bool FrameInternalsCaptured;
         public (double W, double H) EffectiveViewport => LayoutViewport ?? (ViewportW, ViewportH);
     }
@@ -762,7 +817,11 @@ public static class LayoutCompare
                 data.FrameInternalsCaptured = true;
             if (root.TryGetProperty("settle", out var settle) && settle.ValueKind == JsonValueKind.Object
                 && settle.TryGetProperty("outcome", out var outcome) && outcome.ValueKind == JsonValueKind.String)
+            {
                 data.SettleOutcome = outcome.GetString();
+                if (settle.TryGetProperty("stage", out var stg) && stg.ValueKind == JsonValueKind.String)
+                    data.SettleStage = stg.GetString();
+            }
             if (!root.TryGetProperty("elements", out var list) || list.ValueKind != JsonValueKind.Array)
             {
                 data.ParseError = $"{side}: dump has no elements array";
@@ -994,7 +1053,10 @@ public static class LayoutCompare
         else if (nct.SettleOutcome == "timeout" || chrome.SettleOutcome == "timeout")
         {
             verdict = "incomplete"; exitCode = 2;
-            reasons.Add("a capture's settle timed out; an unsettled page state yields no parity verdict");
+            var unmet = new List<string>();
+            if (nct.SettleOutcome == "timeout") unmet.Add(nct.SettleStage is { Length: > 0 } ns ? $"nct at stage {ns}" : "nct");
+            if (chrome.SettleOutcome == "timeout") unmet.Add(chrome.SettleStage is { Length: > 0 } cs ? $"chrome at stage {cs}" : "chrome");
+            reasons.Add($"a capture's settle timed out ({string.Join(", ", unmet)}); an unsettled page state yields no parity verdict");
         }
         else if (nct.Elements.Count == 0 || chrome.Elements.Count == 0)
         {
@@ -1090,7 +1152,7 @@ public static class LayoutCompare
                 chrome = new { url = chrome.Url, title = chrome.Title, userAgent = chrome.UserAgent },
                 urlMismatch = nct.Url != chrome.Url && chrome.Url.Length > 0,
             },
-            settle = new { nctOutcome = nct.SettleOutcome, chromeOutcome = chrome.SettleOutcome },
+            settle = new { nctOutcome = nct.SettleOutcome, chromeOutcome = chrome.SettleOutcome, nctStage = nct.SettleStage, chromeStage = chrome.SettleStage },
             coverage = new
             {
                 documentsCaptured = 1,
