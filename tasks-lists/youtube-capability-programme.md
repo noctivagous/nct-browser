@@ -5779,3 +5779,180 @@ check and recording every checked request.
    completions, and DS2 must not grow a second firing path.
 9. Per the accepted sequence: base remeasurement comes
    immediately after DS2 lands.
+
+## DS2 - built: external classic scripts -- checked fetch, async + ordered queues, load/error delivery (2026-12-05)
+
+### What was built
+
+- Fetch path: IPageNetworkBridge gains FetchClassicScript
+  (a default interface method that fails closed; the view's
+  PageNetworkBridge is the one implementer). It rides
+  FetchCheckedForContextAsync -- per-hop policy, the
+  private-network address gate, Subresource cookies (step 0,
+  Q6) -- and returns a PageScriptFetchResult (status, final
+  URL, raw bytes, charset). The completion is delivered
+  through a sibling of QueueFetchCompletion: dropped when the
+  context is disposed, otherwise posted via
+  JsEngine.QueueTask. A fetch completion NEVER evaluates
+  from a continuation thread; there is no second
+  task-pumping authority. No CORS evaluation (classic
+  scripts are not CORS-gated; the pass's stance, inherited).
+  blob:/data: script URLs are not specially handled and
+  fail as resource failures -- recorded scope.
+- Coordinator (DomBindings): preparation's external branch
+  now stamps the scheduling category from ForceAsync
+  (snapshotted -- a later async toggle does not move a
+  prepared script between queues), a preparation sequence
+  number, and the resolved RequestUrl, sets
+  FetchState=Fetching, enqueues ordered scripts, and starts
+  the fetch. The state record carries the fetch outcome
+  apart from the evaluation outcome (FetchError vs
+  LastError -- the advisor's Q4 taxonomy in the record
+  itself). A completion whose state instance or node
+  wrapper no longer resolves is retired: discarded, but an
+  ordered entry still releases its position. Removal from
+  the tree is NOT retirement: a detached-but-live element's
+  script still executes, as in browsers.
+- Queues: ASYNC delivers on completion (each delivery its
+  own scheduler task). ORDERED drains the runnable prefix in
+  preparation order: a head still fetching holds everything
+  behind it; a failed head posts its error delivery and
+  releases its position. A non-ok HTTP status is a resource
+  failure -- a 404 body never executes (the navigation pass
+  does not status-check parser classics; the asymmetry is
+  recorded, not hidden).
+- Execution: ExecuteDynamicExternalScript revalidates
+  identity, evaluates the decoded source through the same
+  EvaluateDynamicScript helper the inline path uses (now
+  shared), with the coordinator's Push/PopCurrentScript and
+  the response's FINAL URL as the source URL. A throw is
+  the page's uncaught error (logged, LastError) -- never an
+  error event; the load event fires after execution whether
+  it threw or not. window.onerror remains wired on neither
+  path (recorded in DS1; not invented here).
+- Event delivery: DispatchScriptEvent builds the event on
+  the existing machinery with honorBubbles: true and
+  Bubbles = false -- capture from the root (document capture
+  listeners reached with the element as target, the RMb
+  watchdog's shape; stopPropagation in capture prevents the
+  target delivery, as in browsers), target phase at the
+  element (listeners AND the onload/onerror handler
+  properties, which live in the one listeners registry),
+  NO bubble phase. It is the general non-bubbling dispatch,
+  not a script special case; the historical always-bubbles
+  DispatchEvent is untouched for its existing callers. One
+  standing subset limit: window listeners are not on a
+  node's propagation path in this codebase, so a window
+  capture listener does not see resource events here.
+  DS2 also fires load for DS1's dynamic INLINE scripts,
+  synchronously after their execution in preparation.
+- Load-delay: the coordinator maintains
+  pendingDynamicScriptFetches (incremented at fetch start;
+  decremented exactly once when the completion is
+  processed -- success, failure and retirement alike).
+  Nothing fires lifecycle events from it; DS4's accounting
+  consults it at the pass's single firing point. No second
+  firing path was grown.
+
+### Fixtures (Checks section 147, 32 checks; DS147Fetcher)
+
+Deterministic-delay checked fetcher (delays 50-800ms,
+request log, a test-gated fetch). Coverage: async
+completion order (B before A though A inserted/requested
+first) and the request-order contrast with section 146; an
+immediate response still never executes synchronously at
+insertion; ordered insertion order with an async script
+interleaved (midpoint state asserted at 450ms); ordered
+failure (404) delivers the error event (element listener
+target, onerror property, document capture reached,
+document bubble NOT reached), releases the position, the
+successor executes, the 404 body never runs; a network
+failure (transport throws) delivers error; load event
+shape (after execution, target the element, listener +
+onload property, document capture, no bubble); a throwing
+fetched script fires load and NOT error; currentScript is
+the element during a dynamic external execution and null
+after; Promise.all over two load promises settles; nested
+insertion (a fetched script inserting another) schedules
+and executes in order; removal after preparation does not
+cancel; a dynamic inline script's load fires synchronously
+after its execution; insertion after document completion
+executes with DOMContentLoaded/load counts still exactly
+1; navigation during a gated fetch retires the completion
+(no execution in the replacement realm, proven through the
+shared localStorage store).
+
+One section-146 check was superseded by design: "DS1 does
+not fetch dynamic external scripts" now asserts the fetch
+DOES happen (DS2 owns it) -- the check text says so.
+
+### Gates
+
+Checks defaults 2225, opt-out 2223, FRAG_INDEX=0 2225,
+ParityChecks 0 failures -- the 2193/2191/2193/0 baselines
+plus section 147's 32 in every regime. (Gate-runner note:
+the first gate run's PowerShell redirection masked the
+section-146 failure above as exit 0 and miscounted a
+UTF-16 log; the gates were re-run under cmd with raw exit
+codes and byte-exact local counting. Two hung Checks
+processes from that first run -- both verified as this
+worktree's exe from the run window -- were stopped by PID.)
+
+### Base remeasurement (immediately after, per the sequence)
+
+Harness: C:\dev\ds2-probe (operand-probe pattern, pinned
+UA, NCT_CE_TRACE on, 30s settle-style pump).
+
+- The coordinator is LIVE in the real base page: a manual
+  insertion (createElement + src + appendChild, evaluated
+  in the settled page) produced the run's first dynamic
+  preparation (seq=1), a checked fetch, and -- the URL
+  being a 404 -- a delivered error event. The whole DS2
+  pipeline functions against the real page.
+- The base loader itself inserted NOTHING in 30s: no
+  dynamic preparations before the manual one, no
+  late-chunk requests (no m=late / exm= script URLs in
+  document.scripts), ytd-app NOT defined, census 418
+  elements (the DS1-era stall baseline was 417; the served
+  skeleton varies slightly by response), ytElements 2,
+  readyState complete, window.yt and window.ytcfg present.
+  The log is silent around the stall: the base bundle
+  evaluates cleanly (126ms), zero throws, zero unhandled
+  rejections, zero XHR/fetch activity afterwards.
+- NEW BASE FIRST BLOCKER, precisely scoped: the base
+  loader's boot sequence stalls BEFORE its first dynamic
+  script insertion. The DS1-era inference -- "the bootstrap
+  inserts script elements dynamically and the pipeline
+  neither fetches nor executes them" -- described Chrome's
+  behaviour and the loader's design; in NCT the loader
+  never reaches an insertion. Whatever the WIZ boot chain
+  waits on after the base bundle and the config scripts
+  evaluate (a promise, an event, or a condition inside the
+  chain) never fires here. Diagnosing that wait is the
+  next base tranche; it is not a DS2 defect -- DS2's
+  mechanism is proven live in the very page where the
+  loader stalls, and the fixtures pin its semantics.
+- Kevlar regression check (same harness): 79 upgrade
+  SUCCESS / 0 FAILED, 87 connectedCallback DELIVER /
+  0 THREW -- exactly the pre-DS2 milestone numbers; census
+  1,345 elements, ytd-app defined. No regression.
+
+### What DS3 inherits (explicit)
+
+1. Dynamic modules still classify to ModuleDeferred at
+   preparation (unchanged); DS3 builds their preparation
+   on the same coordinator: preparation state on the
+   record, completions posted to the owner, the persistent
+   realm-owned module registries replacing the Clear()
+   semantics (step 0, Q5).
+2. The classic queues' shape is the template for module
+   scheduling: category snapshotted at preparation,
+   deliveries as individual owner tasks, identity-based
+   retirement.
+3. The load-delay counter (pendingDynamicScriptFetches)
+   counts classic fetches only; DS3's module fetches join
+   the same accounting so DS4 consults one number.
+4. Script readyState / onreadystatechange remains
+   unbuilt (D8b tolerates via onload); SRI remains
+   explicitly unsupported. Both stay build-only-on-
+   measurement.
