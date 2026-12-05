@@ -8364,30 +8364,52 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     BrowserPageView.OwnerPumpEnabled = true;
     try
     {
-        // 107i: settle BEFORE any engine/owner exists. A scriptless
-        // page never creates an engine during its pipeline, so its
-        // settle must be recorded as PendingTransfer, not complete.
+        // 107i: the WS2 invariant -- a settle is never reported
+        // complete for a context whose owner does not exist yet;
+        // it records PendingTransfer, and the transfer replays
+        // when the owner is created. The Report 8 instantiation
+        // produced the no-owner settle with a scriptless page,
+        // whose pipeline never created an engine. That premise
+        // is gone: since the scriptless-lifecycle fix (section
+        // 156) the pass ensures the engine for every document,
+        // so a page load can no longer reach the settle
+        // engineless (the JSC-unavailable configuration is the
+        // only engineless settle left, and it has no late
+        // creation either). The invariant is therefore pinned
+        // where it now lives -- the PageContext state machine --
+        // and the page-level half asserts the outcomes the old
+        // shape reached by late creation (Claimed, exactly-once
+        // timer, host wake, transfer idempotence) for a
+        // scriptless page whose owner is now created in its
+        // pipeline.
+        using (var bare107i = new PageContext(107001, null))
+        {
+            Check(!bare107i.RecordSettleOwnership() && bare107i.OwnerSettleRequested
+                && bare107i.OwnerState == OwnerLifecycleState.PendingTransfer,
+                "107i: a settle with no owner yet records PendingTransfer, not completion");
+            Check(bare107i.TryBeginOwnerCreation() && bare107i.OnOwnerCreated(),
+                "107i: a recorded settle obliges the transfer replay when the owner is created");
+        }
         using var view107i = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
         await view107i.LoadBytesAsync(Encoding.UTF8.GetBytes("<p>scriptless</p>"));
         var ctx107i = view107i.CurrentContext!;
-        Check(ctx107i.ExecutionOwner is null && ctx107i.OwnerSettleRequested
-            && ctx107i.OwnerState == OwnerLifecycleState.PendingTransfer,
-            "107i: a settle with no owner yet records PendingTransfer, not completion");
-        // Late creation: the first engine use AFTER the settle.
+        Check(ctx107i.ExecutionOwner is not null && ctx107i.OwnerSettleRequested,
+            "107i: a scriptless page's settle is delivered to an owner created in its pipeline (section 156: the pass ensures the engine for every document)");
+        // The first engine use after the settle runs on that owner.
         view107i.Evaluate("globalThis.__lateCount = 0; setTimeout(() => { __lateCount++; }, 150);");
         for (var i = 0; i < 200 && ctx107i.OwnerState != OwnerLifecycleState.Claimed; i++) await Task.Delay(10);
         Check(ctx107i.OwnerState == OwnerLifecycleState.Claimed && ctx107i.ExecutionOwner is { HasClaimed: true },
-            "107i: the transfer replays to a late-created owner and the context reaches Claimed");
+            "107i: the scriptless page's context reaches Claimed under its pipeline-created owner");
         for (var i = 0; i < 200 && (double)view107i.Evaluate("__lateCount") == 0; i++) await Task.Delay(10);
         await Task.Delay(400);
         Check((double)view107i.Evaluate("__lateCount") == 1,
-            "107i: a timer due on a late-created owner executes exactly once, on that owner, with no external pumping");
-        // A posted host task wakes the late-created owner.
+            "107i: a timer due on the page's owner executes exactly once, on that owner, with no external pumping");
+        // A posted host task wakes the page's owner.
         var hostLate107 = new TaskCompletionSource<int>();
         ctx107i.ExecutionOwner!.PostHostWork(() => hostLate107.TrySetResult(Environment.CurrentManagedThreadId));
         var hostLateDone107 = await Task.WhenAny(hostLate107.Task, Task.Delay(3000)) == hostLate107.Task;
         Check(hostLateDone107 && hostLate107.Task.Result != 0,
-            "107i: a posted host task wakes a late-created owner");
+            "107i: a posted host task wakes the page's owner");
         // Idempotence: repeated transfers in Claimed are no-ops.
         ctx107i.ExecutionOwner!.TransferToSettled();
         ctx107i.ExecutionOwner!.TransferToSettled();
@@ -8396,9 +8418,10 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 
         // 107j: coverage across a rapid-navigation cycle set (the
         // Report 7 1-of-7 reproduction shape): alternate scripted
-        // pages (navigation-time creation) and scriptless pages
-        // completed by a late Evaluate (late creation). EVERY
-        // settled context must reach Claimed and fire its timer.
+        // and scriptless pages (both create their owner in the
+        // pipeline since section 156; the scriptless cycles'
+        // Evaluate now only sets the timer). EVERY settled
+        // context must reach Claimed and fire its timer.
         using var view107j = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
         var claimed107j = 0;
         var fired107j = 0;
@@ -11860,6 +11883,119 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("155: skipped (no Lexbor/JSC)");
 
+// ---- 156. Scriptless documents complete their lifecycle
+// (YouTube parity programme; found by the state-qualified
+// settle tranche): RunScriptsAsync used to return early when
+// the parsed document held no <script> elements, skipping
+// the pass's single lifecycle firing point entirely -- no
+// interactive/complete readyState transitions, no
+// DOMContentLoaded, no window load, no DS4 obligation wait,
+// and no history-restore completion -- so a scriptless
+// page's readyState never left "loading" (observed live: the
+// settle marker was visible at 126ms while readyState stayed
+// "loading" for 30s; the identical page plus one empty
+// <script> settled fully). The fix removes the early return:
+// zero scripts is the empty case of the same pass. The
+// firing point has exactly one call site for each of its
+// steps (BrowserPageView's lifecycle block is the only
+// SetDocumentReadyState / DOMContentLoaded / load dispatch
+// in the product), so the terminal readyState is a sound
+// Checks-level witness for the whole sequence on a page
+// that by construction has no script to record the
+// intermediate steps; the with-script control below records
+// the full sequence in-page and must land on the identical
+// terminal state. The audit behind the scoping: both
+// pipelines collect styles, SVG roots, images and fonts
+// (and, for navigations, frames) over the parsed document
+// BEFORE the pass, so the post-script recollection the
+// early return also skipped is vacuous for an unmutated
+// document; what was not vacuous was the firing itself and
+// the history-restore completion that follows it. The DS4
+// obligation wait is a no-op here by construction: a
+// scriptless document holds no obligations (nothing can
+// insert one), and the wait's counters start at zero.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher156 = new Lifecycle156Fetcher();
+    using var view156 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher156), fetcher156, networkGrant);
+    string S156(string expr) => view156.Evaluate(expr)?.ToString() ?? "";
+    async Task Load156(string url)
+    {
+        await view156.NavigateAsync(new Uri(url));
+        await view156.RunScriptsAsync();
+    }
+
+    // -- The scriptless page itself: the terminal readyState
+    // is reachable only through the firing block (interactive
+    // -> DOMContentLoaded -> the obligation wait -> complete
+    // -> window load), so "complete" witnesses the sequence.
+    await Load156("https://example.com/lc156/plain");
+    Check(S156("document.readyState") == "complete",
+        "156: a scriptless document's readyState reaches complete (the firing point ran; pre-fix it stayed loading forever)");
+    Check(S156("document.scripts.length") == "0",
+        "156: the plain page really is scriptless (no script elements in the parsed document)");
+
+    // -- Scriptless with a stylesheet and an image: the
+    // pipelines' pre-pass collections are what serve a
+    // scriptless document (the sheet applies), and the
+    // lifecycle still completes. (Images are not waited on by
+    // the lifecycle in this architecture -- the pass's own
+    // recorded contract -- so the image asserts nothing; it
+    // exercises the pipeline collection on this page shape.)
+    await Load156("https://example.com/lc156/styled");
+    Check(S156("document.readyState") == "complete",
+        "156: a scriptless styled document's readyState reaches complete");
+    view156.Relayout(1024);
+    Check(S156("getComputedStyle(document.getElementById('t156')).marginTop") == "19px",
+        "156: the scriptless page's linked sheet was collected and applies (19px)");
+
+    // -- The control (the section 137 recorder shape): its
+    // in-page record is the sequence the scriptless page
+    // traverses through the same single firing point.
+    await Load156("https://example.com/lc156/control");
+    Check(S156("window.__rs.join(',')") == "loading,interactive,complete",
+        "156: control: readyState reads loading during script execution, interactive at DOMContentLoaded, complete at load");
+    Check(S156("window.__ev.join(',')") == "dcl-document,dcl-window,load",
+        "156: control: DOMContentLoaded fires on the document, then on window, then window load fires (the existing event model's delivery)");
+    Check(S156("document.readyState") == "complete",
+        "156: control: the scripted page lands on the same terminal readyState as the scriptless page");
+
+    // -- Inert scripts only (a text/plain data block): these
+    // took the normal path even before the fix -- the early
+    // return keyed on the parsed element count, not on
+    // executability -- and the lifecycle was and stays
+    // complete; the data block is never executed.
+    await Load156("https://example.com/lc156/inert");
+    Check(S156("document.readyState") == "complete" && S156("typeof window.__inertRan") == "undefined",
+        "156: a page whose only script is an inert data block completes its lifecycle and never executes the block");
+
+    // -- Module-only: also the normal path, before and after.
+    await Load156("https://example.com/lc156/module");
+    Check(S156("window.__mod") == "ran" && S156("document.readyState") == "complete",
+        "156: a module-only page executes its module and completes its lifecycle");
+
+    // -- The only script fails to fetch: the failure is
+    // diagnosed and the lifecycle still completes (a failing
+    // script never held the firing point).
+    await Load156("https://example.com/lc156/failing");
+    Check(S156("document.readyState") == "complete",
+        "156: a page whose only script fails to fetch still completes its lifecycle");
+    Check(view156.ScriptDiagnostics.Any(d => d.Contains("fetch failed")),
+        "156: the failed fetch is diagnosed, not silent");
+
+    // -- Scripts only inside a child frame: the frame's
+    // document is not the parent's script list (child frames
+    // carry no JS realm in this architecture -- the recorded
+    // browsing-context limitation), so the parent document is
+    // the scriptless case and its lifecycle must complete.
+    await Load156("https://example.com/lc156/frame");
+    Check(S156("document.readyState") == "complete" && S156("document.scripts.length") == "0",
+        "156: a page whose only scripts are inside a child frame completes the parent lifecycle (the parent's list is empty)");
+
+    Console.WriteLine("Scriptless lifecycle checks passed");
+}
+else Console.WriteLine("156: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -14529,6 +14665,113 @@ sealed class DS155Fetcher : PageFetcher
             case "/ds155/player.js": return new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("window.__playerJs = true;"));
             default: return Css(404, "");
         }
+    }
+}
+
+/// <summary>Section 156's fetcher: the scriptless-lifecycle
+/// pages -- a plain scriptless document, a scriptless styled
+/// document, the recorder control, and the edge shapes (inert
+/// only, module only, fetch-failing only, scripts only inside
+/// a child frame).</summary>
+sealed class Lifecycle156Fetcher : PageFetcher
+{
+    private const string PlainHtml = """
+        <!DOCTYPE html><html><head><title>156 plain</title></head><body>
+        <div id="t156">plain</div>
+        </body></html>
+        """;
+
+    private const string StyledHtml = """
+        <!DOCTYPE html><html><head><title>156 styled</title>
+        <link rel="stylesheet" href="/lc156/sheet.css">
+        </head><body>
+        <div id="t156">styled</div>
+        <img src="/lc156/dot.png" alt="">
+        </body></html>
+        """;
+
+    private const string ControlHtml = """
+        <!DOCTYPE html><html><head><title>156 control</title></head><body>
+        <div id="t156">control</div>
+        <script>
+        window.__rs = []; window.__ev = [];
+        window.__rs.push(document.readyState);
+        document.addEventListener('DOMContentLoaded', function(){ window.__rs.push(document.readyState); window.__ev.push('dcl-document'); });
+        window.addEventListener('DOMContentLoaded', function(){ window.__ev.push('dcl-window'); });
+        window.addEventListener('load', function(){ window.__rs.push(document.readyState); window.__ev.push('load'); });
+        </script>
+        </body></html>
+        """;
+
+    private const string InertHtml = """
+        <!DOCTYPE html><html><head><title>156 inert</title></head><body>
+        <div id="t156">inert</div>
+        <script type="text/plain">window.__inertRan = true;</script>
+        </body></html>
+        """;
+
+    private const string ModuleHtml = """
+        <!DOCTYPE html><html><head><title>156 module</title></head><body>
+        <div id="t156">module</div>
+        <script type="module">window.__mod = 'ran';</script>
+        </body></html>
+        """;
+
+    private const string FailingHtml = """
+        <!DOCTYPE html><html><head><title>156 failing</title>
+        <script src="/lc156/missing.js"></script>
+        </head><body>
+        <div id="t156">failing</div>
+        </body></html>
+        """;
+
+    private const string FrameHtml = """
+        <!DOCTYPE html><html><head><title>156 frame</title></head><body>
+        <div id="t156">frame</div>
+        <iframe src="/lc156/framechild"></iframe>
+        </body></html>
+        """;
+
+    private const string FrameChildHtml = """
+        <!DOCTYPE html><html><head><title>156 child</title></head><body>
+        <script>window.__child = 1;</script>
+        </body></html>
+        """;
+
+    // Subresources (the linked sheet, the classic script) travel
+    // the checked transport, whose base implementation is the
+    // real network -- a stub serves them by delegating to the
+    // same table as FetchAsync (the DS155 pattern).
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        if (uri.AbsolutePath == "/lc156/missing.js")
+            throw new System.Net.Http.HttpRequestException("stub: connection refused");
+        var html = uri.AbsolutePath switch
+        {
+            "/lc156/plain" => PlainHtml,
+            "/lc156/styled" => StyledHtml,
+            "/lc156/control" => ControlHtml,
+            "/lc156/inert" => InertHtml,
+            "/lc156/module" => ModuleHtml,
+            "/lc156/failing" => FailingHtml,
+            "/lc156/frame" => FrameHtml,
+            "/lc156/framechild" => FrameChildHtml,
+            _ => null,
+        };
+        if (html is not null)
+            return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html)));
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/lc156/sheet.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#t156{margin-top:19px}")),
+            "/lc156/dot.png" => new FetchedPage(uri, 200, "image/png", null, Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
     }
 }
 

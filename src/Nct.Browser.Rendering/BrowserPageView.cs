@@ -3053,7 +3053,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var scripts = document.Descendants(document.DocumentNode)
             .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "script", StringComparison.OrdinalIgnoreCase))
             .ToArray();
-        if (scripts.Length == 0) { ScriptDiagnostics = diagnostics; return diagnostics; }
+        // Zero scripts is the empty case of this same pass, not an
+        // exit. The lifecycle firing at the tail of the pass
+        // (interactive, DOMContentLoaded, the DS4 obligation wait,
+        // complete, window load) belongs to the document, not to
+        // the scripts, and a scriptless document is owed it exactly
+        // as a scripted one is: Chrome completes the lifecycle for
+        // scriptless pages. An early return here used to skip the
+        // firing point entirely, so a scriptless page's readyState
+        // never left "loading" and no lifecycle event ever fired
+        // for one (the state-qualified settle's stage 1 found it:
+        // the settle marker was observable while readyState stayed
+        // "loading" for 30s; the identical page plus one empty
+        // script settled fully). The engine is ensured on the same
+        // reasoning: the firing and the readyState surface live on
+        // it, and a document with no scripts still has a realm in
+        // a browser. The post-script recollection below re-runs
+        // over an unmutated document in this case -- both
+        // pipelines already collected the parsed document before
+        // publication -- which is the same thing the one-empty-
+        // script control page has always done.
         var engine = EnsureEngine(context, document);
         // Scripts may read layout (offsetWidth and friends): the
         // snapshot guarantee at the head of this method has already
@@ -5718,7 +5737,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>The navigation -&gt; settled ownership transfer: called
     /// by the pipeline when a navigation's script stage completes.
     /// No-op when owner mode is off or the page never created an
-    /// engine (a scriptless page has no task queue to own).</summary>
+    /// engine (only the JSC-unavailable configuration reaches the
+    /// settle engineless: since the scriptless-lifecycle fix the
+    /// pass ensures an engine for every document).</summary>
     private void SettleOwnership(PageContext context)
     {
         if (!OwnerPumpEnabled) return;
