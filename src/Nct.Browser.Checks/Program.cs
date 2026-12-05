@@ -11206,6 +11206,134 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("151: skipped (no Lexbor/JSC)");
 
+// ---- 152. CSS declaration error recovery (YouTube parity
+// programme; the layout-compare capture died on the live kevlar
+// page with FormatException: Invalid declaration 'top:'). The
+// strict declaration parser threw on any malformed declaration,
+// and its only page-reachable caller was the cascade's
+// inline-style path: the live page carries app-generated inline
+// styles with empty-valued declarations (the ytd-miniplayer host
+// element: "top: ; right: 16px; ... width: NaNpx; ...
+// transform: ", and a searchbox container ending "max-width: ").
+// CSS recovery is per-declaration: drop the malformed one, keep
+// the neighbours, never throw. The stylesheet path already
+// recovered this way (the tolerant parse); the shared parser now
+// IS that recovery on every path, with drops reported to a
+// diagnostics sink. Chrome for Testing 158, measured on the same
+// inputs: the reduced fixture keeps top: 12px, the miniplayer
+// string keeps only right/bottom in its CSSOM, a rule after a bad
+// rule still applies, and the cssText and insertRule paths
+// recover identically.
+{
+    // -- engine level: the shared parser and the stylesheet path --
+    static (BrowserDocument Doc, string DivId, string SectionId) DeclDoc152()
+    {
+        var doc = new BrowserDocument();
+        var body = doc.CreateElement("body");
+        doc.Insert(doc.DocumentNode, body);
+        var div = doc.CreateElement("div");
+        doc.Insert(body, div);
+        var section = doc.CreateElement("section");
+        doc.Insert(body, section);
+        return (doc, div.Id, section.Id);
+    }
+    var (declDoc, declDiv, declSection) = DeclDoc152();
+    var reducedSheet = CssStylesheetParser.Parse("div{position:relative;top:12px;top:;left:20px;width:100px;}");
+    var reducedStyles = Cascade.Compute(declDoc, reducedSheet);
+    Check(reducedStyles[declDiv].Get("top") == "12px" && reducedStyles[declDiv].Get("left") == "20px"
+        && reducedStyles[declDiv].Get("width") == "100px" && reducedStyles[declDiv].Get("position") == "relative",
+        "152: stylesheet recovery - the reduced fixture: top: (empty) drops, the earlier top: 12px stands, the following left/width apply");
+    var survivalSheet = CssStylesheetParser.Parse("div{top:;width:100px;} section{height:33px;}");
+    var survivalStyles = Cascade.Compute(declDoc, survivalSheet);
+    Check(survivalStyles[declDiv].Get("width") == "100px" && survivalStyles[declSection].Get("height") == "33px"
+        && survivalSheet.Diagnostics.Any(d => d.Contains("declaration dropped") && d.Contains("top:")),
+        "152: an invalid declaration discards neither its own rule's valid declarations nor unrelated rules, and the drop is a sheet diagnostic");
+    var miniDecls = CssStylesheet.ParseDeclarations("top: ; right: 16px; bottom: 16px; left: ; width: NaNpx; height: NaNpx; transform: ");
+    Check(miniDecls.Length == 4 && miniDecls[0].Property == "right" && miniDecls[0].Value == "16px"
+        && miniDecls[1].Property == "bottom" && miniDecls[2].Property == "width" && miniDecls[2].Value == "NaNpx"
+        && miniDecls[3].Property == "height",
+        "152: the live miniplayer inline style parses - empty top/left/transform drop, right/bottom keep, NaNpx keeps at declaration level (it drops at value resolution, section 127)");
+    var sink152 = new List<string>();
+    var searchDecls = CssStylesheet.ParseDeclarations("margin-left: 0; min-width: 0px; max-width: ", sink152.Add);
+    Check(searchDecls.Length == 2 && sink152.Count == 1 && sink152[0].Contains("max-width"),
+        "152: the live searchbox inline style parses - the trailing empty max-width drops with one diagnostic naming it");
+    var uriDecls = CssStylesheet.ParseDeclarations("background-image: url(data:image/png;base64,AAA;BBB); width: 10px");
+    Check(uriDecls.Length == 2 && uriDecls[0].Value == "url(data:image/png;base64,AAA;BBB)" && uriDecls[1].Property == "width",
+        "152: the split is top-level - a ';' inside parentheses (a data URI) does not end the declaration");
+    var colonDecls = CssStylesheet.ParseDeclarations("color: red; nonsense; width: 5px");
+    Check(colonDecls.Length == 2 && colonDecls[0].Property == "color" && colonDecls[1].Property == "width",
+        "152: a declaration with no colon drops; its neighbours survive");
+    var importantDecls = CssStylesheet.ParseDeclarations("top: !important; left: 3px !important");
+    Check(importantDecls.Length == 1 && importantDecls[0].Property == "left" && importantDecls[0].Important,
+        "152: a value that is only !important is empty once stripped and drops; a real !important declaration keeps its flag");
+    var earlierDecls = CssStylesheet.ParseDeclarations("top: 12px; top:; left: 20px");
+    Check(earlierDecls.Length == 2 && earlierDecls[0].Property == "top" && earlierDecls[0].Value == "12px" && earlierDecls[1].Property == "left",
+        "152: an invalid later declaration of a property never reaches the cascade - the earlier valid one is the only candidate");
+    bool nullThrew152 = false;
+    try { CssStylesheet.ParseDeclarations(null!); } catch (ArgumentNullException) { nullThrew152 = true; }
+    Check(nullThrew152,
+        "152: recovery is not indiscriminate suppression - a null source (an internal defect, not page input) still throws");
+    Console.WriteLine("Declaration recovery (engine) checks passed");
+}
+
+// ---- 152 (continued). The same recovery through the page
+// paths: parsed stylesheet, inline style attribute, CSSOM
+// cssText, dynamic stylesheet insertion, and the full layout
+// pass the capture path runs.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher152 = new Css152Fetcher();
+    using var view152 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher152), fetcher152, networkGrant);
+    string S152(string expr) => view152.Evaluate(expr)?.ToString() ?? "";
+    await view152.NavigateAsync(new Uri("https://css152.test/"));
+    await view152.RunScriptsAsync();
+    Nct.Layout.Browser.LayoutResult? layout152 = null;
+    Exception? error152 = null;
+    try { layout152 = view152.Relayout(1280, 800); } catch (Exception ex) { error152 = ex; }
+    Check(error152 is null && layout152 is not null,
+        "152: a document carrying the live page's malformed inline styles lays out end to end (the capture path: cascade, boxes, geometry - was the FormatException)");
+    Check(Cascade.LastInlineDiagnostics.Any(d => d.Contains("top:")),
+        "152: the inline drops are recorded on the cascade's diagnostics surface (the miniplayer top: drop is named)");
+    var doc152 = view152.Document!;
+    (double X, double Y, double W, double H) Box152(string id)
+    {
+        var node = doc152.Descendants(doc152.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = layout152!.Fragments.First(f => f.SourceNodeId == node.Id).BorderBox;
+        return (box.X, box.Y, box.Width, box.Height);
+    }
+    var ctl152 = Box152("ctl");
+    var a152 = Box152("a");
+    Check(Math.Abs(a152.W - 100) < 0.01 && Math.Abs(a152.X - ctl152.X) < 0.01 && Math.Abs(a152.Y - (ctl152.Y + ctl152.H)) < 0.01,
+        "152: stylesheet recovery composes in layout - #a (empty top: in its rule) matches the all-valid control box-for-box: earlier top stands, left/width apply");
+    Check(Math.Abs(Box152("b").W - 1264) < 0.01,
+        "152: the miniplayer element lays out - NaNpx width drops at value resolution, so the box takes its auto width (1280px viewport minus body margins)");
+    Check(Math.Abs(Box152("d").H - 33) < 0.01,
+        "152: the rule after the bad-declaration rule applies in the live document (height 33px)");
+    Check(S152("getComputedStyle(document.getElementById('a')).top") == "12px"
+        && S152("getComputedStyle(document.getElementById('a')).left") == "20px"
+        && S152("getComputedStyle(document.getElementById('b')).right") == "16px"
+        && S152("getComputedStyle(document.getElementById('b')).top") == "",
+        "152: computed style reads the recovered cascade - kept declarations read back, dropped ones read as unset");
+    Check(Math.Abs(Box152("dyn").W - 90) < 0.01 && Math.Abs(Box152("dyn").X - Box152("host").X - 21) < 0.01,
+        "152: a dynamically inserted stylesheet recovers the same way - its empty declaration drops, width/left apply (script-inserted sheet, collected after scripts)");
+    // CSSOM cssText path: the same shape assigned through el.style.
+    view152.Evaluate("var e = document.createElement('div'); e.id = 'e'; e.style.cssText = 'top:; left: 20px; width: 100px'; e.style.position = 'relative'; document.getElementById('host').appendChild(e); 'ok'");
+    Nct.Layout.Browser.LayoutResult? layout152b = null;
+    Exception? error152b = null;
+    try { layout152b = view152.Relayout(1280, 800); } catch (Exception ex) { error152b = ex; }
+    Check(error152b is null && layout152b is not null && S152("document.getElementById('e').style.left") == "20px" && S152("document.getElementById('e').style.top") == "",
+        "152: the CSSOM cssText path - a cssText carrying an empty declaration is stored, reads back per-declaration, and lays out without throwing");
+    var eNode152 = doc152.Descendants(doc152.DocumentNode).First(n => n.GetAttribute("id") == "e");
+    var eBox152 = layout152b!.Fragments.First(f => f.SourceNodeId == eNode152.Id).BorderBox;
+    var hostNode152 = doc152.Descendants(doc152.DocumentNode).First(n => n.GetAttribute("id") == "host");
+    var hostBox152 = layout152b.Fragments.First(f => f.SourceNodeId == hostNode152.Id).BorderBox;
+    Check(Math.Abs(eBox152.Width - 100) < 0.01 && Math.Abs(eBox152.X - hostBox152.X - 20) < 0.01,
+        "152: the cssText element's box uses the surviving declarations (width 100px, left offset 20px)");
+    Console.WriteLine("Declaration recovery (page paths) checks passed");
+}
+else Console.WriteLine("152: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -13891,6 +14019,32 @@ sealed class DS147Fetcher : PageFetcher
         }
     }
 }
+sealed class Css152Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + ".example{position:relative;top:12px;top:;left:20px;width:100px;}"
+        + ".control{position:relative;top:12px;left:20px;width:100px;}"
+        + ".after{height:33px;}"
+        + "</style></head><body>"
+        + "<div id=\"ctl\" class=\"control\">x</div>"
+        + "<div id=\"a\" class=\"example\">x</div>"
+        + "<div id=\"b\" style=\"top: ; right: 16px; bottom: 16px; left: ; width: NaNpx; height: NaNpx; transform: \">y</div>"
+        + "<div id=\"d\" class=\"after\">w</div>"
+        + "<div id=\"host\"></div>"
+        + "<script>"
+        + "var st = document.createElement('style');"
+        + "st.textContent = '.dyn{position:relative;top:12px;top:;left:21px;width:90px;}';"
+        + "document.head.appendChild(st);"
+        + "var dv = document.createElement('div');"
+        + "dv.id = 'dyn'; dv.className = 'dyn'; dv.textContent = 'z';"
+        + "document.getElementById('host').appendChild(dv);"
+        + "</" + "script></body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+
 sealed class KC151Fetcher : PageFetcher
 {
     private const string Html = "<html><head></head><body><div id=\"host\"></div><script>"

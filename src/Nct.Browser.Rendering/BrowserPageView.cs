@@ -4378,6 +4378,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
         var cascadeTrace = context.Trace.Start("Resolve styles", layoutTrace);
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
+        if (Cascade.LastInlineDiagnostics is { Count: > 0 } inlineDrops)
+            BrowserDebugLog.Log("style", $"cascade dropped {inlineDrops.Count} malformed inline declaration(s): {string.Join(" | ", inlineDrops.Take(5))}");
         context.Trace.End(cascadeTrace);
         var cascadeMs = layoutWatch.ElapsedMilliseconds;
         // Layout and painting resolve styles by source id; pseudo boxes
