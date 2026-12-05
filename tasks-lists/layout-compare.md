@@ -872,3 +872,30 @@ tasks-lists/youtube-capability-programme.md, A3.3 + A3.4.
   class; the define-time upgrade of pre-existing elements
   is the staged next blocker (kevlar), ahead of any
   constructed state whose boxes could correspond.
+
+## Iteration-protocol tranche remeasurement (2026-12-04)
+
+- Correspondence: NOT re-measured. The comparison suite /
+  staircase launchers are absent from this worktree (the
+  standing verification debt), so no Chrome-side capture was
+  taken and no correspondence count is claimed. Page states
+  only:
+- KEVLAR build (attempt iter-kevlar3): the app constructs
+  and connects -- 49 upgrades SUCCESS / 0 failed, 47
+  connectedCallback deliveries -- but three
+  connectedCallbacks throw "{} is not iterable" through the
+  sunnydom patch layer (record and attribution in
+  tasks-lists/youtube-capability-programme.md), and the NCT
+  capture remains the served shell state: 1,204 elements,
+  contentHeight 12,234, no constructed renderers. Still
+  INCOMPARABLE -- a pre-rendering page state, not a layout
+  mismatch.
+- BASE build (attempt iter-kevlar1): base_module_set; the
+  navigation pass completes cleanly and the capture is the
+  same shell state (1,204 elements, contentHeight 12,234);
+  the app never boots (dynamic-script stall). INCOMPARABLE.
+- Position: no movement claimable, and none expected from
+  this tranche -- its surface (iteration protocols) is
+  underneath the layout layer, and the kevlar wall moved
+  from that surface to the polyfill-activation layer above
+  it.

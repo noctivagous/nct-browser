@@ -4827,3 +4827,266 @@ against the parser element, but not over the element's own
 attributes -- the parsed ytd-app is attributeless (attrs=0).
 The throw was the missing NamedNodeMap surface inside
 Polymer's template parse over the element's light DOM.
+
+## Iteration protocols for the collection classes (2026-12-04, post-NamedNodeMap)
+
+The kevlar first blocker out of the NamedNodeMap milestone:
+ytd-app's connectedCallback iterating
+for (let x of p.classList) threw "{} is not iterable" --
+DOMTokenList had no Symbol.iterator. This tranche built the
+iteration-protocol surface for ALL the collection classes as
+one coherent surface, then remeasured.
+
+### Census (NCT at 74a0c21, probe-measured)
+
+- DOMTokenList: window.DOMTokenList was undefined. The
+  classList object (CreateClass "NctClassList", class-table
+  methods only) had add/remove/contains/toggle and NOTHING
+  else -- no length, item, indexed access, value, forEach,
+  keys/values/entries, Symbol.iterator. ClassesOf re-read the
+  class attribute live on every call but did not dedup.
+  classList identity was already stable (per-node cache).
+- NodeList: MakeNodeList returned a real JS array + hidden
+  item + __nctNodeList tag. childNodes was a per-access
+  SNAPSHOT (a held reference never saw later mutations;
+  identity unstable). querySelectorAll was static (correctly,
+  by the same snapshot).
+- HTMLCollection: the dedicated LiveCollection callback class
+  -- live on every access, identity stable. No
+  Symbol.iterator. children was NOT one: GetChildren returned
+  a plain array snapshot (not live, not an HTMLCollection).
+- NamedNodeMap (section 141): dedicated callback class, live,
+  identity stable; its prototype was the class prototype, not
+  NamedNodeMap.prototype. No Symbol.iterator.
+- Absent entirely (nothing to iterate): CSSRuleList,
+  StyleSheetList, DOMStringList, FileList (no cssRules /
+  styleSheets surface exists in src). relList does not exist;
+  classList is the only DOMTokenList source. DOMStringMap
+  (dataset) and Storage exist but are NOT iterable per Web
+  IDL -- correctly skipped. Headers / FontFaceSet already
+  iterate via the snapshot ArrayIteratorOf precedent.
+
+### Chrome reference measurements (Chrome for Testing 158, CDP fixtures)
+
+- Surface matrix: DOMTokenList and NodeList carry
+  values/keys/entries/forEach + Symbol.iterator (===
+  values); HTMLCollection and NamedNodeMap carry
+  Symbol.iterator ONLY (values/keys/entries/forEach all
+  undefined) -- the advisor matrix, confirmed.
+- IDENTITY: DOMTokenList.prototype.values ===
+  Array.prototype.values -- literally the same function
+  object; likewise NodeList.values, forEach on both, and
+  HTMLCollection / NamedNodeMap [Symbol.iterator] ===
+  Array.prototype.values. The returned iterators are genuine
+  ArrayIterators (direct prototype %ArrayIteratorPrototype%).
+- Mutation during iteration is pure index-based LIVE
+  semantics in every live class: an appended item IS
+  visited; removing the VISITED item skips the next;
+  removing the next item means it is never yielded.
+  querySelectorAll iteration is static. forEach is
+  Array.prototype.forEach exactly: length snapshotted at
+  entry (appends not visited), holes skipped.
+- Invalid receivers do NOT brand-throw: values.call({})
+  yields a done iterator, values.call(null) throws the Array
+  TypeError ("Cannot convert undefined or null to object"),
+  values.call({length:2,0:'x',1:'y'}) iterates x,y;
+  values.call('ab') iterates the string's characters.
+- DOMTokenList: class="x x y" parses to length 2 (ordered
+  set); forEach passes (value, index, list) with the thisArg
+  as receiver (undefined in strict mode without one);
+  length/value are prototype accessors (length get-only,
+  value get+set), enumerable + configurable; String(list)
+  is the joined value.
+
+### Design: the platform's own abstraction is the shared one
+
+The advisor's point-3 investigation concludes: Web IDL's
+iterable declarations are realized in Chrome by installing
+the realm's Array iteration functions themselves, so the one
+shared indexed-iteration abstraction is the realm
+ArrayIterator over (current length, indexed value,
+position), reading each class's NATIVE storage. No managed
+iterator classes were built. The intrinsics are captured at
+realm initialization (InstallInterfaces, before any page
+script runs) and never re-looked-up from a possibly-patched
+Array.prototype -- a Checks case pins that patching
+Array.prototype.values afterwards does not reach classList
+iteration. Installation is on the genuine realm-local
+interface prototypes (A3.3 direction): each collection
+class's class prototype is spliced onto its interface
+prototype (SpliceClassPrototype), so NamedNodeMap's iterator
+lives on NamedNodeMap.prototype after all -- no per-instance
+installs, no migration remainder for these four classes.
+
+### Implementation (this worktree, uncommitted; parent lands)
+
+- DOMTokenList is now a dedicated callback class (the
+  NamedNodeMap / LiveCollection shape) serving length, item,
+  indexed access, value (get; the setter parses + dedups into
+  the attribute), toString (the stringifier), and the four
+  pre-existing methods rehomed as bound host functions over
+  the same ClassesOf/SetClasses storage. ClassesOf now
+  dedups (ordered-set parse). DOMTokenList interface created
+  via MakeInterface; full mixin installed on its prototype.
+- NodeList is now a dedicated callback class with two
+  target kinds: STATIC (querySelectorAll -- the wrapped
+  values snapshotted at creation, the old MakeNodeList
+  contract) and LIVE (childNodes -- re-reads the scope's
+  current children on every access; cached per node id, so
+  identity is stable and a held reference is live). Full
+  mixin on NodeList.prototype. instanceof NodeList answers
+  from the brand (the __nctNodeList tag check is kept as the
+  first branch). This retires the array-backed MakeNodeList,
+  the named risk for the static/live distinction.
+- HTMLCollection: the existing LiveCollection class is
+  spliced onto HTMLCollection.prototype; Symbol.iterator
+  only. children is now a LiveCollection kind ("children":
+  direct element-kind children of the scope) -- a genuine,
+  live, identity-stable HTMLCollection (was an array
+  snapshot).
+- NamedNodeMap: the section-141 class is spliced onto
+  NamedNodeMap.prototype; Symbol.iterator only.
+- Symbol.toStringTag defined on all four interface
+  prototypes (Web IDL descriptor shape). Finding: this
+  engine synthesizes an own @@toStringTag on callback-class
+  objects from the C class name -- Object.prototype.toString
+  on ANY NCT host object reads "[object <class name>]"
+  (measured: NctElement, NctDocument). The four collection
+  classes are therefore named after their interfaces
+  (DOMTokenList / NodeList / HTMLCollection / NamedNodeMap),
+  which makes their Object.prototype.toString results match
+  Chrome exactly. The same renaming lever exists for every
+  other host class; applied here only to the four in scope.
+- Lifetime invariant held: all new classes allocate through
+  the recording JSObjectMake wrapper, finalize only on chain
+  roots (no parentClass), delegate fields are rooted statics.
+  Sections 135-136 remain at full count (9 + 5).
+
+### Defects found by the work itself
+
+- ClassListHasProperty first called ToManagedString on the
+  callback's JSStringRef name: native access violation in
+  JSValueToStringCopy (the probe process died). The class
+  callbacks' name parameter is a JSStringRef and must go
+  through FromName, as every pre-existing callback does.
+  Recorded as the same hazard class as section 141's
+  contains(null): C-API argument-kind confusion crashes
+  natively instead of throwing.
+- document.createComment exists ONLY on detached documents
+  (callDetachedCreateComment); the main Document has none.
+  ShadyCSS calls document.createComment(" Shady DOM styles
+  for ...") during define-time style shimming (standalone
+  webcomponents-sd bundle, probe fixture) and the define
+  threw. Small, real, and on the kevlar path's edge --
+  recorded, not fixed here.
+- Fixture observation (not a platform claim): with the
+  standalone webcomponents-sd bundle loaded in a probe page,
+  document.getElementById returned null for a parsed element
+  while body.children traversal found it. Not reproduced in
+  the app (which progresses past thousands of lookups);
+  noted in case it recurs.
+
+### Checks (142-143) and gates
+
+- 142 (29 checks): DOMTokenList interface/instanceof/
+  prototype chain; intrinsic identity incl. Symbol.iterator
+  === values; descriptor shapes; toStringTag; basics;
+  identity; for-of/spread/Array.from; entries/keys; forEach
+  arguments + receiver; dedup; mutation-during-iteration
+  (append visited, remove-visited skips, remove-next);
+  forEach remove-current + append-not-visited; invalid
+  receivers (plain object, null, array-like); empty list;
+  value setter; captured-intrinsic patch survival. NodeList:
+  intrinsic identity; childNodes instanceof/identity/
+  basics; held-reference liveness; live iteration both
+  mutation cases; forEach length snapshot; querySelectorAll
+  static (held reference + iteration).
+- 143 (14 checks): HTMLCollection instanceof/chain;
+  iterator-only surface; intrinsic identity + tag; live
+  iteration; document.scripts spread; children as a genuine
+  live HTMLCollection (instanceof, identity, liveness,
+  spread). NamedNodeMap: instanceof/chain; iterator-only
+  surface; intrinsic identity + tag; for-of order; live
+  iteration both mutation cases.
+- Gates (explicit worktree paths, build/run separate, JSC
+  SHA-256 EB2ABB0F...DB52 verified in the run meta):
+  defaults 2146/0 (baseline 2103 + 43), three-opt-out
+  2144/0 (2101 + 43), FRAG_INDEX=0 2146/0, ParityChecks 0.
+  Probe harness (the same assertions against the worktree
+  build): 64/64.
+- DOMTokenList remainders (recorded, deliberate):
+  replace / supports not implemented; add / remove keep
+  their pre-existing single-token behaviour (not variadic);
+  toggle ignores the force argument (pre-existing); length /
+  value are served by the callback class rather than as
+  prototype accessors (the NamedNodeMap shape; the
+  descriptor difference vs Chrome is observable only via
+  getOwnPropertyDescriptor on the prototype).
+
+### Remeasurement (per build, traced; NCT_CE_TRACE)
+
+- Kevlar (iter-kevlar3; bundle kevlar_base.en_US.1NYyrKxGiHU):
+  49 upgrade SUCCESS, 0 FAILED; 47 connectedCallback
+  DELIVER. ytd-app connectedCallback ENTERED (DELIVER) but
+  did NOT COMPLETE: lifecycle THREW TypeError: {} is not
+  iterable at ufQ@kevlar_base_sync_mod_chunk:2812:86. Two
+  more connectedCallbacks threw the same error at
+  3800:43 -- snackbar-container and yt-ephemeral-actions.
+  One unhandled promise rejection (outstanding=1 at
+  disposal; value not attributed by the trace). The sync
+  chunk otherwise evaluated fully (1919ms). Final DOM is
+  the served shell: 1,204 elements, contentHeight 12,234,
+  the 10 parsed ytd/yt hosts, no renderer stamping, no
+  constructed state.
+- Attribution, stated at the strength the evidence supports.
+  The two throw sites are now read verbatim from the served
+  chunk: 2812 is ufQ -- if(p.classList)for(let x of
+  p.classList) -- and 3800 is the Wiz wrapper's setUpProps --
+  var m=this.attributes; for(let S of m). Both iterate
+  genuine NCT collection objects by expression. But NCT's
+  native objects now iterate correctly in EVERY harness
+  built for this tranche: plain, parsed, shadow-tree and
+  custom-element objects, and with the standalone
+  webcomponents-sd bundle loaded and ShadyDOM inUse=true
+  (probe: classList a,b,c and attributes id,class,data-x,
+  title iterate; shadow-tree classList/attributes iterate).
+  What the app has that the harnesses do not is kevlar's
+  in-bundle SUNNYDOM layer (YouTube's ShadyDOM fork, inside
+  the kevlar chunk): QQW node wrappers forwarding through
+  __shady_native_* properties and patched Element.prototype
+  accessors. That layer is ACTIVE in NCT (inUse=true
+  measured) and inert in Chrome, where native shadow DOM
+  stands it down. Conclusion: the iteration-protocol
+  surface is no longer the kevlar blocker -- NCT's
+  DOMTokenList and NamedNodeMap are iterable; the wall has
+  moved one layer out, to the polyfill-activation layer:
+  the objects the app actually iterates at these sites are
+  reached through sunnydom's patched accessors, and its
+  replacement/wrapped values are what lack the iterator.
+  That is the same layer the B programme (slot/shadow
+  foundations -- assignedNodes and friends are what this
+  polyfill family exists to supply) stands down.
+  Residual, plainly: the patched getter's return value was
+  not directly observed in the app realm. A debug-server
+  /eval harness is prepared on the rig (C:\dev\iter-eval\:
+  iter-eval.ps1 + iter-eval-main.js ask exactly these
+  questions -- ytd-app classList/attributes iteration,
+  Element.prototype descriptor identity, __shady_native_*
+  presence, ShadyDOM state), but the worktree Release build
+  would not stay up windowed through the scheduled-task
+  path this session (three attempts: the process exited
+  before its first debug-log line; the console session is
+  Active, so this reads as a build/session launch issue,
+  not a seat absence), and headless --settle takes a mode
+  string, not a hold duration. Run the harness when a
+  windowed launch is available to close the attribution.
+- Base (iter-kevlar1): base_module_set served; 40
+  navigation scripts ran, the main bundle evaluated in
+  111ms, no script errors, no rejections; no late-chunk
+  requests were issued after the pass. The dynamic-script
+  stall stands, unchanged, exactly as expected -- the DS
+  programme is this build's path and is untouched by this
+  tranche.
+- Slot evidence: none reached and none forced --
+  initialization still dies inside connectedCallback before
+  any slot distribution could be observed.
