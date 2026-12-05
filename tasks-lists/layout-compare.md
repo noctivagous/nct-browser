@@ -933,3 +933,35 @@ tasks-lists/youtube-capability-programme.md, A3.3 + A3.4.
   home-feed family) recorded in the capability ledger, which
   leave the two settled states too different to correspond.
   Boxed counts and DOM census remain separate metrics.
+
+
+## Guide-400 / home-feed tranche (2026-12-05)
+
+- Both content-side causes from the CSS record are FIXED
+  and remeasured at the DOM level (guide 200 consumed by
+  the mini-guide; twoCol.data lands; rich-grid stamps with
+  its data; census 1,828 / 642 app descendants). Full
+  record: tasks-lists/youtube-capability-programme.md.
+- The BOXED verdict did not advance: INCOMPARABLE again
+  (exit 2), but the reason moved. Two post-fix runs under
+  the product's stable settle (1024x768 defaults, pinned
+  UA, CfT 158 via --chrome-path) captured NCT at the
+  SKELETON plateau both times (205 boxed elements;
+  onlyInNct carries masthead-skeleton-icons,
+  home-page-skeleton, guide-skeleton; 1 of ~200 elements
+  correspond). The app log shows the navigation pass
+  finishing scripts at ~2.5s with the app not yet booted
+  (419 DOM elements at capture layout): the stable settle
+  declares settlement during YouTube's quiet boot plateau,
+  before asynchronous construction runs. The CSS tranche's
+  constructed capture (258 boxed, 45/200) was the
+  favourable draw of the same lottery. A marker-settle run
+  (css:ytd-rich-grid-renderer, 120s timeout) timed out on
+  BOTH engines in this harness - the marker path produced
+  no usable capture either.
+- Position: boxed parity for this page now waits on a
+  settle that can target a constructed state (or an
+  enforced dwell), which is comparison-tooling work, not
+  a page-construction regression - the probe-level DOM
+  remeasurement in the capability ledger is the
+  construction evidence.

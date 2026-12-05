@@ -6960,3 +6960,194 @@ not defects; no work taken in this tranche):
   succession must not double-deliver a frame.
 - Coverage item: navigation with a frame pending must not
   deliver the frame into the replacement document.
+
+
+## Guide-400 / home-feed joint diagnosis (2026-12-05)
+
+Two symptoms, causal relationship tested: INDEPENDENT.
+Both mechanisms established, both fixed, both remeasured.
+
+SERVING CLASS (read first): the captured kevlar serving and
+every live serving in this diagnosis are the logged-out /
+no-history "empty feed" serving: ytInitialData.contents =
+twoColumnBrowseResultsRenderer > tabRenderer (selected,
+targetId browse-feedFEwhat_to_watch) > richGridRenderer
+whose contents are exactly one richSectionRenderer holding
+a feedNudgeRenderer ("Try searching to get started"). No
+video items exist in this serving class. Nested initial-
+data equivalence (advisor P0-ii): ESTABLISHED - both
+engines' servings carry the identical contents inventory
+{twoColumnBrowseResultsRenderer 1, tabRenderer 1,
+richGridRenderer 1, richSectionRenderer 1,
+feedNudgeRenderer 1}; the served data is not the
+divergence. Same page/renderer configuration (P0-iii):
+ESTABLISHED - ytd-app.data.page = 'browse' with the initial
+response in both engines; page-manager children
+[YTD-BROWSE, YTD-WATCH-FLEXY] in both.
+
+PART A - guide 400: TRANSPORT, ours. The app gzips its
+youtubei JSON body itself and sets Content-Encoding: gzip
+as a fetch() author header. PageFetcher's script transport
+composed author headers with
+HttpRequestHeaders.TryAddWithoutValidation, which silently
+REFUSES content headers in .NET's model - the header was
+dropped while the gzip body was sent, and the server,
+parsing compressed bytes as JSON, answered 400 "Invalid
+JSON payload received. Expected a value." (449B, the gzip
+magic bytes echoed in the error). Field diff (transmitted,
+both engines): URL identical (no key= parameter on either
+side - the missing key is NOT a difference), method POST,
+credentials same-origin, author header set identical at the
+app layer; the only wire difference that matters is the
+dropped Content-Encoding (NCT also sends no Referer and no
+sec-ch-* hints - recorded, not causal). Replay
+discrimination from the rig with NCT's exact captured body
+bytes (2,898B gzip / 4,851B JSON): without the header ->
+400, byte-identical 449B error; with Content-Encoding:
+gzip -> 200, 13,899B (exactly Chrome's guide body length).
+The field is causal (advisor P0-i). App-side in NCT: the
+promise resolved ok:400 and the body was read; no guide
+entries stamped. Note: at the small headless window Chrome
+itself makes no guide call in some runs and stamps no
+ytd-guide-renderer in fresh profiles either - the guide
+element's absence was never an NCT-only symptom; the
+mini-guide is the consumer that matters (see
+remeasurement).
+FIX (PageFetcher.FetchForScriptRequestAsync): author
+headers the request collection refuses are collected and
+applied to the content's headers once the ByteArrayContent
+exists (per redirect hop, since the content is rebuilt per
+hop); Content-Type continues to travel via the contentType
+parameter. Bodyless requests have no content to carry
+entity headers - dropped there, matching browser
+behaviour.
+
+PART B - home feed: BINDINGS, ours. First divergent
+transition: the browse -> two-column data handoff.
+ytd-browse.data is set in NCT (Polymer accessor on its
+class prototype); ytd-two-column-browse-results-renderer
+never receives it. Descriptor evidence: twoCol carries an
+OWN data descriptor {value: undefined, writable: false,
+configurable: true} and NO prototype in its chain defines
+data; a manual assignment silently no-ops. Platform
+isolation (no app code): a plain div, a fresh twoCol
+element, and an accessor-less custom element all show the
+same own descriptor; a custom element WITH a class data
+accessor works correctly. Mechanism: the shared element
+wrapper class's static-value table carried CharacterData's
+data and length for EVERY node wrapper. A class table is
+consulted as the wrapper's own property slot, ahead of its
+prototype chain, and the table setter's answer ends the
+[[Set]] - SetData returned true (claimed) while discarding
+the value for non-character-data targets, so
+`element.data = x` could never create the expando a
+browser creates. Kevlar's renderer-data idiom is exactly
+that assignment for elements whose classes declare no
+Polymer data accessor; twoCol is the first such element
+on the home-feed path, and the whole subtree under it
+(rich-grid, section, nudge) never stamped. This is the
+recorded interface-exposure / receiver-brand coherence
+debt with a proven instance. A one-line variant (SetData
+returning false for non-CD targets) was tested and does
+NOT unblock assignment - JSC's static-value claim does not
+fall through to own-property creation on a declined raw
+setter; the decline-to-chain guard only helps when the
+chain defines the member.
+FIX (DomBindings, the A3.3/DS1 pattern): data and length
+leave the shared element table; a dedicated CharacterData
+wrapper class (NctCharacterData, the shared tables minus
+those names) serves text/comment wrappers and is spliced
+onto CharacterData.prototype, where data/length are
+registered as genuine accessors under a new
+ReceiverBrand.CharacterData (text/comment targets).
+CharacterData.prototype's parent becomes Element.prototype
+(recorded inversion: character-data wrappers must keep
+resolving the Element surface they reach today through the
+shared class - frameworks call Element members on comment
+nodes, the section-145 lesson; instanceof is
+hasInstance-based and unaffected). WrapElement routes
+Text/Comment to the new class; script elements keep the
+DS1 class. CharacterData METHODS (substringData etc.)
+remain table-served for all wrappers - the same coherence
+debt, not implicated here, out of scope. form.length /
+select.length remain unbuilt (undefined before and after,
+unless an expando is set).
+
+CHECKS section 153 (15 checks): Part A - a fetch POST with
+author Content-Encoding: gzip arrives at a recording server
+WITH the header, the control request header, and the exact
+body bytes. Part B - the plat-probe shapes as fixtures:
+div.data expando + own-descriptor shape, div.length
+expando, no data member on Element.prototype, genuine
+accessor on CharacterData.prototype, text data/length
+get/set, read-only length, parsed-comment data/length,
+class-accessor custom element unshadowed, accessor-less
+custom element expando. (One fixture correction during
+gating: the first draft used document.createComment, which
+does not exist on the main Document - the separately
+recorded gap from the iteration tranche; the fixture uses
+a parsed comment, which passes.)
+GATES: defaults 2350, opt-out 2348, FRAG_INDEX=0 2350,
+ParityChecks 0 - baselines 2335/2333/2335/0 plus exactly
+section 153's 15.
+
+REMEASUREMENT (live kevlar, probe harness, 30s):
+- Guide: 200, 13,891B real response; the mini-guide
+  consumed it - ytd-mini-guide-renderer data
+  [responseContext, items, trackingParams], 4 mini-guide
+  entries, 81 descendants (was: shell, data undefined, 1
+  descendant).
+- Feed: twoCol.data = {tabs}; ytd-rich-grid-renderer
+  exists WITH its data [contents, trackingParams, targetId,
+  reflowOptions, layoutSizing]; button renderers 3; census
+  1,828 total / 642 app descendants (was 1,709 / 523);
+  mutations 797.
+- Independence confirmed from the Chrome side too: with
+  the guide response forced to a synthetic 400 (CDP Fetch
+  domain), Chrome stamps the feed completely (section +
+  nudge present, census 1,965 / 1,052) and the mini-guide
+  takes an error state [error, errorMetadata] - the feed
+  is not downstream of the guide response in either
+  engine. The advisor's canned-guide-replay experiment is
+  superseded: the app now receives a genuine 200 through
+  the corrected transport, the strongest form of it.
+
+REMAINING DIVERGENCES (narrowed; mechanisms NOT yet
+established; next steps named):
+- Rich-grid contents: the grid receives its data and
+  stamps its shell (6 DIV children, as Chrome) but the
+  section/nudge elements are never created in NCT (Chrome
+  stamps them by 2.5s; NCT stable to 30s - not timing).
+  Next: trace the grid's contents consumption (which
+  callback stamps section renderers).
+- Player thread (advisor item 2, four states): Chrome -
+  player base.js INSERTED ~1.4s, FETCHED 200, EVALUATED
+  (yt.player [Application, utils]), INITIALIZED (5 player
+  POSTs 200, ytd-player subtree 405 descendants). NCT -
+  insertion never happens (no player script in the
+  insertion log in any run; yt.player absent; ytd-player
+  shells only, 1 descendant). Most of the remaining
+  app-subtree gap (642 vs 1,052) is this subtree.
+  Candidate, NOT established: NCT has no
+  requestIdleCallback anywhere in Core while the app
+  bundle references it 5 times; lazy-load scheduling is
+  the first place to instrument.
+- Boxed comparison: see layout-compare.md - the verdict
+  did not advance because the product's stable settle
+  captured the skeleton plateau in both post-fix runs (a
+  capture-state limitation, identified), not because
+  construction regressed.
+
+PRIVACY: no cookie values, authorization material, or
+account identifiers recorded here - field presence/shape
+only (visitor id and API key as presence/length). Full
+request/response bodies stay on the rig under
+C:\dev\guide-probe\, never in the repo.
+
+LEDGER - advisor note from the CSS review (recorded, no
+action): Cascade.LastInlineDiagnostics is a static
+last-computation surface - acceptable as diagnostics, must
+not become an authoritative per-document error record;
+when the diagnostics architecture develops, these records
+should carry document + generation identity as part of the
+computation result.
