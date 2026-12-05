@@ -7717,3 +7717,108 @@ src/Nct.Browser.App/LayoutCompare.cs,
 src/Nct.Browser.App/LaunchOptions.cs, both task lists.
 NO engine change. NO commits by the agent -- the parent
 lands.
+SCRIPTLESS LIFECYCLE -- FIXED (the defect the settle
+tranche recorded above). The fix removes the early return
+in RunScriptsAsync: zero scripts is the empty case of the
+one pass, so a scriptless document now flows through
+EnsureEngine, the (vacuous) script loop and drains, the
+post-script recollection, and the pass's single lifecycle
+firing point -- interactive, DOMContentLoaded (document,
+then window), the DS4 obligation wait, complete, window
+load -- plus the history-restore completion that follows
+it. No parallel mini-lifecycle was built; the firing
+block remains the only SetDocumentReadyState /
+DOMContentLoaded / load call site in the product.
+
+AUDIT of the early return's other skips: both pipelines
+(NavigateCoreAsync, LoadBytesAsync) collect author
+styles, SVG roots, images and fonts (navigations also
+frames) over the parsed document BEFORE publication and
+the pass, so the post-script recollection the return
+also skipped is vacuous for a document no script mutated
+-- the same treatment the one-empty-script control page
+has always had. What was not vacuous: the firing itself;
+CompleteHistoryRestore (a traversal's popstate/hashchange
+now completes for scriptless pages too); and engine
+creation itself -- the readyState surface lives on the
+engine, so an engineless page could only ever report
+"loading". The JSC-unavailable branch still returns
+before the firing, audited and left alone: with no
+JavaScriptCore there is no realm and nothing
+JS-observable to fire into, and the pre-script layout
+guarantee already sits ahead of that branch.
+
+EDGE SHAPES, all fixtured: the early return keyed on the
+parsed element count (a ToArray snapshot materialized
+before any script ran -- dynamic removal during the pass
+could never shrink it), so inert-only pages
+(type=text/plain), module-only pages, and
+all-fetch-failing pages already took the normal path and
+completed; they still do, and the inert block still
+never executes. A page whose only scripts sit inside a
+child frame has an empty parent list (a child document
+is not among the parent's descendants; child frames
+carry no JS realm -- the recorded browsing-context
+limitation) and is now the fixed scriptless case.
+
+SECTION 156 (12 checks): scriptless readyState complete
+(the firing block's single-call-site property makes the
+terminal state a sound witness for the whole sequence on
+a page with no script to record the steps); scriptless
+styled page (the pipeline-collected sheet applies, the
+lifecycle completes); the section 137 recorder control
+landing on the identical terminal state with the full
+in-page sequence (loading, interactive, complete;
+dcl-document, dcl-window, load); inert-only; module-only;
+fetch-failing (diagnosed, lifecycle completes);
+frame-only. One fixture correction during gating, the
+fixture's own artefact: the stub fetcher first served
+only FetchAsync, but subresources travel the checked
+transport whose base implementation is the real network
+-- the sheet was fetched from the live example.com and
+404'd; the fetcher now overrides FetchCheckedAsync and
+delegates to the same table (the DS155 pattern).
+
+CONSEQUENCE, recorded plainly: section 107i's
+instantiation of the WS2 late-creation regression relied
+on a scriptless page reaching the settle engineless.
+That premise was this defect's flip side and is gone --
+with JSC available every document now ensures its engine
+in the pass, so a no-owner settle is reachable only in
+the JSC-unavailable configuration, which has no late
+creation either. 107i is re-instantiated, not dropped:
+the WS2 invariant (a settle with no owner records
+PendingTransfer and obliges the transfer replay at
+creation) is pinned on the PageContext state machine
+directly (RecordSettleOwnership / TryBeginOwnerCreation
+/ OnOwnerCreated on a bare context), and the page-level
+outcomes the old shape asserted -- Claimed under the
+owner, exactly-once timer, host-task wake, transfer
+idempotence -- are asserted for a scriptless page whose
+owner is now created in its pipeline. 107i goes from 5
+to 7 checks; 107j's cycle coverage is unchanged in
+assertion (its scriptless cycles now create in-pipeline;
+the Evaluate only sets the timer); the stale
+SettleOwnership doc comment is corrected.
+
+LIVE RE-VERIFICATION (product binary from this tree,
+state settle): the settle tranche's scriptless fixture
+shape -- stage complete, "stage 1 document loaded at
+3 ms" (pre-fix: never in 30 s); a real scriptless page
+(example.com) -- stage complete, exit 0. The App
+output's JavaScriptCore.dll verified EB2ABB0F...DB52.
+
+GATES: Checks 2422 / 2420 / 2422, ParityChecks 0 --
+baselines 2408 / 2406 / 2408 plus section 156's 12 and
+107i's net +2, exact in every regime. (The first gating
+run died at the old 107i in all three regimes -- the
+collision above, diagnosed from its own comment; the
+frag-index-0 regime of that run also hit the known
+AbortSignal.timeout wall-clock flake at Program.cs:1057
+on its first attempt and reached 107i on the protocol
+re-run. The final run is clean on first attempts.)
+Certified JSC EB2ABB0F...DB52 verified in the Checks
+output. Changed files:
+src/Nct.Browser.Rendering/BrowserPageView.cs,
+src/Nct.Browser.Checks/Program.cs, this list. NO engine
+change. NO commits by the agent -- the parent lands.
