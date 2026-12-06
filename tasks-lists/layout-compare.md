@@ -1793,3 +1793,216 @@ does not reflect (id does); getComputedStyle returns '' for
 an undeclared display where Chrome returns the initial
 'inline' (the style API's standing initial-value coverage,
 not the keyword mechanism - layout treats it correctly).
+
+---
+
+## Box generation for replaced-leaf subtrees: SVG descendants + button internals (2026-12-06)
+
+Diagnosis (Chrome for Testing 158, fixtures fx-svg / fx-button
+under C:\dev\bg-fixtures, boxes measured through the compare
+harness): neither capture dropped boxes - box generation
+never created them, by engine design at two sites in
+BoxGeneration.cs (svg replaced leaf, subtree not walked;
+button control leaf, content makes no child boxes).
+
+SVG, as Chrome boxes it: descendants of an <svg> get the
+element's tight fill-geometry bounds mapped by the
+viewBox->viewport transform and any transform attributes.
+Tight bounds are required (a cubic's box is its curve apex,
+not its control polygon); geometry is NOT clipped to the
+viewport; g is the union of its children; defs/title/desc
+and display:none subtrees are absent; visibility:hidden IS
+boxed; a nested svg's rect is the union of its mapped
+children, not its viewport rect; transformed elements carry
+no Chrome layoutRect (client category only); <use> is the
+referenced element's bounds offset by (x,y); stroke alone
+contributes nothing; SVG <text> IS boxed by Chrome
+(measured 36.55x17 on the fixture) but kevlar does not
+exercise it - measured and recorded, NOT built. The paint
+slice already owned this geometry (SvgGeometry in the
+browser repo: Skia TightBounds, use resolution, transforms);
+the engine consumes it through a provider instead of
+duplicating a path parser. Only the transform-attribute
+parser was newly written, engine-side.
+
+Button, as Chrome boxes it: children are ordinary flow
+content in the button's content box, originating at the
+content-box origin (+8,+3 on the fixture UA metrics). The
+block-flow stack is vertically centred by (contentHeight -
+naturalHeight)/2 under definite heights including flex
+stretch; horizontal centring is text-align only (UA sheet:
+center - author rules override, an ancestor's does not);
+display:flex on a button is honoured; width is shrink-to-fit
+content width, never fill, with no host metrics floor
+(Chrome measures an 8.91px content button at 8.91px);
+height grows to content (definite and forced heights do
+not grow); child margins apply inside (no collapse-through
+for any control); input[type=submit] unchanged.
+
+Built (engine): BoxGeneration gains an optional
+ISvgGeometryProvider parameter (absent = the old leaf
+behaviour exactly; the child-frame call site passes none).
+An svg root's subtree is walked into a dedicated box subtree
+(BoxData carries the local bounds, the element's own
+transform, and the viewport spec): containers (g, a, switch,
+nested svg, any element with element children) carry no own
+bounds and union their children at layout; leaves take
+provider bounds; pruned subtrees are the paint-layer set
+(defs, title, desc, metadata, style, script, clipPath,
+mask, pattern, marker, symbol, filter) plus display:none.
+DocumentLayout lays the subtree out in a dedicated SVG pass
+(the viewBox matrix mirrors SvgGeometry.ViewBoxMatrix;
+nested svg x/y + viewBox honoured when both width/height
+attributes are present, translation alone otherwise - the
+100%-default case is a recorded approximation), emitting
+hit-test-transparent fragments parents-first; SVG children
+never enter CSS formatting or positioned scope. Buttons
+walk their content for ControlKind.Button only (other
+controls stay leaves): content-derived intrinsic widths,
+content width by the FitContent formula, height growth
+before the min/max clamp, vertical-centring shift of the
+block-flow child stack, no margin collapse-through.
+Cascade's UA button rule gains text-align: center.
+
+Built (browser): SvgGeometry.LocalBBoxForBoxes - the same
+bounds as the getBBox surface except visibility does not
+suppress (own or inherited); display:none still does.
+BrowserPageView implements the provider and passes it at
+the main Generate call; the host no longer paints a label
+for <button> elements (layout paints the content now;
+<input> buttons keep the host-painted label; the focus ring
+is unaffected). One interaction fix the new fragments
+exposed: DispatchClickCore resolved the event target from a
+text hit but looked the control up by the text node's own
+id, so clicking a button's label never activated it - the
+control now resolves by ancestry from the hit node (found
+by the Checks gate's reset-button check).
+
+Three mechanism fixes beyond the core design, each
+probe-diagnosed on minimal fixtures: (1) exact-fit wrap -
+a derived content width can tie the longest run exactly,
+and the border-box extras round-trip erodes ~1 ulp so the
+strict fit tests wrapped the last fragment; a 0.01px
+tolerance now applies at the three fit tests (FlowScaffold,
+InlineFormatting, LineBuilder), mirroring Chrome's 1/64px
+LayoutUnit quantization and the engine's existing 0.01
+idiom. (2) a flex container's min-height never reached
+line cross sizing, so align-items:stretch never stretched
+auto-height items (proven general on a plain div fixture);
+single-line row containers now floor the line cross size
+at min-height beside the definite-height assignment.
+(3) inline-level flex children grouped into run entries
+were never stretch-relaid (the fallback keyed on the
+synthetic run id); a run holding exactly one non-text node
+is now relaid out via LayoutBox like a block item.
+
+Design reversal, recorded: the button walk was first gated
+to element content only, preserving the metrics-size +
+host-label contract for text-only buttons and two
+ParityChecks assertions. Fixture b13 (text-only button,
+width:80px, wrapping label: Chrome height 51, gated NCT
+stayed at the metrics height 21) proved the compromise
+leaves real Chrome behaviour unbuilt, so the walk is FULL:
+all button content boxes, including text. The two
+ParityChecks assertions were updated to the new contract
+(the FakeControls "Save" button is content-sized 42.6667
+from the stub measurer instead of the stub metrics' 80, and
+the label text fragment is now asserted to exist). The
+production host is self-consistent - its metrics derive
+from the same measurement layout uses - so content width
+equals metrics width for text-only buttons in production;
+the divergence is only the stub's synthetic metrics and
+the host's 24px floor for near-empty labels. Childless
+buttons keep the metrics contract.
+
+Contract supersession: docs/GEOMETRY-CONTRACT.md's Class 2
+decision (SVG internals are paint-layer geometry, no
+fragments, permanently) is superseded for capture and
+comparison by this tranche - SVG descendants and button
+internals now generate boxes and fragments. Painting is
+unchanged (the painter still walks the SVG subtree itself;
+button content is painted by layout, the host label is
+suppressed for <button> elements only).
+
+Fixtures: fx-svg 54/54 compared pairs within tolerance,
+layout edge error median/p95/max = 0 (every box exact);
+the sole onlyInChrome is the SVG <text> case, deliberately
+not built. fx-button 46/46 within tolerance, 0 beyond,
+0 disjoint. fx-flexprobe 5/5 after the min-height floor.
+Checks section 162 (17 checks, full-pipeline idiom):
+SVG - viewBox scaling, tight curve bounds, g transform
+composition, use + defs, display:none vs visibility:hidden,
+nested svg, circle + stroke-only path, preserveAspectRatio
+none; button - icon+label content sizing, svg-in-button,
+height growth (exactly 42), definite-height centring,
+wrapped-text growth, child margin inside, childless
+metrics floor (exactly 24), flex-stretch centring,
+display:flex button children on one line.
+
+Gates (explicit worktree paths, build/run separate, JSC
+EB2ABB0F...DB52): Checks defaults 2506, opt-out 2504,
+FRAG_INDEX=0 2506, ParityChecks 0 - baselines 2489/2487/
+2489/0 plus section 162 (17), all clean on the final tree.
+The first gates run caught the click-ancestry defect above
+(the reset-button check); fixed and re-run clean.
+
+Remeasurement (kevlar, state-settled protocol, the verbatim
+predicate): the boot lottery was severe this session - of
+six interleaved 60s-budget attempts (three this build,
+three pristine 419c3dc), five timed out on the NCT settle
+INCLUDING ALL THREE PRISTINE RUNS, so the stall is
+environmental (live serving), not a regression of this
+tranche; a fixed-bytes replay (bb-replay on the captured
+kevlar pair) also shows this build and pristine reaching
+identical states. The one settled draw (this build):
+146 pairs, within tolerance 102, median edge error 0,
+height-exact 137/146, onlyInChrome 44, onlyInNct 25.
+Against the baselines (csr4: 101 pairs, within 73,
+height-exact 95/102, onlyInChrome 99 of which the svg
+path/g family 23, onlyInNct 5; a pristine draw earlier the
+same evening: 125 pairs, within 93, onlyInChrome 74,
+onlyInNct 1 - draws differ in served content, so the
+deltas are directional, not exact): the svg family is
+transformed in kind - 18 svg-family pairs now pair (paths
+among them; the svg roots paired before), 6 within
+tolerance in the layout category, the rest pairing in the
+client category only (transformed elements) or missing by
+a few px on complex icon paths. onlyInChrome path/g is 19/2
+and onlyInNct path/g is 18/2 - near-symmetric counts: the
+boxes now exist on both sides but largely fail to pair,
+a set-membership / structural-identity divergence for
+shadow-stamped icon subtrees that belongs to the
+comparison line, not a geometry absence. Button internals:
+5 buttons paired (3 within); div/span onlyInChrome down
+to 7/2 from 12/8 at the completeness baseline. Open on
+this evidence: whether Chrome's tight bounds for
+arc-bearing icon paths differ from Skia TightBounds
+(unfixtured - the fixture shape set incl. cubics is
+exact); SVG <text> boxes (measured, not built); the
+nested-svg 100%-default approximation. Slashdot (state
+protocol): 787 pairs, both sides settled, dy growing
+smoothly 0 to -430 down-page - the standing line-metrics
+drift, no regression in kind.
+
+Changed files: (engine submodule) csharp/Nct.Layout/
+Browser/BoxGeneration.cs (provider, svg walk, button
+walk), csharp/Nct.Layout/Browser/DocumentLayout.cs (SVG
+layout pass, button sizing/growth/centring, flex
+min-height floor, run stretch, collapse-through guard),
+csharp/Nct.Layout/Browser/Cascade.cs (UA button
+text-align), csharp/Nct.Layout/Browser/InlineFormatting.cs,
+csharp/Nct.Layout/Scaffolds/DynamicScaffolds.cs,
+csharp/Nct.Layout/Scaffolds/LineBuilder.cs (fit tolerance),
+csharp/ParityChecks/Program.cs (stub-provider check, two
+button assertions updated); (browser) src/Nct.Browser.
+Rendering/SvgGeometry.cs (LocalBBoxForBoxes), src/Nct.
+Browser.Rendering/BrowserPageView.cs (provider, label
+suppression, click ancestry), src/Nct.Browser.Checks/
+Program.cs (section 162); both task lists. Fixture and
+probe material lives under C:\dev\bg-fixtures and
+C:\dev\bg-work on the rig, not in the repo; a pristine
+comparison worktree (C:\dev\nct-bgbase) and its replay
+harness (C:\dev\bb-replay-base) were created for the
+stall investigation and left in place. NO commits by the
+agent - the parent lands.
+

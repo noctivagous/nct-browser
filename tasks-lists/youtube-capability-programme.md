@@ -8022,3 +8022,100 @@ no regression in kind. Changed files: (browser)
 DomBindings.cs, Checks Program.cs (159-161); (engine)
 Cascade.cs, DocumentLayout.cs; both task lists. NO commits
 by the agent - the parent lands.
+
+---
+
+## Box generation for SVG descendants + button internals (2026-12-06)
+
+The comparison-completeness tranche's Part 3 residue is
+built: the two replaced-leaf subtrees now generate boxes.
+
+SVG descendants (engine + browser): <svg> is no longer a
+leaf when the host supplies geometry. The engine walks the
+subtree (pruning the paint-layer set - defs, title, desc,
+metadata, style, script, clipPath, mask, pattern, marker,
+symbol, filter - and display:none), takes leaf bounds from
+an ISvgGeometryProvider implemented by the browser host
+over the paint slice's existing SvgGeometry (tight Skia
+fill bounds, use resolution, transforms - reused, not
+duplicated; only the transform-attribute parser is new,
+engine-side), and lays the subtree out in a dedicated SVG
+pass: viewBox mapping, transform attributes composed,
+containers union their children, nested svg honoured
+(x/y + viewBox when both size attributes are present;
+the 100%-default case is a recorded approximation).
+Fragments are hit-test-transparent and parents-first, so
+getBoundingClientRect / the geometry bridge now answer for
+path, g, rect, circle, ellipse, line, polyline, polygon
+and use. The provider's bounds variant does not suppress
+for visibility (Chrome boxes visibility:hidden SVG
+elements); display:none still suppresses. Measured and
+recorded, NOT built: SVG <text> boxes (Chrome boxes them;
+kevlar does not exercise them). docs/GEOMETRY-CONTRACT.md's
+Class 2 decision (SVG internals are paint-layer geometry,
+no fragments, permanently) is SUPERSEDED for capture and
+comparison by this tranche; painting is unchanged.
+
+Button internals (engine): ControlKind.Button walks its
+content as ordinary flow inside the button's content box
+(other controls stay leaves). Content-derived intrinsic
+widths, FitContent sizing, height growth to content,
+vertical centring of the block-flow stack under definite
+heights (incl. flex stretch), no margin collapse-through
+for any control; the UA sheet's button rule gains
+text-align: center (Chrome's UA behaviour). The browser
+host stops painting a label for <button> elements (layout
+paints the content; <input> buttons keep the host label).
+A design reversal is part of the record: the walk was
+first gated to element content to preserve the metrics
+contract for text-only buttons; a Chrome fixture (wrapping
+label growing the button to 51px against the gated metrics
+height of 21) refuted the compromise, so the walk is full
+and two ParityChecks assertions moved to the new contract
+(content-sized stub button; the label fragment exists).
+Childless buttons keep the host metrics contract. The new
+content fragments exposed a latent interaction defect -
+clicks resolved the control by the hit text node's own id
+and never activated - fixed by ancestry resolution (the
+Checks gate's reset-button check was the finder).
+
+Supporting mechanism fixes (each probe-diagnosed, all
+general, none SVG/button-specific in effect): a 0.01px
+tolerance at the three inline fit tests (an exact
+content-width tie eroded ~1 ulp by the border-box
+round-trip and wrapped the last fragment; mirrors Chrome's
+1/64px LayoutUnit quantization); flex line cross sizing
+floored at min-height (align-items:stretch never stretched
+auto-height items - proven on a plain div); single-node
+inline flex runs relaid out on stretch (multi-node runs
+keep the fragment-resize fallback).
+
+Verification: Chrome fixtures fx-svg 54/54 within
+tolerance with every edge exact, fx-button 46/46,
+fx-flexprobe 5/5; Checks section 162 (17 checks);
+gates 2506/2504/2506, ParityChecks 0 (baselines
+2489/2487/2489/0 + 17). Kevlar remeasurement: the session's
+boot lottery was severe - five of six interleaved 60s
+attempts timed out on the NCT settle including all three
+pristine-419c3dc attempts, and a fixed-bytes replay shows
+both builds reaching identical states, so the stall is
+environmental, not this tranche. The one settled draw:
+146 pairs, within 102, median edge error 0, height-exact
+137/146, onlyInChrome 44 (csr4 baseline 99), onlyInNct 25
+(baseline 5). SVG in kind: 18 svg-family pairs pair (paths
+new), path/g onlyIn counts near-symmetric (19/2 Chrome,
+18/2 NCT) - the boxes exist on both sides; the residue is
+pairing/set-membership for shadow-stamped icon subtrees,
+which belongs to the comparison line. Button internals
+pair (5 buttons, 3 within; div/span onlyInChrome 7/2,
+was 12/8). Open: arc-bearing icon path bounds vs Skia
+TightBounds (unfixtured); SVG <text>; nested-svg 100%
+approximation. Slashdot: 787 pairs settled both sides,
+standing drift, no regression in kind. Changed files:
+(engine) BoxGeneration.cs, DocumentLayout.cs, Cascade.cs,
+InlineFormatting.cs, DynamicScaffolds.cs, LineBuilder.cs,
+ParityChecks/Program.cs; (browser) SvgGeometry.cs,
+BrowserPageView.cs, Checks Program.cs (section 162);
+both task lists. NO commits by the agent - the parent
+lands.
+
