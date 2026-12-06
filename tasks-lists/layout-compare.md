@@ -1258,3 +1258,200 @@ regression in kind on an ordinary page. Changed files (engine):
 CssValues.cs, Cascade.cs, DocumentLayout.cs; (browser):
 src/Nct.Browser.Checks/Program.cs, this list, the capability
 ledger. NO commits by the agent - the parent lands.
+
+GEOMETRY RESIDUALS TRANCHE (2026-12-06): the post-rem atoms and
+the app-shell cluster. Diagnosis first, from the yt2 capture
+artefacts, live probes (operand-probe in NCT, CDP in Chrome for
+Testing 158), and minimal pages through the headless compare;
+every mechanism below was isolated on a minimal page before it
+was fixed. Four mechanisms, five fixes, one new section (158,
+28 checks). Gates at 2464/2462/2464/0 (baselines 2436/2434/
+2436/0 + 28). NO commits by the agent - the parent lands.
+
+ATOM (a) yt-interaction +14 and ATOM (b) nudge +8 / grid +24 -
+ONE mechanism: the missing hidden IDL reflection. Polymer sets
+the hidden PROPERTY on elements kevlar's own stylesheet hides
+via [hidden]{display:none!important}; NCT had no hidden
+reflection, so the assignment landed as an expando, the
+attribute never existed, the selector never matched, and the
+"hidden" elements took layout space: the mini-guide entry's
+ally span in-flow at 13 tall under the exact 76 anchor (entry
+90 = 76 + 13 + 1; the inset-stretched interaction follows its
+containing block, the entry); the rich grid's #title-container
+display:flex with margin-top:24 pushing #contents down 24; the
+feed nudge's #button-container contributing its margin-bottom
+8 in the flex column. Proven live (hasAttribute false /
+el.hidden an expando read-back in NCT; hidden="" attributes
+present in Chrome) and by minimal pages: with the attribute
+present NCT applied the rule correctly all along (p-hidden
+pass), and attribute-driven recascade works (p-hidden4 pass) -
+only the property path and the UA rule were missing. p-hidden2
+also proved NCT lacked the UA [hidden]{display:none} rule
+entirely (a hidden element with no author display rendered).
+FIXES: hidden boolean reflection on all elements in the shared
+element table (DomBindings, the section 154 href/rel pattern);
+UA [hidden]{display:none} rule in Cascade.CreateUserAgent
+(author display overrides it, author !important beats both -
+Chrome's p-hidden2 behaviour, fixture-pinned both ways).
+
+ATOM (c) ytd-logo +43 - mechanism: box generation maps
+inline-flex to the Flex KIND, and the blockification fixup
+treated that kind as block-level, so an inline element
+wrapping an inline-flex child (yt-icon in ytd-logo) became a
+BLOCK container: its content stacked as blocks and its
+reported box was the block box (full available width x content
+height) where Chrome keeps the inline in the line and reports
+its own font box. Proven on minimal pages: a span wrapping an
+inline-flex measured 300x56 in NCT against Chrome's 93x11 font
+box; adding text changed nothing (still the line box); the
+engine source confirmed the conflation (KindFor maps flex and
+inline-flex to one kind; IsBlockLevel counts it block-level).
+FIXES (engine): ChildIsBlockLevel in BoxGeneration keys the
+splitting test on the OUTER display type (inline-flex /
+inline-grid children no longer blockify an inline parent;
+transitivity through blockified inlines preserved); the run
+grouping and the run's atomic path in DocumentLayout accept
+inline-level Flex/Grid boxes (IsInlineLevelAtomic), so a
+direct inline-flex child of a block joins the line instead of
+stacking. Remeasured on the fixture: the inline now reports
+93x11 / 93x33 (30px font) exactly as Chrome, the atomic child
+sits ON the line. A related line-box sub-residual remains: a
+line holding a taller atomic box is shorter in NCT than in
+Chrome by the strut's below-baseline extent (58 vs 63 on the
+30px-font page, 24 vs 28 on a 24px icon line) - recorded, not
+fixed; it is the remaining masthead +3's neighbourhood
+(id:logo dh +3 persists in the remeasurement).
+
+PART 2, APP-SHELL CLUSTER (guide drawer -800, ytd-app -592,
+NCT SHORTER) - mechanism: the initial containing block was
+sized by the root's laid-out content height
+(DocumentLayout: initial rect height = the root border box's
+bottom), and percentage height/min-height/max-height in block
+layout resolved against a NULL percent base (treated as
+auto). On an app-shell page whose content is out of flow the
+content height is ~0, so a fixed drawer at top/bottom -120px
+measured 240 (0 + 240 of insets; Chrome 1040 = 800 + 240), an
+inset-0 scrim followed it, height:100% chains collapsed to 0,
+and ytd-app's min-height:100% never resolved. Minimal pages
+reproduced every construct (p-icb, p-chain, p-pct - all
+onlyInChrome or dh -800 pre-fix; height:100vh was exact,
+exonerating viewport units). FIXES (engine): the initial rect
+is the viewport; a containing-block height (cbHeight) is
+threaded through LayoutBox - viewport height at the root, the
+containing block's height for positioned boxes, and each
+box's definite content height (from its height property
+resolved against its own cbHeight, or a forced height) for
+its children, covering block, flex and grid children, the
+run's atomic boxes, relative offsets, and min/max clamps; an
+indefinite parent still leaves child percentages auto (the
+p-pct control case, fixture-pinned).
+
+GUIDE-INNER-CONTENT (found in the remeasurement, same family):
+Chrome 744, NCT 0. #guide-content (column flex) is stretched
+to 800 by its row-flex parent, but cross-axis stretch was a
+post-hoc resize of the item's own fragment - its subtree was
+laid out at the natural height, and LayoutFlexChildren
+re-derived the column container's main size from its (absent)
+height property, so the flex:1 child stayed 0. FIXES: the
+column containerMain falls back to the caller's definite
+content height when the height property does not resolve;
+and a stretched item whose cross size actually changes is
+RE-LAID OUT at the stretched size (forced cross size), the
+fragment-resize path kept for run items. Live-probe verified:
+#guide-inner-content 0 -> 744, Chrome-exact.
+
+ATOM (d) page-manager dy -56: DIAGNOSED TO BOUNDARY, not
+fixed. NCT places #content and ytd-page-manager at y=0;
+Chrome transfers the manager's margin-top:56px through
+#content (computed values identical in both engines: margin
+"56px", --ytd-toolbar-height "56px", --ytd-masthead-height
+undefined with the fallback chain). Seven faithful minimal
+pages pass the margin in NCT - the full replica (custom app
+tag, min-height:100%, fixed and display:none siblings,
+whitespace text nodes, the verbatim var() rules, inline and
+linked sheets, file and HTTP) all reproduce Chrome exactly.
+The loss reproduces only on the real tree; the remaining
+untested deltas are the real cascade's scale, the shady sheet
+set as collected, and a possible style-generation/layout
+skew. Recorded as an open residual with its evidence; the
+remeasurement confirms it is UNMOVED (dy -56 on the whole
+page-manager chain, dh now 0 throughout it).
+
+FIX D (found on a p-var control cell): an empty-valued custom
+property (--x:;) was dropped by declaration parsing, so
+var(--x, fallback) took the fallback where Chrome substitutes
+the empty value and the referencing declaration goes invalid
+at computed-value time (a var() margin measured 56 against
+Chrome's 0). This is the section 152 recorded deviation,
+fixture-proven. FIX (engine): ParseDeclarations keeps
+empty-valued custom properties (malformed non-custom
+declarations still drop). NOT the real page's mechanism (the
+page's property is undefined in both engines).
+
+REMEASUREMENT (state settle, same predicate verbatim, pinned
+UA, 1280x800; both sides settled complete): 109 pairs
+compared (86 baseline - the app shell now pairs up). Median
+|dh| 8.0 -> 0; median |dy| 14.0 -> 0; dh = 0 pairs 36 -> 79;
+within tolerance 13 -> 20 (the count is bounded by whole-
+subtree translations: the dy -56 family and the dx +240
+transform family, both recorded separately). Per atom:
+ytd-app EXACT (1280x800 both, was content-height); the guide
+drawer EXACT at 1040 (was -800); guide-wrapper/guide-content
+heights EXACT at 800 (dx +240 remains - the recorded
+transform-in-client-rect gap, not a height); ytd-mini-guide-
+renderer EXACT at 744 (was unboxed at 0); rich-grid chain and
+feed nudge dh = 0 (160 and 100, the +24/+8 gone); ytd-logo
+height EXACT at 13 (was 56, the +43 gone; its dy +23.9 is the
+logo's line placement inside the masthead, and id:logo keeps
+dh +3 - the strut sub-residual above). The mini-guide entries
+moved 90 -> 46 against Chrome's 76: the +14 inflation is
+gone, replaced by a -30 APP-STATE residual - the entries'
+guide icons carry the hidden attribute in NCT's constructed
+DOM and compute display:none, while in Chrome the attribute
+is absent and the icons show (24x24). The platform side is
+exonerated by minimal page (a hidden yt-icon with an author
+display rule shows correctly in NCT); the divergence is in
+the app's own toggling of that attribute on this data path,
+surfaced BY the reflection fix (pre-fix the attribute could
+never exist in NCT at all), mechanism not isolated - it
+joins atom (d) in the app-state residual family. Three of
+four compare draws after the stretch fix timed out on NCT at
+the application-state stage (the base-serving lottery
+recorded before; the operand-probe boots kevlar and
+constructs fully on the same build, and verified the
+stretch atom live at 744). Slashdot state-mode re-run:
+MISMATCH as before (746 compared vs 751; both settled
+complete) - no regression in kind.
+
+Side findings recorded, not chased: file: pages do not load
+linked subresources in the headless path (the same pages pass
+over HTTP); a fixed element's static-position x ignores the
+ancestor offset chain; the capture's body layoutRect
+convention differs from Chrome's (client rects equal); the
+CSSStyleDeclaration camelCase property setter does not land
+(setProperty works); the guide drawer's transform dx +240
+family is unchanged.
+
+Fixtures: section 158 (28 checks: 158a ICB/percentage
+constructs incl. the indefinite-parent control, 158b the
+html/body chain, 158c the reflection incl. both kevlar
+shapes, 158d the UA rule both ways, 158e inline/atomic
+geometry, 158f empty custom properties all three ways, 158g
+the stretched column-flex). Three fixture corrections during
+gating, all the fixtures' own artefacts and recorded in the
+run log: the first 158f gap formula measured the space below
+the element instead of its margin; the second collided with
+margin collapsing through the ancestors (Chrome collapses
+identically - the ancestors gained overflow:hidden, whose
+BFC behaviour a product compare separately verified NCT
+matches Chrome on exactly); the third read offsetTop across
+different offsetParents (now client-rect tops). Gates:
+defaults 2464, opt-out 2462, FRAG_INDEX=0 2464,
+ParityChecks 0 - all exit 0. Changed files (engine):
+Cascade.cs (UA rule, empty custom properties), BoxGeneration.cs
+(blockification), DocumentLayout.cs (ICB, cbHeight threading,
+inline-level atomics, flex containerMain, stretch relayout);
+(browser): src/Nct.Browser.Core/JavaScript/DomBindings.cs
+(hidden reflection), src/Nct.Browser.Checks/Program.cs
+(section 158), this list, the capability ledger. NO commits
+by the agent - the parent lands.

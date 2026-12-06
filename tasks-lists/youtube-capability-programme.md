@@ -7862,3 +7862,50 @@ change. NO commits by the agent -- the parent lands.
   DocumentLayout.cs; (browser): src/Nct.Browser.Checks/Program.cs,
   tasks-lists/layout-compare.md, this list. NO commits by the
   agent - the parent lands.
+
+- GEOMETRY RESIDUALS (2026-12-06): the post-rem atoms and the
+  app-shell cluster, all mechanism-proven on minimal pages
+  before fixing. (1) hidden had no IDL reflection: Polymer
+  sets the property, kevlar hides [hidden] with an author
+  !important rule, the assignment landed as an expando and the
+  elements took layout space - the mini-guide entry +14, the
+  rich grid +24, the feed nudge +8 were ONE atom. Fixed with
+  the reflection (DomBindings) plus the UA [hidden] rule the
+  engine also lacked (Cascade). (2) The app-shell cluster was
+  the initial containing block sized by the root's content
+  height plus percentage heights resolving against a null
+  base: the fixed drawer measured 240 against Chrome's 1040,
+  ytd-app's min-height:100% never resolved. Fixed by making
+  the ICB the viewport and threading a definite containing-
+  block height through block/flex/grid layout (indefinite
+  parents still leave child percentages auto). (3) ytd-logo
+  +43 was box generation's blockification treating the
+  inline-flex KIND as block-level: an inline wrapping an
+  inline-flex became a block container. Fixed on the outer
+  display type; inline-level atomics now join runs. (4) A
+  stretched column-flex container's main size was re-derived
+  from its absent height property and cross stretch was a
+  fragment-only resize: #guide-inner-content measured 0
+  against 744. Fixed (definite-height fallback + stretch
+  relayout). (5) Empty-valued custom properties now survive
+  declaration parsing (the section 152 deviation, fixture-
+  proven in the var() context). Section 158 (28 checks).
+  Gates 2464/2462/2464/0 (baselines 2436/2434/2436/0 + 28).
+  REMEASUREMENT (state-settled, 109 pairs): median |dh|
+  8.0 -> 0, median |dy| 14.0 -> 0, dh = 0 pairs 36 -> 79;
+  ytd-app, the drawer (1040), the mini-guide (744), the
+  rich-grid chain, the nudge and ytd-logo's height are all
+  exact. Two residuals remain, both app-state rather than
+  layout: the page-manager dy -56 (computed values identical;
+  seven faithful replicas pass; diagnosed to boundary) and
+  the mini-guide entries at -30 (their guide icons carry the
+  hidden attribute in NCT's constructed DOM and hide; in
+  Chrome the attribute is absent - surfaced by the
+  reflection fix, mechanism not isolated). Recorded side
+  findings: the line-box strut extent sub-residual (the
+  masthead +3 family), file: subresource loading in the
+  headless path, fixed static-position x, the camelCase
+  style setter. Changed files (engine): Cascade.cs,
+  BoxGeneration.cs, DocumentLayout.cs; (browser):
+  DomBindings.cs, Checks Program.cs (section 158), both
+  task lists. NO commits by the agent - the parent lands.
