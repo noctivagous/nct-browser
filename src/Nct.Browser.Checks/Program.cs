@@ -12576,6 +12576,92 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("161: skipped (no Lexbor/JSC)");
 
+// 162: box generation for the two replaced-leaf subtrees. (A) SVG
+// descendants: an <svg>'s children generate geometry boxes through
+// the host's geometry provider (SvgGeometry, the paint layer's own
+// evaluation) -- each element's box is its fill-geometry bounds
+// mapped by the viewBox->viewport mapping, its transform attribute,
+// and ancestor transforms; containers (g, nested svg) box as the
+// union of their children; defs content, display:none subtrees and
+// zero-area geometry make no box, visibility:hidden does. (B)
+// Button internals: a <button>'s children generate boxes as normal
+// flow content; the button sizes by its content (the host metrics
+// remain the childless button's size), grows around taller
+// content, and centres its block-flow content stack vertically;
+// the host paints the button's chrome only, never its label.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server162 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok162"));
+    server162.SetRoot("""
+        <html><head><title>162</title><style>
+        body { margin: 0; }
+        .srow { height: 100px; }
+        #flexrow162 { display: flex; min-height: 56px; }
+        </style></head><body>
+        <div class="srow"><svg id="sv1" width="96" height="96" viewBox="0 0 24 24"><path id="p162a" d="M4,4 L20,4 L20,20 L4,20 Z"/></svg></div>
+        <div class="srow"><svg id="sv2" width="24" height="24" viewBox="0 0 24 24"><path id="p162b" d="M2,20 C2,4 22,4 22,20"/></svg></div>
+        <div class="srow"><svg id="sv3" width="100" height="100"><g id="g162" transform="translate(5,6) scale(2)"><path id="p162c" d="M0,0 L5,0 L5,5 Z"/><rect id="r162c" x="10" y="0" width="5" height="5"/></g></svg></div>
+        <div class="srow"><svg id="sv4" width="100" height="100"><defs><path id="d162" d="M0,0 L8,0 L8,6 Z"/></defs><use id="u162" href="#d162" x="10" y="20"/></svg></div>
+        <div class="srow"><svg id="sv5" width="100" height="100"><path id="p162dn" style="display:none" d="M0,0 L10,0 L10,10 Z"/><path id="p162vh" style="visibility:hidden" d="M20,20 L30,20 L30,30 Z"/></svg></div>
+        <div class="srow"><svg id="sv6" width="100" height="100"><svg id="ns162" x="10" y="10" width="40" height="40" viewBox="0 0 10 10"><rect id="r162n" x="0" y="0" width="5" height="5"/></svg></svg></div>
+        <div class="srow"><svg id="sv7" width="100" height="100"><circle id="c162" cx="50" cy="50" r="10"/><path id="p162z" d="M10,90 L90,90" stroke-width="6"/></svg></div>
+        <div class="srow"><svg id="sv8" width="100" height="50" viewBox="0 0 10 10" preserveAspectRatio="none"><rect id="r162p" x="0" y="0" width="10" height="10"/></svg></div>
+        <div><button id="bt162a"><span id="ic162a" style="display:inline-block;width:24px;height:24px"><svg width="24" height="24" viewBox="0 0 24 24"><path id="ip162a" d="M4,4 L20,4 L20,20 L4,20 Z"/></svg></span><span id="lb162a">Label</span></button></div>
+        <div><button id="bt162b"><div id="dv162b" style="height:36px"></div></button></div>
+        <div><button id="bt162c" style="height:48px"><span id="sp162c">Hi</span></button></div>
+        <div><button id="bt162d" style="width:80px"><span id="sp162d">Alpha beta gamma delta epsilon zeta</span></button></div>
+        <div><button id="bt162e" style="padding:0;border:none"><div id="dv162e" style="margin-top:10px;height:20px"></div></button></div>
+        <div><button id="bt162f"></button></div>
+        <div id="flexrow162"><button id="bt162g"><div id="dv162g" style="width:30px;height:36px"></div></button></div>
+        <div><button id="bt162h" style="display:flex"><span id="sa162h">Left</span><span id="sb162h">Right</span></button></div>
+        </body></html>
+        """);
+    var fetcher162 = new PageFetcher();
+    using var view162 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher162), fetcher162, networkGrant);
+    await view162.NavigateAsync(new Uri($"http://127.0.0.1:{server162.Port}/"));
+    await view162.RunScriptsAsync();
+    string S162(string s) => view162.Evaluate(s) as string ?? "";
+    bool B162(string s) => S162(s) == "yes";
+    string R162(string id) => $"(function(){{ var r = document.getElementById('{id}').getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }})()";
+    Check(B162($"(function(){{ var a = {R162("p162a")}; return (a[0] === 16 && a[1] === 16 && a[2] === 64 && a[3] === 64) ? 'yes' : 'no'; }})()"),
+        "162: an svg path boxes at its geometry bounds mapped through the viewBox (96px viewport over a 24 viewBox scales x4)");
+    Check(B162($"(function(){{ var a = {R162("p162b")}; return (a[0] === 2 && a[1] === 108 && a[2] === 20 && a[3] === 12) ? 'yes' : 'no'; }})()"),
+        "162: path bounds are the tight curve bounds (the cubic apex sits at y=8, not the control points' y=4)");
+    Check(B162($"(function(){{ var p = {R162("p162c")}; var r = {R162("r162c")}; var g = {R162("g162")}; return (p[0] === 5 && p[1] === 206 && p[2] === 10 && p[3] === 10 && r[0] === 25 && r[1] === 206 && g[0] === 5 && g[1] === 206 && g[2] === 30 && g[3] === 10) ? 'yes' : 'no'; }})()"),
+        "162: a g boxes as the union of its children, its transform attribute composed onto each child");
+    Check(B162($"(function(){{ var u = {R162("u162")}; var d = {R162("d162")}; return (u[0] === 10 && u[1] === 320 && u[2] === 8 && u[3] === 6 && d[2] === 0 && d[3] === 0) ? 'yes' : 'no'; }})()"),
+        "162: a use boxes at the referenced element's bounds plus its x/y; the defs original makes no box");
+    Check(B162($"(function(){{ var dn = {R162("p162dn")}; var vh = {R162("p162vh")}; return (dn[2] === 0 && dn[3] === 0 && vh[0] === 20 && vh[1] === 420 && vh[2] === 10 && vh[3] === 10) ? 'yes' : 'no'; }})()"),
+        "162: display:none geometry makes no box; visibility:hidden geometry keeps its box");
+    Check(B162($"(function(){{ var n = {R162("ns162")}; var r = {R162("r162n")}; return (r[0] === 10 && r[1] === 510 && r[2] === 20 && r[3] === 20 && n[0] === 10 && n[1] === 510 && n[2] === 20 && n[3] === 20) ? 'yes' : 'no'; }})()"),
+        "162: a nested svg's children map through its x/y and its own viewBox; the nested svg's box is the union, not its viewport rect");
+    Check(B162($"(function(){{ var c = {R162("c162")}; var z = {R162("p162z")}; return (c[0] === 40 && c[1] === 640 && c[2] === 20 && c[3] === 20 && z[3] === 0) ? 'yes' : 'no'; }})()"),
+        "162: shape geometry boxes (circle by centre and radius); zero-area fill geometry (a stroked line) makes no box");
+    Check(B162($"(function(){{ var r = {R162("r162p")}; return (r[0] === 0 && r[1] === 700 && r[2] === 100 && r[3] === 50) ? 'yes' : 'no'; }})()"),
+        "162: preserveAspectRatio=none maps the viewBox non-uniformly onto the viewport");
+    Check(B162($"(function(){{ var b = {R162("bt162a")}; var i = {R162("ic162a")}; var l = {R162("lb162a")}; return (Math.abs(b[2] - (24 + l[2] + 16)) < 0.75 && l[0] > i[0] && b[3] < 40) ? 'yes' : 'no'; }})()"),
+        "162: a button sizes by its content -- icon + label + the UA padding and border -- and the label stays on the icon's line");
+    Check(B162($"(function(){{ var p = {R162("ip162a")}; var b = {R162("bt162a")}; return (p[2] === 16 && p[3] === 16 && Math.abs(p[0] - b[0] - 12) < 0.01) ? 'yes' : 'no'; }})()"),
+        "162: an svg inside a button boxes its descendants too (the path sits at the content origin plus its viewBox offset)");
+    Check(B162($"(function(){{ var b = {R162("bt162b")}; return (b[3] === 42) ? 'yes' : 'no'; }})()"),
+        "162: a button grows around taller content (a 36px child plus the 6px of vertical extras)");
+    Check(B162($"(function(){{ var b = {R162("bt162c")}; var s = {R162("sp162c")}; return (Math.abs((s[1] - b[1]) - (b[1] + b[3] - s[1] - s[3])) < 1.5) ? 'yes' : 'no'; }})()"),
+        "162: a definite-height button centres its content stack vertically");
+    Check(B162($"(function(){{ var b = {R162("bt162d")}; return (b[3] > 30) ? 'yes' : 'no'; }})()"),
+        "162: text that wraps inside a fixed-width button grows the button past its one-line metrics height");
+    Check(B162($"(function(){{ var b = {R162("bt162e")}; var d = {R162("dv162e")}; return (d[1] - b[1] === 10 && b[3] === 30) ? 'yes' : 'no'; }})()"),
+        "162: a child margin applies inside a button, never collapsing through it (10px margin + 20px child = the button's 30px)");
+    Check(B162($"(function(){{ var b = {R162("bt162f")}; return (b[2] === 24 && b[3] > 0) ? 'yes' : 'no'; }})()"),
+        "162: a childless button keeps its host-metrics size (the 24px floor)");
+    Check(B162($"(function(){{ var b = {R162("bt162g")}; var d = {R162("dv162g")}; return (b[3] === 56 && d[1] - b[1] === 10) ? 'yes' : 'no'; }})()"),
+        "162: a button stretched by its flex row centres its content in the stretched height (row 56, child 36: (50 - 36) / 2 + 3 = 10)");
+    Check(B162($"(function(){{ var a = {R162("sa162h")}; var c = {R162("sb162h")}; return (Math.abs(c[0] - a[0] - a[2]) < 0.75 && Math.abs(a[1] - c[1]) < 1) ? 'yes' : 'no'; }})()"),
+        "162: a display:flex button lays its children out as flex items (adjacent, one line)");
+
+    Console.WriteLine("svg descendants + button internals checks passed");
+}
+else Console.WriteLine("162: skipped (no Lexbor/JSC)");
+
 
 
 

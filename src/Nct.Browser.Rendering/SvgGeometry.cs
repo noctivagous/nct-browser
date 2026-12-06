@@ -31,8 +31,25 @@ public static class SvgGeometry
         return rect is { } r ? (r.Left, r.Top, r.Width, r.Height) : null;
     }
 
+    /// <summary>The same bounds for BOX GENERATION (the engine's
+    /// ISvgGeometryProvider answer): identical to LocalBBox except
+    /// that visibility does not suppress a box -- a browser boxes a
+    /// visibility:hidden element (it occupies geometry; only
+    /// display:none removes it), which the getBBox surface's
+    /// paint-oriented rule got wrong for this consumer. A hidden
+    /// ancestor hides nothing here either: the engine asks per
+    /// element, and a hidden container's children are boxed in a
+    /// browser too.</summary>
+    public static (double X, double Y, double W, double H)? LocalBBoxForBoxes(
+        BrowserDocument.Node node, BrowserDocument document,
+        IReadOnlyDictionary<string, ComputedStyle> styles)
+    {
+        var rect = Local(node, document, styles, depth: 0, new HashSet<string>(), forBoxes: true);
+        return rect is { } r ? (r.Left, r.Top, r.Width, r.Height) : null;
+    }
+
     private static SKRect? Local(BrowserDocument.Node node, BrowserDocument document,
-        IReadOnlyDictionary<string, ComputedStyle> styles, int depth, HashSet<string> visitingUse)
+        IReadOnlyDictionary<string, ComputedStyle> styles, int depth, HashSet<string> visitingUse, bool forBoxes = false)
     {
         if (node.Kind != BrowserNodeKind.Element || depth > 64) return null;
         var name = node.Name?.ToLowerInvariant() ?? "";
@@ -40,7 +57,7 @@ public static class SvgGeometry
         if (styles.TryGetValue(node.Id, out var computed))
         {
             if (computed.Get("display") == "none") return null;
-            if (computed.Get("visibility") is "hidden" or "collapse") return null;
+            if (!forBoxes && computed.Get("visibility") is "hidden" or "collapse") return null;
         }
         switch (name)
         {
@@ -96,17 +113,17 @@ public static class SvgGeometry
                 if (href is not { Length: > 1 } || href[0] != '#') return null;
                 if (document.GetElementById(href[1..]) is not { } target) return null;
                 if (!visitingUse.Add(target.Id)) return null; // reference cycle
-                var targetBounds = InParentSpace(target, document, styles, depth + 1, visitingUse);
+                var targetBounds = InParentSpace(target, document, styles, depth + 1, visitingUse, forBoxes);
                 visitingUse.Remove(target.Id);
                 if (targetBounds is not { } tb) return null;
                 return SKMatrix.CreateTranslation((float)Num(node, "x"), (float)Num(node, "y")).MapRect(tb);
             }
             case "g" or "a" or "switch" or "svg":
-                return UnionChildren(node, document, styles, depth, visitingUse);
+                return UnionChildren(node, document, styles, depth, visitingUse, forBoxes);
             default:
                 // Unknown container-ish elements still show their
                 // children (the painter's rule); leaves have no bounds.
-                return node.Children.Count > 0 ? UnionChildren(node, document, styles, depth, visitingUse) : null;
+                return node.Children.Count > 0 ? UnionChildren(node, document, styles, depth, visitingUse, forBoxes) : null;
         }
     }
 
@@ -115,9 +132,9 @@ public static class SvgGeometry
     /// nested svg, through its viewport mapping and x/y position,
     /// composed the way the painter composes them.</summary>
     private static SKRect? InParentSpace(BrowserDocument.Node node, BrowserDocument document,
-        IReadOnlyDictionary<string, ComputedStyle> styles, int depth, HashSet<string> visitingUse)
+        IReadOnlyDictionary<string, ComputedStyle> styles, int depth, HashSet<string> visitingUse, bool forBoxes = false)
     {
-        var rect = Local(node, document, styles, depth, visitingUse);
+        var rect = Local(node, document, styles, depth, visitingUse, forBoxes);
         if (rect is not { } r) return null;
         if ((node.Name?.ToLowerInvariant() ?? "") == "svg")
         {
@@ -132,12 +149,12 @@ public static class SvgGeometry
     }
 
     private static SKRect? UnionChildren(BrowserDocument.Node node, BrowserDocument document,
-        IReadOnlyDictionary<string, ComputedStyle> styles, int depth, HashSet<string> visitingUse)
+        IReadOnlyDictionary<string, ComputedStyle> styles, int depth, HashSet<string> visitingUse, bool forBoxes = false)
     {
         SKRect? bounds = null;
         foreach (var child in node.Children)
         {
-            if (InParentSpace(child, document, styles, depth + 1, visitingUse) is { } childBounds)
+            if (InParentSpace(child, document, styles, depth + 1, visitingUse, forBoxes) is { } childBounds)
                 bounds = bounds is { } b ? Union(b, childBounds) : childBounds;
         }
         return bounds;

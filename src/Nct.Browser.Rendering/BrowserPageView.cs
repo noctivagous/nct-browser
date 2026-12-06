@@ -39,7 +39,7 @@ public sealed record NavigationProgressInfo(int Generation, string Stage, string
 /// testing and script dispatch all read the published context only, so
 /// they can never touch another page's document or stale geometry.
 /// </summary>
-public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlInfoProvider
+public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlInfoProvider, ISvgGeometryProvider
 {
     private readonly BrowserSession session;
     private readonly Nct.Browser.Core.Resources.IResourceFetcher fetcher;
@@ -1521,6 +1521,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return context.ImageSizes.TryGetValue(sourceNodeId, out var size) ? size : null;
     }
 
+    // ---- The SVG geometry contract, host side ----
+
+    /// <summary>The engine's SVG geometry provider: an element's own
+    /// geometry bounds in its local space, evaluated by the same
+    /// geometry service the paint layer and the getBBox surface use
+    /// (SvgGeometry), in its box-generation variant -- visibility
+    /// does not suppress a box, as in a browser.</summary>
+    public Nct.Layout.Rect? GetLocalBounds(BrowserDocument document, BrowserDocument.Node node, IReadOnlyDictionary<string, ComputedStyle> styles)
+    {
+        var bounds = SvgGeometry.LocalBBoxForBoxes(node, document, styles);
+        return bounds is { } b ? new Nct.Layout.Rect(b.X, b.Y, b.W, b.H) : null;
+    }
+
     // ---- The control host contract, host side ----
 
     /// <summary>Intrinsic size for a control, from the engine's control
@@ -1782,6 +1795,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         if (!context.Controls.TryGetValue(nodeId, out var state)) return null;
         string label = state.Label;
+        if (state.Kind == ControlKind.Button && context.Document is { } buttonDoc
+            && buttonDoc.Descendants(buttonDoc.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } buttonNode
+            && string.Equals(buttonNode.Name, "button", StringComparison.OrdinalIgnoreCase))
+        {
+            // A <button> element's content is real layout now: box
+            // generation walks it, it paints itself, and the control
+            // pass must not also paint the label over it. (A button
+            // with no content at all has an empty label anyway.)
+            // <input> buttons keep their host-painted label: an
+            // input has no element content.
+            label = "";
+        }
         if (state.Kind == ControlKind.Select && context.Document is { } document
             && document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } select)
         {
@@ -4799,7 +4824,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             foreach (var (id, shadowStyle) in shadowStyles) { styles[id] = shadowStyle; boxStyles[id] = shadowStyle; }
         }
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);
-        var boxes = BoxGeneration.Generate(document, boxStyles, this, this, pseudoStyles);
+        var boxes = BoxGeneration.Generate(document, boxStyles, this, this, pseudoStyles, this);
         context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
         var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
@@ -5443,11 +5468,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // caret goes to the end of its value); clicking anywhere else
         // moves focus off the controls. Activation state changes land
         // before the click event below, and form behaviour (submit,
-        // reset) follows it.
-        if (context.Controls.TryGetValue(nodeId, out var state) && (state.Disabled || state.Kind == ControlKind.Hidden))
-            return false; // a disabled control takes no focus and no activation
-        if (context.Controls.TryGetValue(nodeId, out state))
-            return ActivateAndDispatch(context, node, state, fragment, x, y, forwarded: false);
+        // reset) follows it. The control resolves by ANCESTRY from
+        // the hit node: a button's content boxes now hit-test to the
+        // content (its label text, an icon element), and the click
+        // still belongs to the button -- as it did when the content
+        // made no boxes and the hit landed on the button itself.
+        var controlNode = node;
+        while (controlNode is not null && !context.Controls.ContainsKey(controlNode.Id))
+            controlNode = controlNode.Parent;
+        if (controlNode is not null && context.Controls.TryGetValue(controlNode.Id, out var state))
+        {
+            if (state.Disabled || state.Kind == ControlKind.Hidden)
+                return false; // a disabled control takes no focus and no activation
+            return ActivateAndDispatch(context, controlNode, state, fragment, x, y, forwarded: false);
+        }
         // Label activation: a click on a label's content fires the
         // click there first; unless it was prevented or landed on
         // interactive content inside the label, the label forwards
