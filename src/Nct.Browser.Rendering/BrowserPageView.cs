@@ -4215,7 +4215,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         /// decide resource success from the status. With a CORS
         /// mode it resolves through FetchCorsModeScriptAsync,
         /// the configuration path the module transport uses:
-        /// anonymous takes the omit credentials rule with the
+        /// anonymous takes the same-origin credentials rule
+        /// (credentialed on same-origin hops, bare cross-origin
+        /// -- the DS follow-up (A) correction; the rule the
+        /// module transport has always used) with the
         /// uncredentialed grant test, use-credentials takes the
         /// include rule with the credentialed grant test, and a
         /// grant failure arrives here as an exception and is
@@ -4239,7 +4242,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var fetched = request.CorsMode == PageScriptCorsMode.None
                         ? await view.FetchCheckedForContextAsync(context, target, context.Token)
                         : await view.FetchCorsModeScriptAsync(context, target,
-                            request.CorsMode == PageScriptCorsMode.UseCredentials ? ScriptCredentials.Include : ScriptCredentials.Omit,
+                            request.CorsMode == PageScriptCorsMode.UseCredentials ? ScriptCredentials.Include : ScriptCredentials.SameOrigin,
                             credentialedGrant: request.CorsMode == PageScriptCorsMode.UseCredentials,
                             context.Token);
                     view.QueueScriptFetchCompletion(context, completion,

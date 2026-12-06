@@ -32,7 +32,7 @@ public sealed record PageScriptFetchResult(int Status, string FinalUrl, byte[] B
 /// snapshotted at preparation. None is no CORS mode at all --
 /// the ordinary checked fetch, whose response executes
 /// whatever the transport delivers. Anonymous is a CORS-mode
-/// request without credentials (an Origin header, no cookies);
+/// request with the same-origin credentials rule (an Origin header; cookies on same-origin hops only, none cross-origin);
 /// UseCredentials is a CORS-mode request with credentials. In
 /// both CORS modes a cross-origin response must carry a CORS
 /// grant for the page origin before its source may execute --

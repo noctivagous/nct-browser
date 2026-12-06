@@ -13279,22 +13279,31 @@ internal sealed class DomBindings : IDisposable
     }
 
     /// <summary>Subresource Integrity for a fetched dynamic
-    /// classic script (DS4): the integrity metadata's tokens
-    /// (algorithm-base64, an optional ?options suffix ignored)
-    /// are parsed, the STRONGEST recognized algorithm present
-    /// decides (sha512 over sha384 over sha256), and the
-    /// response bytes' digest must match at least one token of
-    /// that algorithm. No metadata -- or no recognized token --
-    /// is no constraint, the platform rule. A mismatch is a
-    /// resource failure: the caller makes the error event the
-    /// terminal delivery and the bytes never execute.</summary>
-    private static bool VerifyScriptIntegrity(ScriptState state, byte[] bytes)
+    /// classic script (DS4; the eligibility rule and the
+    /// metadata grammar completed by the DS follow-up (B)):
+    /// the integrity metadata's tokens (algorithm-base64, an
+    /// optional ?options suffix ignored) are parsed -- the
+    /// metadata is an ASCII-whitespace-separated list, not a
+    /// space-separated one -- the STRONGEST recognized
+    /// algorithm present decides (sha512 over sha384 over
+    /// sha256), and the response bytes' digest must match at
+    /// least one token of that algorithm. No metadata -- or
+    /// no recognized token -- is no constraint, the platform
+    /// rule. Before any digest is consulted the response must
+    /// be ELIGIBLE for integrity verification (SriEligible):
+    /// a matching hash does not authorize executing a
+    /// response the page could not read. A mismatch -- or an
+    /// ineligible response -- is a resource failure: the
+    /// caller makes the error event the terminal delivery and
+    /// the bytes never execute.</summary>
+    private bool VerifyScriptIntegrity(ScriptState state, PageScriptFetchResult result, out bool ineligible)
     {
+        ineligible = false;
         var metadata = state.Integrity;
         if (string.IsNullOrWhiteSpace(metadata)) return true;
         string? strongest = null;
         var digests = new List<(string Algorithm, byte[] Digest)>();
-        foreach (var token in metadata.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var token in metadata.Split(SriMetadataWhitespace, StringSplitOptions.RemoveEmptyEntries))
         {
             var core = token.Split('?')[0];
             var dash = core.IndexOf('-');
@@ -13308,11 +13317,17 @@ internal sealed class DomBindings : IDisposable
             if (strongest is null || SriStrength(algorithm) > SriStrength(strongest)) strongest = algorithm;
         }
         if (strongest is null) return true;
+        if (!SriEligible(state, result))
+        {
+            ineligible = true;
+            BrowserDebugLog.Log("script", $"dynamic script integrity check refused: {state.RequestUrl} (the response is not eligible for integrity verification)");
+            return false;
+        }
         var computed = strongest switch
         {
-            "sha512" => System.Security.Cryptography.SHA512.HashData(bytes),
-            "sha384" => System.Security.Cryptography.SHA384.HashData(bytes),
-            _ => System.Security.Cryptography.SHA256.HashData(bytes),
+            "sha512" => System.Security.Cryptography.SHA512.HashData(result.Bytes),
+            "sha384" => System.Security.Cryptography.SHA384.HashData(result.Bytes),
+            _ => System.Security.Cryptography.SHA256.HashData(result.Bytes),
         };
         foreach (var (algorithm, digest) in digests)
             if (algorithm == strongest && digest.AsSpan().SequenceEqual(computed)) return true;
@@ -13320,6 +13335,32 @@ internal sealed class DomBindings : IDisposable
         return false;
 
         static int SriStrength(string algorithm) => algorithm switch { "sha512" => 3, "sha384" => 2, _ => 1 };
+    }
+
+    /// <summary>The ASCII whitespace the integrity metadata
+    /// grammar separates tokens with (the SRI spec's split on
+    /// ASCII whitespace: space, tab, LF, FF, CR).</summary>
+    private static readonly char[] SriMetadataWhitespace = [' ', '\t', '\n', '\f', '\r'];
+
+    /// <summary>Whether a fetched response is ELIGIBLE for
+    /// integrity verification (DS follow-up (B)): a response
+    /// to a CORS-mode fetch is eligible -- the host enforced
+    /// the CORS grant for a cross-origin final URL before
+    /// delivering it, and a same-origin final is an ordinary
+    /// readable response. A no-CORS fetch's response is
+    /// eligible only when its FINAL URL is same-origin with
+    /// the page: a cross-origin one is opaque to the page,
+    /// and Chrome refuses the script even when the hash
+    /// matches (measured, section 164B). A page with no
+    /// establishable URL fails closed.</summary>
+    private bool SriEligible(ScriptState state, PageScriptFetchResult result)
+    {
+        if (state.CorsMode != PageScriptCorsMode.None) return true;
+        if (navigation?.CurrentUrl is not { } pageUrl || !Uri.TryCreate(pageUrl, UriKind.Absolute, out var pageUri)) return false;
+        if (!Uri.TryCreate(result.FinalUrl, UriKind.Absolute, out var finalUri)) return false;
+        return string.Equals(pageUri.Scheme, finalUri.Scheme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(pageUri.DnsSafeHost, finalUri.DnsSafeHost, StringComparison.OrdinalIgnoreCase)
+            && pageUri.Port == finalUri.Port;
     }
 
     /// <summary>Resolves a script's src attribute against the
@@ -13398,15 +13439,20 @@ internal sealed class DomBindings : IDisposable
                 ?? (result is null ? "the fetch produced no result" : $"HTTP {result.Status}");
             BrowserDebugLog.Log("script", $"dynamic script fetch failed: {state.RequestUrl}: {state.FetchError}");
         }
-        else if (!VerifyScriptIntegrity(state, result.Bytes))
+        else if (!VerifyScriptIntegrity(state, result, out var sriIneligible))
         {
-            // Subresource Integrity (DS4): the response's bytes
-            // do not match the element's integrity metadata --
-            // a resource failure, in the same taxonomy as a
-            // transport failure: the error event is the terminal
-            // delivery and the bytes never execute.
+            // Subresource Integrity (DS4; eligibility per the
+            // DS follow-up (B)): the response's bytes do not
+            // match the element's integrity metadata, or the
+            // response is not eligible for integrity
+            // verification at all -- a resource failure, in the
+            // same taxonomy as a transport failure: the error
+            // event is the terminal delivery and the bytes
+            // never execute.
             state.FetchState = ScriptFetchState.Failed;
-            state.FetchError = "the response's bytes do not match the element's integrity metadata (SRI); the source was not used";
+            state.FetchError = sriIneligible
+                ? "the response is not eligible for integrity verification (a cross-origin response the page cannot read); the source was not used"
+                : "the response's bytes do not match the element's integrity metadata (SRI); the source was not used";
             BrowserDebugLog.Log("script", $"dynamic script integrity failure: {state.RequestUrl}");
         }
         else

@@ -11026,6 +11026,10 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         await view150.NavigateAsync(new Uri(url));
         await view150.RunScriptsAsync();
     }
+    bool Legacy150(string path)
+    {
+        lock (fetcher150.LegacyRequests) return fetcher150.LegacyRequests.Contains(path);
+    }
     string CredOf150(string path)
     {
         lock (fetcher150.ScriptRequests)
@@ -11134,10 +11138,10 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "150: anonymous without a grant and use-credentials with a wildcard grant are resource failures (error events)");
     Check(B150("window.__corsLog.slice().sort().join(',') === 'anon-ok,cred-ok,plain' ? 'yes' : 'no'"),
         "150: only the granted responses executed (the ungranted sources were never used)");
-    Check(CredOf150("/ds150/anon-ok.js") == "Omit" && CredOf150("/ds150/anon-none.js") == "Omit"
+    Check(Legacy150("/ds150/anon-ok.js") && Legacy150("/ds150/anon-none.js")
         && CredOf150("/ds150/cred-ok.js") == "Include" && CredOf150("/ds150/cred-star.js") == "Include"
         && ClassicCount150("/ds150/plain.js") == 1,
-        "150: the request configurations are the module transport's own (omit for anonymous, include for use-credentials, the checked transport for no attribute)");
+        "150: the request configurations are the module transport's own (same-origin for anonymous -- the legacy specialization, per the DS follow-up (A) correction; include for use-credentials, the checked transport for no attribute)");
 
     // -- SRI over the fetched bytes (strongest-algorithm rule).
     await Load150("https://example.com/ds150/sripage");
@@ -12775,6 +12779,263 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("interface-exposure coherence preserved-fixture checks passed");
 }
 else Console.WriteLine("163: skipped (no Lexbor/JSC)");
+
+// ---- 164. DS follow-ups (advisor, recorded at DS closure
+// 2026-12-05; tasks-lists/youtube-capability-programme.md):
+// (A) the CORS anonymous credentials mapping, verified on the
+// wire; (B) SRI response eligibility + the whitespace-split
+// fixture set; (C) the mixed parser/dynamic module registration
+// fixture (the registry bulk-replacement seam, measured) and
+// the owed transport fixture: author content headers retained
+// through a redirect. The Chrome contract for (A) and (B) was
+// measured first with Chrome for Testing 158 against a
+// dual-origin fixture server (C:\dev\dsfu): anonymous +
+// same-origin SENDS the origin's cookies; cross-origin
+// no-CORS + a matching integrity hash is REFUSED (an opaque
+// response is not eligible); tab- and newline-separated
+// integrity metadata parses (the strongest algorithm decides).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // ---------- 164A: anonymous = same-origin credentials, on
+    // the wire (two loopback origins, the real transport). The
+    // page primes the cross origin's cookie with an ordinary
+    // no-cors script load, then inserts the credentials matrix
+    // as dynamic classics; the servers' request logs are the
+    // evidence.
+    {
+        var portA164 = 0;
+        var portB164 = 0;
+        using var serverA164 = new MiniHttpServer(path =>
+        {
+            var htmlA = """
+                <!DOCTYPE html><html><body><script>
+                window.__a164 = { done: false, ev: {}, exec: [] };
+                window.__exec = window.__a164.exec;
+                var A = 'http://127.0.0.1:__PA__', B = 'http://127.0.0.1:__PB__';
+                var pending = 0, primed = false;
+                function settle(key, val) { window.__a164.ev[key] = val; if (primed && --pending <= 0) window.__a164.done = true; }
+                function ins(src, co, key) { pending++; var s = document.createElement('script'); if (co !== null) s.crossOrigin = co; s.src = src; s.addEventListener('load', function(){ settle(key, 'load'); }); s.addEventListener('error', function(){ settle(key, 'error'); }); document.body.appendChild(s); }
+                var p = document.createElement('script');
+                p.src = B + '/b/setb.js';
+                p.addEventListener('load', function(){ primed = true;
+                  ins(A + '/a/echo-anon.js', 'anonymous', 'anonSame');
+                  ins(A + '/a/echo-cred.js', 'use-credentials', 'credSame');
+                  ins(B + '/b/echo-star.js', 'anonymous', 'anonCross');
+                  ins(B + '/b/echo-exact.js', 'use-credentials', 'credCross');
+                  ins(B + '/b/echo-plain.js', null, 'nocorsCross');
+                });
+                p.addEventListener('error', function(){ window.__a164.ev.prime = 'error'; window.__a164.done = true; });
+                document.body.appendChild(p);
+                setTimeout(function(){ window.__a164.done = true; }, 6000);
+                </script></body></html>
+                """.Replace("__PA__", portA164.ToString()).Replace("__PB__", portB164.ToString());
+            return path switch
+            {
+                "/" => (200, "Content-Type: text/html\r\nSet-Cookie: ca=alpha; Path=/", htmlA),
+                "/a/echo-anon.js" => (200, "Content-Type: text/javascript", "window.__exec.push('a-anon');"),
+                "/a/echo-cred.js" => (200, "Content-Type: text/javascript", "window.__exec.push('a-cred');"),
+                _ => (404, "Content-Type: text/plain", "nope"),
+            };
+        });
+        portA164 = serverA164.Port;
+        using var serverB164 = new MiniHttpServer(path => path switch
+        {
+            "/b/setb.js" => (200, "Content-Type: text/javascript\r\nSet-Cookie: cb=bravo; Path=/", "window.__exec.push('setb');"),
+            "/b/echo-star.js" => (200, "Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: *", "window.__exec.push('b-star');"),
+            "/b/echo-exact.js" => (200, $"Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: http://127.0.0.1:{serverA164.Port}\r\nAccess-Control-Allow-Credentials: true", "window.__exec.push('b-exact');"),
+            "/b/echo-plain.js" => (200, "Content-Type: text/javascript", "window.__exec.push('b-plain');"),
+            _ => (404, "Content-Type: text/plain", "nope"),
+        });
+        portB164 = serverB164.Port;
+        var fetcher164a = new PageFetcher();
+        using var view164a = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher164a), fetcher164a, networkGrant);
+        await view164a.NavigateAsync(new Uri($"http://127.0.0.1:{serverA164.Port}/"));
+        await view164a.RunScriptsAsync();
+        async Task<bool> WaitA164(int timeoutMs = 15000)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                view164a.PumpScriptTasks();
+                if (view164a.Evaluate("window.__a164 && window.__a164.done ? 'yes' : 'no'") as string == "yes") return true;
+                await Task.Delay(15);
+            }
+            return false;
+        }
+        Check(await WaitA164(), "164A: the credentials matrix settles (every insertion reaches a terminal event)");
+        Check(view164a.Evaluate("['anonSame','credSame','anonCross','credCross','nocorsCross'].map(function(k){ return window.__a164.ev[k] || '?'; }).join(',')") as string == "load,load,load,load,load",
+            "164A: anonymous, use-credentials and no-cors classics all load (same- and cross-origin)");
+        var aAnon = serverA164.Requests.Where(r => r.Path == "/a/echo-anon.js").ToList();
+        Check(aAnon.Count == 1 && aAnon[0].Cookie is { } caAnon && caAnon.Contains("ca=alpha"),
+            "164A: an anonymous CORS-mode classic fetch to the SAME origin sends the origin's cookies (anonymous = same-origin credentials semantics; Chrome-measured)");
+        var aCred = serverA164.Requests.Where(r => r.Path == "/a/echo-cred.js").ToList();
+        Check(aCred.Count == 1 && aCred[0].Cookie is { } caCred && caCred.Contains("ca=alpha"),
+            "164A: a use-credentials classic fetch to the same origin sends cookies");
+        var bStar = serverB164.Requests.Where(r => r.Path == "/b/echo-star.js").ToList();
+        Check(bStar.Count == 1 && bStar[0].Cookie is null,
+            "164A: an anonymous CORS-mode classic fetch CROSS-origin sends no cookies (the same-origin rule strips cross-origin hops)");
+        var bExact = serverB164.Requests.Where(r => r.Path == "/b/echo-exact.js").ToList();
+        Check(bExact.Count == 1 && bExact[0].Cookie is { } cbExact && cbExact.Contains("cb=bravo"),
+            "164A: a use-credentials classic fetch cross-origin sends cookies (with the credentialed grant)");
+        var bPlain = serverB164.Requests.Where(r => r.Path == "/b/echo-plain.js").ToList();
+        Check(bPlain.Count == 1 && bPlain[0].Cookie is { } cbPlain && cbPlain.Contains("cb=bravo"),
+            "164A: a no-cors classic fetch cross-origin sends the target's cookies (subresource cookies; the control case)");
+        var bPrime = serverB164.Requests.Where(r => r.Path == "/b/setb.js").ToList();
+        Check(bPrime.Count == 1 && bPrime[0].Cookie is { } cbPrime && cbPrime.Contains("ca=alpha"),
+            "164A: the priming no-cors load carried the page origin's cookie to the cross origin (the host-scoped jar, as in Chrome)");
+    }
+
+    // ---------- 164B: SRI eligibility + whitespace metadata
+    // (stub transport, the DS150 shape). Every case is a
+    // dynamic classic; the page reports load/error and the
+    // execution log.
+    {
+        var fetcher164b = new DS164Fetcher();
+        using var view164b = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher164b), fetcher164b, networkGrant);
+        string S164(string expr) => view164b.Evaluate(expr)?.ToString() ?? "";
+        async Task<bool> WaitB164(string expr, int timeoutMs = 15000)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                view164b.PumpScriptTasks();
+                if (S164(expr) == "yes") return true;
+                await Task.Delay(15);
+            }
+            return S164(expr) == "yes";
+        }
+        await view164b.NavigateAsync(new Uri("https://example.com/ds164/sri"));
+        await view164b.RunScriptsAsync();
+        Check(await WaitB164("window.__sriDone === 1 ? 'yes' : 'no'"),
+            "164B: the SRI eligibility matrix settles (every insertion reaches a terminal event)");
+        Check(S164("['soMatch','soAnonMatch','xoNoCorsNone','xoNoCorsUnknown','xoAnonMatch','xoCredMatch','tabSecondGood','nlSecondGood','multiSpace','optSuffix'].map(function(k){ return window.__sriEvt[k] || '?'; }).join(',')")
+            == "load,load,load,load,load,load,load,load,load,load",
+            "164B: eligible matches execute (same-origin plain and anonymous, granted cross-origin CORS, no-metadata and unrecognized-only metadata, whitespace-separated and option-suffixed metadata)");
+        Check(S164("['soBad','soAnonBad','xoNoCorsMatch','xoNoCorsBad','xoAnonBad','xoAnonNoGrant','tabStrongBad'].map(function(k){ return window.__sriEvt[k] || '?'; }).join(',')")
+            == "error,error,error,error,error,error,error",
+            "164B: mismatches, ungranted responses and INELIGIBLE responses are resource failures (a matching hash does not authorize an opaque cross-origin response; the tab-separated strongest algorithm decides)");
+        Check(S164("window.__exec.slice().sort().join(',')")
+            == "multiSpace,nlSecondGood,optSuffix,soAnonMatch,soMatch,tabSecondGood,xoAnonMatch,xoCredMatch,xoNoCorsNone,xoNoCorsUnknown",
+            "164B: exactly the eligible matching sources executed (the refused sources were never used)");
+    }
+
+    // ---------- 164C: mixed parser/dynamic module
+    // registration -- the bulk-replacement seam, measured.
+    // A parser classic inserts two dynamic modules (one via a
+    // redirect alias); two parser module elements follow. The
+    // pass's per-element bulk registration replaces the source
+    // table wholesale, so the dynamically registered sources
+    // are demoted; a later insertion of the same modules must
+    // refetch (the seam's measured cost) yet evaluate exactly
+    // once (the native loader's identity holds).
+    {
+        var fetcher164c = new DS164Fetcher();
+        using var view164c = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher164c), fetcher164c, networkGrant);
+        string S164c(string expr) => view164c.Evaluate(expr)?.ToString() ?? "";
+        async Task<bool> WaitC164(string expr, int timeoutMs = 20000)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                view164c.PumpScriptTasks();
+                if (S164c(expr) == "yes") return true;
+                await Task.Delay(15);
+            }
+            return S164c(expr) == "yes";
+        }
+        int LegacyCount164(string path)
+        {
+            lock (fetcher164c.LegacyRequests)
+            {
+                var n = 0;
+                foreach (var p in fetcher164c.LegacyRequests) if (p == path) n++;
+                return n;
+            }
+        }
+        await view164c.NavigateAsync(new Uri("https://example.com/ds164/mixed"));
+        await view164c.RunScriptsAsync();
+        Check(await WaitC164("window.__counts && window.__counts.winload === 1 ? 'yes' : 'no'"),
+            "164C: the mixed page's window load fires");
+        Check(S164c("window.__dynEvt.d1 === 'load' && window.__dynEvt.d2 === 'load' ? 'yes' : 'no'") == "yes",
+            "164C: both dynamic modules (direct and redirect-aliased) complete with load events");
+        Check(S164c("window.__p1Done === true && window.__p2 === true ? 'yes' : 'no'") == "yes",
+            "164C: both parser module elements evaluated (the second element's bulk registration is the demoting act)");
+        Check(S164c("window.__dEvals === 1 && window.__d2Evals === 1 ? 'yes' : 'no'") == "yes",
+            "164C: each dynamic module evaluated exactly once in the mixed pass");
+        view164c.Evaluate("window.__insmod('/ds164/dyn.js', 'd1b'); window.__insmod('/ds164/redir.js', 'd2b');");
+        Check(await WaitC164("window.__dynEvt.d1b === 'load' && window.__dynEvt.d2b === 'load' ? 'yes' : 'no'"),
+            "164C: re-inserted dynamic modules complete again after the pass");
+        Check(LegacyCount164("/ds164/dyn.js") == 2 && LegacyCount164("/ds164/redir.js") == 2,
+            "164C: the demoted modules are REFETCHED on re-insertion (the bulk replacement removed their additively registered sources -- the seam's measured cost)");
+        Check(S164c("window.__dEvals === 1 && window.__d2Evals === 1 ? 'yes' : 'no'") == "yes",
+            "164C: the refetched modules are NOT re-evaluated (one evaluation identity per module across entry points)");
+    }
+
+    // ---------- 164D: author content headers through a
+    // redirect (the transport fixture owed since section
+    // 153's tranche). A fetch() POST with an author
+    // Content-Encoding header follows a same-origin 307: the
+    // second hop must carry the header, the ordinary headers
+    // and the exact body. The cross-origin redirect control
+    // pins the fetch platform's recorded limitation: cross-
+    // origin fetch redirects are not implemented (the hop is
+    // denied before it is sent -- per-hop CORS checks and
+    // redirected preflights are unbuilt), so the promise
+    // rejects and the target is never contacted; the
+    // transport's author-header strip on a cross-origin hop
+    // is therefore unobservable on this path today and is
+    // recorded in the ledger as such.
+    {
+        var portB164d = 0;
+        using var serverA164d = new MiniHttpServer(path => path switch
+        {
+            "/" => (200, "Content-Type: text/html", """
+                <!DOCTYPE html><html><body><script>
+                window.__d164 = {};
+                (async () => {
+                  try { var r = await fetch('/jump307', { method: 'POST', headers: { 'Content-Encoding': 'gzip', 'X-Probe': 'yes' }, body: 'probe-body' }); window.__d164.same = r.status; } catch (e) { window.__d164.same = -1; }
+                  try { var r2 = await fetch('/jump307x', { method: 'POST', headers: { 'Content-Encoding': 'gzip', 'X-Probe': 'yes' }, body: 'probe-body' }); window.__d164.cross = r2.status; } catch (e) { window.__d164.cross = -1; }
+                  window.__d164.done = 1;
+                })();
+                </script></body></html>
+                """),
+            "/jump307" => (307, "Location: /landing", ""),
+            "/landing" => (200, "Content-Type: text/plain", "landed"),
+            "/jump307x" => (307, $"Location: http://127.0.0.1:{portB164d}/landingx", ""),
+            _ => (404, "Content-Type: text/plain", "nope"),
+        });
+        using var serverB164d = new MiniHttpServer(path => path switch
+        {
+            "/landingx" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *", "landed-x"),
+            _ => (404, "Content-Type: text/plain", "nope"),
+        });
+        portB164d = serverB164d.Port;
+        var fetcher164d = new PageFetcher();
+        using var view164d = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher164d), fetcher164d, networkGrant);
+        await view164d.NavigateAsync(new Uri($"http://127.0.0.1:{serverA164d.Port}/"));
+        await view164d.RunScriptsAsync();
+        for (int i = 0; i < 200 && view164d.Evaluate("window.__d164 && window.__d164.done") is not double; i++)
+        { view164d.PumpScriptTasks(); await Task.Delay(25); }
+        Check(view164d.Evaluate("window.__d164 && window.__d164.same") is double sd164 && sd164 == 200,
+            "164D: the redirected fetch POST resolves");
+        var land164 = serverA164d.Requests.Where(r => r.Path == "/landing").ToList();
+        Check(land164.Count == 1 && land164[0].Method == "POST"
+            && land164[0].Headers.TryGetValue("Content-Encoding", out var ce164) && ce164 == "gzip",
+            "164D: the author Content-Encoding header is RETAINED through the same-origin redirect (applied per hop, as the guide-400 fix composed it)");
+        Check(land164.Count == 1 && land164[0].Headers.TryGetValue("X-Probe", out var xp164) && xp164 == "yes"
+            && System.Text.Encoding.UTF8.GetString(land164[0].Body ?? []) == "probe-body",
+            "164D: ordinary author headers and the exact body also survive the redirect hop");
+        Check(view164d.Evaluate("window.__d164 && window.__d164.cross") is double cd164 && cd164 == -1,
+            "164D: a fetch POST redirected CROSS-origin rejects (cross-origin fetch redirects are not implemented -- the recorded platform limitation)");
+        var landx164 = serverB164d.Requests.Where(r => r.Path == "/landingx").ToList();
+        Check(landx164.Count == 0,
+            "164D: the denied cross-origin hop is never sent (the redirect target is not contacted)");
+    }
+
+    Console.WriteLine("DS follow-up checks passed");
+}
+else Console.WriteLine("164: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -15120,6 +15381,7 @@ sealed class DS150Fetcher : PageFetcher
 {
     public readonly List<string> ClassicRequests = new();
     public readonly List<string> ModuleRequests = new();
+    public readonly List<string> LegacyRequests = new();
     public readonly List<(string Path, string Credentials)> ScriptRequests = new();
 
     private const string SriOkBody = "window.__sriLog.push('ok');";
@@ -15287,6 +15549,7 @@ insm('/ds150/tla-timer.js', 'timer', window.__tlaTimer);
     {
         check(uri);
         lock (ModuleRequests) ModuleRequests.Add(uri.AbsolutePath);
+        lock (LegacyRequests) LegacyRequests.Add(uri.AbsolutePath);
         FetchedPage Mod(string source) => new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(source));
         switch (uri.AbsolutePath)
         {
@@ -15299,6 +15562,8 @@ insm('/ds150/tla-timer.js', 'timer', window.__tlaTimer);
             case "/ds150/tla-imm.js": return Mod("window.__tlaImm.push('prefix'); await Promise.resolve(); window.__tlaImm.push('continuation');");
             case "/ds150/modslow.js": await Task.Delay(600, cancellationToken); return Mod("window.__log.push('modslow');");
             case "/ds150/tla-timer.js": return Mod("window.__tlaTimer.push('prefix'); await new Promise(function(r) { setTimeout(r, 60); }); window.__tlaTimer.push('continuation');");
+            case "/ds150/anon-ok.js": return new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("window.__corsLog.push('anon-ok');")) { Headers = new[] { new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*") } };
+            case "/ds150/anon-none.js": return Mod("window.__corsLog.push('anon-none');");
             default: return new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""));
         }
     }
@@ -15321,6 +15586,197 @@ insm('/ds150/tla-timer.js', 'timer', window.__tlaTimer);
                 new KeyValuePair<string, string>("Access-Control-Allow-Credentials", "true")),
             _ => new FetchedPage(scriptRequest.Uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
         });
+    }
+}
+
+
+/// <summary>Serves the section-164 fixtures (the DS follow-ups):
+/// the SRI eligibility/whitespace matrix (164B) and the mixed
+/// parser/dynamic module registration page (164C). SRI bodies
+/// are per-case markers; the page's integrity metadata is
+/// computed over the exact bytes served. Module fetches carry
+/// deterministic delays and are counted per path in
+/// LegacyRequests -- every module fetch (pass discovery, the
+/// DS3 bridge, the on-demand provider) funnels through the
+/// legacy script entry, as does a same-origin anonymous classic
+/// under the same-origin credentials rule.</summary>
+sealed class DS164Fetcher : PageFetcher
+{
+    public readonly List<string> LegacyRequests = new();
+    public readonly List<(string Path, string Credentials)> ScriptRequests = new();
+
+    private static string SriBody(string key) => $"window.__exec.push('{key}');";
+    private static string Sri(string body, bool sha512) =>
+        (sha512 ? "sha512-" : "sha256-") + Convert.ToBase64String(sha512
+            ? SHA512.HashData(Encoding.UTF8.GetBytes(body))
+            : SHA256.HashData(Encoding.UTF8.GetBytes(body)));
+
+    // (path, key, integrity template, crossorigin) for the
+    // 164B cases served through the CHECKED transport
+    // (same-origin classics and cross-origin no-cors classics).
+    private static readonly (string Path, string Key, string? Integrity, string? Cross)[] CheckedCases =
+    [
+        ("/ds164/so-match.js", "soMatch", "{good256}", null),
+        ("/ds164/so-bad.js", "soBad", "{bad256}", null),
+        ("/ds164/tab-strong-bad.js", "tabStrongBad", "{good256}\t{bad512}", null),
+        ("/ds164/tab-second-good.js", "tabSecondGood", "{bad256}\t{good256}", null),
+        ("/ds164/nl-second-good.js", "nlSecondGood", "{bad256}\n{good256}", null),
+        ("/ds164/multi-space.js", "multiSpace", "{bad256}   {good256}", null),
+        ("/ds164/opt-suffix.js", "optSuffix", "{good256}?foo=bar", null),
+        ("/ds164/xo-nocors-match.js", "xoNoCorsMatch", "{good256}", null),
+        ("/ds164/xo-nocors-bad.js", "xoNoCorsBad", "{bad256}", null),
+        ("/ds164/xo-nocors-none.js", "xoNoCorsNone", null, null),
+        ("/ds164/xo-nocors-unknown.js", "xoNoCorsUnknown", "md5-1B2M2Y8AsgTpgAmY7PhCfg==", null),
+    ];
+
+    // Same-origin anonymous classics: under the same-origin
+    // credentials rule they travel the legacy script entry
+    // (the module transport's specialization); before the
+    // follow-up fix they travelled the request entry with the
+    // omit rule. The stub serves them on BOTH entries so the
+    // fixture measures the SRI outcome, not the path taken.
+    private static readonly (string Path, string Key, string? Integrity, string? Cross)[] SoAnonCases =
+    [
+        ("/ds164/so-anon-match.js", "soAnonMatch", "{good256}", "anonymous"),
+        ("/ds164/so-anon-bad.js", "soAnonBad", "{bad256}", "anonymous"),
+    ];
+
+    // Cross-origin CORS-mode classics (the request entry):
+    // (path, key, integrity, crossorigin, grant) where grant is
+    // "star", "exact" (exact origin + credentials) or "none".
+    private static readonly (string Path, string Key, string? Integrity, string? Cross, string Grant)[] CorsCases =
+    [
+        ("/ds164/xo-anon-match.js", "xoAnonMatch", "{good256}", "anonymous", "star"),
+        ("/ds164/xo-anon-bad.js", "xoAnonBad", "{bad256}", "anonymous", "star"),
+        ("/ds164/xo-anon-nogrant.js", "xoAnonNoGrant", "{good256}", "anonymous", "none"),
+        ("/ds164/xo-cred-match.js", "xoCredMatch", "{good256}", "use-credentials", "exact"),
+    ];
+
+    private static string ResolveIntegrity(string template, string key)
+    {
+        var body = SriBody(key);
+        return template
+            .Replace("{good256}", Sri(body, false))
+            .Replace("{bad256}", Sri("unrelated " + key, false))
+            .Replace("{good512}", Sri(body, true))
+            .Replace("{bad512}", Sri("unrelated " + key, true));
+    }
+
+    private static string SriPageHtml()
+    {
+        var sb = new StringBuilder();
+        sb.Append("<!DOCTYPE html><html><body><script>");
+        sb.Append("window.__exec = []; window.__sriEvt = {}; window.__pending = 0;");
+        sb.Append("function ins(src, integ, co, key){ window.__pending++; var s = document.createElement('script'); if (integ !== null) s.setAttribute('integrity', integ); if (co !== null) s.crossOrigin = co; s.src = src; s.addEventListener('load', function(){ window.__sriEvt[key] = 'load'; if (--window.__pending === 0) window.__sriDone = 1; }); s.addEventListener('error', function(){ window.__sriEvt[key] = 'error'; if (--window.__pending === 0) window.__sriDone = 1; }); document.body.appendChild(s); }");
+        void Add(string url, string key, string? integrity, string? cross)
+        {
+            var integ = integrity is null ? "null" : System.Text.Json.JsonSerializer.Serialize(ResolveIntegrity(integrity, key));
+            var co = cross is null ? "null" : System.Text.Json.JsonSerializer.Serialize(cross);
+            sb.Append($"ins('{url}', {integ}, {co}, '{key}');");
+        }
+        foreach (var (path, key, integrity, cross) in CheckedCases)
+            Add(path.StartsWith("/ds164/xo-") ? "https://cdn.other" + path : path, key, integrity, cross);
+        foreach (var (path, key, integrity, cross) in SoAnonCases)
+            Add(path, key, integrity, cross);
+        foreach (var (path, key, integrity, cross, _) in CorsCases)
+            Add("https://cdn.other" + path, key, integrity, cross);
+        sb.Append("setTimeout(function(){ window.__sriDone = 1; }, 8000);");
+        sb.Append("</script></body></html>");
+        return sb.ToString();
+    }
+
+    private const string MixedHtml = """
+        <!DOCTYPE html><html><body><script>
+        window.__counts = { winload: 0 };
+        window.addEventListener('load', function(){ window.__counts.winload++; });
+        window.__dEvals = 0; window.__d2Evals = 0; window.__dynEvt = {};
+        function insmod(src, key){ var s = document.createElement('script'); s.type = 'module'; s.src = src; s.addEventListener('load', function(){ window.__dynEvt[key] = 'load'; }); s.addEventListener('error', function(){ window.__dynEvt[key] = 'error'; }); document.body.appendChild(s); }
+        window.__insmod = insmod;
+        insmod('/ds164/dyn.js', 'd1');
+        insmod('/ds164/redir.js', 'd2');
+        </script>
+        <script type="module" src="/ds164/p1.js"></script>
+        <script type="module" src="/ds164/p2.js"></script>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var html = uri.AbsolutePath switch
+        {
+            "/ds164/sri" => SriPageHtml(),
+            "/ds164/mixed" => MixedHtml,
+            _ => null,
+        };
+        return Task.FromResult(html is null
+            ? new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""))
+            : new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html)));
+    }
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        foreach (var (path, key, _, _) in CheckedCases)
+            if (uri.AbsolutePath == path)
+                return Task.FromResult(new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(SriBody(key))));
+        return Task.FromResult(new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")));
+    }
+
+    public override async Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (LegacyRequests) LegacyRequests.Add(uri.AbsolutePath);
+        FetchedPage Page(string body) => new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(body));
+        switch (uri.AbsolutePath)
+        {
+            case "/ds164/so-anon-match.js": return Page(SriBody("soAnonMatch"));
+            case "/ds164/so-anon-bad.js": return Page(SriBody("soAnonBad"));
+            case "/ds164/xo-anon-match.js": return new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(SriBody("xoAnonMatch"))) { Headers = new[] { new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*") } };
+            case "/ds164/xo-anon-bad.js": return new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(SriBody("xoAnonBad"))) { Headers = new[] { new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*") } };
+            case "/ds164/xo-anon-nogrant.js": return Page(SriBody("xoAnonNoGrant"));
+            case "/ds164/xo-cred-match.js": return new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(SriBody("xoCredMatch"))) { Headers = new[] { new KeyValuePair<string, string>("Access-Control-Allow-Origin", "https://example.com"), new KeyValuePair<string, string>("Access-Control-Allow-Credentials", "true") } };
+            case "/ds164/dyn.js":
+                await Task.Delay(300, cancellationToken);
+                return Page("window.__dEvals = (window.__dEvals || 0) + 1; export const dynToken = 'dyn-ok';");
+            case "/ds164/redir.js":
+                await Task.Delay(300, cancellationToken);
+                return new FetchedPage(new Uri("https://example.com/ds164/final.js"), 200, "text/javascript", "utf-8",
+                    Encoding.UTF8.GetBytes("window.__d2Evals = (window.__d2Evals || 0) + 1; export const finToken = 'fin-ok';"));
+            case "/ds164/final.js":
+                return Page("window.__d2Evals = (window.__d2Evals || 0) + 1; export const finToken = 'fin-ok';");
+            case "/ds164/p1.js":
+                return Page("import './depslow.js'; window.__p1 = true; await new Promise(function(r){ setTimeout(r, 50); }); window.__p1Done = true; export const p1 = 1;");
+            case "/ds164/depslow.js":
+                await Task.Delay(900, cancellationToken);
+                return Page("export const slow = 1;");
+            case "/ds164/p2.js":
+                return Page("window.__p2 = true; export const p2 = 1;");
+            default: return new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""));
+        }
+    }
+
+    public override Task<FetchedPage> FetchForScriptRequestAsync(ScriptFetchRequest scriptRequest, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(scriptRequest.Uri);
+        lock (ScriptRequests) ScriptRequests.Add((scriptRequest.Uri.AbsolutePath, scriptRequest.Credentials.ToString()));
+        FetchedPage Res(string body, params KeyValuePair<string, string>[] headers) =>
+            new(scriptRequest.Uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(body)) { Headers = headers };
+        foreach (var (path, key, _, _, grant) in CorsCases)
+        {
+            if (scriptRequest.Uri.AbsolutePath != path) continue;
+            return Task.FromResult(grant switch
+            {
+                "star" => Res(SriBody(key), new KeyValuePair<string, string>("Access-Control-Allow-Origin", "*")),
+                "exact" => Res(SriBody(key),
+                    new KeyValuePair<string, string>("Access-Control-Allow-Origin", "https://example.com"),
+                    new KeyValuePair<string, string>("Access-Control-Allow-Credentials", "true")),
+                _ => Res(SriBody(key)),
+            });
+        }
+        foreach (var (path, key, _, _) in SoAnonCases)
+            if (scriptRequest.Uri.AbsolutePath == path)
+                return Task.FromResult(Res(SriBody(key)));
+        return Task.FromResult(new FetchedPage(scriptRequest.Uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")));
     }
 }
 
