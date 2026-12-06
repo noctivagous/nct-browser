@@ -13139,6 +13139,84 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("interface migration S1 checks passed");
 }
 else Console.WriteLine("165: skipped (no Lexbor/JSC)");
+// ---- 166. Crash regression (front-info capture crashes,
+// 2026-12-06): an immediate JSValue (null, undefined, a boolean, a
+// number) must never reach a JSObjectRef-expecting JavaScriptCore
+// entry point. JSObjectIsFunction / JSObjectCallAsFunction on an
+// immediate dereference an invalid address inside JavaScriptCore
+// and the process dies with 0xC0000005 -- no exception, no
+// diagnostic. The live shape: nasa.gov and nps.gov pages assign a
+// non-function to an XMLHttpRequest on* handler from inside an XHR
+// event callback during completion dispatch (SetXhrHandler <-
+// FireXhrEvent <- CompleteXhr), and en.cppreference.com died the
+// same way in the owner loop. DomBindings now asks IsFunctionValue
+// (JSValueIsObject first) at every function test, and listener
+// storage (generic, XHR, XHR upload) drops non-object listeners
+// instead of storing an immediate for dispatch to call. These
+// checks are the fixture form of the crash: on the pre-fix code
+// the Checks process itself access-violates at the first one.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher166 = new XhrFetcher();
+    var view166 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher166), fetcher166, pageCapabilities: networkGrant);
+    await view166.NavigateAsync(new Uri("https://xhr166.test/"));
+    string S166(string s) => view166.Evaluate(s) as string ?? "";
+    bool B166(string s) => S166(s) == "yes";
+    async Task<bool> Until166(string expr)
+    {
+        for (int i = 0; i < 100 && S166(expr) != "yes"; i++) { view166.PumpScriptTasks(); await Task.Delay(15); }
+        return S166(expr) == "yes";
+    }
+
+    Check(B166("(function(){ var x = new XMLHttpRequest(); x.onerror = null; x.onload = undefined; x.onreadystatechange = 42; x.onprogress = true; var ok = x.onerror === null && x.onload === null && x.onreadystatechange === null; x.onerror = function () {}; ok = ok && typeof x.onerror === 'function'; x.onerror = null; return ok && x.onerror === null ? 'yes' : 'no'; })()"),
+        "166: assigning null/undefined/number/boolean to XHR on* handlers clears instead of faulting; a real function still registers and clears");
+    Check(B166("(function(){ var x = new XMLHttpRequest(); x.upload.onerror = null; x.upload.onload = 42; x.upload.onprogress = undefined; return x.upload.onerror === null && x.upload.onload === null ? 'yes' : 'no'; })()"),
+        "166: assigning immediates to XHR upload on* handlers clears instead of faulting");
+    Check(B166("(function(){ var x = new XMLHttpRequest(); x.onerror = 'text'; x.onload = {}; return x.onerror === null && x.onload === null ? 'yes' : 'no'; })()"),
+        "166: assigning a string or a plain object to an XHR on* handler is not stored as a handler");
+
+    view166.Evaluate("window.__d166 = ''; var x = new XMLHttpRequest(); x.onload = function () { var y = new XMLHttpRequest(); y.onerror = null; y.onload = 42; window.__d166 = 'assigned'; }; x.open('GET', '/data'); x.send(); window.__x166 = x;");
+    Check(await Until166("window.__x166.readyState === 4 ? 'yes' : 'no'") && S166("window.__d166") == "assigned",
+        "166: the nasa/nps shape -- assigning immediates to XHR handlers from inside a load handler during completion dispatch -- completes");
+    view166.Evaluate("window.__e166 = ''; var e = new XMLHttpRequest(); e.onerror = function () { var y = new XMLHttpRequest(); y.onerror = undefined; window.__e166 = 'assigned'; }; e.open('GET', '/boom'); e.send(); window.__xe166 = e;");
+    Check(await Until166("window.__xe166.readyState === 4 ? 'yes' : 'no'") && S166("window.__e166") == "assigned",
+        "166: the same assignment inside an error handler (the failure completion path) completes");
+
+    view166.Evaluate("window.__l166 = ''; var z = new XMLHttpRequest(); z.addEventListener('load', null); z.addEventListener('load', 42); z.addEventListener('load', function () { window.__l166 = 'loaded'; }); z.open('GET', '/data'); z.send(); window.__z166 = z;");
+    Check(await Until166("window.__z166.readyState === 4 ? 'yes' : 'no'") && S166("window.__l166") == "loaded",
+        "166: XHR addEventListener with null/number listeners is ignored; the real listener still fires at completion");
+    Check(B166("(function(){ var el = document.createElement('div'); var hit = ''; el.addEventListener('click', null); el.addEventListener('click', 42); el.addEventListener('click', function () { hit = 'hit'; }); el.click(); return hit === 'hit' ? 'yes' : 'no'; })()"),
+        "166: element addEventListener with null/number listeners is ignored; click dispatch reaches the real listener");
+    Check(B166("(function(){ var a = setTimeout(null, 1); var b = setTimeout(42, 1); var c = setInterval(undefined, 1000); clearInterval(c); return a === 0 && b === 0 ? 'yes' : 'no'; })()"),
+        "166: setTimeout/setInterval with a non-function callback return 0 instead of faulting");
+    Check(B166("(function(){ try { new MutationObserver(null); } catch (e) {} try { new IntersectionObserver(42); } catch (e) {} try { new ResizeObserver(undefined); } catch (e) {} return 'yes'; })()"),
+        "166: observer constructors with a non-function callback do not fault");
+
+    // The weather.gov shape, in the same section: a float whose
+    // margin box is negative (width 60px, margin-left -636px, the
+    // .header-noaa rule) made FloatFormatting.Place throw
+    // ArgumentException "Invalid float." and killed the whole
+    // capture (exit 2, "layout compare incomplete"). The engine
+    // now clamps the margin box at the float call site; the border
+    // box keeps its real size and negative-margin position.
+    using var server166 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok166"));
+    server166.SetRoot("""
+        <html><head><title>166</title><style>.neg { float: left; width: 60px; height: 60px; margin-left: -636px; }</style></head>
+        <body><div id="wrap166"><div class="neg" id="neg166"></div></div></body></html>
+        """);
+    var fetcher166b = new PageFetcher();
+    using var view166b = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher166b), fetcher166b, networkGrant);
+    await view166b.NavigateAsync(new Uri($"http://127.0.0.1:{server166.Port}/"));
+    view166b.Relayout(1280, 800);
+    string S166b(string s2) => view166b.Evaluate(s2) as string ?? "";
+    Check(S166b("(function(){ var r = document.getElementById('neg166').getBoundingClientRect(); return r.width === 60 && r.height === 60 && r.left < -600 ? 'yes' : 'no:' + r.left + ',' + r.width + 'x' + r.height; })()") == "yes",
+        "166: a float with a negative margin box (weather.gov .header-noaa shape) lays out instead of throwing 'Invalid float.'");
+
+    Console.WriteLine("immediate-value JSObjectRef crash checks passed");
+    view166.Dispose();
+}
+else Console.WriteLine("166: skipped (no Lexbor/JSC)");
+
 
 
 

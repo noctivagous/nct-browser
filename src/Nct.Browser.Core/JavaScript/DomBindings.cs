@@ -703,7 +703,7 @@ internal sealed class DomBindings : IDisposable
         var old = list.FindIndex(e => e.IsHandlerProp);
         if (old >= 0) { JSValueUnprotect(context, list[old].Function); list.RemoveAt(old); }
         windowHandlerProps.Remove(type);
-        if (JSValueIsObject(ctx, value) && JSObjectIsFunction(ctx, value))
+        if (JSValueIsObject(ctx, value) && IsFunctionValue(ctx, value))
         {
             JSValueProtect(context, value);
             list.Add(new ListenerEntry(value, false, false, true));
@@ -1764,7 +1764,7 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr StartTimer(IntPtr ctx, IntPtr[] args, bool interval)
     {
-        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeNumber(ctx, 0);
+        if (args.Length == 0 || !IsFunctionValue(ctx, args[0])) return JSValueMakeNumber(ctx, 0);
         var function = args[0];
         var ms = TimerDelayMs(ctx, args);
         var extra = new IntPtr[Math.Max(0, args.Length - 2)];
@@ -2549,7 +2549,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
         var callback = count > 0 ? ReadArg(arguments, 0) : IntPtr.Zero;
-        if (callback == IntPtr.Zero || !JSObjectIsFunction(ctx, callback)) return JSValueMakeUndefined(ctx);
+        if (callback == IntPtr.Zero || !IsFunctionValue(ctx, callback)) return JSValueMakeUndefined(ctx);
         var state = new MutationObserverState(bindings, callback);
         var obj = JSObjectMake(ctx, bindings.mutationObserverClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
         JSValueProtect(ctx, callback);
@@ -3311,7 +3311,7 @@ internal sealed class DomBindings : IDisposable
         var state = SignalOf(obj);
         if (state is null) return false;
         if (state.OnAbort != IntPtr.Zero) JSValueUnprotect(ctx, state.OnAbort);
-        state.OnAbort = JSObjectIsFunction(ctx, value) ? value : IntPtr.Zero;
+        state.OnAbort = IsFunctionValue(ctx, value) ? value : IntPtr.Zero;
         if (state.OnAbort != IntPtr.Zero) JSValueProtect(ctx, state.OnAbort);
         return true;
     }
@@ -3322,7 +3322,7 @@ internal sealed class DomBindings : IDisposable
         var state = SignalOf(thisObject);
         if (state is null || count < 2) return JSValueMakeUndefined(ctx);
         var args = ReadArgs(arguments, (int)count);
-        if (ToManagedString(ctx, args[0]) != "abort" || !JSObjectIsFunction(ctx, args[1])) return JSValueMakeUndefined(ctx);
+        if (ToManagedString(ctx, args[0]) != "abort" || !IsFunctionValue(ctx, args[1])) return JSValueMakeUndefined(ctx);
         bool once = false;
         if (count > 2 && JSValueIsObject(ctx, args[2]))
         {
@@ -4093,7 +4093,7 @@ internal sealed class DomBindings : IDisposable
     {
         var array = bindings.MakeArray(SortedHeaders(state).Select(project).ToArray());
         var values = GetNamedProp(ctx, array, "values");
-        if (values == IntPtr.Zero || !JSObjectIsFunction(ctx, values)) return JSValueMakeUndefined(ctx);
+        if (values == IntPtr.Zero || !IsFunctionValue(ctx, values)) return JSValueMakeUndefined(ctx);
         return JSObjectCallAsFunction(ctx, values, array, 0, IntPtr.Zero, out _);
     }
 
@@ -10054,6 +10054,13 @@ internal sealed class DomBindings : IDisposable
 
     private void AddListener(string nodeId, string type, IntPtr function, bool capture = false, bool once = false)
     {
+        // A non-object listener (null, undefined, a boolean, a
+        // number) can never be called back; storing it would pass
+        // an immediate to JSObjectCallAsFunction at dispatch and
+        // fault inside JavaScriptCore (same family as
+        // IsFunctionValue above). WebIDL ignores a null listener;
+        // other primitives are dropped here rather than stored.
+        if (!JSValueIsObject(context, function)) return;
         if (!listeners.TryGetValue(nodeId, out var byType)) listeners[nodeId] = byType = new(StringComparer.Ordinal);
         if (!byType.TryGetValue(type, out var list)) byType[type] = list = [];
         if (list.Any(e => e.Function == function && e.Capture == capture)) return;
@@ -11948,7 +11955,7 @@ internal sealed class DomBindings : IDisposable
         var state = MqlOf(obj);
         if (state is null) return true;
         state.Listeners.RemoveAll(e => e.OnChange);
-        if (JSObjectIsFunction(ctx, value)) { JSValueProtect(ctx, value); state.Listeners.Add(("change", value, true)); }
+        if (IsFunctionValue(ctx, value)) { JSValueProtect(ctx, value); state.Listeners.Add(("change", value, true)); }
         return true;
     }
 
@@ -11960,7 +11967,7 @@ internal sealed class DomBindings : IDisposable
         {
             var type = ToManagedString(ctx, ReadArg(arguments, 0));
             var callback = ReadArg(arguments, 1);
-            if (JSObjectIsFunction(ctx, callback) && !state.Listeners.Any(e => e.Type == type && e.Callback == callback && !e.OnChange))
+            if (IsFunctionValue(ctx, callback) && !state.Listeners.Any(e => e.Type == type && e.Callback == callback && !e.OnChange))
             {
                 JSValueProtect(ctx, callback);
                 state.Listeners.Add((type, callback, false));
@@ -11978,7 +11985,7 @@ internal sealed class DomBindings : IDisposable
         if (state is not null && count >= 1)
         {
             var callback = ReadArg(arguments, 0);
-            if (JSObjectIsFunction(ctx, callback) && !state.Listeners.Any(e => e.Type == "change" && e.Callback == callback && !e.OnChange))
+            if (IsFunctionValue(ctx, callback) && !state.Listeners.Any(e => e.Type == "change" && e.Callback == callback && !e.OnChange))
             {
                 JSValueProtect(ctx, callback);
                 state.Listeners.Add(("change", callback, false));
@@ -12625,7 +12632,7 @@ internal sealed class DomBindings : IDisposable
         var name = ToManagedString(ctx, args[0]);
         var ctor = args[1];
         TraceCe($"define ENTRY name='{name}'");
-        if (ctor == IntPtr.Zero || !JSValueIsObject(ctx, ctor) || !JSObjectIsFunction(ctx, ctor))
+        if (ctor == IntPtr.Zero || !JSValueIsObject(ctx, ctor) || !IsFunctionValue(ctx, ctor))
         { exception = MakeNamedError("TypeError", "customElements.define requires a constructor function."); return JSValueMakeUndefined(ctx); }
         if (!IsValidCustomElementName(name))
         { TraceCe($"define REJECTED name='{name}' reason=invalid-name"); exception = MakeNamedError("SyntaxError", $"'{name}' is not a valid custom element name."); return JSValueMakeUndefined(ctx); }
@@ -12720,7 +12727,7 @@ internal sealed class DomBindings : IDisposable
             var proto = GetNamedProp(context, fn, "prototype");
             if (proto == IntPtr.Zero) return true;
             var toStringFn = GetNamedProp(context, proto, "toString");
-            if (toStringFn == IntPtr.Zero || !JSObjectIsFunction(context, toStringFn)) return true;
+            if (toStringFn == IntPtr.Zero || !IsFunctionValue(context, toStringFn)) return true;
             var result = JSObjectCallAsFunction(context, toStringFn, ctor, 0, IntPtr.Zero, out var ex);
             if (ex != IntPtr.Zero || result == IntPtr.Zero) return true;
             return ToManagedString(context, result).StartsWith("class ", StringComparison.Ordinal);
@@ -12991,7 +12998,7 @@ internal sealed class DomBindings : IDisposable
         if (disposed) return;
         if (!wrappers.TryGetValue(node.Id, out var wrapper)) return;
         var fn = GetNamedProp(context, wrapper, method);
-        if (fn == IntPtr.Zero || !JSValueIsObject(context, fn) || !JSObjectIsFunction(context, fn)) return;
+        if (fn == IntPtr.Zero || !JSValueIsObject(context, fn) || !IsFunctionValue(context, fn)) return;
         var buffer = IntPtr.Zero;
         try
         {
@@ -14506,7 +14513,7 @@ internal sealed class DomBindings : IDisposable
         var old = list.FindIndex(e => e.IsHandlerProp);
         if (old >= 0) { JSValueUnprotect(bindings.context, list[old].Function); list.RemoveAt(old); }
         bindings.scriptHandlerValues.Remove(target.Node.Id + "\n" + type);
-        if (JSValueIsObject(ctx, value) && JSObjectIsFunction(ctx, value))
+        if (JSValueIsObject(ctx, value) && IsFunctionValue(ctx, value))
         {
             JSValueProtect(bindings.context, value);
             list.Add(new ListenerEntry(value, false, false, true));
@@ -15976,7 +15983,7 @@ internal sealed class DomBindings : IDisposable
     {
         var array = MakeArray(items);
         var values = GetNamedProp(context, array, "values");
-        if (values == IntPtr.Zero || !JSObjectIsFunction(context, values)) return JSValueMakeUndefined(context);
+        if (values == IntPtr.Zero || !IsFunctionValue(context, values)) return JSValueMakeUndefined(context);
         return JSObjectCallAsFunction(context, values, array, 0, IntPtr.Zero, out _);
     }
 
@@ -16806,7 +16813,7 @@ internal sealed class DomBindings : IDisposable
         if (state is null || !name.StartsWith("on", StringComparison.Ordinal)) return true;
         var key = name[2..];
         if (state.Handlers.TryGetValue(key, out var old)) JSValueUnprotect(ctx, old);
-        if (JSObjectIsFunction(ctx, value)) { JSValueProtect(ctx, value); state.Handlers[key] = value; }
+        if (IsFunctionValue(ctx, value)) { JSValueProtect(ctx, value); state.Handlers[key] = value; }
         else state.Handlers.Remove(key);
         return true;
     }
@@ -16818,6 +16825,7 @@ internal sealed class DomBindings : IDisposable
         if (state is null || count < 2) return JSValueMakeUndefined(ctx);
         var type = ToManagedString(ctx, ReadArg(arguments, 0));
         var fn = ReadArg(arguments, 1);
+        if (!JSValueIsObject(ctx, fn)) return JSValueMakeUndefined(ctx);
         if (!state.Listeners.TryGetValue(type, out var list)) state.Listeners[type] = list = [];
         if (!list.Contains(fn)) { JSValueProtect(ctx, fn); list.Add(fn); }
         return JSValueMakeUndefined(ctx);
@@ -16991,7 +16999,7 @@ internal sealed class DomBindings : IDisposable
         if (state is null || !name.StartsWith("on", StringComparison.Ordinal)) return true;
         var key = name[2..];
         if (state.UploadHandlers.TryGetValue(key, out var old)) JSValueUnprotect(ctx, old);
-        if (JSObjectIsFunction(ctx, value)) { JSValueProtect(ctx, value); state.UploadHandlers[key] = value; }
+        if (IsFunctionValue(ctx, value)) { JSValueProtect(ctx, value); state.UploadHandlers[key] = value; }
         else state.UploadHandlers.Remove(key);
         return true;
     }
@@ -17003,6 +17011,7 @@ internal sealed class DomBindings : IDisposable
         if (state is null || count < 2) return JSValueMakeUndefined(ctx);
         var type = ToManagedString(ctx, ReadArg(arguments, 0));
         var fn = ReadArg(arguments, 1);
+        if (!JSValueIsObject(ctx, fn)) return JSValueMakeUndefined(ctx);
         if (!state.UploadListeners.TryGetValue(type, out var list)) state.UploadListeners[type] = list = [];
         if (!list.Contains(fn)) { JSValueProtect(ctx, fn); list.Add(fn); }
         return JSValueMakeUndefined(ctx);
@@ -17111,7 +17120,7 @@ internal sealed class DomBindings : IDisposable
             else if (JSValueIsObject(context, bodyValue))
             {
                 var toString = GetNamedProp(context, bodyValue, "toString");
-                if (toString != IntPtr.Zero && JSObjectIsFunction(context, toString))
+                if (toString != IntPtr.Zero && IsFunctionValue(context, toString))
                 {
                     var text = JSObjectCallAsFunction(context, toString, bodyValue, 0, IntPtr.Zero, out var ex);
                     if (ex == IntPtr.Zero && text != IntPtr.Zero) { body = System.Text.Encoding.UTF8.GetBytes(ToManagedString(context, text)); contentType = "application/x-www-form-urlencoded;charset=UTF-8"; }
@@ -17350,7 +17359,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr CaptureGeometryCtor(IntPtr holder, string name)
     {
         var ctor = GetNamedProp(context, holder, name);
-        if (ctor == IntPtr.Zero || !JSObjectIsFunction(context, ctor)) return IntPtr.Zero;
+        if (ctor == IntPtr.Zero || !IsFunctionValue(context, ctor)) return IntPtr.Zero;
         JSValueProtect(context, ctor);
         SetGlobal(name, ctor);
         return ctor;
@@ -18210,7 +18219,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr MakeIntersectionObserverObject(IntPtr ctx, IntPtr[] args, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (args.Length < 1 || !JSObjectIsFunction(ctx, args[0]))
+        if (args.Length < 1 || !IsFunctionValue(ctx, args[0]))
         {
             exception = MakeNamedError("TypeError", "IntersectionObserver requires a callback.");
             return JSValueMakeUndefined(ctx);
@@ -18274,7 +18283,7 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr MakeResizeObserverObject(IntPtr ctx, IntPtr[] args)
     {
-        if (args.Length < 1 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        if (args.Length < 1 || !IsFunctionValue(ctx, args[0])) return JSValueMakeUndefined(ctx);
         var state = new ResizeObserverState { Bindings = this, Callback = args[0], Self = IntPtr.Zero };
         JSValueProtect(ctx, state.Callback);
         var obj = JSObjectMake(ctx, resizeObserverClass, GCHandle.ToIntPtr(GCHandle.Alloc(new ResizeObserverHolder(state))));
@@ -18611,7 +18620,7 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr RequestAnimationFrame(IntPtr ctx, IntPtr[] args)
     {
-        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeNumber(ctx, 0);
+        if (args.Length == 0 || !IsFunctionValue(ctx, args[0])) return JSValueMakeNumber(ctx, 0);
         var function = args[0];
         JSValueProtect(context, function);
         var id = ++nextRafId;
@@ -18667,7 +18676,7 @@ internal sealed class DomBindings : IDisposable
     /// dropped, never called.</summary>
     private IntPtr PostHostTask(IntPtr ctx, IntPtr[] args)
     {
-        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        if (args.Length == 0 || !IsFunctionValue(ctx, args[0])) return JSValueMakeUndefined(ctx);
         var function = args[0];
         JSValueProtect(context, function);
         scheduler.Post(() =>
@@ -19355,6 +19364,21 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsStrictEqual(IntPtr ctx, IntPtr a, IntPtr b);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);
+    /// <summary>The only safe way to ask whether a page-supplied
+    /// JSValue is a function. JSObjectIsFunction takes a JSObjectRef:
+    /// passing an immediate value (null, undefined, a boolean or a
+    /// number -- none of which is a heap object) dereferences an
+    /// invalid address inside JavaScriptCore and takes the process
+    /// down with 0xC0000005 (the front-info capture crashes on
+    /// nasa.gov / nps.gov / en.cppreference.com, 2026-12-06: a page
+    /// assigning a non-function to an XMLHttpRequest on* handler
+    /// during XHR event dispatch). JSValueIsObject is the JSValue-level
+    /// test and is safe on every value; only heap objects reach the
+    /// object-level test. Every JSObjectIsFunction call site in this
+    /// class goes through here.</summary>
+    private static bool IsFunctionValue(IntPtr ctx, IntPtr value) =>
+        value != IntPtr.Zero && JSValueIsObject(ctx, value) && JSObjectIsFunction(ctx, value);
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern bool JSObjectIsFunction(IntPtr ctx, IntPtr obj);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSEvaluateScript(IntPtr ctx, IntPtr script, IntPtr thisObject, IntPtr sourceURL, int startingLineNumber, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNull(IntPtr ctx);
