@@ -8301,3 +8301,170 @@ The first S1 family, executed per the S0 worklist (Part 4) and the consultation'
 **Gates.** Checks 2573 / 2571 / 2573 across production defaults, the three-opt-out regime and NCT_FRAG_INDEX=0 (baselines 2551 / 2549 / 2551 + section 165's 22), ParityChecks exit 0 -- first-attempt clean in every regime; the known AbortSignal.timeout flake did not fire; the Checks output's JavaScriptCore.dll is the certified EB2ABB0F...DB52. Added lines carry no non-ASCII bytes in either file.
 
 **Capability map.** Updated in this same change per the map's maintenance rule: the CharacterData row note (the five methods are now registered own properties under the CharacterData brand; the remaining divergence is the ancestry inversion), the Text table row (exposure Surface only -> Partial; verification gains section 165), the Text row note (splitText homed, chains pass through Text.prototype, parent corrected; immediate identity and wholeText remain), exception 1 (the CharacterData/Text family is closed; the claim pattern remains for the un-migrated names) and exception 7 (the Text half resolved; Comment's half stands). Exception 4's "85 table-claimed names" is the audit's count and is left as the audit-dated figure (the table now carries 79 names); flagged here rather than edited, as it is not a CharacterData/Text row.
+
+## Front-info capture crashes -- diagnosis and fix (2026-12-06)
+
+Dedicated entry for the three 0xC0000005 access violations in the
+2026-12-06 front-info fresh capture run (published snapshot
+bfd8e84 / engine c5d8f62), the WHATWG timeout from the same run,
+and the weather.gov "Invalid float" compare failure.
+
+### Reproduction (rig, WER LocalDumps full dumps enabled for Nct.Browser.App.exe)
+
+- en.cppreference.com: did NOT reproduce standalone on the current
+  tree (2db4e50) -- 3/3 clean captures, ~2 s each. (In the capture
+  run it died at ~4.8 s with the LoopCore stack; see mechanism --
+  the trigger is page-timing dependent.)
+- nasa.gov: reproduced on the CURRENT build (2db4e50), 4/4 runs
+  (the first three via the capture-flag path at ~17-23 s, exit
+  masked by the harness; the fourth direct, exit -1073741819).
+- nps.gov: reproduced on the current build, 1/1, exit
+  -1073741819, same faulting stack (via RunTasks from
+  WaitForDynamicScriptObligationsAsync, which is why the capture
+  run's tail looked like a thread-pool stack).
+- JSC in all builds: SHA-256
+  EB2ABB0F3634540AEF2BF766D700EC49C04B2649E0ABAD0C93F40CFF1767DB52
+  (the certified build).
+
+### Dump analysis (dotnet-dump on the WER full dump)
+
+Faulting thread (OSID 0x65f4, thread-pool worker): IL_STUB_PInvoke
+into JavaScriptCore at DomBindings.JSObjectIsFunction, called from
+DomBindings.SetXhrHandler (DomBindings.cs:16809), entered through
+the WrapStaticSet reverse-P/Invoke from JSObjectCallAsFunction,
+from DomBindings.FireXhrEvent (line 17094), from CompleteXhr
+(line 17205, the "load" dispatch), from the XhrSend completion
+callback via BrowserPageView.QueueFetchCompletion,
+JsTaskScheduler.RunDue, JavaScriptCoreEngine.RunTasks. The nasa
+error-path variant runs FinishXhrWithErrorEvent -> FireXhrEvent
+("error") the same way, on JsExecutionOwner.LoopCore. The runtime
+records it as ExecutionEngineException (HResult 80131506) -- the
+.NET fatal-error print of a native AV.
+
+### Mechanism (proven, not hypothesised)
+
+JSObjectIsFunction takes a JSObjectRef -- a heap object. SetXhrHandler
+passed the assigned JSValue straight to it with no JSValueIsObject
+test. When a page assigns an IMMEDIATE value (null, undefined, a
+boolean, a number) to an XMLHttpRequest on* handler property, the
+"pointer" is an encoded immediate, and JavaScriptCore dereferences
+an invalid address: 0xC0000005. Assigning `xhr.onerror = null` --
+the ordinary way to clear a handler -- is itself a trigger.
+
+Minimal repro (local page, pre-fix build, deterministic):
+`var y = new XMLHttpRequest(); y.onerror = null;` (also
+undefined / 42 / true) access-violates at
+JSObjectIsFunction <- SetXhrHandler <- WrapStaticSet <-
+JSEvaluateScript. String, plain object, array, symbol and function
+values do NOT crash (they are heap values; IsFunction simply
+answers false). On live pages the assignment happens inside an
+XHR completion callback (a library clearing/replacing handlers as
+requests settle), which is why the stacks sit inside FireXhrEvent
+dispatch on the owner loop or on a RunTasks continuation.
+
+The same latent fault sat at every unguarded JSObjectIsFunction
+call site receiving page values (setTimeout/setInterval, rAF,
+scheduler.postTask, Mutation/Intersection/ResizeObserver
+constructors, AbortSignal abort listeners, MQL onchange /
+addListener, XHR + XHR-upload handler setters -- 22 call sites in
+DomBindings.cs), and in listener STORAGE: addEventListener (generic,
+XHR, XHR-upload) stored immediates unexamined and dispatch later
+passed them to JSObjectCallAsFunction -- separately reproduced:
+element addEventListener('click', null) + click() AVs in
+DeliverTo; XHR addEventListener('load', null) + completion AVs in
+FireXhrEvent on LoopCore. NOT a realm/lifetime defect: no disposed
+context or wrapper is involved; the lifetime programme's
+invariants are untouched by this one.
+
+### Fix (DomBindings.cs, owning layer)
+
+- New IsFunctionValue(ctx, value): value != Zero &&
+  JSValueIsObject && JSObjectIsFunction. ALL 22 JSObjectIsFunction
+  call sites in DomBindings.cs now go through it (the P/Invoke
+  itself is only called from the helper).
+- Listener storage drops non-object listeners instead of storing
+  them for dispatch: DomBindings.AddListener (generic/window),
+  CallXhrAddEventListener, CallXhrUploadAddEventListener.
+- Checks section 166 (new) is the fixture form: immediate
+  assignments to XHR and XHR-upload on* handlers; the nasa/nps
+  shape (assigning immediates from inside load and error handlers
+  during completion dispatch); XHR and element addEventListener
+  with null/number listeners; setTimeout/setInterval and observer
+  constructors with non-function callbacks. On pre-fix code the
+  Checks process itself access-violates at the first check.
+- Post-fix live verification (fresh yt1 App build): all local
+  crash fixtures exit 0; nps.gov and en.cppreference.com capture
+  cleanly (exit 0, screenshot written). nasa.gov no longer
+  crashes -- it now runs to the screenshot stage and fails there
+  with "Could not encode Webp image." (exit 1), a separate
+  pre-existing defect the AV used to mask; cause not established
+  in this tranche (candidate, unverified: full-page height beyond
+  the WebP 16383px limit).
+
+### WHATWG timeout -- NOT explained by this mechanism; own open item
+
+html.spec.whatwg.org still does not finish on the fixed build
+(>200 s, vs the capture run's 150 s timeout; Chrome 8.6 s). A 35 s
+instrumented run (NCT_SPIN_TRACE / NCT_WHEEL_TRACE) shows: fetch
+0.9 s, parse of the 16,074,859-byte single-file spec by 3.4 s,
+styles by 4.0 s, published 4.2 s, images/fonts by 5.1 s, then
+"stage scripts-start" and ONE wheeltrace line
+(relayoutcore enter gen=1 width=1024) -- and no further log lines
+for the remaining ~30 s. The wedge is inside the scripts stage
+(script execution / a relayout it drives), not in the XHR
+immediate-value path. Recorded as its own open item; the spin
+trace produced no spin lines in the window, so even the
+owner-loop-spin family is unproven for this one.
+
+### weather.gov "Invalid float" -- separate defect, fixed
+
+Not a NaN/Infinity and not in compare output: the value is a
+FINITE NEGATIVE width. Stack (instrumented build):
+ArgumentException "Invalid float." at
+Nct.Layout.Browser.FloatFormatting.Place
+(FloatFormatting.cs:98 -- the engine's own finite/non-negative
+guard), from DocumentLayout.LayoutBlockChildren
+(DocumentLayout.cs:1865), during a relayout inside the post-
+publication script run; the exception surfaces as the capture's
+exit 2 "layout compare incomplete: Invalid float." (and as exit 1
+on a screenshot-only run -- it precedes all capture output).
+Instrumented values: Place(id=box12, side=Left, w=-576, h=60,
+top=0). The element is weather.gov's .header-noaa (weatherstyle.css:
+float:left; width:60px; height:60px; margin-left:-636px): its
+margin box is 60 + (-636) = -576 wide -- legal CSS that other
+engines place. Fix at the owning layer: DocumentLayout's float
+branch clamps the margin-box size to >= 0 before Place (engine
+csharp/Nct.Layout/Browser/DocumentLayout.cs); placement
+translation still applies the real margins, so the border box
+lands where the negative margin puts it. Fixture: the
+.header-noaa shape in Checks section 166 (float, width 60,
+margin-left -636: lays out 60x60 at a < -600 left offset instead
+of throwing). Cross-reference: tasks-lists/layout-compare.md is
+NOT implicated -- the compare machinery never ran; the failure was
+upstream in layout during page load.
+
+### Gates
+
+Checks (build and run as separate steps, explicit yt1 paths,
+counted byte-exact from the raw output files): production
+defaults 2583 ok / 0 FAIL, three-opt-out regime
+(NCT_OWNER_PUMP=0, NCT_SNAPSHOT_PAINT=0, NCT_OWNER_INPUT=0)
+2581 ok / 0 FAIL, NCT_FRAG_INDEX=0 2583 ok / 0 FAIL -- each
+exactly the baseline (2573 / 2571 / 2573) plus section 166's 10
+new checks, all 10 passing in every regime. ParityChecks exit 0
+(the engine margin-box clamp does not disturb parity). The known
+AbortSignal.timeout wall-clock flake did not fire. JSC in the
+Checks and App build outputs is the certified
+EB2ABB0F...DB52. Changed files, all uncommitted in nct-yt1 for
+the parent to land: src/Nct.Browser.Core/JavaScript/
+DomBindings.cs (the IsFunctionValue fix + listener-storage
+guards), src/Nct.Browser.Checks/Program.cs (section 166),
+external/nct-layout-engine csharp/Nct.Layout/Browser/
+DocumentLayout.cs (the margin-box clamp -- an ENGINE change,
+flagged as such for the landing), and this entry. WER
+LocalDumps for Nct.Browser.App.exe (full dumps to
+C:\dev\crash-dumps) was enabled on the rig for this diagnosis
+and left in place; the dumps themselves were deleted after
+analysis. dotnet-dump was installed on the rig as a user tool
+for the analysis.
+
