@@ -4844,12 +4844,15 @@ internal sealed class DomBindings : IDisposable
         // data / length accessors; every other node takes the
         // shared element class. SVG-subtree scripts keep the
         // shared class: they are SVGScriptElement territory, not
-        // HTML scripts.
+        // HTML scripts. The population tests are the S0
+        // classification's (Classify, below); the class-
+        // availability conditions stay here -- they are
+        // installation state, not classification.
+        var classification = Classify(node);
         var wrapperClass = elementClass;
-        if (node.Kind == BrowserNodeKind.Element && scriptElementClass != IntPtr.Zero
-            && string.Equals(node.Name, "script", StringComparison.OrdinalIgnoreCase) && !InSvgSubtree(node))
+        if (classification.IsScriptElement && scriptElementClass != IntPtr.Zero)
             wrapperClass = scriptElementClass;
-        else if (node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment && characterDataClass != IntPtr.Zero)
+        else if (classification.IsCharacterData && characterDataClass != IntPtr.Zero)
             wrapperClass = characterDataClass;
         var wrapper = MakeWrapper(wrapperClass, node);
         MaybeUpgradeOnWrap(node);
@@ -10310,6 +10313,94 @@ internal sealed class DomBindings : IDisposable
     // (EventTarget's name switch, this general registry) are one
     // discipline; new groups register here.
 
+    // ---- S0: the authoritative node-interface classification --------
+    // Interface-exposure coherence, step S0 (see the ledger): ONE
+    // bindings-level classification of a wrapped node, consulted by
+    // every consumer that answers "what interface kind is this
+    // node" -- wrapper selection (WrapElement), interface
+    // membership (InterfaceHasInstance) and receiver validation
+    // (BrandTarget). Before S0 each of the three re-derived the
+    // answer from the raw records (the facade node kind, the SVG
+    // ancestor walk, the bindings fragment record, the facade
+    // shadow and template records), and the derivations did not
+    // all agree. The disagreements are properties of how the
+    // consumers compose the fields below, and they are recorded
+    // in the ledger as S3/S4 inputs (the Fragment brand's
+    // population is wider than DocumentFragment membership on
+    // shadow roots; the strict Element population excludes what
+    // Element membership accepts; a template content's
+    // fragment-ness by the bindings record depends on whether its
+    // id reached fragmentIds, while membership also consults the
+    // facade template record). S0 changes WHERE the answers come
+    // from, not the answers: each consumer composes exactly its
+    // previous predicate from these fields, so the disagreements
+    // stay visible in one place until their step resolves them.
+    // A consumer must not re-derive a population from the raw
+    // records; new populations are added here.
+
+    /// <summary>The classification of one facade node, computed by
+    /// <see cref="Classify"/> from the node's own records: its
+    /// facade kind, name and namespace, the SVG-subtree walk, the
+    /// bindings fragment record (fragmentIds), the facade's
+    /// shadow-root and template-content records (HostOf /
+    /// TemplateHostOf), and the facade's template-element
+    /// predicate. The facade has exactly four node kinds
+    /// (Document, Element, Text, Comment); fragments, shadow
+    /// roots and template contents are Element-kind nodes told
+    /// apart by those side records, which is why the record
+    /// carries the side records as separate fields instead of
+    /// folding them into one kind: the consumers' populations
+    /// differ exactly in which records they consult
+    /// (DocumentFragment membership is IsFragment or
+    /// IsTemplateContent; the Fragment brand is IsFragment or
+    /// IsShadowRoot; the strict Element population is IsElement
+    /// with neither a fragment nor a shadow record).</summary>
+    private readonly record struct NodeInterfaceClassification(
+        BrowserNodeKind Kind,
+        string? Name,
+        string? Namespace,
+        bool InSvgSubtree,
+        bool IsFragment,
+        bool IsTemplateContent,
+        bool IsShadowRoot,
+        bool IsTemplateElement)
+    {
+        public bool IsElement => Kind == BrowserNodeKind.Element;
+        public bool IsDocument => Kind == BrowserNodeKind.Document;
+        public bool IsCharacterData => Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment;
+        public bool IsText => Kind == BrowserNodeKind.Text;
+        public bool IsComment => Kind == BrowserNodeKind.Comment;
+
+        /// <summary>The HTML script element population: an
+        /// Element-kind script outside any SVG subtree -- the
+        /// population WrapElement gives the dedicated class and
+        /// the ScriptElement brand serves. SVG-subtree scripts are
+        /// SVGScriptElement territory, not HTML scripts.</summary>
+        public bool IsScriptElement => IsElement && !InSvgSubtree
+            && string.Equals(Name, "script", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>The HTMLElement membership population: an
+        /// Element-kind node outside any SVG subtree (fragments,
+        /// template contents and shadow roots included -- they are
+        /// Element-kind; S4 owns their reclassification).</summary>
+        public bool IsHtmlElement => IsElement && !InSvgSubtree;
+    }
+
+    /// <summary>Computes the classification of a node from its
+    /// records. Consulted by WrapElement, InterfaceHasInstance and
+    /// BrandTarget (the last through the receiver's bindings).
+    /// Side-effect free; the answer depends on the node only,
+    /// never on wrapper or prototype state.</summary>
+    private NodeInterfaceClassification Classify(BrowserDocument.Node node) => new(
+        node.Kind,
+        node.Name,
+        node.Namespace,
+        InSvgSubtree(node),
+        fragmentIds.Contains(node.Id),
+        document.TemplateHostOf(node) is not null,
+        document.HostOf(node) is not null,
+        BrowserDocument.IsTemplateElement(node));
+
     /// <summary>Receiver brands for migrated members. The brand is
     /// the wrapper's private data (a genuine bindings Target),
     /// independent of the receiver's prototype chain, so a forged
@@ -10331,6 +10422,10 @@ internal sealed class DomBindings : IDisposable
                 BrowserDebugLog.Log("qstrace", $"brand={brand} REJECT identity: SafeTargetOf=null (receiver carries no Target private data)");
             return null;
         }
+        // Every population below is composed from the S0
+        // classification (Classify) -- the same fields
+        // InterfaceHasInstance and WrapElement consult.
+        var classification = target.Bindings.Classify(target.Node);
         var accepted = brand switch
         {
             ReceiverBrand.Node => target,
@@ -10345,24 +10440,22 @@ internal sealed class DomBindings : IDisposable
             // comment nodes and the A3.3 state served it (the
             // strict brand rejected it and ytd-app's upgrade
             // failed on the rejection; see the ledger).
-            ReceiverBrand.ElementStrict => target.Node.Kind == BrowserNodeKind.Element
-                && !target.Bindings.fragmentIds.Contains(target.Node.Id)
-                && target.Bindings.document.HostOf(target.Node) is null ? target : null,
-            ReceiverBrand.Document => target.Node.Kind == BrowserNodeKind.Document ? target : null,
-            // The HTMLScriptElement brand (DS1): an Element-kind
-            // script node outside any SVG subtree -- the same
+            ReceiverBrand.ElementStrict => classification.IsElement
+                && !classification.IsFragment
+                && !classification.IsShadowRoot ? target : null,
+            ReceiverBrand.Document => classification.IsDocument ? target : null,
+            // The HTMLScriptElement brand (DS1): the
+            // classification's script population -- the same
             // population WrapElement gives the dedicated class.
-            ReceiverBrand.ScriptElement => target.Node.Kind == BrowserNodeKind.Element
-                && string.Equals(target.Node.Name, "script", StringComparison.OrdinalIgnoreCase)
-                && !InSvgSubtree(target.Node) ? target : null,
+            ReceiverBrand.ScriptElement => classification.IsScriptElement ? target : null,
             // The CharacterData brand: text and comment targets --
             // the population WrapElement gives the dedicated class.
-            ReceiverBrand.CharacterData => IsCharacterData(target.Node) ? target : null,
-            ReceiverBrand.Fragment => target.Bindings.fragmentIds.Contains(target.Node.Id) || target.Bindings.document.HostOf(target.Node) is not null ? target : null,
+            ReceiverBrand.CharacterData => classification.IsCharacterData ? target : null,
+            ReceiverBrand.Fragment => classification.IsFragment || classification.IsShadowRoot ? target : null,
             _ => null,
         };
         if (accepted is null && QsTraceEnabled)
-            BrowserDebugLog.Log("qstrace", $"brand={brand} REJECT classification: b#{target.Bindings.InstanceId} kind={target.Node.Kind} name={target.Node.Name ?? "<null>"} id={target.Node.Id} inFragmentIds={target.Bindings.fragmentIds.Contains(target.Node.Id)} hostOf={(target.Bindings.document.HostOf(target.Node) is not null)} templateHostOf={(target.Bindings.document.TemplateHostOf(target.Node) is not null)}");
+            BrowserDebugLog.Log("qstrace", $"brand={brand} REJECT classification: b#{target.Bindings.InstanceId} kind={target.Node.Kind} name={target.Node.Name ?? "<null>"} id={target.Node.Id} inFragmentIds={classification.IsFragment} hostOf={classification.IsShadowRoot} templateHostOf={classification.IsTemplateContent}");
         return accepted;
     }
 
@@ -11196,8 +11289,12 @@ internal sealed class DomBindings : IDisposable
     /// HTML standard's create-an-element rule.</summary>
     private bool IsHtmlUnknownElement(BrowserDocument.Node node)
     {
-        if (node.Kind != BrowserNodeKind.Element || node.Name is null || InSvgSubtree(node)) return false;
-        if (node.Namespace is not (null or "http://www.w3.org/1999/xhtml")) return false;
+        // The kind / name / namespace / SVG inputs are the S0
+        // classification's; what remains below is tag knowledge,
+        // not classification.
+        var classification = Classify(node);
+        if (!classification.IsElement || classification.Name is null || classification.InSvgSubtree) return false;
+        if (classification.Namespace is not (null or "http://www.w3.org/1999/xhtml")) return false;
         if (KnownHtmlTags.Contains(node.Name)) return false;
         if (IsValidCustomElementName(node.Name)) return false;
         if (customizedElements.ContainsKey(node.Id)) return false;
@@ -14515,23 +14612,27 @@ internal sealed class DomBindings : IDisposable
         if (target is not null)
         {
             var node = target.Node;
+            // Every membership population below is composed from
+            // the S0 classification (Classify) -- the same fields
+            // WrapElement and BrandTarget consult.
+            var classification = target.Bindings.Classify(node);
             if (name == "HTMLUnknownElement")
                 return JSValueMakeBoolean(ctx, target.Bindings.IsHtmlUnknownElement(node));
             if (TagInterfaces.TryGetValue(name, out var tagSet))
-                return JSValueMakeBoolean(ctx, node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node)
-                    && node.Name is not null && tagSet.Contains(node.Name));
+                return JSValueMakeBoolean(ctx, classification.IsElement && !classification.InSvgSubtree
+                    && classification.Name is not null && tagSet.Contains(classification.Name));
             return JSValueMakeBoolean(ctx, name switch
             {
                 "EventTarget" or "Node" => true,
-                "Document" => node.Kind == BrowserNodeKind.Document,
-                "Element" => node.Kind == BrowserNodeKind.Element,
-                "HTMLElement" => node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node),
-                "ShadowRoot" => node.Kind == BrowserNodeKind.Element && target.Bindings.document.HostOf(node) is not null,
-                "HTMLTemplateElement" => BrowserDocument.IsTemplateElement(node),
-                "DocumentFragment" => target.Bindings.fragmentIds.Contains(node.Id) || target.Bindings.document.TemplateHostOf(node) is not null,
-                "CharacterData" => node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment,
-                "Text" => node.Kind == BrowserNodeKind.Text,
-                "Comment" => node.Kind == BrowserNodeKind.Comment,
+                "Document" => classification.IsDocument,
+                "Element" => classification.IsElement,
+                "HTMLElement" => classification.IsHtmlElement,
+                "ShadowRoot" => classification.IsElement && classification.IsShadowRoot,
+                "HTMLTemplateElement" => classification.IsTemplateElement,
+                "DocumentFragment" => classification.IsFragment || classification.IsTemplateContent,
+                "CharacterData" => classification.IsCharacterData,
+                "Text" => classification.IsText,
+                "Comment" => classification.IsComment,
                 _ => false,
             });
         }
