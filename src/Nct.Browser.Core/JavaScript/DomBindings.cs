@@ -6925,7 +6925,18 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return MakeString(ctx, "");
-        if (target.Bindings.document.HostOf(target.Node) is not null) return MakeString(ctx, "#shadow-root");
+        // S4: the fragment-shaped names answer from the
+        // classification (the seam), not from DisplayName's
+        // case mapping, which uppercases the facade's
+        // "#document-fragment" store name into
+        // "#DOCUMENT-FRAGMENT" -- a derivation that disagreed
+        // with the classification's own kinds (Chrome:
+        // "#document-fragment"). The shadow-root case is the
+        // classification's IsShadowRoot, the same facade record
+        // the HostOf test read before.
+        var classification = target.Bindings.Classify(target.Node);
+        if (classification.IsShadowRoot) return MakeString(ctx, "#shadow-root");
+        if (classification.IsFragment || classification.IsTemplateContent) return MakeString(ctx, "#document-fragment");
         return MakeString(ctx, DisplayName(target.Node));
     }
 
@@ -7241,8 +7252,19 @@ internal sealed class DomBindings : IDisposable
     /// <summary>Inserts a node into a parent at an optional index,
     /// splicing a document fragment's children in its place (the
     /// fragment is left empty), as the DOM insertion algorithm
-    /// requires. Fragments are facade elements named
-    /// #document-fragment whose ids the bindings track.</summary>
+    /// requires. Whether a child splices is a classification
+    /// question, answered by the S0 seam (Classify): the fragment
+    /// population is the tracked fragment records plus template
+    /// contents (the facade record) -- the same population
+    /// GetNodeType and the Fragment brand compose. S4 rewired
+    /// this funnel (and CallPrepend's arithmetic below) off the
+    /// raw fragmentIds test it carried before: the answers were
+    /// already the same, but only because every script door to
+    /// a template content registers its id in fragmentIds
+    /// first -- a producer-maintained invariant the census
+    /// recorded; the classification makes it unnecessary. A
+    /// shadow root is NOT spliced: it falls through to the
+    /// facade Insert, which rejects it, as before.</summary>
     private static void InsertChild(BrowserDocument document, BrowserDocument.Node parent, BrowserDocument.Node child, int? index, DomBindings bindings)
     {
         // Inserting into a template element inserts into its
@@ -7250,7 +7272,8 @@ internal sealed class DomBindings : IDisposable
         // the contents are not the element's children.
         if (document.TemplateContentOf(parent) is { } content) parent = content;
         var parentKey = bindings.DocumentKeyOf(parent);
-        if (bindings.fragmentIds.Contains(child.Id))
+        var childClassification = bindings.Classify(child);
+        if (childClassification.IsFragment || childClassification.IsTemplateContent)
         {
             int at = index ?? parent.Children.Count;
             foreach (var grand in child.Children.ToArray())
@@ -7415,6 +7438,13 @@ internal sealed class DomBindings : IDisposable
     {
         var clone = node.Kind switch
         {
+            // S4: a shadow root clones as a document fragment
+            // (Chrome's shape): the clone has no host, so it
+            // takes the fragment store name, and the clone /
+            // import consumers register its fragment
+            // classification from the source's classification
+            // (below).
+            BrowserNodeKind.Element when document.HostOf(node) is not null => document.CreateElement("#document-fragment"),
             BrowserNodeKind.Element => document.CreateElement(node.Name!, node.Namespace),
             BrowserNodeKind.Text => document.CreateText(node.Text),
             BrowserNodeKind.Comment => document.CreateComment(node.Text),
@@ -7445,7 +7475,14 @@ internal sealed class DomBindings : IDisposable
         {
             clone = CloneNodeTree(target.Bindings.document, target.Node, deep);
             target.Bindings.CarryScriptStateToClone(target.Node, clone);
-            if (target.Bindings.fragmentIds.Contains(target.Node.Id)) target.Bindings.fragmentIds.Add(clone.Id);
+            // S4: the clone's fragment classification carries
+            // from the source's classification (the seam), not
+            // the raw fragment record alone: fragment records,
+            // template contents and shadow roots all clone as
+            // fragments.
+            var sourceClassification = target.Bindings.Classify(target.Node);
+            if (sourceClassification.IsFragment || sourceClassification.IsTemplateContent || sourceClassification.IsShadowRoot)
+                target.Bindings.fragmentIds.Add(clone.Id);
         });
         return clone is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(clone);
     }
@@ -7773,7 +7810,11 @@ internal sealed class DomBindings : IDisposable
         {
             clone = CloneNodeTree(document, source.Node, deep);
             CarryScriptStateToClone(source.Node, clone);
-            if (fragmentIds.Contains(source.Node.Id) || document.TemplateHostOf(source.Node) is not null)
+            // S4: as in CallCloneNode, the clone's fragment
+            // classification carries from the source's
+            // classification, not the raw records.
+            var sourceClassification = Classify(source.Node);
+            if (sourceClassification.IsFragment || sourceClassification.IsTemplateContent || sourceClassification.IsShadowRoot)
                 fragmentIds.Add(clone.Id);
             SetSubtreeDocumentKey(clone, adopterKey);
         });
@@ -8173,7 +8214,8 @@ internal sealed class DomBindings : IDisposable
             {
                 var arg = ReadArg(arguments, i);
                 var child = TargetOf(arg)?.Node ?? document.CreateText(ToManagedString(ctx, arg));
-                int inserted = target.Bindings.fragmentIds.Contains(child.Id) ? child.Children.Count : 1;
+                var childClassification = target.Bindings.Classify(child);
+                int inserted = childClassification.IsFragment || childClassification.IsTemplateContent ? child.Children.Count : 1;
                 InsertChild(document, target.Node, child, at, target.Bindings);
                 at += inserted;
             }

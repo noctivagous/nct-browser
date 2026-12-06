@@ -13549,6 +13549,131 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("168: skipped (no Lexbor/JSC)");
 
+// ---- 169. Interface migration S4: facade classification
+// across consumers (tasks-lists/youtube-capability-
+// programme.md, interface-exposure coherence thread; the
+// advisor consultation's S4: the bindings-level distinction
+// first, managed-model changes only where the representation
+// prevents coherence). The consumer census (recorded in the
+// ledger's S4 entry) enumerated every consumer of node-kind /
+// classification truth across the bindings and the engine.
+// Three product consumers still answered classification
+// questions from raw records or private derivations, and all
+// three now compose the classification: (a) the insertion
+// funnel (InsertChild, and CallPrepend's splice-count
+// arithmetic) tested the bindings fragmentIds set alone,
+// while the classification's fragment population is the
+// tracked fragments plus template contents (the facade
+// record) -- the population GetNodeType and the Fragment
+// brand compose since S3; the producer-maintained invariant
+// (every script door to a template content registers its id
+// in fragmentIds first) made the answers agree, and is no
+// longer load-bearing; a shadow root is not spliced -- it
+// falls through to the facade Insert, which rejects it, as
+// before. (b) The clone and import consumers carried a
+// clone's fragment classification over only when the source
+// id sat in fragmentIds (clone) or in fragmentIds / the
+// facade template record (import), and CloneNodeTree copied
+// a shadow root's store name onto its clone: a shadow root's
+// clone read as an element named #shadow-root where Chrome
+// produces a DocumentFragment; the carry-over now reads the
+// source's classification and the clone takes the fragment
+// store name. (c) GetNodeName derived a fragment's name from
+// DisplayName's case mapping, which uppercases the facade's
+// "#document-fragment" store name; the fragment-shaped names
+// now answer from the classification. (2) Template contents in the ENGINE, verified not
+// assumed: no boxes (zero rect), unreachable from document
+// queries, no script execution at parse or on stamping, no
+// custom-element upgrade while inert, upgrade on entry when
+// stamped. (3) X5 detached documents: the census evidence
+// records the boundary -- the facade has exactly one
+// Document node and no API mints another, and the
+// registered Document implementations are main-document-
+// bound (getElementById searches the page document,
+// activeElement reads page focus, elementFromPoint reads
+// the page layout), so no bindings-level distinction gives
+// the registered operations a node to act on; the island
+// face is pinned as it stands (membership true, the island's
+// own surface serving its own tree, the registered Document
+// and Node surfaces absent on the island and rejecting it
+// when borrowed), as the recorded S4 outcome for X5.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server169 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok169"));
+    server169.SetRoot("""
+        <html><head><title>169</title></head><body>
+        <div id="host169"></div>
+        <span id="plain169">x</span>
+        <template id="tpl169"><span id="inside169">in</span><script>window.__tplScript169 = (window.__tplScript169 || 0) + 1;</script><x-s4169 id="ce169"></x-s4169></template>
+        <div id="shhost169"></div>
+        <script>
+        window.__ceCtor169 = 0;
+        customElements.define('x-s4169', class extends HTMLElement { constructor() { super(); window.__ceCtor169++; } });
+        </script>
+        </body></html>
+        """);
+    var fetcher169 = new PageFetcher();
+    using var view169 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher169), fetcher169, networkGrant);
+    await view169.NavigateAsync(new Uri($"http://127.0.0.1:{server169.Port}/"));
+    await view169.RunScriptsAsync();
+    string S169(string s) => view169.Evaluate(s) as string ?? "";
+    bool B169(string s) => S169(s) == "yes";
+    // The Polymer conditional traversal, unchanged (the
+    // section-163 expressions on this section's page).
+    Check(B169("(function(){ var found = []; (function walk(n){ for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.hasAttributes && c.hasAttributes()) found.push(c.nodeName); if (c.getAttribute && c.getAttribute('id')) found.push('id:' + c.getAttribute('id')); walk(c); } })(document.body); return found.indexOf('id:inside169') < 0 && found.indexOf('id:plain169') >= 0 ? 'yes' : 'no'; })()"),
+        "169: the Polymer conditional traversal completes unchanged; the walk does not reach template content");
+    // Template inertness in the engine: reach, geometry,
+    // script execution and upgrade, verified on the live
+    // page state (the census's engine rows).
+    Check(B169("(function(){ return document.querySelector('#inside169') === null && document.getElementById('inside169') === null && document.querySelector('#ce169') === null ? 'yes' : 'no'; })()"),
+        "169: document queries do not reach template content (the engine's descendant walks never enter a contents fragment)");
+    Check(B169("(function(){ var s = document.getElementById('tpl169').content.querySelector('#inside169'); var r = s.getBoundingClientRect(); var p = document.getElementById('plain169').getBoundingClientRect(); return r.width === 0 && r.height === 0 && p.height > 0 ? 'yes' : 'no'; })()"),
+        "169: template content generates no boxes (zero rect beside a laid-out light-tree span)");
+    Check(B169("(function(){ return typeof window.__tplScript169 === 'undefined' ? 'yes' : 'no'; })()"),
+        "169: a script inside template content does not execute at parse (the pass's script collection never reaches it)");
+    Check(B169("(function(){ return window.__ceCtor169 === 0 ? 'yes' : 'no'; })()"),
+        "169: a custom element inside template content is not upgraded while inert");
+    // The insertion funnel composes the classification: all
+    // three fragment-shaped kinds agree between the
+    // classification faces and the insertion behaviour.
+    Check(B169("(function(){ var c = document.getElementById('tpl169').content; return c.nodeType === 11 && c instanceof DocumentFragment && !(c instanceof Element) && Object.getPrototypeOf(c) === DocumentFragment.prototype ? 'yes' : 'no'; })()"),
+        "169: a template content's classification faces (nodeType, membership, identity) -- the population the insertion funnel now composes");
+    Check(B169("(function(){ var f = document.createDocumentFragment(); var c = document.getElementById('tpl169').content; return f.nodeName === '#document-fragment' && c.nodeName === '#document-fragment' ? 'yes' : 'no'; })()"),
+        "169: a fragment's and a template content's nodeName is #document-fragment (GetNodeName answers from the classification, not the case-mapped store name)");
+    Check(B169("(function(){ var h = document.getElementById('host169'); var c = document.getElementById('tpl169').content; h.appendChild(c); return h.childNodes.length === 3 && c.childNodes.length === 0 && document.querySelector('#inside169') !== null ? 'yes' : 'no'; })()"),
+        "169: appendChild of a template content splices its children into the host and leaves the content empty");
+    for (int i = 0; i < 40; i++) { view169.PumpScriptTasks(); await Task.Delay(10); }
+    Check(B169("(function(){ return typeof window.__tplScript169 === 'undefined' ? 'yes' : 'no'; })()"),
+        "169: a script stamped out of template content still does not execute (template scripts are non-executable, at parse and on stamping)");
+    Check(B169("(function(){ return window.__ceCtor169 === 1 && document.getElementById('ce169') instanceof HTMLElement ? 'yes' : 'no'; })()"),
+        "169: a custom element stamped out of template content upgrades on entry into the tree");
+    Check(B169("(function(){ function ids(h){ return Array.prototype.map.call(h.childNodes, function(n){ return n.id || n.nodeName; }).join(','); } var h = document.createElement('div'); var m = document.createElement('u'); m.id = 'm169'; h.appendChild(m); var f = document.createDocumentFragment(); var a = document.createElement('i'); a.id = 'a169'; f.appendChild(a); var b = document.createElement('b'); b.id = 'b169'; f.appendChild(b); h.insertBefore(f, m); var step1 = ids(h) === 'a169,b169,m169' && f.childNodes.length === 0; var f2 = document.createDocumentFragment(); var c2 = document.createElement('s'); c2.id = 'c169'; f2.appendChild(c2); h.replaceChild(f2, m); var step2 = ids(h) === 'a169,b169,c169'; return step1 && step2 ? 'yes' : 'no'; })()"),
+        "169: insertBefore and replaceChild splice a document fragment's children in order and leave it empty");
+    Check(B169("(function(){ function ids(h){ return Array.prototype.map.call(h.childNodes, function(n){ return n.id || n.nodeName; }).join(','); } var h = document.createElement('div'); var m = document.createElement('u'); m.id = 'pm169'; h.appendChild(m); var f = document.createDocumentFragment(); var a = document.createElement('i'); a.id = 'pa169'; f.appendChild(a); var z = document.createElement('s'); z.id = 'pz169'; h.prepend(f, z); var step1 = ids(h) === 'pa169,pz169,pm169'; var t = document.createElement('template'); t.innerHTML = '<i id=\"ta169\"></i><b id=\"tb169\"></b>'; var h2 = document.createElement('div'); var m2 = document.createElement('u'); m2.id = 'tm169'; h2.appendChild(m2); var z2 = document.createElement('s'); z2.id = 'tz169'; h2.prepend(t.content, z2); var step2 = ids(h2) === 'ta169,tb169,tz169,tm169'; return step1 && step2 ? 'yes' : 'no'; })()"),
+        "169: prepend's splice-count arithmetic composes the same classification (fragment and template content arguments land in argument order)");
+    Check(B169("(function(){ var h = document.getElementById('shhost169'); var sr = h.attachShadow({mode:'open'}); var inner = document.createElement('i'); sr.appendChild(inner); var threw = false; try { document.body.appendChild(sr); } catch (e) { threw = true; } return threw && h.shadowRoot === sr && sr.childNodes.length === 1 && sr.nodeType === 11 && sr instanceof DocumentFragment && !(sr instanceof Element) ? 'yes' : 'no'; })()"),
+        "169: a shadow root is not spliced or inserted (the facade rejects its insertion, as before S4) and remains attached to its host");
+    Check(B169("(function(){ var sr = document.getElementById('shhost169').shadowRoot; var cl = sr.cloneNode(true); return sr.nodeName === '#shadow-root' && cl.nodeType === 11 && cl instanceof DocumentFragment && !(cl instanceof Element) && !(cl instanceof ShadowRoot) && cl.nodeName === '#document-fragment' && cl.childNodes.length === 1 && Object.getPrototypeOf(cl) === DocumentFragment.prototype ? 'yes' : 'no'; })()"),
+        "169: a shadow root's clone is a DocumentFragment with the fragment's name and its children (the clone consumer carries the source's classification)");
+    Check(B169("(function(){ var sr = document.getElementById('shhost169').shadowRoot; var im = document.importNode(sr, true); return im.nodeType === 11 && im instanceof DocumentFragment && !(im instanceof Element) && im.nodeName === '#document-fragment' && im.childNodes.length === 1 ? 'yes' : 'no'; })()"),
+        "169: an imported shadow root is a DocumentFragment (the import consumer composes the same classification)");
+    // X5: the detached-document island face, pinned as the
+    // recorded S4 boundary.
+    Check(B169("(function(){ var d = document.implementation.createHTMLDocument('t'); return d instanceof Document && d instanceof Node && d instanceof EventTarget && d.nodeType === 9 && d.nodeName === '#document' ? 'yes' : 'no'; })()"),
+        "169: X5 -- a detached document answers Document/Node/EventTarget membership true (the hasInstance marker arm)");
+    Check(B169("(function(){ var d = document.implementation.createHTMLDocument('t'); var el = d.createElement('div'); el.id = 'det169'; d.body.appendChild(el); return d.getElementById('det169') === el && d.getElementById('plain169') === null && d.documentElement.tagName === 'HTML' && el.parentNode === d.body && el.ownerDocument === d ? 'yes' : 'no'; })()"),
+        "169: X5 -- the island's own surface serves its own tree (createElement, getElementById scoped to the detached tree, documentElement, ownerDocument)");
+    Check(B169("(function(){ var d = document.implementation.createHTMLDocument('t'); return typeof d.querySelector === 'undefined' && typeof d.querySelectorAll === 'undefined' && typeof d.children === 'undefined' && typeof d.appendChild === 'undefined' && typeof d.currentScript === 'undefined' && typeof d.activeElement === 'undefined' ? 'yes' : 'no'; })()"),
+        "169: X5 -- the registered Document/Node surfaces are absent on a detached document (the island's class carries its own curated table)");
+    Check(B169("(function(){ function tt(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } } var d = document.implementation.createHTMLDocument('t'); return tt(function () { Document.prototype.querySelector.call(d, 'div'); }) && tt(function () { Node.prototype.appendChild.call(d, document.createElement('div')); }) ? 'yes' : 'no'; })()"),
+        "169: X5 -- the registered Document/Node operations borrowed onto a detached document reject with TypeError (the Document brand requires a facade document node; the recorded boundary)");
+
+    Console.WriteLine("interface migration S4 checks passed");
+}
+else Console.WriteLine("169: skipped (no Lexbor/JSC)");
+
+
+
 
 
 
