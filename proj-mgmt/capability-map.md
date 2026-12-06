@@ -60,11 +60,13 @@ No percentage-complete figures appear in this map, by design.
 | Element | Implemented | Partial | Probe; expectations census (0 of 35 passing at audit time); Checks sections 163 and 167; kevlar remeasurement history |
 | HTMLElement | Partial | Partial | Probe; Checks sections 154/159-era fixtures; Checks section 163 |
 | CharacterData | Implemented | Partial | Probe; Checks sections 163, 165 and 167 |
-| Text | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 165 and 167 |
-| Comment | Partial | Surface only | Probe (identity equalities, own members); expectations census; Checks section 167 |
-| DocumentFragment | Partial | Partial | Probe (instanceof matrix); expectations census; Checks section 163 traversal pins |
-| ShadowRoot | Partial | Partial | Probe (instanceof matrix, attachShadow); expectations census |
-| Attr | Absent | Absent | Probe; expectations census; hazard H2 |
+| Text | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 165, 167 and 168 |
+| Comment | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 167 and 168 |
+| DocumentFragment | Partial | Partial | Probe (instanceof matrix); expectations census; Checks sections 163 and 168 |
+| ShadowRoot | Partial | Partial | Probe (instanceof matrix, attachShadow); expectations census; Checks section 168 |
+| Attr | Implemented | Partial | Probe; expectations census; Checks section 168 |
+| SVGElement | Partial | Partial | Probe (S3 faces page); Checks section 168 |
+| SVGAElement | Partial | Partial | Probe (S3 faces page); Checks section 168 |
 | HTMLScriptElement | Implemented | Partial | Probe inventory; Checks sections 146-150 and 164 |
 
 ### Row notes
@@ -91,19 +93,26 @@ No percentage-complete figures appear in this map, by design.
   Element.prototype under the Element brand, and character-data
   receivers no longer reach them at all (S2's re-parenting;
   text.localName and text.clientWidth read absent, Checks
-  section 167). The function surface remains table-claimed on
-  every node kind (the H1/H4 pattern, exceptions 1 and 4), the
-  traversal and mutation group keeps the Node brand (H5,
-  exception 5), and matches carries the strict Element brand
-  until S3 unifies the two.
+  section 167). Since S3 the whole registered Element surface
+  (traversal, attributes, mutation, matches) validates against
+  one population -- the classification's pure elements -- for
+  the direct face and the .call face alike (the H5
+  unification, exception 5 resolved), and fragments, template
+  contents and shadow roots no longer reach this prototype at
+  all. The function surface remains table-claimed on every
+  node kind (the H1/H4 pattern, exceptions 1 and 4).
 - **HTMLElement -- Partial / Partial.** Since S2 the members are
   genuinely homed here, behind the shared element class's splice
   onto this prototype: dataset and style are registered accessors
   under the Element brand (their declaring mixins cover every
   element kind), and lang, hidden, offsetWidth and offsetHeight
   are registered under the HTMLElement brand (Checks section
-  167). focus/blur additionally sit on Element.prototype
-  (Chrome: HTMLElement only; exception 10).
+  167). Since S3, focus/blur home here only (their
+  Element.prototype registration is gone; exception 10
+  resolved), and the A3.3 duplicate descriptors for children,
+  innerHTML and className are removed -- one authoritative
+  operation per member, on Element.prototype (Checks sections
+  139 and 168).
 - **CharacterData -- Implemented / Partial.** On its own kinds the
   service is complete: data/length are registered on
   CharacterData.prototype under the CharacterData brand, and
@@ -121,42 +130,69 @@ No percentage-complete figures appear in this map, by design.
   property of Text.prototype under the Text brand, and text
   wrappers take a dedicated Text class spliced onto
   Text.prototype, so instance chains pass through it;
-  Text.prototype's parent is CharacterData.prototype.
-  getPrototypeOf(text) is still not Text.prototype (the class
-  prototype intervenes -- the consultation's S3 distinction
-  between ancestry and immediate instance-prototype identity).
-  wholeText remains absent.
-- **Comment -- Partial / Surface only.** The same shape as Text: the
-  CharacterData service works on comment nodes, while
-  Comment.prototype is parented to Node.prototype, carries no own
-  members, and no instance chain passes through it. Comment nodes
-  additionally receive the Element surface (exceptions 1 and 5).
-  Since S2's re-parenting the comment chain no longer reaches
-  that surface: localName, clientWidth, hasAttributes and
-  getAttribute read absent on comment nodes (Checks section
-  167; expectations census). What remains on comment instances
-  is the class-table claim of the un-migrated function names
-  (exception 4's shape) and the .call face (exception 5).
+  Text.prototype's parent is CharacterData.prototype. Since
+  S3 the Text class's class prototype is ADOPTED as
+  Text.prototype, so getPrototypeOf(text) === Text.prototype
+  (exact immediate identity, the consultation's ancestry /
+  identity distinction). wholeText remains absent.
+- **Comment -- Partial / Partial.** Since S3 a comment takes a
+  dedicated Comment class whose class prototype is adopted as
+  Comment.prototype, parented on CharacterData.prototype:
+  getPrototypeOf(comment) === Comment.prototype, and the chain
+  runs Comment -> CharacterData -> Node (Checks section 168;
+  expectations census). The CharacterData service works on
+  comment nodes, and the Element surface reads absent on them
+  (S2's re-parenting). What remains on comment instances is
+  the class-table claim of the un-migrated function names
+  (exception 4's shape).
 - **DocumentFragment -- Partial / Partial.** A registered group
   (4 accessors, 5 methods, Fragment brand) exists on
   DocumentFragment.prototype, and fragment operations -- including
-  the template-content walk -- behave correctly. Instances are
-  Element-kind facade nodes: getPrototypeOf(fragment) is not
-  DocumentFragment.prototype, and a fragment answers true to
-  instanceof Element, HTMLElement and HTMLUnknownElement (Chrome:
-  false on all three; exception 3).
+  the template-content walk -- behave correctly. Since S3,
+  fragment records and template contents take a dedicated
+  fragment class whose class prototype is adopted as
+  DocumentFragment.prototype: getPrototypeOf(fragment) ===
+  DocumentFragment.prototype, and a fragment answers false to
+  instanceof Element, HTMLElement and HTMLUnknownElement
+  (exception 3 resolved; Checks section 168). The Fragment
+  brand's population is exactly this membership (X1 resolved).
+  DocumentFragment.getElementById remains absent (migration
+  step S5).
 - **ShadowRoot -- Partial / Partial.** attachShadow produces a
-  working shadow root through the dedicated class, and
-  ShadowRoot.prototype's parent is DocumentFragment.prototype, per
-  contract. The instance does not chain through ShadowRoot.prototype;
-  a shadow root answers true to instanceof Element and false to
-  instanceof DocumentFragment (Chrome: the reverse; exception 3).
-- **Attr -- Absent / Absent.** The interface does not exist: no
-  window.Attr global, no Attr.prototype. Attribute objects are
-  produced by the element attribute service and function through it,
-  but they chain to Object.prototype only, attr instanceof Node is
-  false, and any `x instanceof Attr` expression throws
-  ReferenceError (exception 2).
+  working shadow root through the dedicated class, whose class
+  prototype is adopted as ShadowRoot.prototype since S3
+  (parent DocumentFragment.prototype, per contract):
+  getPrototypeOf(shadowRoot) === ShadowRoot.prototype, a
+  shadow root answers true to instanceof DocumentFragment and
+  false to instanceof Element (exception 3 resolved; Checks
+  section 168), and the two wrapper entry points converge on
+  the classification (X4 resolved).
+- **Attr -- Implemented / Partial.** Since S3 the interface is
+  genuine: window.Attr exists, Attr.prototype parents on
+  Node.prototype, and the Attr class's class prototype is
+  adopted as Attr.prototype, so attribute objects are Attr /
+  Node / EventTarget instances with exact immediate identity
+  (exception 2 resolved; Checks section 168). Element-owned
+  attributes have one canonical wrapper per (owner, namespace,
+  local name) shared by getAttributeNode and the NamedNodeMap,
+  with live value and ownerElement reflection and detach on
+  removal -- the section 141 limitations are closed for owned
+  attributes. Exposure stays Partial: whether event-target
+  service on an Attr instance does anything is unmeasured, and
+  the interface's constructor is illegal per contract while
+  the class behind it is host-shaped, as everywhere here.
+- **SVGElement / SVGAElement -- Partial / Partial.** Built in
+  S3 as the minimal chain (the recorded S2b closure):
+  SVGElement parents on Element.prototype, SVGAElement on
+  SVGElement.prototype, SVG-subtree elements route to
+  dedicated classes, and href (an SVGAnimatedString whose
+  baseVal is the raw attribute value, Chrome-measured) and
+  rel home on SVGAElement.prototype; dataset/style and
+  focus/blur home on SVGElement.prototype for SVG receivers
+  (Checks section 168). Chrome interposes SVGGraphicsElement
+  between the two interfaces; it is not built, so
+  SVGAElement.prototype's parent measurement differs. The
+  rest of the SVG surface remains unbuilt.
 - **HTMLScriptElement -- Implemented / Partial.** A genuine
   interface from the dynamic-scripts programme: 11 registered
   accessors under the ScriptElement brand, with the dynamic classic
@@ -186,18 +222,20 @@ audit section of the ledger.
    47 accessors are homed, Checks section 167); the function
    names remain for the later steps. Audit: section B(iii), H1;
    probe call behaviour.
-2. **The Attr interface is absent (H2).** `x instanceof Attr` throws
-   ReferenceError for every x; bundles that name Attr in an
-   instanceof test or a patch table break when the expression
-   evaluates. Audit: section B(iii), H2.
-3. **Fragment and shadow-root misclassification (H3).**
-   instanceof Element/HTMLElement/HTMLUnknownElement is true for
-   fragments and shadow roots; a shadow root is not instanceof
-   DocumentFragment. Kind-discrimination code takes wrong branches
-   on the two non-element container kinds. Root cause: fragments and
-   shadow roots are Element-kind nodes in the facade, with side flags
-   carrying their real classification. Audit: section B(iii), H3;
-   probe instanceof matrix.
+2. **The Attr interface is absent (H2) -- resolved by S3.** The
+   interface is genuine (see the Attr row note): `x instanceof
+   Attr` evaluates, attribute objects are Attr instances, and
+   the section 141 identity / liveness limitations are closed
+   for element-owned attributes. Audit: section B(iii), H2.
+3. **Fragment and shadow-root misclassification (H3) --
+   resolved by S3.** Membership composes the classification's
+   pure populations: fragments, template contents and shadow
+   roots are DocumentFragments, not Elements, and their chains
+   and immediate identity are spec-shaped (see the
+   DocumentFragment and ShadowRoot row notes). The facade still
+   stores them as Element-kind nodes with side records; the
+   classification seam is what every consumer now reads.
+   Audit: section B(iii), H3; probe instanceof matrix.
 4. **Prototype patching does not govern table claims (H4).**
    Assigning Element.prototype.getAttributeNS does not change
    div.getAttributeNS: the class table is consulted ahead of the
@@ -208,15 +246,17 @@ audit section of the ledger.
    (registered) members the patch does govern; the asymmetry is the
    hazard. Audit: section B(iii), H4; Checks section 163 pins the
    migrated half.
-5. **The .call face of the Element service (H5).**
-   Element.prototype.getAttribute.call(textNode) returns null and
-   Element.prototype.hasAttributes.call(comment) returns false
-   (Chrome: TypeError in both cases), because the Element group is
-   guarded by the Node brand. The advisor consultation settled this:
-   one authoritative operation per member under strict
-   declaring-interface brands, no direct-access vs .call split, and
-   exposure removal and brand tightening land together. Audit:
-   section B(iii), H5; consultation record in the ledger.
+5. **The .call face of the Element service (H5) -- resolved
+   by S3.** The registered Element surface validates against
+   the one pure-element population for direct and .call access
+   alike: Element.prototype.getAttribute.call(textNode) and
+   Element.prototype.hasAttributes.call(comment) throw
+   TypeError, as in Chrome (Checks section 168). The
+   consultation's terms were followed: one authoritative
+   operation per member, strict declaring-interface brands, no
+   direct vs .call split, exposure removal and brand
+   tightening in the same change. Audit: section B(iii), H5;
+   consultation record in the ledger.
 6. **Ancestry inversion -- resolved by S2 (pulled forward from
    S3).** CharacterData.prototype's parent was Element.prototype;
    it is Node.prototype since S2's pulled-forward re-parenting.
@@ -226,17 +266,18 @@ audit section of the ledger.
    character-data receivers, per Chrome; the kevlar landmark
    evidence that forced the timing is in the ledger's S2 entry.
    Audit: sections A (prototype ancestry) and B(i), item 2.
-7. **Text/Comment identity.** Comment.prototype is parented to
-   Node.prototype (contract: CharacterData.prototype), and no
-   wrapper chain passes through it. Text.prototype was in the
-   same position until S1 parented it to CharacterData.prototype
-   and spliced the dedicated Text class onto it, so text chains
-   pass through it. More generally, immediate
-   instance-prototype identity still fails for every kind:
-   getPrototypeOf(instance) never equals the kind's interface
-   prototype (Chrome: it does). instanceof is hasInstance-mediated
-   throughout, which is why the main kinds still answer correctly.
-   Audit: sections A (prototype ancestry) and C.
+7. **Text/Comment identity -- resolved for the character-data
+   and fragment kinds by S3; standing for the per-tag kinds.**
+   Text, Comment, DocumentFragment and ShadowRoot instances
+   now carry exact immediate identity (their classes' class
+   prototypes are adopted as the interface prototypes), and
+   Comment.prototype parents on CharacterData.prototype per
+   contract. Immediate identity still fails for the per-tag
+   element kinds: getPrototypeOf(div) is not
+   HTMLDivElement.prototype (the per-tag classes still
+   splice). instanceof is hasInstance-mediated throughout,
+   which is why the kinds still answer correctly. Audit:
+   sections A (prototype ancestry) and C.
 8. **Node-prototype incompleteness.** At audit time Node.prototype
    carried no own accessors for nodeName, nodeType, nodeValue or
    ownerDocument; S2 homed those four (Checks section 167).
@@ -253,10 +294,11 @@ audit section of the ledger.
    longer reaches text and comment chains), while the
    function-table claims remain; a fresh over-claim census has
    not been run. Audit: section A (measured presence).
-10. **focus/blur extra home.** focus and blur are own properties of
-    Element.prototype as well as HTMLElement.prototype (Chrome:
-    HTMLElement only) -- the only NCT-only own members found on
-    those prototypes. Audit: section A (prototype placement).
+10. **focus/blur extra home -- resolved by S3.** focus and blur
+    home on HTMLElement.prototype (and SVGElement.prototype
+    for SVG receivers) only; the Element.prototype
+    registrations are gone. Audit: section A (prototype
+    placement).
 11. **document.createComment absent on the main document.** It
     exists only on detached documents. Recorded by the audit as an
     adjacent absence and counted in the expectations census. Audit:
@@ -274,7 +316,7 @@ The migration's form census is the expectations page's 35 fixed
 expectations: at audit time Chrome passes 35 of 35 and NCT passes 0
 of 35. Passing expectations increase as S1-S5 land: 4 of 35 after
 S1, 6 of 35 after S2's accessor move, 12 of 35 after S2's
-pulled-forward CharacterData re-parenting (Chrome re-verified
-35 of 35 at each step). Expectations that pass are promoted into
+pulled-forward CharacterData re-parenting, 27 of 35 after S3
+(Chrome re-verified 35 of 35 at each step). Expectations that pass are promoted into
 the regression suite (Checks), and this map's
 affected rows are updated at the same landing.

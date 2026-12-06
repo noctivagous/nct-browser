@@ -8709,3 +8709,339 @@ move, the corrections, the arm change, the re-parenting, group
 section 165 wording above), proj-mgmt/capability-map.md (the
 rows this step changes) and this entry. No engine change; the
 submodule stays at 4492a5c.
+
+## Interface migration S3 -- ancestry correction, brand unification, and the Attr interface (2026-12-06)
+
+The consultation's S3, as reduced by S1/S2's pull-forwards
+(CharacterData re-parenting and the Text splice were already
+done). Four sub-items: the H5 brand unification, the Attr
+interface, ancestry + exact immediate identity for the
+remaining kinds, and S2b (the minimal SVG chain). All four
+landed; no sub-item hit the managed-model boundary. The
+measurements behind the entry: a 89-point faces probe
+(tools-style page run in iec-probe and in Chrome for Testing
+158.0.8127.88 through iec-cdp), the 35-expectation census, the
+ShadyDOM patch census, and the kevlar landmark remeasurement,
+all recorded below.
+
+### Brand unification (H5 remainder)
+
+One receiver-enforcement path for the registered layer: a
+member's direct invocation and its .call/.apply invocation
+enforce the identical declaring-interface brand, because
+there is only the one dispatch and now only the one
+population per interface.
+
+- Groups (3) and (4) move from the Node brand to the Element
+  brand; matches moves from ElementStrict to the Element
+  brand, and the ElementStrict brand is retired (enum member
+  and BrandTarget arm removed). The Element brand's
+  population is the classification's new IsPureElement view
+  (Element-kind, carrying none of the fragment /
+  template-content / shadow-root records) -- the same
+  predicate Element membership now composes, so brand and
+  membership finally agree.
+- S2 widened the Element brand to serve fragment and
+  template-content receivers because their chains reached
+  Element.prototype and a rejection aborted kevlar's template
+  stamp walk. This step removes the reach itself (the
+  ancestry work below: those kinds take the fragment class,
+  whose chain never passes Element.prototype), so the members
+  now read ABSENT on those kinds -- Chrome's shape -- and the
+  strict population costs the walk nothing: its reads are
+  guarded, and absence is what its guards compose with. The
+  section 168 traversal checks and the landmark
+  remeasurement are the evidence.
+- The Fragment brand's population becomes exactly
+  DocumentFragment membership: fragment record, template
+  content (the facade record, not the lazy bindings record),
+  or shadow root.
+- focus/blur leave Element.prototype (group 4) for their
+  declaring homes: HTMLElement.prototype under the
+  HTMLElement brand (group 6) and SVGElement.prototype under
+  the SVGElement brand (group 11). Chrome places the pair on
+  exactly those prototypes.
+- The A3.3 duplicate saves are resolved by removal: children,
+  innerHTML and className lose their HTMLElement.prototype
+  registrations, and HTMLTemplateElement.prototype loses its
+  innerHTML save. One authoritative operation per member,
+  homed on Element.prototype, which every element chain
+  reaches through HTMLElement.prototype; Chrome's
+  own-descriptor landscape for HTMLElement.prototype carries
+  none of the three (faces-measured), and the polyfill
+  installer's save reads tolerate the absence (the A3.3
+  diagnosis measured the tolerance). parentElement and
+  contains KEEP their HTMLElement.prototype registrations:
+  Node is their declaring interface and their brand, and the
+  installer's saves against this prototype were recorded as
+  lookup-effective in the A3.3 inventory.
+
+### The Attr interface
+
+Attr is a genuine interface. MakeInterface creates it with
+Node.prototype as parent (the spec chain Attr -> Node ->
+EventTarget), and the Attr class's class prototype is
+ADOPTED as Attr.prototype (AdoptClassPrototype, below), so
+attribute wrappers carry exact immediate identity; the class
+is named Attr, so the inherited @@toStringTag reads
+"[object Attr]". The membership arms answer from the
+AttrState: an attribute object is an Attr, a Node and an
+EventTarget, and nothing else. namespaceURI lives on Element
+and on Attr (the consultation's contract correction).
+
+The section 141 limitations, addressed as far as the
+bindings layer honestly reaches:
+
+- Stable identity: a canonical-wrapper cache keyed by
+  (owner node id, namespace, local name). Every element-owned
+  producer routes through the one AttrFor: getAttributeNode,
+  getAttributeNodeNS, the NamedNodeMap's indexed and named
+  entries and getNamedItem(NS), and setAttributeNode's
+  replaced return. el.attributes[i] === el.getAttributeNode
+  (name) === el.attributes.getNamedItem(name). Created
+  attributes (createAttribute(NS)) are never cached and stay
+  unowned, per spec shape.
+- Live reflection: the value and ownerElement getters read
+  through to the owner's store while the attribute is owned,
+  so setAttribute moves a held Attr's value, and an attribute
+  whose entry has left the store reports a null owner.
+- Detach on removal: removeAttribute, removeAttributeNS,
+  toggleAttribute's removal branch, both NamedNodeMap
+  removal calls and setAttributeNode's replacement path
+  detach the canonical object (last value kept as a snapshot,
+  owner nulled) -- Chrome's shape for a removed Attr.
+  setAttributeNode registers the incoming attribute as
+  canonical in the same operation.
+- What remains: nothing in the section 141 record is left
+  open for element-owned attributes. Attr instances answer
+  instanceof EventTarget through the membership arms; whether
+  addEventListener on an Attr instance should DO anything is
+  unmeasured in both engines by this step and is recorded as
+  unmeasured, not claimed.
+
+### Ancestry + immediate identity
+
+The instrument is AdoptClassPrototype: where the splice sets
+a class prototype's [[Prototype]] to the interface prototype
+(leaving the anonymous class prototype as the instance's
+immediate prototype), adoption makes the class prototype
+object itself the interface prototype -- the constructor's
+prototype property is repointed to it, its [[Prototype]] is
+set to the interface's spec parent, and it is rooted under
+the section 144 discipline. Ancestry and identity become one
+object graph, Chrome's shape. Applied to:
+
+- Text: the class prototype is adopted as Text.prototype
+  (parent CharacterData.prototype); the S1 splice call in
+  InstallMigratedMembers is removed (there is no second
+  object to splice onto). getPrototypeOf(text) ===
+  Text.prototype now holds.
+- Comment: a dedicated Comment class (created on the S2 tag
+  classes' pattern); Comment.prototype is the adopted class
+  prototype, parented on CharacterData.prototype (until this
+  step it was the plain MakeInterface object parented on
+  Node.prototype, and comment wrappers took the
+  character-data class). Comment chains now run Comment ->
+  CharacterData -> Node with exact immediate identity.
+- DocumentFragment: a dedicated fragment class adopted the
+  same way (parent Node.prototype). WrapElement routes
+  fragment records AND template contents to it, so their
+  chains never reach Element.prototype: the Element surface
+  reads absent on both kinds, nodeType still reads 11, and
+  the DocumentFragment (ParentNode) surface serves through
+  the adopted prototype (group 5 registrations land on it).
+- ShadowRoot: the shadow class's prototype is adopted as
+  ShadowRoot.prototype (parent DocumentFragment.prototype),
+  replacing the splice in InstallCustomElements; the class is
+  renamed ShadowRoot (from NctShadowRoot), so its
+  @@toStringTag reads "[object ShadowRoot]".
+
+WrapElement's routing is classification-driven throughout
+(the S0 seam): script, shadow root, text, comment,
+character data, fragment/template-content, SVG, per-tag,
+shared element. GetNodeType is rewired to the classification
+(the S0 record's fourth fragmentIds consumer): fragment
+record, template content or shadow root all read 11.
+
+Membership (InterfaceHasInstance) composes the same pure
+populations the brands validate: Element is IsPureElement;
+HTMLElement is IsPureElement outside an SVG subtree in the
+HTML (or null) namespace; DocumentFragment is fragment /
+template-content / shadow-root; HTMLUnknownElement excludes
+the three fragment-shaped records; SVGElement / SVGAElement
+arms serve the new chain; Attr answers from the AttrState.
+
+### The X-list dispositions (S0's consumer disagreements)
+
+- X1 (fragment brand population vs DocumentFragment
+  membership): RESOLVED. The Fragment brand and the
+  DocumentFragment membership arm compose the identical
+  three records.
+- X2 (membership arms wider than the brands): RESOLVED. The
+  Element / HTMLElement / HTMLUnknownElement arms compose
+  the classification's pure populations, the same predicates
+  BrandTarget validates.
+- X3 (template contents classified by access history):
+  RESOLVED at the bindings layer. The Fragment brand and
+  GetNodeType now consult Classify's IsTemplateContent,
+  which reads the facade's TemplateHostOf record, not the
+  lazy fragmentIds side record; the answer no longer
+  depends on whether the content was previously accessed.
+- X4 (two shadow-root wrapper entry points): RESOLVED.
+  WrapElement routes shadow-root records to the shadow
+  class; WrapShadowRoot (the facade path) consults the same
+  routing, and MakeWrapper's per-node cache makes the
+  wrapper unique -- section 168 pins host.shadowRoot ===
+  attachShadow's return.
+- X5 (detached documents): RECORDED, not fixed. A detached
+  document is a managed-model island (DetachedState private
+  data; there is no facade document node for the registered
+  Document implementations to operate on) -- the A3.3
+  recorded island boundary. It needs S4's facade work, not a
+  bindings change; this step does not force it.
+- X6 (class-availability guards at call sites): RECORDED as
+  structural and standing. The guards in WrapElement test
+  installation state (whether a class has been created yet),
+  which is not classification; they stay at the call sites by
+  design.
+- X7 (SVG-subtree elements and the Element brand):
+  DECIDED consistent, no change. SVG-subtree elements ARE
+  Elements in Chrome; IsPureElement includes them, and brand
+  and membership agree.
+
+### S2b: the minimal SVG chain
+
+SVGElement (parent Element.prototype) and SVGAElement
+(parent SVGElement.prototype) are genuine interfaces, with
+dedicated wrapper classes spliced onto their prototypes and
+WrapElement routing SVG-subtree elements to them -- an SVG
+element's chain no longer passes HTMLElement.prototype, so
+hidden/lang read absent (Chrome's shape; until this step
+the shared element class borrowed the surface and its brand
+rejected on read). Group (11) homes the members:
+dataset/style dual-homed on SVGElement.prototype under the
+Element brand (the mixins include SVGElement; one
+authoritative operation per including interface, the group
+8b shape), focus/blur on SVGElement.prototype under the
+SVGElement brand, and on SVGAElement.prototype href and rel
+under the SVGAElement brand. href is an SVGAnimatedString
+object, cached per node (a.href === a.href): baseVal is the
+RAW attribute value -- Chrome-measured on the faces page,
+NOT resolved against the document URL (the HTML anchor's
+href property resolves; the SVG one's baseVal does not) --
+animVal mirrors baseVal (no SMIL machinery exists to
+diverge them), and setting baseVal writes the attribute.
+rel reflects through the existing implementation.
+
+Recorded deviation: Chrome interposes SVGGraphicsElement
+(and the SVGURIReference mixin) between SVGElement and
+SVGAElement; they are NOT built, so
+getPrototypeOf(SVGAElement.prototype) is SVGElement.prototype
+where Chrome's is SVGGraphicsElement.prototype. The rest of
+the SVG surface (geometry, transform, the remaining element
+interfaces) remains unbuilt, as before this step.
+
+### Faces vs Chrome
+
+The 89-point faces probe (Attr interface/identity/liveness,
+Comment/Text identity, fragment/shadow classification and
+identity, the H5 borrowed faces, the SVG chain incl. the
+baseVal measurement): at the S2 baseline 32 of 89 points
+were identical to Chrome; after this step 88 of 89 are
+identical. The one remaining difference is the recorded
+SVGGraphicsElement parentage above.
+
+### Census
+
+The expectations census moves from 12 of 35 to 27 of 35
+(Chrome re-verified 35 of 35 in the same runs). The fifteen
+newly passing, all promoted into Checks section 168 in this
+same change: getPrototypeOf(text) === Text.prototype;
+getPrototypeOf(comment) === Comment.prototype;
+Comment.prototype chains to CharacterData.prototype;
+getPrototypeOf(fragment) === DocumentFragment.prototype;
+getPrototypeOf(shadowRoot) === ShadowRoot.prototype;
+window.Attr is a constructor; attr instanceof Attr; attr
+instanceof Node; getPrototypeOf(attr) === Attr.prototype;
+fragment is not instanceof Element; fragment is not
+instanceof HTMLElement; shadowRoot instanceof
+DocumentFragment; shadowRoot is not instanceof Element;
+Element.prototype.getAttribute.call(text) throws TypeError;
+Element.prototype.hasAttributes.call(comment) throws
+TypeError. The eight still failing are the recorded
+remainder: div.getBBox, div.getContext and text.click (the
+un-migrated function-table claims -- the later
+function-family step), getPrototypeOf(div) ===
+HTMLDivElement.prototype (per-tag immediate identity: the
+per-tag classes still splice; standing), Element.prototype
+.getAttributeNS is a function and its patch-governance pair
+(the function-family step), Document.prototype.createElement
+own placement (the function-family step), and
+document.createComment on the main document (the adjacent
+absence, exception 11).
+
+### Patch census
+
+Re-run on the instrumented capture and diffed against the
+S0 baseline (byte-identical through S1 and S2). Four deltas,
+each the intended landscape change and nothing else: (1)
+Attr appears as a real row (was "(interface absent at
+snapshot)"), with no patches; (2) Element loses the
+__shady_native_focus / __shady_native_blur saves (the pair
+is no longer homed there); (3) HTMLElement loses the six
+duplicate saves (__shady_native_children / className /
+innerHTML and __shady_children / className / innerHTML) --
+the parentElement / contains / focus / blur saves remain;
+(4) HTMLTemplateElement loses __shady_native_innerHTML.
+Every other prototype's census is byte-identical to the
+baseline.
+
+### Landmarks
+
+bb-replay on the pristine captured pair: settled tree els
+1315, scripts 40, readyState complete, 0 diagnostics -- the
+S2 baseline exactly. s0-replay on the instrumented capture:
+DIAGS=0, defined / browse / player landmarks true, scripts
+41, els 1316, appChildren 12 -- the S0 baseline exactly. QS
+trace over the pristine capture: REJECT_COUNT=0 across the
+whole boot. Evidence class: captured-pair headless replay,
+the same class as S0-S2's remeasurements.
+
+### Pins superseded in this step
+
+Three standing pins described the landscape this step
+deliberately changes; each was rewritten in place with its
+supersession recorded, per the programme's discipline
+(investigate the branch difference; never restore the
+invalid shape): Checks section 139's duplicate-descriptor
+pin (now: focus and contains own on HTMLElement.prototype,
+the duplicates absent); section 167's template-content
+localName face (now: absent under S3 ancestry); section
+167's S2b absence face (now: href is an SVGAnimatedString,
+rel reflects). One further correction was the test's own
+artefact, said plainly: section 168's first Attr-identity
+check compared attributes[0] on a parsed fixture element
+whose index 0 is its id attribute; the check now builds its
+element in script. The product behaviour was correct on the
+probe page throughout.
+
+### Gates
+
+Checks (build and run as separate steps, explicit yt1 paths,
+counted byte-exact from the raw output files): production
+defaults 2653 ok / 0 FAIL, three-opt-out regime
+(NCT_OWNER_PUMP=0, NCT_SNAPSHOT_PAINT=0, NCT_OWNER_INPUT=0)
+2651 ok / 0 FAIL, NCT_FRAG_INDEX=0 2653 ok / 0 FAIL -- the
+baselines at bfa3593 (2629 / 2627 / 2629) plus section 168's
+24 checks, all passing in every regime. ParityChecks exit 0
+(all suites passed, no FAIL lines). JSC in the Checks output
+is the certified EB2ABB0F...DB52. Added lines across the
+changed files carry zero non-ASCII bytes (addedNA=0).
+Changed files, all uncommitted in nct-yt1 for the parent to
+land: src/Nct.Browser.Core/JavaScript/DomBindings.cs (the
+unification, the Attr interface, the adoptions and routing,
+the SVG chain), src/Nct.Browser.Checks/Program.cs (section
+168; the section 139 and 167 pin supersessions),
+proj-mgmt/capability-map.md (the rows this step changes) and
+this entry. No engine change; the submodule stays at
+4492a5c.
