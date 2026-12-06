@@ -1,0 +1,11 @@
+# Generated capture output -- produced by capture.py / capture_nct.py.
+# Kept on disk locally; never committed.
+*.webp
+*.png
+*.jpg
+results.json
+results-nct.json
+chrome-layout-*.json
+nct-layout-*.json
+layout-compare-*.json
+nct-report-*.json
