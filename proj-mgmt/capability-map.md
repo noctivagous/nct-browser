@@ -62,8 +62,8 @@ No percentage-complete figures appear in this map, by design.
 | CharacterData | Implemented | Partial | Probe; Checks sections 163, 165 and 167 |
 | Text | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 165, 167 and 168 |
 | Comment | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 167 and 168 |
-| DocumentFragment | Partial | Partial | Probe (instanceof matrix); expectations census; Checks sections 163 and 168 |
-| ShadowRoot | Partial | Partial | Probe (instanceof matrix, attachShadow); expectations census; Checks section 168 |
+| DocumentFragment | Partial | Partial | Probe (instanceof matrix); expectations census; Checks sections 163, 168 and 169 |
+| ShadowRoot | Partial | Partial | Probe (instanceof matrix, attachShadow); expectations census; Checks sections 168 and 169 |
 | Attr | Implemented | Partial | Probe; expectations census; Checks section 168 |
 | SVGElement | Partial | Partial | Probe (S3 faces page); Checks section 168 |
 | SVGAElement | Partial | Partial | Probe (S3 faces page); Checks section 168 |
@@ -157,7 +157,18 @@ No percentage-complete figures appear in this map, by design.
   (exception 3 resolved; Checks section 168). The Fragment
   brand's population is exactly this membership (X1 resolved).
   DocumentFragment.getElementById remains absent (migration
-  step S5).
+  step S5). Since S4 the last raw-record consumers compose the
+  classification: the insertion funnel splices on the
+  classification's fragment population (tracked fragments plus
+  template contents), the clone/import carry-overs register a
+  clone's fragment classification from the source's
+  classification, and GetNodeName answers the fragment-shaped
+  names from the classification (a fragment's nodeName is
+  "#document-fragment"; before S4 the case-mapped store name
+  read "#DOCUMENT-FRAGMENT"). Template contents are verified
+  inert in the engine (Checks section 169): no engine or
+  rendering consumer reaches them; they take no boxes, no
+  cascade and no script execution, at parse or after stamping.
 - **ShadowRoot -- Partial / Partial.** attachShadow produces a
   working shadow root through the dedicated class, whose class
   prototype is adopted as ShadowRoot.prototype since S3
@@ -166,7 +177,11 @@ No percentage-complete figures appear in this map, by design.
   shadow root answers true to instanceof DocumentFragment and
   false to instanceof Element (exception 3 resolved; Checks
   section 168), and the two wrapper entry points converge on
-  the classification (X4 resolved).
+  the classification (X4 resolved). Since S4, a shadow root's
+  clone and import are DocumentFragments (the clone has no
+  host); before S4 they read as elements named #shadow-root.
+  Inserting a shadow root stays rejected by the facade (Checks
+  section 169).
 - **Attr -- Implemented / Partial.** Since S3 the interface is
   genuine: window.Attr exists, Attr.prototype parents on
   Node.prototype, and the Attr class's class prototype is
@@ -234,7 +249,12 @@ audit section of the ledger.
    and immediate identity are spec-shaped (see the
    DocumentFragment and ShadowRoot row notes). The facade still
    stores them as Element-kind nodes with side records; the
-   classification seam is what every consumer now reads.
+   classification seam is what every consumer now reads
+   (S4 completed that sentence: the insertion funnel, the
+   clone/import carry-overs and GetNodeName were the last
+   consumers reading raw records or private derivations; the
+   S4 entry's census enumerates every consumer in both
+   repositories).
    Audit: section B(iii), H3; probe instanceof matrix.
 4. **Prototype patching does not govern table claims (H4).**
    Assigning Element.prototype.getAttributeNS does not change
@@ -303,6 +323,21 @@ audit section of the ledger.
     exists only on detached documents. Recorded by the audit as an
     adjacent absence and counted in the expectations census. Audit:
     section A (adjacent measurements); expectations page.
+12. **Detached documents are a managed-model island (X5) --
+    recorded as S4's outcome.** A detached document object is a
+    separate class, not a facade node: instanceof Document
+    answers true (a bindings marker) while the Document brand
+    -- classification-driven, requiring a facade node --
+    rejects its receivers, and the registered Document
+    implementations are main-document-bound, so the island
+    keeps its own curated surface, which serves its own tree
+    correctly (Checks section 169 pins the face). The
+    representation prevents a bindings-level resolution: the
+    facade has exactly one Document-kind node and no API mints
+    another. The coherent fix is the managed-model step (a
+    creatable Document-kind root; receiver-scoped Document
+    implementations), recorded in the ledger's S4 entry; not
+    built. Audit: S0's consumer list (X5); S4 census.
 
 Adjacent items the audit recorded but that sit outside this surface:
 `typeof document.all` is 'object' (Chrome: 'undefined'; the
@@ -316,7 +351,9 @@ The migration's form census is the expectations page's 35 fixed
 expectations: at audit time Chrome passes 35 of 35 and NCT passes 0
 of 35. Passing expectations increase as S1-S5 land: 4 of 35 after
 S1, 6 of 35 after S2's accessor move, 12 of 35 after S2's
-pulled-forward CharacterData re-parenting, 27 of 35 after S3
-(Chrome re-verified 35 of 35 at each step). Expectations that pass are promoted into
+pulled-forward CharacterData re-parenting, 27 of 35 after S3,
+27 of 35 after S4 (no movement: S4 is consumer coherence, and
+its census result is byte-identical to S3's run) (Chrome
+re-verified 35 of 35 at each step). Expectations that pass are promoted into
 the regression suite (Checks), and this map's
 affected rows are updated at the same landing.
