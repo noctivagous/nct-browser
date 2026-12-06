@@ -192,6 +192,48 @@ internal sealed class DomBindings : IDisposable
     private IntPtr characterDataClass;
     private IntPtr textClass;
     private IntPtr scriptElementPrototype;
+    // Interface migration S2: the dedicated per-interface wrapper
+    // classes (the S1 Text precedent, generalized) and the tag
+    // interface prototypes they splice onto, keyed by interface
+    // name. The classes are created in the constructor (before
+    // any interface exists); the prototypes are captured in
+    // InstallElementInterfaces; the splices land in
+    // InstallMigratedMembers (group 10). TagInterfaceByTag is the
+    // WrapElement routing table (tag name -> interface name) for
+    // exactly the interfaces S2 pulls a splice forward for.
+    private readonly Dictionary<string, IntPtr> tagInterfaceClasses = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IntPtr> tagInterfacePrototypes = new(StringComparer.Ordinal);
+    private static readonly IReadOnlyDictionary<string, string> TagInterfaceByTag = new Dictionary<string, string>
+    {
+        ["input"] = "HTMLInputElement",
+        ["textarea"] = "HTMLTextAreaElement",
+        ["select"] = "HTMLSelectElement",
+        ["button"] = "HTMLButtonElement",
+        ["fieldset"] = "HTMLFieldSetElement",
+        ["output"] = "HTMLOutputElement",
+        ["meter"] = "HTMLMeterElement",
+        ["progress"] = "HTMLProgressElement",
+        ["data"] = "HTMLDataElement",
+        ["li"] = "HTMLLIElement",
+        ["option"] = "HTMLOptionElement",
+        ["label"] = "HTMLLabelElement",
+        ["form"] = "HTMLFormElement",
+        ["iframe"] = "HTMLIFrameElement",
+        ["a"] = "HTMLAnchorElement",
+        ["area"] = "HTMLAreaElement",
+        ["base"] = "HTMLBaseElement",
+        ["link"] = "HTMLLinkElement",
+        ["img"] = "HTMLImageElement",
+        ["source"] = "HTMLSourceElement",
+        ["track"] = "HTMLTrackElement",
+        ["embed"] = "HTMLEmbedElement",
+        ["audio"] = "HTMLAudioElement",
+        ["video"] = "HTMLVideoElement",
+        ["details"] = "HTMLDetailsElement",
+        ["dialog"] = "HTMLDialogElement",
+        ["template"] = "HTMLTemplateElement",
+        ["slot"] = "HTMLSlotElement",
+    };
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
     private IntPtr eventClass;
@@ -1424,6 +1466,14 @@ internal sealed class DomBindings : IDisposable
         scriptElementClass = CreateScriptElementClass();
         characterDataClass = CreateCharacterDataClass();
         textClass = CreateTextClass();
+        // S2: the dedicated per-interface classes, created empty
+        // of values (the accessor table is empty since this step)
+        // and sharing the element function table, parented on the
+        // EventTarget class like their siblings so private-data
+        // finalization stays at the chain root. Each is spliced
+        // onto its interface prototype in InstallMigratedMembers.
+        foreach (var interfaceName in TagInterfaceByTag.Values.Distinct())
+            tagInterfaceClasses[interfaceName] = CreateClass(interfaceName, ElementValues(), ElementFunctions(), eventTargetClass);
         styleClass = CreateStyleClass();
         computedStyleClass = CreateComputedStyleClass();
             animationClass = CreateAnimationClass();
@@ -4847,8 +4897,10 @@ internal sealed class DomBindings : IDisposable
         // Text.prototype's parent, the registered CharacterData
         // members; comment nodes take the dedicated CharacterData
         // class, whose chain carries the registered data / length
-        // accessors and the CharacterData methods; every other
-        // node takes the shared element class. SVG-subtree
+        // accessors and the CharacterData methods; HTML elements
+        // whose tag S2 homed accessors on take that interface's
+        // dedicated class (below); every other node takes the
+        // shared element class. SVG-subtree
         // scripts keep the
         // shared class: they are SVGScriptElement territory, not
         // HTML scripts. The population tests are the S0
@@ -4863,6 +4915,18 @@ internal sealed class DomBindings : IDisposable
             wrapperClass = textClass;
         else if (classification.IsCharacterData && characterDataClass != IntPtr.Zero)
             wrapperClass = characterDataClass;
+        // S2: HTML elements whose tag has a dedicated interface
+        // class take it, so the per-interface registered
+        // accessors are in their chain. The population is the
+        // classification's: an Element-kind node outside any SVG
+        // subtree, in the HTML namespace (or the namespace-free
+        // script-created case), under a routed tag name.
+        else if (classification.IsElement && !classification.InSvgSubtree
+            && classification.Namespace is null or "http://www.w3.org/1999/xhtml"
+            && classification.Name is not null
+            && TagInterfaceByTag.TryGetValue(classification.Name.ToLowerInvariant(), out var interfaceName)
+            && tagInterfaceClasses.TryGetValue(interfaceName, out var tagClass))
+            wrapperClass = tagClass;
         var wrapper = MakeWrapper(wrapperClass, node);
         MaybeUpgradeOnWrap(node);
         return wrapper;
@@ -5243,76 +5307,21 @@ internal sealed class DomBindings : IDisposable
     private IntPtr CreateTextClass() =>
         CreateClass("Text", ElementValues(), ElementFunctions(), eventTargetClass);
 
+    // Interface migration S2: the table is EMPTY. All 47
+    // accessors that stood here moved home in this step --
+    // Node's four to Node.prototype, Element's eleven to
+    // Element.prototype, the mixin members (dataset, style,
+    // assignedSlot) to their mixin surfaces, and the
+    // per-element-interface accessors to their individual
+    // interfaces -- registered as real descriptors under their
+    // declaring brands by InstallMigratedMembers (group 10),
+    // with the S0 inventory's over-serving corrections applied
+    // in the same change. The function remains because the
+    // class factories share it (the script class's src filter
+    // below is a no-op over the empty table now; src is a
+    // registered HTMLScriptElement member since DS1).
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ElementValues() =>
-    [
-        ("tagName", getTagName, null, 2),
-        ("namespaceURI", getNamespaceURI, null, 2),
-        ("prefix", getPrefix, null, 2),
-        ("localName", getLocalName, null, 2),
-        ("contentDocument", getIframeRealm, null, 2),
-        ("contentWindow", getIframeRealm, null, 2),
-        ("id", getId, setId, 0),
-        ("src", getSrc, setSrc, 0),
-        ("href", getHref, setHref, 0),
-        ("rel", getRel, setRel, 0),
-        // A3.3: textContent, innerHTML, parentElement, children,
-        // firstChild, lastChild, childNodes, parentNode,
-        // nextSibling and previousSibling left this table -- they
-        // are registered as real descriptors on the Node and
-        // Element interface prototypes (InstallMigratedMembers),
-        // and a name left in the table would shadow the chain.
-        ("nodeType", getNodeType, null, 2),
-        ("nodeName", getNodeName, null, 2),
-        ("nodeValue", getNodeValue, setNodeValue, 0),
-        // data and length left this table (guide-400/home-feed
-        // diagnosis): they are CharacterData members, registered
-        // on CharacterData.prototype by InstallMigratedMembers
-        // and reached through the dedicated character-data class.
-        // In the shared table they claimed the names for EVERY
-        // node -- a class table is consulted as the wrapper's own
-        // property slot, ahead of its chain, and its setter's
-        // answer ends the [[Set]] -- so `element.data = x` on any
-        // element whose class chain defines no data accessor was
-        // silently swallowed by the CharacterData setter's kind
-        // gate instead of creating the expando a browser creates.
-        // That is kevlar's renderer-data idiom: ytd-browse's
-        // two-column child never received its data, and the whole
-        // renderer subtree under it never stamped.
-        ("dataset", getDataset, null, 2),
-        ("control", getLabelControl, null, 2),
-        ("labels", getLabels, null, 2),
-        ("classList", getClassList, null, 2),
-        ("lang", getLang, setLang, 0),
-        ("value", getValue, setValue, 0),
-        ("checked", getChecked, setChecked, 0),
-        ("selectionDirection", getSelectionDirection, null, 2),
-        ("selectionStart", getSelectionStart, setSelectionStart, 0),
-        ("selectionEnd", getSelectionEnd, setSelectionEnd, 0),
-        ("validity", getValidity, null, 2),
-        ("validationMessage", getValidationMessage, null, 2),
-        ("selectedIndex", getSelectedIndex, setSelectedIndex, 0),
-        ("max", getGaugeMax, setGaugeMax, 0),
-        ("min", getGaugeMin, setGaugeMin, 0),
-        ("low", getGaugeLow, setGaugeLow, 0),
-        ("high", getGaugeHigh, setGaugeHigh, 0),
-        ("optimum", getGaugeOptimum, setGaugeOptimum, 0),
-        ("position", getGaugePosition, null, 0),
-        ("open", getOpen, setOpen, 0),
-        ("hidden", getHidden, setHidden, 0),
-        ("returnValue", getReturnValue, setReturnValue, 0),
-        ("offsetWidth", getOffsetWidth, null, 2),
-        ("offsetHeight", getOffsetHeight, null, 2),
-        ("clientWidth", getClientWidth, null, 2),
-        ("clientHeight", getClientHeight, null, 2),
-        ("clientLeft", getClientLeft, null, 2),
-        ("clientTop", getClientTop, null, 2),
-        ("shadowRoot", getShadowRoot, null, 2),
-        ("content", getTemplateContent, null, 2),
-        ("name", getSlotName, setSlotName, 0),
-        ("assignedSlot", getAssignedSlot, null, 2),
-        ("ownerDocument", getOwnerDocument, null, 2),
-        ("style", getStyle, null, 2)
-    ];
+    [];
 
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
     [
@@ -5476,8 +5485,10 @@ internal sealed class DomBindings : IDisposable
         return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "href", ToManagedString(ctx, value)));
     }
 
+    // S2 correction: the rel gate gains HTMLFormElement (the
+    // pre-S2 gate predates the form interface's rel attribute).
     private static bool IsRelElement(BrowserDocument.Node node) =>
-        node.Name is "link" or "a" or "area";
+        node.Name is "link" or "a" or "area" or "form";
 
     private static IntPtr GetRel(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
@@ -5502,9 +5513,44 @@ internal sealed class DomBindings : IDisposable
         (name.Equals("input", StringComparison.OrdinalIgnoreCase) || name.Equals("button", StringComparison.OrdinalIgnoreCase)
          || name.Equals("textarea", StringComparison.OrdinalIgnoreCase) || name.Equals("select", StringComparison.OrdinalIgnoreCase));
 
+    private static bool IsInputElement(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } name && name.Equals("input", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The validity / validationMessage accessor
+    /// population (S2 over-serving correction): the form controls
+    /// plus fieldset and output. The form element is NOT in the
+    /// set -- it carries the checkValidity / reportValidity
+    /// methods (IsValidityTarget below keeps it, as Chrome does)
+    /// but no validity attribute; the pre-S2 table served the
+    /// accessors on every form control AND, through the shared
+    /// table, on form and everything else.</summary>
+    private static bool IsValidityAccessorTarget(BrowserDocument.Node node) =>
+        IsFormControl(node) || (node.Kind == BrowserNodeKind.Element && node.Name is { } name
+            && (name.Equals("fieldset", StringComparison.OrdinalIgnoreCase) || name.Equals("output", StringComparison.OrdinalIgnoreCase)));
+
     private static bool IsGauge(BrowserDocument.Node node) =>
         node.Kind == BrowserNodeKind.Element && node.Name is { } name
         && (name.Equals("progress", StringComparison.OrdinalIgnoreCase) || name.Equals("meter", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The descendant text of a node (the GetTextContent
+    /// aggregation), for the value reflections whose IDL value is
+    /// text-defined (output, and option when it carries no value
+    /// attribute).</summary>
+    private static string TextContentOf(DomBindings bindings, BrowserDocument.Node node)
+    {
+        var builder = new StringBuilder();
+        foreach (var descendant in bindings.document.Descendants(node))
+            if (descendant.Kind == BrowserNodeKind.Text) builder.Append(descendant.Text);
+        return builder.ToString();
+    }
+
+    /// <summary>A long-valued content attribute (li.value): the
+    /// attribute parsed as a long, 0 when absent or unparseable.</summary>
+    private static long ParseLongAttribute(BrowserDocument.Node node, string attribute)
+    {
+        var raw = node.GetAttribute(attribute);
+        return raw is not null && long.TryParse(raw.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+    }
 
     private static IntPtr GetValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
@@ -5519,6 +5565,24 @@ internal sealed class DomBindings : IDisposable
             if (target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase))
                 return JSValueMakeNumber(ctx, GaugeValues.Progress(target.Node).Value ?? 0);
             return JSValueMakeNumber(ctx, GaugeValues.Meter(target.Node).Value);
+        }
+        // The value population beyond the state-backed controls
+        // (S2): data reflects its value attribute as a string, li
+        // as a long, option is its value attribute or (absent the
+        // attribute) its text, output is its text content. The
+        // pre-S2 gate answered undefined for all four -- the
+        // accessor was homed on their interfaces in this step,
+        // so the population had to be served, not just moved.
+        if (target.Node.Name is { } valueName)
+        {
+            if (valueName.Equals("data", StringComparison.OrdinalIgnoreCase))
+                return MakeString(ctx, target.Node.GetAttribute("value") ?? "");
+            if (valueName.Equals("li", StringComparison.OrdinalIgnoreCase))
+                return JSValueMakeNumber(ctx, ParseLongAttribute(target.Node, "value"));
+            if (valueName.Equals("option", StringComparison.OrdinalIgnoreCase))
+                return MakeString(ctx, target.Node.GetAttribute("value") ?? TextContentOf(target.Bindings, target.Node));
+            if (valueName.Equals("output", StringComparison.OrdinalIgnoreCase))
+                return MakeString(ctx, TextContentOf(target.Bindings, target.Node));
         }
         if (!IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
         // The host's control state is the live value; without a bridge
@@ -5538,6 +5602,30 @@ internal sealed class DomBindings : IDisposable
             return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "value",
                 number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         }
+        // The setter half of the S2 value population extension:
+        // data and option write the value attribute, li writes
+        // the long, output replaces its text content.
+        if (target.Node.Name is { } setName)
+        {
+            if (setName.Equals("data", StringComparison.OrdinalIgnoreCase) || setName.Equals("option", StringComparison.OrdinalIgnoreCase))
+                return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "value", ToManagedString(ctx, value)));
+            if (setName.Equals("li", StringComparison.OrdinalIgnoreCase))
+            {
+                var number = (long)JSValueToNumber(ctx, value, out _);
+                return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "value",
+                    number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            }
+            if (setName.Equals("output", StringComparison.OrdinalIgnoreCase))
+            {
+                var outputText = ToManagedString(ctx, value);
+                return Guard(ctx, ref exception, () =>
+                {
+                    var document = target.Bindings.document;
+                    foreach (var child in target.Node.Children) document.Remove(target.Node, child);
+                    if (outputText.Length > 0) document.Insert(target.Node, document.CreateText(outputText));
+                });
+            }
+        }
         if (!IsFormControl(target.Node)) return false;
         var text = ToManagedString(ctx, value);
         if (target.Bindings.controls is { } bridge) bridge.SetControlValue(target.Node.Id, text);
@@ -5552,6 +5640,13 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
+        // HTMLInputElement's max and min are STRING reflections
+        // of the content attributes (S2): the gauge accessors
+        // homed on HTMLInputElement.prototype for those two
+        // names answer here, ahead of the gauge gate. The
+        // pre-S2 table answered undefined for them on input.
+        if (target is not null && attribute is "max" or "min" && IsInputElement(target.Node))
+            return MakeString(ctx, target.Node.GetAttribute(attribute) ?? "");
         if (target is null || !IsGauge(target.Node)) return JSValueMakeUndefined(ctx);
         bool progress = target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase);
         var meter = GaugeValues.Meter(target.Node);
@@ -5570,6 +5665,10 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
+        // The setter half of the input max / min string
+        // reflection: the attribute is written verbatim.
+        if (target is not null && attribute is "max" or "min" && IsInputElement(target.Node))
+            return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute, ToManagedString(ctx, value)));
         if (target is null || !IsGauge(target.Node)) return false;
         bool progress = target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase);
         if (progress && attribute != "max") return false;
@@ -5602,7 +5701,9 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target is null || !IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
+        // S2 correction: checked is HTMLInputElement's member
+        // only (the pre-S2 gate served it on every form control).
+        if (target is null || !IsInputElement(target.Node)) return JSValueMakeUndefined(ctx);
         // The host's control state is the live checked state; without a
         // bridge, the checked attribute is all there is.
         var value = target.Bindings.controls?.GetControlChecked(target.Node.Id) ?? target.Node.GetAttribute("checked") is not null;
@@ -5712,8 +5813,18 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target is null || !IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
-        if (target.Bindings.controls?.GetValidity(target.Node.Id) is not { } validity) return JSValueMakeUndefined(ctx);
+        if (target is null || !IsValidityAccessorTarget(target.Node)) return JSValueMakeUndefined(ctx);
+        var record = target.Bindings.controls?.GetValidity(target.Node.Id);
+        // The form controls keep the pre-S2 answer when the
+        // bridge holds no record (undefined). fieldset and
+        // output -- the pair this step's correction adds to the
+        // set -- have no per-node bridge record by construction,
+        // so they synthesize the all-clear state: every flag
+        // false, valid true. A fieldset whose descendants are
+        // invalid still reads all-clear here; aggregating
+        // descendant validity is bridge work this step does not
+        // claim (recorded in the ledger).
+        if (record is null && IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
         var result = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
         void SetFlag(string flagName, bool flagValue)
         {
@@ -5721,16 +5832,16 @@ internal sealed class DomBindings : IDisposable
             JSObjectSetProperty(ctx, result, jsName, JSValueMakeBoolean(ctx, flagValue), 0, out _);
             JSStringRelease(jsName);
         }
-        SetFlag("valueMissing", validity.ValueMissing);
-        SetFlag("typeMismatch", validity.TypeMismatch);
-        SetFlag("patternMismatch", validity.PatternMismatch);
-        SetFlag("tooLong", validity.TooLong);
-        SetFlag("tooShort", validity.TooShort);
-        SetFlag("rangeUnderflow", validity.RangeUnderflow);
-        SetFlag("rangeOverflow", validity.RangeOverflow);
-        SetFlag("stepMismatch", validity.StepMismatch);
-        SetFlag("customError", validity.CustomError);
-        SetFlag("valid", validity.Valid);
+        SetFlag("valueMissing", record?.ValueMissing ?? false);
+        SetFlag("typeMismatch", record?.TypeMismatch ?? false);
+        SetFlag("patternMismatch", record?.PatternMismatch ?? false);
+        SetFlag("tooLong", record?.TooLong ?? false);
+        SetFlag("tooShort", record?.TooShort ?? false);
+        SetFlag("rangeUnderflow", record?.RangeUnderflow ?? false);
+        SetFlag("rangeOverflow", record?.RangeOverflow ?? false);
+        SetFlag("stepMismatch", record?.StepMismatch ?? false);
+        SetFlag("customError", record?.CustomError ?? false);
+        SetFlag("valid", record?.Valid ?? true);
         return result;
     }
 
@@ -5738,7 +5849,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target is null || !IsFormControl(target.Node)) return MakeString(ctx, "");
+        if (target is null || !IsValidityAccessorTarget(target.Node)) return MakeString(ctx, "");
         return MakeString(ctx, target.Bindings.controls?.GetValidationMessage(target.Node.Id) ?? "");
     }
 
@@ -5989,7 +6100,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target is null || !IsFormControl(target.Node)) return false;
+        if (target is null || !IsInputElement(target.Node)) return false;
         var on = JSValueToBoolean(ctx, value);
         if (target.Bindings.controls is { } bridge) bridge.SetControlChecked(target.Node.Id, on);
         else if (on) target.Bindings.document.SetAttribute(target.Node, "checked", "");
@@ -7487,8 +7598,18 @@ internal sealed class DomBindings : IDisposable
         // the marker property drives instanceof via hasInstance,
         // and the prototype is set (safe on a classless object -
         // the MakeWrapper hazard applies to class objects).
+        // S2 branch correction: the own values are assigned
+        // BEFORE the prototype is set. Since this step,
+        // Node.prototype carries registered accessors for
+        // nodeType / nodeName / nodeValue / ownerDocument, and a
+        // [[Set]] on the already-re-prototyped object dispatches
+        // to the branded nodeValue setter, which rejects the
+        // non-node receiver (Illegal invocation). Assigned while
+        // the chain is still Object.prototype, the values land
+        // as own data properties and shadow the accessors --
+        // the masquerade's intent all along. (A real per-kind
+        // DocumentType wrapper is S3's ancestry work.)
         var obj = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
-        if (bindings.documentTypePrototype != IntPtr.Zero) JSObjectSetPrototype(ctx, obj, bindings.documentTypePrototype);
         SetPropStatic(ctx, obj, "__nctDocumentType", JSValueMakeBoolean(ctx, true));
         SetPropStatic(ctx, obj, "name", MakeString(ctx, name));
         SetPropStatic(ctx, obj, "nodeName", MakeString(ctx, name));
@@ -7500,6 +7621,7 @@ internal sealed class DomBindings : IDisposable
             state.OwnerKey is { } key && bindings.detachedDocuments.TryGetValue(key, out var owner)
                 ? owner.Object
                 : bindings.WrapNode(bindings.document.DocumentNode));
+        if (bindings.documentTypePrototype != IntPtr.Zero) JSObjectSetPrototype(ctx, obj, bindings.documentTypePrototype);
         return obj;
     }
 
@@ -10443,6 +10565,22 @@ internal sealed class DomBindings : IDisposable
         document.HostOf(node) is not null,
         BrowserDocument.IsTemplateElement(node));
 
+    /// <summary>One per-interface brand population (S2): an HTML
+    /// element (the classification's IsHtmlElement) under one tag
+    /// name. The name comparison is case-insensitive, matching
+    /// the classification's own script-element population. The
+    /// namespace condition is the classification's own Namespace
+    /// field: the SVG-subtree walk cannot see a DETACHED foreign
+    /// element (a createElementNS rect has no svg ancestor), so
+    /// without it a detached SVG element would pass an HTML
+    /// interface's brand; the S2 faces probe measured exactly
+    /// that on the hidden borrow. Attached foreign elements are
+    /// already excluded by the subtree walk.</summary>
+    private static bool IsHtmlTag(NodeInterfaceClassification classification, string tag) =>
+        classification.IsHtmlElement
+        && classification.Namespace is null or "http://www.w3.org/1999/xhtml"
+        && string.Equals(classification.Name, tag, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Receiver brands for migrated members. The brand is
     /// the wrapper's private data (a genuine bindings Target),
     /// independent of the receiver's prototype chain, so a forged
@@ -10453,7 +10591,23 @@ internal sealed class DomBindings : IDisposable
     /// wrapper's chain and by forged .call from any wrapper);
     /// Fragment adds fragment-ness (a tracked fragment id or a
     /// shadow root), for the same reason.</summary>
-    private enum ReceiverBrand { Node, Document, Fragment, ElementStrict, ScriptElement, CharacterData, Text }
+    private enum ReceiverBrand
+    {
+        Node, Document, Fragment, ElementStrict, ScriptElement, CharacterData, Text,
+        // S2: the generalized Element brand, the HTMLElement
+        // brand, the HTMLMediaElement brand and one brand per
+        // per-element interface S2 homes accessors on. Every
+        // population is composed from the classification in
+        // BrandTarget (the S0 seam's intended use).
+        Element, HtmlElement, HtmlMediaElement,
+        HtmlInputElement, HtmlTextAreaElement, HtmlSelectElement, HtmlButtonElement,
+        HtmlFieldSetElement, HtmlOutputElement, HtmlMeterElement, HtmlProgressElement,
+        HtmlDataElement, HtmlLiElement, HtmlOptionElement, HtmlLabelElement,
+        HtmlFormElement, HtmlIFrameElement, HtmlAnchorElement, HtmlAreaElement,
+        HtmlBaseElement, HtmlLinkElement, HtmlImageElement, HtmlSourceElement,
+        HtmlTrackElement, HtmlEmbedElement, HtmlDetailsElement, HtmlDialogElement,
+        HtmlTemplateElement, HtmlSlotElement,
+    }
 
     private static Target? BrandTarget(ReceiverBrand brand, IntPtr receiver)
     {
@@ -10498,6 +10652,67 @@ internal sealed class DomBindings : IDisposable
             // class. splitText is its first member.
             ReceiverBrand.Text => classification.IsText ? target : null,
             ReceiverBrand.Fragment => classification.IsFragment || classification.IsShadowRoot ? target : null,
+            // The S2 Element brand: the pure element population
+            // -- an Element-kind node that is neither a fragment,
+            // a template content nor a shadow root. Element's own
+            // members and the two mixin members homed on
+            // HTMLElement.prototype (dataset, style -- their
+            // declaring mixins cover HTML, SVG and MathML
+            // elements alike) validate against it. ElementStrict
+            // above remains matches' brand until S3 unifies the
+            // two (it does not exclude template contents).
+            ReceiverBrand.Element => classification.IsElement
+                && !classification.IsShadowRoot ? target : null,
+            // The S2 HTMLElement brand: the pure HTML element
+            // population (the classification's IsHtmlElement,
+            // minus the fragment / template-content / shadow
+            // records S4 owns), with the classification's
+            // Namespace field excluding detached foreign
+            // elements the subtree walk cannot see (see
+            // IsHtmlTag). lang, hidden and the offset
+            // accessors validate against it; SVG and MathML
+            // elements reaching HTMLElement.prototype through
+            // the shared class chain are rejected (Chrome leaves
+            // the names absent there -- the throw-on-read is the
+            // recorded S3 ancestry wart class).
+            ReceiverBrand.HtmlElement => classification.IsHtmlElement
+                && !classification.IsFragment
+                && !classification.IsTemplateContent
+                && !classification.IsShadowRoot
+                && classification.Namespace is null or "http://www.w3.org/1999/xhtml" ? target : null,
+            // The per-interface brands (S2): the classification's
+            // HTML element population under one tag name -- the
+            // population WrapElement gives the interface's
+            // dedicated class. The fragment / template-content /
+            // shadow records never carry a tag name, so the name
+            // test alone excludes them.
+            ReceiverBrand.HtmlMediaElement => IsHtmlTag(classification, "audio") || IsHtmlTag(classification, "video") ? target : null,
+            ReceiverBrand.HtmlInputElement => IsHtmlTag(classification, "input") ? target : null,
+            ReceiverBrand.HtmlTextAreaElement => IsHtmlTag(classification, "textarea") ? target : null,
+            ReceiverBrand.HtmlSelectElement => IsHtmlTag(classification, "select") ? target : null,
+            ReceiverBrand.HtmlButtonElement => IsHtmlTag(classification, "button") ? target : null,
+            ReceiverBrand.HtmlFieldSetElement => IsHtmlTag(classification, "fieldset") ? target : null,
+            ReceiverBrand.HtmlOutputElement => IsHtmlTag(classification, "output") ? target : null,
+            ReceiverBrand.HtmlMeterElement => IsHtmlTag(classification, "meter") ? target : null,
+            ReceiverBrand.HtmlProgressElement => IsHtmlTag(classification, "progress") ? target : null,
+            ReceiverBrand.HtmlDataElement => IsHtmlTag(classification, "data") ? target : null,
+            ReceiverBrand.HtmlLiElement => IsHtmlTag(classification, "li") ? target : null,
+            ReceiverBrand.HtmlOptionElement => IsHtmlTag(classification, "option") ? target : null,
+            ReceiverBrand.HtmlLabelElement => IsHtmlTag(classification, "label") ? target : null,
+            ReceiverBrand.HtmlFormElement => IsHtmlTag(classification, "form") ? target : null,
+            ReceiverBrand.HtmlIFrameElement => IsHtmlTag(classification, "iframe") ? target : null,
+            ReceiverBrand.HtmlAnchorElement => IsHtmlTag(classification, "a") ? target : null,
+            ReceiverBrand.HtmlAreaElement => IsHtmlTag(classification, "area") ? target : null,
+            ReceiverBrand.HtmlBaseElement => IsHtmlTag(classification, "base") ? target : null,
+            ReceiverBrand.HtmlLinkElement => IsHtmlTag(classification, "link") ? target : null,
+            ReceiverBrand.HtmlImageElement => IsHtmlTag(classification, "img") ? target : null,
+            ReceiverBrand.HtmlSourceElement => IsHtmlTag(classification, "source") ? target : null,
+            ReceiverBrand.HtmlTrackElement => IsHtmlTag(classification, "track") ? target : null,
+            ReceiverBrand.HtmlEmbedElement => IsHtmlTag(classification, "embed") ? target : null,
+            ReceiverBrand.HtmlDetailsElement => IsHtmlTag(classification, "details") ? target : null,
+            ReceiverBrand.HtmlDialogElement => IsHtmlTag(classification, "dialog") ? target : null,
+            ReceiverBrand.HtmlTemplateElement => classification.IsTemplateElement ? target : null,
+            ReceiverBrand.HtmlSlotElement => IsHtmlTag(classification, "slot") ? target : null,
             _ => null,
         };
         if (accepted is null && QsTraceEnabled)
@@ -10978,24 +11193,33 @@ internal sealed class DomBindings : IDisposable
         documentTypePrototype = MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
         templateElementPrototype = MakeInterface("HTMLTemplateElement", htmlElementPrototype, InterfaceKind.Illegal);
         documentFragmentPrototype = MakeInterface("DocumentFragment", nodePrototype, InterfaceKind.Illegal);
-        // CharacterData's prototype parent is Element.prototype,
-        // not Node.prototype (a recorded inversion): character-data
-        // wrappers splice onto CharacterData.prototype (see
-        // InstallMigratedMembers), and they must keep resolving the
-        // Element surface they reach today through the shared
-        // element class -- frameworks call Element members on
-        // comment nodes (the section-145 lesson). instanceof is
-        // hasInstance-based, not chain-based, so the inversion
-        // does not leak there.
-        characterDataPrototype = MakeInterface("CharacterData", elementPrototype, InterfaceKind.Illegal);
+        // CharacterData's prototype parent is Node.prototype --
+        // the spec chain. Until S2's pulled-forward piece it was
+        // Element.prototype (the recorded ancestry inversion):
+        // character-data chains then reached the registered
+        // Element accessors, whose brand rejected text and
+        // comment receivers with a TypeError where Chrome leaves
+        // the names absent -- and the rejection aborted kevlar's
+        // template stamp walk (it reads localName on every node
+        // it visits; the S2 landmark deficit, see the ledger).
+        // S3 owned the fix; the landmark evidence pulled it
+        // forward into S2 -- the S1 Text precedent applied to
+        // the parent interface itself. The one Element-prototype
+        // surface character data legitimately keeps is the
+        // NonDocumentTypeChildNode pair, and it keeps it by
+        // homing, not by ancestry: the pair is registered on
+        // CharacterData.prototype as well (InstallMigratedMembers
+        // group 8b), the WebIDL shape -- the mixin is included
+        // by both Element and CharacterData. instanceof is
+        // hasInstance-based, not chain-based, so the
+        // re-parenting does not move it.
+        characterDataPrototype = MakeInterface("CharacterData", nodePrototype, InterfaceKind.Illegal);
         // Text.prototype's parent is CharacterData.prototype
         // (the spec chain, and the S1 splice's coherence
         // condition): text wrappers splice onto Text.prototype,
         // and the registered CharacterData members (data /
-        // length, the data methods) must stay reachable through
-        // it, as must the Element surface beyond (the
-        // NonDocumentTypeChildNode accessors registered on
-        // Element.prototype). Before S1 it parented to
+        // length, the data methods, the sibling accessors) must
+        // stay reachable through it. Before S1 it parented to
         // Node.prototype and no instance chain passed through
         // it at all. Comment.prototype keeps its Node parent
         // until S3.
@@ -11219,6 +11443,167 @@ internal sealed class DomBindings : IDisposable
             ("replaceData", CallReplaceData, 3));
         DefineRegisteredMethods(textPrototype, ReceiverBrand.Text,
             ("splitText", CallSplitText, 1));
+        // (8b) NonDocumentTypeChildNode on CharacterData (S2's
+        // pulled-forward re-parenting): the sibling pair is
+        // included by CharacterData as well as by Element, so
+        // alongside the re-parenting (CharacterData.prototype's
+        // parent is Node.prototype now, not Element.prototype)
+        // the pair is homed here under the CharacterData brand
+        // -- the same getters group (3) registered on
+        // Element.prototype under the Node brand, one
+        // authoritative operation per including interface, the
+        // WebIDL mixin shape. Until this change text and comment
+        // wrappers reached the pair through the inversion;
+        // section 165 pins their service on a text node.
+        DefineRegisteredAccessors(characterDataPrototype, ReceiverBrand.CharacterData,
+            ("previousElementSibling", GetPreviousElementSibling, null),
+            ("nextElementSibling", GetNextElementSibling, null));
+        // (10) Interface migration S2: the 47 ElementValues table
+        // accessors move home -- Node's four to Node.prototype,
+        // Element's eleven to Element.prototype, the mixin
+        // members to their mixin surfaces as homed here
+        // (dataset and style on HTMLElement.prototype under the
+        // Element brand, assignedSlot on Element.prototype and
+        // Text.prototype), HTMLElement's own on
+        // HTMLElement.prototype, and the per-element-interface
+        // accessors on their individual interfaces under
+        // per-interface brands, each behind a dedicated wrapper
+        // class spliced onto the interface prototype (below).
+        // The S0 inventory's over-serving corrections land in
+        // the same change, in the implementations: checked is
+        // input-only, the validity set is the six candidates
+        // (form excluded, fieldset and output included), the
+        // rel gate gains form, labels is registered on the
+        // labelable interfaces only. SVGAElement's href and rel
+        // are the recorded exception (S2b): no SVG interface
+        // chain exists in the bindings to home them on, and the
+        // name-based gates that served SVG anchors from the
+        // table go with the table.
+        DefineRegisteredAccessors(nodePrototype, ReceiverBrand.Node,
+            ("nodeType", GetNodeType, null),
+            ("nodeName", GetNodeName, null),
+            ("nodeValue", GetNodeValue, SetNodeValue),
+            ("ownerDocument", GetOwnerDocument, null));
+        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
+            ("tagName", GetTagName, null),
+            ("namespaceURI", GetNamespaceURI, null),
+            ("prefix", GetPrefix, null),
+            ("localName", GetLocalName, null),
+            ("id", GetId, SetId),
+            ("classList", GetClassList, null),
+            ("shadowRoot", GetShadowRoot, null),
+            ("clientWidth", GetClientWidth, null),
+            ("clientHeight", GetClientHeight, null),
+            ("clientLeft", GetClientLeft, null),
+            ("clientTop", GetClientTop, null));
+        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
+            ("assignedSlot", GetAssignedSlot, null));
+        DefineRegisteredAccessors(textPrototype, ReceiverBrand.Text,
+            ("assignedSlot", GetAssignedSlot, null));
+        DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.Element,
+            ("dataset", GetDataset, null),
+            ("style", GetStyle, null));
+        DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.HtmlElement,
+            ("lang", GetLang, SetLang),
+            ("hidden", GetHidden, SetHidden),
+            ("offsetWidth", GetOffsetWidth, null),
+            ("offsetHeight", GetOffsetHeight, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLInputElement"], ReceiverBrand.HtmlInputElement,
+            ("value", GetValue, SetValue),
+            ("checked", GetChecked, SetChecked),
+            ("validity", GetValidity, null),
+            ("validationMessage", GetValidationMessage, null),
+            ("selectionStart", GetSelectionStart, SetSelectionStart),
+            ("selectionEnd", GetSelectionEnd, SetSelectionEnd),
+            ("selectionDirection", GetSelectionDirection, null),
+            ("labels", GetLabels, null),
+            ("src", GetSrc, SetSrc),
+            ("max", GetGaugeMax, SetGaugeMax),
+            ("min", GetGaugeMin, SetGaugeMin));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTextAreaElement"], ReceiverBrand.HtmlTextAreaElement,
+            ("value", GetValue, SetValue),
+            ("validity", GetValidity, null),
+            ("validationMessage", GetValidationMessage, null),
+            ("selectionStart", GetSelectionStart, SetSelectionStart),
+            ("selectionEnd", GetSelectionEnd, SetSelectionEnd),
+            ("selectionDirection", GetSelectionDirection, null),
+            ("labels", GetLabels, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLSelectElement"], ReceiverBrand.HtmlSelectElement,
+            ("value", GetValue, SetValue),
+            ("validity", GetValidity, null),
+            ("validationMessage", GetValidationMessage, null),
+            ("selectedIndex", GetSelectedIndex, SetSelectedIndex),
+            ("labels", GetLabels, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLButtonElement"], ReceiverBrand.HtmlButtonElement,
+            ("value", GetValue, SetValue),
+            ("validity", GetValidity, null),
+            ("validationMessage", GetValidationMessage, null),
+            ("labels", GetLabels, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLFieldSetElement"], ReceiverBrand.HtmlFieldSetElement,
+            ("validity", GetValidity, null),
+            ("validationMessage", GetValidationMessage, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLOutputElement"], ReceiverBrand.HtmlOutputElement,
+            ("value", GetValue, SetValue),
+            ("validity", GetValidity, null),
+            ("validationMessage", GetValidationMessage, null),
+            ("labels", GetLabels, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMeterElement"], ReceiverBrand.HtmlMeterElement,
+            ("value", GetValue, SetValue),
+            ("min", GetGaugeMin, SetGaugeMin),
+            ("max", GetGaugeMax, SetGaugeMax),
+            ("low", GetGaugeLow, SetGaugeLow),
+            ("high", GetGaugeHigh, SetGaugeHigh),
+            ("optimum", GetGaugeOptimum, SetGaugeOptimum),
+            ("labels", GetLabels, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLProgressElement"], ReceiverBrand.HtmlProgressElement,
+            ("value", GetValue, SetValue),
+            ("max", GetGaugeMax, SetGaugeMax),
+            ("position", GetGaugePosition, null),
+            ("labels", GetLabels, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDataElement"], ReceiverBrand.HtmlDataElement,
+            ("value", GetValue, SetValue));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLLIElement"], ReceiverBrand.HtmlLiElement,
+            ("value", GetValue, SetValue));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLOptionElement"], ReceiverBrand.HtmlOptionElement,
+            ("value", GetValue, SetValue));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLLabelElement"], ReceiverBrand.HtmlLabelElement,
+            ("control", GetLabelControl, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLFormElement"], ReceiverBrand.HtmlFormElement,
+            ("rel", GetRel, SetRel));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLIFrameElement"], ReceiverBrand.HtmlIFrameElement,
+            ("src", GetSrc, SetSrc),
+            ("contentDocument", GetIframeRealm, null),
+            ("contentWindow", GetIframeRealm, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLAnchorElement"], ReceiverBrand.HtmlAnchorElement,
+            ("href", GetHref, SetHref),
+            ("rel", GetRel, SetRel));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLAreaElement"], ReceiverBrand.HtmlAreaElement,
+            ("href", GetHref, SetHref),
+            ("rel", GetRel, SetRel));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLBaseElement"], ReceiverBrand.HtmlBaseElement,
+            ("href", GetHref, SetHref));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLLinkElement"], ReceiverBrand.HtmlLinkElement,
+            ("href", GetHref, SetHref),
+            ("rel", GetRel, SetRel));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLImageElement"], ReceiverBrand.HtmlImageElement,
+            ("src", GetSrc, SetSrc));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLSourceElement"], ReceiverBrand.HtmlSourceElement,
+            ("src", GetSrc, SetSrc));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTrackElement"], ReceiverBrand.HtmlTrackElement,
+            ("src", GetSrc, SetSrc));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLEmbedElement"], ReceiverBrand.HtmlEmbedElement,
+            ("src", GetSrc, SetSrc));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMediaElement"], ReceiverBrand.HtmlMediaElement,
+            ("src", GetSrc, SetSrc));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDetailsElement"], ReceiverBrand.HtmlDetailsElement,
+            ("open", GetOpen, SetOpen));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDialogElement"], ReceiverBrand.HtmlDialogElement,
+            ("open", GetOpen, SetOpen),
+            ("returnValue", GetReturnValue, SetReturnValue));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTemplateElement"], ReceiverBrand.HtmlTemplateElement,
+            ("content", GetTemplateContent, null));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLSlotElement"], ReceiverBrand.HtmlSlotElement,
+            ("name", GetSlotName, SetSlotName));
         // document.currentScript (DS1): the coordinator-owned
         // stack's top, or null outside classic script execution.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
@@ -11227,11 +11612,29 @@ internal sealed class DomBindings : IDisposable
         // through the interface prototypes. The shadow wrapper
         // class splices in InstallCustomElements (its class is
         // created there, after this runs).
-        SpliceClassPrototype(elementClass, elementPrototype);
+        // S2 retarget: the shared element class splices onto
+        // HTMLElement.prototype, not Element.prototype. Every
+        // element chain still reaches Element.prototype (it is
+        // HTMLElement.prototype's parent), but the text and
+        // comment chains -- which pass through
+        // CharacterData.prototype, Node.prototype's child since
+        // S2's pulled-forward re-parenting removed the recorded
+        // inversion -- never pass Element.prototype or
+        // HTMLElement.prototype at all: a comment's dataset is
+        // genuinely absent (Chrome's shape, and the census
+        // expectation this step promotes), not present-but-
+        // throwing under a brand.
+        SpliceClassPrototype(elementClass, htmlElementPrototype);
         SpliceClassPrototype(documentClass, documentPrototype);
         SpliceClassPrototype(scriptElementClass, scriptElementPrototype);
         SpliceClassPrototype(characterDataClass, characterDataPrototype);
         SpliceClassPrototype(textClass, textPrototype);
+        // S2: the dedicated per-interface classes splice onto
+        // their interface prototypes (the splice roots each
+        // class prototype, section 144 machinery).
+        foreach (var (interfaceName, jsClass) in tagInterfaceClasses)
+            if (tagInterfacePrototypes.TryGetValue(interfaceName, out var prototype))
+                SpliceClassPrototype(jsClass, prototype);
     }
 
     /// <summary>Installs the EventTarget interface from the
@@ -11344,6 +11747,10 @@ internal sealed class DomBindings : IDisposable
     private void InstallElementInterfaces()
     {
         var mediaPrototype = MakeInterface("HTMLMediaElement", htmlElementPrototype, InterfaceKind.Illegal);
+        // S2: the media prototype is captured with the rest --
+        // the media accessors (src) register on it in
+        // InstallMigratedMembers group 10.
+        tagInterfacePrototypes["HTMLMediaElement"] = mediaPrototype;
         foreach (var name in TagInterfaces.Keys)
         {
             if (name is "HTMLMediaElement") continue;
@@ -11353,7 +11760,15 @@ internal sealed class DomBindings : IDisposable
             // InstallMigratedMembers registers the genuine
             // members on it and splices the dedicated class.
             if (name is "HTMLScriptElement") scriptElementPrototype = prototype;
+            // S2: every tag interface prototype is captured, so
+            // group 10 can register the per-interface accessors
+            // on their declaring prototypes and splice the
+            // dedicated classes onto them.
+            tagInterfacePrototypes[name] = prototype;
         }
+        // HTMLTemplateElement predates the table (created in
+        // InstallInterfaces); capture it with the rest.
+        tagInterfacePrototypes["HTMLTemplateElement"] = templateElementPrototype;
         MakeInterface("HTMLUnknownElement", htmlElementPrototype, InterfaceKind.Illegal);
         // Referenced by the kevlar build's decorator metadata only;
         // the engine has no fenced-frame element kind, so this is a
@@ -18735,10 +19150,18 @@ internal sealed class DomBindings : IDisposable
   }
   function shown(node, whatToShow) { return (whatToShow & (1 << (node.nodeType - 1))) !== 0; }
   function walkerResult(node, whatToShow, filter) {
-    var r = filterValue(filter, node);
-    if (r === REJECT) return REJECT;
+    // The spec's filter order (S2 branch correction): the
+    // whatToShow test runs BEFORE the page's filter is invoked,
+    // so the filter is never called on a node outside the mask.
+    // The pre-S2 order invoked the filter on every visited node;
+    // a filter reading an Element member (n.id) on a text node
+    // was answered harmlessly by the shared class table then,
+    // and throws Illegal invocation now that id is a branded
+    // Element.prototype accessor -- the branch difference, not
+    // a reason to restore the table. The iterator below always
+    // had this order.
     if (!shown(node, whatToShow)) return SKIP;
-    return r;
+    return filterValue(filter, node);
   }
   function successorAfterSubtree(node, root) {
     var n = node;
@@ -19243,6 +19666,8 @@ internal sealed class DomBindings : IDisposable
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
         if (characterDataClass != IntPtr.Zero) JSClassRelease(characterDataClass);
         if (textClass != IntPtr.Zero) JSClassRelease(textClass);
+        foreach (var jsClass in tagInterfaceClasses.Values) if (jsClass != IntPtr.Zero) JSClassRelease(jsClass);
+        tagInterfaceClasses.Clear();
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
         if (navigatorClass != IntPtr.Zero) JSClassRelease(navigatorClass);
         if (classListClass != IntPtr.Zero) JSClassRelease(classListClass);
