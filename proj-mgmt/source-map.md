@@ -31,6 +31,8 @@ nct-browser repo root unless stated.
   realm-owned binding state and no process-global Window prototype.
   Option B (amending the shim hooks for any API global) is the accepted
   fallback and remains unneeded.
+- **Component sourcing:** JavaScriptCore is an adopted component —
+  `components/existing-components.md`.
 
 ## 2. DOM bindings
 
@@ -50,6 +52,9 @@ nct-browser repo root unless stated.
   prototypes. Known debt: the shared wrapper historically exposed
   `Element` methods on non-Element wrappers (interface-exposure /
   receiver-brand coherence, facts.md §3).
+- **Component sourcing:** value serialization/transfer for bindings
+  (IndexedDB exposure, messaging) is the subject of a prospective
+  investigation — `components/structured-clone.md`.
 
 ## 3. Native lifetime
 
@@ -113,6 +118,9 @@ nct-browser repo root unless stated.
   state. Child frames carry no engine/owner path of their own — they
   inherit the parent's execution boundary (per the browsing-context
   inventory; real child realms are future work).
+- **Component sourcing:** worker messaging and cross-realm transfer
+  will consume the outcome of the prospective structured-clone
+  investigation — `components/structured-clone.md`.
 
 ## 6. Mutation handling
 
@@ -147,6 +155,10 @@ nct-browser repo root unless stated.
 - **Boundary:** the DOM is a data tree, never a tree of UI controls.
   Engine changes land in the engine repo and are consumed through the
   submodule pin; the browser does not fork engine behaviour locally.
+- **Component sourcing:** lexbor (parsing) and the engine itself are
+  recorded in `components/existing-components.md`; Stylo is a deferred
+  alternative for the cascade — index entry in
+  `components/README.md`.
 
 ## 8. Painting
 
@@ -162,6 +174,11 @@ nct-browser repo root unless stated.
   acceleration structure (the §121 correction established this the hard
   way: the one failure was a harness assertion, not the plan).
   Snapshot paint reads a committed generation, not live document state.
+- **Component sourcing:** Skia is an adopted component —
+  `components/existing-components.md`. WebRender (deferred alternative
+  backend) and ANGLE (prospective WebGL candidate) are index entries
+  in `components/README.md`; both are prospective — neither is part of
+  the current painting path.
 
 ## 9. Layout comparison
 
@@ -201,3 +218,8 @@ nct-browser repo root unless stated.
   no late results reach a disposed or superseded page. Classic scripts
   are not CORS-gated; script-facing `fetch()` rules are recorded in the
   capability ledger.
+- **Component sourcing:** where an external component would handle
+  resources, this boundary governs — see the prospective media record,
+  `components/gstreamer-media.md` (NCT fetches through the checked
+  transport and supplies bytes; external machinery is never handed a
+  page URL to fetch itself).

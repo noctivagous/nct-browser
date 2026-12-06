@@ -346,3 +346,21 @@ knowledge findings:
   deferrable). The user is hands-off on this programme (2026-12-04):
   decisions are made and recorded by the agent, surfacing only genuine
   blockers, contradicting evidence, or destructive/out-of-scope steps.
+
+## 13. External component sourcing
+
+- NCT retains ownership of its defining browser architecture — the
+  document model, bindings, guideline layout engine, rendering
+  architecture, execution ownership, browsing-context model, and
+  web-platform security semantics — and adopts mature specialist
+  machinery through controlled integration boundaries (database
+  storage, media processing, codecs, real-time communications,
+  graphics acceleration) rather than reproducing it.
+- Working components are retained; **JavaScriptCore remains the
+  settled JavaScript engine** (user fixed point, 2026-12-05).
+- Candidates, adoption decisions, upstream evidence, and integration
+  mappings are maintained in `components/` (policy and index:
+  `components/README.md`). A prospective record there does **not**
+  establish adoption, and adoption of a component does not establish
+  that the corresponding capability is implemented — capability state
+  lives in the ledger.
