@@ -190,6 +190,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> scriptHandlerValues = new(StringComparer.Ordinal);
     private IntPtr scriptElementClass;
     private IntPtr characterDataClass;
+    private IntPtr textClass;
     private IntPtr scriptElementPrototype;
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
@@ -1281,6 +1282,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr nodePrototype;
     private IntPtr elementPrototype;
     private IntPtr characterDataPrototype;
+    private IntPtr textPrototype;
     private IntPtr htmlElementPrototype;
     private IntPtr documentPrototype;
     // A3.3 descriptor migration: the DocumentFragment and
@@ -1421,6 +1423,7 @@ internal sealed class DomBindings : IDisposable
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions(), eventTargetClass);
         scriptElementClass = CreateScriptElementClass();
         characterDataClass = CreateCharacterDataClass();
+        textClass = CreateTextClass();
         styleClass = CreateStyleClass();
         computedStyleClass = CreateComputedStyleClass();
             animationClass = CreateAnimationClass();
@@ -4839,10 +4842,14 @@ internal sealed class DomBindings : IDisposable
     {
         // Script elements take the dedicated HTMLScriptElement
         // class (DS1), so the registered interface members are in
-        // their chain; text and comment nodes take the dedicated
-        // CharacterData class, whose chain carries the registered
-        // data / length accessors; every other node takes the
-        // shared element class. SVG-subtree scripts keep the
+        // their chain; text nodes take the dedicated Text class
+        // (S1), whose chain carries splitText and, through
+        // Text.prototype's parent, the registered CharacterData
+        // members; comment nodes take the dedicated CharacterData
+        // class, whose chain carries the registered data / length
+        // accessors and the CharacterData methods; every other
+        // node takes the shared element class. SVG-subtree
+        // scripts keep the
         // shared class: they are SVGScriptElement territory, not
         // HTML scripts. The population tests are the S0
         // classification's (Classify, below); the class-
@@ -4852,6 +4859,8 @@ internal sealed class DomBindings : IDisposable
         var wrapperClass = elementClass;
         if (classification.IsScriptElement && scriptElementClass != IntPtr.Zero)
             wrapperClass = scriptElementClass;
+        else if (classification.IsText && textClass != IntPtr.Zero)
+            wrapperClass = textClass;
         else if (classification.IsCharacterData && characterDataClass != IntPtr.Zero)
             wrapperClass = characterDataClass;
         var wrapper = MakeWrapper(wrapperClass, node);
@@ -5030,7 +5039,7 @@ internal sealed class DomBindings : IDisposable
 
     /// <summary>The function-table half of the class-table
     /// dispatch boundary (see WrapStaticSet): a table function
-    /// (el.remove(), setAttributeNS, appendData, ...) is a
+    /// (el.remove(), setAttributeNS, getAttributeNS, ...) is a
     /// member dispatch like any registered method, so it runs
     /// inside the same operation boundary and its mutations
     /// drain at its own end.</summary>
@@ -5199,9 +5208,11 @@ internal sealed class DomBindings : IDisposable
             ElementFunctions(), eventTargetClass);
 
     /// <summary>The dedicated CharacterData wrapper class
-    /// (guide-400/home-feed diagnosis, 2026-12-05): text and
-    /// comment wrappers take it instead of the shared element
-    /// class, and InstallMigratedMembers splices its prototype
+    /// (guide-400/home-feed diagnosis, 2026-12-05): comment
+    /// wrappers take it instead of the shared element class
+    /// (text wrappers took it until S1 gave them the dedicated
+    /// Text class below), and InstallMigratedMembers splices
+    /// its prototype
     /// onto CharacterData.prototype, where the registered data /
     /// length accessors live. The table is the shared element
     /// table (which no longer carries those names -- see
@@ -5211,6 +5222,26 @@ internal sealed class DomBindings : IDisposable
     /// class could not express.</summary>
     private IntPtr CreateCharacterDataClass() =>
         CreateClass("NctCharacterData", ElementValues(), ElementFunctions(), eventTargetClass);
+
+    /// <summary>The dedicated Text wrapper class (interface
+    /// migration S1): text wrappers take it instead of the
+    /// character-data class, and InstallMigratedMembers splices
+    /// its prototype onto Text.prototype, where the registered
+    /// splitText lives -- the per-kind splice the S0 worklist
+    /// recorded as the S1 design decision (option (c)), pulled
+    /// forward for Text only; comment wrappers keep the
+    /// character-data class. The class is named for the
+    /// interface (the DS1 script-class precedent), so the class
+    /// name JSC synthesizes as the instance @@toStringTag is
+    /// "Text". Its tables are the shared element tables, like
+    /// the character-data class's; the names S1 migrates are
+    /// out of those tables in the same change, so splitText and
+    /// the CharacterData methods resolve for text wrappers
+    /// through the spliced chain (Text.prototype, then its
+    /// parent CharacterData.prototype) instead of a table
+    /// claim.</summary>
+    private IntPtr CreateTextClass() =>
+        CreateClass("Text", ElementValues(), ElementFunctions(), eventTargetClass);
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ElementValues() =>
     [
@@ -5310,12 +5341,14 @@ internal sealed class DomBindings : IDisposable
         ("attachShadow", callAttachShadow, 0),
         ("getClientRects", callGetClientRects, 0),
         ("getAnimations", callGetAnimations, 0),
-        ("substringData", callSubstringData, 0),
-        ("appendData", callAppendData, 0),
-        ("insertData", callInsertData, 0),
-        ("deleteData", callDeleteData, 0),
-        ("replaceData", callReplaceData, 0),
-        ("splitText", callSplitText, 0),
+        // S1: substringData, appendData, insertData, deleteData
+        // and replaceData left this table -- registered on
+        // CharacterData.prototype under the CharacterData brand
+        // and splitText left for Text.prototype under the Text
+        // brand (InstallMigratedMembers group 9). On elements
+        // the six names are now ABSENT (Chrome's shape); on
+        // text and comment wrappers they resolve through the
+        // spliced chains.
         ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
         ("click", callClickElement, 0),
         ("checkValidity", callCheckValidity, 0),
@@ -6666,9 +6699,11 @@ internal sealed class DomBindings : IDisposable
     // The implementations behind the registered CharacterData
     // accessors (InstallMigratedMembers group 8): the brand
     // already gates the receiver to text/comment targets, and
-    // these gate again on node kind for the table-era callers
-    // that remain (the CharacterData methods below are still
-    // table-served). Tom's Hardware's scripts referenced the
+    // these gate again on node kind as the second line. The
+    // CharacterData methods below were table-served until S1
+    // registered them (group 9) behind the same brand; their
+    // kind gates remain as that second line. Tom's Hardware's
+    // scripts referenced the
     // CharacterData global itself and died.
 
     private static bool IsCharacterData(BrowserDocument.Node node) =>
@@ -10411,7 +10446,7 @@ internal sealed class DomBindings : IDisposable
     /// wrapper's chain and by forged .call from any wrapper);
     /// Fragment adds fragment-ness (a tracked fragment id or a
     /// shadow root), for the same reason.</summary>
-    private enum ReceiverBrand { Node, Document, Fragment, ElementStrict, ScriptElement, CharacterData }
+    private enum ReceiverBrand { Node, Document, Fragment, ElementStrict, ScriptElement, CharacterData, Text }
 
     private static Target? BrandTarget(ReceiverBrand brand, IntPtr receiver)
     {
@@ -10451,6 +10486,10 @@ internal sealed class DomBindings : IDisposable
             // The CharacterData brand: text and comment targets --
             // the population WrapElement gives the dedicated class.
             ReceiverBrand.CharacterData => classification.IsCharacterData ? target : null,
+            // The Text brand (S1): text targets only -- the
+            // population WrapElement gives the dedicated Text
+            // class. splitText is its first member.
+            ReceiverBrand.Text => classification.IsText ? target : null,
             ReceiverBrand.Fragment => classification.IsFragment || classification.IsShadowRoot ? target : null,
             _ => null,
         };
@@ -10942,7 +10981,18 @@ internal sealed class DomBindings : IDisposable
         // hasInstance-based, not chain-based, so the inversion
         // does not leak there.
         characterDataPrototype = MakeInterface("CharacterData", elementPrototype, InterfaceKind.Illegal);
-        var textPrototype = MakeInterface("Text", nodePrototype, InterfaceKind.Text);
+        // Text.prototype's parent is CharacterData.prototype
+        // (the spec chain, and the S1 splice's coherence
+        // condition): text wrappers splice onto Text.prototype,
+        // and the registered CharacterData members (data /
+        // length, the data methods) must stay reachable through
+        // it, as must the Element surface beyond (the
+        // NonDocumentTypeChildNode accessors registered on
+        // Element.prototype). Before S1 it parented to
+        // Node.prototype and no instance chain passed through
+        // it at all. Comment.prototype keeps its Node parent
+        // until S3.
+        textPrototype = MakeInterface("Text", characterDataPrototype, InterfaceKind.Text);
         MakeInterface("Comment", nodePrototype, InterfaceKind.Comment);
         // Tranche 4 (missing-interface census): the two character-data
         // kinds the ShadyDOM patch table patches unconditionally. The
@@ -11141,6 +11191,27 @@ internal sealed class DomBindings : IDisposable
         DefineRegisteredAccessors(characterDataPrototype, ReceiverBrand.CharacterData,
             ("data", GetData, SetData),
             ("length", GetDataLength, null));
+        // (9) CharacterData methods and Text.splitText
+        // (interface migration S1): the first table-function
+        // family to move home. The five data methods register
+        // here under the CharacterData brand -- the brand
+        // adapter is now the receiver gate (the implementations'
+        // own kind gates remain as the second line, as with the
+        // data / length accessors above). splitText registers
+        // on Text.prototype under the new Text brand. The six
+        // names left ElementFunctions() in the same change: on
+        // elements they are absent (Chrome's shape), and the
+        // ShadyDOM patch census is re-run for this step because
+        // CharacterData.prototype gaining real members changes
+        // what the polyfill's patch tables find there.
+        DefineRegisteredMethods(characterDataPrototype, ReceiverBrand.CharacterData,
+            ("substringData", CallSubstringData, 2),
+            ("appendData", CallAppendData, 1),
+            ("insertData", CallInsertData, 2),
+            ("deleteData", CallDeleteData, 2),
+            ("replaceData", CallReplaceData, 3));
+        DefineRegisteredMethods(textPrototype, ReceiverBrand.Text,
+            ("splitText", CallSplitText, 1));
         // document.currentScript (DS1): the coordinator-owned
         // stack's top, or null outside classic script execution.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
@@ -11153,6 +11224,7 @@ internal sealed class DomBindings : IDisposable
         SpliceClassPrototype(documentClass, documentPrototype);
         SpliceClassPrototype(scriptElementClass, scriptElementPrototype);
         SpliceClassPrototype(characterDataClass, characterDataPrototype);
+        SpliceClassPrototype(textClass, textPrototype);
     }
 
     /// <summary>Installs the EventTarget interface from the
@@ -19161,6 +19233,7 @@ internal sealed class DomBindings : IDisposable
         if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
         if (elementClass != IntPtr.Zero) JSClassRelease(elementClass);
         if (characterDataClass != IntPtr.Zero) JSClassRelease(characterDataClass);
+        if (textClass != IntPtr.Zero) JSClassRelease(textClass);
         if (documentClass != IntPtr.Zero) JSClassRelease(documentClass);
         if (navigatorClass != IntPtr.Zero) JSClassRelease(navigatorClass);
         if (classListClass != IntPtr.Zero) JSClassRelease(classListClass);

@@ -13036,6 +13036,110 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("164: skipped (no Lexbor/JSC)");
 
+// ---- 165. Interface migration S1: the CharacterData/Text
+// function family moves home (tasks-lists/
+// youtube-capability-programme.md, interface-exposure coherence
+// thread). substringData, appendData, insertData, deleteData
+// and replaceData left the shared class table and are
+// registered on CharacterData.prototype under the
+// CharacterData brand; splitText left for Text.prototype under
+// the new Text brand, and text wrappers take a dedicated Text
+// class spliced onto Text.prototype, whose parent is
+// CharacterData.prototype since this step. The checks pin the
+// moved family's three faces -- absent on elements (Chrome's
+// shape), present and serving on the kinds that declare them,
+// TypeError when borrowed onto wrong receivers -- the four
+// expectations this step promotes out of
+// tools/interface-exposure-expectations.html (the advisor's
+// promotion rule: an expectation that starts passing enters
+// the regression suite in the same change), and the Polymer
+// conditional traversal unchanged (the consultation's rule:
+// if it fails, the branch difference is investigated -- the
+// table claims are not restored).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server165 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok165"));
+    server165.SetRoot("""
+        <html><head><title>165</title></head><body>
+        <div id="host165"><span id="a165">A</span>mid<span id="b165">B</span><!-- c165 --></div>
+        <template id="tpl165"><div class="a" id="t165a">x</div>text-in-template<!-- tc165 --><span id="t165b"></span></template>
+        </body></html>
+        """);
+    var fetcher165 = new PageFetcher();
+    using var view165 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher165), fetcher165, networkGrant);
+    await view165.NavigateAsync(new Uri($"http://127.0.0.1:{server165.Port}/"));
+    await view165.RunScriptsAsync();
+    string S165(string s) => view165.Evaluate(s) as string ?? "";
+    bool B165(string s) => S165(s) == "yes";
+    // The Polymer conditional traversal, unchanged by the move
+    // (the section-163 expressions on this section's page).
+    Check(B165("(function(){ var found = []; (function walk(n){ for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.hasAttributes && c.hasAttributes()) found.push(c.nodeName); if (c.getAttribute && c.getAttribute('id')) found.push('id:' + c.getAttribute('id')); walk(c); } })(document.body); return found.join(',') === 'DIV,id:host165,SPAN,id:a165,SPAN,id:b165,TEMPLATE,id:tpl165' ? 'yes' : 'no'; })()"),
+        "165: the Polymer conditional traversal over body completes unchanged after the S1 move");
+    Check(B165("(function(){ var found = []; (function walk(n){ for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.hasAttributes && c.hasAttributes()) found.push(c.nodeName); if (c.getAttribute && c.getAttribute('id')) found.push('id:' + c.getAttribute('id')); walk(c); } })(document.getElementById('tpl165').content); return found.join(',') === 'DIV,id:t165a,SPAN,id:t165b' ? 'yes' : 'no'; })()"),
+        "165: the same traversal over template content completes unchanged after the S1 move");
+    // Face 1: absent on elements (Chrome's shape). The first is
+    // a promoted expectation (div.substringData is absent).
+    Check(B165("(function(){ var d = document.createElement('div'); return typeof d.substringData === 'undefined' && typeof d.appendData === 'undefined' && typeof d.insertData === 'undefined' && typeof d.deleteData === 'undefined' && typeof d.replaceData === 'undefined' && typeof d.splitText === 'undefined' ? 'yes' : 'no'; })()"),
+        "165: the six moved names are absent on elements (promoted expectation: div.substringData is absent; div.splitText is absent)");
+    Check(B165("(function(){ var c = document.implementation.createHTMLDocument('x').createComment('z'); return typeof c.splitText === 'undefined' ? 'yes' : 'no'; })()"),
+        "165: splitText is absent on comment nodes (it is Text's member, not CharacterData's)");
+    // The registered homes: own properties of the declaring
+    // prototypes, and nowhere they do not belong.
+    Check(B165("(function(){ var cd = CharacterData.prototype, tp = Text.prototype, ep = Element.prototype; var names = ['substringData', 'appendData', 'insertData', 'deleteData', 'replaceData']; for (var i = 0; i < names.length; i++) { if (!Object.prototype.hasOwnProperty.call(cd, names[i]) || typeof cd[names[i]] !== 'function') return 'no'; } return Object.prototype.hasOwnProperty.call(tp, 'splitText') && typeof tp.splitText === 'function' && !Object.prototype.hasOwnProperty.call(cd, 'splitText') && !Object.prototype.hasOwnProperty.call(ep, 'substringData') && !Object.prototype.hasOwnProperty.call(ep, 'splitText') ? 'yes' : 'no'; })()"),
+        "165: the five data methods are own functions of CharacterData.prototype; splitText is an own function of Text.prototype only");
+    Check(B165("(function(){ return typeof CharacterData.prototype.substringData === 'function' ? 'yes' : 'no'; })()"),
+        "165: CharacterData.prototype.substringData is a function (promoted expectation)");
+    Check(B165("(function(){ return Object.getPrototypeOf(Text.prototype) === CharacterData.prototype ? 'yes' : 'no'; })()"),
+        "165: Text.prototype chains to CharacterData.prototype (promoted expectation)");
+    Check(B165("(function(){ return [CharacterData.prototype.substringData.length, CharacterData.prototype.appendData.length, CharacterData.prototype.insertData.length, CharacterData.prototype.deleteData.length, CharacterData.prototype.replaceData.length, Text.prototype.splitText.length].join(',') === '2,1,2,2,3,1' ? 'yes' : 'no'; })()"),
+        "165: the moved functions carry their Web IDL lengths (2,1,2,2,3 and 1)");
+    // Face 2: present and serving on the kinds that declare
+    // them, resolved through the registered homes.
+    Check(B165("(function(){ var t = document.createTextNode('hello'); var c = document.implementation.createHTMLDocument('x').createComment('page'); return t.substringData(1, 3) === 'ell' && c.substringData(1, 3) === 'age' ? 'yes' : 'no'; })()"),
+        "165: substringData serves text and comment nodes from its registered home");
+    Check(B165("(function(){ var t = document.createTextNode('hello'); var c = document.implementation.createHTMLDocument('x').createComment('page'); return t.substringData === CharacterData.prototype.substringData && c.substringData === CharacterData.prototype.substringData && t.splitText === Text.prototype.splitText ? 'yes' : 'no'; })()"),
+        "165: instance lookup resolves to the registered prototype members (identity through the chain)");
+    Check(B165("(function(){ var t = document.createTextNode('hello'); t.appendData('!'); t.insertData(0, '>'); t.deleteData(0, 1); t.replaceData(5, 1, '?'); return t.data === 'hello?' ? 'yes' : 'no'; })()"),
+        "165: appendData/insertData/deleteData/replaceData compose on a text node");
+    Check(B165("(function(){ var c = document.implementation.createHTMLDocument('x').createComment('page'); c.appendData('!'); c.deleteData(0, 1); return c.data === 'age!' ? 'yes' : 'no'; })()"),
+        "165: the data methods mutate a comment node (the CharacterData brand's population includes comments)");
+    Check(B165("(function(){ var t = document.createTextNode('hello'); var rest = t.splitText(2); return t.data === 'he' && rest.data === 'llo' && rest instanceof Text && rest.splitText === Text.prototype.splitText && rest.substringData(0, 2) === 'll' ? 'yes' : 'no'; })()"),
+        "165: splitText splits, returns a Text node, and the new node carries the moved surface");
+    // The chain service the re-parenting had to preserve: data /
+    // length and the NonDocumentTypeChildNode accessors reach a
+    // text wrapper through Text.prototype's parent.
+    Check(B165("(function(){ var host = document.getElementById('host165'); var mid = host.childNodes[1]; return mid.nodeType === 3 && mid.data === 'mid' && mid.length === 3 && mid.previousElementSibling.id === 'a165' && mid.nextElementSibling.id === 'b165' ? 'yes' : 'no'; })()"),
+        "165: a text node keeps data/length and its element-sibling accessors through the Text -> CharacterData -> Element chain");
+    // Face 3: borrowed onto wrong receivers, the brand rejects
+    // with a TypeError (Chrome's shape); borrowed onto the
+    // right kind, the one authoritative operation serves.
+    Check(B165("(function(){ function tt(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } } var d = document.createElement('div'); return tt(function () { CharacterData.prototype.substringData.call(d, 0, 1); }) ? 'yes' : 'no'; })()"),
+        "165: CharacterData.prototype.substringData borrowed onto an element throws TypeError");
+    Check(B165("(function(){ function tt(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } } return tt(function () { CharacterData.prototype.substringData.call({}, 0, 1); }) ? 'yes' : 'no'; })()"),
+        "165: CharacterData.prototype.substringData borrowed onto a plain object throws TypeError");
+    Check(B165("(function(){ function tt(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } } var d = document.createElement('div'); return tt(function () { CharacterData.prototype.appendData.call(d, 'x'); }) ? 'yes' : 'no'; })()"),
+        "165: CharacterData.prototype.appendData borrowed onto an element throws TypeError");
+    Check(B165("(function(){ function tt(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } } var c = document.implementation.createHTMLDocument('x').createComment('z'); return tt(function () { Text.prototype.splitText.call(c, 0); }) ? 'yes' : 'no'; })()"),
+        "165: Text.prototype.splitText borrowed onto a comment throws TypeError (the Text brand, not the CharacterData brand)");
+    Check(B165("(function(){ function tt(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } } var d = document.createElement('div'); return tt(function () { Text.prototype.splitText.call(d, 0); }) ? 'yes' : 'no'; })()"),
+        "165: Text.prototype.splitText borrowed onto an element throws TypeError");
+    Check(B165("(function(){ var t = document.createTextNode('hello'); var r = CharacterData.prototype.substringData.call(t, 1, 3); var t2 = document.createTextNode('hey'); var rest = Text.prototype.splitText.call(t2, 1); return r === 'ell' && t2.data === 'h' && rest.data === 'ey' ? 'yes' : 'no'; })()"),
+        "165: the registered operations serve when borrowed onto their own kinds (one authoritative operation per member)");
+    // Patchability: the moved members are real prototype
+    // members, so a page patch governs instance lookup (the
+    // property the ShadyDOM patch census watches).
+    Check(B165("(function(){ var orig = CharacterData.prototype.substringData; var marker = function () { return 'patched'; }; CharacterData.prototype.substringData = marker; var t = document.createTextNode('hello'); var governed = t.substringData === marker; CharacterData.prototype.substringData = orig; return governed ? 'yes' : 'no'; })()"),
+        "165: a page patch of CharacterData.prototype.substringData governs text-node lookup");
+    // Recorded S1 scope: wholeText stays absent (an S5 /
+    // S1-adjacent decision in the S0 inventory, not part of
+    // this move).
+    Check(B165("(function(){ var t = document.createTextNode('hello'); return typeof t.wholeText === 'undefined' ? 'yes' : 'no'; })()"),
+        "165: wholeText remains absent (recorded S1 scope decision)");
+
+    Console.WriteLine("interface migration S1 checks passed");
+}
+else Console.WriteLine("165: skipped (no Lexbor/JSC)");
+
 
 
 
