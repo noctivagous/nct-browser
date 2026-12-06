@@ -191,6 +191,17 @@ internal sealed class DomBindings : IDisposable
     private IntPtr scriptElementClass;
     private IntPtr characterDataClass;
     private IntPtr textClass;
+    // Interface migration S3: the dedicated classes whose class
+    // prototypes are ADOPTED as their interface prototypes
+    // (exact immediate identity -- see AdoptClassPrototype), the
+    // minimal SVG chain's classes (S2b) and the
+    // SVGAnimatedString class. Created in the constructor
+    // beside the Text class.
+    private IntPtr commentClass;
+    private IntPtr fragmentClass;
+    private IntPtr svgElementClass;
+    private IntPtr svgAElementClass;
+    private IntPtr svgAnimatedStringClass;
     private IntPtr scriptElementPrototype;
     // Interface migration S2: the dedicated per-interface wrapper
     // classes (the S1 Text precedent, generalized) and the tag
@@ -1150,6 +1161,9 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getAttrLocalName = GetAttrLocalName;
     private static readonly GetPropertyCallback getAttrOwnerElement = GetAttrOwnerElement;
     private static readonly GetPropertyCallback getAttrSpecified = GetAttrSpecified;
+    private static readonly GetPropertyCallback getSvgBaseVal = GetSvgBaseVal;
+    private static readonly SetPropertyCallback setSvgBaseVal = SetSvgBaseVal;
+    private static readonly GetPropertyCallback getSvgAnimVal = GetSvgAnimVal;
     private static readonly GetPropertyCallback getNamespaceURI = GetNamespaceURI;
     private static readonly GetPropertyCallback getPrefix = GetPrefix;
     private static readonly GetPropertyCallback getLocalName = GetLocalName;
@@ -1325,6 +1339,9 @@ internal sealed class DomBindings : IDisposable
     private IntPtr elementPrototype;
     private IntPtr characterDataPrototype;
     private IntPtr textPrototype;
+    private IntPtr commentPrototype;
+    private IntPtr svgElementPrototype;
+    private IntPtr svgAElementPrototype;
     private IntPtr htmlElementPrototype;
     private IntPtr documentPrototype;
     // A3.3 descriptor migration: the DocumentFragment and
@@ -1365,6 +1382,42 @@ internal sealed class DomBindings : IDisposable
     // for the bindings' lifetime and unprotected in Dispose,
     // like every other protected value the bindings own.
     private readonly List<IntPtr> splicedClassPrototypes = new();
+
+    /// <summary>Adopts a wrapper class's class prototype AS an
+    /// interface prototype (interface migration S3): the exact
+    /// immediate-prototype identity the splice cannot deliver.
+    /// The splice sets the class prototype's [[Prototype]] to
+    /// the interface prototype, so an instance's immediate
+    /// prototype is the anonymous class prototype, one step
+    /// below the interface's -- Object.getPrototypeOf(instance)
+    /// === Interface.prototype is false under a splice (the S1
+    /// record). Adoption inverts the relationship: the class
+    /// prototype object itself becomes the interface prototype
+    /// (InstallInterfaceIdentity repoints the constructor's
+    /// prototype property to it and names it as the prototype's
+    /// constructor), so instances of the class have the
+    /// interface prototype as their immediate prototype by
+    /// construction. The class prototype's [[Prototype]] is set
+    /// to the interface's spec parent prototype: ancestry and
+    /// identity are one object graph, Chrome's shape. Rooting
+    /// follows the section 144 discipline
+    /// (RootSplicedClassPrototype); the adopted object is owned
+    /// by the realm for its lifetime, like every interface
+    /// prototype. Used for the kinds whose identity the census
+    /// measures (Text, Comment, DocumentFragment, ShadowRoot,
+    /// Attr); the per-tag classes keep the splice (their
+    /// identity is outside the census contract -- the standing
+    /// record).</summary>
+    private IntPtr AdoptClassPrototype(IntPtr jsClass, string interfaceName, IntPtr parentPrototype)
+    {
+        var probe = JSObjectMake(context, jsClass, IntPtr.Zero);
+        var classPrototype = JSObjectGetPrototype(context, probe);
+        JSObjectSetPrototype(context, classPrototype, parentPrototype);
+        RootSplicedClassPrototype(classPrototype);
+        var ctor = GetGlobalProp(interfaceName);
+        InstallInterfaceIdentity(ctor, classPrototype);
+        return classPrototype;
+    }
 
     private void RootSplicedClassPrototype(IntPtr classPrototype)
     {
@@ -1466,6 +1519,21 @@ internal sealed class DomBindings : IDisposable
         scriptElementClass = CreateScriptElementClass();
         characterDataClass = CreateCharacterDataClass();
         textClass = CreateTextClass();
+        // S3: the adoption classes (Comment, DocumentFragment)
+        // and the minimal SVG chain (S2b), created on the S2 tag
+        // classes' pattern (the element tables, the EventTarget
+        // class as parent so finalization stays at the chain
+        // root). The Comment and fragment class prototypes are
+        // adopted as their interface prototypes in
+        // InstallInterfaces; the SVG classes splice in
+        // InstallMigratedMembers group (11); the
+        // SVGAnimatedString class serves the per-node animated
+        // string objects behind SVGAElement.href.
+        commentClass = CreateClass("Comment", ElementValues(), ElementFunctions(), eventTargetClass);
+        fragmentClass = CreateClass("DocumentFragment", ElementValues(), ElementFunctions(), eventTargetClass);
+        svgElementClass = CreateClass("SVGElement", ElementValues(), ElementFunctions(), eventTargetClass);
+        svgAElementClass = CreateClass("SVGAElement", ElementValues(), ElementFunctions(), eventTargetClass);
+        svgAnimatedStringClass = CreateClass("SVGAnimatedString", SvgAnimatedStringValues(), [], eventTargetClass);
         // S2: the dedicated per-interface classes, created empty
         // of values (the accessor table is empty since this step)
         // and sharing the element function table, parented on the
@@ -1512,7 +1580,7 @@ internal sealed class DomBindings : IDisposable
         animationEventClass = CreateClass("NctAnimationEvent", AnimationEventValues(), EventFunctions());
         mediaQueryListEventClass = CreateClass("NctMediaQueryListEvent", MediaQueryListEventValues(), EventFunctions());
         mediaQueryListClass = CreateClass("NctMediaQueryList", MediaQueryListValues(), MediaQueryListFunctions(), eventTargetClass);
-        attrClass = CreateClass("NctAttr", AttrValues(), []);
+        attrClass = CreateClass("Attr", AttrValues(), []);
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
         var global = JSContextGetGlobalObject(context);
         var name = JSStringCreateWithUTF8CString("document");
@@ -4895,9 +4963,12 @@ internal sealed class DomBindings : IDisposable
         // their chain; text nodes take the dedicated Text class
         // (S1), whose chain carries splitText and, through
         // Text.prototype's parent, the registered CharacterData
-        // members; comment nodes take the dedicated CharacterData
-        // class, whose chain carries the registered data / length
-        // accessors and the CharacterData methods; HTML elements
+        // members; comment nodes take the dedicated Comment class
+        // (S3), whose adopted class prototype IS
+        // Comment.prototype; fragment records, template contents
+        // and shadow roots take their adopted-prototype classes
+        // (S3); SVG-subtree elements take the SVG classes (S3);
+        // HTML elements
         // whose tag S2 homed accessors on take that interface's
         // dedicated class (below); every other node takes the
         // shared element class. SVG-subtree
@@ -4911,10 +4982,39 @@ internal sealed class DomBindings : IDisposable
         var wrapperClass = elementClass;
         if (classification.IsScriptElement && scriptElementClass != IntPtr.Zero)
             wrapperClass = scriptElementClass;
+        // S3: shadow roots route here too (X4 resolved): the
+        // shadow facade path (WrapShadowRoot) consults this same
+        // classification-driven routing, so the two historical
+        // entry points converge on the one shadow class, and
+        // MakeWrapper's per-node cache makes the wrapper unique.
+        else if (classification.IsShadowRoot && shadowRootClass != IntPtr.Zero)
+            wrapperClass = shadowRootClass;
         else if (classification.IsText && textClass != IntPtr.Zero)
             wrapperClass = textClass;
+        // S3: comment nodes take the dedicated Comment class, so
+        // a comment's chain is Comment -> CharacterData -> Node:
+        // the spec ancestry with exact immediate identity.
+        else if (classification.IsComment && commentClass != IntPtr.Zero)
+            wrapperClass = commentClass;
         else if (classification.IsCharacterData && characterDataClass != IntPtr.Zero)
             wrapperClass = characterDataClass;
+        // S3: fragment records and template contents take the
+        // dedicated fragment class (its class prototype is
+        // DocumentFragment.prototype by adoption), so their
+        // chains never reach Element.prototype -- the ancestry
+        // correction the unified Element brand composes with.
+        else if ((classification.IsFragment || classification.IsTemplateContent) && fragmentClass != IntPtr.Zero)
+            wrapperClass = fragmentClass;
+        // S3 / S2b: SVG-subtree elements take the SVG classes, so
+        // their chains run SVG(A)Element -> Element -> Node and
+        // never pass HTMLElement.prototype (an SVG element's
+        // hidden / lang read absent, Chrome's shape; until this
+        // step the shared element class borrowed the HTMLElement
+        // surface and its brand rejected on read).
+        else if (classification.IsSvgElement && svgElementClass != IntPtr.Zero)
+            wrapperClass = classification.Name is not null
+                && classification.Name.Equals("a", StringComparison.OrdinalIgnoreCase)
+                && svgAElementClass != IntPtr.Zero ? svgAElementClass : svgElementClass;
         // S2: HTML elements whose tag has a dedicated interface
         // class take it, so the per-interface registered
         // accessors are in their chain. The population is the
@@ -7073,9 +7173,14 @@ internal sealed class DomBindings : IDisposable
         {
             var name = ToManagedString(ctx, ReadArg(arguments, 0));
             var oldValue = target.Node.GetAttribute(name);
+            var foundBefore = target.Bindings.document.FindAttribute(target.Node, name);
             var removed = false;
             Guard(ctx, ref exception, () => removed = target.Bindings.document.RemoveAttribute(target.Node, name));
-            if (exception == IntPtr.Zero && removed) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null);
+            if (exception == IntPtr.Zero && removed)
+            {
+                if (foundBefore is { } f) target.Bindings.DetachAttr(target.Node, f.Namespace, f.LocalName, f.Value);
+                target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null);
+            }
         }
         return JSValueMakeUndefined(ctx);
     }
@@ -7118,11 +7223,12 @@ internal sealed class DomBindings : IDisposable
         bool? force = count >= 2 && !JSValueIsUndefined(ctx, ReadArg(arguments, 1)) ? JSValueToBoolean(ctx, ReadArg(arguments, 1)) : null;
         var oldValue = target.Node.GetAttribute(name);
         var present = oldValue is not null;
+        var foundBefore = present ? target.Bindings.document.FindAttribute(target.Node, name) : null;
         if (present && force != true)
         {
             var removed = false;
             Guard(ctx, ref exception, () => removed = target.Bindings.document.RemoveAttribute(target.Node, name));
-            if (exception == IntPtr.Zero && removed) { target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null); present = false; }
+            if (exception == IntPtr.Zero && removed) { if (foundBefore is { } f) target.Bindings.DetachAttr(target.Node, f.Namespace, f.LocalName, f.Value); target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null); present = false; }
         }
         else if (!present && force != false)
         {
@@ -8741,12 +8847,57 @@ internal sealed class DomBindings : IDisposable
             OwnerNode = node,
         };
 
+    // S3: the canonical attribute-object producer. An
+    // element-owned attribute has ONE wrapper object per
+    // (owner, namespace, local name), shared by the NamedNodeMap
+    // entries, getAttributeNode and setAttributeNode's return --
+    // Chrome's stable Attr identity (the section 141 record's
+    // first limitation, closed here). The value and ownerElement
+    // getters read through to the store while the attribute is
+    // owned (the second limitation), and the removal paths
+    // detach the canonical object (DetachAttr) so a removed
+    // attribute keeps its last value with a null owner.
+    private readonly Dictionary<string, IntPtr> attrWrappers = new(StringComparer.Ordinal);
+
+    private static string AttrCacheKey(BrowserDocument.Node node, string? ns, string localName) =>
+        node.Id + "\n" + (ns ?? "") + "\n" + localName;
+
+    private IntPtr AttrFor(BrowserDocument.Node node, string? ns, string? prefix, string local, string value)
+    {
+        var key = AttrCacheKey(node, ns, local);
+        if (attrWrappers.TryGetValue(key, out var cached)) return cached;
+        var state = MapAttrState(ns, prefix, local, value, node);
+        state.CacheKey = key;
+        var obj = MakeAttr(state);
+        attrWrappers[key] = obj;
+        return obj;
+    }
+
+    private void DetachAttr(BrowserDocument.Node node, string? ns, string localName, string lastValue)
+    {
+        var key = AttrCacheKey(node, ns, localName);
+        if (!attrWrappers.TryGetValue(key, out var obj)) return;
+        attrWrappers.Remove(key);
+        var state = AttrStateOf(obj);
+        if (state is null) return;
+        state.Value = lastValue;
+        state.OwnerNode = null;
+        state.CacheKey = null;
+    }
+
+    private void RegisterCanonicalAttr(BrowserDocument.Node node, IntPtr attrObj, AttrState state)
+    {
+        var key = AttrCacheKey(node, state.NamespaceURI, state.LocalName);
+        state.CacheKey = key;
+        attrWrappers[key] = attrObj;
+    }
+
     private IntPtr AttrForMapEntry(BrowserDocument.Node node, KeyValuePair<string, string> entry)
     {
         var found = document.FindAttribute(node, entry.Key);
         return found is { } f
-            ? MakeAttr(MapAttrState(f.Namespace, f.Prefix, f.LocalName, f.Value, node))
-            : MakeAttr(MapAttrState(null, null, entry.Key, entry.Value, node));
+            ? AttrFor(node, f.Namespace, f.Prefix, f.LocalName, f.Value)
+            : AttrFor(node, null, null, entry.Key, entry.Value);
     }
 
     private static bool IsNamedNodeMapMember(string name) =>
@@ -8815,7 +8966,7 @@ internal sealed class DomBindings : IDisposable
         var found = document.FindAttribute(target.Node, ToManagedString(ctx, args[0]));
         if (found is null) return JSValueMakeNull(ctx);
         var (ns, prefix, local, value) = found.Value;
-        return MakeAttr(MapAttrState(ns, prefix, local, value, target.Node));
+        return AttrFor(target.Node, ns, prefix, local, value);
     }
 
     private IntPtr NamedNodeMapGetNamedItemNSCall(IntPtr ctx, HostFunction host, IntPtr[] args)
@@ -8826,12 +8977,12 @@ internal sealed class DomBindings : IDisposable
         if (string.IsNullOrEmpty(ns))
         {
             var plain = target.Node.GetAttribute(local);
-            return plain is null ? JSValueMakeNull(ctx) : MakeAttr(MapAttrState(null, null, local, plain, target.Node));
+            return plain is null ? JSValueMakeNull(ctx) : AttrFor(target.Node, null, null, local, plain);
         }
         var found = document.GetAttributeNodeNS(target.Node, ns, local);
         if (found is null) return JSValueMakeNull(ctx);
         var (prefix, qname, value) = found.Value;
-        return MakeAttr(new AttrState { Bindings = this, Name = qname, NamespaceURI = ns, Prefix = prefix, LocalName = local, Value = value, OwnerNode = target.Node });
+        return AttrFor(target.Node, ns, prefix, local, value);
     }
 
     private IntPtr NamedNodeMapSetNamedItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
@@ -8857,9 +9008,10 @@ internal sealed class DomBindings : IDisposable
             return JSValueMakeNull(ctx);
         }
         var (ns, prefix, local, value) = found.Value;
-        var removed = MakeAttr(MapAttrState(ns, prefix, local, value, target.Node));
+        var removed = AttrFor(target.Node, ns, prefix, local, value);
         if (ns is null) document.RemoveAttribute(target.Node, wanted);
         else document.RemoveAttributeNS(target.Node, ns, local);
+        DetachAttr(target.Node, ns, local, value);
         return removed;
     }
 
@@ -8876,8 +9028,9 @@ internal sealed class DomBindings : IDisposable
                 pendingHostException = MakeNamedError("NotFoundError", $"No attribute named '{local}' exists on this element.");
                 return JSValueMakeNull(ctx);
             }
-            var removedPlain = MakeAttr(MapAttrState(null, null, local, plain, target.Node));
+            var removedPlain = AttrFor(target.Node, null, null, local, plain);
             document.RemoveAttribute(target.Node, local);
+            DetachAttr(target.Node, null, local, plain);
             return removedPlain;
         }
         var found = document.GetAttributeNodeNS(target.Node, ns, local);
@@ -8887,8 +9040,9 @@ internal sealed class DomBindings : IDisposable
             return JSValueMakeNull(ctx);
         }
         var (foundPrefix, qname, foundValue) = found.Value;
-        var removed = MakeAttr(new AttrState { Bindings = this, Name = qname, NamespaceURI = ns, Prefix = foundPrefix, LocalName = local, Value = foundValue, OwnerNode = target.Node });
+        var removed = AttrFor(target.Node, ns, foundPrefix, local, foundValue);
         document.RemoveAttributeNS(target.Node, ns, local);
+        DetachAttr(target.Node, ns, local, foundValue);
         return removed;
     }
 
@@ -9003,7 +9157,13 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNumber(ctx, 0);
-        if (target.Bindings.fragmentIds.Contains(target.Node.Id)) return JSValueMakeNumber(ctx, 11);
+        // S3: the fragment test consults the classification (the
+        // S0 record noted this getter as the fourth fragmentIds
+        // consumer the seam did not rewire): a fragment record, a
+        // template content or a shadow root all read 11.
+        var classification = target.Bindings.Classify(target.Node);
+        if (classification.IsFragment || classification.IsTemplateContent || classification.IsShadowRoot)
+            return JSValueMakeNumber(ctx, 11);
         return JSValueMakeNumber(ctx, target.Node.Kind switch
         {
             BrowserNodeKind.Element => 1,
@@ -9887,6 +10047,11 @@ internal sealed class DomBindings : IDisposable
         public string LocalName = "";
         public string Value = "";
         public BrowserDocument.Node? OwnerNode;
+        // S3: the canonical-wrapper cache key (owner node id +
+        // namespace + local name) while this attribute is the
+        // element-owned canonical object; null for detached and
+        // created attributes, which are never cached.
+        public string? CacheKey;
     }
 
     private sealed class AttrHolder(AttrState state) { public AttrState State = state; }
@@ -10535,6 +10700,29 @@ internal sealed class DomBindings : IDisposable
         public bool IsText => Kind == BrowserNodeKind.Text;
         public bool IsComment => Kind == BrowserNodeKind.Comment;
 
+        /// <summary>The pure element population (interface
+        /// migration S3): an Element-kind node carrying none of
+        /// the fragment / template-content / shadow-root records.
+        /// This is Chrome's Element membership shape -- fragments,
+        /// template contents and shadow roots are not Elements --
+        /// and, since S3's ancestry work gives those kinds chains
+        /// that never reach Element.prototype, it is also the one
+        /// Element brand population: membership and receiver
+        /// validation finally compose the same predicate (the S0
+        /// disagreements X1-X3 resolve on these fields; see
+        /// BrandTarget and InterfaceHasInstance).</summary>
+        public bool IsPureElement => IsElement && !IsFragment && !IsTemplateContent && !IsShadowRoot;
+
+        /// <summary>The SVG element population (S3, closing
+        /// S2b): an Element-kind node inside an SVG subtree (the
+        /// walk) or carrying the SVG namespace (the walk cannot
+        /// see a detached foreign element, so the namespace
+        /// record is composed in -- the IsHtmlTag precedent).
+        /// Serves the SVGElement / SVGAElement brands and
+        /// membership arms and WrapElement's SVG routing.</summary>
+        public bool IsSvgElement => IsElement
+            && (InSvgSubtree || Namespace == "http://www.w3.org/2000/svg");
+
         /// <summary>The HTML script element population: an
         /// Element-kind script outside any SVG subtree -- the
         /// population WrapElement gives the dedicated class and
@@ -10546,7 +10734,11 @@ internal sealed class DomBindings : IDisposable
         /// <summary>The HTMLElement membership population: an
         /// Element-kind node outside any SVG subtree (fragments,
         /// template contents and shadow roots included -- they are
-        /// Element-kind; S4 owns their reclassification).</summary>
+        /// Element-kind). S3's membership arms compose this with
+        /// IsPureElement and the namespace condition (the same
+        /// composition the HtmlElement brand uses), so the raw
+        /// view remains only as the IsHtmlTag / brand input it
+        /// always was.</summary>
         public bool IsHtmlElement => IsElement && !InSvgSubtree;
     }
 
@@ -10593,13 +10785,16 @@ internal sealed class DomBindings : IDisposable
     /// shadow root), for the same reason.</summary>
     private enum ReceiverBrand
     {
-        Node, Document, Fragment, ElementStrict, ScriptElement, CharacterData, Text,
+        Node, Document, Fragment, ScriptElement, CharacterData, Text,
         // S2: the generalized Element brand, the HTMLElement
         // brand, the HTMLMediaElement brand and one brand per
         // per-element interface S2 homes accessors on. Every
         // population is composed from the classification in
         // BrandTarget (the S0 seam's intended use).
-        Element, HtmlElement, HtmlMediaElement,
+        // S3: ElementStrict is retired -- matches joins the one
+        // Element brand (the unification this step performs), and
+        // the SVG brands arrive with the S2b chain.
+        Element, HtmlElement, SvgElement, SvgAElement, HtmlMediaElement,
         HtmlInputElement, HtmlTextAreaElement, HtmlSelectElement, HtmlButtonElement,
         HtmlFieldSetElement, HtmlOutputElement, HtmlMeterElement, HtmlProgressElement,
         HtmlDataElement, HtmlLiElement, HtmlOptionElement, HtmlLabelElement,
@@ -10625,20 +10820,6 @@ internal sealed class DomBindings : IDisposable
         var accepted = brand switch
         {
             ReceiverBrand.Node => target,
-            // ElementStrict is the pure Element brand: an
-            // Element-kind node that is neither a fragment nor a
-            // shadow root. It is used only by members Chrome does
-            // not put on non-element nodes at all (matches is the
-            // first). The rest of the Element surface keeps the
-            // Node brand: NCT's wrappers resolve it for every node
-            // kind, and frameworks depend on that service --
-            // Polymer's template walk calls hasAttributes() on
-            // comment nodes and the A3.3 state served it (the
-            // strict brand rejected it and ytd-app's upgrade
-            // failed on the rejection; see the ledger).
-            ReceiverBrand.ElementStrict => classification.IsElement
-                && !classification.IsFragment
-                && !classification.IsShadowRoot ? target : null,
             ReceiverBrand.Document => classification.IsDocument ? target : null,
             // The HTMLScriptElement brand (DS1): the
             // classification's script population -- the same
@@ -10651,18 +10832,35 @@ internal sealed class DomBindings : IDisposable
             // population WrapElement gives the dedicated Text
             // class. splitText is its first member.
             ReceiverBrand.Text => classification.IsText ? target : null,
-            ReceiverBrand.Fragment => classification.IsFragment || classification.IsShadowRoot ? target : null,
-            // The S2 Element brand: the pure element population
-            // -- an Element-kind node that is neither a fragment,
-            // a template content nor a shadow root. Element's own
-            // members and the two mixin members homed on
-            // HTMLElement.prototype (dataset, style -- their
-            // declaring mixins cover HTML, SVG and MathML
-            // elements alike) validate against it. ElementStrict
-            // above remains matches' brand until S3 unifies the
-            // two (it does not exclude template contents).
-            ReceiverBrand.Element => classification.IsElement
-                && !classification.IsShadowRoot ? target : null,
+            // The Fragment brand (S3): the population is now
+            // exactly DocumentFragment membership -- fragment
+            // record, template content (the facade record, not
+            // the lazy bindings record, so the answer no longer
+            // depends on access history: X3) or shadow root (a
+            // shadow root IS a DocumentFragment by ancestry since
+            // this step's membership change: X1 resolved -- brand
+            // and membership compose the same three records).
+            ReceiverBrand.Fragment => classification.IsFragment || classification.IsTemplateContent || classification.IsShadowRoot ? target : null,
+            // The Element brand, unified in S3: ONE population
+            // for the whole Element surface -- accessors (S2),
+            // the traversal/attribute methods (groups 3 and 4,
+            // Node-branded until this step) and matches (the last
+            // ElementStrict member) -- namely the classification's
+            // pure element population, which is also Element
+            // membership. S2 widened this brand to serve
+            // fragment / template-content receivers because their
+            // chains reached Element.prototype and a rejection
+            // aborted kevlar's template stamp walk; S3's ancestry
+            // work removes the reach itself (fragments and
+            // template contents take the fragment class, whose
+            // chain never passes Element.prototype), so the
+            // members now read ABSENT on those kinds -- Chrome's
+            // shape -- and the brand can be the strict declaring
+            // population without the walk ever meeting a throw.
+            // The H5 ruling is thereby closed for the registered
+            // layer: direct access and .call enforce the identical
+            // brand, because there is only the one dispatch.
+            ReceiverBrand.Element => classification.IsPureElement ? target : null,
             // The S2 HTMLElement brand: the pure HTML element
             // population (the classification's IsHtmlElement,
             // minus the fragment / template-content / shadow
@@ -10713,6 +10911,16 @@ internal sealed class DomBindings : IDisposable
             ReceiverBrand.HtmlDialogElement => IsHtmlTag(classification, "dialog") ? target : null,
             ReceiverBrand.HtmlTemplateElement => classification.IsTemplateElement ? target : null,
             ReceiverBrand.HtmlSlotElement => IsHtmlTag(classification, "slot") ? target : null,
+            // The SVG brands (S3 / S2b): the classification's
+            // SVG element population; the anchor brand adds the
+            // tag name (SVG names are case-sensitive in the
+            // facade's store for parsed content; the comparison
+            // is case-insensitive like the classification's own
+            // script population, which costs nothing -- an HTML
+            // anchor is excluded by the SVG population test).
+            ReceiverBrand.SvgElement => classification.IsSvgElement ? target : null,
+            ReceiverBrand.SvgAElement => classification.IsSvgElement
+                && string.Equals(classification.Name, "a", StringComparison.OrdinalIgnoreCase) ? target : null,
             _ => null,
         };
         if (accepted is null && QsTraceEnabled)
@@ -11191,8 +11399,28 @@ internal sealed class DomBindings : IDisposable
         htmlElementPrototype = MakeInterface("HTMLElement", elementPrototype, InterfaceKind.HtmlElement);
         documentPrototype = MakeInterface("Document", nodePrototype, InterfaceKind.Illegal);
         documentTypePrototype = MakeInterface("DocumentType", nodePrototype, InterfaceKind.Illegal);
+        // S3: Attr is a genuine interface. Its prototype parents
+        // on Node.prototype (the spec chain Attr -> Node ->
+        // EventTarget), and the Attr class's class prototype is
+        // ADOPTED as Attr.prototype, so attribute wrappers carry
+        // exact immediate identity and instanceof Attr / Node /
+        // EventTarget resolve (the membership arms read the
+        // AttrState). Until this step window.Attr did not exist
+        // (a ReferenceError on reference) and attribute objects
+        // were bare class instances behind no interface; the
+        // class is named Attr so the inherited @@toStringTag
+        // reads "[object Attr]".
+        MakeInterface("Attr", nodePrototype, InterfaceKind.Illegal);
+        AdoptClassPrototype(attrClass, "Attr", nodePrototype);
         templateElementPrototype = MakeInterface("HTMLTemplateElement", htmlElementPrototype, InterfaceKind.Illegal);
         documentFragmentPrototype = MakeInterface("DocumentFragment", nodePrototype, InterfaceKind.Illegal);
+        // S3: the fragment class's class prototype is ADOPTED as
+        // DocumentFragment.prototype (exact immediate identity;
+        // its parent is Node.prototype, the spec chain). Every
+        // later registration on documentFragmentPrototype -- the
+        // group (5) ParentNode surface, the ShadowRoot
+        // interface's parentage -- lands on the adopted object.
+        documentFragmentPrototype = AdoptClassPrototype(fragmentClass, "DocumentFragment", nodePrototype);
         // CharacterData's prototype parent is Node.prototype --
         // the spec chain. Until S2's pulled-forward piece it was
         // Element.prototype (the recorded ancestry inversion):
@@ -11221,10 +11449,20 @@ internal sealed class DomBindings : IDisposable
         // length, the data methods, the sibling accessors) must
         // stay reachable through it. Before S1 it parented to
         // Node.prototype and no instance chain passed through
-        // it at all. Comment.prototype keeps its Node parent
-        // until S3.
+        // it at all.
+        // S3: the Text and Comment classes' class prototypes are
+        // ADOPTED as the interface prototypes, so text and
+        // comment instances carry exact immediate identity
+        // (Object.getPrototypeOf(text) === Text.prototype -- the
+        // census expectations the S1 splice could not promote).
+        // Comment.prototype's parent is CharacterData.prototype
+        // (the spec chain; until this step it was the plain
+        // MakeInterface object parented on Node.prototype, and
+        // comment wrappers took the character-data class).
         textPrototype = MakeInterface("Text", characterDataPrototype, InterfaceKind.Text);
-        MakeInterface("Comment", nodePrototype, InterfaceKind.Comment);
+        textPrototype = AdoptClassPrototype(textClass, "Text", characterDataPrototype);
+        commentPrototype = MakeInterface("Comment", characterDataPrototype, InterfaceKind.Comment);
+        commentPrototype = AdoptClassPrototype(commentClass, "Comment", characterDataPrototype);
         // Tranche 4 (missing-interface census): the two character-data
         // kinds the ShadyDOM patch table patches unconditionally. The
         // DOM model has no CDATA or processing-instruction node kind
@@ -11264,6 +11502,18 @@ internal sealed class DomBindings : IDisposable
         MakeInterface("MediaQueryList", eventTargetPrototype, InterfaceKind.Illegal);
         MakeInterface("MediaQueryListEvent", eventPrototype, InterfaceKind.MediaQueryListEvent);
         InstallElementInterfaces();
+        // S3 / S2b: the minimal SVG chain. SVGElement parents on
+        // Element.prototype; SVGAElement on SVGElement.prototype
+        // directly -- Chrome interposes SVGGraphicsElement (and
+        // the SVGURIReference mixin) between them; those are NOT
+        // built (the recorded minimal-chain deviation: the
+        // SVGAElement parent measurement differs, while
+        // membership, ancestry to Element and the member homes
+        // are spec-shaped). SVGAnimatedString is SVGAElement
+        // .href's value interface (dedicated state, no node).
+        svgElementPrototype = MakeInterface("SVGElement", elementPrototype, InterfaceKind.Illegal);
+        svgAElementPrototype = MakeInterface("SVGAElement", svgElementPrototype, InterfaceKind.Illegal);
+        MakeInterface("SVGAnimatedString", IntPtr.Zero, InterfaceKind.Illegal);
         InstallDOMException();
         InstallCssNamespace();
         InstallWindowInterface(eventTargetPrototype);
@@ -11284,7 +11534,7 @@ internal sealed class DomBindings : IDisposable
     /// mutation, (3) Element traversal, (4) Element attributes,
     /// (5) Document operations, (6) HTMLElement base -- plus the
     /// DocumentFragment (ParentNode) surface the shadow chain
-    /// needs, HTMLTemplateElement.innerHTML, and Node.isConnected
+    /// needs and Node.isConnected
     /// (beyond the 71 saves: the polyfill extracts that getter
     /// when present, inventory Table 2). Document creation members
     /// stay table-served (no creation member is in the inventory's
@@ -11311,8 +11561,11 @@ internal sealed class DomBindings : IDisposable
             ("replaceChild", CallReplaceChild, 2),
             ("cloneNode", CallCloneNode, 0),
             ("contains", CallContains, 1));
-        // (3) Element traversal.
-        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Node,
+        // (3) Element traversal. S3: the brand is Element (the
+        // unified pure population), no longer Node -- the direct
+        // face and the .call face enforce the declaring
+        // interface's brand identically (the H5 unification).
+        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
             ("children", GetChildren, null),
             ("firstElementChild", GetFirstElementChild, null),
             ("lastElementChild", GetLastElementChild, null),
@@ -11322,8 +11575,13 @@ internal sealed class DomBindings : IDisposable
             ("attributes", getAttributes, null),
             ("innerHTML", GetInnerHTML, SetInnerHTML),
             ("className", GetClassName, SetClassName));
-        // (4) Element attributes, ParentNode mutation, focus/blur.
-        DefineRegisteredMethods(elementPrototype, ReceiverBrand.Node,
+        // (4) Element attributes, ParentNode mutation. S3: the
+        // brand is Element (unified with groups 3 and 10 and
+        // matches); focus / blur leave this group for their
+        // declaring homes (HTMLElement.prototype group 6 and
+        // SVGElement.prototype group 11) -- Chrome places them
+        // there, never on Element.prototype.
+        DefineRegisteredMethods(elementPrototype, ReceiverBrand.Element,
             ("getAttribute", CallGetAttribute, 1),
             ("setAttribute", CallSetAttribute, 2),
             ("hasAttribute", CallHasAttribute, 1),
@@ -11334,13 +11592,14 @@ internal sealed class DomBindings : IDisposable
             ("querySelectorAll", CallQuerySelectorAll, 1),
             ("append", CallAppend, 0),
             ("prepend", CallPrepend, 0),
-            ("replaceChildren", CallReplaceChildren, 0),
-            ("focus", CallFocus, 0),
-            ("blur", CallBlur, 0));
+            ("replaceChildren", CallReplaceChildren, 0));
         // Element.matches: the strict Element brand (see
         // BrandTarget). Registered on the Element prototype, where
         // prototype-capturing consumers read it.
-        DefineRegisteredMethods(elementPrototype, ReceiverBrand.ElementStrict,
+        // Element.matches: under the unified Element brand since
+        // S3 (it was the last ElementStrict member; the strict
+        // brand is retired into the unified population).
+        DefineRegisteredMethods(elementPrototype, ReceiverBrand.Element,
             ("matches", CallMatches, 1));
         // (5) Document operations.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
@@ -11372,23 +11631,36 @@ internal sealed class DomBindings : IDisposable
             ("append", CallAppend, 0),
             ("prepend", CallPrepend, 0),
             ("replaceChildren", CallReplaceChildren, 0));
-        // (6) HTMLElement base: the inventory's duplicate saves
-        // (parentElement, contains, children, innerHTML, className,
-        // focus, blur) get their own descriptors here, so a lookup
-        // starting at HTMLElement.prototype -- and the polyfill's
-        // saves against it -- meet real members.
+        // (6) HTMLElement base. S3 resolves the A3.3 duplicate
+        // saves: parentElement and contains keep their
+        // registrations here -- Node is their declaring
+        // interface and their brand, and the polyfill's save
+        // machinery reads own descriptors from this prototype
+        // (the A3.3 inventory recorded the saves as lookup-
+        // effective); the saves whose authoritative homes are
+        // elsewhere (children, innerHTML, className) are
+        // REMOVED -- one authoritative operation per member, on
+        // Element.prototype, which every element chain reaches
+        // through this prototype, and Chrome's own-descriptor
+        // landscape for HTMLElement.prototype carries none of
+        // them (measured on the S3 faces page). The installer's
+        // save reads tolerate absence (own descriptors, missing
+        // tolerated -- the A3.3 diagnosis). focus / blur become
+        // the authoritative registrations here, under the
+        // HTMLElement brand: their declaring interface's home,
+        // vacated from group (4) in this step.
         DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.Node,
-            ("parentElement", GetParentElement, null),
-            ("children", GetChildren, null),
-            ("innerHTML", GetInnerHTML, SetInnerHTML),
-            ("className", GetClassName, SetClassName));
+            ("parentElement", GetParentElement, null));
         DefineRegisteredMethods(htmlElementPrototype, ReceiverBrand.Node,
-            ("contains", CallContains, 1),
+            ("contains", CallContains, 1));
+        DefineRegisteredMethods(htmlElementPrototype, ReceiverBrand.HtmlElement,
             ("focus", CallFocus, 0),
             ("blur", CallBlur, 0));
-        // HTMLTemplateElement.innerHTML (one inventory save).
-        DefineRegisteredAccessors(templateElementPrototype, ReceiverBrand.Node,
-            ("innerHTML", GetInnerHTML, SetInnerHTML));
+        // HTMLTemplateElement.innerHTML: the A3.3 save is
+        // removed in S3 on the same resolution -- template
+        // elements resolve innerHTML through Element.prototype
+        // in their chain, and Chrome has no own innerHTML on
+        // HTMLTemplateElement.prototype.
         // (7) HTMLScriptElement (DS1): the genuine interface
         // surface, registered on the interface prototype under
         // the ScriptElement brand -- before DS1 the prototype
@@ -11475,10 +11747,10 @@ internal sealed class DomBindings : IDisposable
         // (form excluded, fieldset and output included), the
         // rel gate gains form, labels is registered on the
         // labelable interfaces only. SVGAElement's href and rel
-        // are the recorded exception (S2b): no SVG interface
-        // chain exists in the bindings to home them on, and the
-        // name-based gates that served SVG anchors from the
-        // table go with the table.
+        // were the recorded exception (S2b) at this step: no SVG
+        // interface chain existed in the bindings to home them
+        // on; S3 builds the minimal chain and homes them in
+        // group (11) below.
         DefineRegisteredAccessors(nodePrototype, ReceiverBrand.Node,
             ("nodeType", GetNodeType, null),
             ("nodeName", GetNodeName, null),
@@ -11610,8 +11882,8 @@ internal sealed class DomBindings : IDisposable
             ("currentScript", GetCurrentScript, null));
         // The splices: element and document wrappers now resolve
         // through the interface prototypes. The shadow wrapper
-        // class splices in InstallCustomElements (its class is
-        // created there, after this runs).
+        // class's prototype is adopted in InstallCustomElements
+        // (its class is created there, after this runs).
         // S2 retarget: the shared element class splices onto
         // HTMLElement.prototype, not Element.prototype. Every
         // element chain still reaches Element.prototype (it is
@@ -11628,13 +11900,44 @@ internal sealed class DomBindings : IDisposable
         SpliceClassPrototype(documentClass, documentPrototype);
         SpliceClassPrototype(scriptElementClass, scriptElementPrototype);
         SpliceClassPrototype(characterDataClass, characterDataPrototype);
-        SpliceClassPrototype(textClass, textPrototype);
+        // S3: no splice for the Text class -- InstallInterfaces
+        // adopted its class prototype AS Text.prototype (exact
+        // immediate identity), so there is no second object to
+        // splice onto. The same holds for the Comment, fragment,
+        // shadow-root and Attr classes (their adoptions live at
+        // their interface creations in InstallInterfaces and
+        // InstallCustomElements).
         // S2: the dedicated per-interface classes splice onto
         // their interface prototypes (the splice roots each
         // class prototype, section 144 machinery).
         foreach (var (interfaceName, jsClass) in tagInterfaceClasses)
             if (tagInterfacePrototypes.TryGetValue(interfaceName, out var prototype))
                 SpliceClassPrototype(jsClass, prototype);
+        // (11) Interface migration S3 / S2b: the SVG chain's
+        // members. dataset / style dual-home on
+        // SVGElement.prototype under the Element brand (the
+        // HTMLOrForeignElement and ElementCSSInlineStyle mixins
+        // include SVGElement; one authoritative operation per
+        // including interface, the group-8b shape) -- SVG chains
+        // no longer pass HTMLElement.prototype once WrapElement
+        // routes them to the SVG classes, so the mixin service
+        // must live here or it would leave the SVG chain
+        // entirely. focus / blur home here for SVG receivers
+        // under the SVGElement brand (Chrome carries the pair on
+        // SVGElement.prototype). SVGAElement: href as an
+        // SVGAnimatedString (GetSvgHref's cached object) and rel,
+        // under the anchor brand.
+        DefineRegisteredAccessors(svgElementPrototype, ReceiverBrand.Element,
+            ("dataset", GetDataset, null),
+            ("style", GetStyle, null));
+        DefineRegisteredMethods(svgElementPrototype, ReceiverBrand.SvgElement,
+            ("focus", CallFocus, 0),
+            ("blur", CallBlur, 0));
+        DefineRegisteredAccessors(svgAElementPrototype, ReceiverBrand.SvgAElement,
+            ("href", GetSvgHref, null),
+            ("rel", GetRel, SetRel));
+        SpliceClassPrototype(svgElementClass, svgElementPrototype);
+        SpliceClassPrototype(svgAElementClass, svgAElementPrototype);
     }
 
     /// <summary>Installs the EventTarget interface from the
@@ -11787,7 +12090,11 @@ internal sealed class DomBindings : IDisposable
         // classification's; what remains below is tag knowledge,
         // not classification.
         var classification = Classify(node);
-        if (!classification.IsElement || classification.Name is null || classification.InSvgSubtree) return false;
+        // S3: fragment records, template contents and shadow
+        // roots are excluded -- they are DocumentFragments, not
+        // unknown elements.
+        if (!classification.IsElement || classification.Name is null || classification.InSvgSubtree
+            || classification.IsFragment || classification.IsTemplateContent || classification.IsShadowRoot) return false;
         if (classification.Namespace is not (null or "http://www.w3.org/1999/xhtml")) return false;
         if (KnownHtmlTags.Contains(node.Name)) return false;
         if (IsValidCustomElementName(node.Name)) return false;
@@ -12485,7 +12792,24 @@ internal sealed class DomBindings : IDisposable
     }
 
     private static IntPtr GetAttrName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, AttrStateOf(obj)?.Name ?? ""); }
-    private static IntPtr GetAttrValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, AttrStateOf(obj)?.Value ?? ""); }
+    private static IntPtr GetAttrValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = AttrStateOf(obj);
+        if (state is null) return MakeString(ctx, "");
+        // S3: an owned attribute's value reads live from the
+        // owner's store (the section 141 snapshot limitation
+        // closes for owned attributes); a detached attribute
+        // serves its snapshot.
+        if (state.OwnerNode is { } owner)
+        {
+            var live = state.NamespaceURI is { } ns
+                ? state.Bindings!.document.GetAttributeNS(owner, ns, state.LocalName)
+                : owner.GetAttribute(state.Name);
+            if (live is not null) return MakeString(ctx, live);
+        }
+        return MakeString(ctx, state.Value);
+    }
     private static IntPtr GetAttrNamespaceURI(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -12505,7 +12829,15 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var state = AttrStateOf(obj);
-        return state?.OwnerNode is { } owner ? state.Bindings!.WrapElement(owner) : JSValueMakeNull(ctx);
+        if (state?.OwnerNode is not { } owner) return JSValueMakeNull(ctx);
+        // S3: ownership is live -- an attribute whose entry has
+        // left the owner's store no longer reports an owner (the
+        // removal paths detach the state as well; this
+        // read-through covers removals that bypass them).
+        var present = state.NamespaceURI is { } ns
+            ? state.Bindings!.document.GetAttributeNS(owner, ns, state.LocalName) is not null
+            : owner.GetAttribute(state.Name) is not null;
+        return present ? state.Bindings!.WrapElement(owner) : JSValueMakeNull(ctx);
     }
 
     private static bool SetAttrValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -12521,6 +12853,84 @@ internal sealed class DomBindings : IDisposable
             else state.Bindings!.document.SetAttribute(owner, state.Name, text);
         }
         return true;
+    }
+
+    // ---- SVGAnimatedString + SVGAElement.href (S3 / S2b) ------
+    //
+    // The animated string is a per-node host object: baseVal is
+    // the raw href attribute value (Chrome-measured on the S3
+    // faces page: NOT resolved against the document URL -- the
+    // HTML anchor's href property resolves, the SVG one's
+    // baseVal does not), animVal mirrors baseVal (no SMIL
+    // machinery exists to diverge them), and setting baseVal
+    // writes the attribute. One object per node (cached on the
+    // bindings), so svgA.href === svgA.href.
+
+    private sealed class SvgAnimatedStringState(BrowserDocument.Node node, DomBindings bindings)
+    {
+        public BrowserDocument.Node Node = node;
+        public DomBindings Bindings = bindings;
+    }
+
+    private sealed class SvgAnimatedStringHolder(SvgAnimatedStringState state) { public SvgAnimatedStringState State = state; }
+
+    private static SvgAnimatedStringState? SvgAnimatedStringStateOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as SvgAnimatedStringHolder)?.State;
+    }
+
+    private readonly Dictionary<string, IntPtr> svgAnimatedStrings = new(StringComparer.Ordinal);
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] SvgAnimatedStringValues() =>
+    [
+        ("baseVal", getSvgBaseVal, setSvgBaseVal, 0),
+        ("animVal", getSvgAnimVal, null, 2)
+    ];
+
+    private static string SvgHrefOf(BrowserDocument.Node node) => node.GetAttribute("href") ?? "";
+
+    private static IntPtr GetSvgBaseVal(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SvgAnimatedStringStateOf(obj);
+        return state is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, SvgHrefOf(state.Node));
+    }
+
+    private static IntPtr GetSvgAnimVal(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SvgAnimatedStringStateOf(obj);
+        return state is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, SvgHrefOf(state.Node));
+    }
+
+    private static bool SetSvgBaseVal(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = SvgAnimatedStringStateOf(obj);
+        if (state is null) return true;
+        state.Bindings.document.SetAttribute(state.Node, "href", ToManagedString(ctx, value));
+        return true;
+    }
+
+    /// <summary>SVGAElement.href (S3 / S2b): the node's
+    /// SVGAnimatedString object, created once and cached, so
+    /// repeated reads are identical. Registered on
+    /// SVGAElement.prototype under the SvgAElement brand; like
+    /// every registry getter it still re-checks the target
+    /// shape itself.</summary>
+    private static IntPtr GetSvgHref(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var bindings = target.Bindings;
+        if (bindings.svgAnimatedStrings.TryGetValue(target.Node.Id, out var cached)) return cached;
+        var state = new SvgAnimatedStringState(target.Node, bindings);
+        var animated = JSObjectMake(ctx, bindings.svgAnimatedStringClass, GCHandle.ToIntPtr(GCHandle.Alloc(new SvgAnimatedStringHolder(state))));
+        JSValueProtect(ctx, animated);
+        bindings.svgAnimatedStrings[target.Node.Id] = animated;
+        return animated;
     }
 
     private static IntPtr GetNamespaceURI(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -12626,8 +13036,9 @@ internal sealed class DomBindings : IDisposable
         if (target is null || count < 2) return JSValueMakeUndefined(ctx);
         var ns = NsArg(ctx, ReadArg(arguments, 0));
         var local = ToManagedString(ctx, ReadArg(arguments, 1));
-        if (string.IsNullOrEmpty(ns)) target.Bindings.document.RemoveAttribute(target.Node, local);
-        else target.Bindings.document.RemoveAttributeNS(target.Node, ns, local);
+        var oldValue = string.IsNullOrEmpty(ns) ? target.Node.GetAttribute(local) : target.Bindings.document.GetAttributeNS(target.Node, ns, local);
+        if (string.IsNullOrEmpty(ns)) { target.Bindings.document.RemoveAttribute(target.Node, local); if (oldValue is not null) target.Bindings.DetachAttr(target.Node, null, local, oldValue); }
+        else { target.Bindings.document.RemoveAttributeNS(target.Node, ns, local); if (oldValue is not null) target.Bindings.DetachAttr(target.Node, ns, local, oldValue); }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -12639,7 +13050,7 @@ internal sealed class DomBindings : IDisposable
         var found = target.Bindings.document.FindAttribute(target.Node, ToManagedString(ctx, ReadArg(arguments, 0)));
         if (found is null) return JSValueMakeNull(ctx);
         var (ns, prefix, local, value) = found.Value;
-        return target.Bindings.MakeAttr(new AttrState { Name = ns is null ? local : (prefix is null ? local : prefix + ":" + local), NamespaceURI = ns, Prefix = prefix, LocalName = local, Value = value, OwnerNode = target.Node });
+        return target.Bindings.AttrFor(target.Node, ns, prefix, local, value);
     }
 
     private static IntPtr CallGetAttributeNodeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -12652,12 +13063,12 @@ internal sealed class DomBindings : IDisposable
         if (string.IsNullOrEmpty(ns))
         {
             var plain = target.Node.GetAttribute(local);
-            return plain is null ? JSValueMakeNull(ctx) : target.Bindings.MakeAttr(new AttrState { Name = local, LocalName = local, Value = plain, OwnerNode = target.Node });
+            return plain is null ? JSValueMakeNull(ctx) : target.Bindings.AttrFor(target.Node, null, null, local, plain);
         }
         var found = target.Bindings.document.GetAttributeNodeNS(target.Node, ns, local);
         if (found is null) return JSValueMakeNull(ctx);
         var (prefix, qname, value) = found.Value;
-        return target.Bindings.MakeAttr(new AttrState { Name = qname, NamespaceURI = ns, Prefix = prefix, LocalName = local, Value = value, OwnerNode = target.Node });
+        return target.Bindings.AttrFor(target.Node, ns, prefix, local, value);
     }
 
     private static IntPtr SetAttributeNodeCore(IntPtr ctx, Target target, IntPtr attrObj, ref IntPtr exception)
@@ -12676,7 +13087,11 @@ internal sealed class DomBindings : IDisposable
             if (old is not null)
             {
                 var (oldPrefix, oldQName, oldValue) = old.Value;
-                replaced = target.Bindings.MakeAttr(new AttrState { Name = oldQName, NamespaceURI = ns, Prefix = oldPrefix, LocalName = attr.LocalName, Value = oldValue });
+                // S3: the replaced attribute is its canonical
+                // object, detached by the replacement (its value
+                // becomes a snapshot, its owner null).
+                replaced = target.Bindings.AttrFor(target.Node, ns, oldPrefix, attr.LocalName, oldValue);
+                target.Bindings.DetachAttr(target.Node, ns, attr.LocalName, oldValue);
             }
             target.Bindings.document.SetAttributeNS(target.Node, ns, attr.Name, attr.Value);
         }
@@ -12684,10 +13099,21 @@ internal sealed class DomBindings : IDisposable
         {
             var oldValue = target.Node.GetAttribute(attr.Name);
             if (oldValue is not null && !ReferenceEquals(attr.OwnerNode, target.Node))
-                replaced = target.Bindings.MakeAttr(new AttrState { Name = attr.Name, LocalName = attr.LocalName, Value = oldValue });
+            {
+                var foundOld = target.Bindings.document.FindAttribute(target.Node, attr.Name);
+                if (foundOld is { } f)
+                {
+                    replaced = target.Bindings.AttrFor(target.Node, f.Namespace, f.Prefix, f.LocalName, f.Value);
+                    target.Bindings.DetachAttr(target.Node, f.Namespace, f.LocalName, f.Value);
+                }
+                else replaced = target.Bindings.MakeAttr(new AttrState { Name = attr.Name, LocalName = attr.LocalName, Value = oldValue });
+            }
             target.Bindings.document.SetAttribute(target.Node, attr.Name, attr.Value);
         }
         attr.OwnerNode = target.Node;
+        // S3: the incoming attribute becomes the canonical object
+        // for its (owner, namespace, local name).
+        target.Bindings.RegisterCanonicalAttr(target.Node, attrObj, attr);
         return replaced;
     }
 
@@ -12908,14 +13334,21 @@ internal sealed class DomBindings : IDisposable
         setPrototypeHelper = EvaluateFunction("((function(o,p){Object.setPrototypeOf(o,p);}))");
         repairStaticsHelper = EvaluateFunction("((function(w,t){for(var k in t){if(!(k in w)){try{w[k]=t[k];}catch(e){}}}}))");
         ordinaryInstanceOfHelper = EvaluateFunction("((function(o,c){try{return c.prototype.isPrototypeOf(o);}catch(e){return false;}}))");
-        shadowRootClass = CreateClass("NctShadowRoot", ShadowRootValues(), ShadowRootFunctions(), eventTargetClass);
+        shadowRootClass = CreateClass("ShadowRoot", ShadowRootValues(), ShadowRootFunctions(), eventTargetClass);
         // A3.3: the ShadowRoot interface prototype chains through
         // DocumentFragment (the spec chain), and the shadow wrapper
         // class chain splices through it, so a shadow root resolves
         // the migrated Node members and the DocumentFragment
         // (ParentNode) members by genuine prototype lookup.
         shadowRootInterfacePrototype = MakeInterface("ShadowRoot", documentFragmentPrototype, InterfaceKind.Illegal);
-        SpliceClassPrototype(shadowRootClass, shadowRootInterfacePrototype);
+        // S3: the shadow class's class prototype is ADOPTED as
+        // ShadowRoot.prototype (exact immediate identity; parent
+        // DocumentFragment.prototype, the spec chain) -- the
+        // adoption replaces the splice here. The class is named
+        // ShadowRoot (not NctShadowRoot) so the class prototype's
+        // inherited @@toStringTag names the interface, Chrome's
+        // "[object ShadowRoot]".
+        shadowRootInterfacePrototype = AdoptClassPrototype(shadowRootClass, "ShadowRoot", documentFragmentPrototype);
         // ShadowRoot.innerHTML is its own spec member (the one
         // member of the old shadow table the spliced chain does
         // not otherwise provide: Node.prototype carries textContent
@@ -15096,6 +15529,26 @@ internal sealed class DomBindings : IDisposable
         }
         if (name == "DocumentType")
             return JSValueMakeBoolean(ctx, JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDocumentType")));
+        // S3: Attr instances carry an AttrState (not a node
+        // Target): an attribute node is an Attr, a Node and an
+        // EventTarget, and nothing else. SVGAnimatedString
+        // objects carry their own state and answer only their
+        // own name.
+        if (name is "Attr" or "Node" or "EventTarget")
+        {
+            AttrState? attrState = null;
+            try { attrState = AttrStateOf(obj); } catch (InvalidCastException) { }
+            if (attrState is not null)
+                return JSValueMakeBoolean(ctx, true);
+            if (name == "Attr")
+                return JSValueMakeBoolean(ctx, false);
+        }
+        if (name == "SVGAnimatedString")
+        {
+            SvgAnimatedStringState? sasState = null;
+            try { sasState = SvgAnimatedStringStateOf(obj); } catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, sasState is not null);
+        }
         if (JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDetachedDocument")))
             return JSValueMakeBoolean(ctx, name is "EventTarget" or "Node" or "Document");
         // Node wrappers carry a Target in their private data and
@@ -15115,15 +15568,28 @@ internal sealed class DomBindings : IDisposable
             if (TagInterfaces.TryGetValue(name, out var tagSet))
                 return JSValueMakeBoolean(ctx, classification.IsElement && !classification.InSvgSubtree
                     && classification.Name is not null && tagSet.Contains(classification.Name));
+            // S3: the Element / HTMLElement / DocumentFragment
+            // arms compose the classification's pure populations
+            // -- the same predicates the brands validate (X1-X3
+            // resolve on the composition): fragments, template
+            // contents and shadow roots are DocumentFragments,
+            // not Elements; HTMLElement adds the namespace
+            // condition its brand carries; the SVG arms serve
+            // the S2b chain.
             return JSValueMakeBoolean(ctx, name switch
             {
                 "EventTarget" or "Node" => true,
                 "Document" => classification.IsDocument,
-                "Element" => classification.IsElement,
-                "HTMLElement" => classification.IsHtmlElement,
+                "Element" => classification.IsPureElement,
+                "HTMLElement" => classification.IsPureElement && !classification.InSvgSubtree
+                    && classification.Namespace is null or "http://www.w3.org/1999/xhtml",
+                "SVGElement" => classification.IsSvgElement,
+                "SVGAElement" => classification.IsSvgElement
+                    && classification.Name is not null
+                    && classification.Name.Equals("a", StringComparison.OrdinalIgnoreCase),
                 "ShadowRoot" => classification.IsElement && classification.IsShadowRoot,
                 "HTMLTemplateElement" => classification.IsTemplateElement,
-                "DocumentFragment" => classification.IsFragment || classification.IsTemplateContent,
+                "DocumentFragment" => classification.IsFragment || classification.IsTemplateContent || classification.IsShadowRoot,
                 "CharacterData" => classification.IsCharacterData,
                 "Text" => classification.IsText,
                 "Comment" => classification.IsComment,

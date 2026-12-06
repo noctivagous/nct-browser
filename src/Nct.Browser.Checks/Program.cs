@@ -9906,8 +9906,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "139: Node.prototype carries own data descriptors for the mutation operations with Web IDL lengths");
     Check(B139("(function(){ var ch = Object.getOwnPropertyDescriptor(Element.prototype, 'children'); var ih = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML'); var cn = Object.getOwnPropertyDescriptor(Element.prototype, 'className'); var fec = Object.getOwnPropertyDescriptor(Element.prototype, 'firstElementChild'); var sa = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttribute'); var ta = Object.getOwnPropertyDescriptor(Element.prototype, 'toggleAttribute'); return (ch && typeof ch.get === 'function' && ih && typeof ih.get === 'function' && typeof ih.set === 'function' && cn && typeof cn.get === 'function' && typeof cn.set === 'function' && fec && typeof fec.get === 'function' && sa && sa.value.length === 2 && ta && typeof ta.value === 'function' && ta.value.length === 1) ? 'yes' : 'no'; })()"),
         "139: Element.prototype carries the traversal accessors, innerHTML, className and the attribute operations as own descriptors");
-    Check(B139("(function(){ var ih = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerHTML'); var f = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'focus'); var c = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'contains'); var t = Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, 'innerHTML'); return (ih && typeof ih.get === 'function' && f && typeof f.value === 'function' && c && typeof c.value === 'function' && t && typeof t.get === 'function') ? 'yes' : 'no'; })()"),
-        "139: HTMLElement.prototype carries its own duplicate descriptors (innerHTML, focus, contains) and HTMLTemplateElement.prototype its innerHTML");
+    Check(B139("(function(){ var f = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'focus'); var c = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'contains'); var ih = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerHTML'); var ch = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'children'); var t = Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, 'innerHTML'); return (f && typeof f.value === 'function' && c && typeof c.value === 'function' && ih === undefined && ch === undefined && t === undefined) ? 'yes' : 'no'; })()"),
+        "139: HTMLElement.prototype carries focus and contains; the A3.3 duplicate descriptors (innerHTML, children on HTMLElement.prototype, innerHTML on HTMLTemplateElement.prototype) are removed (S3 supersedes the duplicate landscape this check pinned: one authoritative operation per member, homed on Element.prototype / Node.prototype, Chrome's own-descriptor landscape)");
     Check(B139("(function(){ var ae = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement'); var im = Object.getOwnPropertyDescriptor(Document.prototype, 'importNode'); var ef = Object.getOwnPropertyDescriptor(Document.prototype, 'elementFromPoint'); var gi = Object.getOwnPropertyDescriptor(Document.prototype, 'getElementById'); var fc = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'children'); var qs = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'querySelector'); var rc = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'replaceChildren'); var sr = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'innerHTML'); return (ae && typeof ae.get === 'function' && im && im.value.length === 1 && ef && ef.value.length === 2 && gi && typeof gi.value === 'function' && fc && typeof fc.get === 'function' && qs && typeof qs.value === 'function' && rc && typeof rc.value === 'function' && sr && typeof sr.get === 'function' && typeof sr.set === 'function') ? 'yes' : 'no'; })()"),
         "139: Document.prototype, DocumentFragment.prototype and ShadowRoot.prototype carry their own descriptors");
     Check(B139("(function(){ var m = window.__m; return (!m.host.hasOwnProperty('firstChild') && !m.host.hasOwnProperty('appendChild') && !m.host.hasOwnProperty('innerHTML') && !m.host.hasOwnProperty('getAttribute') && !m.host.hasOwnProperty('textContent') && !document.hasOwnProperty('getElementById') && !document.hasOwnProperty('activeElement')) ? 'yes' : 'no'; })()"),
@@ -13329,12 +13329,17 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(B167("(function(){ var t = document.createTextNode('z'); return typeof t.clientWidth === 'undefined' ? 'yes' : 'no'; })()"),
         "167: text.clientWidth is absent, not throwing (promoted expectation: text.clientWidth is absent; the CharacterData ancestry inversion removed by S2's pulled-forward re-parenting; Chrome: absent)");
     // The pulled-forward re-parenting's own faces (the S2
-    // landmark evidence): template content serves the Element
-    // brand (the arm change), character data no longer reaches
-    // it at all, and CharacterData's own service is intact on
-    // its new chain.
-    Check(B167("(function(){ var c = document.getElementById('tpl167').content; try { return c.localName === '#document-fragment' ? 'yes' : 'no'; } catch (e) { return 'no'; } })()"),
-        "167: template content serves localName through the Element brand (the arm change's face -- the kevlar stamp walk reads it on every visited node)");
+    // landmark evidence): character data no longer reaches the
+    // Element brand at all, and CharacterData's own service is
+    // intact on its new chain. S3 supersedes the template-
+    // content face recorded here in S2: template contents are
+    // DocumentFragments by ancestry now (the fragment class),
+    // so localName reads ABSENT on a content fragment --
+    // Chrome's shape, and the shape the kevlar stamp walk's
+    // guarded reads compose with (the walk reads localName on
+    // every visited node; section 168 carries the S3 faces).
+    Check(B167("(function(){ var c = document.getElementById('tpl167').content; return typeof c.localName === 'undefined' ? 'yes' : 'no'; })()"),
+        "167: template content localName is absent under S3 ancestry (supersedes the S2 arm-change face recorded here; Chrome: absent)");
     Check(B167("(function(){ var t = document.createTextNode('z'); var c = document.implementation.createHTMLDocument('x').createComment('z'); return typeof t.localName === 'undefined' && typeof c.localName === 'undefined' ? 'yes' : 'no'; })()"),
         "167: localName is absent on text and comment nodes, no throw (the re-parenting removed the chain that reached the rejecting getter)");
     Check(B167("(function(){ var c = document.implementation.createHTMLDocument('x').createComment('page'); var before = c.data === 'page' && c.length === 4 && c.substringData(1, 2) === 'ag'; c.appendData('!'); return before && c.data === 'page!' && c.length === 5 ? 'yes' : 'no'; })()"),
@@ -13418,10 +13423,11 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "167: template.content is homed on HTMLTemplateElement.prototype and serves the stable content fragment");
     Check(B167("(function(){ var s = document.getElementById('slot167'); var before = s.name === 'sn'; s.name = 'sn2'; return before && s.getAttribute('name') === 'sn2' && Object.prototype.hasOwnProperty.call(HTMLSlotElement.prototype, 'name') && typeof document.createElement('div').name === 'undefined' ? 'yes' : 'no'; })()"),
         "167: slot.name reflects from HTMLSlotElement.prototype; name is absent on div");
-    // The recorded S2b removal: SVGAElement's href/rel have no
-    // interface chain to home on yet.
-    Check(B167("(function(){ var a = document.getElementById('svga167'); return typeof a.href === 'undefined' && typeof a.rel === 'undefined' ? 'yes' : 'no'; })()"),
-        "167: recorded S2b face -- an SVG anchor's href/rel are absent until an SVG interface chain exists to home them");
+    // S2b closed by S3: the minimal SVG interface chain exists
+    // (section 168 carries its faces); an SVG anchor's href is
+    // an SVGAnimatedString object and rel reflects.
+    Check(B167("(function(){ var a = document.getElementById('svga167'); return typeof a.href === 'object' && a.href.baseVal === '/sv' && a.rel === '' ? 'yes' : 'no'; })()"),
+        "167: S2b closed -- an SVG anchor's href is an SVGAnimatedString and rel reflects (supersedes the recorded absence face)");
     // Identity through the routed chains.
     Check(B167("(function(){ var i = document.getElementById('in167'); var d = document.createElement('div'); return i.constructor === HTMLInputElement && Object.prototype.toString.call(i) === '[object HTMLInputElement]' && i instanceof HTMLInputElement && i instanceof HTMLElement && i instanceof Element && d.constructor === HTMLElement ? 'yes' : 'no'; })()"),
         "167: a routed element's chain carries its interface identity (constructor, @@toStringTag, instanceof); an unrouted element's constructor is HTMLElement");
@@ -13429,6 +13435,119 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("interface migration S2 checks passed");
 }
 else Console.WriteLine("167: skipped (no Lexbor/JSC)");
+
+// ---- 168. Interface migration S3: ancestry correction, brand
+// unification and the Attr interface (tasks-lists/youtube-
+// capability-programme.md, interface-exposure coherence
+// thread; the advisor consultation's S3 and its H5 ruling).
+// (1) Brand unification: the registered layer's Element
+// surface (groups 3, 4, 10 and matches) validates against ONE
+// population -- the classification's pure elements -- for the
+// direct face and the .call face alike; focus/blur home on
+// HTMLElement.prototype (and SVGElement.prototype for SVG
+// receivers) under their declaring brands, and the A3.3
+// duplicate saves on HTMLElement.prototype (children,
+// innerHTML, className) and HTMLTemplateElement.prototype
+// (innerHTML) are removed: one authoritative operation per
+// member, Chrome's own-descriptor landscape. (2) Attr is a
+// genuine interface (its class prototype adopted as
+// Attr.prototype, parented on Node.prototype) with stable
+// canonical identity per (owner, namespace, local name) and
+// live value / owner reflection -- the section 141 limitations
+// close for element-owned attributes. (3) Ancestry + exact
+// immediate identity: the Text, Comment, DocumentFragment and
+// ShadowRoot classes' class prototypes are ADOPTED as their
+// interface prototypes (the splice inverted), fragments and
+// template contents route to the fragment class, shadow roots
+// route through WrapElement's classification (X4), and
+// membership composes the same pure populations the brands
+// validate (X1-X3). (4) S2b: the minimal SVG chain
+// (SVGElement, SVGAElement) homes href (an SVGAnimatedString)
+// and rel. The checks pin the three faces per family and
+// promote the fifteen expectations this step moves on
+// tools/interface-exposure-expectations.html (the census goes
+// from 12 to 27 of 35; the advisor's promotion rule).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server168 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok168"));
+    server168.SetRoot("""
+        <html><head><title>168</title></head><body>
+        <div id="host168"><span id="a168">A</span>mid<span id="b168">B</span><!-- c168 --></div>
+        <div id="div168" data-x="1" title="t168">d</div>
+        <div id="one168" data-only="v">o</div>
+        <template id="tpl168"><span id="t168">tc</span></template>
+        <div id="shhost168"></div>
+        <svg id="svg168" width="10" height="10"><rect id="rect168" width="5" height="5"></rect><a id="svga168" href="/sv" rel="srel"><text>sv</text></a><a id="svga168b" href="rel/page.html"><text>sv2</text></a></svg>
+        </body></html>
+        """);
+    var fetcher168 = new PageFetcher();
+    using var view168 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher168), fetcher168, networkGrant);
+    await view168.NavigateAsync(new Uri($"http://127.0.0.1:{server168.Port}/"));
+    await view168.RunScriptsAsync();
+    string S168(string s) => view168.Evaluate(s) as string ?? "";
+    bool B168(string s) => S168(s) == "yes";
+    // The Polymer conditional traversal, unchanged (the
+    // section-163 expressions on this section's page, over an
+    // element subtree and over a template content -- the walk
+    // whose guarded reads the ancestry correction composes
+    // with).
+    Check(B168("(function(){ var found = []; (function walk(n){ for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.hasAttributes && c.hasAttributes()) found.push(c.nodeName); if (c.getAttribute && c.getAttribute('id')) found.push('id:' + c.getAttribute('id')); walk(c); } })(document.getElementById('host168')); return found.join(',') === 'SPAN,id:a168,SPAN,id:b168' ? 'yes' : 'no'; })()"),
+        "168: the Polymer conditional traversal over a subtree completes unchanged after the S3 ancestry correction");
+    Check(B168("(function(){ var found = []; (function walk(n){ for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.hasAttributes && c.hasAttributes()) found.push(c.nodeName); if (c.getAttribute && c.getAttribute('id')) found.push('id:' + c.getAttribute('id')); walk(c); } })(document.getElementById('tpl168').content); return found.join(',') === 'SPAN,id:t168' ? 'yes' : 'no'; })()"),
+        "168: the Polymer conditional traversal over a template content completes unchanged (the content fragment itself contributes nothing and does not throw)");
+    // Attr: the interface and the three faces.
+    Check(B168("(function(){ return typeof Attr === 'function' && Object.getPrototypeOf(Attr.prototype) === Node.prototype ? 'yes' : 'no'; })()"),
+        "168: window.Attr is a constructor and Attr.prototype chains to Node.prototype (promoted expectation: window.Attr is a constructor)");
+    Check(B168("(function(){ var d = document.getElementById('div168'); var a = d.getAttributeNode('data-x'); return a instanceof Attr && a instanceof Node && a instanceof EventTarget && Object.getPrototypeOf(a) === Attr.prototype && Object.prototype.toString.call(a) === '[object Attr]' && a.name === 'data-x' && a.value === '1' && a.localName === 'data-x' && a.prefix === null && a.namespaceURI === null && a.ownerElement === d && a.specified === true ? 'yes' : 'no'; })()"),
+        "168: a getAttributeNode result is a genuine Attr (promoted expectations: attr instanceof Attr, attr instanceof Node, getPrototypeOf(attr) === Attr.prototype) with the spec field faces");
+    Check(B168("(function(){ var d = document.createElement('div'); d.setAttribute('data-only', 'v'); return d.getAttributeNode('data-only') === d.getAttributeNode('data-only') && d.attributes.getNamedItem('data-only') === d.getAttributeNode('data-only') && d.attributes[0] === d.getAttributeNode('data-only') && d.attributes.item(0) === d.getAttributeNode('data-only') ? 'yes' : 'no'; })()"),
+        "168: Attr identity is stable across getAttributeNode, the map's named and indexed entries (the section 141 stable-identity limitation closes)");
+    Check(B168("(function(){ var d = document.getElementById('div168'); var a = d.getAttributeNode('title'); d.setAttribute('title', 't2'); var live = a.value === 't2'; d.removeAttribute('title'); return live && a.ownerElement === null && a.value === 't2' ? 'yes' : 'no'; })()"),
+        "168: an owned Attr's value reflects the store live, and removal detaches it (last value kept, owner null)");
+    Check(B168("(function(){ var d = document.getElementById('div168'); d.setAttributeNS('urn:x', 'p:q', 'nv'); var a = d.getAttributeNodeNS('urn:x', 'q'); return a instanceof Attr && a.name === 'p:q' && a.localName === 'q' && a.prefix === 'p' && a.namespaceURI === 'urn:x' && a.value === 'nv' && d.attributes.getNamedItemNS('urn:x', 'q') === a ? 'yes' : 'no'; })()"),
+        "168: a namespaced attribute is a genuine Attr with name/localName/prefix/namespaceURI faces and canonical identity");
+    Check(B168("(function(){ var d = document.getElementById('one168'); var created = document.createAttribute('data-only'); created.value = 'nv2'; var replaced = d.setAttributeNode(created); return replaced !== null && replaced.value === 'v' && replaced.ownerElement === null && d.getAttributeNode('data-only') === created && d.getAttribute('data-only') === 'nv2' && created.ownerElement === d ? 'yes' : 'no'; })()"),
+        "168: setAttributeNode returns the replaced canonical Attr detached, and the incoming Attr becomes canonical");
+    Check(B168("(function(){ var a = document.createAttribute('data-z'); return a instanceof Attr && a.ownerElement === null && Object.getPrototypeOf(a) === Attr.prototype ? 'yes' : 'no'; })()"),
+        "168: a createAttribute result is a genuine unowned Attr");
+    Check(B168("(function(){ var d = document.getElementById('div168'); var a = d.getAttributeNode('data-x'); return Object.prototype.hasOwnProperty.call(Element.prototype, 'namespaceURI') && d.namespaceURI === 'http://www.w3.org/1999/xhtml' && a.namespaceURI === null ? 'yes' : 'no'; })()"),
+        "168: namespaceURI lives on Element and on Attr (the consultation's contract correction)");
+    // Ancestry + immediate identity.
+    Check(B168("(function(){ var t = document.createTextNode('z'); return Object.getPrototypeOf(t) === Text.prototype && Object.getPrototypeOf(Text.prototype) === CharacterData.prototype && t instanceof Text ? 'yes' : 'no'; })()"),
+        "168: a text node's immediate prototype is Text.prototype (promoted expectation: getPrototypeOf(text) === Text.prototype)");
+    Check(B168("(function(){ var c = document.implementation.createHTMLDocument('x').createComment('z'); return Object.getPrototypeOf(c) === Comment.prototype && Object.getPrototypeOf(Comment.prototype) === CharacterData.prototype && c instanceof Comment && c instanceof CharacterData && Object.prototype.toString.call(c) === '[object Comment]' ? 'yes' : 'no'; })()"),
+        "168: a comment node's immediate prototype is Comment.prototype, chained through CharacterData.prototype (promoted expectations: getPrototypeOf(comment) === Comment.prototype, Comment.prototype chains to CharacterData.prototype)");
+    Check(B168("(function(){ var f = document.createDocumentFragment(); return Object.getPrototypeOf(f) === DocumentFragment.prototype && Object.getPrototypeOf(DocumentFragment.prototype) === Node.prototype && f instanceof DocumentFragment && !(f instanceof Element) && !(f instanceof HTMLElement) && !(f instanceof HTMLUnknownElement) && Object.prototype.toString.call(f) === '[object DocumentFragment]' ? 'yes' : 'no'; })()"),
+        "168: a fragment's immediate prototype is DocumentFragment.prototype and it is not an Element (promoted expectations: getPrototypeOf(fragment) === DocumentFragment.prototype, fragment is not instanceof Element, fragment is not instanceof HTMLElement)");
+    Check(B168("(function(){ var c = document.getElementById('tpl168').content; return Object.getPrototypeOf(c) === DocumentFragment.prototype && c instanceof DocumentFragment && !(c instanceof Element) && typeof c.localName === 'undefined' && typeof c.hasAttributes === 'undefined' && c.nodeType === 11 && c.querySelector('#t168') !== null ? 'yes' : 'no'; })()"),
+        "168: a template content is a DocumentFragment by ancestry and identity; the Element surface reads absent on it; its ParentNode surface serves");
+    Check(B168("(function(){ var h = document.getElementById('shhost168'); var s = h.attachShadow({mode: 'open'}); return Object.getPrototypeOf(s) === ShadowRoot.prototype && Object.getPrototypeOf(ShadowRoot.prototype) === DocumentFragment.prototype && s instanceof ShadowRoot && s instanceof DocumentFragment && !(s instanceof Element) && h.shadowRoot === s && Object.prototype.toString.call(s) === '[object ShadowRoot]' ? 'yes' : 'no'; })()"),
+        "168: a shadow root's immediate prototype is ShadowRoot.prototype, chained through DocumentFragment.prototype (promoted expectations: getPrototypeOf(shadowRoot) === ShadowRoot.prototype, shadowRoot instanceof DocumentFragment, shadowRoot is not instanceof Element)");
+    // Brand unification (H5): the .call face enforces the
+    // declaring interface's brand identically.
+    Check(B168("(function(){ var t = document.createTextNode('z'); var c = document.implementation.createHTMLDocument('x').createComment('z'); var f = document.createDocumentFragment(); function th(fn, r) { try { fn.call(r); return false; } catch (e) { return e instanceof TypeError; } } return th(Element.prototype.getAttribute, t) && th(Element.prototype.getAttribute, c) && th(Element.prototype.hasAttributes, c) && th(Element.prototype.getAttribute, f) && th(Element.prototype.hasAttributes, f) ? 'yes' : 'no'; })()"),
+        "168: Element.prototype methods borrowed onto text, comment and fragment receivers throw TypeError (promoted expectations: Element.prototype.getAttribute.call(text) throws, Element.prototype.hasAttributes.call(comment) throws; the H5 unification)");
+    Check(B168("(function(){ var t = document.createTextNode('z'); var f = document.createDocumentFragment(); var g = Object.getOwnPropertyDescriptor(Element.prototype, 'children').get; function th(fn, r) { try { fn.call(r); return false; } catch (e) { return e instanceof TypeError; } } return th(g, t) && th(g, f) ? 'yes' : 'no'; })()"),
+        "168: an Element accessor borrowed onto text and fragment receivers throws TypeError (the accessor face of the unification)");
+    Check(B168("(function(){ var d = document.getElementById('div168'); var t = document.createTextNode('z'); var own = Object.prototype.hasOwnProperty; function th(fn, r) { try { fn.call(r); return false; } catch (e) { return e instanceof TypeError; } } return !own.call(Element.prototype, 'focus') && own.call(HTMLElement.prototype, 'focus') && typeof d.focus === 'function' && th(HTMLElement.prototype.focus, t) ? 'yes' : 'no'; })()"),
+        "168: focus homes on HTMLElement.prototype only, serves elements, and throws borrowed onto a text node");
+    Check(B168("(function(){ var own = Object.prototype.hasOwnProperty; var d = document.getElementById('div168'); return !own.call(HTMLElement.prototype, 'innerHTML') && !own.call(HTMLElement.prototype, 'children') && !own.call(HTMLElement.prototype, 'className') && own.call(Node.prototype, 'parentElement') && own.call(Element.prototype, 'innerHTML') && d.innerHTML === 'd' && d.children.length === 0 && d.parentElement === document.body ? 'yes' : 'no'; })()"),
+        "168: the duplicate saves are gone from HTMLElement.prototype; the authoritative homes on Node.prototype and Element.prototype serve through the chain");
+    Check(B168("(function(){ var d = document.getElementById('div168'); var desc = Object.getOwnPropertyDescriptor(Element.prototype, 'localName'); var orig = desc.get; var patched = 0; Object.defineProperty(Element.prototype, 'localName', { get: function() { patched++; return orig.call(this); }, configurable: true, enumerable: true }); var v = d.localName; Object.defineProperty(Element.prototype, 'localName', desc); return patched === 1 && v === 'div' ? 'yes' : 'no'; })()"),
+        "168: a page patch of Element.prototype.localName governs lookup (patch governance for the unified surface)");
+    // S2b: the minimal SVG chain.
+    Check(B168("(function(){ var a = document.getElementById('svga168'); return typeof SVGElement === 'function' && typeof SVGAElement === 'function' && Object.getPrototypeOf(SVGElement.prototype) === Element.prototype && a instanceof SVGAElement && a instanceof SVGElement && a instanceof Element && !(a instanceof HTMLElement) && Object.prototype.hasOwnProperty.call(SVGAElement.prototype, 'href') && Object.prototype.hasOwnProperty.call(SVGAElement.prototype, 'rel') ? 'yes' : 'no'; })()"),
+        "168: the SVG chain exists -- SVGElement parents on Element.prototype and an SVG anchor is an SVGAElement, not an HTMLElement; href/rel are homed on SVGAElement.prototype");
+    Check(B168("(function(){ var a = document.getElementById('svga168'); var b = document.getElementById('svga168b'); var h = a.href; return typeof h === 'object' && h instanceof SVGAnimatedString && Object.prototype.toString.call(h) === '[object SVGAnimatedString]' && h.baseVal === '/sv' && h.animVal === '/sv' && a.href === h && b.href.baseVal === 'rel/page.html' ? 'yes' : 'no'; })()"),
+        "168: SVGAElement.href is a stable per-node SVGAnimatedString whose baseVal is the raw attribute value (Chrome-measured: not URL-resolved)");
+    Check(B168("(function(){ var a = document.getElementById('svga168'); a.href.baseVal = '/sv2'; var set = a.getAttribute('href') === '/sv2'; var before = a.rel === 'srel'; a.rel = 'srel2'; return set && before && a.getAttribute('rel') === 'srel2' && a.rel === 'srel2' ? 'yes' : 'no'; })()"),
+        "168: setting baseVal writes the href attribute; rel reflects both ways from SVGAElement.prototype");
+    Check(B168("(function(){ var r = document.getElementById('rect168'); return r instanceof SVGElement && typeof r.dataset === 'object' && typeof r.style === 'object' && typeof r.focus === 'function' && typeof r.hidden === 'undefined' && typeof r.lang === 'undefined' && Object.prototype.hasOwnProperty.call(SVGElement.prototype, 'focus') ? 'yes' : 'no'; })()"),
+        "168: an SVG element serves the mixin surface from SVGElement.prototype and no longer borrows the HTMLElement surface (hidden/lang absent, not brand-throwing)");
+
+    Console.WriteLine("interface migration S3 checks passed");
+}
+else Console.WriteLine("168: skipped (no Lexbor/JSC)");
 
 
 
