@@ -13852,6 +13852,45 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("170: skipped (no Lexbor/JSC)");
 
+// ---- 171. Full-page screenshot encode (front-info capture
+// diagnosis, 2026-12-06): the headless screenshot rasterizes the
+// page at its full content height, and the still-image encoders
+// have hard dimension limits -- libwebp returns null for any
+// dimension above 16383, so nasa.gov (33,551px tall in this
+// engine) made the encode throw "Could not encode Webp image."
+// and the capture failed outright (exit 1, no screenshot, no
+// report). PageScreenshot.EncodeFullPage caps the raster at the
+// format's limit and reports the truncation, so the capture
+// survives with the truncation recorded. These checks pin the
+// cap, the truncation signal and the uncapped formats against a
+// local page taller than the WebP limit.
+if (LexborHtmlParser.IsAvailable)
+{
+    using var server171 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok171"));
+    server171.SetRoot("""
+        <html><head><title>171</title></head>
+        <body><div style="height: 20000px; background: #336699"></div><p id="tail171">tail</p></body></html>
+        """);
+    var fetcher171 = new PageFetcher();
+    using var view171 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher171), fetcher171, networkGrant);
+    await view171.NavigateAsync(new Uri($"http://127.0.0.1:{server171.Port}/"));
+    using var picture171 = view171.RecordPicture(1280);
+    int height171 = Math.Max(1, (int)Math.Ceiling(Math.Max(view171.Layout!.ContentHeight, view171.LastViewportHeight)));
+    Check(height171 > PageScreenshot.MaxDimension(SkiaSharp.SKEncodedImageFormat.Webp),
+        "171: the fixture page is taller than the WebP dimension limit (height " + height171 + ")");
+    var webp171 = PageScreenshot.EncodeFullPage(picture171, 1280, height171, SkiaSharp.SKEncodedImageFormat.Webp, 90);
+    Check(webp171.Truncated && webp171.EncodedHeight == PageScreenshot.MaxDimension(SkiaSharp.SKEncodedImageFormat.Webp) && webp171.Data.Length > 0,
+        "171: a page taller than the WebP limit still encodes, capped at the limit, with the truncation reported");
+    using (var decoded171 = SkiaSharp.SKImage.FromEncodedData(webp171.Data))
+        Check(decoded171 is not null && decoded171.Width == 1280 && decoded171.Height == webp171.EncodedHeight,
+            "171: the capped WebP decodes at the capped height");
+    var png171 = PageScreenshot.EncodeFullPage(picture171, 1280, height171, SkiaSharp.SKEncodedImageFormat.Png, 100);
+    Check(!png171.Truncated && png171.EncodedHeight == height171 && png171.Data.Length > 0,
+        "171: PNG (no dimension cap at page sizes) encodes the same page at full height");
+    Console.WriteLine("full-page screenshot encode checks passed");
+}
+else Console.WriteLine("171: skipped (no Lexbor)");
+
 
 
 

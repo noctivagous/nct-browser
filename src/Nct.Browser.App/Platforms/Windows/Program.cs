@@ -83,6 +83,7 @@ internal static class Program
             : await view.NavigateAsync(options.Url);
         var layout = view.Relayout(options.Width, options.Height) ?? throw new InvalidOperationException("No page was loaded.");
         int height = Math.Max(1, (int)Math.Ceiling(Math.Max(layout.ContentHeight, view.LastViewportHeight)));
+        var extraDiagnostics = new List<string>();
         if (options.Screenshot is not null || options.Picture is not null || options.Pdf is not null)
         {
             using var picture = view.RecordPicture(options.Width);
@@ -102,22 +103,28 @@ internal static class Program
             }
             if (options.Screenshot is { } screenshot)
             {
-                using var bitmap = new SKBitmap(options.Width, height);
-                using var canvas = new SKCanvas(bitmap);
-                canvas.DrawPicture(picture);
-                using var image = SKImage.FromBitmap(bitmap);
                 var format = Path.GetExtension(screenshot).ToLowerInvariant() switch
                 {
                     ".png" => SKEncodedImageFormat.Png,
                     ".webp" => SKEncodedImageFormat.Webp,
                     _ => SKEncodedImageFormat.Jpeg
                 };
-                using var data = image.Encode(format, format == SKEncodedImageFormat.Png ? 100 : 90)
-                    ?? throw new InvalidOperationException($"Could not encode {format} image.");
-                await File.WriteAllBytesAsync(screenshot, data.ToArray());
+                // A page taller than the format's dimension limit
+                // still captures: the encode caps the raster and
+                // the truncation is recorded (stderr + the report's
+                // diagnostics) instead of failing the capture.
+                var (shotData, encodedHeight, truncated) = PageScreenshot.EncodeFullPage(
+                    picture, options.Width, height, format, format == SKEncodedImageFormat.Png ? 100 : 90);
+                if (truncated)
+                {
+                    var note = $"Screenshot: the page is {height}px tall, above the {format} encoder limit of {PageScreenshot.MaxDimension(format)}px; the image holds the first {encodedHeight}px (truncated).";
+                    Console.Error.WriteLine(note);
+                    extraDiagnostics.Add(note);
+                }
+                await File.WriteAllBytesAsync(screenshot, shotData);
             }
         }
-        if (options.Report is { } report) await File.WriteAllTextAsync(report, DebugInfo.CaptureJson(view, options.Url, diagnostics));
+        if (options.Report is { } report) await File.WriteAllTextAsync(report, DebugInfo.CaptureJson(view, options.Url, extraDiagnostics.Count == 0 ? diagnostics : diagnostics.Concat(extraDiagnostics).ToArray()));
         if (options.Dom is { } dom) await File.WriteAllTextAsync(dom, DebugInfo.DomJson(view));
         if (options.Diagnostics is { } diagnosticsPath) await File.WriteAllTextAsync(diagnosticsPath, string.Join(Environment.NewLine, diagnostics) + Environment.NewLine + DebugInfo.DiagnosticsText(view));
         if (options.Log is { } log) await File.WriteAllTextAsync(log, Regex.Replace(DebugInfo.LogText(), @"(?i)(debug token \(this launch\):\s*)[0-9a-f]{64}", "$1[redacted]"));

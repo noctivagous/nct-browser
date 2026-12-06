@@ -1544,7 +1544,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var context = current;
         if (context?.Document is not { } document) return null;
-        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == sourceNodeId);
+        var node = document.FindNodeById(sourceNodeId);
         if (node is null) return null;
         var state = GetOrCreateControlState(context, document, node, kind);
         state.FontSize = fontSize;
