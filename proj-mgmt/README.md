@@ -15,6 +15,7 @@ references have independent update lifetimes.
 |---|---|
 | What is actually implemented | the source code |
 | What is observably correct | tests and measured evidence (Checks, ParityChecks, captures) |
+| Current platform capability and known implementation limitations | `capability-map.md` |
 | Detailed investigation history | the engineering ledger in `tasks-lists/` |
 | The work queue | `tasks-lists/` |
 | Settled design | `facts.md` |
