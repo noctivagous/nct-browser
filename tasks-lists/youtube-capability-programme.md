@@ -7909,3 +7909,64 @@ change. NO commits by the agent -- the parent lands.
   BoxGeneration.cs, DocumentLayout.cs; (browser):
   DomBindings.cs, Checks Program.cs (section 158), both
   task lists. NO commits by the agent - the parent lands.
+
+- COMPARISON COMPLETENESS (2026-12-06): the three reasons the
+  equivalent-state kevlar comparison still returned INCOMPLETE
+  or rode the client category - all three diagnosed to
+  mechanism; two fixed in the comparison tooling, the third
+  recorded as an engine design boundary. (1) IDENTITY: the
+  comparator paired duplicated identities (YouTube reuses
+  id:button x5, id:interaction x3 across component instances)
+  strictly by document-order index, so when one capture's
+  construction contained an extra instance the other lacked,
+  every later occurrence shifted and the tag/parent
+  verification refused the shifted candidates - two ambiguous
+  entries poisoned the 86-pair verdict. Fixed in
+  LayoutCompare.cs: occurrences sharing tag AND parent identity
+  pair in document order within that subgroup first; leftovers
+  pair in document order under the same verification and only
+  genuinely unverifiable leftovers stay ambiguous (a planted
+  one survives in the offline fixture: compared 15 -> 17,
+  ambiguous 3 -> 1). (2) LAYOUT-CATEGORY COVERAGE: NCT's
+  capture always emitted layoutRect; ALL unmeasured pairs were
+  Chrome-capture omissions (91 of 91 in the fresh pre-fix draw)
+  - the offsetParent-chain reconstruction dropped every element
+  inside a fixed-position subtree (masthead 30, mini-guide 29,
+  drawer 8 of the 86-pair run's 68) plus fragmented inlines and
+  SVG elements unconditionally. Fixed in LayoutCapture.js: a
+  chain terminating at a fixed element is complete (offsets
+  are relative to the initial containing block; document
+  origin = scroll position), and fragmented inlines / SVG
+  elements take their client-rect union only when the whole
+  ancestor chain is transform-free. Fixture-proven exact
+  (fx-fixed: 5/11 -> 11/11 layout-measured, every reconstructed
+  box delta 0, including the transformed drawer's untransformed
+  box). (3) CAPTURE COVERAGE: neither capture drops boxes -
+  the engine's box generation never creates them. <svg> is a
+  replaced leaf whose subtree is not walked (BoxGeneration.cs
+  251-296, 351) and <button> is a control-contract replaced
+  leaf whose content makes no child boxes (311-323, 351):
+  the svg family (44) and button descendants (27) of the
+  onlyInChrome inventory are generation-side by design, their
+  own future tranches. The <svg> root itself boxes correctly
+  in NCT (static and JS-stamped fixtures), but on kevlar the
+  per-instance icon svgs are absent from NCT's CONSTRUCTED DOM
+  entirely (a --dom dump: 29 svg nodes, all iron-iconset-svg
+  definitions or zero-size sprites; zero under yt-icon/button/
+  masthead, wrappers present) - the icon-stamping step does
+  not land; a construction-parity gap recorded for that
+  programme. REMEASUREMENT (state settle, predicate verbatim,
+  109 pairs, same composition as the pre-fix draw): verdict
+  mismatch with no completeness reasons, primary category now
+  LAYOUT; layout category 18/109 -> 109/109 measured, within
+  tolerance 1 -> 43, median edge error 56 -> 17.25, median
+  |dh| 0, median |dy| 0, 82 height-exact; client category
+  byte-identical (only the layout category moved); ambiguous
+  0; onlyInChrome 92 (families per (3)). Slashdot state mode:
+  800 pairs, layout 800/800 (sd3: 746 of 785, 39 unmeasured),
+  mismatch on geometry as before. Gates 2464/2462/2464/0,
+  unchanged (App tooling only; fixtures through the product
+  flags per the settle-tranche precedent). Changed files
+  (browser): src/Nct.Browser.App/LayoutCompare.cs,
+  src/Nct.Browser.App/LayoutCapture.js, both task lists.
+  NO commits by the agent - the parent lands.
