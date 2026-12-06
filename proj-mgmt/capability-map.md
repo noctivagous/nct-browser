@@ -59,8 +59,8 @@ No percentage-complete figures appear in this map, by design.
 | Node | Partial | Partial | Probe (prototype parents, own members, call behaviour); Checks section 163 pins the forged-receiver rejections |
 | Element | Implemented | Partial | Probe; expectations census (0 of 35 passing at audit time); Checks section 163; kevlar remeasurement history |
 | HTMLElement | Partial | Partial | Probe; Checks sections 154/159-era fixtures; Checks section 163 |
-| CharacterData | Implemented | Partial | Probe; Checks section 163 |
-| Text | Partial | Surface only | Probe (identity equalities, own members); expectations census |
+| CharacterData | Implemented | Partial | Probe; Checks sections 163 and 165 |
+| Text | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks section 165 |
 | Comment | Partial | Surface only | Probe (identity equalities, own members); expectations census |
 | DocumentFragment | Partial | Partial | Probe (instanceof matrix); expectations census; Checks section 163 traversal pins |
 | ShadowRoot | Partial | Partial | Probe (instanceof matrix, attachShadow); expectations census |
@@ -100,19 +100,22 @@ No percentage-complete figures appear in this map, by design.
   Element.prototype (Chrome: HTMLElement only).
 - **CharacterData -- Implemented / Partial.** On its own kinds the
   service is complete: data/length are registered on
-  CharacterData.prototype under the CharacterData brand, and the
-  five data methods work on text and comment nodes. The exposure
-  diverges: those five methods are class-table claims, not own
-  properties of CharacterData.prototype
-  (CharacterData.prototype.substringData is undefined), and
+  CharacterData.prototype under the CharacterData brand, and
+  since S1 the five data methods are registered there too, as
+  own properties under the same brand (borrowed onto an element
+  or a plain object they throw TypeError; Checks section 165).
+  The remaining exposure divergence is the ancestry:
   CharacterData.prototype's parent is Element.prototype, not
   Node.prototype (the recorded inversion; exception 6 below).
-- **Text -- Partial / Surface only.** splitText works on text nodes,
-  through the character-data class table. No instance chain passes
-  through Text.prototype; Text.prototype's parent is Node.prototype,
-  not CharacterData.prototype; getPrototypeOf(text) is not
-  Text.prototype. The interface object exists but carries none of
-  its members as own properties.
+- **Text -- Partial / Partial.** Since S1, splitText is an own
+  property of Text.prototype under the Text brand, and text
+  wrappers take a dedicated Text class spliced onto
+  Text.prototype, so instance chains pass through it;
+  Text.prototype's parent is CharacterData.prototype.
+  getPrototypeOf(text) is still not Text.prototype (the class
+  prototype intervenes -- the consultation's S3 distinction
+  between ancestry and immediate instance-prototype identity).
+  wholeText remains absent.
 - **Comment -- Partial / Surface only.** The same shape as Text: the
   CharacterData service works on comment nodes, while
   Comment.prototype is parented to Node.prototype, carries no own
@@ -153,13 +156,17 @@ Only material exceptions are listed. Each entry names the audit
 evidence rather than restating it; the full measurements live in the
 audit section of the ledger.
 
-1. **CharacterData/Text methods claimed on elements (H1).**
+1. **CharacterData/Text methods claimed on elements (H1) --
+   family closed by S1; the pattern remains for other names.**
    substringData, appendData, insertData, deleteData, replaceData
-   and splitText are present on elements and answer silently
-   (div.substringData(0, 1) === ""; div.splitText(0) === null).
-   Duck-typing code takes the CharacterData branch on any element
-   and receives a wrong answer instead of an absence. Audit: section
-   B(iii), H1; probe call behaviour.
+   and splitText were present on elements and answered silently
+   (div.substringData(0, 1) === ""; div.splitText(0) === null);
+   S1 removed the claims (the names are now absent on elements,
+   registered on their declaring prototypes; Checks section 165).
+   The same claim shape persists for the un-migrated table names
+   (getBBox on any element, click on text nodes), which later S1
+   families address. Audit: section B(iii), H1; probe call
+   behaviour.
 2. **The Attr interface is absent (H2).** `x instanceof Attr` throws
    ReferenceError for every x; bundles that name Attr in an
    instanceof test or a patch table break when the expression
@@ -193,10 +200,13 @@ audit section of the ledger.
    inversion is the transitional mechanism that delivers the Element
    surface to character-data wrappers through their chain. Audit:
    sections A (prototype ancestry) and B(i), item 2.
-7. **Text/Comment identity.** Text.prototype and Comment.prototype
-   are parented to Node.prototype (contract: CharacterData.prototype),
-   and no wrapper chain passes through either. More generally,
-   immediate instance-prototype identity fails for every kind:
+7. **Text/Comment identity.** Comment.prototype is parented to
+   Node.prototype (contract: CharacterData.prototype), and no
+   wrapper chain passes through it. Text.prototype was in the
+   same position until S1 parented it to CharacterData.prototype
+   and spliced the dedicated Text class onto it, so text chains
+   pass through it. More generally, immediate
+   instance-prototype identity still fails for every kind:
    getPrototypeOf(instance) never equals the kind's interface
    prototype (Chrome: it does). instanceof is hasInstance-mediated
    throughout, which is why the main kinds still answer correctly.
