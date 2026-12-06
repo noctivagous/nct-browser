@@ -109,17 +109,34 @@ internal static class Program
                     ".webp" => SKEncodedImageFormat.Webp,
                     _ => SKEncodedImageFormat.Jpeg
                 };
-                // A page taller than the format's dimension limit
-                // still captures: the encode caps the raster and
-                // the truncation is recorded (stderr + the report's
-                // diagnostics) instead of failing the capture.
-                var (shotData, encodedHeight, truncated) = PageScreenshot.EncodeFullPage(
-                    picture, options.Width, height, format, format == SKEncodedImageFormat.Png ? 100 : 90);
-                if (truncated)
+                int quality = format == SKEncodedImageFormat.Png ? 100 : 90;
+                byte[] shotData;
+                if (options.ScreenshotMode == ScreenshotMode.Viewport)
                 {
-                    var note = $"Screenshot: the page is {height}px tall, above the {format} encoder limit of {PageScreenshot.MaxDimension(format)}px; the image holds the first {encodedHeight}px (truncated).";
-                    Console.Error.WriteLine(note);
-                    extraDiagnostics.Add(note);
+                    // Viewport mode: the raster is exactly the
+                    // layout viewport (options.Width x
+                    // options.Height, the size the page was laid
+                    // out at) -- the region visible before any
+                    // scrolling. EncodeViewport paints the picture
+                    // into a viewport-sized bitmap; no
+                    // full-document raster is allocated.
+                    shotData = PageScreenshot.EncodeViewport(picture, options.Width, options.Height, format, quality);
+                }
+                else
+                {
+                    // A page taller than the format's dimension limit
+                    // still captures: the encode caps the raster and
+                    // the truncation is recorded (stderr + the report's
+                    // diagnostics) instead of failing the capture.
+                    var (fullData, encodedHeight, truncated) = PageScreenshot.EncodeFullPage(
+                        picture, options.Width, height, format, quality);
+                    if (truncated)
+                    {
+                        var note = $"Screenshot: the page is {height}px tall, above the {format} encoder limit of {PageScreenshot.MaxDimension(format)}px; the image holds the first {encodedHeight}px (truncated).";
+                        Console.Error.WriteLine(note);
+                        extraDiagnostics.Add(note);
+                    }
+                    shotData = fullData;
                 }
                 await File.WriteAllBytesAsync(screenshot, shotData);
             }

@@ -13891,6 +13891,58 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("171: skipped (no Lexbor)");
 
+// ---- 172. Screenshot mode (corrective sequence stage B,
+// 2026-12-06): the headless screenshot gains a viewport mode so
+// the front-info comparison captures the region a user sees on
+// load, matching Chrome's viewport-only front-info shots.
+// ScreenshotMode defaults to FullDocument -- the historical
+// behaviour of every existing caller, pinned here -- and
+// --screenshot-mode parses through PageScreenshot.ParseMode
+// (both names accepted; garbage is an ArgumentException, never
+// a silent default). EncodeViewport rasterizes exactly the
+// layout viewport from the recorded picture: the raster is
+// viewport-sized, not a crop of a full-document raster. These
+// checks pin the default, the parse, and both modes' output
+// dimensions on one fixture page taller than the viewport.
+if (LexborHtmlParser.IsAvailable)
+{
+    Check(default(ScreenshotMode) == ScreenshotMode.FullDocument,
+        "172: ScreenshotMode defaults to FullDocument (the historical full-page capture)");
+    Check(PageScreenshot.ParseMode("viewport") == ScreenshotMode.Viewport
+        && PageScreenshot.ParseMode("full-document") == ScreenshotMode.FullDocument,
+        "172: ParseMode accepts viewport and full-document");
+    Check(Throws<ArgumentException>(() => PageScreenshot.ParseMode("window")),
+        "172: ParseMode rejects an unknown mode instead of defaulting silently");
+
+    using var server172 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok172"));
+    server172.SetRoot("""
+        <html><head><title>172</title></head>
+        <body style="margin: 0"><div style="height: 3000px; background: #336699"></div><p id="tail172">tail</p></body></html>
+        """);
+    var fetcher172 = new PageFetcher();
+    using var view172 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher172), fetcher172, networkGrant);
+    await view172.NavigateAsync(new Uri($"http://127.0.0.1:{server172.Port}/"));
+    using var picture172 = view172.RecordPicture(1280);
+    int height172 = Math.Max(1, (int)Math.Ceiling(Math.Max(view172.Layout!.ContentHeight, view172.LastViewportHeight)));
+    Check(height172 > 800, "172: the fixture page is taller than the 800px viewport (height " + height172 + ")");
+    var viewportPng172 = PageScreenshot.EncodeViewport(picture172, 1280, 800, SkiaSharp.SKEncodedImageFormat.Png, 100);
+    using (var decoded172 = SkiaSharp.SKImage.FromEncodedData(viewportPng172))
+        Check(decoded172 is not null && decoded172.Width == 1280 && decoded172.Height == 800,
+            "172: viewport mode yields exactly the viewport dimensions (1280x800) on a taller page");
+    using (var bitmap172 = SkiaSharp.SKBitmap.Decode(viewportPng172))
+        Check(bitmap172 is not null && bitmap172.GetPixel(640, 400) == new SkiaSharp.SKColor(0x33, 0x66, 0x99),
+            "172: the viewport image shows the top of the page (the first band fills the viewport)");
+    var viewportWebp172 = PageScreenshot.EncodeViewport(picture172, 1280, 800, SkiaSharp.SKEncodedImageFormat.Webp, 90);
+    using (var decoded172 = SkiaSharp.SKImage.FromEncodedData(viewportWebp172))
+        Check(decoded172 is not null && decoded172.Width == 1280 && decoded172.Height == 800,
+            "172: viewport mode yields exactly 1280x800 as WebP (the front-info format)");
+    var fullPng172 = PageScreenshot.EncodeFullPage(picture172, 1280, height172, SkiaSharp.SKEncodedImageFormat.Png, 100);
+    Check(!fullPng172.Truncated && fullPng172.EncodedHeight == height172,
+        "172: full-document mode on the same page still yields the full content height");
+    Console.WriteLine("screenshot mode checks passed");
+}
+else Console.WriteLine("172: skipped (no Lexbor)");
+
 
 
 

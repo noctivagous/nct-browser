@@ -1,10 +1,13 @@
+using Nct.Browser.Rendering;
+
 namespace Nct.Browser.App;
 
 internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot, string? Picture,
     string? Pdf, string? Report, string? Dom, string? Diagnostics, string? Log, int Width, bool Help,
     int Height, string? Layout, string? ChromeLayout, string? LayoutCompare, string? ChromePath, double LayoutTolerance,
     string SettleMode, int SettleTimeoutSeconds, string? SettleMarker, string? UserAgent,
-    string? NctDumpInput, string? ChromeDumpInput, int LayoutMaxElements)
+    string? NctDumpInput, string? ChromeDumpInput, int LayoutMaxElements,
+    ScreenshotMode ScreenshotMode = ScreenshotMode.FullDocument)
 {
     internal static LaunchOptions Current { get; set; } = new(null, false, null, null, null, null, null, null, null, 1024, false,
         768, null, null, null, null, 1.0, "load", 30, null, null, null, null, 0);
@@ -15,6 +18,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         "       [--chrome-path <chrome.exe>] [--layout-tolerance <px>] [--layout-max-elements <n; 0 = no cap>]\n" +
         "       [--settle <load|stable|marker|state>] [--settle-timeout <seconds>] [--settle-marker <js expression | css:<selector>>]\n" +
         "       [--user-agent <string>] (pin BOTH engines to this user agent, for served-state parity)\n" +
+        "       [--screenshot-mode <viewport|full-document>] (which region --screenshot captures; default full-document)\n" +
         "       --layout-compare <json> --nct-dump <json> --chrome-dump <json> (offline: compare two existing dumps, no page load)\n" +
         "       Nct.Browser.App --help";
 
@@ -24,6 +28,8 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         string? layout = null, chromeLayout = null, layoutCompare = null, chromePath = null;
         string? settleMarker = null, userAgent = null, nctDumpInput = null, chromeDumpInput = null;
         string settleMode = "load";
+        var screenshotMode = ScreenshotMode.FullDocument;
+        bool screenshotModeSpecified = false;
         int settleTimeoutSeconds = 30, layoutMaxElements = 0;
         bool headless = false, help = false, widthSpecified = false, sourceIsFile = false;
         int width = 1024, height = 768;
@@ -74,6 +80,10 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
                 case "--user-agent": Output(ref userAgent, "--user-agent"); break;
                 case "--nct-dump": Output(ref nctDumpInput, "--nct-dump"); break;
                 case "--chrome-dump": Output(ref chromeDumpInput, "--chrome-dump"); break;
+                case "--screenshot-mode":
+                    screenshotModeSpecified = true;
+                    screenshotMode = PageScreenshot.ParseMode(Value("--screenshot-mode"));
+                    break;
                 case "--layout-max-elements":
                     if (!int.TryParse(Value("--layout-max-elements"), out layoutMaxElements) || layoutMaxElements < 0)
                         throw new ArgumentException("--layout-max-elements must be a non-negative integer (0 = no cap).");
@@ -111,9 +121,10 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         if (screenshot is not null && !new[] { ".png", ".jpg", ".jpeg", ".webp" }.Contains(Path.GetExtension(screenshot), StringComparer.OrdinalIgnoreCase))
             throw new ArgumentException("Screenshot extension must be .png, .jpg, .jpeg, or .webp.");
         if (!help && headless && ((uri is null && nctDumpInput is null) || outputs.Length == 0)) throw new ArgumentException("--headless requires an input and at least one output option.");
-        if (!headless && (outputs.Length != 0 || widthSpecified)) throw new ArgumentException("Output options and --width/--height require --headless.");
+        if (!headless && (outputs.Length != 0 || widthSpecified || screenshotModeSpecified)) throw new ArgumentException("Output options, --width/--height and --screenshot-mode require --headless.");
         return new(uri, headless, screenshot, picture, pdf, report, dom, diagnostics, log, width, help,
             height, layout, chromeLayout, layoutCompare, chromePath, layoutTolerance,
-            settleMode, settleTimeoutSeconds, settleMarker, userAgent, nctDumpInput, chromeDumpInput, layoutMaxElements);
+            settleMode, settleTimeoutSeconds, settleMarker, userAgent, nctDumpInput, chromeDumpInput, layoutMaxElements,
+            screenshotMode);
     }
 }

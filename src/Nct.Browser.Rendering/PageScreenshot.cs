@@ -2,6 +2,19 @@ using SkiaSharp;
 
 namespace Nct.Browser.Rendering;
 
+/// <summary>Which region of the page a headless screenshot
+/// captures. FullDocument (the default, and the historical
+/// behaviour of every caller) rasterizes the page at its full
+/// content height through EncodeFullPage. Viewport rasterizes
+/// exactly the layout viewport -- the window size the page was
+/// laid out at -- through EncodeViewport, which is the region a
+/// user looking at the freshly loaded page would see.</summary>
+public enum ScreenshotMode
+{
+    FullDocument = 0,
+    Viewport = 1,
+}
+
 /// <summary>Encodes a recorded full-page picture (see
 /// BrowserPageView.RecordPicture) into a still image for the
 /// headless capture. The raster is as tall as the page, and the
@@ -29,6 +42,36 @@ public static class PageScreenshot
         SKEncodedImageFormat.Jpeg => 65500,
         _ => int.MaxValue,
     };
+
+    /// <summary>Parses the --screenshot-mode CLI value. Anything
+    /// other than the two mode names is an ArgumentException, so
+    /// a misspelled mode fails the launch loudly instead of
+    /// silently capturing the wrong region.</summary>
+    public static ScreenshotMode ParseMode(string value) => value.Trim().ToLowerInvariant() switch
+    {
+        "full-document" => ScreenshotMode.FullDocument,
+        "viewport" => ScreenshotMode.Viewport,
+        _ => throw new ArgumentException($"--screenshot-mode must be viewport or full-document, not '{value}'."),
+    };
+
+    /// <summary>Rasterizes the picture at width x viewportHeight
+    /// -- exactly the layout viewport, the page region visible
+    /// before any scrolling. The raster itself is viewport-sized:
+    /// the picture is painted into a viewport-sized bitmap and
+    /// the canvas clips the rest of the page away, so no
+    /// full-document raster is ever allocated and nothing is
+    /// cropped after the fact.</summary>
+    public static byte[] EncodeViewport(
+        SKPicture picture, int width, int viewportHeight, SKEncodedImageFormat format, int quality)
+    {
+        using var bitmap = new SKBitmap(width, Math.Max(1, viewportHeight));
+        using var canvas = new SKCanvas(bitmap);
+        canvas.DrawPicture(picture);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(format, quality)
+            ?? throw new InvalidOperationException($"Could not encode {format} image.");
+        return data.ToArray();
+    }
 
     /// <summary>Rasterizes the picture at width x contentHeight,
     /// capped at the format's dimension limit, and encodes it.
