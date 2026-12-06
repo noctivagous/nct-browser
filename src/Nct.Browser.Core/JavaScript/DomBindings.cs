@@ -201,49 +201,97 @@ internal sealed class DomBindings : IDisposable
     private IntPtr fragmentClass;
     private IntPtr svgElementClass;
     private IntPtr svgAElementClass;
+    private IntPtr svgGraphicsElementClass;
+    private IntPtr unknownElementClass;
     private IntPtr svgAnimatedStringClass;
     private IntPtr scriptElementPrototype;
     // Interface migration S2: the dedicated per-interface wrapper
     // classes (the S1 Text precedent, generalized) and the tag
-    // interface prototypes they splice onto, keyed by interface
-    // name. The classes are created in the constructor (before
-    // any interface exists); the prototypes are captured in
-    // InstallElementInterfaces; the splices land in
-    // InstallMigratedMembers (group 10). TagInterfaceByTag is the
-    // WrapElement routing table (tag name -> interface name) for
-    // exactly the interfaces S2 pulls a splice forward for.
+    // interface prototypes they adopt, keyed by interface name.
+    // The classes are created in the constructor (before any
+    // interface exists); the prototypes are captured in
+    // InstallElementInterfaces. S5: TagInterfaceByTag is extended
+    // to the full TagInterfaces mapping (the per-tag identity
+    // work), so every HTML tag with a dedicated interface routes
+    // to its class and is adopted onto that interface's
+    // prototype; "script" stays out on purpose -- DS1's
+    // dedicated script class owns that population.
     private readonly Dictionary<string, IntPtr> tagInterfaceClasses = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> tagInterfacePrototypes = new(StringComparer.Ordinal);
     private static readonly IReadOnlyDictionary<string, string> TagInterfaceByTag = new Dictionary<string, string>
     {
-        ["input"] = "HTMLInputElement",
-        ["textarea"] = "HTMLTextAreaElement",
-        ["select"] = "HTMLSelectElement",
-        ["button"] = "HTMLButtonElement",
-        ["fieldset"] = "HTMLFieldSetElement",
-        ["output"] = "HTMLOutputElement",
-        ["meter"] = "HTMLMeterElement",
-        ["progress"] = "HTMLProgressElement",
-        ["data"] = "HTMLDataElement",
-        ["li"] = "HTMLLIElement",
-        ["option"] = "HTMLOptionElement",
-        ["label"] = "HTMLLabelElement",
-        ["form"] = "HTMLFormElement",
-        ["iframe"] = "HTMLIFrameElement",
         ["a"] = "HTMLAnchorElement",
         ["area"] = "HTMLAreaElement",
-        ["base"] = "HTMLBaseElement",
-        ["link"] = "HTMLLinkElement",
-        ["img"] = "HTMLImageElement",
-        ["source"] = "HTMLSourceElement",
-        ["track"] = "HTMLTrackElement",
-        ["embed"] = "HTMLEmbedElement",
         ["audio"] = "HTMLAudioElement",
-        ["video"] = "HTMLVideoElement",
+        ["base"] = "HTMLBaseElement",
+        ["blockquote"] = "HTMLQuoteElement",
+        ["body"] = "HTMLBodyElement",
+        ["br"] = "HTMLBRElement",
+        ["button"] = "HTMLButtonElement",
+        ["canvas"] = "HTMLCanvasElement",
+        ["caption"] = "HTMLTableCaptionElement",
+        ["col"] = "HTMLTableColElement",
+        ["colgroup"] = "HTMLTableColElement",
+        ["data"] = "HTMLDataElement",
+        ["dlist"] = "HTMLDataListElement",
+        ["del"] = "HTMLModElement",
         ["details"] = "HTMLDetailsElement",
         ["dialog"] = "HTMLDialogElement",
-        ["template"] = "HTMLTemplateElement",
+        ["div"] = "HTMLDivElement",
+        ["dl"] = "HTMLDListElement",
+        ["embed"] = "HTMLEmbedElement",
+        ["fieldset"] = "HTMLFieldSetElement",
+        ["form"] = "HTMLFormElement",
+        ["h1"] = "HTMLHeadingElement",
+        ["h2"] = "HTMLHeadingElement",
+        ["h3"] = "HTMLHeadingElement",
+        ["h4"] = "HTMLHeadingElement",
+        ["h5"] = "HTMLHeadingElement",
+        ["h6"] = "HTMLHeadingElement",
+        ["head"] = "HTMLHeadElement",
+        ["hr"] = "HTMLHRElement",
+        ["html"] = "HTMLHtmlElement",
+        ["iframe"] = "HTMLIFrameElement",
+        ["img"] = "HTMLImageElement",
+        ["input"] = "HTMLInputElement",
+        ["ins"] = "HTMLModElement",
+        ["label"] = "HTMLLabelElement",
+        ["legend"] = "HTMLLegendElement",
+        ["li"] = "HTMLLIElement",
+        ["link"] = "HTMLLinkElement",
+        ["map"] = "HTMLMapElement",
+        ["menu"] = "HTMLMenuElement",
+        ["meta"] = "HTMLMetaElement",
+        ["meter"] = "HTMLMeterElement",
+        ["object"] = "HTMLObjectElement",
+        ["ol"] = "HTMLOListElement",
+        ["optgroup"] = "HTMLOptGroupElement",
+        ["option"] = "HTMLOptionElement",
+        ["output"] = "HTMLOutputElement",
+        ["p"] = "HTMLParagraphElement",
+        ["picture"] = "HTMLPictureElement",
+        ["pre"] = "HTMLPreElement",
+        ["progress"] = "HTMLProgressElement",
+        ["q"] = "HTMLQuoteElement",
+        ["select"] = "HTMLSelectElement",
         ["slot"] = "HTMLSlotElement",
+        ["source"] = "HTMLSourceElement",
+        ["span"] = "HTMLSpanElement",
+        ["style"] = "HTMLStyleElement",
+        ["table"] = "HTMLTableElement",
+        ["tbody"] = "HTMLTableSectionElement",
+        ["td"] = "HTMLTableCellElement",
+        ["template"] = "HTMLTemplateElement",
+        ["textarea"] = "HTMLTextAreaElement",
+        ["tfoot"] = "HTMLTableSectionElement",
+        ["th"] = "HTMLTableCellElement",
+        ["thead"] = "HTMLTableSectionElement",
+        ["time"] = "HTMLTimeElement",
+        ["title"] = "HTMLTitleElement",
+        ["tr"] = "HTMLTableRowElement",
+        ["track"] = "HTMLTrackElement",
+        ["ul"] = "HTMLUListElement",
+        ["video"] = "HTMLVideoElement",
     };
     private readonly Dictionary<string, string> dialogReturnValues = new(StringComparer.Ordinal);
     private IntPtr classListClass;
@@ -1341,6 +1389,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr textPrototype;
     private IntPtr commentPrototype;
     private IntPtr svgElementPrototype;
+    private IntPtr svgGraphicsElementPrototype;
     private IntPtr svgAElementPrototype;
     private IntPtr htmlElementPrototype;
     private IntPtr documentPrototype;
@@ -1516,6 +1565,7 @@ internal sealed class DomBindings : IDisposable
         document.Mutated += OnDocumentMutatedForStylesheets;
         InstallRealmInfrastructure();
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions(), eventTargetClass);
+        unknownElementClass = CreateClass("HTMLUnknownElement", ElementValues(), ElementFunctions(), eventTargetClass);
         scriptElementClass = CreateScriptElementClass();
         characterDataClass = CreateCharacterDataClass();
         textClass = CreateTextClass();
@@ -1532,6 +1582,7 @@ internal sealed class DomBindings : IDisposable
         commentClass = CreateClass("Comment", ElementValues(), ElementFunctions(), eventTargetClass);
         fragmentClass = CreateClass("DocumentFragment", ElementValues(), ElementFunctions(), eventTargetClass);
         svgElementClass = CreateClass("SVGElement", ElementValues(), ElementFunctions(), eventTargetClass);
+        svgGraphicsElementClass = CreateClass("SVGGraphicsElement", ElementValues(), ElementFunctions(), eventTargetClass);
         svgAElementClass = CreateClass("SVGAElement", ElementValues(), ElementFunctions(), eventTargetClass);
         svgAnimatedStringClass = CreateClass("SVGAnimatedString", SvgAnimatedStringValues(), [], eventTargetClass);
         // S2: the dedicated per-interface classes, created empty
@@ -5014,7 +5065,21 @@ internal sealed class DomBindings : IDisposable
         else if (classification.IsSvgElement && svgElementClass != IntPtr.Zero)
             wrapperClass = classification.Name is not null
                 && classification.Name.Equals("a", StringComparison.OrdinalIgnoreCase)
-                && svgAElementClass != IntPtr.Zero ? svgAElementClass : svgElementClass;
+                && svgAElementClass != IntPtr.Zero ? svgAElementClass
+                // S5: the graphics population takes the
+                // SVGGraphicsElement class (adopted onto that
+                // interface's prototype in InstallInterfaces),
+                // so getBBox resolves through their chains.
+                : classification.IsSvgGraphicsElement && svgGraphicsElementClass != IntPtr.Zero ? svgGraphicsElementClass
+                : svgElementClass;
+        // S5: unknown elements take the HTMLUnknownElement
+        // class, adopted onto that interface's prototype in
+        // InstallElementInterfaces, so their wrapper identity
+        // matches the hasInstance answer (before S5 they shared
+        // the generic element class).
+        else if (classification.IsElement && !classification.InSvgSubtree
+            && IsHtmlUnknownElement(node) && unknownElementClass != IntPtr.Zero)
+            wrapperClass = unknownElementClass;
         // S2: HTML elements whose tag has a dedicated interface
         // class take it, so the per-interface registered
         // accessors are in their chain. The population is the
@@ -5423,53 +5488,22 @@ internal sealed class DomBindings : IDisposable
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ElementValues() =>
     [];
 
+    // S5: this table is EMPTY and the method stays only as the
+    // classes' (now empty) function-table argument. The last 32
+    // claims it carried at S3's count homed on their declaring
+    // interfaces in InstallMigratedMembers group 12 -- the
+    // namespace attribute family and the geometry / shadow /
+    // collection members on Element.prototype, getBBox on
+    // SVGGraphicsElement.prototype, getContext / toDataURL on
+    // HTMLCanvasElement.prototype, the slot pair on
+    // HTMLSlotElement.prototype, click on HTMLElement.prototype,
+    // the form / dialog / selection / validity families on their
+    // per-interface prototypes, and ChildNode remove on Element
+    // and CharacterData. With the table empty, no class claims a
+    // function its interface does not declare: the H4 exception
+    // (the shared-table over-claim) is closed.
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
     [
-        ("getContext", callCanvasGetContext, 0),
-        ("assignedNodes", callSlotAssignedNodes, 0),
-        ("assignedElements", callSlotAssignedElements, 0),
-        ("toDataURL", callCanvasToDataUrl, 0),
-        // A3.3: getAttribute, setAttribute, hasAttribute,
-        // removeAttribute, appendChild, cloneNode, insertBefore,
-        // removeChild, querySelector, querySelectorAll, prepend,
-        // append and focus left this table -- registered on the
-        // Node and Element interface prototypes instead.
-        ("getAttributeNS", callGetAttributeNS, 0),
-        ("setAttributeNS", callSetAttributeNS, 0),
-        ("hasAttributeNS", callHasAttributeNS, 0),
-        ("removeAttributeNS", callRemoveAttributeNS, 0),
-        ("getAttributeNode", callGetAttributeNode, 0),
-        ("getAttributeNodeNS", callGetAttributeNodeNS, 0),
-        ("setAttributeNode", callSetAttributeNode, 0),
-        ("setAttributeNodeNS", callSetAttributeNodeNS, 0),
-        ("getBBox", callGetBBox, 0),
-        ("remove", callRemove, 0),
-        ("getElementsByTagName", callGetElementsByTagName, 0),
-        ("getElementsByClassName", callGetElementsByClassName, 0),
-        ("getBoundingClientRect", callGetBoundingClientRect, 0),
-        ("attachShadow", callAttachShadow, 0),
-        ("getClientRects", callGetClientRects, 0),
-        ("getAnimations", callGetAnimations, 0),
-        // S1: substringData, appendData, insertData, deleteData
-        // and replaceData left this table -- registered on
-        // CharacterData.prototype under the CharacterData brand
-        // and splitText left for Text.prototype under the Text
-        // brand (InstallMigratedMembers group 9). On elements
-        // the six names are now ABSENT (Chrome's shape); on
-        // text and comment wrappers they resolve through the
-        // spliced chains.
-        ("insertAdjacentHTML", callInsertAdjacentHTML, 0),
-        ("click", callClickElement, 0),
-        ("checkValidity", callCheckValidity, 0),
-        ("reportValidity", callReportValidity, 0),
-        ("setCustomValidity", callSetCustomValidity, 0),
-        ("requestSubmit", callRequestSubmit, 0),
-        ("show", callDialogShow, 0),
-        ("showModal", callDialogShowModal, 0),
-        ("close", callDialogClose, 0),
-        ("setSelectionRange", callSetSelectionRange, 0),
-        ("submit", callSubmitFormElement, 0),
-        ("select", callSelect, 0)
     ];
 
     private static IntPtr GetTagName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -5904,10 +5938,507 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    // ---- interface migration S5: Node completeness and the new
+    // implementations behind group 12's registrations -----------
+
+    /// <summary>Node.baseURI (S5): the document's base URL. The
+    /// bindings resolve no &lt;base&gt; element, so the value is
+    /// the current navigation URL -- the source document.URL
+    /// reads -- or about:blank for a detached document's nodes
+    /// (that document never navigates).</summary>
+    private static IntPtr GetBaseURI(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return MakeString(ctx, "about:blank");
+        if (!string.IsNullOrEmpty(target.Bindings.DocumentKeyOf(target.Node)))
+            return MakeString(ctx, "about:blank");
+        return MakeString(ctx, target.Bindings.navigation?.CurrentUrl ?? "about:blank");
+    }
+
+    private static BrowserDocument.Node RootOf(DomBindings bindings, BrowserDocument.Node node, bool composed)
+    {
+        var current = node;
+        while (true)
+        {
+            if (current.Parent is { } parent) { current = parent; continue; }
+            if (composed && bindings.document.HostOf(current) is { } host) { current = host; continue; }
+            return current;
+        }
+    }
+
+    private static IntPtr CallGetRootNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        var composed = false;
+        if (count >= 1)
+        {
+            var options = ReadArg(arguments, 0);
+            if (options != IntPtr.Zero && JSValueIsObject(ctx, options))
+                composed = JSValueToBoolean(ctx, GetNamedProp(ctx, options, "composed"));
+        }
+        return target.Bindings.WrapNode(RootOf(target.Bindings, target.Node, composed));
+    }
+
+    private static IntPtr CallHasChildNodes(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        return JSValueMakeBoolean(ctx, target is not null && target.Node.Children.Count > 0);
+    }
+
+    private static BrowserDocument.Node? NodeArg(IntPtr ctx, IntPtr arguments, nuint count)
+    {
+        if (count < 1) return null;
+        var arg = ReadArg(arguments, 0);
+        if (arg == IntPtr.Zero || !JSValueIsObject(ctx, arg)) return null;
+        try { return TargetOf(arg)?.Node; } catch (InvalidCastException) { return null; }
+    }
+
+    private static IntPtr CallIsSameNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        var other = NodeArg(ctx, arguments, count);
+        return JSValueMakeBoolean(ctx, target is not null && other is not null && other.Id == target.Node.Id);
+    }
+
+    private static IntPtr CallIsEqualNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        var other = NodeArg(ctx, arguments, count);
+        return JSValueMakeBoolean(ctx, target is not null && other is not null && NodesEqual(target.Node, other));
+    }
+
+    /// <summary>The isEqualNode deep comparison: kind, namespace,
+    /// name, text data, the attribute map (the facade's plain
+    /// snapshot -- the enumeration boundary el.attributes
+    /// observes) and the child list, recursively.</summary>
+    private static bool NodesEqual(BrowserDocument.Node a, BrowserDocument.Node b)
+    {
+        if (a.Kind != b.Kind) return false;
+        if (!string.Equals(a.Namespace, b.Namespace, StringComparison.Ordinal)) return false;
+        switch (a.Kind)
+        {
+            case BrowserNodeKind.Text:
+            case BrowserNodeKind.Comment:
+                return string.Equals(a.Text, b.Text, StringComparison.Ordinal);
+            case BrowserNodeKind.Element:
+                if (!string.Equals(a.Name, b.Name, StringComparison.Ordinal)) return false;
+                var attrsA = a.Attributes;
+                var attrsB = b.Attributes;
+                if (attrsA.Count != attrsB.Count) return false;
+                var mapB = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var pair in attrsB) mapB[pair.Key] = pair.Value;
+                foreach (var pair in attrsA)
+                    if (!mapB.TryGetValue(pair.Key, out var valueB) || !string.Equals(pair.Value, valueB, StringComparison.Ordinal))
+                        return false;
+                break;
+            case BrowserNodeKind.Document:
+                break;
+            default:
+                if (!string.Equals(a.Name, b.Name, StringComparison.Ordinal)) return false;
+                break;
+        }
+        var childrenA = a.Children;
+        var childrenB = b.Children;
+        if (childrenA.Count != childrenB.Count) return false;
+        for (int i = 0; i < childrenA.Count; i++)
+            if (!NodesEqual(childrenA[i], childrenB[i])) return false;
+        return true;
+    }
+
+    private static IntPtr CallNormalize(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        Guard(ctx, ref exception, () => NormalizeSubtree(target.Bindings.document, target.Node));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>normalize(): merge each run of adjacent text
+    /// siblings into its first member and remove empty text
+    /// nodes, over the whole subtree.</summary>
+    private static void NormalizeSubtree(BrowserDocument document, BrowserDocument.Node node)
+    {
+        foreach (var child in node.Children.ToArray())
+            NormalizeSubtree(document, child);
+        BrowserDocument.Node? run = null;
+        foreach (var child in node.Children.ToArray())
+        {
+            if (child.Kind == BrowserNodeKind.Text)
+            {
+                if (run is null) { run = child; continue; }
+                document.SetText(run, (run.Text ?? "") + (child.Text ?? ""));
+                document.Remove(node, child);
+            }
+            else run = null;
+        }
+        foreach (var child in node.Children.ToArray())
+            if (child.Kind == BrowserNodeKind.Text && string.IsNullOrEmpty(child.Text))
+                document.Remove(node, child);
+    }
+
+    private static List<BrowserDocument.Node> AncestorChain(BrowserDocument.Node node)
+    {
+        var chain = new List<BrowserDocument.Node>();
+        for (var current = node; current is not null; current = current.Parent)
+            chain.Add(current);
+        return chain;
+    }
+
+    private static IntPtr CallCompareDocumentPosition(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNumber(ctx, 0);
+        var other = NodeArg(ctx, arguments, count);
+        var result = 0.0;
+        Guard(ctx, ref exception, () =>
+        {
+            if (other is null)
+                throw new InvalidOperationException("Node.compareDocumentPosition: the argument is not a Node.");
+            var a = target.Node;
+            var b = other;
+            if (a.Id == b.Id) { result = 0; return; }
+            var rootA = RootOf(target.Bindings, a, composed: false);
+            var rootB = RootOf(target.Bindings, b, composed: false);
+            // Disconnected: Chrome's measured answer for detached
+            // pairs is DISCONNECTED | IMPLEMENTATION_SPECIFIC |
+            // FOLLOWING (37); cross-tree ordering beyond that is
+            // implementation-specific by definition.
+            if (rootA.Id != rootB.Id) { result = 1 | 32 | 4; return; }
+            var chainA = AncestorChain(a);
+            var chainB = AncestorChain(b);
+            if (chainB.Any(n => n.Id == a.Id)) { result = 16 | 4; return; } // b is contained by a and follows it
+            if (chainA.Any(n => n.Id == b.Id)) { result = 8 | 2; return; } // b contains a and precedes it
+            // Siblings in the tree-order sense: walk both
+            // root-first chains to the divergence and compare the
+            // branch children under the lowest common ancestor.
+            var downA = Enumerable.Reverse(chainA).ToList();
+            var downB = Enumerable.Reverse(chainB).ToList();
+            int i = 0;
+            while (i < downA.Count && i < downB.Count && downA[i].Id == downB[i].Id) i++;
+            var branchA = downA[i];
+            var branchB = downB[i];
+            var parent = branchA.Parent!;
+            int indexA = IndexOfChild(parent, branchA);
+            int indexB = IndexOfChild(parent, branchB);
+            result = indexB < indexA ? 2 : 4;
+        });
+        return JSValueMakeNumber(ctx, result);
+    }
+
+    /// <summary>The namespace lookup walk shared by the three
+    /// Node namespace utilities: xmlns / xmlns:prefix declarations
+    /// on the node and its element ancestors. The facade stores
+    /// no per-node prefix, so an element's own prefix cannot be
+    /// answered -- declarations are the source, which is the
+    /// case page content exercises.</summary>
+    private static string? LookupNamespaceUri(BrowserDocument.Node node, string? prefix)
+    {
+        BrowserDocument.Node? start = node.Kind == BrowserNodeKind.Document
+            ? node.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element)
+            : node;
+        for (var current = start; current is not null; current = current.Parent)
+        {
+            if (current.Kind != BrowserNodeKind.Element) continue;
+            var declared = string.IsNullOrEmpty(prefix)
+                ? current.GetAttribute("xmlns")
+                : current.GetAttribute("xmlns:" + prefix);
+            if (declared is not null) return declared.Length == 0 ? null : declared;
+        }
+        return null;
+    }
+
+    private static IntPtr CallLookupNamespaceURI(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        var prefix = count >= 1 && !JSValueIsNull(ctx, ReadArg(arguments, 0)) && !JSValueIsUndefined(ctx, ReadArg(arguments, 0))
+            ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
+        if (prefix == "xml") return MakeString(ctx, "http://www.w3.org/XML/1998/namespace");
+        if (prefix == "xmlns") return MakeString(ctx, "http://www.w3.org/2000/xmlns/");
+        var found = LookupNamespaceUri(target.Node, prefix);
+        return found is null ? JSValueMakeNull(ctx) : MakeString(ctx, found);
+    }
+
+    private static IntPtr CallLookupPrefix(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var ns = ToManagedString(ctx, ReadArg(arguments, 0));
+        if (ns == "http://www.w3.org/XML/1998/namespace") return MakeString(ctx, "xml");
+        if (ns == "http://www.w3.org/2000/xmlns/") return MakeString(ctx, "xmlns");
+        BrowserDocument.Node? start = target.Node.Kind == BrowserNodeKind.Document
+            ? target.Node.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element)
+            : target.Node;
+        for (var current = start; current is not null; current = current.Parent)
+        {
+            if (current.Kind != BrowserNodeKind.Element) continue;
+            foreach (var pair in current.Attributes)
+                if (pair.Key.StartsWith("xmlns:", StringComparison.Ordinal)
+                    && string.Equals(pair.Value, ns, StringComparison.Ordinal))
+                    return MakeString(ctx, pair.Key.Substring(6));
+        }
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr CallIsDefaultNamespace(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeBoolean(ctx, false);
+        var ns = count >= 1 && !JSValueIsNull(ctx, ReadArg(arguments, 0)) && !JSValueIsUndefined(ctx, ReadArg(arguments, 0))
+            ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
+        var found = LookupNamespaceUri(target.Node, null);
+        return JSValueMakeBoolean(ctx, string.Equals(found ?? "", ns ?? "", StringComparison.Ordinal));
+    }
+
+    /// <summary>Text.wholeText (S5): the concatenation of this
+    /// node's data with its contiguous text siblings'.</summary>
+    private static IntPtr GetWholeText(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return MakeString(ctx, "");
+        var node = target.Node;
+        var parent = node.Parent;
+        if (parent is null) return MakeString(ctx, node.Text ?? "");
+        var siblings = parent.Children;
+        int at = IndexOfChild(parent, node);
+        if (at < 0) return MakeString(ctx, node.Text ?? "");
+        int start = at;
+        while (start > 0 && siblings[start - 1].Kind == BrowserNodeKind.Text) start--;
+        int end = at;
+        while (end + 1 < siblings.Count && siblings[end + 1].Kind == BrowserNodeKind.Text) end++;
+        var builder = new StringBuilder();
+        for (int i = start; i <= end; i++) builder.Append(siblings[i].Text);
+        return MakeString(ctx, builder.ToString());
+    }
+
+    // ---- ChildNode before / after / replaceWith (S5) -----------
+
+    private static List<BrowserDocument.Node> ConvertChildNodeArgs(IntPtr ctx, IntPtr arguments, nuint count, DomBindings bindings)
+    {
+        var nodes = new List<BrowserDocument.Node>();
+        for (int i = 0; i < (int)count; i++)
+        {
+            var arg = ReadArg(arguments, i);
+            BrowserDocument.Node? node = null;
+            if (arg != IntPtr.Zero && JSValueIsObject(ctx, arg))
+            {
+                try { node = TargetOf(arg)?.Node; } catch (InvalidCastException) { }
+            }
+            nodes.Add(node ?? bindings.document.CreateText(ToManagedString(ctx, arg)));
+        }
+        return nodes;
+    }
+
+    private static bool IsInclusiveAncestor(BrowserDocument.Node candidate, BrowserDocument.Node node)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+            if (current.Id == candidate.Id) return true;
+        return false;
+    }
+
+    /// <summary>Inserts one converted node before the reference
+    /// child (appends when the reference is null), applying the
+    /// facade's post-detachment index convention -- the same
+    /// adjustment insertBefore takes.</summary>
+    private static void InsertConvertedBefore(BrowserDocument document, BrowserDocument.Node parent, BrowserDocument.Node node, BrowserDocument.Node? reference, DomBindings bindings)
+    {
+        int? index = null;
+        if (reference is not null)
+        {
+            int at = IndexOfChild(parent, reference);
+            if (node.Parent?.Id == parent.Id)
+            {
+                int current = IndexOfChild(parent, node);
+                if (current >= 0 && current < at) at--;
+            }
+            index = at;
+        }
+        InsertChild(document, parent, node, index, bindings);
+    }
+
+    private static BrowserDocument.Node? FollowingReference(BrowserDocument.Node parent, BrowserDocument.Node self, HashSet<string> excluded)
+    {
+        var siblings = parent.Children;
+        int at = IndexOfChild(parent, self);
+        for (int i = at + 1; i < siblings.Count; i++)
+            if (!excluded.Contains(siblings[i].Id)) return siblings[i];
+        return null;
+    }
+
+    private static IntPtr CallChildNodeBefore(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var self = target.Node;
+            var parent = self.Parent;
+            if (parent is null) return;
+            var nodes = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings);
+            foreach (var node in nodes)
+                if (IsInclusiveAncestor(node, parent))
+                    throw new InvalidOperationException("ChildNode.before: an argument is an inclusive ancestor of the parent.");
+            foreach (var node in nodes)
+            {
+                if (node.Id == self.Id) continue;
+                InsertConvertedBefore(target.Bindings.document, parent, node, self, target.Bindings);
+            }
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallChildNodeAfter(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var self = target.Node;
+            var parent = self.Parent;
+            if (parent is null) return;
+            var nodes = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings);
+            foreach (var node in nodes)
+                if (IsInclusiveAncestor(node, parent))
+                    throw new InvalidOperationException("ChildNode.after: an argument is an inclusive ancestor of the parent.");
+            var reference = FollowingReference(parent, self, new HashSet<string>(nodes.Select(n => n.Id)));
+            foreach (var node in nodes)
+            {
+                if (node.Id == self.Id) continue;
+                InsertConvertedBefore(target.Bindings.document, parent, node, reference, target.Bindings);
+            }
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallChildNodeReplaceWith(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        Guard(ctx, ref exception, () =>
+        {
+            var self = target.Node;
+            var parent = self.Parent;
+            if (parent is null) return;
+            var converted = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings);
+            var selfIncluded = converted.Any(n => n.Id == self.Id);
+            var nodes = converted.Where(n => n.Id != self.Id).ToList();
+            // el.replaceWith(el) leaves el in place (Chrome).
+            if (nodes.Count == 0 && selfIncluded) return;
+            foreach (var node in nodes)
+                if (IsInclusiveAncestor(node, parent))
+                    throw new InvalidOperationException("ChildNode.replaceWith: an argument is an inclusive ancestor of the parent.");
+            var reference = FollowingReference(parent, self, new HashSet<string>(converted.Select(n => n.Id)));
+            target.Bindings.document.Remove(parent, self);
+            foreach (var node in nodes)
+                InsertConvertedBefore(target.Bindings.document, parent, node, reference, target.Bindings);
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Document.createComment on the MAIN document
+    /// (S5): the name existed only on detached documents until
+    /// this step; the main document's product is the facade's
+    /// comment node wrapped by the Comment class, exactly the
+    /// createTextNode shape.</summary>
+    private static IntPtr CallCreateComment(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        var data = count >= 1 ? ToManagedString(ctx, ReadArg(arguments, 0)) : "";
+        return target.Bindings.WrapNode(target.Bindings.document.CreateComment(data));
+    }
+
+    /// <summary>getElementsByTagNameNS (S5) on Document and
+    /// Element receivers: a live collection of the "tagns" kind
+    /// (see LiveCollectionTarget.Current).</summary>
+    private static IntPtr CallGetElementsByTagNameNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeNull(ctx);
+        var ns = ToManagedString(ctx, ReadArg(arguments, 0));
+        var name = ToManagedString(ctx, ReadArg(arguments, 1));
+        return target.Bindings.MakeLiveCollection(target.Node, "tagns", ns + "\u0001" + name);
+    }
+
+    /// <summary>DocumentFragment.getElementById (S5,
+    /// NonElementParentNode): the receiver's own subtree -- for a
+    /// shadow root receiver, the shadow tree. (The document
+    /// receiver keeps CallGetElementById; the shadow class's old
+    /// table entry fell back to the document-wide search for
+    /// every receiver, which this registration replaces for
+    /// fragment receivers.)</summary>
+    private static IntPtr CallFragmentGetElementById(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        var wanted = ToManagedString(ctx, ReadArg(arguments, 0));
+        var found = target.Bindings.document.Descendants(target.Node)
+            .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == wanted);
+        return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(found);
+    }
+
+    /// <summary>Element.getAttributeNames (S5): the facade's
+    /// attribute snapshot keys in store order -- the same
+    /// enumeration el.attributes observes (namespace attributes
+    /// under encoded keys do not enumerate there either; the
+    /// recorded facade boundary).</summary>
+    private static IntPtr CallGetAttributeNames(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var names = target.Node.Attributes.Select(a => MakeString(ctx, a.Key)).ToArray();
+        return target.Bindings.MakeArray(names);
+    }
+
+    /// <summary>Element.closest (S5): the selector core
+    /// CallMatches uses, walked over the element and its element
+    /// ancestors.</summary>
+    private static IntPtr CallClosest(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? found = null;
+        Guard(ctx, ref exception, () =>
+        {
+            var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
+            for (var node = target.Node; node is not null; node = node.Parent)
+            {
+                if (node.Kind != BrowserNodeKind.Element) continue;
+                if (selector.Matches(target.Bindings.document, target.Bindings.document.DocumentNode, node)) { found = node; break; }
+            }
+        });
+        return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(found);
+    }
+
     // ---- constraint validation facets ----
 
+    // S5: the validity population widens to the S2 accessor set
+    // (the interfaces the validity trio homes on) plus form --
+    // checkValidity / reportValidity now serve fieldset and
+    // output receivers through the bridge instead of reading the
+    // benign default their prototype presence used to mask.
     private static bool IsValidityTarget(BrowserDocument.Node node) =>
-        IsFormControl(node) || (node.Kind == BrowserNodeKind.Element && node.Name.Equals("form", StringComparison.OrdinalIgnoreCase));
+        IsValidityAccessorTarget(node) || (node.Kind == BrowserNodeKind.Element && node.Name.Equals("form", StringComparison.OrdinalIgnoreCase));
 
     private static IntPtr GetValidity(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
@@ -5973,7 +6504,9 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
-        if (target is not null && IsFormControl(target.Node) && target.Bindings.controls is { } bridge && count >= 1)
+        // S5: setCustomValidity's gate widens with its home --
+        // the accessor population (fieldset and output included).
+        if (target is not null && IsValidityAccessorTarget(target.Node) && target.Bindings.controls is { } bridge && count >= 1)
         {
             var args = new IntPtr[1];
             Marshal.Copy(arguments, args, 0, 1);
@@ -7321,6 +7854,20 @@ internal sealed class DomBindings : IDisposable
             {
                 int at = IndexOfChild(target.Node, reference);
                 if (at < 0) throw new InvalidOperationException("insertBefore: the reference node is not a child of this node.");
+                // S5 (measured against Chrome): the facade's
+                // Insert index counts positions in the child
+                // list AFTER the moved child detaches, so a
+                // same-parent move from before the reference
+                // inserts one slot earlier than the reference's
+                // pre-detachment index -- [A,B,C].insertBefore(A,
+                // C) is [B,A,C], not [B,C,A]. (CallReplaceChild
+                // already had the correct shape: it removes
+                // first and computes the index fresh.)
+                if (child.Node.Parent?.Id == target.Node.Id)
+                {
+                    int childAt = IndexOfChild(target.Node, child.Node);
+                    if (childAt >= 0 && childAt < at) at--;
+                }
                 index = at;
             }
             InsertChild(target.Bindings.document, target.Node, child.Node, index, target.Bindings);
@@ -8271,25 +8818,16 @@ internal sealed class DomBindings : IDisposable
         ("ownerDocument", getDocumentOwnerDocument, null, 2)
     ];
 
+    // S5: this table is EMPTY and the method stays only as the
+    // document class's (now empty) function-table argument. The
+    // creation family, the collections, getAnimations,
+    // getSelection, adoptNode and hasFocus homed on
+    // Document.prototype in InstallMigratedMembers group 12
+    // (createComment joins them there -- new on the main
+    // document). Document instances now resolve every Document
+    // member through the prototype chain, Chrome's shape.
     private (string, CallAsFunctionCallback, uint)[] DocumentFunctions() =>
     [
-        // A3.3: getElementById, querySelector, querySelectorAll
-        // and importNode left this table -- registered on
-        // Document.prototype (InstallMigratedMembers). Creation
-        // stays table-served in this tranche (the inventory's
-        // Document saves name no creation member).
-        ("createElement", callCreateElement, 0),
-        ("createDocumentFragment", callCreateDocumentFragment, 0),
-        ("createElementNS", callCreateElementNS, 0),
-        ("createAttribute", callCreateAttribute, 0),
-        ("createAttributeNS", callCreateAttributeNS, 0),
-        ("createTextNode", callCreateTextNode, 0),
-        ("getElementsByTagName", callGetElementsByTagName, 0),
-        ("getElementsByClassName", callGetElementsByClassName, 0),
-        ("getSelection", callDocumentGetSelection, 0),
-        ("getAnimations", callDocumentGetAnimations, 0),
-        ("adoptNode", callAdoptNode, 0),
-        ("hasFocus", callDocumentHasFocus, 0)
     ];
 
     private static IntPtr GetDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -8651,6 +9189,30 @@ internal sealed class DomBindings : IDisposable
                 if (Query == "*") return all.ToArray();
                 return all.Where(n => string.Equals(n.Name, Query,
                     n.Namespace is null or "http://www.w3.org/1999/xhtml" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)).ToArray();
+            }
+            if (Kind == "tagns")
+            {
+                // S5: getElementsByTagNameNS. The query carries
+                // namespace + \u0001 + local name. A node's
+                // effective namespace normalizes the store's null
+                // (and empty) to the XHTML namespace -- the same
+                // normalization GetAttributeNS applies -- so an
+                // empty namespace argument matches nothing in an
+                // HTML document, as in Chrome; "*" is the
+                // wildcard on either axis, and the local-name
+                // comparison is case-insensitive exactly for
+                // XHTML-namespace nodes.
+                var sep = Query.IndexOf('\u0001');
+                var ns = Query[..sep];
+                var local = Query[(sep + 1)..];
+                return all.Where(n =>
+                {
+                    var effective = string.IsNullOrEmpty(n.Namespace) ? "http://www.w3.org/1999/xhtml" : n.Namespace;
+                    if (ns != "*" && !string.Equals(effective, ns, StringComparison.Ordinal)) return false;
+                    if (local == "*") return true;
+                    return string.Equals(n.Name, local,
+                        effective == "http://www.w3.org/1999/xhtml" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+                }).ToArray();
             }
             var wanted = Query.Split([' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries);
             if (wanted.Length == 0) return [];
@@ -10765,6 +11327,25 @@ internal sealed class DomBindings : IDisposable
         public bool IsSvgElement => IsElement
             && (InSvgSubtree || Namespace == "http://www.w3.org/2000/svg");
 
+        /// <summary>The SVGGraphicsElement population (S5): the
+        /// SVG graphics tag set -- the elements whose interface
+        /// chain passes SVGGraphicsElement (the level S3 recorded
+        /// missing between SVGElement and SVGAElement). Serves
+        /// the SvgGraphicsElement brand, SVGGraphicsElement
+        /// membership and WrapElement's graphics routing. The
+        /// anchor is in the set: SVGAElement derives from
+        /// SVGGraphicsElement, and its wrappers reach the
+        /// interface through their own chain.</summary>
+        public bool IsSvgGraphicsElement => IsSvgElement
+            && Name is not null && SvgGraphicsNames.Contains(Name);
+
+        private static readonly HashSet<string> SvgGraphicsNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "a", "svg", "g", "switch", "image", "path", "rect", "circle",
+            "ellipse", "line", "polyline", "polygon", "text", "tspan",
+            "textPath", "use", "foreignObject",
+        };
+
         /// <summary>The HTML script element population: an
         /// Element-kind script outside any SVG subtree -- the
         /// population WrapElement gives the dedicated class and
@@ -10836,7 +11417,8 @@ internal sealed class DomBindings : IDisposable
         // S3: ElementStrict is retired -- matches joins the one
         // Element brand (the unification this step performs), and
         // the SVG brands arrive with the S2b chain.
-        Element, HtmlElement, SvgElement, SvgAElement, HtmlMediaElement,
+        Element, HtmlElement, SvgElement, SvgAElement, SvgGraphicsElement, HtmlMediaElement,
+        HtmlCanvasElement,
         HtmlInputElement, HtmlTextAreaElement, HtmlSelectElement, HtmlButtonElement,
         HtmlFieldSetElement, HtmlOutputElement, HtmlMeterElement, HtmlProgressElement,
         HtmlDataElement, HtmlLiElement, HtmlOptionElement, HtmlLabelElement,
@@ -10963,6 +11545,10 @@ internal sealed class DomBindings : IDisposable
             ReceiverBrand.SvgElement => classification.IsSvgElement ? target : null,
             ReceiverBrand.SvgAElement => classification.IsSvgElement
                 && string.Equals(classification.Name, "a", StringComparison.OrdinalIgnoreCase) ? target : null,
+            // S5: the canvas brand (getContext / toDataURL home)
+            // and the SVGGraphicsElement brand (getBBox home).
+            ReceiverBrand.HtmlCanvasElement => IsHtmlTag(classification, "canvas") ? target : null,
+            ReceiverBrand.SvgGraphicsElement => classification.IsSvgGraphicsElement ? target : null,
             _ => null,
         };
         if (accepted is null && QsTraceEnabled)
@@ -11145,6 +11731,49 @@ internal sealed class DomBindings : IDisposable
         }
     }
 
+    /// <summary>DocumentType's ChildNode members (S5): doctype
+    /// wrappers are marker objects carrying no Target private
+    /// data, so the brand adapters cannot validate them; this
+    /// bespoke registration checks the marker instead. Every
+    /// reachable doctype is parentless (the facade has no
+    /// doctype node kind, document.doctype is always null and
+    /// HTML import omits doctype nodes), so the shared ChildNode
+    /// implementations -- which no-op without a parent -- are
+    /// the correct service. The functions carry the registered
+    /// layer's shape: own data properties on
+    /// DocumentType.prototype, correct names, length 0.</summary>
+    private void DefineDoctypeChildNodeMethods()
+    {
+        foreach (var (name, call) in new (string, CallAsFunctionCallback)[]
+        {
+            ("remove", CallRemove),
+            ("before", CallChildNodeBefore),
+            ("after", CallChildNodeAfter),
+            ("replaceWith", CallChildNodeReplaceWith),
+        })
+        {
+            var impl = call;
+            CallAsFunctionCallback adapter = (c, fn, self, n, args, out ex) => InvokeDoctypeMethod(c, fn, self, impl, n, args, out ex);
+            registeredAdapters.Add(adapter);
+            SetProp(documentTypePrototype, name, MakeRegisteredFunction(name, adapter, 0));
+        }
+    }
+
+    private IntPtr InvokeDoctypeMethod(IntPtr ctx, IntPtr function, IntPtr receiver, CallAsFunctionCallback impl, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var isMarker = receiver != IntPtr.Zero && JSValueIsObject(ctx, receiver)
+            && JSValueToBoolean(ctx, GetNamedProp(ctx, receiver, "__nctDocumentType"));
+        if (!isMarker && SafeTargetOf(receiver) is null)
+        {
+            exception = MakeNamedError("TypeError", "Illegal invocation");
+            return JSValueMakeUndefined(ctx);
+        }
+        BeginScriptOperation();
+        try { return impl(ctx, function, receiver, count, arguments, out exception); }
+        catch (Exception ex) { exception = MakeString(ctx, ex.Message); return JSValueMakeUndefined(ctx); }
+        finally { EndScriptOperation(); }
+    }
     /// <summary>Defines migrated attributes as real own accessor
     /// properties of the interface prototype (enumerable,
     /// configurable -- the Web IDL shape), the getter/setter being
@@ -11415,7 +12044,12 @@ internal sealed class DomBindings : IDisposable
                 ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3,
                 CDATA_SECTION_NODE: 4, ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6,
                 PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
-                DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12
+                DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12,
+                // S5: the DOCUMENT_POSITION_* constants (Chrome
+                // carries both sets on Node and Node.prototype).
+                DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2,
+                DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8,
+                DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32
               };
               var descriptors = {};
               for (var name in values)
@@ -11554,7 +12188,11 @@ internal sealed class DomBindings : IDisposable
         // are spec-shaped). SVGAnimatedString is SVGAElement
         // .href's value interface (dedicated state, no node).
         svgElementPrototype = MakeInterface("SVGElement", elementPrototype, InterfaceKind.Illegal);
-        svgAElementPrototype = MakeInterface("SVGAElement", svgElementPrototype, InterfaceKind.Illegal);
+        // S5: SVGGraphicsElement takes its spec place between
+        // SVGElement and SVGAElement -- the one chain level S3
+        // recorded missing (its parentage deviation closes here).
+        svgGraphicsElementPrototype = MakeInterface("SVGGraphicsElement", svgElementPrototype, InterfaceKind.Illegal);
+        svgAElementPrototype = MakeInterface("SVGAElement", svgGraphicsElementPrototype, InterfaceKind.Illegal);
         MakeInterface("SVGAnimatedString", IntPtr.Zero, InterfaceKind.Illegal);
         InstallDOMException();
         InstallCssNamespace();
@@ -11949,12 +12587,13 @@ internal sealed class DomBindings : IDisposable
         // shadow-root and Attr classes (their adoptions live at
         // their interface creations in InstallInterfaces and
         // InstallCustomElements).
-        // S2: the dedicated per-interface classes splice onto
-        // their interface prototypes (the splice roots each
-        // class prototype, section 144 machinery).
-        foreach (var (interfaceName, jsClass) in tagInterfaceClasses)
-            if (tagInterfacePrototypes.TryGetValue(interfaceName, out var prototype))
-                SpliceClassPrototype(jsClass, prototype);
+        // S2: the dedicated per-interface classes spliced onto
+        // their interface prototypes here. S5: InstallElement-
+        // Interfaces now ADOPTS each tag class's prototype as
+        // the interface prototype (the per-tag identity work),
+        // so there is no second object left to splice onto --
+        // the same end state S3 recorded for the Text, Comment,
+        // fragment, shadow-root and Attr classes.
         // (11) Interface migration S3 / S2b: the SVG chain's
         // members. dataset / style dual-home on
         // SVGElement.prototype under the Element brand (the
@@ -11979,7 +12618,140 @@ internal sealed class DomBindings : IDisposable
             ("href", GetSvgHref, null),
             ("rel", GetRel, SetRel));
         SpliceClassPrototype(svgElementClass, svgElementPrototype);
+        SpliceClassPrototype(svgGraphicsElementClass, svgGraphicsElementPrototype);
         SpliceClassPrototype(svgAElementClass, svgAElementPrototype);
+        // (12) Interface migration S5: Node completeness, the
+        // function-table remainder and the leftover census
+        // items. The 32 names the ElementFunctions table still
+        // claimed at S3's count home here on their declaring
+        // interfaces under their declaring brands (the S1
+        // pattern), and the table itself is removed (see
+        // ElementFunctions' successor note at the class tables).
+        // Node completeness: baseURI and the utility methods the
+        // S0 inventory measured absent.
+        DefineRegisteredAccessors(nodePrototype, ReceiverBrand.Node,
+            ("baseURI", GetBaseURI, null));
+        DefineRegisteredMethods(nodePrototype, ReceiverBrand.Node,
+            ("getRootNode", CallGetRootNode, 0),
+            ("hasChildNodes", CallHasChildNodes, 0),
+            ("isEqualNode", CallIsEqualNode, 1),
+            ("isSameNode", CallIsSameNode, 1),
+            ("normalize", CallNormalize, 0),
+            ("compareDocumentPosition", CallCompareDocumentPosition, 1),
+            ("lookupPrefix", CallLookupPrefix, 1),
+            ("lookupNamespaceURI", CallLookupNamespaceURI, 1),
+            ("isDefaultNamespace", CallIsDefaultNamespace, 1));
+        // ChildNode on its spec populations: Element and
+        // CharacterData here; DocumentType takes a bespoke
+        // registration (its wrappers are marker objects carrying
+        // no Target, so the brand machinery cannot see them).
+        DefineRegisteredMethods(elementPrototype, ReceiverBrand.Element,
+            ("remove", CallRemove, 0),
+            ("before", CallChildNodeBefore, 0),
+            ("after", CallChildNodeAfter, 0),
+            ("replaceWith", CallChildNodeReplaceWith, 0));
+        DefineRegisteredMethods(characterDataPrototype, ReceiverBrand.CharacterData,
+            ("remove", CallRemove, 0),
+            ("before", CallChildNodeBefore, 0),
+            ("after", CallChildNodeAfter, 0),
+            ("replaceWith", CallChildNodeReplaceWith, 0));
+        DefineDoctypeChildNodeMethods();
+        // Text.wholeText (the Text brand, beside splitText).
+        DefineRegisteredAccessors(textPrototype, ReceiverBrand.Text,
+            ("wholeText", GetWholeText, null));
+        // Element: the namespace attribute family and the
+        // remaining table claims (geometry, shadow, collections).
+        DefineRegisteredMethods(elementPrototype, ReceiverBrand.Element,
+            ("getAttributeNS", CallGetAttributeNS, 2),
+            ("setAttributeNS", CallSetAttributeNS, 3),
+            ("hasAttributeNS", CallHasAttributeNS, 2),
+            ("removeAttributeNS", CallRemoveAttributeNS, 2),
+            ("getAttributeNode", CallGetAttributeNode, 1),
+            ("getAttributeNodeNS", CallGetAttributeNodeNS, 2),
+            ("setAttributeNode", CallSetAttributeNode, 1),
+            ("setAttributeNodeNS", CallSetAttributeNodeNS, 1),
+            ("getAttributeNames", CallGetAttributeNames, 0),
+            ("closest", CallClosest, 1),
+            ("getElementsByTagName", CallGetElementsByTagName, 1),
+            ("getElementsByClassName", CallGetElementsByClassName, 1),
+            ("getElementsByTagNameNS", CallGetElementsByTagNameNS, 2),
+            ("getBoundingClientRect", CallGetBoundingClientRect, 0),
+            ("getClientRects", CallGetClientRects, 0),
+            ("attachShadow", CallAttachShadow, 1),
+            ("insertAdjacentHTML", CallInsertAdjacentHTML, 2),
+            ("getAnimations", CallGetAnimations, 0));
+        // Document: the creation family (createComment included
+        // -- the main document gains it here; it previously
+        // existed only on detached documents), the collections,
+        // animations and the three members that empty the
+        // DocumentFunctions table with them.
+        DefineRegisteredMethods(documentPrototype, ReceiverBrand.Document,
+            ("createElement", CallCreateElement, 1),
+            ("createElementNS", CallCreateElementNS, 2),
+            ("createTextNode", CallCreateTextNode, 1),
+            ("createComment", CallCreateComment, 1),
+            ("createDocumentFragment", CallCreateDocumentFragment, 0),
+            ("createAttribute", CallCreateAttribute, 1),
+            ("createAttributeNS", CallCreateAttributeNS, 2),
+            ("getElementsByTagName", CallGetElementsByTagName, 1),
+            ("getElementsByClassName", CallGetElementsByClassName, 1),
+            ("getElementsByTagNameNS", CallGetElementsByTagNameNS, 2),
+            ("getAnimations", CallDocumentGetAnimations, 0),
+            ("adoptNode", CallAdoptNode, 1),
+            ("hasFocus", CallDocumentHasFocus, 0),
+            ("getSelection", CallDocumentGetSelection, 0));
+        // DocumentFragment.getElementById (NonElementParentNode):
+        // the fragment population searches its own subtree.
+        DefineRegisteredMethods(documentFragmentPrototype, ReceiverBrand.Fragment,
+            ("getElementById", CallFragmentGetElementById, 1));
+        // The per-interface function homes.
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLCanvasElement"], ReceiverBrand.HtmlCanvasElement,
+            ("getContext", CallCanvasGetContext, 1),
+            ("toDataURL", CallCanvasToDataUrl, 0));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLSlotElement"], ReceiverBrand.HtmlSlotElement,
+            ("assignedNodes", CallSlotAssignedNodes, 0),
+            ("assignedElements", CallSlotAssignedElements, 0));
+        DefineRegisteredMethods(htmlElementPrototype, ReceiverBrand.HtmlElement,
+            ("click", CallClickElement, 0));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLFormElement"], ReceiverBrand.HtmlFormElement,
+            ("requestSubmit", CallRequestSubmit, 0),
+            ("submit", CallSubmitFormElement, 0),
+            ("checkValidity", CallCheckValidity, 0),
+            ("reportValidity", CallReportValidity, 0));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLDialogElement"], ReceiverBrand.HtmlDialogElement,
+            ("show", CallDialogShow, 0),
+            ("showModal", CallDialogShowModal, 0),
+            ("close", CallDialogClose, 0));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLInputElement"], ReceiverBrand.HtmlInputElement,
+            ("setSelectionRange", CallSetSelectionRange, 2),
+            ("select", CallSelect, 0),
+            ("checkValidity", CallCheckValidity, 0),
+            ("reportValidity", CallReportValidity, 0),
+            ("setCustomValidity", CallSetCustomValidity, 1));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLTextAreaElement"], ReceiverBrand.HtmlTextAreaElement,
+            ("setSelectionRange", CallSetSelectionRange, 2),
+            ("select", CallSelect, 0),
+            ("checkValidity", CallCheckValidity, 0),
+            ("reportValidity", CallReportValidity, 0),
+            ("setCustomValidity", CallSetCustomValidity, 1));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLButtonElement"], ReceiverBrand.HtmlButtonElement,
+            ("checkValidity", CallCheckValidity, 0),
+            ("reportValidity", CallReportValidity, 0),
+            ("setCustomValidity", CallSetCustomValidity, 1));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLSelectElement"], ReceiverBrand.HtmlSelectElement,
+            ("checkValidity", CallCheckValidity, 0),
+            ("reportValidity", CallReportValidity, 0),
+            ("setCustomValidity", CallSetCustomValidity, 1));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLFieldSetElement"], ReceiverBrand.HtmlFieldSetElement,
+            ("checkValidity", CallCheckValidity, 0),
+            ("reportValidity", CallReportValidity, 0),
+            ("setCustomValidity", CallSetCustomValidity, 1));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLOutputElement"], ReceiverBrand.HtmlOutputElement,
+            ("checkValidity", CallCheckValidity, 0),
+            ("reportValidity", CallReportValidity, 0),
+            ("setCustomValidity", CallSetCustomValidity, 1));
+        DefineRegisteredMethods(svgGraphicsElementPrototype, ReceiverBrand.SvgGraphicsElement,
+            ("getBBox", CallGetBBox, 0));
     }
 
     /// <summary>Installs the EventTarget interface from the
@@ -12105,16 +12877,38 @@ internal sealed class DomBindings : IDisposable
             // InstallMigratedMembers registers the genuine
             // members on it and splices the dedicated class.
             if (name is "HTMLScriptElement") scriptElementPrototype = prototype;
-            // S2: every tag interface prototype is captured, so
-            // group 10 can register the per-interface accessors
-            // on their declaring prototypes and splice the
-            // dedicated classes onto them.
+            // S5: per-tag identity. Every tag interface with a
+            // dedicated wrapper class ADOPTS that class's
+            // prototype (the S3 helper): the class prototype
+            // object becomes the interface prototype, so a div's
+            // chain literally passes HTMLDivElement.prototype and
+            // getPrototypeOf answers the interface object --
+            // replacing S2's splice, which left a class-prototype
+            // layer between the instance and the interface
+            // prototype (the census's per-tag identity failure).
+            // TagInterfaceByTag now covers the full mapping, so
+            // every interface in the table has its class; the
+            // adopted objects land in tagInterfacePrototypes
+            // before any registration reads them.
+            if (tagInterfaceClasses.TryGetValue(name, out var tagClass))
+                prototype = AdoptClassPrototype(tagClass, name, parent);
             tagInterfacePrototypes[name] = prototype;
         }
         // HTMLTemplateElement predates the table (created in
-        // InstallInterfaces); capture it with the rest.
+        // InstallInterfaces); S5 adopts its dedicated class the
+        // same way and keeps the captured field in step.
+        if (tagInterfaceClasses.TryGetValue("HTMLTemplateElement", out var templateClass))
+            templateElementPrototype = AdoptClassPrototype(templateClass, "HTMLTemplateElement", htmlElementPrototype);
         tagInterfacePrototypes["HTMLTemplateElement"] = templateElementPrototype;
         MakeInterface("HTMLUnknownElement", htmlElementPrototype, InterfaceKind.Illegal);
+        // S5: the unknown-element class adopts the interface
+        // prototype too, and WrapElement routes the
+        // classification's unknown population to it (before S5
+        // unknown elements shared the generic element class and
+        // HTMLUnknownElement membership was answered only by the
+        // hasInstance arm).
+        if (unknownElementClass != IntPtr.Zero)
+            AdoptClassPrototype(unknownElementClass, "HTMLUnknownElement", htmlElementPrototype);
         // Referenced by the kevlar build's decorator metadata only;
         // the engine has no fenced-frame element kind, so this is a
         // shell: <fencedframe> elements resolve to HTMLUnknownElement
@@ -13399,6 +14193,13 @@ internal sealed class DomBindings : IDisposable
         // HTMLElement / HTMLTemplateElement and ShadowRoot).
         DefineRegisteredAccessors(shadowRootInterfacePrototype, ReceiverBrand.Fragment,
             ("innerHTML", GetInnerHTML, SetInnerHTML));
+        // S5: ShadowRoot.getAnimations joins the registered layer
+        // (Document.prototype and Element.prototype take theirs
+        // in InstallMigratedMembers group 12). The implementation
+        // is the per-node one; a shadow root is Element-kind in
+        // the facade's store, so it serves the shadow tree.
+        DefineRegisteredMethods(shadowRootInterfacePrototype, ReceiverBrand.Fragment,
+            ("getAnimations", CallGetAnimations, 0));
         // The registry object's prototype IS
         // CustomElementRegistry.prototype: the ShadyDOM bundle
         // defineProperty()s "define" onto that prototype right
@@ -13432,9 +14233,12 @@ internal sealed class DomBindings : IDisposable
         // querySelector and querySelectorAll left this table --
         // served by the migrated Node / DocumentFragment
         // registrations through the spliced shadow chain.
-        ("getElementById", callGetElementById, 0),
-        ("getElementsByTagName", callGetElementsByTagName, 0),
-        ("getElementsByClassName", callGetElementsByClassName, 0),
+        // S5: the table empties. getElementById is served by the
+        // DocumentFragment.prototype registration (the shadow
+        // chain passes it), and getElementsByTagName /
+        // getElementsByClassName are absent on shadow roots in
+        // Chrome -- the class table was the only thing claiming
+        // them, ahead of the chain.
     ];
 
     private IntPtr WrapShadowRoot(BrowserDocument.Node node) => MakeWrapper(shadowRootClass, node);
@@ -15629,6 +16433,7 @@ internal sealed class DomBindings : IDisposable
                 "SVGAElement" => classification.IsSvgElement
                     && classification.Name is not null
                     && classification.Name.Equals("a", StringComparison.OrdinalIgnoreCase),
+                "SVGGraphicsElement" => classification.IsSvgGraphicsElement,
                 "ShadowRoot" => classification.IsElement && classification.IsShadowRoot,
                 "HTMLTemplateElement" => classification.IsTemplateElement,
                 "DocumentFragment" => classification.IsFragment || classification.IsTemplateContent || classification.IsShadowRoot,

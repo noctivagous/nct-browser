@@ -1339,7 +1339,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Check(Near(BBox("outer", "x"), 110), "svg geometry: a descendant's transform applies inside an ancestor's bounds");
     Check(Near(BBox("u", "x"), 15) && Near(BBox("u", "y"), 25), "svg geometry: a use reports the referenced bounds at its x/y");
     Check(Near(BBox("wrap", "x"), 0) && Near(BBox("wrap", "width"), 50), "svg geometry: a nested svg's contents map through its viewBox (x=" + BBox("wrap", "x") + ", w=" + BBox("wrap", "width") + ")");
-    Check((sView.Evaluate("document.getElementById('plain').getBBox().width") as double? ?? -1) == 0, "svg geometry: a non-SVG element reads the defined zero rect");
+    Check(Equals(sView.Evaluate("typeof document.getElementById('plain').getBBox"), "undefined"), "svg geometry: getBBox is absent on a non-SVG element since S5 (it homes on SVGGraphicsElement.prototype; section 170 pins the new shape)");
     Console.WriteLine("Browser SVG geometry checks passed");
 }
 else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - SVG geometry checks not run");
@@ -9962,8 +9962,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "139: writing a migrated accessor on a forged receiver throws TypeError");
     Check(B139("(function(){ class XMig extends HTMLElement {} customElements.define('x-mig139', XMig); var el = document.createElement('x-mig139'); var migrated = ['appendChild', 'insertBefore', 'removeChild', 'replaceChild', 'cloneNode', 'contains', 'firstChild', 'lastChild', 'childNodes', 'textContent', 'innerHTML', 'children', 'getAttribute', 'setAttribute', 'querySelector', 'append', 'focus']; var own = migrated.filter(function (n) { return el.hasOwnProperty(n); }); return own.length === 0 ? 'yes' : 'no'; })()"),
         "139: repair measurement -- a customized element carries no repaired own property for any migrated name (the migration eliminates the group's dependence on repaired members)");
-    Check(B139("(function(){ var el = document.createElement('x-mig139'); return (el.hasOwnProperty('getElementsByTagName') || el.hasOwnProperty('click')) ? 'yes' : 'no'; })()"),
-        "139: repair contrast -- an unmigrated class-table function still repairs to an own property, so the measurement discriminates");
+    Check(B139("(function(){ var el = document.createElement('x-mig139'); return (!el.hasOwnProperty('getElementsByTagName') && el.getElementsByTagName === Element.prototype.getElementsByTagName && !el.hasOwnProperty('click') && el.click === HTMLElement.prototype.click) ? 'yes' : 'no'; })()"),
+        "139: repair contrast, S5 form -- the last class-table names (getElementsByTagName, click) no longer repair either: the ElementFunctions table is empty, so a customized element resolves them through the prototypes as the registered functions themselves (the contrast's original premise, an unmigrated table name, no longer exists)");
     Console.WriteLine("Descriptor-migration checks passed");
 }
 else Console.WriteLine("139: skipped (no Lexbor/JSC)");
@@ -13134,11 +13134,12 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     // property the ShadyDOM patch census watches).
     Check(B165("(function(){ var orig = CharacterData.prototype.substringData; var marker = function () { return 'patched'; }; CharacterData.prototype.substringData = marker; var t = document.createTextNode('hello'); var governed = t.substringData === marker; CharacterData.prototype.substringData = orig; return governed ? 'yes' : 'no'; })()"),
         "165: a page patch of CharacterData.prototype.substringData governs text-node lookup");
-    // Recorded S1 scope: wholeText stays absent (an S5 /
-    // S1-adjacent decision in the S0 inventory, not part of
-    // this move).
-    Check(B165("(function(){ var t = document.createTextNode('hello'); return typeof t.wholeText === 'undefined' ? 'yes' : 'no'; })()"),
-        "165: wholeText remains absent (recorded S1 scope decision)");
+    // Recorded S1 scope: wholeText stayed absent through S1
+    // (an S1-adjacent decision in the S0 inventory). S5 builds
+    // it (Node completeness): the pin flips to presence, and
+    // section 170 pins its service.
+    Check(B165("(function(){ var t = document.createTextNode('hello'); return typeof t.wholeText === 'string' && t.wholeText === 'hello' ? 'yes' : 'no'; })()"),
+        "165: wholeText is present since S5 (the S1 absence pin superseded)");
 
     Console.WriteLine("interface migration S1 checks passed");
 }
@@ -13429,8 +13430,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(B167("(function(){ var a = document.getElementById('svga167'); return typeof a.href === 'object' && a.href.baseVal === '/sv' && a.rel === '' ? 'yes' : 'no'; })()"),
         "167: S2b closed -- an SVG anchor's href is an SVGAnimatedString and rel reflects (supersedes the recorded absence face)");
     // Identity through the routed chains.
-    Check(B167("(function(){ var i = document.getElementById('in167'); var d = document.createElement('div'); return i.constructor === HTMLInputElement && Object.prototype.toString.call(i) === '[object HTMLInputElement]' && i instanceof HTMLInputElement && i instanceof HTMLElement && i instanceof Element && d.constructor === HTMLElement ? 'yes' : 'no'; })()"),
-        "167: a routed element's chain carries its interface identity (constructor, @@toStringTag, instanceof); an unrouted element's constructor is HTMLElement");
+    Check(B167("(function(){ var i = document.getElementById('in167'); var d = document.createElement('div'); return i.constructor === HTMLInputElement && Object.prototype.toString.call(i) === '[object HTMLInputElement]' && i instanceof HTMLInputElement && i instanceof HTMLElement && i instanceof Element && d.constructor === HTMLDivElement && Object.getPrototypeOf(d) === HTMLDivElement.prototype ? 'yes' : 'no'; })()"),
+        "167: a routed element's chain carries its interface identity (constructor, @@toStringTag, instanceof); since S5 every mapped tag routes -- a div's constructor is HTMLDivElement and its immediate prototype is that interface's prototype object");
 
     Console.WriteLine("interface migration S2 checks passed");
 }
@@ -13671,6 +13672,185 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("interface migration S4 checks passed");
 }
 else Console.WriteLine("169: skipped (no Lexbor/JSC)");
+
+// ---- 170. Interface migration S5: Node completeness, the
+// function-table remainder homed, per-tag identity and the
+// leftover census items (tasks-lists/youtube-capability-
+// programme.md, interface-exposure coherence thread; the
+// advisor consultation's S5). (1) Node completeness: baseURI
+// and the eight utility methods the S0 inventory measured
+// absent join Node.prototype under the Node brand, with the
+// DOCUMENT_POSITION_* constants. (2) The 32 function-table
+// claims at S3's count home on their declaring interfaces
+// under their declaring brands (group 12), and the
+// ElementFunctions and DocumentFunctions tables are empty:
+// nothing is claimed on a receiver its interface does not
+// declare. (3) SVGGraphicsElement takes its spec place
+// between SVGElement and SVGAElement (S3's recorded
+// parentage deviation closes) as getBBox's home. (4) Per-tag
+// identity: TagInterfaceByTag covers the full mapping and
+// every tag class's prototype is ADOPTED as its interface
+// prototype (the S3 helper generalized), so
+// getPrototypeOf(div) === HTMLDivElement.prototype; unknown
+// elements route to an adopted HTMLUnknownElement class.
+// (5) createComment joins the main document. The eight
+// expectations the census still failed at S4 pass here and
+// are promoted into this section (the census reads 35 of
+// 35). Three standing pins were superseded by this step's
+// worklist and updated in place: the SVG-geometry zero-rect
+// pin (getBBox is absent off the graphics population now),
+// section 165's wholeText absence pin, section 139's repair
+// contrast and section 167's unrouted-div identity pin.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server170 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok170"));
+    server170.SetRoot("""
+        <html><head><title>170</title></head><body>
+        <div id="host170"><span id="inner170">hi</span><!-- c170 --></div>
+        </body></html>
+        """);
+    var fetcher170 = new PageFetcher();
+    using var view170 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher170), fetcher170, networkGrant);
+    await view170.NavigateAsync(new Uri($"http://127.0.0.1:{server170.Port}/"));
+    await view170.RunScriptsAsync();
+    string S170(string s) => view170.Evaluate(s) as string ?? "";
+    bool B170(string s) => S170(s) == "yes";
+    view170.Evaluate("""
+        window.__s170 = (function () {
+          var div = document.createElement('div'); div.setAttribute('data-x', '1'); div.setAttribute('id', 'd1');
+          var span = document.createElement('span');
+          var canvas = document.createElement('canvas');
+          var text = document.createTextNode('hello');
+          var comment = null;
+          (function walk(n) { for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.nodeType === 8) comment = c; walk(c); } })(document.body);
+          var frag = document.createDocumentFragment();
+          var shadow = document.getElementById('host170').attachShadow({ mode: 'open' });
+          var doctype = document.implementation.createDocumentType('html', '', '');
+          var NS = 'http://www.w3.org/2000/svg';
+          var svg = document.createElementNS(NS, 'svg');
+          var svgRect = document.createElementNS(NS, 'rect'); svgRect.setAttribute('x', '1'); svgRect.setAttribute('y', '2'); svgRect.setAttribute('width', '30'); svgRect.setAttribute('height', '40');
+          var svgG = document.createElementNS(NS, 'g');
+          svg.appendChild(svgRect); svg.appendChild(svgG); document.body.appendChild(svg);
+          return { div: div, span: span, canvas: canvas, text: text, comment: comment, frag: frag, shadow: shadow, doctype: doctype, svg: svg, svgRect: svgRect, svgG: svgG, NS: NS };
+        })();
+        """);
+    // The eight promoted census expectations.
+    Check(B170("(function(){ var m = window.__s170; return typeof m.div.getBBox === 'undefined' ? 'yes' : 'no'; })()"),
+        "170: census promotion -- div.getBBox is absent (getBBox homes on SVGGraphicsElement.prototype)");
+    Check(B170("(function(){ var m = window.__s170; return typeof m.div.getContext === 'undefined' ? 'yes' : 'no'; })()"),
+        "170: census promotion -- div.getContext is absent (getContext homes on HTMLCanvasElement.prototype)");
+    Check(B170("(function(){ var m = window.__s170; return typeof m.text.click === 'undefined' ? 'yes' : 'no'; })()"),
+        "170: census promotion -- text.click is absent (click homes on HTMLElement.prototype)");
+    Check(B170("(function(){ var m = window.__s170; return Object.getPrototypeOf(m.div) === HTMLDivElement.prototype ? 'yes' : 'no'; })()"),
+        "170: census promotion -- getPrototypeOf(div) === HTMLDivElement.prototype (per-tag adoption)");
+    Check(B170("(function(){ return typeof Element.prototype.getAttributeNS === 'function' ? 'yes' : 'no'; })()"),
+        "170: census promotion -- Element.prototype.getAttributeNS is a function");
+    Check(B170("(function(){ var m = window.__s170; var orig = Element.prototype.getAttributeNS; var marker = function () { return 'patched'; }; Element.prototype.getAttributeNS = marker; var governed = m.div.getAttributeNS === marker; Element.prototype.getAttributeNS = orig; return governed && m.div.getAttributeNS === orig ? 'yes' : 'no'; })()"),
+        "170: census promotion -- a patch of Element.prototype.getAttributeNS governs lookup (the registered layer's patchability)");
+    Check(B170("(function(){ return typeof Document.prototype.createElement === 'function' && Object.prototype.hasOwnProperty.call(Document.prototype, 'createElement') ? 'yes' : 'no'; })()"),
+        "170: census promotion -- Document.prototype.createElement is a function (an own registered member, not a class-table claim)");
+    Check(B170("(function(){ var c = document.createComment('cm'); return typeof document.createComment === 'function' && c.nodeType === 8 && c.data === 'cm' && c instanceof Comment && Object.getPrototypeOf(c) === Comment.prototype ? 'yes' : 'no'; })()"),
+        "170: census promotion -- typeof document.createComment is function, and the main document's product is a Comment of the S3 class");
+    // Node completeness.
+    Check(B170("(function(){ var m = window.__s170; return Object.prototype.hasOwnProperty.call(Node.prototype, 'baseURI') && m.div.baseURI === location.href && document.baseURI === location.href && m.text.baseURI === location.href ? 'yes' : 'no'; })()"),
+        "170: Node.prototype carries baseURI as an own accessor; elements, text and the document read the page URL");
+    Check(B170("(function(){ return ['getRootNode','hasChildNodes','isEqualNode','isSameNode','normalize','compareDocumentPosition','lookupPrefix','lookupNamespaceURI','isDefaultNamespace'].every(function (n) { return typeof Node.prototype[n] === 'function'; }) ? 'yes' : 'no'; })()"),
+        "170: the eight Node utility methods are functions on Node.prototype");
+    Check(B170("(function(){ return Node.DOCUMENT_POSITION_DISCONNECTED === 1 && Node.DOCUMENT_POSITION_PRECEDING === 2 && Node.DOCUMENT_POSITION_FOLLOWING === 4 && Node.DOCUMENT_POSITION_CONTAINS === 8 && Node.DOCUMENT_POSITION_CONTAINED_BY === 16 && Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC === 32 && Node.prototype.DOCUMENT_POSITION_FOLLOWING === 4 ? 'yes' : 'no'; })()"),
+        "170: the DOCUMENT_POSITION_* constants stand on Node and Node.prototype");
+    Check(B170("(function(){ var m = window.__s170; var s = document.getElementById('inner170'); var inner = document.createElement('i'); m.shadow.appendChild(inner); var d = document.createElement('div'); var t = document.createTextNode('z'); d.appendChild(t); var f = document.createDocumentFragment(); var fi = document.createElement('i'); f.appendChild(fi); return s.getRootNode() === document && inner.getRootNode() === m.shadow && inner.getRootNode({ composed: true }) === document && m.shadow.getRootNode() === m.shadow && d.getRootNode() === d && t.getRootNode() === d && fi.getRootNode() === f ? 'yes' : 'no'; })()"),
+        "170: getRootNode -- document for tree nodes, the shadow root uncomposed and the document composed, self for a detached root, the fragment for its children");
+    Check(B170("(function(){ var m = window.__s170; var d = document.createElement('div'); var e = document.createElement('div'); d.appendChild(document.createTextNode('x')); return d.hasChildNodes() === true && e.hasChildNodes() === false && m.text.hasChildNodes() === false ? 'yes' : 'no'; })()"),
+        "170: hasChildNodes answers from the child list");
+    Check(B170("(function(){ var m = window.__s170; return m.div.isSameNode(m.div) === true && m.div.isSameNode(m.span) === false && m.div.isSameNode(null) === false ? 'yes' : 'no'; })()"),
+        "170: isSameNode is wrapper identity");
+    Check(B170("(function(){ function build(v) { var d = document.createElement('div'); d.setAttribute('a', v); d.appendChild(document.createTextNode('x')); var s = document.createElement('span'); s.textContent = 'y'; d.appendChild(s); return d; } var a = build('1'), b = build('2'), c = build('1'); var m = window.__s170; return a.isEqualNode(c) === true && a.isEqualNode(b) === false && m.text.isEqualNode(document.createTextNode('hello')) === true && m.text.isEqualNode(document.createTextNode('bye')) === false && a.isEqualNode(null) === false ? 'yes' : 'no'; })()"),
+        "170: isEqualNode deep-compares kind, attributes, text and children");
+    Check(B170("(function(){ var h = document.createElement('div'); var a = document.createElement('a'); var b = document.createElement('b'); h.appendChild(a); h.appendChild(b); var x = document.createElement('a'); var y = document.createElement('b'); return a.compareDocumentPosition(b) === 4 && b.compareDocumentPosition(a) === 2 && h.compareDocumentPosition(a) === 20 && a.compareDocumentPosition(h) === 10 && h.compareDocumentPosition(h) === 0 && x.compareDocumentPosition(y) === 37 ? 'yes' : 'no'; })()"),
+        "170: compareDocumentPosition -- following 4, preceding 2, contained-by 20, contains 10, self 0, disconnected 37 (Chrome's measured values)");
+    Check(B170("(function(){ var d = document.createElement('div'); d.appendChild(document.createTextNode('a')); d.appendChild(document.createTextNode('b')); d.appendChild(document.createTextNode('')); var s = document.createElement('span'); d.appendChild(s); d.appendChild(document.createTextNode('c')); d.appendChild(document.createTextNode('d')); d.normalize(); return d.childNodes.length === 3 && d.childNodes[0].data === 'ab' && d.childNodes[2].data === 'cd' ? 'yes' : 'no'; })()"),
+        "170: normalize merges adjacent text runs and removes empty text nodes across the subtree");
+    Check(B170("(function(){ var root = document.createElementNS('urn:x', 'p:root'); root.setAttribute('xmlns:p', 'urn:x'); root.setAttribute('xmlns', 'urn:default'); var child = document.createElementNS('urn:x', 'p:child'); root.appendChild(child); return child.lookupNamespaceURI('p') === 'urn:x' && child.lookupPrefix('urn:x') === 'p' && child.isDefaultNamespace('urn:default') === true && child.lookupNamespaceURI('') === 'urn:default' && root.lookupPrefix('urn:default') === null && child.lookupNamespaceURI('xml') === 'http://www.w3.org/XML/1998/namespace' ? 'yes' : 'no'; })()"),
+        "170: the namespace utilities answer from xmlns declarations on the ancestor chain (with the predefined xml namespace)");
+    // ChildNode on its spec populations.
+    Check(B170("(function(){ return ['before','after','replaceWith','remove'].every(function (n) { return Object.prototype.hasOwnProperty.call(Element.prototype, n) && Object.prototype.hasOwnProperty.call(CharacterData.prototype, n) && Object.prototype.hasOwnProperty.call(DocumentType.prototype, n); }) ? 'yes' : 'no'; })()"),
+        "170: ChildNode's four members are own on Element.prototype, CharacterData.prototype and DocumentType.prototype");
+    Check(B170("(function(){ var m = window.__s170; return typeof document.before === 'undefined' && typeof m.frag.before === 'undefined' && typeof document.remove === 'undefined' && typeof m.frag.remove === 'undefined' ? 'yes' : 'no'; })()"),
+        "170: ChildNode is absent on Document and DocumentFragment receivers (Chrome's shape)");
+    Check(B170("(function(){ function ids(h) { return Array.prototype.map.call(h.childNodes, function (n) { return n.id || n.data || n.nodeName; }).join(','); } var h = document.createElement('div'); var b = document.createElement('b'); b.id = 'B'; h.appendChild(b); var x = document.createElement('i'); x.id = 'X'; b.before(x); var y = document.createElement('u'); y.id = 'Y'; b.after(y); b.before('str'); return ids(h) === 'X,str,B,Y' ? 'yes' : 'no'; })()"),
+        "170: before/after insert nodes and converted strings in order around the receiver");
+    Check(B170("(function(){ function ids(h) { return Array.prototype.map.call(h.childNodes, function (n) { return n.id || n.data || n.nodeName; }).join(','); } var h = document.createElement('div'); var b = document.createElement('b'); b.id = 'B'; h.appendChild(b); var z = document.createElement('s'); z.id = 'Z'; b.replaceWith(z, 'txt'); var step1 = ids(h) === 'Z,txt'; var h2 = document.createElement('div'); var A = document.createElement('a'); A.id = 'A'; var B = document.createElement('b'); B.id = 'B'; var C = document.createElement('c'); C.id = 'C'; h2.appendChild(A); h2.appendChild(B); h2.appendChild(C); B.replaceWith(A); var step2 = ids(h2) === 'A,C'; return step1 && step2 ? 'yes' : 'no'; })()"),
+        "170: replaceWith substitutes the converted arguments, and a same-parent argument takes the receiver's place");
+    Check(B170("(function(){ function ids(h) { return Array.prototype.map.call(h.childNodes, function (n) { return n.id; }).join(','); } var h = document.createElement('div'); var A = document.createElement('a'); A.id = 'A'; var B = document.createElement('b'); B.id = 'B'; var C = document.createElement('c'); C.id = 'C'; h.appendChild(A); h.appendChild(B); h.appendChild(C); C.before(A); var step1 = ids(h) === 'B,A,C'; var d = document.createElement('div'); d.before(d); d.replaceWith(d); var step2 = d.parentNode === null; var e = document.createElement('div'); var hp = document.createElement('div'); hp.appendChild(e); e.replaceWith(); var step3 = hp.childNodes.length === 0; return step1 && step2 && step3 ? 'yes' : 'no'; })()"),
+        "170: ChildNode moves apply the post-detachment arithmetic (C.before(A) yields B,A,C); self-arguments are no-ops; replaceWith() with no arguments removes");
+    Check(B170("(function(){ var m = window.__s170; var dt = m.doctype; var before = typeof dt.before === 'function' && typeof dt.remove === 'function'; dt.remove(); dt.before(document.createElement('div')); dt.after('x'); dt.replaceWith('y'); return before ? 'yes' : 'no'; })()"),
+        "170: a doctype's ChildNode members are present and no-op (every reachable doctype is parentless; the bespoke marker registration)");
+    Check(B170("(function(){ var h = document.createElement('div'); var a = document.createElement('a'); var t = document.createTextNode('t'); h.appendChild(a); h.appendChild(t); a.remove(); var n1 = h.childNodes.length; t.remove(); return n1 === 1 && h.childNodes.length === 0 ? 'yes' : 'no'; })()"),
+        "170: ChildNode remove serves element and text receivers");
+    // wholeText.
+    Check(B170("(function(){ var d = document.createElement('div'); var t1 = document.createTextNode('ab'); var t2 = document.createTextNode('cd'); var s = document.createElement('span'); var t3 = document.createTextNode('ef'); d.appendChild(t1); d.appendChild(t2); d.appendChild(s); d.appendChild(t3); return Object.prototype.hasOwnProperty.call(Text.prototype, 'wholeText') && t1.wholeText === 'abcd' && t2.wholeText === 'abcd' && t3.wholeText === 'ef' ? 'yes' : 'no'; })()"),
+        "170: Text.prototype carries wholeText; the value is the contiguous text run (an element sibling breaks it)");
+    // Element additions.
+    Check(B170("(function(){ var m = window.__s170; return Object.prototype.hasOwnProperty.call(Element.prototype, 'getAttributeNames') && JSON.stringify(m.div.getAttributeNames()) === '[\"data-x\",\"id\"]' ? 'yes' : 'no'; })()"),
+        "170: getAttributeNames returns the attribute names in store order");
+    Check(B170("(function(){ var inner = document.getElementById('inner170'); var m = window.__s170; return Object.prototype.hasOwnProperty.call(Element.prototype, 'closest') && inner.closest('div') === document.getElementById('host170') && inner.closest('#inner170') === inner && inner.closest('table') === null && typeof m.text.closest === 'undefined' ? 'yes' : 'no'; })()"),
+        "170: closest walks self and ancestors with the matches selector core; absent on text");
+    Check(B170("(function(){ var m = window.__s170; return Object.prototype.hasOwnProperty.call(Document.prototype, 'getElementsByTagNameNS') && Object.prototype.hasOwnProperty.call(Element.prototype, 'getElementsByTagNameNS') && !Object.prototype.hasOwnProperty.call(DocumentFragment.prototype, 'getElementsByTagNameNS') ? 'yes' : 'no'; })()"),
+        "170: getElementsByTagNameNS homes on Document.prototype and Element.prototype only");
+    Check(B170("(function(){ var m = window.__s170; var before = document.getElementsByTagNameNS('*', 'div').length; var plain = document.getElementsByTagName('div').length; var svgN = document.getElementsByTagNameNS(m.NS, 'rect').length; var d2 = document.createElement('div'); document.body.appendChild(d2); var after = document.getElementsByTagNameNS('*', 'div').length; d2.remove(); return before === plain && svgN === 1 && after === before + 1 ? 'yes' : 'no'; })()"),
+        "170: getElementsByTagNameNS is live, matches by namespace and local name, and agrees with the plain collection on HTML names");
+    Check(B170("(function(){ return Object.prototype.hasOwnProperty.call(Element.prototype, 'getElementsByTagName') && Object.prototype.hasOwnProperty.call(Document.prototype, 'getElementsByTagName') && !Object.prototype.hasOwnProperty.call(DocumentFragment.prototype, 'getElementsByTagName') && Object.prototype.hasOwnProperty.call(Element.prototype, 'getElementsByClassName') && Object.prototype.hasOwnProperty.call(Document.prototype, 'getElementsByClassName') && !Object.prototype.hasOwnProperty.call(DocumentFragment.prototype, 'getElementsByClassName') ? 'yes' : 'no'; })()"),
+        "170: getElementsByTagName/ClassName home on Element.prototype and Document.prototype, not on DocumentFragment.prototype");
+    Check(B170("(function(){ var f = document.createDocumentFragment(); var i = document.createElement('i'); i.id = 'inge170'; var w = document.createElement('div'); w.appendChild(i); f.appendChild(w); var m = window.__s170; var si = document.createElement('i'); si.id = 'singe170'; m.shadow.appendChild(si); return Object.prototype.hasOwnProperty.call(DocumentFragment.prototype, 'getElementById') && f.getElementById('inge170') === i && f.getElementById('nope') === null && m.shadow.getElementById('singe170') === si && typeof m.shadow.getElementsByTagName === 'undefined' ? 'yes' : 'no'; })()"),
+        "170: DocumentFragment.getElementById searches the receiver's own subtree (a shadow root's shadow tree included); the shadow class's old getElementsByTagName claim is gone");
+    // The 32-name presence matrices (Chrome-measured strings).
+    Check(B170("(function(){ var NAMES = ['getContext','toDataURL','assignedNodes','assignedElements','getAttributeNS','setAttributeNS','hasAttributeNS','removeAttributeNS','getAttributeNode','getAttributeNodeNS','setAttributeNode','setAttributeNodeNS','getBBox','remove','getElementsByTagName','getElementsByClassName','getBoundingClientRect','getClientRects','attachShadow','getAnimations','insertAdjacentHTML','click','checkValidity','reportValidity','setCustomValidity','requestSubmit','submit','show','showModal','close','setSelectionRange','select']; var m = window.__s170; function mx(o) { return NAMES.map(function (n) { return typeof o[n] === 'function' ? '1' : '0'; }).join(''); } return mx(m.div) === '00001111111101111111110000000000' && mx(m.text) === '00000000000001000000000000000000' ? 'yes' : 'no'; })()"),
+        "170: the presence matrix on a div and a text node matches Chrome's (the homed names resolve; everything else is absent)");
+    Check(B170("(function(){ var NAMES = ['getContext','toDataURL','assignedNodes','assignedElements','getAttributeNS','setAttributeNS','hasAttributeNS','removeAttributeNS','getAttributeNode','getAttributeNodeNS','setAttributeNode','setAttributeNodeNS','getBBox','remove','getElementsByTagName','getElementsByClassName','getBoundingClientRect','getClientRects','attachShadow','getAnimations','insertAdjacentHTML','click','checkValidity','reportValidity','setCustomValidity','requestSubmit','submit','show','showModal','close','setSelectionRange','select']; var m = window.__s170; function mx(o) { return NAMES.map(function (n) { return typeof o[n] === 'function' ? '1' : '0'; }).join(''); } return mx(m.comment) === '00000000000001000000000000000000' && mx(m.frag) === '00000000000000000000000000000000' ? 'yes' : 'no'; })()"),
+        "170: the presence matrix on a comment (ChildNode remove only) and a fragment (nothing) matches Chrome's");
+    Check(B170("(function(){ var NAMES = ['getContext','toDataURL','assignedNodes','assignedElements','getAttributeNS','setAttributeNS','hasAttributeNS','removeAttributeNS','getAttributeNode','getAttributeNodeNS','setAttributeNode','setAttributeNodeNS','getBBox','remove','getElementsByTagName','getElementsByClassName','getBoundingClientRect','getClientRects','attachShadow','getAnimations','insertAdjacentHTML','click','checkValidity','reportValidity','setCustomValidity','requestSubmit','submit','show','showModal','close','setSelectionRange','select']; var m = window.__s170; function mx(o) { return NAMES.map(function (n) { return typeof o[n] === 'function' ? '1' : '0'; }).join(''); } return mx(m.canvas) === '11001111111101111111110000000000' && mx(m.svgRect) === '00001111111111111111100000000000' ? 'yes' : 'no'; })()"),
+        "170: the presence matrix on a canvas (the Element set plus getContext/toDataURL) and an SVG rect (the Element set plus getBBox) matches Chrome's");
+    // Homes, lengths and identity for the homed families.
+    Check(B170("(function(){ return [Element.prototype.getAttributeNS.length, Element.prototype.setAttributeNS.length, Element.prototype.hasAttributeNS.length, Element.prototype.removeAttributeNS.length, Element.prototype.getAttributeNode.length, Element.prototype.getAttributeNodeNS.length, Element.prototype.setAttributeNode.length, Element.prototype.setAttributeNodeNS.length, Element.prototype.attachShadow.length, Element.prototype.insertAdjacentHTML.length, Element.prototype.getElementsByTagName.length, Element.prototype.getElementsByClassName.length, Document.prototype.getElementsByTagNameNS.length].join('|') === '2|3|2|2|1|2|1|1|1|2|1|1|2' ? 'yes' : 'no'; })()"),
+        "170: the homed functions carry Chrome's measured lengths");
+    Check(B170("(function(){ var m = window.__s170; return Object.prototype.hasOwnProperty.call(HTMLCanvasElement.prototype, 'getContext') && Object.prototype.hasOwnProperty.call(HTMLCanvasElement.prototype, 'toDataURL') && HTMLCanvasElement.prototype.getContext.length === 1 && HTMLCanvasElement.prototype.toDataURL.length === 0 && typeof m.canvas.getContext('2d') === 'object' && typeof m.canvas.toDataURL() === 'string' ? 'yes' : 'no'; })()"),
+        "170: getContext/toDataURL home on HTMLCanvasElement.prototype and serve as before (home only -- the context surface is unchanged)");
+    Check(B170("(function(){ var s = document.createElement('slot'); return Object.prototype.hasOwnProperty.call(HTMLSlotElement.prototype, 'assignedNodes') && Object.prototype.hasOwnProperty.call(HTMLSlotElement.prototype, 'assignedElements') && Array.isArray(s.assignedNodes()) && Array.isArray(s.assignedElements()) ? 'yes' : 'no'; })()"),
+        "170: the slot pair homes on HTMLSlotElement.prototype");
+    Check(B170("(function(){ var d = document.createElement('div'); var n = 0; d.addEventListener('click', function () { n++; }); d.click(); return Object.prototype.hasOwnProperty.call(HTMLElement.prototype, 'click') && HTMLElement.prototype.click.length === 0 && n === 1 ? 'yes' : 'no'; })()"),
+        "170: click homes on HTMLElement.prototype and fires");
+    Check(B170("(function(){ var m = window.__s170; return Object.prototype.hasOwnProperty.call(HTMLInputElement.prototype, 'checkValidity') && Object.prototype.hasOwnProperty.call(HTMLFormElement.prototype, 'checkValidity') && Object.prototype.hasOwnProperty.call(HTMLFieldSetElement.prototype, 'checkValidity') && Object.prototype.hasOwnProperty.call(HTMLOutputElement.prototype, 'checkValidity') && !Object.prototype.hasOwnProperty.call(HTMLFormElement.prototype, 'setCustomValidity') && typeof m.div.checkValidity === 'undefined' && typeof document.createElement('fieldset').checkValidity() === 'boolean' ? 'yes' : 'no'; })()"),
+        "170: the validity trio homes on the accessor population plus form (form takes check/report only, Chrome's shape); a fieldset serves through the widened gate");
+    Check(B170("(function(){ var d = document.createElement('dialog'); var seq = [Object.prototype.hasOwnProperty.call(HTMLDialogElement.prototype, 'show'), Object.prototype.hasOwnProperty.call(HTMLDialogElement.prototype, 'showModal'), Object.prototype.hasOwnProperty.call(HTMLDialogElement.prototype, 'close')]; d.show(); seq.push(d.open); d.close(); seq.push(d.open); return seq.join('|') === 'true|true|true|true|false' ? 'yes' : 'no'; })()"),
+        "170: the dialog trio homes on HTMLDialogElement.prototype and serves");
+    Check(B170("(function(){ var m = window.__s170; return Object.prototype.hasOwnProperty.call(HTMLInputElement.prototype, 'setSelectionRange') && Object.prototype.hasOwnProperty.call(HTMLInputElement.prototype, 'select') && Object.prototype.hasOwnProperty.call(HTMLTextAreaElement.prototype, 'setSelectionRange') && HTMLInputElement.prototype.setSelectionRange.length === 2 && typeof m.div.setSelectionRange === 'undefined' ? 'yes' : 'no'; })()"),
+        "170: the selection pair homes on HTMLInputElement.prototype and HTMLTextAreaElement.prototype");
+    Check(B170("(function(){ var m = window.__s170; return Object.prototype.hasOwnProperty.call(Element.prototype, 'getAnimations') && Object.prototype.hasOwnProperty.call(Document.prototype, 'getAnimations') && Object.prototype.hasOwnProperty.call(ShadowRoot.prototype, 'getAnimations') && Array.isArray(m.div.getAnimations()) && Array.isArray(document.getAnimations()) && Array.isArray(m.shadow.getAnimations()) ? 'yes' : 'no'; })()"),
+        "170: getAnimations homes on Element.prototype, Document.prototype and ShadowRoot.prototype");
+    Check(B170("(function(){ var m = window.__s170; var a = m.div.getAttributeNode('data-x'); return a instanceof Attr && a.value === '1' && m.div.getAttributeNodeNS('', 'data-x') === a ? 'yes' : 'no'; })()"),
+        "170: the AttrNode family serves the canonical Attr wrappers from Element.prototype");
+    Check(B170("(function(){ var d = document.createElement('div'); d.setAttributeNS('urn:x', 'p:at', 'v'); var got = d.getAttributeNS('urn:x', 'at'); var has = d.hasAttributeNS('urn:x', 'at'); d.removeAttributeNS('urn:x', 'at'); return got === 'v' && has === true && d.getAttributeNS('urn:x', 'at') === null ? 'yes' : 'no'; })()"),
+        "170: the namespace attribute family round-trips from Element.prototype");
+    // The SVG chain.
+    Check(B170("(function(){ var m = window.__s170; return typeof SVGGraphicsElement === 'function' && Object.getPrototypeOf(SVGAElement.prototype) === SVGGraphicsElement.prototype && Object.getPrototypeOf(SVGGraphicsElement.prototype) === SVGElement.prototype && Object.prototype.hasOwnProperty.call(SVGGraphicsElement.prototype, 'getBBox') && m.svgRect instanceof SVGGraphicsElement && typeof m.svgRect.getBBox === 'function' && typeof m.svgG.getBBox === 'function' ? 'yes' : 'no'; })()"),
+        "170: SVGGraphicsElement stands between SVGElement and SVGAElement; getBBox homes there and resolves on graphics elements");
+    // Document placement and the emptied tables.
+    Check(B170("(function(){ return ['createElement','createElementNS','createTextNode','createDocumentFragment','createAttribute','createAttributeNS','createComment','getElementsByTagName','getElementsByClassName','getAnimations','adoptNode','hasFocus','getSelection'].every(function (n) { return Object.prototype.hasOwnProperty.call(Document.prototype, n); }) && document.createElement === Document.prototype.createElement && Document.prototype.createElement.length === 1 && Document.prototype.createElementNS.length === 2 && Document.prototype.createTextNode.length === 1 && Document.prototype.createComment.length === 1 ? 'yes' : 'no'; })()"),
+        "170: the Document family homes on Document.prototype (the DocumentFunctions table is empty -- instances resolve the registered functions themselves)");
+    Check(B170("(function(){ var m = window.__s170; return !m.div.hasOwnProperty('getElementsByTagName') && m.div.getElementsByTagName === Element.prototype.getElementsByTagName && !m.div.hasOwnProperty('click') && m.div.click === HTMLElement.prototype.click ? 'yes' : 'no'; })()"),
+        "170: the ElementFunctions table is empty at the descriptor level -- a plain element resolves the homed names through the prototypes, identically the registered functions, with no class-table copy");
+    Check(B170("(function(){ var orig = Document.prototype.createElement; var marker = function () { return 'patched'; }; try { Document.prototype.createElement = marker; return document.createElement === marker ? 'yes' : 'no'; } finally { Document.prototype.createElement = orig; } })()"),
+        "170: a patch of Document.prototype.createElement governs lookup");
+    // The insertBefore arithmetic the ChildNode moves share.
+    Check(B170("(function(){ function ids(h) { return Array.prototype.map.call(h.childNodes, function (n) { return n.id; }).join(','); } var h = document.createElement('div'); var A = document.createElement('a'); A.id = 'A'; var B = document.createElement('b'); B.id = 'B'; var C = document.createElement('c'); C.id = 'C'; h.appendChild(A); h.appendChild(B); h.appendChild(C); h.insertBefore(A, C); return ids(h) === 'B,A,C' ? 'yes' : 'no'; })()"),
+        "170: insertBefore of a same-parent node from before the reference lands immediately before it ([A,B,C] insertBefore(A, C) is [B,A,C], Chrome's order)");
+    // Per-tag identity beyond the census's div.
+    Check(B170("(function(){ function idof(el, ctor) { return Object.getPrototypeOf(el) === ctor.prototype; } var u = document.createElement('wibble170'); return idof(document.createElement('canvas'), HTMLCanvasElement) && idof(document.createElement('span'), HTMLSpanElement) && idof(document.createElement('p'), HTMLParagraphElement) && idof(document.createElement('a'), HTMLAnchorElement) && idof(document.createElement('template'), HTMLTemplateElement) && idof(document.createElement('td'), HTMLTableCellElement) && idof(document.createElement('h2'), HTMLHeadingElement) && idof(document.createElement('audio'), HTMLAudioElement) && Object.getPrototypeOf(document.createElement('audio')) !== HTMLMediaElement.prototype && idof(u, HTMLUnknownElement) && u instanceof HTMLUnknownElement && Object.prototype.toString.call(document.createElement('div')) === '[object HTMLDivElement]' ? 'yes' : 'no'; })()"),
+        "170: per-tag identity across the mapping (media elements take their own interfaces over HTMLMediaElement; an unmapped tag takes the adopted HTMLUnknownElement)");
+
+    Console.WriteLine("interface migration S5 checks passed");
+}
+else Console.WriteLine("170: skipped (no Lexbor/JSC)");
 
 
 
