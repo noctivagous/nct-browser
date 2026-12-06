@@ -8468,3 +8468,244 @@ and left in place; the dumps themselves were deleted after
 analysis. dotnet-dump was installed on the rig as a user tool
 for the analysis.
 
+
+## Interface migration S2 -- the 47 accessors move home; the landmark deficit and the pulled-forward CharacterData re-parenting (2026-12-06)
+
+### The move
+
+ElementValues() returns empty: all 47 table accessors left the
+shared class tables in this step. Node's four (nodeType,
+nodeName, nodeValue, ownerDocument) are registered on
+Node.prototype under the Node brand. Element's eleven plus
+assignedSlot are registered on Element.prototype under the
+Element brand; assignedSlot is also registered on
+Text.prototype under the Text brand. dataset and style are
+registered on HTMLElement.prototype under the Element brand
+(their declaring mixins cover every element kind); lang,
+hidden, offsetWidth and offsetHeight on HTMLElement.prototype
+under the HTMLElement brand. The per-element-interface tail is
+registered on its individual interfaces under per-interface
+brands, behind 28 new dedicated wrapper classes (the S1 Text
+precedent, generalized): created parented on the EventTarget
+class like their siblings, so private-data finalization stays
+at the chain root; spliced onto their interface prototypes in
+InstallMigratedMembers; WrapElement routes a node to its tag's
+class from the S0 classification (Element-kind, outside any
+SVG subtree, HTML namespace, routed tag name). The shared
+element class is re-spliced onto HTMLElement.prototype, so
+character-data chains no longer pass a serving copy of the
+HTMLElement-homed members: a comment's dataset is genuinely
+absent, not present-but-throwing.
+
+The S0 inventory's over-serving corrections landed in the same
+change, in the implementations: checked is HTMLInputElement
+only (was: all form controls); the selection trio is input +
+textarea only; the validity set is the six candidates (form
+excluded, fieldset and output included -- fieldset and output
+synthesize the all-clear ValidityState); the rel gate gains
+HTMLFormElement; labels serves the labelable set only (was:
+any target); value's population extends to data, li, option
+and output; input's max/min are string reflections; the media
+src accessor is homed on HTMLMediaElement.prototype. Checks
+section 167 (46 checks at the end of this step) pins the three
+faces per family -- absent where Chrome leaves them absent,
+present and serving on the declaring kinds, TypeError when
+borrowed onto wrong receivers -- plus the corrections and
+patch governance for Element.prototype.id and
+HTMLElement.prototype.dataset.
+
+Two branch differences were found by the gates and fixed in
+the branches (the H5 protocol: the branch was wrong; no
+exposure was restored). (1) Section 123: the TreeWalker shim's
+filter order -- the whatToShow test now runs before the page's
+filter is invoked, the spec's order. The pre-S2 order invoked
+the filter on every visited node; a filter reading an Element
+member (n.id) on a text node was answered harmlessly by the
+shared class table then, and throws Illegal invocation now
+that id is a branded Element.prototype accessor -- the branch
+difference, not a reason to restore the table. (2) Section
+129: createDocumentType's masquerade assigns its own
+properties before re-prototyping onto DocumentType.prototype,
+not after.
+
+Three-face measurement (dual-engine probe, the S2 faces page):
+134 of 152 probe points identical to Chrome. The 18 remaining
+differences were classified at measurement time as non-S2: the
+PutForwards setter form, text.clientWidth (the recorded S3
+face -- retired by the re-parenting below), pre-existing style
+serialization differences, S2b's SVG anchor href/rel, and
+baseline-proven implementation values.
+
+### The landmark deficit, told straight
+
+The kevlar landmark gate caught what the Checks gate could
+not. A/B replay on the captured pair (baseline build vs S2
+build, back to back, repeated): the S2 build settled at 1233
+elements / 15 app children against the baseline's 1315 / 12,
+deterministically in both builds, 0 diagnostics in either. The
+tree diff localized it: ytd-app stamped the masthead and bare
+anchors but lost the manager and page-manager subtrees (about
+82 elements) -- the app template's stamp aborted partway. The
+QS trace (NCT_QS_TRACE=1) showed exactly 4 brand rejections in
+the whole boot, all one shape: localName reads on
+template-content fragments rejected by the new strict Element
+brand, the accessors having just been homed on
+Element.prototype under it. NCT fragments are Element-kind
+facade nodes whose chains reach Element.prototype, so a name
+Chrome leaves absent on a fragment threw instead -- and the
+stamp walk, which reads localName on every node it visits,
+aborted on the throw.
+
+Decision (H5 protocol; the branch, not the exposure): the
+Element brand's population became Element-kind && !shadow-root
+-- broader than ElementStrict's population by exactly the
+fragment / template-content population (ElementStrict, matches'
+brand, is unchanged). The divergence is recorded here as an S3
+input, in the X-disagreement family: the brand population is
+wider than Chrome's interface membership, deliberately,
+because the facade's fragment kind is Element-shaped. A
+section 167 check pins template-content localName service as
+the boot-critical face.
+
+The lost first application: the arm decision was taken and
+reported during the S2 build, but it did not survive into the
+tree -- a stash-pop restore in the A/B treediff work overwrote
+the edit (the file's modification time predated the supposed
+application, and the brand arm in the tree still excluded
+fragments). The completion pass caught it because the brief
+sequenced the replay BEFORE the gates: the rebuilt tree
+reproduced 1233 / 15 exactly, the trace showed the same 4
+rejections, and inspection found the arm unedited. Stated
+plainly because it is the programme's evidence discipline
+working as designed -- and because the Checks gate could not
+have caught it either: no section 167 check then read localName
+on a template-content fragment. The pin exists now.
+
+### The Comment population, and the pulled-forward re-parenting
+
+With the arm applied for real, the template-content rejections
+were eliminated -- and the landmark did not recover (1233 /
+15, identical counts). The trace showed why: the stamp walk,
+proceeding past the fragments, now reached Comment nodes in
+the template content, whose localName reads rejected under the
+Element brand through the CharacterData ancestry inversion
+(the comment chain ran through CharacterData.prototype into
+Element.prototype, its recorded parent). In Chrome a comment's
+localName is simply absent; in NCT the getter was reached and
+threw. Same walk, same abort, two nodes later.
+
+Parent decision (the S1 Text precedent applied again): S3's
+CharacterData re-parenting was pulled forward into S2.
+CharacterData.prototype's [[Prototype]] is now Node.prototype:
+MakeInterface's parent argument for CharacterData changed from
+elementPrototype to nodePrototype. Comment keeps the
+character-data class (no dedicated Comment class in this step;
+that remains S3's if still needed). No new class, no new
+splice, no new finalizer was introduced -- the change is the
+interface prototype's parent pointer plus one registration
+group, so the lifetime invariants (chain-root finalization,
+the section 144 rooting) are untouched.
+
+One correction to the decision's own premise, found in the
+code and recorded here: the decision expected the
+NonDocumentTypeChildNode accessors to keep serving on
+text/comment because they were believed registered on
+CharacterData.prototype. They were not -- group (3) registered
+them on Element.prototype under the Node brand, and section
+165 pins their service on a text node, so a bare re-parenting
+would have broken a standing gate. The pair is therefore homed
+on CharacterData.prototype in the same change (group 8b: the
+same getters, under the CharacterData brand) -- the WebIDL
+shape, since NonDocumentTypeChildNode is included by
+CharacterData as well as by Element; one authoritative
+operation per including interface. The homing is part of the
+re-parenting, not a separate scope item: it is what makes the
+re-parenting deliver the decision's stated consequence.
+
+Verified consequences (measured, not assumed): text and
+comment localName read absent, no throw (section 167); the
+other Element accessors read absent on character data
+(text.clientWidth is the pinned face); data / length, the five
+CharacterData methods and the sibling pair serve on text and
+comment through the new chain (sections 165 and 167); the
+Polymer conditional traversal is unchanged on both sections'
+pages; and the guarded traversal idiom (c.hasAttributes && ...,
+c.getAttribute && ...) is unaffected by hasAttributes /
+getAttribute becoming absent on character data -- the census
+promotions below pin those absences.
+
+Fixture expectations updated in this change, named: (1)
+section 167's recorded interim face -- "text.clientWidth
+throws TypeError until S3 removes the CharacterData ancestry
+inversion" -- is retired: the check now pins text.clientWidth
+absent, marked as the promoted census expectation it became.
+(2) Section 165's chain-service check: its EXPECTATION is
+unchanged (data/length and the sibling accessors serve on a
+text node); its comment and message were updated -- the chain
+is Text -> CharacterData now, the pair homed on
+CharacterData.prototype, not Text -> CharacterData -> Element.
+No other fixture expectation changed.
+
+### Census
+
+Expectations census (iec-probe / Chrome for Testing, the 35
+fixed expectations; Chrome re-verified 35/35 in the same run):
+4 of 35 after S1; 6 of 35 after the accessor move (promotions:
+comment.dataset is absent; Node.prototype carries nodeValue as
+an own accessor); 12 of 35 after the re-parenting. The six
+newly passing are all direct consequences of the chain change:
+text.hasAttributes is absent, text.getAttribute is absent,
+comment.hasAttributes is absent, comment.getAttribute is
+absent, text.clientWidth is absent, CharacterData.prototype
+chains to Node.prototype. All six are promoted into section
+167 in this same change (the advisor's rule), alongside the
+four re-parenting face checks (template-content localName
+service; text/comment localName absence; comment CharacterData
+service intact; the sibling pair on text and comment) --
+section 167 stands at 46 checks. The H5 .call expectations
+(Element.prototype.getAttribute.call(text) throws TypeError)
+still fail, as recorded: group (4)'s Node brand is unchanged
+by this step, and its unification is S3's.
+
+### Patch census
+
+ShadyDOM patch census (instrumented replay on the captured
+instrumented pair): the census line is byte-identical to the
+S0 baseline after the whole S2 change -- the accessor move,
+the re-parenting and CharacterData.prototype's two new
+registered accessors included. The polyfill's CharacterData
+surface remains its unsaved ChildNode additions, and nothing
+it saves moved. Instrumented landmarks identical in shape to
+the S0/S1 records (defined / browse / player true, scripts 41,
+elements 1316, 0 diagnostics); pristine landmarks 1315 / 12 /
+0 diagnostics, the baseline's own numbers, with zero QS-trace
+rejections in the whole boot.
+
+### S2b worklist (recorded, complete)
+
+SVGAElement href/rel only. No SVG interface chain exists in
+the bindings to home them on; the name-based gates that served
+SVG anchors from the table went with the table, and section
+167 pins the absence. Expected to fold into S3's per-kind
+class work.
+
+### Gates
+
+Checks (build and run as separate steps, explicit yt1 paths,
+counted byte-exact from the raw output files): production
+defaults 2629 ok / 0 FAIL, three-opt-out regime
+(NCT_OWNER_PUMP=0, NCT_SNAPSHOT_PAINT=0, NCT_OWNER_INPUT=0)
+2627 ok / 0 FAIL, NCT_FRAG_INDEX=0 2629 ok / 0 FAIL -- the
+baselines at 44c5aff (2583 / 2581 / 2583) plus section 167's
+46 checks, all passing in every regime. ParityChecks exit 0.
+The known AbortSignal.timeout wall-clock flake did not fire
+in any regime of this step's gate runs. JSC in the Checks
+output is the certified EB2ABB0F...DB52. Added lines across
+the two code files carry zero non-ASCII bytes (addedNA=0).
+Changed files, all uncommitted in nct-yt1 for the parent to
+land: src/Nct.Browser.Core/JavaScript/DomBindings.cs (the
+move, the corrections, the arm change, the re-parenting, group
+8b), src/Nct.Browser.Checks/Program.cs (section 167; the
+section 165 wording above), proj-mgmt/capability-map.md (the
+rows this step changes) and this entry. No engine change; the
+submodule stays at 4492a5c.
