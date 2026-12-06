@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html><head><title>iec-expect</title></head><body>
+<div id="host"><span id="inner">hi</span><!-- page comment --></div>
+<template id="tpl"><div class="a" id="t1">x</div>text-in-template<!-- tc --><span id="t2"></span></template>
+<script>
+(function () {
+  var div = document.createElement('div'); div.setAttribute('data-x', '1');
+  var text = document.createTextNode('hello');
+  var comment = null;
+  (function walk(n) { for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.nodeType === 8) comment = c; walk(c); } })(document.body);
+  var frag = document.createDocumentFragment();
+  var shadow = null;
+  try { shadow = document.getElementById('host').attachShadow({ mode: 'open' }); } catch (e) {}
+  var attr = div.getAttributeNode('data-x');
+  function throwsTypeError(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+  var E = [
+    ['comment.hasAttributes is absent', function () { return typeof comment.hasAttributes === 'undefined'; }],
+    ['comment.getAttribute is absent', function () { return typeof comment.getAttribute === 'undefined'; }],
+    ['text.hasAttributes is absent', function () { return typeof text.hasAttributes === 'undefined'; }],
+    ['text.getAttribute is absent', function () { return typeof text.getAttribute === 'undefined'; }],
+    ['div.substringData is absent', function () { return typeof div.substringData === 'undefined'; }],
+    ['div.splitText is absent', function () { return typeof div.splitText === 'undefined'; }],
+    ['div.getBBox is absent', function () { return typeof div.getBBox === 'undefined'; }],
+    ['div.getContext is absent', function () { return typeof div.getContext === 'undefined'; }],
+    ['text.click is absent', function () { return typeof text.click === 'undefined'; }],
+    ['text.clientWidth is absent', function () { return typeof text.clientWidth === 'undefined'; }],
+    ['comment.dataset is absent', function () { return typeof comment.dataset === 'undefined'; }],
+    ['getPrototypeOf(text) === Text.prototype', function () { return Object.getPrototypeOf(text) === Text.prototype; }],
+    ['getPrototypeOf(comment) === Comment.prototype', function () { return Object.getPrototypeOf(comment) === Comment.prototype; }],
+    ['getPrototypeOf(div) === HTMLDivElement.prototype', function () { return Object.getPrototypeOf(div) === HTMLDivElement.prototype; }],
+    ['getPrototypeOf(fragment) === DocumentFragment.prototype', function () { return Object.getPrototypeOf(frag) === DocumentFragment.prototype; }],
+    ['getPrototypeOf(shadowRoot) === ShadowRoot.prototype', function () { return shadow !== null && Object.getPrototypeOf(shadow) === ShadowRoot.prototype; }],
+    ['CharacterData.prototype chains to Node.prototype', function () { return Object.getPrototypeOf(CharacterData.prototype) === Node.prototype; }],
+    ['Text.prototype chains to CharacterData.prototype', function () { return Object.getPrototypeOf(Text.prototype) === CharacterData.prototype; }],
+    ['Comment.prototype chains to CharacterData.prototype', function () { return Object.getPrototypeOf(Comment.prototype) === CharacterData.prototype; }],
+    ['window.Attr is a constructor', function () { return typeof window.Attr === 'function'; }],
+    ['attr instanceof Attr', function () { return attr instanceof Attr; }],
+    ['attr instanceof Node', function () { return attr instanceof Node; }],
+    ['getPrototypeOf(attr) === Attr.prototype', function () { return typeof window.Attr === 'function' && Object.getPrototypeOf(attr) === window.Attr.prototype; }],
+    ['fragment is not instanceof Element', function () { return !(frag instanceof Element); }],
+    ['fragment is not instanceof HTMLElement', function () { return !(frag instanceof HTMLElement); }],
+    ['shadowRoot instanceof DocumentFragment', function () { return shadow !== null && (shadow instanceof DocumentFragment); }],
+    ['shadowRoot is not instanceof Element', function () { return shadow !== null && !(shadow instanceof Element); }],
+    ['Element.prototype.getAttribute.call(text) throws TypeError', function () { return throwsTypeError(function () { Element.prototype.getAttribute.call(text, 'id'); }); }],
+    ['Element.prototype.hasAttributes.call(comment) throws TypeError', function () { return throwsTypeError(function () { Element.prototype.hasAttributes.call(comment); }); }],
+    ['CharacterData.prototype.substringData is a function', function () { return typeof CharacterData.prototype.substringData === 'function'; }],
+    ['Element.prototype.getAttributeNS is a function', function () { return typeof Element.prototype.getAttributeNS === 'function'; }],
+    ['Document.prototype.createElement is a function', function () { return typeof Document.prototype.createElement === 'function'; }],
+    ['a patch of Element.prototype.getAttributeNS governs lookup', function () {
+      var orig = Element.prototype.getAttributeNS; var marker = function () { return 'patched'; };
+      try { Element.prototype.getAttributeNS = marker; return div.getAttributeNS === marker; }
+      finally { Element.prototype.getAttributeNS = orig; }
+    }],
+    ['Node.prototype carries nodeValue as an own accessor', function () { return !!Object.getOwnPropertyDescriptor(Node.prototype, 'nodeValue'); }],
+    ['typeof document.createComment is function (adjacent absence)', function () { return typeof document.createComment === 'function'; }]
+  ];
+  var out = {};
+  var pass = 0;
+  E.forEach(function (pair) {
+    var ok = false, note = '';
+    try { ok = !!pair[1](); } catch (e) { note = 'threw:' + (e && e.name); }
+    out[pair[0]] = ok ? 'pass' : 'FAIL' + (note ? ' (' + note + ')' : '');
+    if (ok) pass++;
+  });
+  out.__total = E.length;
+  out.__pass = pass;
+  window.__iec = out;
+  document.title = 'DONE';
+})();
+</script>
+</body></html>

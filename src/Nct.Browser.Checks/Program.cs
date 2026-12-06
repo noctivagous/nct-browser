@@ -12662,6 +12662,120 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("162: skipped (no Lexbor/JSC)");
 
+// ---- 163. Interface-exposure coherence: the preserved fixtures.
+// The audit phase of the interface-exposure coherence cluster
+// (tasks-lists/youtube-capability-programme.md) measured the
+// binding layer against Chrome for Testing 158 with a dual-engine
+// probe: the surface's identity, prototype placement and receiver
+// brands diverge from Chrome's contract in 35 of 35 probed
+// expectations, while the behavioural idioms the programme has
+// depended on match Chrome exactly. The migration that closes
+// the divergence is a separate, advisor-reviewed step; these
+// checks pin the behaviour that is CORRECT today and must not
+// regress through it -- above all the Polymer conditional
+// traversal whose breakage under a strict Element brand is the
+// cluster's calibration regression (the A3.3 incident: presence
+// plus a rejecting brand threw inside ytd-app's template walk,
+// where Chrome's absence is silently guarded). The Chrome-correct
+// expectations NCT fails today live in the audit's probe files
+// (tools/interface-exposure-probe.html, the measurement page,
+// and tools/interface-exposure-expectations.html, the 35
+// Chrome-correct expectations NCT passes 0 of today), NOT here:
+// the gate stays green.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server163 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok163"));
+    server163.SetRoot("""
+        <html><head><title>163</title></head><body>
+        <div id="host163"><span id="inner163">hi</span><!-- c163 --></div>
+        <template id="tpl163"><div class="a" id="t163a">x</div>text-in-template<!-- tc163 --><span id="t163b"></span></template>
+        </body></html>
+        """);
+    var fetcher163 = new PageFetcher();
+    using var view163 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher163), fetcher163, networkGrant);
+    await view163.NavigateAsync(new Uri($"http://127.0.0.1:{server163.Port}/"));
+    await view163.RunScriptsAsync();
+    string S163(string s) => view163.Evaluate(s) as string ?? "";
+    bool B163(string s) => S163(s) == "yes";
+    // The Polymer conditional-traversal shape: a recursive walk
+    // over mixed node kinds (elements, text, comments) that reads
+    // attribute surface only through truthiness guards. Chrome's
+    // outcome: the walk completes and reports exactly the
+    // attribute-bearing elements. NCT's outcome measured identical
+    // (the registered Element members serve comment nodes under
+    // the Node brand and answer false/null; the historical
+    // breakage was a rejecting brand behind a present member).
+    Check(B163("(function(){ var found = []; (function walk(n){ for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.hasAttributes && c.hasAttributes()) found.push(c.nodeName); if (c.getAttribute && c.getAttribute('id')) found.push('id:' + c.getAttribute('id')); walk(c); } })(document.body); return found.join(',') === 'DIV,id:host163,SPAN,id:inner163,TEMPLATE,id:tpl163' ? 'yes' : 'no'; })()"),
+        "163: the Polymer conditional traversal over body (elements, text, comments) completes and reports exactly the attribute-bearing elements");
+    Check(B163("(function(){ var found = []; (function walk(n){ for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.hasAttributes && c.hasAttributes()) found.push(c.nodeName); if (c.getAttribute && c.getAttribute('id')) found.push('id:' + c.getAttribute('id')); walk(c); } })(document.getElementById('tpl163').content); return found.join(',') === 'DIV,id:t163a,SPAN,id:t163b' ? 'yes' : 'no'; })()"),
+        "163: the same traversal over template content (the kevlar stamping shape) completes with the same outcome");
+    // The kevlar renderer-data expando idiom: an arbitrary own
+    // property assigned to an element wrapper is an expando, read
+    // back by identity -- the behaviour the shared table's
+    // CharacterData data/length claim silently swallowed before
+    // the guide-400/home-feed fix.
+    Check(B163("(function(){ var el = document.createElement('div'); var sentinel = { marker: 163 }; el.data = sentinel; return el.data === sentinel ? 'yes' : 'no'; })()"),
+        "163: element.data = object creates an expando read back by identity (the kevlar renderer-data idiom)");
+    Check(B163("(function(){ var a = document.createElement('div'); var b = document.createElement('div'); a.rendererData = 7; return a.rendererData === 7 && b.rendererData === undefined ? 'yes' : 'no'; })()"),
+        "163: expandos are per-instance own properties (no leakage across wrappers or onto the prototype)");
+    // CharacterData service on the kinds that declare it: data /
+    // length and the data-manipulation methods serve text and
+    // comment nodes today (through the shared class table); the
+    // migration may move their home but must not lose the service.
+    Check(B163("(function(){ var t = document.createTextNode('hello'); var before = t.data === 'hello' && t.length === 5; t.data = 'bye'; return before && t.data === 'bye' && t.length === 3 ? 'yes' : 'no'; })()"),
+        "163: text data reads, writes and tracks length (CharacterData service on its own kind)");
+    Check(B163("(function(){ var t = document.createTextNode('hello'); var c = document.implementation.createHTMLDocument('x').createComment('page'); return t.substringData(1, 3) === 'ell' && c.substringData(1, 3) === 'age' ? 'yes' : 'no'; })()"),
+        "163: substringData serves text and comment nodes");
+    Check(B163("(function(){ var t = document.createTextNode('hello'); var rest = t.splitText(2); return t.data === 'he' && rest.data === 'llo' && rest instanceof Text ? 'yes' : 'no'; })()"),
+        "163: splitText splits a text node and returns the new Text node");
+    // The section-154 style method surface: the declaration
+    // store's catch-all lookup must never shadow the methods.
+    Check(B163("(function(){ var el = document.createElement('div'); return typeof el.style.setProperty === 'function' && typeof el.style.getPropertyValue === 'function' ? 'yes' : 'no'; })()"),
+        "163: el.style.setProperty / getPropertyValue resolve as functions (the section-154 method surface)");
+    Check(B163("(function(){ var el = document.createElement('div'); el.style.setProperty('color', 'red'); return el.style.getPropertyValue('color') === 'red' && el.style === el.style ? 'yes' : 'no'; })()"),
+        "163: the style round-trip works and the style wrapper identity is stable across reads");
+    // Brand rejections that already match Chrome: the one strict
+    // brand (ElementStrict, on matches) rejects non-element and
+    // forged receivers with a throw, as Chrome's brand check does.
+    Check(B163("(function(){ var c = document.implementation.createHTMLDocument('x').createComment('z'); try { Element.prototype.matches.call(c, 'div'); return 'no'; } catch (e) { return 'yes'; } })()"),
+        "163: Element.prototype.matches called on a comment node throws (the ElementStrict brand, as in Chrome)");
+    Check(B163("(function(){ try { Element.prototype.matches.call({}, 'div'); return 'no'; } catch (e) { return 'yes'; } })()"),
+        "163: Element.prototype.matches called on a plain object throws");
+    Check(B163("(function(){ var el = document.createElement('div'); return el.matches('div') === true && el.matches('span') === false ? 'yes' : 'no'; })()"),
+        "163: matches serves element receivers");
+    // Forged receivers (no bindings private data) are rejected by
+    // the registered-member brand adapters, as in Chrome.
+    Check(B163("(function(){ var el = document.createElement('div'); try { Node.prototype.appendChild.call(Object.create(Node.prototype), el); return 'no'; } catch (e) { return 'yes'; } })()"),
+        "163: Node.prototype.appendChild called on a forged Node.prototype object throws");
+    Check(B163("(function(){ try { Element.prototype.getAttribute.call(Object.create(Element.prototype), 'id'); return 'no'; } catch (e) { return 'yes'; } })()"),
+        "163: Element.prototype.getAttribute called on a forged Element.prototype object throws");
+    // The instanceof matrix's correct arms (hasInstance-mediated
+    // today): the migration to genuine chains must keep every one.
+    Check(B163("(function(){ var t = document.createTextNode('x'); return t instanceof Text && t instanceof CharacterData && t instanceof Node && !(t instanceof Element) ? 'yes' : 'no'; })()"),
+        "163: a text node is Text, CharacterData and Node, and not Element");
+    Check(B163("(function(){ var c = document.implementation.createHTMLDocument('x').createComment('z'); return c instanceof Comment && c instanceof CharacterData && !(c instanceof Text) ? 'yes' : 'no'; })()"),
+        "163: a comment node is Comment and CharacterData, and not Text");
+    Check(B163("(function(){ var el = document.createElement('div'); return el instanceof Element && el instanceof HTMLElement && el instanceof HTMLDivElement && !(el instanceof CharacterData) ? 'yes' : 'no'; })()"),
+        "163: a div is Element, HTMLElement and HTMLDivElement, and not CharacterData");
+    Check(B163("(function(){ var f = document.createDocumentFragment(); var host = document.getElementById('host163'); var sr = host.shadowRoot || host.attachShadow({ mode: 'open' }); return f instanceof DocumentFragment && f instanceof Node && sr instanceof ShadowRoot ? 'yes' : 'no'; })()"),
+        "163: a fragment is DocumentFragment and Node; a shadow root is ShadowRoot");
+    // The registered members' prototype homes (the A3.3
+    // foundation the migration generalizes): the members live as
+    // own properties of their interface prototypes, and a page
+    // patch of a migrated member governs lookup.
+    Check(B163("(function(){ return Object.prototype.hasOwnProperty.call(Element.prototype, 'hasAttributes') && Object.prototype.hasOwnProperty.call(Node.prototype, 'appendChild') && Object.prototype.hasOwnProperty.call(Document.prototype, 'querySelector') && !!Object.getOwnPropertyDescriptor(CharacterData.prototype, 'data') ? 'yes' : 'no'; })()"),
+        "163: migrated members are own properties of their interface prototypes (Node, Element, Document, CharacterData)");
+    Check(B163("(function(){ var orig = Node.prototype.appendChild; var marker = function (n) { return n; }; Node.prototype.appendChild = marker; var el = document.createElement('div'); var governed = el.appendChild === marker; Node.prototype.appendChild = orig; return governed ? 'yes' : 'no'; })()"),
+        "163: a page patch of a migrated prototype member (Node.prototype.appendChild) governs instance lookup");
+    // Element attribute service on elements (the right-kind
+    // behaviour behind the same registrations).
+    Check(B163("(function(){ var el = document.createElement('div'); el.setAttribute('data-k', 'v'); return el.getAttribute('data-k') === 'v' && el.hasAttribute('data-k') && el.hasAttributes() ? 'yes' : 'no'; })()"),
+        "163: the attribute service round-trips on an element receiver");
+
+    Console.WriteLine("interface-exposure coherence preserved-fixture checks passed");
+}
+else Console.WriteLine("163: skipped (no Lexbor/JSC)");
+
 
 
 

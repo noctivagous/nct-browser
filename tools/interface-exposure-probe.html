@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html><head><title>iec-probe</title></head><body>
+<div id="host"><span id="inner">hi</span><!-- page comment --></div>
+<template id="tpl"><div class="a" id="t1">x</div>text-in-template<!-- tc --><span id="t2"></span></template>
+<script>
+window.__iecErr = '';
+window.addEventListener('error', function (e) { window.__iecErr += ' | ' + e.message; });
+(function () {
+  var R = {};
+  window.__iec = R;
+  function nm(o) {
+    if (o === null) return 'null';
+    if (o === undefined) return 'undefined';
+    try { var c = o.constructor; if (c && c.name) return String(c.name); } catch (e) {}
+    return Object.prototype.toString.call(o).slice(8, -1);
+  }
+  function attempt(fn) {
+    try { var v = fn(); return 'ok:' + (v === undefined ? 'undefined' : JSON.stringify(v)); }
+    catch (e) { return 'threw:' + (e && e.name ? e.name : 'Error'); }
+  }
+  function chain(o) {
+    var out = [], p = o, i = 0;
+    while (p !== null && i < 7) { out.push(nm(p)); p = Object.getPrototypeOf(p); i++; }
+    return out.join('>');
+  }
+  var IFACES = ['EventTarget','Node','Element','HTMLElement','CharacterData','Text','Comment','Document','DocumentFragment','DocumentType','Attr','ShadowRoot','HTMLDivElement','HTMLTemplateElement','HTMLUnknownElement','NodeList','DOMTokenList','HTMLCollection','NamedNodeMap'];
+  R.parents = {};
+  IFACES.forEach(function (n) {
+    R.parents[n] = (typeof window[n] === 'function' && window[n].prototype) ? nm(Object.getPrototypeOf(window[n].prototype)) : 'absent';
+  });
+  R.ownMembers = {};
+  ['Node','Element','HTMLElement','CharacterData','Text','Comment','Document','DocumentFragment','Attr','ShadowRoot','EventTarget'].forEach(function (n) {
+    R.ownMembers[n] = (typeof window[n] === 'function' && window[n].prototype) ? Object.getOwnPropertyNames(window[n].prototype).sort() : 'absent';
+  });
+  // ---- node fixtures ----
+  var div = document.createElement('div'); div.setAttribute('id', 'pd'); div.setAttribute('data-x', '1');
+  var text = document.createTextNode('hello');
+  var pageComment = null;
+  (function walk(n) { for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.nodeType === 8) pageComment = c; walk(c); } })(document.body);
+  var comment = pageComment;
+  R.createCommentTypeof = typeof document.createComment;
+  var frag = document.createDocumentFragment(); frag.appendChild(document.createElement('i'));
+  var tpl = document.getElementById('tpl');
+  var tplContent = tpl.content;
+  var hostEl = document.getElementById('host');
+  var shadow = null;
+  try { shadow = hostEl.attachShadow({ mode: 'open' }); } catch (e) { R.shadowError = String(e && e.name); }
+  var attr = div.getAttributeNode('data-x');
+  var detached = null, dText = null, dComment = null;
+  try { detached = document.implementation.createHTMLDocument('t'); dText = detached.createTextNode('dt'); } catch (e) { R.detachedError = String(e && e.name); }
+  try { dComment = detached.createComment('dc'); } catch (e) { R.detachedCommentError = String(e && e.name); }
+  var MEMBERS = ['tagName','namespaceURI','prefix','localName','contentDocument','contentWindow','id','src','href','rel','nodeType','nodeName','nodeValue','dataset','control','labels','classList','lang','value','checked','selectionDirection','selectionStart','selectionEnd','validity','validationMessage','selectedIndex','max','min','low','high','optimum','position','open','hidden','returnValue','offsetWidth','offsetHeight','clientWidth','clientHeight','clientLeft','clientTop','shadowRoot','content','name','assignedSlot','ownerDocument','style','getContext','assignedNodes','assignedElements','toDataURL','getAttributeNS','setAttributeNS','hasAttributeNS','removeAttributeNS','getAttributeNode','getAttributeNodeNS','setAttributeNode','setAttributeNodeNS','getBBox','remove','getElementsByTagName','getElementsByClassName','getBoundingClientRect','attachShadow','getClientRects','getAnimations','substringData','appendData','insertData','deleteData','replaceData','splitText','insertAdjacentHTML','click','checkValidity','reportValidity','setCustomValidity','requestSubmit','show','showModal','close','setSelectionRange','submit','select','data','length','parentNode','parentElement','firstChild','lastChild','previousSibling','nextSibling','childNodes','textContent','isConnected','appendChild','insertBefore','removeChild','replaceChild','cloneNode','contains','children','firstElementChild','lastElementChild','childElementCount','previousElementSibling','nextElementSibling','attributes','innerHTML','className','getAttribute','setAttribute','hasAttribute','hasAttributes','removeAttribute','toggleAttribute','querySelector','querySelectorAll','append','prepend','replaceChildren','focus','blur','matches','before','after','replaceWith','wholeText','getRootNode','hasChildNodes','normalize','isEqualNode','compareDocumentPosition','addEventListener','host','mode','wholeText'];
+  var INST = ['Node','Element','HTMLElement','CharacterData','Text','Comment','DocumentFragment','DocumentType','Attr','ShadowRoot','EventTarget','HTMLDivElement','HTMLTemplateElement','HTMLUnknownElement'];
+  function describe(label, obj) {
+    var d = { chain: chain(obj), inst: {}, present: {} };
+    INST.forEach(function (n) { try { d.inst[n] = (obj instanceof window[n]); } catch (e) { d.inst[n] = 'err'; } });
+    MEMBERS.forEach(function (m) { var t; try { t = typeof obj[m]; } catch (e) { t = 'threw'; } if (t !== 'undefined') d.present[m] = t; });
+    R[label] = d;
+  }
+  describe('div', div);
+  describe('text', text);
+  if (comment) describe('comment', comment);
+  describe('fragment', frag);
+  describe('templateContent', tplContent);
+  if (shadow) describe('shadowRoot', shadow);
+  if (attr) describe('attr', attr);
+  if (detached) describe('detachedDoc', detached);
+  if (dText) describe('detachedText', dText);
+  // ---- identity equalities ----
+  R.protoEq = {
+    textIsTextProto: Object.getPrototypeOf(text) === Text.prototype,
+    textIsCharacterDataProto: Object.getPrototypeOf(text) === CharacterData.prototype,
+    commentIsCommentProto: comment ? Object.getPrototypeOf(comment) === Comment.prototype : 'no-comment',
+    divIsHTMLDivProto: Object.getPrototypeOf(div) === HTMLDivElement.prototype,
+    divIsElementProto: Object.getPrototypeOf(div) === Element.prototype,
+    fragIsFragmentProto: Object.getPrototypeOf(frag) === DocumentFragment.prototype,
+    shadowIsShadowProto: shadow ? Object.getPrototypeOf(shadow) === ShadowRoot.prototype : 'no-shadow',
+    attrIsAttrProto: attr ? (typeof window.Attr === 'function' && Object.getPrototypeOf(attr) === window.Attr.prototype) : 'no-attr',
+    charDataParentIsNode: Object.getPrototypeOf(CharacterData.prototype) === Node.prototype,
+    charDataParentIsElement: Object.getPrototypeOf(CharacterData.prototype) === Element.prototype,
+    textParentIsCharData: Object.getPrototypeOf(Text.prototype) === CharacterData.prototype,
+    commentParentIsCharData: Object.getPrototypeOf(Comment.prototype) === CharacterData.prototype
+  };
+  // ---- call behaviour ----
+  R.calls = {
+    commentHasAttributesDirect: comment ? attempt(function () { return comment.hasAttributes(); }) : 'no-comment',
+    commentGetAttributeDirect: comment ? attempt(function () { return comment.getAttribute('id'); }) : 'no-comment',
+    elProtoGetAttributeOnText: attempt(function () { return Element.prototype.getAttribute.call(text, 'id'); }),
+    elProtoHasAttributesOnComment: comment ? attempt(function () { return Element.prototype.hasAttributes.call(comment); }) : 'no-comment',
+    elProtoMatchesOnComment: comment ? attempt(function () { return Element.prototype.matches.call(comment, 'div'); }) : 'no-comment',
+    elProtoMatchesOnForged: attempt(function () { return Element.prototype.matches.call({}, 'div'); }),
+    divSubstringData: attempt(function () { return div.substringData(0, 1); }),
+    divSplitText: attempt(function () { return typeof div.splitText === 'function' ? String(div.splitText(0)) : 'absent'; }),
+    divGetContext: attempt(function () { var r = div.getContext('2d'); return r === null ? 'null' : typeof r; }),
+    divGetBBox: attempt(function () { return typeof div.getBBox === 'function' ? JSON.stringify(div.getBBox()) : 'absent'; }),
+    textClick: attempt(function () { return typeof text.click === 'function' ? (text.click(), 'called') : 'absent'; }),
+    textSubstringData: attempt(function () { return text.substringData(1, 3); }),
+    commentSubstringData: comment ? attempt(function () { return comment.substringData(1, 3); }) : 'no-comment',
+    forgedAppendChild: attempt(function () { var f = Object.create(Node.prototype); Node.prototype.appendChild.call(f, div); return 'appended'; }),
+    forgedGetAttribute: attempt(function () { var f = Object.create(Element.prototype); return Element.prototype.getAttribute.call(f, 'id'); }),
+    nodeProtoAppendChildOnText: attempt(function () { var t2 = document.createTextNode('z'); text.appendChild(t2); return 'appended'; })
+  };
+  // ---- idioms ----
+  var sentinel = { marker: 4242 };
+  div.data = sentinel;
+  R.idioms = {
+    expandoData: div.data === sentinel,
+    dataInDivBeforeSet: 'n/a (set already done)',
+    textData: attempt(function () { return text.data; }),
+    textLength: text.length,
+    textDataSet: attempt(function () { text.data = 'bye'; return text.data + '/' + text.length; }),
+    commentData: comment ? attempt(function () { return comment.data; }) : 'no-comment',
+    styleSetPropertyTypeof: typeof div.style.setProperty,
+    styleRoundTrip: attempt(function () { div.style.setProperty('color', 'red'); return div.style.getPropertyValue('color'); }),
+    resinGuard: (function () { var v = undefined; if (!v && v !== document.all) return 'sanitized'; return 'passed'; })(),
+    documentAllTypeof: typeof document.all,
+    hiddenOnDiv: attempt(function () { div.hidden = true; return div.hasAttribute('hidden'); }),
+    hiddenOnText: attempt(function () { text.hidden = true; return text.hasAttribute ? text.hasAttribute('hidden') : 'no-hasAttribute'; }),
+    polymerWalk: attempt(function () {
+      var found = [];
+      (function walk(n) {
+        for (var i = 0; i < n.childNodes.length; i++) {
+          var c = n.childNodes[i];
+          if (c.hasAttributes && c.hasAttributes()) found.push(c.nodeName);
+          if (c.getAttribute && c.getAttribute('id')) found.push('id:' + c.getAttribute('id'));
+          walk(c);
+        }
+      })(tplContent);
+      return found.join(',');
+    })
+  };
+  window.__iec = R;
+  document.title = 'DONE';
+})();
+</script>
+</body></html>
