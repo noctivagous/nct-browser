@@ -12397,6 +12397,185 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("158: skipped (no Lexbor/JSC)");
 
+// ---- 159. document.all (construction-state residuals tranche).
+// document.all read undefined -- the HTMLAllCollection did not
+// exist. The absence is load-bearing through the undetectable
+// idiom `value === document.all`: with document.all itself
+// undefined, `undefined === document.all` is true, and kevlar's
+// resin DOM-value sanitizer -- whose guard is `if (!value &&
+// value !== document.all) return value` -- took its sanitize
+// branch for genuinely-undefined binding values and substituted
+// its innocuous string ("zClosurez", a raw string in NCT because
+// Trusted Types is absent) into them. Polymer's
+// _setUnmanagedPropertyToNode assigned that string to the
+// mini-guide entry icons' boolean hidden property
+// (hidden <- data.thumbnail, undefined for icon entries):
+// truthy -> attribute -> display:none, the -30 mini-guide
+// geometry residual. Chrome passes the value through untouched
+// because its document.all is an object. The checks pin the
+// collection surface and the guard semantics; the spec's
+// [[IsHTMLDDA]] falsiness of the real object (typeof
+// "undefined", loosely null) is NOT pinned -- it needs a native
+// undetectable factory and is recorded as the residual.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server159 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok159"));
+    server159.SetRoot("""
+        <html><head><title>159</title></head><body>
+        <div id="a159"><span id="b159" name="named159">x</span></div>
+        <form name="form159"><input id="c159" name="field159"></form>
+        </body></html>
+        """);
+    var fetcher159 = new PageFetcher();
+    using var view159 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher159), fetcher159, networkGrant);
+    await view159.NavigateAsync(new Uri($"http://127.0.0.1:{server159.Port}/"));
+    await view159.RunScriptsAsync();
+    string S159(string s) => view159.Evaluate(s) as string ?? "";
+    bool B159(string s) => S159(s) == "yes";
+    Check(B159("typeof document.all === 'object' && document.all !== null ? 'yes' : 'no'"),
+        "159: document.all exists and is an object (pre-fix: undefined)");
+    Check(B159("document.all === document.all ? 'yes' : 'no'"),
+        "159: the collection object is stable across reads");
+    Check(B159("document.all instanceof HTMLAllCollection && document.all instanceof HTMLCollection ? 'yes' : 'no'"),
+        "159: document.all is an HTMLAllCollection (and, by inheritance, an HTMLCollection)");
+    Check(B159("Object.prototype.toString.call(document.all) === '[object HTMLAllCollection]' ? 'yes' : 'no'"),
+        "159: the collection's @@toStringTag is HTMLAllCollection");
+    Check(B159("document.all.length === 8 && document.all[0] === document.documentElement && document.all[3] === document.body ? 'yes' : 'no'"),
+        "159: the collection holds every element in tree order (html, head, title, body, div, span, form, input)");
+    Check(B159("document.all.item(0) === document.documentElement && document.all.item(99) === null && document.all.namedItem('b159') === document.getElementById('b159') && document.all.namedItem('field159') === document.getElementById('c159') && document.all.namedItem('nope') === null ? 'yes' : 'no'"),
+        "159: item() and namedItem() (by id and by name) resolve; misses read null");
+    Check(B159("document.all.b159 === document.getElementById('b159') && document.all.form159 === document.querySelector('form') && document.all.named159 === document.getElementById('b159') ? 'yes' : 'no'"),
+        "159: the named getter resolves members by id and by name as properties of the collection");
+    Check(B159("(function(){ var d = document.createElement('div'); d.id = 'late159'; document.body.appendChild(d); var grew = document.all.length === 9 && document.all.namedItem('late159') === d && document.all[8] === d; document.body.removeChild(d); var shrank = document.all.length === 8 && document.all.namedItem('late159') === null; return (grew && shrank) ? 'yes' : 'no'; })()"),
+        "159: insertion and removal are live");
+    Check(B159("Array.from(document.all).length === 8 && Array.from(document.all)[0] === document.documentElement ? 'yes' : 'no'"),
+        "159: the collection is iterable in tree order");
+    Check(B159("(function(){ function guard(d) { return (!d && d !== document.all) ? d : 'SANITIZED'; } return (guard(undefined) === undefined && guard(null) === null && guard('') === '' && guard(0) === 0 && guard('x') === 'SANITIZED') ? 'yes' : 'no'; })()"),
+        "159: the resin guard idiom passes falsy values through untouched (pre-fix, undefined took the sanitize branch because undefined === document.all)");
+    Check(B159("(function(){ var el = document.getElementById('b159'); var v = undefined; if (!v && v !== document.all) { el.hidden = v; } return (el.hidden === false && !el.hasAttribute('hidden')) ? 'yes' : 'no'; })()"),
+        "159: an undefined value flowing through the guard never lands on a boolean reflected property (the mini-guide icon flow)");
+    Check(B159("(function(){ var d = document.implementation.createHTMLDocument('t'); var base = d.all.length === 4 && d.all[0] === d.documentElement; var el = d.createElement('div'); el.id = 'dd159'; d.body.appendChild(el); var live = d.all.length === 5 && d.all.namedItem('dd159') === el; return (base && live) ? 'yes' : 'no'; })()"),
+        "159: a detached document has its own live all collection, html element included (html, head, title, body)");
+
+    Console.WriteLine("document.all checks passed");
+}
+else Console.WriteLine("159: skipped (no Lexbor/JSC)");
+
+// 160: CSS-wide keywords (inherit / initial / unset) resolve at
+// computed-value time in the cascade, for every property. The
+// kevlar symptom: the stamped icon svg's component CSS sets
+// display:inherit; unresolved, the keyword reached box
+// generation, whose display table has no keyword entry, and the
+// svg silently lost its box while its wrapper span and div boxed
+// normally (live: 14 stamped svgs in the DOM, zero in layout).
+// Chrome resolves the keyword to the parent's computed display.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server160 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok160"));
+    server160.SetRoot("""
+        <html><head><title>160</title><style>
+        #p160 { display: block; width: 120px; color: rgb(1, 2, 3); margin-top: 7px; }
+        #k160 { display: inherit; width: 24px; height: 24px; }
+        #s160 { width: 100%; height: 100%; }
+        #w160 { width: inherit; }
+        #u160a { color: unset; }
+        #u160b { display: unset; }
+        #i160 { display: initial; }
+        #f160 { display: var(--missing160, inherit); }
+        #m160 { margin: inherit; }
+        #flex160 { display: inline-flex; }
+        #fk160 { display: inherit; }
+        </style></head><body>
+        <div id="p160">
+          <div id="k160"><svg id="s160" viewBox="0 0 24 24" width="24" height="24"><path d="M0 0h4v4H0z"/></svg></div>
+          <div id="w160"></div>
+          <div id="u160a"></div>
+          <svg id="u160b" viewBox="0 0 24 24" width="24" height="24"></svg>
+          <span id="i160"></span>
+          <div id="f160"></div>
+          <div id="m160"></div>
+          <div id="flex160"><span id="fk160"></span></div>
+        </div>
+        </body></html>
+        """);
+    var fetcher160 = new PageFetcher();
+    using var view160 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher160), fetcher160, networkGrant);
+    await view160.NavigateAsync(new Uri($"http://127.0.0.1:{server160.Port}/"));
+    await view160.RunScriptsAsync();
+    string S160(string script) { try { return view160.Evaluate(script)?.ToString() ?? ""; } catch { return ""; } }
+    bool B160(string s) => S160(s) == "yes";
+    Check(B160("getComputedStyle(document.getElementById('k160')).display === 'block' ? 'yes' : 'no'"),
+        "160: display:inherit computes to the parent's display (pre-fix: the literal keyword 'inherit')");
+    Check(B160("(function(){ var s = document.getElementById('s160'); return (s.clientWidth === 24 && s.clientHeight === 24) ? 'yes' : 'no'; })()"),
+        "160: the svg under a display:inherit parent has a layout box (the kevlar stamped-icon shape)");
+    Check(B160("getComputedStyle(document.getElementById('w160')).width === '120px' ? 'yes' : 'no'"),
+        "160: width:inherit takes the parent's computed width on a non-inherited property");
+    Check(B160("getComputedStyle(document.getElementById('u160a')).color.replace(/\\s/g, '') === 'rgb(1,2,3)' ? 'yes' : 'no'"),
+        "160: color:unset inherits (color is an inherited property)");
+    Check(B160("(function(){ var cs = getComputedStyle(document.getElementById('u160b')); return (cs.display !== 'unset' && cs.display !== 'inherit' && document.getElementById('u160b').clientWidth === 24) ? 'yes' : 'no'; })()"),
+        "160: display:unset resolves off the keyword to the initial value; the replaced element boxes at its attribute size (the style API returns '' for an undeclared display -- its standing initial-value coverage, not the keyword)");
+    Check(B160("getComputedStyle(document.getElementById('i160')).display !== 'initial' ? 'yes' : 'no'"),
+        "160: display:initial resolves off the keyword to the initial value");
+    Check(B160("getComputedStyle(document.getElementById('f160')).display === 'block' ? 'yes' : 'no'"),
+        "160: a keyword arriving through var() fallback substitution resolves the same way");
+    Check(B160("getComputedStyle(document.getElementById('m160')).marginTop === '7px' ? 'yes' : 'no'"),
+        "160: the margin:inherit shorthand applies the keyword to its longhands");
+    Check(B160("getComputedStyle(document.getElementById('fk160')).display === 'inline-flex' ? 'yes' : 'no'"),
+        "160: display:inherit under an inline-flex parent resolves to inline-flex");
+
+    Console.WriteLine("CSS-wide keyword checks passed");
+}
+else Console.WriteLine("160: skipped (no Lexbor/JSC)");
+
+// 161: margin collapsing through an anonymous wrapper. Box
+// generation wraps inline-level children in anonymous block
+// boxes; a position:fixed, display:inline-block child therefore
+// sits inside such a wrapper. The margin chain that walks a
+// collapses-through parent's children used to terminate at the
+// wrapper (its only content is out-of-flow), so the next in-flow
+// sibling's margin-top applied nowhere. Kevlar's shape exactly:
+// #content's children are the fixed mini-guide (inline-block, in
+// its wrapper) and then ytd-page-manager with margin-top:56px --
+// NCT placed the whole app stack at y=0 where Chrome places it
+// at 56 (the page-manager dy -56 residual). The chain now looks
+// through anonymous wrappers that hold nothing in flow; a
+// wrapper with in-flow inline content still ends the chain.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server161 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok161"));
+    server161.SetRoot("""
+        <html><head><title>161</title><style>
+        body { margin: 0; }
+        #fx161 { position: fixed; display: inline-block; left: 0; top: 56px; width: 72px; height: 400px; }
+        #pm161 { display: flex; margin-top: 56px; height: 100px; }
+        #ctl161 { display: flex; margin-top: 56px; height: 100px; }
+        #ib161 { display: inline-block; width: 72px; height: 40px; }
+        #pm161c { display: flex; margin-top: 56px; height: 100px; }
+        </style></head><body>
+        <div id="app161"><div id="content161"><div id="fx161"></div><div id="pm161"></div></div></div>
+        <div id="app161b"><div id="content161b"><div id="ctl161"></div></div></div>
+        <div id="app161c"><div id="content161c"><span id="ib161"></span><div id="pm161c"></div></div></div>
+        </body></html>
+        """);
+    var fetcher161 = new PageFetcher();
+    using var view161 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher161), fetcher161, networkGrant);
+    await view161.NavigateAsync(new Uri($"http://127.0.0.1:{server161.Port}/"));
+    await view161.RunScriptsAsync();
+    string S161(string s) => view161.Evaluate(s) as string ?? "";
+    bool B161(string s) => S161(s) == "yes";
+    Check(B161("(function(){ var pm = document.getElementById('pm161'); var c = document.getElementById('content161'); return (pm.getBoundingClientRect().y === 56 && c.getBoundingClientRect().y === 56) ? 'yes' : 'no'; })()"),
+        "161: the margin chain passes the anonymous wrapper holding only the fixed inline-block (pre-fix: both at y=0)");
+    Check(B161("document.getElementById('fx161').getBoundingClientRect().y === 56 ? 'yes' : 'no'"),
+        "161: the fixed element itself still sits at its top offset");
+    Check(B161("document.getElementById('ctl161').getBoundingClientRect().y === 212 ? 'yes' : 'no'"),
+        "161: the plain control chain (no wrapper in the way) collapses as before");
+    Check(B161("(function(){ var pm = document.getElementById('pm161c'); var c = document.getElementById('content161c'); return (pm.getBoundingClientRect().y - c.getBoundingClientRect().y === 100) ? 'yes' : 'no'; })()"),
+        "161: in-flow inline content still ends the chain (the margin applies inside the parent, below the 44px line box: 44 + 56 = 100 below the parent's top)");
+
+    Console.WriteLine("margin-chain anonymous wrapper checks passed");
+}
+else Console.WriteLine("161: skipped (no Lexbor/JSC)");
+
 
 
 

@@ -49,6 +49,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> classLists = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> liveCollections = new(StringComparer.Ordinal);
     private IntPtr liveCollectionClass;
+    private IntPtr allCollectionClass;
     private IntPtr namedNodeMapClass;
     private readonly Dictionary<string, IntPtr> namedNodeMaps = new(StringComparer.Ordinal);
     private IntPtr nodeListClass;
@@ -811,6 +812,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getDocumentVisibilityState = GetDocumentVisibilityState;
     private static readonly CallAsFunctionCallback callDocumentHasFocus = CallDocumentHasFocus;
     private static readonly GetPropertyCallback getDetachedScripts = GetDetachedScripts;
+    private static readonly GetPropertyCallback getDocumentAll = GetDocumentAll;
+    private static readonly GetPropertyCallback getDetachedAll = GetDetachedAll;
     private static readonly GetPropertyCallback getDetachedReadyState = GetDetachedReadyState;
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
     private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
@@ -1298,6 +1301,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr domTokenListPrototype;
     private IntPtr nodeListPrototype;
     private IntPtr htmlCollectionPrototype;
+    private IntPtr htmlAllCollectionPrototype;
 
     // Class prototype objects that received a prototype splice
     // (SpliceClassPrototype; the EventTarget splice in
@@ -1438,7 +1442,8 @@ internal sealed class DomBindings : IDisposable
             ("removeAllRanges", callSelectionRemoveAllRanges, 0),
         ]);
         classListClass = CreateClassListClass();
-        liveCollectionClass = CreateLiveCollectionClass();
+        liveCollectionClass = CreateLiveCollectionClass("HTMLCollection");
+        allCollectionClass = CreateLiveCollectionClass("HTMLAllCollection");
         namedNodeMapClass = CreateNamedNodeMapClass();
         nodeListClass = CreateNodeListClass();
         datasetClass = CreateDatasetClass();
@@ -7553,6 +7558,7 @@ internal sealed class DomBindings : IDisposable
         ("title", getDetachedTitle, setDetachedTitle, 0),
         ("implementation", getDetachedImplementation, null, 2),
         ("scripts", getDetachedScripts, null, 2),
+        ("all", getDetachedAll, null, 2),
         ("readyState", getDetachedReadyState, null, 2)
     ];
 
@@ -7949,6 +7955,7 @@ internal sealed class DomBindings : IDisposable
         // A3.3: activeElement left this table -- registered on
         // Document.prototype (InstallMigratedMembers).
         ("scripts", getDocumentScripts, null, 2),
+        ("all", getDocumentAll, null, 2),
         ("readyState", getDocumentReadyState, null, 2),
         ("visibilityState", getDocumentVisibilityState, null, 2),
         ("cookie", getDocumentCookie, setDocumentCookie, 0),
@@ -8016,6 +8023,59 @@ internal sealed class DomBindings : IDisposable
         var state = DetachedStateOf(obj);
         if (state is null) return JSValueMakeNull(ctx);
         return state.Bindings.MakeLiveCollection(state.Html, "tag", "script");
+    }
+
+    // ---- document.all (HTMLAllCollection) -------------------------
+    //
+    // document.all did not exist at all: it read undefined, where
+    // the platform object is an HTMLAllCollection of every element
+    // in the document. The absence is not cosmetic -- the classic
+    // undetectable idiom `value === document.all` compares against
+    // the one falsy object, so with document.all === undefined the
+    // comparison `undefined === document.all` is TRUE, and code
+    // that uses it to mean "no value yet" (kevlar's resin DOM-value
+    // sanitizer: `if (!value && value !== document.all) return
+    // value`) takes the sanitize branch for genuinely-undefined
+    // values and substitutes its innocuous string into them. On the
+    // kevlar page that put the string "zClosurez" into the boolean
+    // hidden property of the mini-guide entries' icons (truthy ->
+    // attribute -> display:none; the -30 geometry residual). With
+    // document.all an object, undefined no longer equals it and the
+    // value passes through untouched, as in Chrome.
+    //
+    // The collection itself is the LiveCollection machinery scoped
+    // at the document node with kind "all" (every descendant
+    // element), on its own HTMLAllCollection class so its
+    // @@toStringTag and instanceof resolve to the right interface;
+    // the named getter resolves members by id / name.
+    //
+    // NOT the spec's [[IsHTMLDDA]] object: a real document.all is
+    // falsy, loosely equals null/undefined and reports typeof
+    // "undefined" -- an undetectable object, which the JSC C API
+    // cannot mint (it needs a MasqueradesAsUndefined structure,
+    // i.e. a native-side factory beside NCTJSCCreateRealmContext).
+    // This collection is an ordinary truthy object; the recorded
+    // residual is that `if (document.all)` IE-sniffing would take
+    // the object branch. Kevlar's bundle contains no truthiness
+    // use (three uses, all the === idiom above); the native
+    // follow-up is recorded in the capability ledger.
+
+    private static IntPtr GetDocumentAll(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        return target.Bindings.MakeLiveCollection(target.Node, "all", "");
+    }
+
+    private static IntPtr GetDetachedAll(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        if (state is null) return JSValueMakeNull(ctx);
+        // Scoped at the detached root element; the "all" membership
+        // includes the scope element itself (see Current()).
+        return state.Bindings.MakeLiveCollection(state.Html, "all", "");
     }
 
     /// <summary>The document's ready state, driven by the view's
@@ -8267,6 +8327,17 @@ internal sealed class DomBindings : IDisposable
         {
             if (Kind == "children") return Scope.Children.Where(n => n.Kind == BrowserNodeKind.Element).ToArray();
             var all = Bindings.document.Descendants(Scope).Where(n => n.Kind == BrowserNodeKind.Element);
+            if (Kind == "all")
+            {
+                // Scoped at the document node this is every element
+                // in the document; scoped at an element (a detached
+                // document's root) the scope element is itself a
+                // member, ahead of its descendants.
+                if (Scope.Kind != BrowserNodeKind.Element) return all.ToArray();
+                var withRoot = new List<BrowserDocument.Node> { Scope };
+                withRoot.AddRange(all);
+                return withRoot;
+            }
             if (Kind == "tag")
             {
                 if (Query == "*") return all.ToArray();
@@ -8283,12 +8354,12 @@ internal sealed class DomBindings : IDisposable
         }
     }
 
-    private IntPtr CreateLiveCollectionClass()
+    private IntPtr CreateLiveCollectionClass(string className)
     {
         var definition = new JSClassDefinition
         {
             version = 0,
-            className = AllocUtf8("HTMLCollection"),
+            className = AllocUtf8(className),
             finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
             hasProperty = Marshal.GetFunctionPointerForDelegate(hasCollectionProperty),
             getProperty = Marshal.GetFunctionPointerForDelegate(getCollectionProperty),
@@ -8301,7 +8372,7 @@ internal sealed class DomBindings : IDisposable
         var key = scope.Id + "|" + kind + "|" + query;
         if (liveCollections.TryGetValue(key, out var cached)) return cached;
         var handle = GCHandle.Alloc(new LiveCollectionTarget(this, scope, kind, query));
-        var obj = JSObjectMake(context, liveCollectionClass, GCHandle.ToIntPtr(handle));
+        var obj = JSObjectMake(context, kind == "all" ? allCollectionClass : liveCollectionClass, GCHandle.ToIntPtr(handle));
         JSValueProtect(context, obj);
         liveCollections[key] = obj;
         return obj;
@@ -8344,7 +8415,19 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         var name = FromName(propertyName);
         if (name is "length" or "item" or "namedItem") return true;
-        return IsCanonicalIndex(name, out var index) && index < (uint)target.Current().Count;
+        if (IsCanonicalIndex(name, out var index)) return index < (uint)target.Current().Count;
+        // HTMLAllCollection's named getter: document.all exposes its
+        // members by id / name as properties of the collection itself.
+        if (target.Kind == "all") return NamedCollectionMatch(target, name) is not null;
+        return false;
+    }
+
+    private static BrowserDocument.Node? NamedCollectionMatch(LiveCollectionTarget target, string name)
+    {
+        foreach (var node in target.Current())
+            if (node.GetAttribute("id") == name || node.GetAttribute("name") == name)
+                return node;
+        return null;
     }
 
     private static IntPtr CollectionGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -8373,6 +8456,8 @@ internal sealed class DomBindings : IDisposable
             var items = target.Current();
             return index < (uint)items.Count ? target.Bindings.WrapNode(items[(int)index]) : JSValueMakeUndefined(ctx);
         }
+        if (target.Kind == "all" && NamedCollectionMatch(target, name) is { } named)
+            return target.Bindings.WrapNode(named);
         return IntPtr.Zero;
     }
 
@@ -10667,6 +10752,7 @@ internal sealed class DomBindings : IDisposable
         SpliceClassPrototype(classListClass, domTokenListPrototype);
         SpliceClassPrototype(nodeListClass, nodeListPrototype);
         SpliceClassPrototype(liveCollectionClass, htmlCollectionPrototype);
+        SpliceClassPrototype(allCollectionClass, htmlAllCollectionPrototype);
         SpliceClassPrototype(namedNodeMapClass, namedNodeMapPrototype);
         foreach (var proto in new[] { domTokenListPrototype, nodeListPrototype })
         {
@@ -10677,10 +10763,12 @@ internal sealed class DomBindings : IDisposable
             DefineSymbolProperty(proto, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
         }
         DefineSymbolProperty(htmlCollectionPrototype, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
+        DefineSymbolProperty(htmlAllCollectionPrototype, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
         DefineSymbolProperty(namedNodeMapPrototype, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
         DefineSymbolProperty(domTokenListPrototype, "Symbol.toStringTag", MakeString(context, "DOMTokenList"), writable: false, enumerable: false);
         DefineSymbolProperty(nodeListPrototype, "Symbol.toStringTag", MakeString(context, "NodeList"), writable: false, enumerable: false);
         DefineSymbolProperty(htmlCollectionPrototype, "Symbol.toStringTag", MakeString(context, "HTMLCollection"), writable: false, enumerable: false);
+        DefineSymbolProperty(htmlAllCollectionPrototype, "Symbol.toStringTag", MakeString(context, "HTMLAllCollection"), writable: false, enumerable: false);
         DefineSymbolProperty(namedNodeMapPrototype, "Symbol.toStringTag", MakeString(context, "NamedNodeMap"), writable: false, enumerable: false);
     }
 
@@ -10784,6 +10872,7 @@ internal sealed class DomBindings : IDisposable
         domTokenListPrototype = MakeInterface("DOMTokenList", IntPtr.Zero, InterfaceKind.Illegal);
         nodeListPrototype = MakeInterface("NodeList", IntPtr.Zero, InterfaceKind.Illegal);
         htmlCollectionPrototype = MakeInterface("HTMLCollection", IntPtr.Zero, InterfaceKind.Illegal);
+        htmlAllCollectionPrototype = MakeInterface("HTMLAllCollection", htmlCollectionPrototype, InterfaceKind.Illegal);
         namedNodeMapPrototype = MakeInterface("NamedNodeMap", IntPtr.Zero, InterfaceKind.Illegal);
         InstallCollectionIteration();
         var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
@@ -14355,6 +14444,12 @@ internal sealed class DomBindings : IDisposable
             LiveCollectionTarget? live = null;
             try { live = LiveTargetOf(obj); } catch (InvalidCastException) { }
             return JSValueMakeBoolean(ctx, live is not null);
+        }
+        if (name == "HTMLAllCollection")
+        {
+            LiveCollectionTarget? live = null;
+            try { live = LiveTargetOf(obj); } catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, live is not null && live.Kind == "all");
         }
         if (name == "NamedNodeMap")
         {
