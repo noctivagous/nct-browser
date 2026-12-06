@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Capture front-info site data: headless screenshot (webp) + load stats.
+
+Usage:
+    python capture.py [--chrome PATH] [--port PORT] [--profile-dir DIR]
+                      [--limit N] [--redo] [--timeout SEC]
+
+Reads sites.json, launches headless Chrome with remote debugging, visits
+each site, and writes shot-<slug>.webp plus results.json (incrementally,
+so interrupted runs resume). Results + tiers.json feed index.html.
+"""
+import argparse
+import base64
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def slug_for(url):
+    host = re.sub(r'^www\.', '', urllib.request.urlparse(url).hostname or 'site')
+    return re.sub(r'[^a-z0-9]+', '-', host.lower()).strip('-')
+
+
+def http_json(url, method='GET', timeout=15):
+    req = urllib.request.Request(url, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+
+class CDP:
+    def __init__(self, ws_url):
+        import websocket
+        self.ws = websocket.create_connection(ws_url, timeout=60)
+        self.next_id = 0
+
+    def call(self, method, params=None):
+        self.ws.settimeout(60)
+        self.next_id += 1
+        call_id = self.next_id
+        self.ws.send(json.dumps(
+            {'id': call_id, 'method': method, 'params': params or {}}))
+        while True:
+            msg = json.loads(self.ws.recv())
+            if msg.get('id') == call_id:
+                if 'error' in msg:
+                    raise RuntimeError(f'CDP {method}: {msg["error"]}')
+                return msg.get('result', {})
+
+    def note_failed(self, msg):
+        m = msg.get('method')
+        p = msg.get('params', {})
+        if not hasattr(self, 'failed'):
+            self.failed = []
+        if m == 'Network.loadingFailed':
+            self.failed.append({'requestId': p.get('requestId', ''),
+                                'error': p.get('errorText', '')})
+        elif m == 'Network.responseReceived':
+            resp = p.get('response', {})
+            if isinstance(resp.get('status'), int) and resp['status'] >= 400:
+                self.failed.append({'url': resp.get('url', ''),
+                                    'status': resp['status']})
+
+    def wait_event(self, method, timeout=60):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.ws.settimeout(max(1, deadline - time.time()))
+            try:
+                msg = json.loads(self.ws.recv())
+            except Exception:
+                continue
+            self.note_failed(msg)
+            if msg.get('method') == method:
+                return msg.get('params', {})
+        raise TimeoutError(f'timed out waiting for {method}')
+
+    def drain(self, seconds=2.0):
+        end = time.time() + seconds
+        if not hasattr(self, 'failed'):
+            self.failed = []
+        failed = self.failed
+        while time.time() < end:
+            self.ws.settimeout(max(0.5, end - time.time()))
+            try:
+                msg = json.loads(self.ws.recv())
+            except Exception:
+                continue
+            self.note_failed(msg)
+        seen = set()
+        out = []
+        for f in failed:
+            key = f.get('url')
+            if key not in seen:
+                seen.add(key)
+                out.append(f)
+        return out
+
+    def close(self):
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def capture_one(cdp_port, site, timeout, width=1280, height=800):
+    """Returns (entry_dict, png_bytes_or_None)."""
+    from urllib.parse import urlparse
+    entry = {'name': site['name'], 'url': site['url'],
+             'slug': slug_for(site['url'])}
+    target = http_json(
+        f'http://127.0.0.1:{cdp_port}/json/new?about:blank',
+        method='PUT')['webSocketDebuggerUrl']
+    cdp = CDP(target)
+    cdp.failed = []
+    try:
+        cdp.call('Page.enable')
+        cdp.call('Network.enable')
+        cdp.call('Runtime.enable')
+        cdp.call('Emulation.setDeviceMetricsOverride',
+                 {'width': width, 'height': height,
+                  'deviceScaleFactor': 1, 'mobile': False})
+        cdp.call('Network.clearBrowserCache')
+        t0 = time.time()
+        cdp.call('Page.navigate', {'url': site['url']})
+        try:
+            cdp.wait_event('Page.loadEventFired', timeout=timeout)
+        except TimeoutError:
+            entry['load_timeout'] = True
+        failed = cdp.drain(2.0)
+        wall_ms = int((time.time() - t0) * 1000)
+        timing = cdp.call('Runtime.evaluate', {
+            'expression': ('(function(){var t=performance.timing;'
+                           'return {nav:t.navigationStart,'
+                           'dom:t.domContentLoadedEventEnd,'
+                           'load:t.loadEventEnd,'
+                           'url:location.href};})()'),
+            'returnByValue': True})['result']['value']
+        nav = timing.get('nav') or 0
+        entry['finalUrl'] = timing.get('url', site['url'])
+        for k in ('dom', 'load'):
+            v = timing.get(k)
+            val = (v - nav) if v and nav else None
+            if k == 'load' and val is None:
+                val = wall_ms
+            entry[k + 'TimeMs'] = val
+        shot = cdp.call('Page.captureScreenshot', {'format': 'png'})
+        png = base64.b64decode(shot['data'])
+        entry['httpStatus'] = 200
+        entry['failedRequests'] = failed
+        entry['ok'] = True
+        return entry, png
+    except Exception as e:  # noqa - per-site errors must not stop the run
+        entry['ok'] = False
+        entry['error'] = f'{type(e).__name__}: {e}'[:300]
+        return entry, None
+    finally:
+        cdp.close()
+        try:
+            http_json(
+                f'http://127.0.0.1:{cdp_port}/json/close/{target.split("/")[-1]}',
+                method='PUT')
+        except Exception:
+            pass
+
+
+def to_webp(png_bytes, max_width=1280, quality=82):
+    from PIL import Image
+    img = Image.open(io.BytesIO(png_bytes)).convert('RGB')
+    if img.width > max_width:
+        img = img.resize((max_width, int(img.height * max_width / img.width)),
+                         Image.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, 'WEBP', quality=quality, method=4)
+    return out.getvalue()
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('--chrome',
+                    default=('C:\\dev\\chrome-for-testing\\158.0.8127.88\\'
+                             'chrome-win64\\chrome.exe'))
+    ap.add_argument('--port', type=int, default=9334)
+    ap.add_argument('--profile-dir', default=None)
+    ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--only', default=None)
+    ap.add_argument('--redo', action='store_true')
+    ap.add_argument('--timeout', type=int, default=45)
+    args = ap.parse_args(argv)
+
+    all_sites = load_json(os.path.join(HERE, 'sites.json'), [])
+    sites = list(all_sites)
+    if args.only:
+        sites = [s for s in sites if slug_for(s['url']) == args.only]
+    if args.limit:
+        sites = sites[:args.limit]
+    results_path = os.path.join(HERE, 'results.json')
+    prev = {r.get('slug'): r for r in load_json(results_path, [])}
+    results = []
+    run_slugs = set()
+    profile = args.profile_dir or os.path.join(HERE, '.chrome-profile')
+    os.makedirs(profile, exist_ok=True)
+
+    chrome = subprocess.Popen(
+        [args.chrome, '--headless=new', '--no-first-run',
+         '--no-default-browser-check',
+         f'--remote-debugging-port={args.port}',
+         f'--user-data-dir={profile}', 'about:blank'])
+    try:
+        for i in range(60):
+            try:
+                http_json(f'http://127.0.0.1:{args.port}/json/version')
+                break
+            except Exception:
+                time.sleep(1)
+        else:
+            print('chrome debugger port never came up', file=sys.stderr)
+            return 2
+        for site in sites:
+            slug = slug_for(site['url'])
+            run_slugs.add(slug)
+            if slug in prev and not args.redo:
+                print(f'skip {slug} (have results; use --redo to refresh)')
+                results.append(prev[slug])
+                continue
+            print(f'capture {slug} {site["url"]} ...', flush=True)
+            entry, png = capture_one(args.port, site, args.timeout)
+            entry['capturedAt'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+            if png:
+                with open(os.path.join(HERE, f'shot-{slug}.webp'),
+                          'wb') as f:
+                    f.write(to_webp(png))
+                entry['shot'] = f'shot-{slug}.webp'
+            results.append(entry)
+            with open(results_path, 'w', encoding='utf-8') as f:
+                json.dump(results, f, indent=1)
+            print(f'  ok={entry["ok"]} '
+                  f'load={entry.get("loadTimeMs")}ms '
+                  f'failed={len(entry.get("failedRequests", []))}')
+        for s in all_sites:
+            if slug_for(s['url']) not in run_slugs and slug_for(
+                    s['url']) in prev:
+                results.append(prev[slug_for(s['url'])])
+        with open(results_path, 'w', encoding='utf-8') as f:
+            json.dump(results, f, indent=1)
+    finally:
+        chrome.terminate()
+    print(f'wrote {results_path} ({len(results)} sites)')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+
