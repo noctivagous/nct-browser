@@ -56,17 +56,17 @@ No percentage-complete figures appear in this map, by design.
 
 | Interface | Implementation | Exposure / conformance | Verification |
 |---|---|---|---|
-| Node | Partial | Partial | Probe (prototype parents, own members, call behaviour); Checks section 163 pins the forged-receiver rejections; Checks section 167 pins the homed accessors |
-| Element | Implemented | Partial | Probe; expectations census (0 of 35 passing at audit time); Checks sections 163 and 167; kevlar remeasurement history |
+| Node | Partial | Partial | Probe (prototype parents, own members, call behaviour); Checks section 163 pins the forged-receiver rejections; Checks section 167 pins the homed accessors; Checks section 170 pins the completed prototype |
+| Element | Implemented | Partial | Probe; expectations census (35 of 35 passing after S5); Checks sections 163, 167 and 170; kevlar remeasurement history |
 | HTMLElement | Partial | Partial | Probe; Checks sections 154/159-era fixtures; Checks section 163 |
 | CharacterData | Implemented | Partial | Probe; Checks sections 163, 165 and 167 |
-| Text | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 165, 167 and 168 |
-| Comment | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 167 and 168 |
-| DocumentFragment | Partial | Partial | Probe (instanceof matrix); expectations census; Checks sections 163, 168 and 169 |
-| ShadowRoot | Partial | Partial | Probe (instanceof matrix, attachShadow); expectations census; Checks sections 168 and 169 |
+| Text | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 165, 167, 168 and 170 |
+| Comment | Partial | Partial | Probe (identity equalities, own members); expectations census; Checks sections 167, 168 and 170 |
+| DocumentFragment | Partial | Partial | Probe (instanceof matrix); expectations census; Checks sections 163, 168, 169 and 170 |
+| ShadowRoot | Partial | Partial | Probe (instanceof matrix, attachShadow); expectations census; Checks sections 168, 169 and 170 |
 | Attr | Implemented | Partial | Probe; expectations census; Checks section 168 |
-| SVGElement | Partial | Partial | Probe (S3 faces page); Checks section 168 |
-| SVGAElement | Partial | Partial | Probe (S3 faces page); Checks section 168 |
+| SVGElement | Partial | Partial | Probe (S3 faces page); Checks sections 168 and 170 |
+| SVGAElement | Partial | Partial | Probe (S3 faces page); Checks sections 168 and 170 |
 | HTMLScriptElement | Implemented | Partial | Probe inventory; Checks sections 146-150 and 164 |
 
 ### Row notes
@@ -76,14 +76,24 @@ No percentage-complete figures appear in this map, by design.
   behave per contract (forged receivers are rejected in both
   engines). Since S2, nodeName, nodeType, nodeValue and
   ownerDocument are own registered accessors on Node.prototype
-  under the Node brand (Checks section 167); baseURI and the
-  DOCUMENT_POSITION_* prototype
-  constants have no prototype home (the instance constants exist);
-  and the utility methods (before/after, replaceWith, getRootNode,
-  hasChildNodes, isEqualNode, normalize, compareDocumentPosition)
-  are absent on every kind. Error fidelity also diverges:
-  appendChild onto a text node throws a generic Error, not a
-  HierarchyRequestError.
+  under the Node brand (Checks section 167). Since S5 the
+  prototype is complete (Checks section 170): baseURI is an own
+  accessor (the navigation URL; no <base> resolution exists in
+  the codebase, and a detached document's nodes read
+  "about:blank"), the DOCUMENT_POSITION_* constants stand on
+  Node and Node.prototype, and the utility methods (getRootNode,
+  hasChildNodes, isEqualNode, isSameNode, normalize,
+  compareDocumentPosition, lookupPrefix, lookupNamespaceURI,
+  isDefaultNamespace) are registered under the Node brand;
+  ChildNode's before/after/replaceWith/remove home on Element,
+  CharacterData and DocumentType, not here. What keeps the row
+  Partial: error fidelity diverges (appendChild onto a text
+  node throws a generic Error, not a HierarchyRequestError);
+  the namespace utilities answer from xmlns declarations only
+  (the facade stores no per-node prefix); isEqualNode reads the
+  facade's plain attribute snapshot; and Node-branded members
+  reject on Attr receivers, whose wrappers carry no Target
+  (the standing Attr-service boundary).
 - **Element -- Implemented / Partial.** The measured operations
   (attribute service, traversal accessors, matches, geometry reads)
   behave per Chrome on valid receivers, and the Polymer conditional
@@ -99,8 +109,14 @@ No percentage-complete figures appear in this map, by design.
   the direct face and the .call face alike (the H5
   unification, exception 5 resolved), and fragments, template
   contents and shadow roots no longer reach this prototype at
-  all. The function surface remains table-claimed on every
-  node kind (the H1/H4 pattern, exceptions 1 and 4).
+  all. Since S5 the function surface is homed here too: the
+  namespace attribute family, getAttributeNames, closest,
+  getElementsByTagName(NS), getBoundingClientRect,
+  getClientRects, attachShadow, insertAdjacentHTML and
+  getAnimations are own registered members of Element.prototype
+  under the Element brand at Chrome's measured lengths, and
+  the class function table is empty (exceptions 1 and 4
+  closed; Checks section 170).
 - **HTMLElement -- Partial / Partial.** Since S2 the members are
   genuinely homed here, behind the shared element class's splice
   onto this prototype: dataset and style are registered accessors
@@ -134,7 +150,9 @@ No percentage-complete figures appear in this map, by design.
   S3 the Text class's class prototype is ADOPTED as
   Text.prototype, so getPrototypeOf(text) === Text.prototype
   (exact immediate identity, the consultation's ancestry /
-  identity distinction). wholeText remains absent.
+  identity distinction). Since S5, wholeText is an own
+  accessor on Text.prototype under the Text brand (the
+  contiguous text-sibling run; Checks section 170).
 - **Comment -- Partial / Partial.** Since S3 a comment takes a
   dedicated Comment class whose class prototype is adopted as
   Comment.prototype, parented on CharacterData.prototype:
@@ -142,9 +160,11 @@ No percentage-complete figures appear in this map, by design.
   runs Comment -> CharacterData -> Node (Checks section 168;
   expectations census). The CharacterData service works on
   comment nodes, and the Element surface reads absent on them
-  (S2's re-parenting). What remains on comment instances is
-  the class-table claim of the un-migrated function names
-  (exception 4's shape).
+  (S2's re-parenting). Since S5 the class-table claims are
+  gone everywhere (the tables are empty): a comment carries
+  the CharacterData surface and ChildNode's members through
+  CharacterData.prototype, and nothing else (Checks section
+  170's presence matrices).
 - **DocumentFragment -- Partial / Partial.** A registered group
   (4 accessors, 5 methods, Fragment brand) exists on
   DocumentFragment.prototype, and fragment operations -- including
@@ -156,8 +176,10 @@ No percentage-complete figures appear in this map, by design.
   instanceof Element, HTMLElement and HTMLUnknownElement
   (exception 3 resolved; Checks section 168). The Fragment
   brand's population is exactly this membership (X1 resolved).
-  DocumentFragment.getElementById remains absent (migration
-  step S5). Since S4 the last raw-record consumers compose the
+  Since S5, DocumentFragment.getElementById is registered
+  here under the Fragment brand and searches the receiver's
+  own subtree (a shadow root's shadow tree included; Checks
+  section 170). Since S4 the last raw-record consumers compose the
   classification: the insertion funnel splices on the
   classification's fragment population (tracked fragments plus
   template contents), the clone/import carry-overs register a
@@ -181,7 +203,12 @@ No percentage-complete figures appear in this map, by design.
   clone and import are DocumentFragments (the clone has no
   host); before S4 they read as elements named #shadow-root.
   Inserting a shadow root stays rejected by the facade (Checks
-  section 169).
+  section 169). Since S5 the shadow class's function table is
+  empty: getElementById is served by the DocumentFragment
+  registration through the chain, getElementsByTagName and
+  getElementsByClassName read absent (Chrome's shape), and
+  getAnimations is registered on ShadowRoot.prototype (Checks
+  section 170).
 - **Attr -- Implemented / Partial.** Since S3 the interface is
   genuine: window.Attr exists, Attr.prototype parents on
   Node.prototype, and the Attr class's class prototype is
@@ -204,19 +231,24 @@ No percentage-complete figures appear in this map, by design.
   baseVal is the raw attribute value, Chrome-measured) and
   rel home on SVGAElement.prototype; dataset/style and
   focus/blur home on SVGElement.prototype for SVG receivers
-  (Checks section 168). Chrome interposes SVGGraphicsElement
-  between the two interfaces; it is not built, so
-  SVGAElement.prototype's parent measurement differs. The
-  rest of the SVG surface remains unbuilt.
+  (Checks section 168). Since S5, SVGGraphicsElement stands
+  between SVGElement and SVGAElement (the S3 parentage
+  deviation is closed): the graphics tag set routes to a
+  dedicated class spliced onto SVGGraphicsElement.prototype,
+  getBBox homes there under its own brand, and graphics
+  elements answer SVGGraphicsElement membership (Checks
+  section 170). The rest of the SVG surface remains unbuilt,
+  and SVGSVGElement's NonElementParentNode members have no
+  home distinct from the graphics chain (recorded, not
+  built).
 - **HTMLScriptElement -- Implemented / Partial.** A genuine
   interface from the dynamic-scripts programme: 11 registered
   accessors under the ScriptElement brand, with the dynamic classic
   and module machinery behind it gated by Checks sections 146-150
-  and 164. Its exposure inherits the Element row's state: the script
-  class also carries the shared function table (minus src; the
-  values table it filters is empty since S2), so the general
-  over-claim applies to script elements as it does to other
-  elements.
+  and 164. Its exposure inherits the Element row's state: since
+  S5 the shared function table the script class also carried
+  is empty, so script elements carry no table over-claim (the
+  src accessor's own home is unchanged).
 
 ## Member-specific exception inventory
 
@@ -225,18 +257,22 @@ evidence rather than restating it; the full measurements live in the
 audit section of the ledger.
 
 1. **CharacterData/Text methods claimed on elements (H1) --
-   family closed by S1; the pattern remains for other names.**
+   family closed by S1; the whole pattern closed by S5.**
    substringData, appendData, insertData, deleteData, replaceData
    and splitText were present on elements and answered silently
    (div.substringData(0, 1) === ""; div.splitText(0) === null);
    S1 removed the claims (the names are now absent on elements,
    registered on their declaring prototypes; Checks section 165).
-   The same claim shape persists for the un-migrated table names
-   (getBBox on any element, click on text nodes). S2 closed the
-   accessor half of the pattern (the values table is empty; the
-   47 accessors are homed, Checks section 167); the function
-   names remain for the later steps. Audit: section B(iii), H1;
-   probe call behaviour.
+   S2 closed the accessor half of the pattern (the values table
+   is empty; the 47 accessors are homed, Checks section 167).
+   S5 closed the function half: the remaining 32 table names
+   are homed on their declaring interfaces (getBBox on
+   SVGGraphicsElement.prototype only, click on
+   HTMLElement.prototype only, and so on), and the function
+   tables are empty -- no name in the audited surface is
+   claimed on a receiver its interface does not declare
+   (Checks section 170's presence matrices). Audit: section
+   B(iii), H1; probe call behaviour.
 2. **The Attr interface is absent (H2) -- resolved by S3.** The
    interface is genuine (see the Attr row note): `x instanceof
    Attr` evaluates, attribute objects are Attr instances, and
@@ -256,16 +292,19 @@ audit section of the ledger.
    S4 entry's census enumerates every consumer in both
    repositories).
    Audit: section B(iii), H3; probe instanceof matrix.
-4. **Prototype patching does not govern table claims (H4).**
-   Assigning Element.prototype.getAttributeNS does not change
-   div.getAttributeNS: the class table is consulted ahead of the
-   prototype chain, for all 85 table-claimed names at audit time
-   (79 after S1; since S2 the values table is empty and the
-   remaining claims on the element and character-data classes
-   are the function table's 32 names). For migrated
-   (registered) members the patch does govern; the asymmetry is the
-   hazard. Audit: section B(iii), H4; Checks section 163 pins the
-   migrated half.
+4. **Prototype patching does not govern table claims (H4) --
+   resolved by S5.** Assigning Element.prototype.getAttributeNS
+   did not change div.getAttributeNS: the class table was
+   consulted ahead of the prototype chain, for all 85
+   table-claimed names at audit time (79 after S1; 32 function
+   names after S2 emptied the values table). Since S5 the
+   function tables are empty and every member of the audited
+   surface is a registered prototype member, so a page patch
+   governs lookup for all of them -- the census's patch
+   expectation passes and Checks section 170 pins it (with the
+   Document.prototype.createElement patch face). The asymmetry
+   is gone. Audit: section B(iii), H4; Checks sections 163
+   and 170.
 5. **The .call face of the Element service (H5) -- resolved
    by S3.** The registered Element surface validates against
    the one pure-element population for direct and .call access
@@ -286,43 +325,57 @@ audit section of the ledger.
    character-data receivers, per Chrome; the kevlar landmark
    evidence that forced the timing is in the ledger's S2 entry.
    Audit: sections A (prototype ancestry) and B(i), item 2.
-7. **Text/Comment identity -- resolved for the character-data
-   and fragment kinds by S3; standing for the per-tag kinds.**
+7. **Text/Comment identity -- resolved in full by S5.**
    Text, Comment, DocumentFragment and ShadowRoot instances
-   now carry exact immediate identity (their classes' class
-   prototypes are adopted as the interface prototypes), and
-   Comment.prototype parents on CharacterData.prototype per
-   contract. Immediate identity still fails for the per-tag
-   element kinds: getPrototypeOf(div) is not
-   HTMLDivElement.prototype (the per-tag classes still
-   splice). instanceof is hasInstance-mediated throughout,
-   which is why the kinds still answer correctly. Audit:
-   sections A (prototype ancestry) and C.
-8. **Node-prototype incompleteness.** At audit time Node.prototype
-   carried no own accessors for nodeName, nodeType, nodeValue or
-   ownerDocument; S2 homed those four (Checks section 167).
+   carry exact immediate identity since S3 (their classes'
+   class prototypes are adopted as the interface prototypes),
+   and Comment.prototype parents on CharacterData.prototype
+   per contract. S5 generalizes the adoption to the per-tag
+   kinds: TagInterfaceByTag covers the full mapping, every
+   tag class's prototype is adopted as its interface
+   prototype, and unknown elements route to an adopted
+   HTMLUnknownElement class -- getPrototypeOf(div) ===
+   HTMLDivElement.prototype, and the constructor and
+   @@toStringTag agree (Checks section 170). instanceof
+   remains hasInstance-mediated throughout. Audit: sections
+   A (prototype ancestry) and C.
+8. **Node-prototype incompleteness -- resolved by S5.** At
+   audit time Node.prototype carried no own accessors for
+   nodeName, nodeType, nodeValue or ownerDocument; S2 homed
+   those four (Checks section 167). S5 homes the rest:
    baseURI, the DOCUMENT_POSITION_* constants and the utility
-   methods listed in the Node row note remain absent on all
-   kinds. These are absences, not claims; they are migration
-   step S5. Audit: section A (measured presence and placement).
+   methods listed in the Node row note are registered on
+   Node.prototype under the Node brand, and ChildNode's
+   members home on their mixin's populations (Checks section
+   170). The recorded value-semantics boundaries stand with
+   the Node row note (no <base> resolution; declaration-only
+   namespace sources). Audit: section A (measured presence
+   and placement).
 9. **Over-claim census.** Names present in NCT but absent in Chrome,
    by receiver kind: 25 on a div, 72 on a text node, 73 on a
    comment, 74 on a fragment -- in each case essentially the whole
    Element surface, functions plus neutral-value accessors. The
    counts are the audit's: S2 removed the accessor claims from
    character-data receivers (the Element accessor surface no
-   longer reaches text and comment chains), while the
-   function-table claims remain; a fresh over-claim census has
-   not been run. Audit: section A (measured presence).
+   longer reaches text and comment chains), and S5 removed the
+   function-table claims (the tables are empty; the 32-name
+   presence matrices match Chrome's exactly on the six
+   receiver classes the S5 faces probe measures -- div, text,
+   comment, fragment, canvas, SVG rect; 66 of 66 probe points
+   identical to Chrome). A fresh over-claim census in the
+   audit's full 85-name form has not been run. Audit: section
+   A (measured presence).
 10. **focus/blur extra home -- resolved by S3.** focus and blur
     home on HTMLElement.prototype (and SVGElement.prototype
     for SVG receivers) only; the Element.prototype
     registrations are gone. Audit: section A (prototype
     placement).
-11. **document.createComment absent on the main document.** It
-    exists only on detached documents. Recorded by the audit as an
-    adjacent absence and counted in the expectations census. Audit:
-    section A (adjacent measurements); expectations page.
+11. **document.createComment absent on the main document --
+    resolved by S5.** It existed only on detached documents;
+    since S5 it is registered on Document.prototype with the
+    creation family, and its product is a Comment of the S3
+    class (Checks section 170). Audit: section A (adjacent
+    measurements); expectations page.
 12. **Detached documents are a managed-model island (X5) --
     recorded as S4's outcome.** A detached document object is a
     separate class, not a facade node: instanceof Document
@@ -353,7 +406,9 @@ of 35. Passing expectations increase as S1-S5 land: 4 of 35 after
 S1, 6 of 35 after S2's accessor move, 12 of 35 after S2's
 pulled-forward CharacterData re-parenting, 27 of 35 after S3,
 27 of 35 after S4 (no movement: S4 is consumer coherence, and
-its census result is byte-identical to S3's run) (Chrome
+its census result is byte-identical to S3's run), and 35 of 35
+after S5 -- the census closes; the eight S5 promotions are
+pinned in Checks section 170 (Chrome
 re-verified 35 of 35 at each step). Expectations that pass are promoted into
 the regression suite (Checks), and this map's
 affected rows are updated at the same landing.
