@@ -12,18 +12,31 @@
 // filter, document coordinates) is unchanged:
 //
 //   - layoutRect: each element ALSO reports its untransformed
-//     layout border box, reconstructed from the offsetParent chain
-//     (offsetLeft/Top accumulate layout space, scroll- and
-//     transform-independent; each offsetParent contributes its
-//     clientLeft/Top because offsets are measured from the
-//     parent's padding box). This is the category the NCT side's
-//     fragment BorderBox union measures, so the two engines'
-//     layout boxes compare like with like; `rect` remains the
-//     transformed client bounds (getBoundingClientRect), the
-//     category the NCT side derives from its composed transform
-//     map. Elements whose chain cannot be resolved to the
-//     document root (SVG elements, fixed-position subtrees) carry
-//     no layoutRect rather than a wrong one.
+//     layout border box. The primary reconstruction is the
+//     offsetParent chain (offsetLeft/Top accumulate layout space,
+//     scroll- and transform-independent; each offsetParent
+//     contributes its clientLeft/Top because offsets are measured
+//     from the parent's padding box). This is the category the
+//     NCT side's fragment BorderBox union measures, so the two
+//     engines' layout boxes compare like with like; `rect`
+//     remains the transformed client bounds
+//     (getBoundingClientRect), the category the NCT side derives
+//     from its composed transform map. Two chain shapes the
+//     original reconstruction dropped are now resolved, each
+//     only under the condition that makes it exact:
+//       * a chain that terminates at a fixed-position element
+//         (the masthead, the app drawer, the mini guide) is
+//         complete, not broken: the accumulated offsets are
+//         relative to the initial containing block, whose
+//         document-space origin is the scroll position.
+//       * fragmented inlines (one client rect per line box) and
+//         SVG elements (no offset* properties) take the union of
+//         their client rects, but only when the element and
+//         every ancestor are transform-free (no transform,
+//         individual transform properties, or perspective),
+//         where client rects ARE layout boxes.
+//     Anything else carries no layoutRect rather than a wrong
+//     one.
 //   - page.layoutViewport: the EFFECTIVE layout viewport
 //     (documentElement.clientWidth/Height), which differs from
 //     window.innerWidth/Height when a classic scrollbar reserves
@@ -62,17 +75,55 @@ const LAYOUT_STYLES = [
   'overflow', 'overflow-x', 'overflow-y', 'box-sizing', 'gap',
 ]
 
+// True when neither el nor any ancestor moves client rects away
+// from layout boxes: no transform shorthand, no individual
+// transform properties, no perspective. Under that condition a
+// union of client rects is the element's untransformed
+// border-box union - the only reconstruction available for the
+// shapes the offset chain cannot serve (fragmented inlines,
+// SVG elements).
+function chainIsUntransformed(el) {
+  let n = el
+  while (n && n.nodeType === 1) {
+    const cs = getComputedStyle(n)
+    if (cs.transform !== 'none' && cs.transform !== '') return false
+    if (cs.translate !== 'none' && cs.translate !== '') return false
+    if (cs.rotate !== 'none' && cs.rotate !== '') return false
+    if (cs.scale !== 'none' && cs.scale !== '') return false
+    if (cs.perspective !== 'none' && cs.perspective !== '') return false
+    n = n.parentElement
+  }
+  return true
+}
+
+function unionClientRect(el, scrollX, scrollY) {
+  const rects = el.getClientRects()
+  if (rects.length === 0) return undefined
+  if (!chainIsUntransformed(el)) return undefined
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i]
+    if (r.left < x0) x0 = r.left
+    if (r.top < y0) y0 = r.top
+    if (r.right > x1) x1 = r.right
+    if (r.bottom > y1) y1 = r.bottom
+  }
+  const x = x0 + scrollX, y = y0 + scrollY, w = x1 - x0, h = y1 - y0
+  return { x, y, width: w, height: h, left: x, top: y, right: x + w, bottom: y + h }
+}
+
 // The untransformed layout border box in document coordinates,
-// or undefined when the offsetParent chain does not resolve to
-// the document root (fixed-position subtrees, SVG content).
-function layoutRectOf(el) {
+// or undefined when no exact reconstruction exists (a transform
+// somewhere in the chain and no offset chain, or a chain that
+// ends at a non-fixed element that is not the document root).
+function layoutRectOf(el, scrollX, scrollY) {
   // Fragmented elements (a multiline inline has one client rect
   // per line box) have no single offset box: the offset
-  // properties describe the first fragment, not the union.
-  // Omit the layout rect for them - never approximate it; the
-  // client-bounds category still covers the element.
-  if (el.getClientRects().length !== 1) return undefined
-  if (typeof el.offsetLeft !== 'number' || typeof el.offsetWidth !== 'number') return undefined
+  // properties describe the first fragment, not the union. SVG
+  // elements have no offset properties at all. Both take the
+  // untransformed client-rect union instead.
+  if (el.getClientRects().length !== 1 || typeof el.offsetLeft !== 'number' || typeof el.offsetWidth !== 'number')
+    return unionClientRect(el, scrollX, scrollY)
   let x = el.offsetLeft, y = el.offsetTop, n = el, hops = 0
   while (hops++ < 64) {
     const op = n.offsetParent
@@ -81,14 +132,23 @@ function layoutRectOf(el) {
         const w = el.offsetWidth, h = el.offsetHeight
         return { x, y, width: w, height: h, left: x, top: y, right: x + w, bottom: y + h }
       }
-      return undefined
+      // The chain ends mid-document. At a fixed-position element
+      // it is complete, not broken: the accumulated offsets are
+      // relative to the initial containing block, whose origin
+      // in document coordinates is the scroll position.
+      if (getComputedStyle(n).position === 'fixed') {
+        const w = el.offsetWidth, h = el.offsetHeight
+        const fx = x + scrollX, fy = y + scrollY
+        return { x: fx, y: fy, width: w, height: h, left: fx, top: fy, right: fx + w, bottom: fy + h }
+      }
+      return unionClientRect(el, scrollX, scrollY)
     }
-    if (typeof op.offsetLeft !== 'number' || typeof op.clientLeft !== 'number') return undefined
+    if (typeof op.offsetLeft !== 'number' || typeof op.clientLeft !== 'number') return unionClientRect(el, scrollX, scrollY)
     x += op.clientLeft + op.offsetLeft
     y += op.clientTop + op.offsetTop
     n = op
   }
-  return undefined
+  return unionClientRect(el, scrollX, scrollY)
 }
 
 function captureLayout(payload) {
@@ -146,7 +206,7 @@ function captureLayout(payload) {
       classList,
       textSnippet,
       rect: { x, y, width: r.width, height: r.height, left: x, top: y, right: x + r.width, bottom: y + r.height },
-      layoutRect: coord === 'document' ? layoutRectOf(el) : undefined,
+      layoutRect: coord === 'document' ? layoutRectOf(el, scrollX, scrollY) : undefined,
       computedStyles,
       stableId: id ? `id:${id}` : `path:${cssPath(el)}`,
       parentStableId: parent ? (parent.id ? `id:${parent.id}` : `path:${cssPath(parent)}`) : undefined,

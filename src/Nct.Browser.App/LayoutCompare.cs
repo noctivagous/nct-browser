@@ -970,25 +970,72 @@ public static class LayoutCompare
                 strong++;
                 continue;
             }
-            int pairable = Math.Min(ours.Count, theirs.Count);
-            for (int i = 0; i < pairable; i++)
+            // Duplicated identity (or present on one side only). Raw
+            // document-order pairing misaligns whenever one side's
+            // capture contains an extra instance of a component the
+            // other side lacks (YouTube reuses ids such as "button"
+            // and "interaction" across component instances, and which
+            // instances a capture contains varies with construction
+            // state): every later occurrence shifts by one, and the
+            // tag/parent verification then refuses the shifted
+            // candidates. Pair structurally first: occurrences
+            // sharing a tag AND a parent identity are the same
+            // instance kind and pair in document order within that
+            // subgroup. Leftovers pair in document order under the
+            // same verification as before; a leftover candidate that
+            // fails it cannot be verified from identity alone and
+            // stays ambiguous, and unpaired excess stays
+            // only-on-one-side.
+            var usedOurs = new bool[ours.Count];
+            var usedTheirs = new bool[theirs.Count];
+            var consumedOurs = new bool[ours.Count];
+            var consumedTheirs = new bool[theirs.Count];
+            static string SubgroupKey(Box b) => (b.TagName ?? "").ToUpperInvariant() + "\u001f" + (b.ParentStableId ?? "");
+            var theirsByKey = new Dictionary<string, Queue<int>>(StringComparer.Ordinal);
+            for (int j = 0; j < theirs.Count; j++)
             {
-                bool tagsAgree = ours[i].TagName is { } a2 && theirs[i].TagName is { } b2
+                var key = SubgroupKey(theirs[j]);
+                if (!theirsByKey.TryGetValue(key, out var q)) theirsByKey[key] = q = new Queue<int>();
+                q.Enqueue(j);
+            }
+            for (int i = 0; i < ours.Count; i++)
+            {
+                if (theirsByKey.TryGetValue(SubgroupKey(ours[i]), out var q) && q.Count > 0)
+                {
+                    int j = q.Dequeue();
+                    pairs.Add(new Pair(ours[i], theirs[j], "order", false));
+                    order++;
+                    usedOurs[i] = true; usedTheirs[j] = true;
+                }
+            }
+            var leftOurs = new List<int>();
+            var leftTheirs = new List<int>();
+            for (int i = 0; i < ours.Count; i++) if (!usedOurs[i]) leftOurs.Add(i);
+            for (int j = 0; j < theirs.Count; j++) if (!usedTheirs[j]) leftTheirs.Add(j);
+            int pairable = Math.Min(leftOurs.Count, leftTheirs.Count);
+            for (int k = 0; k < pairable; k++)
+            {
+                int i = leftOurs[k], j = leftTheirs[k];
+                bool tagsAgree = ours[i].TagName is { } a2 && theirs[j].TagName is { } b2
                     ? string.Equals(a2, b2, StringComparison.OrdinalIgnoreCase)
-                    : ours[i].TagName is null || theirs[i].TagName is null;
-                bool parentsAgree = ours[i].ParentStableId is { } pa2 && theirs[i].ParentStableId is { } pb2
+                    : ours[i].TagName is null || theirs[j].TagName is null;
+                bool parentsAgree = ours[i].ParentStableId is { } pa2 && theirs[j].ParentStableId is { } pb2
                     ? pa2 == pb2
-                    : ours[i].ParentStableId is null || theirs[i].ParentStableId is null;
+                    : ours[i].ParentStableId is null || theirs[j].ParentStableId is null;
                 if (tagsAgree && parentsAgree)
                 {
-                    pairs.Add(new Pair(ours[i], theirs[i], "order", false));
+                    pairs.Add(new Pair(ours[i], theirs[j], "order", false));
                     order++;
+                    usedOurs[i] = true; usedTheirs[j] = true;
                 }
                 else
+                {
                     ambiguous.Add(new { stableId = id, index = i, reason = "duplicated identity; document-order candidate failed tag/parent verification" });
+                    consumedOurs[i] = true; consumedTheirs[j] = true;
+                }
             }
-            for (int i = pairable; i < ours.Count; i++) onlyInNct.Add(id);
-            for (int i = pairable; i < theirs.Count; i++) onlyInChrome.Add(id);
+            for (int i = 0; i < ours.Count; i++) if (!usedOurs[i] && !consumedOurs[i]) onlyInNct.Add(id);
+            for (int j = 0; j < theirs.Count; j++) if (!usedTheirs[j] && !consumedTheirs[j]) onlyInChrome.Add(id);
         }
         int missing = onlyInNct.Count + onlyInChrome.Count;
 
