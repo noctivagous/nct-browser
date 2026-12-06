@@ -1639,3 +1639,157 @@ LayoutCapture.js (layoutRect reconstruction), this list, the
 capability ledger. Fixtures and run scripts live under
 C:\dev\cc-fixtures and C:\dev\cc-work on the rig, not in the
 repo. NO commits by the agent - the parent lands.
+
+## Construction-state residuals (2026-12-06)
+
+The three open construction-family items, attacked in the
+brief's order. All three closed with platform fixes; Checks
+gains sections 159, 160 and 161. Worktree C:\dev\nct-yt1 at
+25b2224 (engine fbb81a7) plus this tranche's changes; NO
+commits by the agent - the parent lands.
+
+(1) ICON STAMPING - dissolved as recorded, then closed for
+real by (1b). The comparison-completeness record above (a
+--dom dump holding 29 svg nodes, zero under yt-icon) described
+a thinner construction state, not the settled one. Live
+census of the settled page (operand-probe, predicate
+satisfied, census 2013): 16 yt-icons, 14 stamped with the full
+span.yt-icon-shape > div > svg structure; the two unstamped
+icons (masthead back/search buttons) are unstamped in Chrome
+too - stamping is at parity in the settled DOM. What the
+record got right: the compare CAPTURE contained zero stamped
+svgs while the live DOM had them.
+(1b) THE CAPTURE GAP WAS A REAL LAYOUT DEFECT: the stamped
+svg's component CSS sets display:inherit, and NCT's cascade
+never resolved CSS-wide keywords. The unresolved keyword
+reached box generation, whose display table has no keyword
+entry, and the svg silently lost its box (its wrapper span
+and div boxed normally). Reproduced minimally (span>div>svg
+with display:inherit: NCT capture drops the svg, Chrome boxes
+it 24x24) and fixed at the owning layer: Cascade.ResolveStyle
+now resolves inherit / initial / unset / revert at
+computed-value time, after var() substitution (a keyword may
+arrive through a var() fallback), for every property;
+shorthand keyword values apply to their longhands; a custom
+property whose value is a wide keyword is invalid at
+computed-value time and inherits. revert / revert-layer take
+the unset path (the pre-cascade origin stack is already
+collapsed at winner resolution - recorded approximation).
+Engine change: Cascade.cs (+77/-1). Fixtures: section 160
+(9 checks). Live confirmation: the NCT capture now carries
+the stamped svgs (path:#icon>span>div>svg, 24x24, dy 0 dh 0).
+
+(2) MINI-GUIDE ICON HIDDEN (-30) - mechanism fully
+established; it is NOT an app-toggling divergence and shares
+no root with (1). The entry template binds the icon's hidden
+property to data.thumbnail (absent for icon entries, so the
+binding value is undefined). Polymer's property effect runs
+the value through the resin sanitizer, whose guard is
+`if (!value && value !== document.all) return value`. NCT
+had no document.all at all - it read undefined - so
+`undefined === document.all` was TRUE and the sanitize branch
+substituted the Trusted Types policy's innocuous string
+("zClosurez", a raw string in NCT because Trusted Types is
+absent platform-wide) into the value;
+_setUnmanagedPropertyToNode assigned that truthy string to
+the boolean hidden property, reflection set the attribute,
+and the [hidden] rule hid all four icons. Chrome's
+document.all is an object, the guard passes undefined
+through, and its MutationObserver record shows zero hidden
+writes on the icons. Fix (browser, DomBindings.cs): document
+.all as a live HTMLAllCollection on the existing
+LiveCollection machinery (tree order, item/namedItem, named
+getter by id/name, liveness, @@toStringTag, detached-document
+collections scoped at their root element). Recorded
+residuals: this is NOT the spec's [[IsHTMLDDA]] undetectable
+object (falsy, == null, typeof "undefined" - verified as
+Chrome's behaviour); the JSC C API cannot mint one - it
+needs a native MasqueradesAsUndefined factory beside
+NCTJSCCreateRealmContext in the module-shim patch (native
+follow-up). Kevlar is insensitive to the difference: the
+bundle's three document.all uses are all the resin ===
+idiom. The named getter returns the first match where the
+spec returns a sub-collection for multiple matches;
+document.all(...) legacy call behaviour is not implemented.
+Trusted Types remains entirely absent (zero source surface).
+Fixtures: section 159 (12 checks), including the guard idiom
+and the guard-to-boolean-property flow end to end.
+
+(3) PAGE-MANAGER dy -56 - bisected on the REAL tree, per the
+brief. A frozen replay of Chrome's settled DOM (scripts
+stripped, external sheets live) reproduces the loss exactly
+in NCT (cascade probed correct on the replay itself:
+margin-top computes to 56px, --ytd-toolbar-height 56px).
+Pruning: emptying the page-manager changes nothing testable;
+removing the masthead or the guide drawer leaves -56;
+removing ytd-mini-guide-renderer closes it. Minimal fixtures
+then isolated the trigger to a position:fixed,
+display:inline-block preceding sibling (a block fixed
+sibling, an in-flow inline-block, and top:0 variants all
+pass; dy deltas of later siblings are the accumulated shift
+of the first loss, not separate failures). Engine probe
+reproduced it in six boxes and showed why: box generation
+wraps the inline-level fixed box in an ANONYMOUS block box,
+and DocumentLayout's EffectiveTopMargin child scan
+terminated at that wrapper - its only content is out-of-flow
+- never reaching the page-manager, so the collapsed margin
+chain through #content computed to 0 and the 56px applied
+nowhere. Fix (engine, DocumentLayout.cs): the chain scan
+(ChainMargin, shared by EffectiveTopMargin and
+EffectiveBottomMargin) looks through anonymous boxes that
+hold nothing in flow; a wrapper holding in-flow inline
+content still ends the chain (a line box separates margins).
+Fixtures: section 161 (4 checks, including the in-flow
+negative control). Interrelationship: (1b) and (3) are both
+kevlar-shape platform gaps found through the icon subtree,
+but mechanically independent (cascade keyword resolution vs
+margin-chain scan); (2) is independent of both.
+
+REMEASUREMENT (state settle, predicate verbatim; three draws
+timed out at the application-state stage on base-build
+servings - the standing lottery - before a kevlar draw
+settled; harness census confirmed the predicate satisfied on
+the same build): kevlar-csr4, both engines settled complete:
+101 layout pairs, 101/101 measured, within tolerance 73
+(csr3 pre-(3) draw: 59 of 100; baseline fullest draw: 43 of
+109), beyond 28, median edge error 0, height-exact 95 of 102
+elements, ambiguous 0, onlyInChrome 99, onlyInNct 5.
+ytd-page-manager dy -56 -> 0; #content dy 0; ytd-browse
+dy 0; all four mini-guide entries dy 0 dh 0; the stamped
+icon svgs are captured and paired at dy 0 dh 0. The
+remaining onlyInChrome svg family (23) is svg INTERNALS
+(path/g) - the recorded replaced-leaf box-generation
+boundary, unchanged. Ordinary page (slashdot, state mode):
+779 pairs, 779/779 measured; top of page exact (dy 0 through
+the header), divergence grows down the page to a body height
+delta of -410 over ~10,600px - the standing line-metrics
+drift accumulating per story, no regression in kind (this
+tranche's mechanisms produce localized effects, and the
+Checks/Parity suites carry the slashdot-shaped fixtures).
+
+Gates (explicit worktree paths, build/run separate, JSC
+EB2ABB0F...DB52 verified in the run): Checks defaults 2489,
+opt-out 2487, FRAG_INDEX=0 2489, ParityChecks 0 - baselines
+2464/2462/2464/0 plus sections 159 (12), 160 (9), 161 (4),
+all first-attempt clean on the final tree. Two fixture
+corrections during gating were the fixtures' own artefacts
+(the detached-collection length is 4, matching Chrome's
+HTML,HEAD,TITLE,BODY; the section 161 negative control's
+line box is 44px, not the inline-block's 40). The App was
+rebuilt for the remeasurement. Changed files: (browser)
+src/Nct.Browser.Core/JavaScript/DomBindings.cs (document
+.all), src/Nct.Browser.Checks/Program.cs (sections 159-161);
+(engine submodule) csharp/Nct.Layout/Browser/Cascade.cs
+(CSS-wide keywords), csharp/Nct.Layout/Browser/
+DocumentLayout.cs (margin chain); both task lists. Probe
+and fixture material lives under C:\dev\operand-probe,
+C:\dev\csr-probe, C:\dev\csr-engprobe and C:\dev\cc-work on
+the rig, not in the repo. Side findings, recorded not
+chased: document.createElement('yt-icon') throws in the NCT
+eval context (TypeError evaluating 'k.call'; app
+construction unaffected); el.matches(':defined') throws
+"Unsupported pseudo-class:defined"; the title IDL property
+does not reflect (id does); getComputedStyle returns '' for
+an undeclared display where Chrome returns the initial
+'inline' (the style API's standing initial-value coverage,
+not the keyword mechanism - layout treats it correctly).

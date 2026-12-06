@@ -7970,3 +7970,55 @@ change. NO commits by the agent -- the parent lands.
   (browser): src/Nct.Browser.App/LayoutCompare.cs,
   src/Nct.Browser.App/LayoutCapture.js, both task lists.
   NO commits by the agent - the parent lands.
+
+## Construction-state residuals - ALL THREE CLOSED (2026-12-06)
+
+Full record in tasks-lists/layout-compare.md (same heading);
+this is the capability summary. Sections 159-161 added;
+gates 2489/2487/2489/0 (baselines 2464/2462/2464/0).
+
+(1) Icon stamping: the earlier record (per-instance icon
+svgs absent from NCT's constructed DOM) is SUPERSEDED for
+the settled state - live census shows stamping at parity
+(14 of 16 yt-icons stamped; the 2 unstamped are unstamped in
+Chrome too); the dump behind the record was a thinner
+construction state. The capture-side absence was real and
+was a platform defect: CSS-wide keywords (inherit / initial
+/ unset / revert) were never resolved by the cascade, so
+the stamped svg's display:inherit reached box generation
+unresolved and the svg got no box. FIXED in the engine
+cascade at computed-value time (post-substitution), with
+the shorthand and custom-property cases; revert takes the
+unset path (recorded approximation). The stamped svgs now
+capture and pair at dy 0 dh 0. Svg internals (path/g)
+remain the recorded replaced-leaf boundary.
+(2) Mini-guide icon hidden: document.all did not exist.
+Resin's sanitizer guard (`value !== document.all`) then
+took its sanitize branch for genuinely-undefined binding
+values and substituted its innocuous string into the
+icons' boolean hidden property. FIXED: document.all as a
+live HTMLAllCollection (browser, DomBindings.cs). NOT the
+[[IsHTMLDDA]] undetectable object - that needs a native
+MasqueradesAsUndefined factory beside the realm factory in
+the module-shim patch (recorded native follow-up; kevlar
+insensitive - its three document.all uses are all the ===
+idiom). Trusted Types remains entirely absent.
+(3) Page-manager dy -56: bisected on a frozen replay of
+the real tree to the fixed, inline-block mini-guide: box
+generation wraps it in an anonymous block, and the layout
+margin-chain scan terminated at the wrapper, losing the
+page-manager's collapsed margin-top entirely. FIXED in the
+engine (DocumentLayout ChainMargin looks through anonymous
+boxes holding nothing in flow; in-flow inline content
+still ends the chain). Live: page-manager, #content and
+ytd-browse all dy 0; mini-guide entries dy 0 dh 0.
+Remeasurement (kevlar-csr4, settled both sides; three
+base-serving draws timed out first - the standing lottery):
+101 pairs, within tolerance 73 (was 43 of 109 at the
+comparison-completeness baseline), median edge error 0,
+height-exact 95/102, ambiguous 0. Slashdot: 779/779
+measured, top exact, standing line-metrics drift below -
+no regression in kind. Changed files: (browser)
+DomBindings.cs, Checks Program.cs (159-161); (engine)
+Cascade.cs, DocumentLayout.cs; both task lists. NO commits
+by the agent - the parent lands.
