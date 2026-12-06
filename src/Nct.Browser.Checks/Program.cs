@@ -12122,6 +12122,282 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("157: skipped (no Lexbor/JSC)");
 
+// ---- 158. Geometry residuals: hidden reflection, the initial
+// containing block and percentage heights, inline-level atomic
+// boxes, empty custom properties (YouTube parity programme,
+// geometry-residuals tranche, 2026-12-06). Four mechanisms,
+// each isolated first on minimal pages through the headless
+// layout-compare against Chrome for Testing 158 (the asserted
+// values are Chrome's):
+// (a) The mini-guide entries ran +14 tall and the rich grid
+// +24 / feed nudge +8: Polymer sets the hidden PROPERTY on
+// elements kevlar's own stylesheet hides via
+// [hidden]{display:none!important}, but hidden had no IDL
+// reflection -- the assignment landed as an expando, the
+// attribute never existed, the selector never matched, and
+// the "hidden" elements (with their margins) took layout
+// space. The engine also lacked the UA [hidden] rule.
+// (b) The app-shell cluster (guide drawer dh -800, ytd-app
+// dh -528.8, NCT SHORTER): the initial containing block was
+// sized by the root's laid-out content height instead of the
+// viewport, and percentage height/min-height/max-height in
+// block layout resolved against a null base (treated as
+// auto). A fixed element with top/bottom -120px measured 240
+// (0 + 240 of insets) against Chrome's 1040 (800 + 240).
+// (c) ytd-logo +43: box generation maps inline-flex to the
+// Flex kind and its blockification fixup treated that kind as
+// block-level, so an inline element wrapping an inline-flex
+// child (yt-icon in ytd-logo) became a block container -- its
+// content stacked as blocks and its reported box was the
+// block box (full width x content height) where Chrome keeps
+// the inline in the line and reports its own font box.
+// (d) An empty-valued custom property (--x:;) was dropped by
+// declaration parsing, so var(--x, fallback) took the
+// fallback where Chrome substitutes the empty value and the
+// referencing declaration goes invalid at computed-value
+// time (measured: a var()-driven margin-top came out 56
+// against Chrome's 0).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // 158a: the ICB and percentage heights (viewport 1024x800).
+    using var server158a = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok158"));
+    server158a.SetRoot("""
+        <html><head><title>158a</title><style>
+        body { margin: 0; }
+        #f { position: fixed; top: -120px; bottom: -120px; left: 0; width: 100px; }
+        #a { position: absolute; top: 0; bottom: 0; left: 120px; width: 50px; }
+        #m { position: absolute; top: 0; left: 200px; width: 50px; min-height: 100%; }
+        #p { position: fixed; top: 0; left: 300px; width: 50px; height: 100%; }
+        #parent { height: 300px; width: 200px; }
+        #kid { height: 100%; }
+        #kid50 { height: 50%; }
+        #kidmin { min-height: 100%; }
+        #autoparent { width: 200px; }
+        #kidauto { height: 100%; }
+        #kidauto div { height: 40px; }
+        </style></head><body>
+        <div id="f"></div><div id="a"></div><div id="m"></div><div id="p"></div>
+        <div id="parent"><div id="kid"></div><div id="kid50"></div><div id="kidmin"></div></div>
+        <div id="autoparent"><div id="kidauto"><div></div></div></div>
+        </body></html>
+        """);
+    var fetcher158a = new PageFetcher();
+    using var view158a = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher158a), fetcher158a, networkGrant);
+    await view158a.NavigateAsync(new Uri($"http://127.0.0.1:{server158a.Port}/"));
+    await view158a.RunScriptsAsync();
+    view158a.Relayout(1024, 800);
+    double H158a(string id) => view158a.Evaluate($"document.getElementById('{id}').offsetHeight") is double v ? v : -999;
+    Check(H158a("f") == 1040,
+        "158a: a fixed element stretched between top/bottom -120px takes the viewport height plus its insets (1040, Chrome-measured; pre-fix 240 against a content-height ICB)");
+    Check(H158a("a") == 800,
+        "158a: an absolute inset-0 overlay fills the viewport height (800; pre-fix 0)");
+    Check(H158a("m") == 800,
+        "158a: min-height:100% on an ICB-anchored element resolves against the viewport (800; pre-fix content height)");
+    Check(H158a("p") == 800,
+        "158a: height:100% on a fixed element resolves against the viewport (800; pre-fix 0)");
+    Check(H158a("kid") == 300 && H158a("kid50") == 150,
+        "158a: percentage heights resolve against a definite parent's content height (300 / 150; pre-fix auto)");
+    Check(H158a("kidmin") == 300,
+        "158a: min-height:100% resolves against a definite parent (300; pre-fix auto)");
+    Check(H158a("kidauto") == 40,
+        "158a: height:100% of an INDEFINITE parent still falls back to auto (40, the content height; Chrome agrees)");
+
+    // 158b: the percentage chain through html/body.
+    using var server158b = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok158"));
+    server158b.SetRoot("""
+        <html><head><title>158b</title><style>
+        html, body { height: 100%; margin: 0; }
+        #l1 { height: 100%; }
+        #l2 { height: 50%; }
+        </style></head><body>
+        <div id="l1"><div id="l2"></div></div>
+        </body></html>
+        """);
+    var fetcher158b = new PageFetcher();
+    using var view158b = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher158b), fetcher158b, networkGrant);
+    await view158b.NavigateAsync(new Uri($"http://127.0.0.1:{server158b.Port}/"));
+    await view158b.RunScriptsAsync();
+    view158b.Relayout(1024, 800);
+    Check((view158b.Evaluate("document.getElementById('l1').offsetHeight") is double l1 ? l1 : -999) == 800,
+        "158b: a height:100% chain through html/body reaches the viewport height (800; pre-fix the chain collapsed to 0)");
+    Check((view158b.Evaluate("document.getElementById('l2').offsetHeight") is double l2 ? l2 : -999) == 400,
+        "158b: height:50% below the chain resolves against the parent's resolved height (400)");
+
+    // 158c: the hidden reflection and the [hidden] rules,
+    // including the two kevlar shapes (the mini-guide entry's
+    // +14 ally span; the rich grid title container's +24 margin).
+    using var server158c = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok158"));
+    server158c.SetRoot("""
+        <html><head><title>158c</title><style>
+        body { margin: 0; }
+        [hidden] { display: none !important; }
+        #gone1 { display: flex; height: 30px; }
+        #gone2 { display: flex; height: 25px; }
+        #back { height: 20px; }
+        #entry { position: relative; width: 64px; }
+        #anch { display: block; height: 76px; }
+        #ally button { height: 13px; }
+        #t { margin-top: 24px; height: 10px; }
+        #c { height: 50px; }
+        </style></head><body>
+        <div id="gone1"></div>
+        <div id="gone2" hidden></div>
+        <div id="back"></div>
+        <div id="entry"><a id="anch"></a><span id="ally"><button>x</button></span></div>
+        <div id="host"><div id="t"></div><div id="c"></div></div>
+        <script>
+        document.getElementById('gone1').hidden = true;
+        var back = document.getElementById('back');
+        back.hidden = true; back.hidden = false;
+        document.getElementById('ally').hidden = true;
+        document.getElementById('t').hidden = true;
+        window.__gone1Attr = document.getElementById('gone1').hasAttribute('hidden');
+        window.__backAttr = back.hasAttribute('hidden');
+        </script>
+        </body></html>
+        """);
+    var fetcher158c = new PageFetcher();
+    using var view158c = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher158c), fetcher158c, networkGrant);
+    await view158c.NavigateAsync(new Uri($"http://127.0.0.1:{server158c.Port}/"));
+    await view158c.RunScriptsAsync();
+    view158c.Relayout(1024, 800);
+    double H158c(string id) => view158c.Evaluate($"document.getElementById('{id}').offsetHeight") is double v ? v : -999;
+    Check(view158c.Evaluate("window.__gone1Attr") is true,
+        "158c: setting the hidden property creates the content attribute (pre-fix it landed as an expando)");
+    Check(H158c("gone1") == 0,
+        "158c: a property-hidden element with author display:flex is hidden by the author [hidden] !important rule (0; pre-fix 30)");
+    Check(H158c("gone2") == 0,
+        "158c: an attribute-hidden element with author display:flex is hidden by the same rule (0)");
+    Check(H158c("back") == 20 && view158c.Evaluate("window.__backAttr") is false,
+        "158c: setting hidden back to false removes the attribute and restores the box (20)");
+    Check(H158c("entry") == 76,
+        "158c: the mini-guide entry shape - a property-hidden span below a 76px anchor adds nothing (76; pre-fix 90, the +14 atom)");
+    Check((view158c.Evaluate("document.getElementById('c').offsetTop") is double ct ? ct : -999)
+        == (view158c.Evaluate("document.getElementById('host').offsetTop") is double ht ? ht : -999),
+        "158c: the rich-grid shape - a property-hidden title container's margin-top:24px leaves no gap above the contents (pre-fix +24)");
+
+    // 158d: the UA [hidden] rule on its own (no author rule):
+    // hidden hides, an author display value overrides it.
+    using var server158d = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok158"));
+    server158d.SetRoot("""
+        <html><head><title>158d</title><style>
+        body { margin: 0; }
+        #u2 { display: flex; height: 30px; }
+        </style></head><body>
+        <div id="u1" hidden></div>
+        <div id="u2" hidden></div>
+        </body></html>
+        """);
+    var fetcher158d = new PageFetcher();
+    using var view158d = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher158d), fetcher158d, networkGrant);
+    await view158d.NavigateAsync(new Uri($"http://127.0.0.1:{server158d.Port}/"));
+    await view158d.RunScriptsAsync();
+    view158d.Relayout(1024, 800);
+    Check((view158d.Evaluate("document.getElementById('u1').offsetHeight") is double u1 ? u1 : -999) == 0,
+        "158d: the UA stylesheet hides a hidden element with no author display (0; pre-fix it rendered)");
+    Check((view158d.Evaluate("document.getElementById('u2').offsetHeight") is double u2 ? u2 : -999) == 30,
+        "158d: an author display value overrides the UA [hidden] rule (30, Chrome-measured)");
+
+    // 158e: inline elements wrapping inline-level atomic boxes.
+    using var server158e = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok158"));
+    server158e.SetRoot("""
+        <html><head><title>158e</title><style>
+        body { margin: 0; font-size: 10px; font-family: Arial; }
+        #wrap { width: 300px; }
+        #outer { font-size: 10px; }
+        #inner { display: inline-flex; height: 20px; padding-top: 18px; padding-bottom: 18px; width: 93px; }
+        #wrap2 { width: 300px; }
+        #outer2 { font-size: 10px; }
+        #inner2 { display: inline-flex; height: 20px; padding-top: 18px; padding-bottom: 18px; width: 93px; }
+        #direct { display: inline-flex; height: 20px; padding-top: 18px; padding-bottom: 18px; width: 40px; }
+        </style></head><body>
+        <div id="wrap"><span id="outer"><span id="inner"></span></span></div>
+        <div id="wrap2"><span id="outer2">x<span id="inner2"></span></span></div>
+        <div id="wrap3">y<span id="direct"></span></div>
+        </body></html>
+        """);
+    var fetcher158e = new PageFetcher();
+    using var view158e = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher158e), fetcher158e, networkGrant);
+    await view158e.NavigateAsync(new Uri($"http://127.0.0.1:{server158e.Port}/"));
+    await view158e.RunScriptsAsync();
+    view158e.Relayout(1024, 800);
+    double G158e(string expr) => view158e.Evaluate(expr) is double v ? v : -999;
+    Check(G158e("document.getElementById('inner').offsetHeight") == 56,
+        "158e: the inline-flex child keeps its own box (56)");
+    Check(Math.Abs(G158e("document.getElementById('outer').offsetHeight") - 11) < 2.5,
+        "158e: an inline wrapping only an inline-flex reports its own font box (11, Chrome-measured; pre-fix the 56 block box)");
+    Check(G158e("document.getElementById('outer').offsetWidth") == 93,
+        "158e: the inline's width is its content width on the line (93; pre-fix the 300 containing width)");
+    Check(Math.Abs(G158e("document.getElementById('outer2').offsetHeight") - 11) < 2.5 && G158e("document.getElementById('outer2').offsetWidth") == 98,
+        "158e: text plus an inline-flex inside one inline stay on one line (11 tall, 98 wide incl. the text; Chrome-measured)");
+    Check(G158e("document.getElementById('inner2').offsetTop") - G158e("document.getElementById('wrap2').offsetTop") < 12,
+        "158e: the inline-flex sits ON the line, not stacked below the text (pre-fix it stacked at +11)");
+    Check(G158e("document.getElementById('direct').offsetTop") - G158e("document.getElementById('wrap3').offsetTop") < 12 && G158e("document.getElementById('direct').offsetHeight") == 56,
+        "158e: a direct inline-flex child of a block joins the line as an atomic box (pre-fix it stacked as a block)");
+
+    // 158f: an empty-valued custom property is DEFINED.
+    using var server158f = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok158"));
+    server158f.SetRoot("""
+        <html><head><title>158f</title><style>
+        body { margin: 0; }
+        .pm { margin-top: var(--eh, 56px); height: 10px; }
+        #anc1, #anc2, #anc3 { overflow: hidden; }
+        .after { height: 5px; }
+        #anc1 { --eh:; }
+        #anc2 { --eh: 40px; }
+        </style></head><body>
+        <div id="anc1"><div class="pm" id="pm1"></div><div class="after" id="af1"></div></div>
+        <div id="anc2"><div class="pm" id="pm2"></div><div class="after" id="af2"></div></div>
+        <div id="anc3"><div class="pm" id="pm3"></div><div class="after" id="af3"></div></div>
+        </body></html>
+        """);
+    var fetcher158f = new PageFetcher();
+    using var view158f = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher158f), fetcher158f, networkGrant);
+    await view158f.NavigateAsync(new Uri($"http://127.0.0.1:{server158f.Port}/"));
+    await view158f.RunScriptsAsync();
+    view158f.Relayout(1024, 800);
+    double Gap158f(string pm, string anc) =>
+        (view158f.Evaluate($"document.getElementById('{pm}').getBoundingClientRect().top") is double a ? a : -999)
+        - (view158f.Evaluate($"document.getElementById('{anc}').getBoundingClientRect().top") is double b ? b : -999);
+    Check(Gap158f("pm1", "anc1") == 0,
+        "158f: var(--eh, 56px) with --eh defined EMPTY substitutes the empty value - the margin is invalid at computed-value time (gap 0, Chrome-measured; pre-fix the fallback made it 56)");
+    Check(Gap158f("pm2", "anc2") == 40,
+        "158f: var(--eh, 56px) with --eh:40px uses the value (gap 40)");
+    Check(Gap158f("pm3", "anc3") == 56,
+        "158f: var(--eh, 56px) with --eh undefined takes the fallback (gap 56)");
+
+    // 158g: a flex item in a container whose height is FORCED
+    // (cross-axis stretch), not set by a height property: the
+    // column container's main size must come from that forced
+    // size, or flex-grow children stay at their hypothetical
+    // size (kevlar's #guide-inner-content shape).
+    using var server158g = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok158"));
+    server158g.SetRoot("""
+        <html><head><title>158g</title><style>
+        body { margin: 0; }
+        #row { display: flex; height: 200px; width: 300px; }
+        #col { display: flex; flex-direction: column; flex: 1; }
+        #head { height: 40px; }
+        #fill { flex: 1; }
+        </style></head><body>
+        <div id="row"><div id="col"><div id="head"></div><div id="fill"></div></div></div>
+        </body></html>
+        """);
+    var fetcher158g = new PageFetcher();
+    using var view158g = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher158g), fetcher158g, networkGrant);
+    await view158g.NavigateAsync(new Uri($"http://127.0.0.1:{server158g.Port}/"));
+    await view158g.RunScriptsAsync();
+    view158g.Relayout(1024, 800);
+    Check((view158g.Evaluate("document.getElementById('col').offsetHeight") is double colH ? colH : -999) == 200,
+        "158g: the stretched column-flex child takes the row's height (200)");
+    Check((view158g.Evaluate("document.getElementById('fill').offsetHeight") is double fillH ? fillH : -999) == 160,
+        "158g: a flex:1 item fills a stretched column container's remaining main size (160; pre-fix 0 - the container's main size was re-derived from its absent height property)");
+
+    Console.WriteLine("geometry residuals checks passed");
+}
+else Console.WriteLine("158: skipped (no Lexbor/JSC)");
+
+
 
 
 

@@ -932,6 +932,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callRequestSubmit = CallRequestSubmit;
     private static readonly GetPropertyCallback getOpen = GetOpen;
     private static readonly SetPropertyCallback setOpen = SetOpen;
+    private static readonly GetPropertyCallback getHidden = GetHidden;
+    private static readonly SetPropertyCallback setHidden = SetHidden;
     private static readonly GetPropertyCallback getReturnValue = GetReturnValue;
     private static readonly SetPropertyCallback setReturnValue = SetReturnValue;
     private static readonly GetPropertyCallback getSelectionAnchorNode = GetSelectionAnchorNode;
@@ -5257,6 +5259,7 @@ internal sealed class DomBindings : IDisposable
         ("optimum", getGaugeOptimum, setGaugeOptimum, 0),
         ("position", getGaugePosition, null, 0),
         ("open", getOpen, setOpen, 0),
+        ("hidden", getHidden, setHidden, 0),
         ("returnValue", getReturnValue, setReturnValue, 0),
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
@@ -5764,6 +5767,39 @@ internal sealed class DomBindings : IDisposable
         {
             if (on) target.Bindings.document.SetAttribute(target.Node, "open", "");
             else target.Bindings.document.RemoveAttribute(target.Node, "open");
+        });
+    }
+
+    // The hidden IDL reflection (geometry-residuals tranche,
+    // 2026-12-06): a boolean reflection on every element --
+    // the getter is the attribute's presence, the setter adds
+    // or removes it. Kevlar's templates drive whole subtrees
+    // through it (Polymer's hidden bindings set the
+    // PROPERTY), and the app stylesheet hides [hidden] with
+    // display: none !important; without the reflection the
+    // assignment landed as an expando, the attribute never
+    // existed, the selector never matched, and the elements
+    // the app meant to hide -- the mini-guide ally span, the
+    // rich grid's empty title container, the feed nudge's
+    // empty button container -- took layout space instead.
+    private static IntPtr GetHidden(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Element) return JSValueMakeUndefined(ctx);
+        return JSValueMakeBoolean(ctx, target.Node.GetAttribute("hidden") is not null);
+    }
+
+    private static bool SetHidden(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Element) return false;
+        var on = JSValueToBoolean(ctx, value);
+        return Guard(ctx, ref exception, () =>
+        {
+            if (on) target.Bindings.document.SetAttribute(target.Node, "hidden", "");
+            else target.Bindings.document.RemoveAttribute(target.Node, "hidden");
         });
     }
 
