@@ -16729,6 +16729,49 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("223: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 224: percentage table columns (simple-first geometry stage,
+// step 9 follow-up A9-2 -- the archives.gov homepage row). A
+// percentage column's desired width is its percentage of the
+// table's width, floored at min-content: NCT let max-content
+// raise it (max(max-content, percent)), so the 26 percent news
+// column's long links inflated its desired width past the
+// budget and all three columns fell into the over-full shrink --
+// the row read 352.9 / 352.9 / 574.3 against Chrome's
+// 473.6 / 473.6 / 332.8, the news column displaced -241.3.
+// Percentage columns now hold at their desired width while the
+// un-sized columns can absorb a deficit, and when they cannot
+// the percentage columns are satisfied in document order from
+// what remains (Chrome: two 60 percent columns stand 600 and
+// 400, not 500 and 500). Fixture-pinned against Chrome 158
+// through the controlled instrument: q1 is the archives shape
+// at 1000px (370 / 370 / 260), q5/q6 the same shares at the
+// live 1280 in a specified-width and an auto-width table
+// (473.6 / 473.6 / 332.8), q2 the over-100-percent case,
+// q3 the mixed hold, q4 the min-content floor.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var pct224Fetcher = new Pct224Fetcher();
+    using var pct224View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pct224Fetcher), pct224Fetcher, networkGrant);
+    await pct224View.NavigateAsync(new Uri("http://pct224.test/"));
+    pct224View.Relayout(1280, 800);
+    double W224(string id) => double.Parse((string)pct224View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W224("c1") - 370) < 0.6 && Math.Abs(W224("c2") - 370) < 0.6 && Math.Abs(W224("c3") - 260) < 0.6,
+        $"224: page: percentage columns stand at their shares however long their text runs (q1 {W224("c1")} / {W224("c2")} / {W224("c3")}, want 370 / 370 / 260)");
+    Check(Math.Abs(W224("p4a") - 600) < 0.6 && Math.Abs(W224("p4b") - 400) < 0.6,
+        $"224: page: percentages summing past the table are satisfied in document order (q2 {W224("p4a")} / {W224("p4b")}, want 600 / 400)");
+    Check(Math.Abs(W224("p3a") - 250) < 0.6 && Math.Abs(W224("p3b") - 442.86) < 0.6 && Math.Abs(W224("p3c") - 307.14) < 0.6,
+        $"224: page: a held percentage column leaves the rest to the flexible columns (q3 {W224("p3a")} / {W224("p3b")} / {W224("p3c")}, want 250 / 442.86 / 307.14)");
+    Check(Math.Abs(W224("p5a") - 200) < 0.6 && Math.Abs(W224("p5b") - 800) < 0.6,
+        $"224: page: a percentage column floors at its min-content (q4 {W224("p5a")} / {W224("p5b")}, want 200 / 800)");
+    Check(Math.Abs(W224("f1") - 473.6) < 0.6 && Math.Abs(W224("f2") - 473.6) < 0.6 && Math.Abs(W224("f3") - 332.8) < 0.6,
+        $"224: page: the archives row at a specified table width (q5 {W224("f1")} / {W224("f2")} / {W224("f3")}, want 473.6 / 473.6 / 332.8)");
+    Check(Math.Abs(W224("g1") - 473.6) < 0.6 && Math.Abs(W224("g2") - 473.6) < 0.6 && Math.Abs(W224("g3") - 332.8) < 0.6,
+        $"224: page: the archives row at an auto table width (q6 {W224("g1")} / {W224("g2")} / {W224("g3")}, want 473.6 / 473.6 / 332.8)");
+}
+else Console.WriteLine("224: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21565,6 +21608,57 @@ sealed class Ratio218Fetcher : PageFetcher
         "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         "/vb.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly)),
         "/one.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgOneDimension)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 224 page: percentage-column
+/// tables -- the archives.gov shares in specified and auto
+/// tables, percentages summing past the table, a mixed hold,
+/// and the min-content floor.</summary>
+sealed class Pct224Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; }"
+        + "table { border-collapse: separate; border-spacing: 0; } td { padding: 0; }"
+        + "#q1 { display: table; width: 1000px; } #q1 .cell { display: table-cell; }"
+        + "#q1a { width: 37%; } #q1b { width: 37%; } #q1c { width: 26%; }"
+        + "#p3 { width: 1000px; } #p3a { width: 25%; }"
+        + "#p4 { width: 1000px; } #p4a { width: 60%; } #p4b { width: 60%; }"
+        + "#p5 { width: 1000px; } #p5a { width: 10%; }"
+        + ".rigid { display: block; width: 200px; height: 10px; }"
+        + ".tbl { display: table; } .tbl .cell { display: table-cell; height: 380px; }"
+        + "#q5 { width: 1280px; }"
+        + ".w37 { width: 37%; } .w26 { width: 26%; }"
+        + ".feature { position: relative; width: 100%; height: 380px; }"
+        + ".fill { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }"
+        + "</style></head><body>"
+        + "<div id=\"q1\"><section id=\"c1\" class=\"cell\" style=\"width:37%\">Short</section><section id=\"c2\" class=\"cell\" style=\"width:37%\">Brief</section><section id=\"c3\" class=\"cell\" style=\"width:26%\">A much longer headline text that keeps going with several words in it</section></div>"
+        + "<table id=\"p4\"><tr><td id=\"p4a\">Sixty percent column one</td><td id=\"p4b\">Sixty percent column two</td></tr></table>"
+        + "<table id=\"p3\"><tr><td id=\"p3a\">Held quarter</td><td id=\"p3b\">Flexible text with several words to wrap and size</td><td id=\"p3c\">More flexible text here with words</td></tr></table>"
+        + "<table id=\"p5\"><tr><td id=\"p5a\"><span class=\"rigid\"></span></td><td id=\"p5b\">The rest of the table takes what the floored column leaves behind it</td></tr></table>"
+        + "<div id=\"q5\" class=\"tbl\"><section id=\"f1\" class=\"cell w37\"><div class=\"feature\"><div class=\"fill\"></div></div></section><section id=\"f2\" class=\"cell w37\"><div class=\"feature\"><div class=\"fill\"></div></div></section><section id=\"f3\" class=\"cell w26\"><h2>Archives News</h2><ul><li><a href=\"/x\">Free and Independent: Special Major Exhibition Opens as a Celebration of the Declaration</a></li><li><a href=\"/y\">Freedom Plane National Tour takes flight</a></li></ul></section></div>"
+        + "<div id=\"q6\" class=\"tbl\"><section id=\"g1\" class=\"cell w37\"><div class=\"feature\"><div class=\"fill\"></div></div></section><section id=\"g2\" class=\"cell w37\"><div class=\"feature\"><div class=\"fill\"></div></div></section><section id=\"g3\" class=\"cell w26\"><h2>Archives News</h2><ul><li><a href=\"/x\">Free and Independent: Special Major Exhibition Opens as a Celebration of the Declaration</a></li><li><a href=\"/y\">Freedom Plane National Tour takes flight</a></li></ul></section></div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
     };
 
