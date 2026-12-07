@@ -1572,3 +1572,59 @@ Evidence reference.
   container's width, the rest of the page normal. Checks
   2916/0 (section 195's 10 the only additions), ParityChecks
   exit 0.
+  ITEM 2 -- SPECULATIVE-LAYOUT STATE ISOLATION (Checks
+  section 196, LANDED). The gate's Q4 named the section 184
+  float-narrowing probes; the audit covered every LayoutBox /
+  LayoutRun call site in DocumentLayout. FIVE speculative
+  sites found: (1) the section 184 attempts in block layout
+  (an initial probe, up to five definite-width attempts, up
+  to two auto-width attempts, all against the real
+  PositionedScope); (2) the flex column content measure
+  (ContentMain -- its result is a height only, the item is
+  laid out again at placement); (3) the flex column run-entry
+  measure (height only, re-laid at placement); (4) the flex
+  stretch re-layout (the natural layout is discarded when
+  align-items: stretch re-lays the item at the line's cross
+  size); (5) the grid stretch re-layout (the natural measure
+  is discarded when the item is re-laid at its area height).
+  Clean by construction or by fixture, unchanged: the
+  section 188 flex abspos probe (throwaway scope), the BFC
+  float contexts (a probed child is itself a BFC, so its
+  subtree's floats stay inside it), table cells and captions
+  (laid once), grid natural measures (kept unless stretched),
+  run floats and inline-blocks (kept layouts), the intrinsic
+  sizing walks (pure, no layout). Fix (engine 9a78d9f): two
+  primitives -- RollbackScope (drop a discarded attempt's
+  registrations from the scope's tail; the section 184
+  attempts roll back before each attempt so only the kept
+  attempt's survive) and ReplaceScopeRange (remove a
+  discarded layout's mid-list range, register the
+  replacement in its place, restore the tail after it, so
+  registration order is unchanged; the stretch re-layouts
+  record each item's range as they lay out and replace it
+  when they re-lay). Pure measures (2) and (3) run against a
+  throwaway scope instead. Evidence: the new section's first
+  geometry check, run against the unfixed engine, read the
+  gate's failure verbatim (8/58, 250x30, 2 fragments); the
+  control shape (no probes) read 1 fragment in both states.
+  Post-fix the three gate shapes match Chrome exactly
+  through the instrument (208/58, 208/76, 8/158, all 50x30)
+  and every audited site ends with exactly one fragment for
+  its positioned descendant. Checks 2924/0 (section 196's 8
+  the only additions; the first gate attempt stopped at
+  ok=212 on the known AbortSignal.timeout flake, the re-run
+  was clean), ParityChecks exit 0.
+  ADJACENT FINDING (not this item; recorded for the stage):
+  a positioned descendant with no insets inside a flex or
+  grid item takes its static position from the item's
+  MEASURE-ORIGIN layout (items are laid out at (0,0) and
+  their fragments translated into place; the descendant's
+  registration is not translated). Fixtures f1-f4
+  (C:\dev\cb-fix\r2): NCT reads the descendant at (0,50) /
+  (0,0) / (0,20) / (0,20) against Chrome's (8,58) / (8,8) /
+  (8,28) / (8,28) -- the kept layout's own registration, not
+  an abandoned candidate's, so it is a static-position
+  mechanism question (registration-time translation or
+  resolution against the final position), separate from
+  isolation. It affects any no-inset abspos descendant of a
+  flex/grid item, probe or no probe.
