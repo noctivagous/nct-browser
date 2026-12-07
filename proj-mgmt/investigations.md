@@ -2281,6 +2281,178 @@ Evidence reference.
   the stage's acceptance is step 9's Group A measurement at
   the foundation band.
 
+- **Step 9 addendum -- Group A acceptance measurement at the
+  foundation band (2026-12-07):** MEASUREMENT ONLY, no product
+  change. The step-8 tree measured -- snapshot
+  20261207-203012-fd6a961e (browser 0362cf0 / engine 46a685b,
+  dirty=false; HEAD bcfa2f3 is records-only on 0362cf0) vs
+  Chrome for Testing 158.0.8127.88, UA pinned identically,
+  1280x800, --settle stable, tolerance 1px, layout category --
+  the gate run's settings exactly. Gates on the measured tree:
+  Checks defaults 3141 / 0, ParityChecks exit 0; kevlar
+  bb-replay 1315 elements / 0 diagnostics, identical. Three
+  runs per site; the figures below are the per-metric medians
+  (the three runs agreed closely on every site; raw outputs
+  in C:\dev\sf9 on the rig). The band in force is the
+  FOUNDATION BAND: 8px on every edge (staged-tolerance
+  policy, ledger). A site is called AT BAND when at least
+  95% of its paired boxes are within band and every
+  out-of-band cluster is a recorded non-mechanism item; the
+  shares are printed either way, so the verdicts can be
+  re-read against any threshold.
+  PER-SITE (paired / within 1px / within band (share) /
+  median edge / height-exact; gate -> step 9):
+  - Hacker News: 744/523/729 (98.0%) /0.43/707 ->
+    726/524/724 (99.7%) /0.40/690. AT BAND. The paired-count
+    delta is front-page story rotation (the step-7 close
+    read 732 paired); the entire out-of-band set is two
+    boxes, the search FORM and its INPUT at dy +9.0 -- the
+    form-control class (follow-up S9-5).
+  - SQLite: 104/47/55 (52.9%) /3.97/75 ->
+    112/101/111 (99.1%) /0.38/86. AT BAND. Section 206's
+    nested-list UA margins were this page's whole geometry
+    story. One out-of-band box remains: BODY itself at
+    dh -132 with every content box within band (follow-up
+    S9-6).
+  - arXiv: 351/271/322 (91.7%) /0.43/320 ->
+    351/282/334 (95.2%) /0.41/321. AT BAND on geometry
+    mechanisms. The out-of-band mass (17 boxes) is the
+    #ds-site-header-nav cluster and its search toggle --
+    the script-state divergence recorded in investigation
+    (i) (NCT renders the header's collapsed state from
+    unreduced script state), a leads-backlog item, not a
+    layout mechanism; the footer nav spans ride at dy -9.9
+    in the same header/footer area.
+  - Wikipedia: 1120/202/674 (60.2%) /5.24/962 ->
+    1112/222/783 (70.4%) /4.43/970. NOT at band. The steps
+    6-7 gains held exactly (the step-7 close read
+    1112/222/4.43/970). Residuals: W9-1, W9-2, W9-3 below.
+  - kernel.org: 265/35/140 (52.8%) /7.76/116 ->
+    265/87/162 (61.1%) /5.38/121. NOT at band, and the
+    residual is a single mechanism: all 103 out-of-band
+    boxes are #releases table cells and their links
+    (dx -23..-27, dw +5..+6) -- family A remainder (a),
+    the unsized-column distribution (Chrome distributes
+    the excess in proportion to max-content; NCT's plain
+    branch in proportion to (max - min)), sharpened by
+    step 7's probes and now measured as this page's whole
+    remainder.
+  - Gutenberg: 334/11/15 (4.5%) /218.65/166 ->
+    334/96/135 (40.4%) /16.14/169. NOT at band. Sections
+    202 (calc) and 203 (line-clamp) transformed the page
+    (median edge 218.65 -> 16.14); what remains is G9-1
+    and G9-2 below.
+  - archives.gov -- MEASURED UNADAPTED (first controlled
+    measurement): 246/13/13 (5.3%) /29.14/85. NOT at band.
+    Decomposition A9-1 and A9-2 below; 196 of its 233
+    out-of-band boxes carry only the uniform dy -29.1
+    displacement those two items produce.
+  - slashdot.org -- MEASURED UNADAPTED (first controlled
+    measurement; admitted to the document group
+    2026-12-07): 775/119/145 (18.7%) /36.95/505. NOT at
+    band. Decomposition S9-1..S9-5 below.
+  AGGREGATE: 3921 paired, 2407 within band (61.4%); the
+  original gate six: 2900 paired, 2249 within band (77.6%).
+  REGRESSIONS: none. Every measured site's within-1px
+  count and median edge improved or held against the gate;
+  paired-count deltas (Wikipedia -8, Hacker News -18,
+  SQLite +8) are live-content rotation, corroborated by
+  the step 6/7 closes reading the same counts.
+  STAGE VERDICT at the foundation band (8px): three of the
+  eight Group A sites are at band (Hacker News, SQLite,
+  arXiv with its script-state caveat); Group A in aggregate
+  does NOT yet meet the foundation band. The planned
+  correction sequence generalised across the six gate
+  sites' constructions; it did not generalise to the two
+  unadapted sites, whose residuals are float displacement,
+  list participation, inter-article spacing and form
+  controls -- constructions the K-families touched only in
+  their gate-site forms. The stage remains open on the
+  follow-up items below, not closed over them.
+  FOLLOW-UP ITEMS (named; fixture questions; no fixes in
+  this step):
+  - A9-1 (archives, header logo): #logo holds an <a>
+    (Chrome h 62.0) that generates NO box in NCT's dump;
+    #logo reads h 50 against Chrome's 112.0, and the page
+    header's dh -29.1 starts the page-wide dy cascade.
+    Fixture question: a block div > inline anchor >
+    replaced content (the site logo image) -- why does
+    the anchor contribute no height (and no box) in NCT?
+    Family B participation / box generation.
+  - A9-2 (archives, floated regions): #home-news reads
+    dx -241.3 / dw +241.3 with right edges aligned (a
+    241px left displacement Chrome applies and NCT does
+    not; the section's links reflow at the wider width,
+    dh -19.8 each), and the homepage feature blocks read
+    dw -121.2. Fixture question: a floated 241px left
+    region beside an auto-width block -- does the block's
+    box fail to be displaced? Family A float placement.
+  - G9-1 (gutenberg, column distribution): the two
+    category columns trade exactly 67px (column 1 dw +67,
+    column 2 dx +67 / dw -67); the narrower column's
+    lists gain a line (ul dh +24), the wider column's
+    lose one (li dh -24), and 115 boxes below ride the
+    dy+ consequence. Fixture question: what construction
+    (flex, grid, multicol, floats) distributes the pair,
+    and which share rule differs by 67px?
+  - G9-2 (gutenberg, search form): the header search
+    INPUT reads dw -177.4 / dh -22.0 and its BUTTON
+    dx -424. Fixture question: the form's sizing and
+    placement rule for the input and the button that
+    follows it -- the control-metrics class plus the
+    form's own layout.
+  - W9-1 (wikipedia, dropdown intrinsic width): the two
+    Vector dropdown panels' labels read dw -105..-110
+    (149 boxes): the panels' shrink-to-fit width is ~108
+    narrower in NCT with no height change. Fixture
+    question: max-content measurement of the panels'
+    form/label content.
+  - W9-2 (wikipedia, mp-upper reflow): inline links in
+    the #mp-upper table cells displace by up to dx +492 /
+    dy +28, one link at dh -26 (a line lost), and one
+    #mwLg language-list item reads dw +454 / dh +26.
+    Fixture questions: line breaking of a long inline run
+    inside a table cell at near-identical cell widths
+    (family D), and the language list's column rule.
+  - W9-3 (wikipedia, footer lists): #footer-icons reads
+    dx +108 / dh +56 and #footer-poweredbyico dy +99 --
+    the footer icon/places lists wrap or stack where
+    Chrome keeps a row. Family A list/float participation.
+  - S9-1 (slashdot, inter-article spacing): the 19
+    article boxes are height-exact (dh +0.4) yet their dy
+    drifts 0 -> -77.5 in ~-10 steps -- ~10px is lost
+    BETWEEN articles, and a subset of article HEADERs
+    reads dh -10.1. Fixture questions: margin collapsing
+    across the article boundary (or a separator element's
+    height), and what distinguishes the -10.1 headers.
+  - S9-2 (slashdot, byline offset): inside the first
+    articles, at article dy 0, the #details byline row
+    reads dy +22.4 / dx -30. Fixture question: float
+    participation in the article head (the story icon) --
+    does the byline clear a float in NCT that it rides
+    beside in Chrome? Family A float/line sharing,
+    adjacent to section 214.
+  - S9-3 (slashdot, sidebar list): #mostdiscussed item
+    spans read dw +224 with dy growing +19 per item.
+    Fixture question: the span's inline/block
+    participation and the per-item height it produces.
+  - S9-4 (slashdot, hidden labels): ~10 spans carry
+    dx +/-9999 or -1087..-1227 -- visually-hidden label
+    spans the two engines place at different off-canvas
+    positions. A pairing class for offscreen-positioned
+    text; small, recorded for completeness.
+  - S9-5 (slashdot + hacker news, form controls): the
+    search INPUT reads dh -17.0 (Slashdot), and the HN
+    search FORM/INPUT pair reads dy +9.0 -- the standing
+    control-metrics backlog item, now measured on two
+    Group A pages.
+  - S9-6 (sqlite, body tail): BODY dh -132 with all
+    content within band. Fixture question: what
+    contributes the last 132px of Chrome's body height
+    (trailing margin, out-of-flow content) that NCT's
+    body does not carry?
+
+
 ## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
 
 Source: the user's reading of the published front-info page, relayed

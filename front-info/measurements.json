@@ -118,6 +118,131 @@
             },
             "snapshot": "20261207-091847-94e051cb",
             "viewport": "1280x800"
+        },
+        {
+            "bandPx": 8,
+            "browserRevision": "bcfa2f3",
+            "chromeVersion": "Chrome for Testing 158.0.8127.88",
+            "date": "2026-12-07",
+            "engineRevision": "46a685b",
+            "id": "group-a-acceptance-2026-12-07",
+            "sites": {
+                "apple-com": {
+                    "status": "not-measured"
+                },
+                "archives-gov": {
+                    "medianEdgePx": 29.14,
+                    "paired": 246,
+                    "status": "measured",
+                    "withinBand": 13,
+                    "withinBandShare": 5.3
+                },
+                "arxiv-org": {
+                    "medianEdgePx": 0.41,
+                    "paired": 351,
+                    "status": "measured",
+                    "withinBand": 334,
+                    "withinBandShare": 95.2
+                },
+                "commons-wikimedia-org": {
+                    "status": "not-measured"
+                },
+                "debian-org": {
+                    "status": "not-measured"
+                },
+                "developer-mozilla-org": {
+                    "status": "not-measured"
+                },
+                "duckduckgo-com": {
+                    "status": "not-measured"
+                },
+                "en-cppreference-com": {
+                    "status": "not-measured"
+                },
+                "en-wikipedia-org": {
+                    "medianEdgePx": 4.43,
+                    "paired": 1112,
+                    "status": "measured",
+                    "withinBand": 783,
+                    "withinBandShare": 70.4
+                },
+                "github-com": {
+                    "status": "not-measured"
+                },
+                "gov-uk": {
+                    "status": "not-measured"
+                },
+                "gutenberg-org": {
+                    "medianEdgePx": 16.14,
+                    "paired": 334,
+                    "status": "measured",
+                    "withinBand": 135,
+                    "withinBandShare": 40.4
+                },
+                "html-spec-whatwg-org": {
+                    "status": "not-measured"
+                },
+                "kernel-org": {
+                    "medianEdgePx": 5.38,
+                    "paired": 265,
+                    "status": "measured",
+                    "withinBand": 162,
+                    "withinBandShare": 61.1
+                },
+                "loc-gov": {
+                    "status": "not-measured"
+                },
+                "mozilla-org": {
+                    "status": "not-measured"
+                },
+                "nasa-gov": {
+                    "status": "not-measured"
+                },
+                "news-ycombinator-com": {
+                    "medianEdgePx": 0.4,
+                    "paired": 726,
+                    "status": "measured",
+                    "withinBand": 724,
+                    "withinBandShare": 99.7
+                },
+                "nps-gov": {
+                    "status": "not-measured"
+                },
+                "openstreetmap-org": {
+                    "status": "not-measured"
+                },
+                "python-org": {
+                    "status": "not-measured"
+                },
+                "rust-lang-org": {
+                    "status": "not-measured"
+                },
+                "slashdot-org": {
+                    "medianEdgePx": 36.95,
+                    "paired": 775,
+                    "status": "measured",
+                    "withinBand": 145,
+                    "withinBandShare": 18.7
+                },
+                "sqlite-org": {
+                    "medianEdgePx": 0.38,
+                    "paired": 112,
+                    "status": "measured",
+                    "withinBand": 111,
+                    "withinBandShare": 99.1
+                },
+                "tomshardware-com": {
+                    "status": "not-measured"
+                },
+                "usa-gov": {
+                    "status": "not-measured"
+                },
+                "weather-gov": {
+                    "status": "not-measured"
+                }
+            },
+            "snapshot": "20261207-203012-fd6a961e",
+            "viewport": "1280x800"
         }
     ],
     "version": 1
