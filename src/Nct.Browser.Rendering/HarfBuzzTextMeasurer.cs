@@ -49,6 +49,18 @@ public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
         return new(new Size(width, height), baseline, ascent + descent);
     }
 
+    /// <summary>The x-height of the face's primary typeface at the
+    /// given size -- the ex unit's basis -- from the font's metrics
+    /// through Skia; when the font carries no x-height, the CSS
+    /// fallback of half the font size stands in.</summary>
+    public double? XHeight(double fontSize, FontFace face)
+    {
+        var primary = FontResolver.Resolve(face);
+        using var font = new SKFont(primary, (float)fontSize);
+        var xHeight = font.Metrics.XHeight;
+        return xHeight > 0 ? xHeight : fontSize * 0.5;
+    }
+
     /// <summary>Per-character advances over the same fallback segmentation
     /// Measure uses, so cluster slices and whole-word widths agree.</summary>
     public IReadOnlyList<double>? ClusterAdvances(string text, double fontSize, FontFace face)

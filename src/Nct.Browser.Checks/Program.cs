@@ -14192,6 +14192,47 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("177: skipped (no Lexbor/JSC)");
 
+// ---- 178. The ex length unit (simple-first geometry stage,
+// step 2, cluster K1 signature 3's real mechanism). CssLengthUnit
+// had no Ex: 1ex failed to parse and any ex length silently
+// resolved to nothing -- on sqlite.org the sponsor images'
+// padding:1ex vanished, leaving their boxes one padding short on
+// every side (the census read the residue as an SVG sizing
+// error; the sponsors are raster images, and their order is
+// randomized per load). Ex now resolves against the font's
+// x-height, measured through the text measurer like ch, with the
+// host supplying real metrics (and the CSS half-em fallback when
+// a font carries no x-height).
+{
+    var ctx178 = new CssLengthContext(16, 16, null, 1280, 800, 0, ExSize: 7);
+    Check(CssCalc.Parse("2ex").ResolveLength(ctx178) == 14,
+        "178: calc 2ex resolves against the context x-height");
+    Check(CssLength.Parse("1.5ex").Resolve(ctx178) == 10.5,
+        "178: 1.5ex resolves against the context x-height");
+    Check(CssLength.Parse("1ex").Resolve(new CssLengthContext(16, 16, null, 1280, 800)) is null,
+        "178: ex without a measured x-height is unset, like ch");
+    Console.WriteLine("ex unit checks passed");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher178 = new K1ImageFetcher();
+    using var view178 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher178), fetcher178, networkGrant);
+    await view178.NavigateAsync(new Uri("https://k1-178.test/"));
+    for (var i = 0; i < 300 && view178.ImageCount < 1; i++) { view178.PumpScriptTasks(); await Task.Delay(10); }
+    view178.Relayout(1280, 800);
+    double Rect178(string id, string dim) => double.Parse((string)view178.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    double padW178 = Rect178("x1", "width") - 200, padH178 = Rect178("x1", "height") - 100;
+    Check(padW178 > 8 && padW178 < 22,
+        $"178: padding:1ex on a 200x100 image adds a real padding (total width delta {padW178}, want twice a 16px font's x-height)");
+    Check(Math.Abs(padW178 - padH178) < 0.6,
+        $"178: the ex padding is the same on both axes (width delta {padW178}, height delta {padH178})");
+    Check(Math.Abs(Rect178("x2", "width") - 5 * padW178) < 1.2,
+        $"178: width:10ex uses the same x-height (got {Rect178("x2", "width")}, want {5 * padW178})");
+    Console.WriteLine("ex layout checks passed");
+}
+else Console.WriteLine("178: layout part skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -14621,6 +14662,11 @@ sealed class K1ImageFetcher : PageFetcher
         + "<div id=\"v5\" style=\"width:120px; aspect-ratio: 16 / 9\"><div style=\"height:40px\"></div></div>"
         + "</body></html>";
 
+    private const string Html178 = "<html><head><style>body { margin: 0; }</style></head><body>"
+        + "<img id=\"x1\" src=\"/sq.png\" style=\"width:200px; padding:1ex\">"
+        + "<div id=\"x2\" style=\"width:10ex; height:10px\"></div>"
+        + "</body></html>";
+
     private const string SvgViewBoxOnly = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 246.98 111.12\"><rect width=\"246.98\" height=\"111.12\" fill=\"#c00\"/></svg>";
 
     private static FetchedPage Serve(Uri uri)
@@ -14629,6 +14675,11 @@ sealed class K1ImageFetcher : PageFetcher
         {
             if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html175));
             if (uri.AbsolutePath == "/big.png") return new FetchedPage(uri, 200, "image/png", null, Png(960, 640));
+        }
+        if (uri.Host == "k1-178.test")
+        {
+            if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html178));
+            if (uri.AbsolutePath == "/sq.png") return new FetchedPage(uri, 200, "image/png", null, Png(200, 100));
         }
         if (uri.Host == "k1-177.test")
         {
