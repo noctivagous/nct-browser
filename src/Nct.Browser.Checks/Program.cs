@@ -14571,6 +14571,34 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("187: skipped (no Lexbor/JSC)");
 
+// ---- 188. The static position of an out-of-flow flex child
+// (simple-first geometry stage, step 2, cluster K3: the
+// visually-hidden labels). An absolutely positioned child of
+// a flex container with auto insets takes its static
+// position, which for a flex container is its position as
+// the sole flex item -- justify-content along the main axis,
+// align-items / align-self across it. NCT recorded the
+// container's content origin, so a centred 1x1 hidden label
+// in a centred flex button sat at the button's top-left
+// corner instead of its centre (and arXiv's skip link
+// rendered at the header's corner instead of its end). The
+// flex collection site now measures the child at its
+// fit-content size and records the sole-item position.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher188 = new K3PageFetcher();
+    using var view188 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher188), fetcher188, networkGrant);
+    await view188.NavigateAsync(new Uri("https://k3-188.test/"));
+    view188.Relayout(1280, 800);
+    double Rect188(string id, string dim) => double.Parse((string)view188.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect188("hid", "left") - 199.5) < 0.6 && Math.Abs(Rect188("hid", "top") - 29.5) < 0.6,
+        $"188: a centred abspos child takes the sole-item position (got {Rect188("hid", "left")},{Rect188("hid", "top")}, want 199.5,29.5)");
+    Check(Math.Abs(Rect188("hid2", "left") - Rect188("bar2", "left") - 390) < 0.6 && Math.Abs(Rect188("hid2", "top") - Rect188("bar2", "top") - 50) < 0.6,
+        $"188: a flex-end abspos child takes the end position (offsets {Rect188("hid2", "left") - Rect188("bar2", "left")},{Rect188("hid2", "top") - Rect188("bar2", "top")}, want 390,50)");
+    Console.WriteLine("abspos static position checks passed");
+}
+else Console.WriteLine("188: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -15075,6 +15103,16 @@ sealed class K3PageFetcher : PageFetcher
         + "<div id=\"g4\"><div class=\"g4cell\"></div><div class=\"g4cell\"></div><div class=\"g4cell\" id=\"g4c\"></div></div>"
         + "</body></html>";
 
+    private const string Html188 = "<html><head><style>body{margin:0}"
+        + "#bar{display:flex;justify-content:center;align-items:center;width:400px;height:60px;position:relative}"
+        + "#hid{position:absolute;width:1px;height:1px;overflow:hidden}"
+        + "#bar2{display:flex;justify-content:flex-end;align-items:flex-end;width:400px;height:60px;position:relative}"
+        + "#hid2{position:absolute;width:10px;height:10px}"
+        + "</style></head><body>"
+        + "<div id=\"bar\"><span id=\"hid\"></span></div>"
+        + "<div id=\"bar2\"><span id=\"hid2\"></span></div>"
+        + "</body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
@@ -15085,6 +15123,7 @@ sealed class K3PageFetcher : PageFetcher
         ["k3-185.test"] = Html185,
         ["k3-186.test"] = Html186,
         ["k3-187.test"] = Html187,
+        ["k3-188.test"] = Html188,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
