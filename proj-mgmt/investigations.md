@@ -1923,3 +1923,349 @@ Evidence reference.
   on the rebased tree (2998 / 0) before the push. Heads: engine
   7cb1de8, browser 59cd5e9; refreshed Debug snapshot
   20261207-122528-921086f9 (dirty=false).
+
+## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
+
+Source: the user's reading of the published front-info page, relayed
+as seven leads plus five follow-on instances (MDN and Apple navs,
+weather.gov gradient, Apple hero, OpenStreetMap title wrap, three
+Wikimedia Commons items, the Gutenberg slogan heading, the NPS wolf
+background). Diagnosis only; no product code changed. Measuring
+tree: snapshot 20261207-120133-b496c271, built from worktree
+C:\dev\nct-leads at browser 7377361 (correctness block through
+section 201) with the engine pinned at 37183361 (source staged from
+the nct-yt1 checkout of the same pin; the snapshot self-reports
+engine 028a8b14 / dirty=true from the staging, not from content).
+Instrument: the controlled layout-compare (Chrome for Testing
+158.0.8127.88, UA pinned, 1280x800, settle stable) plus pixel
+sampling of both engines' viewport screenshots. Fixture battery:
+C:\dev\leads-fix (46 pages, five batteries). Family letters are the
+gate addendum's (A flow/height, B replaced elements, C CSS values,
+D line construction).
+
+Lead 1 -- list markers: CONFIRMED, three levels deep. The engine UA
+sheet (Cascade.CreateUserAgent) gives ul/ol margins and padding but
+no list-style-type disc/decimal rules; li is display:block (no
+list-item concept); nothing in box generation or paint produces a
+marker. Fixtures m1 (bare lists), m2 (author list-style-type:
+square / upper-roman), m3 (list-style:none control): boxes identical
+to Chrome's in all three; the marker zone is pixel-empty in NCT for
+m1 and m2 (Chrome paints disc and square respectively), and m3's
+control is empty in both. New capability item, not in families A-D:
+marker box generation + paint, with the UA defaults in front of it.
+
+Lead 2a -- vertical navs, three sites, three DIFFERENT mechanisms;
+the one-shared-mechanism hypothesis is refuted with fixtures.
+- MDN: range-syntax media queries are never evaluated. .menu is
+  display:flex only inside @media (width > 1044px); fixture n4
+  reproduces the vertical stack exactly (tabs full-width in NCT,
+  one row in Chrome), and matchMedia probe n6 q3 reads
+  (width > 1044px) as false at the same viewport where classic
+  queries read correctly. Discriminator n14: (min-width:1200px),
+  (min-width:1100px) and (width:1280px) all match in NCT, and
+  (width:1024px) does not -- the media evaluator's width is 1280
+  and classic forms are correct; only the range forms (>, >=, <,
+  <=, chained) fail, in @media and in matchMedia alike. The live
+  MDN dump shows the tabs stacked (menu__tab rows 1280 wide).
+  Family C (media evaluation is value-layer adjacent; recorded as
+  its own item: range-syntax media features).
+- arXiv: NOT a stylesheet mechanism. Fixtures n7 (collapsed,
+  nav display:none honoured), n7b (collapsed+open column, matches
+  Chrome), n8 (uncollapsed row, matches Chrome) exonerate the DS
+  cascade; n6/n13 exonerate the phone-fold script path
+  (matchMedia("(max-width: 599px)") reads false at head-script and
+  body-script time). But the live NCT dump carries
+  is-nav-collapsed on the header AND is-open on the nav, where the
+  served markup carries neither: the divergence is in the page's
+  script-measured state (the fit-based React-hosted header variant
+  is the remaining path; its bundle was not reduced here). A
+  script-state divergence, recorded as such; not family A-D.
+  Side observation from n7/n8: a flex item's margin-right:auto
+  does not absorb free space in NCT (the logo packs right with
+  justify-content:flex-end instead of staying left) -- a small
+  family A flex item for the backlog. Side observation from n13:
+  NCT reports window.innerWidth 1024 at a 1280 window (the host
+  window is physical pixels under 125% display scaling) while
+  layout and media evaluate at 1280 -- pages branching on
+  innerWidth see a different width than pages branching on media
+  queries.
+- Apple: the nav list itself is correct (fixtures n3, n10, n12
+  match Chrome box for box, and the live dump has the list at
+  1040x44 horizontal). The symptom is the closed flyout painting:
+  NCT computes visibility:hidden on the flyout subtrees (live
+  report styles) but paints them anyway (the flyout lays out at
+  949x484 and its rows are the vertical list the user saw). Same
+  mechanism as Commons (a) below: hidden-state paint. New
+  paint-layer item: visibility and opacity do not suppress paint.
+
+Lead 2b -- arXiv links black: CONFIRMED, UA-sheet gap (joins lead
+1's UA class). NCT's UA sheet has no a rule at all: fixture v1
+(no author CSS) paints links (0,0,0) in NCT against Chrome's
+(0,0,238); v2 proves author a{color} works in NCT; v3 proves
+a:link is honoured and a:visited is NOT matched on unvisited
+links (correct). The :visited framing is a red herring -- both
+captures use fresh profiles; the live links carry no author
+colour, so the difference is the missing UA link colour and
+underline. Family: UA sheet completeness (with lead 1).
+
+Lead 3 -- Gutenberg "New Releases": CONFIRMED as the recorded
+family D line-clamp item, not a new one. There is no text-overflow
+declaration in the sheet; the user's three observations map to
+the flex rail's overflow-x:auto (the "horizontal overflow"), the
+clamp's ellipsis (the "ellipsis"), and the height the clamp
+imposes (the "fixed height"). Fixture g1 (the rail shape): title
+spans 73.0 high in NCT against 57 in Chrome; g2 (clamp alone):
+92.0 against 57 -- NCT wraps past three lines, no clamp. g3 adds
+a sibling finding: with white-space:nowrap + overflow:hidden +
+text-overflow:ellipsis, NCT WRAPS the text (3 lines, box 54
+against Chrome's 18) -- white-space:nowrap does not reach line
+construction, joining the gate's family D white-space leg (pre,
+pre-line) with a third value. Placement: family D, the line-clamp
+slice, with nowrap named as part of the same line-construction
+block.
+
+Lead 4 -- SQLite logo gradient: CONFIRMED as the K6 remainder,
+unchanged. The real sqlite370_banner.svg carries two fills
+referencing url(#linearGradient51); fixture s1 (the real banner
+as <img>) shows the gradient region pixel-white in NCT where
+Chrome paints the ramp, while the solid #0f80cc path paints in
+both; s2/s3 (minimal linearGradient rect) paint nothing in NCT
+as <img> and as inline SVG alike. SvgPainter's gradient boundary
+is the whole mechanism; family: SVG paint (K6 remainder, the
+separable linear-gradient slice).
+
+Lead 5a -- Debian header logo absent: REFUTED on the measuring
+tree. The real openlogo-50.png (interlaced) and a de-interlaced
+copy both paint identically in NCT and Chrome (fixture d1/d1b,
+same dominant colours including the swirl red); the live
+debian.org run generates the 50x61 box at the header and the
+swirl's red pixels are present in NCT's live screenshot. The
+published capture's alt-text rendering is consistent with a
+one-off load failure in that capture (the same night's runs
+record network failures on other sites), not a code path. No
+mechanism reproduces; recorded as refuted with the transient
+caveat.
+Lead 5b -- DebConf photo stretched: CONFIRMED, family B paint
+leg. Fixture d2 (the page's exact declarations: max-width:96%,
+max-height:400px, object-fit:contain, attrs 1024x751 in a 620px
+column): the BOX matches Chrome exactly (595x420 both), and the
+d3 constraint variants match Chrome on every leg -- the K1
+sizing contract is intact. The difference is paint: Chrome
+letterboxes the photo inside the box (content spans x 33..577),
+NCT stretches the raster to the full content box (x 8..602).
+object-fit:contain is not applied in replaced-element paint.
+Family B, paint leg (the sizing axes are proven good).
+
+Lead 6a -- cppreference header floats: CONFIRMED. The header's
+right side is two float:right divs (search, then personal)
+after an inline h5 in a 780px relative container. Fixture c1:
+Chrome puts both floats on the title's line (y=8); NCT puts
+both on the NEXT line (y=26, below the 18px container, which
+does not grow). Float placement does not share the current
+line with preceding inline content. Family A (float placement;
+adjacent to section 184's float work, a distinct sub-mechanism:
+float vs the line it is floated from).
+Lead 6b -- the C++ reference box border: CONFIRMED, refined by
+fixtures. The box outline is composed of single-side cell
+borders (.mainpagetable tr.row td border-bottom, first/last
+child border-left/right). NCT paints a border only when all
+four sides are set: c4 (td{border:2px solid} paints; td and div
+border-bottom alone do not), c5 (border-top alone: 0 red pixels
+against Chrome's 802 across the battery; border-left alone: 0
+green against 80; all-sides by shorthand or by longhands paints
+in both; a single-side colour override on a four-side border is
+also lost). Outline does not paint either (c2 b3: white in NCT,
+red in Chrome). New paint-layer item: single-side borders and
+outline. (c2's div with border:solid 1px silver paints a lighter
+grey in NCT, 223 against Chrome's 192 -- a colour-value shade
+difference recorded as a minor side observation.)
+Lead 6c -- header gradient / weather.gov: the two named sites
+share ONE mechanism, and it is not a gradient mechanism.
+cppreference's fade is a background-image strip (page-fade.png,
+repeat-x, positioned bottom); weather.gov's falloff is a
+background-image strip (bg.png 1600x50, white-centred, repeat-y
+center on body over #C5E5F5). Fixtures c3 and b2/b3 reproduce
+both absences exactly. The general fixture b5 shows ANY
+background-image (no-repeat or repeat) paints nothing in NCT;
+b4 (NPS, below) the same. And b1 proves CSS linear-gradient
+backgrounds paint CORRECTLY in NCT (both the background
+shorthand and background-image forms, samples identical to
+Chrome's) -- so the gradient primitive exists; what is missing
+is background-image paint altogether (fetch state unmeasured;
+the paint leg is absent regardless). One paint-layer capability
+gap with corpus-wide share: background-image. Gutenberg's sheet
+also uses real linear-gradient functions (rail fade, cover
+shading) -- those are on the working primitive and are not part
+of this gap. The SVG gradient of lead 4 is a SEPARATE mechanism
+(SvgPainter), sharing only the word.
+
+NPS wolf (background-image instance): CONFIRMED as the same
+background-image gap. The hero is a div.picturefill-background
+with an inline-style background-image (1024x300 crop) and
+background-size:cover; fixture b4 paints nothing in NCT (white
+at every sample) against Chrome's photo, in both the cover and
+the auto variants. Corpus sizing of the background-image gap,
+from the gate/census material and this battery: material on
+cppreference (header fade), weather.gov (page background),
+nps.gov (hero), Wikimedia Commons (several furniture images),
+and Gutenberg (cover/rail shading uses gradients, which work;
+its photographic covers are <img>) -- at least four of the 25
+corpus pages use background-image materially, plus any page
+using it for icons and sprites.
+
+Apple hero image off-centre: CONFIRMED, logical properties.
+The construction: an absolutely positioned img at
+inset-inline-start:50% with transform:translate(-50%), height
+100% of an absolute wrapper. Fixture h1 (exact): Chrome centres
+(the image's centre stripe lands at x 620..659); NCT puts the
+image at its static position with only the transform applied
+(stripe clipped at x 0..27). Discriminators: h2 (left:50%
+instead of the logical property) centres CORRECTLY in NCT, and
+h4 proves transforms paint correctly in NCT (a translated div
+lands identically in both). So inset-inline-start is not
+resolved to left in positioned layout; the transform leg is
+sound. Not the K4 -webkit-center model (this is standards-mode
+logical-property resolution). Family: positioned layout /
+logical properties (A-adjacent; recorded as its own item).
+
+OpenStreetMap title wrap: CONFIRMED, and NOT the gate's family
+B cell mechanism. The construction: h1{display:flex} > a{
+display:inline-flex; gap; align-items:center} > img 30x35 +
+text. Fixture o1: the anchor's WIDTH matches Chrome (171 both)
+but its HEIGHT is 63 in NCT against 35 -- the img and the text
+stack inside the inline-flex anchor instead of forming a row.
+Controls o2 (plain inline anchor) and o3 (bare inline run)
+match Chrome; o4 (a simplified HN-cell shape) also matches, so
+the specified-width table-cell mechanism does not reproduce
+here and is not implicated. The live OSM dump shows the same
+stack (anchor 167x64). Mechanism: flex item placement for a
+replaced element plus a bare text run inside an inline-flex
+container -- the text's anonymous item goes below the replaced
+item. Family A / flex (new sub-mechanism, beside the n7 auto-
+margin observation).
+
+Wikimedia Commons (a) -- three-dot menu: the icon is a CSS
+mask-image glyph (see (b)); the menu items showing inline is
+the hidden-state paint gap: Vector hides dropdown content with
+visibility:hidden + height:0 + opacity:0 until the checkbox is
+:checked. Fixture w1 (the exact construction): boxes identical
+in both engines, but NCT paints the items (758 non-white pixels
+in the items region; Chrome 0). Fixture w2 isolates the legs:
+visibility:hidden text and opacity:0 text both paint in NCT and
+neither paints in Chrome. Joins the Apple flyout finding: one
+paint-layer item (visibility/opacity do not suppress paint;
+overflow clipping of the painted overflow also absent in w1).
+Commons (b) -- hamburger icon: the glyph is a span whose image
+is -webkit-mask-image / mask-image (an SVG served by load.php)
+over a background-color. Fixture w5: NCT paints the span as a
+solid 20x20 block (400/400 pixels of the background colour)
+where Chrome paints only the mask's bars (96 pixels) -- mask-
+image is not applied, so no glyph shape exists. The "alt text"
+the user saw is the label's text span, which Codex visually
+hides on icon-only buttons; the box for it generates in NCT
+(w1's label text box matches Chrome's; its paint suppression
+rides on the same hidden-state class). Distinct primitive from
+background-image: CSS masking. New paint-layer item.
+Commons (c) -- Appearance radios: REFUTED as a form-control
+paint class. NCT's live DOM contains the full Codex structure
+(input.cdx-radio__input + span.cdx-radio__icon 18x18 + labels,
+all with boxes), and fixture w3 shows native radios, checkboxes
+and text inputs all paint in NCT, as do Codex-shaped controls
+in w4 and var()-bordered rings in w6. But in the live shot the
+icon ring's zone is pure white, and the live input's box is
+28x26 -- NCT's generic UA input box, not Codex's 18px -- i.e.
+on the live page the Codex styles for this JS-built menu are
+not reaching the elements (the icon span's 18x18 size lands;
+its ring does not paint, and the input's sizing does not
+land). A stylesheet-application gap for that menu's delivery
+path, not a control-painting gap; the exact Codex rule that
+fails was not isolated here and is the fix tranche's fixture
+question.
+
+Gutenberg slogan heading: CONFIRMED, family C -- the same
+clamp() item the gate measured, on the hero instance. The rule
+is .homepage #slogan{font-size:clamp(2rem, 3.8vw, 2.2rem); ...}
+over a base #slogan{color:#9a772b; font-size:32px}. NCT's
+computed style on the real sheet (fixture gh1, report): colour
+#9a772b applied, font-size 16px -- the clamp() declaration does
+not evaluate, and the property falls to the inherited size
+rather than to the base rule's 32px (an unevaluatable function
+value behaves as unset in NCT's cascade, it does not drop to
+the next winner). Live corroboration: the slogan box is 17.6
+high in NCT. Isolated rules behave (gh2/gh5 match Chrome;
+gh4 refutes a selector-parse abort theory: :checked ~ rules do
+not disturb later rules). Note: section 202 (the shared math-
+functions slice) landed on main during this investigation and
+its record re-measures this very pair closed (38.72 against
+38.72); the verdict above describes the measuring tree.
+
+Lead 7 -- WHATWG long documents: phase profile and options.
+Measured on the real WHATWG single-page spec (reachable in the
+instrument) plus three synthetic scaling documents (2k / 8k /
+32k sections of h2+p), from the app's own [layout] phase
+timings in the debug log and process sampling. Per full layout
+pass: big32000 (128,006 elements, 94 rules, 896,002 fragments,
+content height 2,374,416px): cascade 2.0s (selector match 0.3s),
+boxes 1.1s, geometry 26.8s, total 29.8s. WHATWG (342,102
+elements, 705 rules / 581 distinct selectors, 1,050,003
+fragments): cascade 49.7-53.5s (match 22.5-23.2s, element loop
+27.3-30.3s), boxes 9.3-9.8s, geometry 72.3-81.5s, total
+131.9-144.3s PER PASS. Geometry is ~0.21ms/element at both
+scales (linear); cascade grows with rules x elements (match
+cost per element rises ~25x from the 94-rule sheet to the
+705-rule sheet). Passes repeat: big32000 logged 9 full passes
+in 8 minutes under one capture (the settle/capture path re-runs
+whole-document layout), and WHATWG logged two 130s+ passes
+inside its window. Memory: the WHATWG worker's private bytes
+climbed 5.2 -> 6.2 -> 8.7GB across three minutes of passes
+(working set 6.7GB at last sample) and the run ended with NO
+outputs (no report, dump or screenshot written) -- the bounded
+unknown from the front-info captures is narrowed to this:
+repeated full-price passes over a ~1M-fragment tree, with
+retained state growing per pass, on a document whose single
+pass already costs ~130s; the 150s capture timeout and any
+settle window are unreachable, and memory death precedes
+completion. The capture path adds its own scaling costs: the
+report JSON for big32000 is 455MB (big8000 113MB, big2000
+28MB -- ~3.5KB per element) and the capture paints a full-
+document surface (the log records captures at 1280x593616 and
+1280x2374417 for the 8k/32k documents).
+Options (analysis only, nothing built): (1) Settle/capture
+criteria: let a capture complete after ONE full pass plus a
+bounded quiet window instead of repeated stability passes --
+cheap, removes the multiplier, risks capturing a mid-mutation
+state on script-heavy pages; does not touch the 130s pass cost
+or the memory growth. (2) Geometry cost: the 0.21ms/element is
+the pass; incremental layout (dirty-region re-layout) is the
+real fix for mutation-driven re-passes and the largest
+engineering item here; a cheaper partial is memoising subtrees
+whose inputs are unchanged across passes (the DS (C) record's
+architectural direction is adjacent). (3) Cascade: selector
+match at 22s over 342k elements x 581 selectors wants an index
+(rule bucketing by tag/id/class is the classical answer);
+bounded, well-understood, helps every large page. (4)
+Capture-path: stream or tile the report/dump serialisation
+(the 455MB JSON is built as a string in memory), and cap the
+paint surface to the viewport plus a margin for screenshot
+purposes -- removes the capture's own memory term; does not
+help layout. (5) Viewport-windowed layout/paint (lay out only
+the visible region plus overscan, defer the rest): the
+structural answer for spec-class documents, and the largest
+risk -- it changes every relative-position and percentage
+invariant that assumes a complete tree, and parity measurement
+would need a windowed mode of its own. Recommendation shape:
+(1) and (4) are capture-harness sized; (3) is a bounded engine
+item with broad benefit; (2)/(5) are programme-level and
+should be chosen deliberately, not as capture fixes.
+
+Summary of new items for the backlog, by layer. UA sheet: link
+colour/underline, list markers (generation + paint behind it).
+Value layer: range-syntax media features (@media + matchMedia).
+Cascade: Codex-menu stylesheet application (unisolated).
+Layout: float vs its own line (6a); flex auto margins (n7);
+inline-flex replaced+text stacking (OSM). Paint layer:
+background-image (wide share); visibility/opacity suppression;
+single-side borders + outline; object-fit; mask-image; SVG
+gradients (already recorded). Script state: arXiv fit-header
+divergence (unreduced); innerWidth vs layout viewport
+inconsistency (1024 vs 1280).
