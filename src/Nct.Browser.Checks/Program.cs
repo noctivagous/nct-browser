@@ -14382,6 +14382,36 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("181: skipped (no Lexbor/JSC)");
 
+// ---- 182. Out-of-flow children contribute nothing to
+// intrinsic sizing (simple-first geometry stage, step 2,
+// cluster K3: the Vector dropdown). A flex item that is a
+// positioned ancestor of an absolutely positioned panel
+// measured the panel's width as its own max-content width:
+// the header item came out 186 wide where Chrome measures
+// the in-flow content's 32. Intrinsic sizing (max-content,
+// min-content, and the inline measure behind both) now skips
+// position:absolute / fixed subtrees entirely; the positioned
+// child itself still sizes by its own content against its
+// containing block.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher182 = new K3PageFetcher();
+    using var view182 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher182), fetcher182, networkGrant);
+    await view182.NavigateAsync(new Uri("https://k3-182.test/"));
+    view182.Relayout(1280, 800);
+    double Rect182(string id, string dim) => double.Parse((string)view182.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect182("dd", "width") - 32) < 0.6,
+        $"182: a positioned ancestor's width ignores its out-of-flow panel (got {Rect182("dd", "width")}, want 32)");
+    Check(Math.Abs(Rect182("next", "left") - Rect182("bar", "left") - 32) < 0.6,
+        $"182: the following flex item sits at the in-flow width (offset {Rect182("next", "left") - Rect182("bar", "left")}, want 32)");
+    Check(Math.Abs(Rect182("content", "width") - 186) < 0.6,
+        $"182: the positioned panel still sizes by its own content (got {Rect182("content", "width")}, want 186)");
+    Console.WriteLine("out-of-flow intrinsic checks passed");
+}
+else Console.WriteLine("182: skipped (no Lexbor/JSC)");
+
+
+
 
 
 
@@ -14804,10 +14834,22 @@ sealed class K3PageFetcher : PageFetcher
         + "<div class=\"col\" id=\"c4\"><div class=\"mainl\" id=\"m4\"><div class=\"tall\"></div></div><div class=\"foot\" id=\"f4\"></div></div>"
         + "</body></html>";
 
+    private const string Html182 = "<html><head><style>body{margin:0}"
+        + "#bar{display:flex}"
+        + "#dd{position:relative}"
+        + "#btn{width:32px;height:32px}"
+        + "#content{position:absolute;top:100%;left:0}"
+        + "#contentinner{width:186px;height:40px}"
+        + "#next{width:100px;height:20px}"
+        + "</style></head><body>"
+        + "<div id=\"bar\"><div id=\"dd\"><div id=\"btn\"></div><div id=\"content\"><div id=\"contentinner\"></div></div></div><div id=\"next\"></div></div>"
+        + "</body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
         ["k3-181.test"] = Html181,
+        ["k3-182.test"] = Html182,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
