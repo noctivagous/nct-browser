@@ -607,10 +607,21 @@
           <span class="row"><span class="k">Viewport</span> {{VIEWPORT}}</span>
           <span class="row"><span class="k">Chrome</span> {{CHROME_VERSION}}</span>
           <span class="row"><span class="k">NCT</span> NCT Browser (development build, rev {{NCT_REVISION}})</span>
+          <span class="row"><span class="k">Repository</span> <a href="https://github.com/noctivagous/nct-browser">github.com/noctivagous/nct-browser</a></span>
+          <span class="row"><span class="k">Contact</span> <a id="contact-email"></a><noscript>nctb [at] noctivagous [dot] com</noscript></span>
         </p>
         <p class="footer-link"><a href="https://github.com/noctivagous/nct-browser">Project source code</a></p>
         <p class="footer-base">NCT Browser <span class="red">/</span> Website Comparisons <span class="red">/</span> 01&ndash;27</p>
       </div>
     </footer>
+    <script>
+      (function () {
+        var el = document.getElementById("contact-email");
+        if (!el) { return; }
+        var address = ["nc", "tb", "@", "noctiva", "gous", ".", "com"].join("");
+        el.setAttribute("href", "mai" + "lto:" + address);
+        el.textContent = address;
+      })();
+    </script>
   </body>
 </html>

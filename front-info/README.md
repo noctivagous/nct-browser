@@ -88,6 +88,23 @@ The index list near the top of the template is static template content
 changes, edit the index list — and the display names below — in the
 same commit.
 
+### Footer entries (static template content)
+
+The footer's info rows are static template content and carry two
+entries beyond the capture provenance:
+
+- `Repository` -- a plain static link to the project repository
+  (`https://github.com/noctivagous/nct-browser`), printed as
+  `github.com/noctivagous/nct-browser`.
+- `Contact` -- the contact email address, as a link. The address is
+  assembled by a small inline script at page load from string
+  fragments; the static template source must never carry the address
+  whole, as plain text, as a `mailto:` href, or in entity-encoded
+  form, so the published page source holds nothing a harvester can
+  lift. Do not "simplify" the script or the anchor into static text.
+  With JavaScript disabled, a `<noscript>` fallback prints the
+  address in spaced, at-substituted form for a human to transcribe.
+
 ### Row contract for `{{SITE_ROWS}}`
 
 Before the first article of each group, the assembler emits one
