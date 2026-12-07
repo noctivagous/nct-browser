@@ -14156,6 +14156,43 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("176: skipped (no Lexbor/JSC)");
 
+// ---- 177. aspect-ratio on non-replaced boxes (simple-first
+// geometry stage, step 2, cluster K1: the Gutenberg covers).
+// A block box with a preferred aspect ratio and an auto height
+// takes its height from its used width through the ratio --
+// taller content still grows it -- and the ratio height is
+// definite for its children's percentage heights; a plain block
+// with a definite height and an auto width sizes that width
+// through the ratio instead of filling its container. Before
+// this, aspect-ratio was read nowhere: the 86px-wide cover frame
+// stood at its image's natural height (43) instead of 129, and
+// the height:90px ratio box filled all 1280px. All values
+// fixture-pinned against Chrome 158.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher177 = new K1ImageFetcher();
+    using var view177 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher177), fetcher177, networkGrant);
+    await view177.NavigateAsync(new Uri("https://k1-177.test/"));
+    for (var i = 0; i < 300 && view177.ImageCount < 1; i++) { view177.PumpScriptTasks(); await Task.Delay(10); }
+    view177.Relayout(1280, 800);
+    double Rect177(string id, string dim) => double.Parse((string)view177.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect177("v1", "width") - 86) < 0.6 && Math.Abs(Rect177("v1", "height") - 129) < 0.6,
+        $"177: an empty width:86px + aspect-ratio 2/3 block lays out 86x129 (got {Rect177("v1", "width")}x{Rect177("v1", "height")})");
+    Check(Math.Abs(Rect177("v2img", "width") - 86) < 0.6 && Math.Abs(Rect177("v2img", "height") - 129) < 0.6,
+        $"177: a height:100% img inside the ratio frame resolves against the ratio height (86x129; got {Rect177("v2img", "width")}x{Rect177("v2img", "height")})");
+    Check(Rect177("v2", "height") >= 129 && Rect177("v2", "height") <= 136,
+        $"177: the ratio frame wraps its 129-tall img (height {Rect177("v2", "height")}, want 129 plus at most the line strut)");
+    Check(Math.Abs(Rect177("v3", "width") - 60) < 0.6 && Math.Abs(Rect177("v3", "height") - 90) < 0.6,
+        $"177: a height:90px + aspect-ratio 2/3 block lays out 60x90, not container-wide (got {Rect177("v3", "width")}x{Rect177("v3", "height")})");
+    Check(Math.Abs(Rect177("v4", "height") - 150) < 0.6,
+        $"177: content taller than the ratio height grows the box (height {Rect177("v4", "height")}, want 150)");
+    Check(Math.Abs(Rect177("v5", "height") - 67.5) < 0.6,
+        $"177: content shorter than the ratio height leaves the ratio height (height {Rect177("v5", "height")}, want 67.5)");
+    Console.WriteLine("block aspect-ratio checks passed");
+}
+else Console.WriteLine("177: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -14576,6 +14613,14 @@ sealed class K1ImageFetcher : PageFetcher
         + "<img id=\"w6\" src=\"/logo.svg\" style=\"height:39px\">"
         + "</body></html>";
 
+    private const string Html177 = "<html><head><style>body { margin: 0; }</style></head><body>"
+        + "<div id=\"v1\" style=\"width:86px; aspect-ratio: 2 / 3\"></div>"
+        + "<div id=\"v2\" style=\"width:86px; aspect-ratio: 2 / 3\"><img id=\"v2img\" src=\"/sq.png\" style=\"width:100%; height:100%\"></div>"
+        + "<div id=\"v3\" style=\"height:90px; aspect-ratio: 2 / 3\"></div>"
+        + "<div id=\"v4\" style=\"width:120px; aspect-ratio: 16 / 9\"><div style=\"height:150px\"></div></div>"
+        + "<div id=\"v5\" style=\"width:120px; aspect-ratio: 16 / 9\"><div style=\"height:40px\"></div></div>"
+        + "</body></html>";
+
     private const string SvgViewBoxOnly = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 246.98 111.12\"><rect width=\"246.98\" height=\"111.12\" fill=\"#c00\"/></svg>";
 
     private static FetchedPage Serve(Uri uri)
@@ -14584,6 +14629,11 @@ sealed class K1ImageFetcher : PageFetcher
         {
             if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html175));
             if (uri.AbsolutePath == "/big.png") return new FetchedPage(uri, 200, "image/png", null, Png(960, 640));
+        }
+        if (uri.Host == "k1-177.test")
+        {
+            if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html177));
+            if (uri.AbsolutePath == "/sq.png") return new FetchedPage(uri, 200, "image/png", null, Png(200, 100));
         }
         if (uri.Host == "k1-176.test")
         {
