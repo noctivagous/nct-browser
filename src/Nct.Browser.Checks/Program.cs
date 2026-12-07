@@ -14436,6 +14436,42 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("183: skipped (no Lexbor/JSC)");
 
+// ---- 184. Floats: containing-block placement, formatting-
+// context scoping and narrowing (simple-first geometry stage,
+// step 2, cluster K3: the arXiv intro and the SQLite header).
+// Three defects, one family. (1) A float was placed against
+// the shared float context's bounds -- effectively the root's
+// content box -- instead of its own containing block, so a
+// right float in an 800-wide container aligned to the
+// viewport's right edge. (2) Every block box shared one float
+// context, so a float inside an overflow:hidden box narrowed
+// and cleared boxes outside it. (3) A block box that
+// establishes a formatting context slid UNDER a float at full
+// width instead of narrowing to the float-free interval (its
+// line boxes narrowed; the box did not). Placement now takes
+// the containing block explicitly, formatting-context boxes
+// scope and contain their floats, and such a box narrows
+// beside floats (dropping below them when its definite width
+// cannot fit). Values fixture-pinned against Chrome 158.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher184 = new K3PageFetcher();
+    using var view184 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher184), fetcher184, networkGrant);
+    await view184.NavigateAsync(new Uri("https://k3-184.test/"));
+    view184.Relayout(1280, 800);
+    double Rect184(string id, string dim) => double.Parse((string)view184.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect184("bfc", "left") - Rect184("c1", "left") - 200) < 0.6 && Math.Abs(Rect184("bfc", "width") - 600) < 0.6,
+        $"184: an overflow:hidden block narrows beside a float (offset {Rect184("bfc", "left") - Rect184("c1", "left")}, width {Rect184("bfc", "width")}, want 200/600)");
+    Check(Math.Abs(Rect184("fr", "left") - Rect184("c2", "left") - 500) < 0.6,
+        $"184: a right float aligns to its containing block's right edge (offset {Rect184("fr", "left") - Rect184("c2", "left")}, want 500)");
+    Check(Math.Abs(Rect184("fl3", "left") - 100) < 0.6 && Math.Abs(Rect184("fr3", "left") - 600) < 0.6,
+        $"184: floats in an offset container align to the container (left {Rect184("fl3", "left")}, right {Rect184("fr3", "left")}, want 100/600)");
+    Check(Math.Abs(Rect184("c4", "height") - 101) < 0.6,
+        $"184: a formatting-context box contains its floats (height {Rect184("c4", "height")}, want 101)");
+    Console.WriteLine("float placement and scoping checks passed");
+}
+else Console.WriteLine("184: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -14878,12 +14914,31 @@ sealed class K3PageFetcher : PageFetcher
         + "<div><label class=\"btn\" id=\"b2\"><span class=\"icon\"></span><span>Main menu</span></label></div>"
         + "</body></html>";
 
+    private const string Html184 = "<html><head><style>body{margin:0}"
+        + "#c1{width:800px}"
+        + "#fl{float:left;width:200px;height:101px}"
+        + "#bfc{overflow:hidden}"
+        + "#c2{width:800px}"
+        + "#fr{float:right;width:300px;height:50px}"
+        + "#c3{width:800px;margin-left:100px;margin-top:150px}"
+        + "#fl3{float:left;width:200px;height:50px}"
+        + "#fr3{float:right;width:300px;height:50px}"
+        + "#c4{overflow:hidden;width:400px}"
+        + "#fl4{float:left;width:50px;height:101px}"
+        + "</style></head><body>"
+        + "<div id=\"c1\"><div id=\"fl\"></div><div id=\"bfc\"><p>x</p></div></div>"
+        + "<div id=\"c2\"><div id=\"fr\"></div></div>"
+        + "<div id=\"c3\"><div id=\"fl3\"></div><div id=\"fr3\"></div></div>"
+        + "<div id=\"c4\"><div id=\"fl4\"></div></div>"
+        + "</body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
         ["k3-181.test"] = Html181,
         ["k3-182.test"] = Html182,
         ["k3-183.test"] = Html183,
+        ["k3-184.test"] = Html184,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
