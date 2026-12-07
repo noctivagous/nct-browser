@@ -16052,6 +16052,36 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("210: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 211: an inline element's union spans a child atomic box's
+// margin box (simple-first geometry stage, block step 6 item
+// 3(iii-b); gate family A). Fixture-first verdict: the union loop
+// in LayoutRun converted an atomic part's placed rect -- its
+// margin box -- down to the border box before taking the
+// element's horizontal extents, so an anchor wrapping a margined
+// image reported the image's border width and started at its
+// border edge: every kernel #donors anchor read 16 narrow and 6
+// right of Chrome (their logos carry 8px side margins; Chrome's
+// anchor spans the full margin box, 151 for a 135 logo). The
+// conversion is gone: the margin box is the extent, for replaced
+// and inline-block children alike. The element's vertical extent
+// remains its own font box, as before.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var union211Fetcher = new Union211Fetcher();
+    using var union211View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), union211Fetcher), union211Fetcher, networkGrant);
+    await union211View.NavigateAsync(new Uri("http://union211.test/"));
+    double X211(string id) => double.Parse((string)union211View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double W211(string id) => double.Parse((string)union211View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W211("a1") - W211("im1") - 16) < 0.01 && Math.Abs(X211("a1") - X211("im1") + 8) < 0.01,
+        $"211: page: an anchor spans its image's margin box (anchor {W211("a1")} from {X211("a1")}, image {W211("im1")} from {X211("im1")})");
+    Check(Math.Abs(W211("a2") - W211("ib") - 20) < 0.01 && Math.Abs(X211("a2") - X211("ib") + 10) < 0.01,
+        $"211: page: an anchor spans an inline-block child's margin box too (anchor {W211("a2")}, child {W211("ib")})");
+    Check(Math.Abs(W211("a3") - W211("im3")) < 0.01 && Math.Abs(X211("a3") - X211("im3")) < 0.01,
+        $"211: page: a marginless child still gives the anchor its border box exactly (anchor {W211("a3")})");
+}
+else Console.WriteLine("211: skipped (native engines unavailable)");
+
 
 
 
@@ -18395,6 +18425,37 @@ sealed class Va210Fetcher : PageFetcher
         "<table id=\"ta\"><tr><td id=\"cell\"><a id=\"lnk\" href=\"#\"><img id=\"bim\" width=\"48\" height=\"48\" src=\"x.png\" alt=\"\"></a></td></tr></table>" +
         "<div id=\"don\"><img id=\"d1\" width=\"40\" height=\"30\" src=\"x.png\" alt=\"\"><img id=\"d2\" width=\"20\" height=\"20\" src=\"x.png\" alt=\"\"></div>" +
         "<div id=\"top\"><img id=\"tim\" width=\"20\" height=\"20\" src=\"x.png\" alt=\"\">Text</div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 211 page: an anchor wrapping a
+/// margined image (the kernel #donors shape), an anchor wrapping
+/// a margined inline-block, and a marginless control.</summary>
+sealed class Union211Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; }" +
+        "#don img { vertical-align: middle; margin: 0 8px; }" +
+        "#ib { display: inline-block; width: 50px; height: 20px; margin: 0 10px; }" +
+        "</style></head><body>" +
+        "<div id=\"don\"><a id=\"a1\" href=\"#\"><img id=\"im1\" width=\"135\" height=\"55\" src=\"x.png\" alt=\"\"></a></div>" +
+        "<div><a id=\"a2\" href=\"#\"><span id=\"ib\"></span></a></div>" +
+        "<div><a id=\"a3\" href=\"#\"><img id=\"im3\" width=\"60\" height=\"20\" src=\"x.png\" alt=\"\"></a></div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
