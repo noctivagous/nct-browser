@@ -159,3 +159,200 @@ Evidence reference.
   observation, not a classification of the crash.)
 - **Evidence reference:** stage-4 diagnosis record in the ledger
   (2026-12-04).
+
+## (h) Simple-first geometry census -- the five foundational sites (+ sqlite)
+
+- **Status:** Census complete (step 1 of the simple-first geometry
+  stage, 2026-12-06). Fix order set by the census; no product change
+  in this step.
+- **Method (controlled instrument):** snapshot
+  `20261206-235913-1321d7c5` (browser a616d24 / engine 63f1526,
+  dirty=false) vs Chrome for Testing 158.0.8127.88; UA pinned
+  identically on both engines (desktop Chrome 158 UA); 1280x800,
+  DSF 1; `--settle stable`, 60 s timeout; tolerance 1 px; metrics
+  are the layout category. Runs 2026-12-06 19:26-19:28 CST, outputs
+  in `C:\dev\sf-census` on the rig. The daily public captures were
+  NOT used as the measurement. Sqlite was added to the set at the
+  user's direction (generalisation-gate site; the backlog order
+  still derives from the five).
+- **Headline metrics** (paired / within tolerance / median edge
+  error / height-exact (dh = 0) / intersecting / only-in-Chrome /
+  only-in-NCT):
+  - Wikipedia: 1117 / 20 / 490.95 / 881 / 100 / 5 / 3.
+  - Hacker News: 706 / 3 / 173.17 / 666 / 29 / 32 / 1 (see the
+    validity caveat below).
+  - kernel.org: 265 / 0 / 56.00 / 11 / 19 / 0 / 0.
+  - arXiv: 351 / 0 / 26.94 / 318 / 39 / 1 / 2.
+  - Project Gutenberg: 333 / 3 / 219.49 / 138 / 66 / 1 / 0.
+  - Sqlite: 103 / 1 / 81.44 / 74 / 11 / 1 / 1.
+  Coverage is essentially complete everywhere (no truncation;
+  element counts match within a few boxes per site). The geometry
+  is what diverges: heights are usually right (dh = 0 for most
+  boxes on four sites) while positions are displaced, and the
+  displacement accumulates down the page.
+- **The four user leads, as the instrument answers them:**
+  1. *Hacker News centred text + container* -- CONFIRMED, both
+     halves, with exact arithmetic. The story table (728 px wide in
+     both engines) sits at the cell's left edge in Chrome (x = 103)
+     and centred in NCT (x = 276): the shift is exactly
+     (1074 - 728) / 2 = +173. Inside the cells, NCT also centres
+     the inline content: the first story's title span sits at inset
+     (692 - 233) / 2 = 230 in NCT vs inset 0 in Chrome. HN has no
+     doctype and wraps the page in a `<center>` element; NCT's own
+     capture diagnostic states "Document type was omitted;
+     compatibility mode is not represented." The standard
+     explanation is the quirks-mode rule that text alignment is
+     not inherited into a table from outside it, which NCT does
+     not apply (cluster K4). Separately, NCT produces no box for
+     HN's empty spacer rows: only-in-Chrome = 32 (the 10 px
+     `#hnmain` spacer row plus the 30 story spacer rows at 5 px),
+     and the story rows' dy drifts by exactly -5 per story
+     (-10, -15, -20, ...), totalling the body dh of -174. That is
+     a table-row height defect, not a text defect.
+  2. *Wikipedia + Gutenberg images at the wrong size* --
+     CONFIRMED (cluster K1). Wikipedia content images render at
+     2.0-3.4x their Chrome size with aspect preserved (e.g.
+     `#mwJA` img 960x640 vs 400x267; featured-article img 330x323
+     vs 141x138; sister-project icons 120x120 vs 35x35). A second
+     signature is width-only: where CSS fixes the height, the
+     width blows out to intrinsic (arXiv header logo 300x39 vs
+     87x39; Gutenberg main logo 576x120 vs 192x120). A third is
+     SVG aspect: sqlite sponsor logos at fixed 200 px width carry
+     heights off by -50..+23 px. The oversized Wikipedia images
+     are the largest single identified contributor to that page's
+     dy growth (~+1500 px gross dh inside `#content`).
+  3. *Sqlite: black image + no nav bar* -- the two symptoms do
+     NOT share a cause. The black image is the header logo, an
+     SVG (`images/sqlite370_banner.svg`): its box is exact
+     (200x101 in both engines) but the NCT screenshot paints it
+     solid black -- an SVG-image paint failure, invisible to the
+     geometry instrument (cluster K6). The missing nav bar is a
+     layout failure in the header (cluster K3): the menubar
+     container overlaps the logo block in Chrome (y = 0..139)
+     but is laid out in flow below it in NCT (y = 105), shifting
+     the page by +105; its list items are additionally ~24 px
+     narrower and 12 px shorter than Chrome's (47x19 vs 71x31,
+     cluster K7), and the bar's dark background does not appear
+     in the NCT screenshot. The nav's boxes exist (the single
+     only-in-Chrome box is the UL itself, a pairing artifact --
+     its LIs pair), so this is displacement + paint, not missing
+     content.
+  4. *Content outside containers / not present* -- the
+     containment half is REFUTED as a distinct epidemic:
+     parent-escape rates (boxes extending > 1 px outside their
+     parent's box) are NCT 4% / 0% / 4% / 1% / 4% / 6% vs Chrome
+     4% / 0% / 10% / 0% / 2% / 4% across the six sites -- at
+     Chrome's level. The observed impression is produced by the
+     displacement clusters (K2/K3) and the oversized images (K1),
+     not by a containment failure; the one genuine containment
+     case is Wikipedia's grid column (K3). The missing-content
+     half is also mostly refuted: outside HN's spacer rows,
+     genuine only-in-Chrome content is two Wikipedia subtrees
+     (`id:mp-otd-img`, `id:footer-icons`; two further Wikipedia
+     entries and the arxiv/gutenberg/sqlite singles are
+     nth-of-type pairing duplicates, with counterparts in
+     only-in-NCT).
+- **Clusters** (cause / sites / scale / signature / confidence):
+  - K1 Replaced-element intrinsic sizing (IMG/SVG): Wikipedia,
+    Gutenberg, arXiv, sqlite. 42 paired IMG/SVG boxes carry an
+    own-size error (21 / 15 / 2 / 4); three signatures as in
+    lead 2. Pattern PROVEN by the rects; which input (width /
+    height attributes, CSS size, srcset density, viewBox) is
+    dropped per signature is INFERRED -- the fixture question.
+  - K2 Block/text height accumulation (the earlier "heights"
+    bucket, attributed): all six sites. Own-size-error boxes:
+    Wikipedia 451, kernel.org 251, Gutenberg 181, HN 48, arXiv
+    36, sqlite 32. Signatures: many small per-box height deltas
+    (kernel TD median dh -3, A median dh -6; Gutenberg DIVs with
+    |dh| > 1 have median dh +54) whose sum displaces everything
+    below (pure-displacement vertical boxes: Wikipedia 633,
+    Gutenberg 143, kernel 14). The accumulation is MEASURED; the
+    split between line-height, margin non-collapse and padding
+    per site is INFERRED.
+  - K3 Positioning -- floats / grid / flex / absolute placement:
+    Wikipedia, arXiv, Gutenberg, sqlite. Rect-proven cases:
+    Wikipedia's `.vector-column-end` grid column sits at x = 44,
+    h = 480 in NCT vs x = 1040, h = 3679 in Chrome (grid items
+    stack instead of taking their column; the sticky child is
+    479 px tall in both), and the Vector header's visually
+    hidden dropdown label takes 124 px of flex width in NCT
+    (dropdown 156 vs 32 wide; ~68 divergent boxes under the
+    header; everything right of it shifts +124). arXiv: a
+    floated companion does not narrow the intro block in NCT
+    (div 1260 vs 654 wide), so the intro paragraph takes 2 lines
+    instead of 4 (dh -31.7) and the whole page rides at
+    dy = -26.9 (315 pure-displacement boxes); the ds header nav
+    stacks vertically (134 vs 29 tall). Gutenberg: the footer
+    nav block (18 boxes, dh = 0) sits at the document top in
+    NCT (dy = -3189). Sqlite: the header float/absolute case in
+    lead 3.
+  - K4 Quirks-mode table behaviour: Hacker News only (of the
+    five), but 703 of HN's 706 boxes trace here (lead 1):
+    alignment inherited into the table (table placement +
+    cell text) and empty spacer rows given no height. Pattern
+    PROVEN (exact centring arithmetic, the missing-row
+    inventory, and the -5-per-story drift all agree); the
+    quirks inheritance cut-off is the standard mechanism and is
+    the fixture question.
+  - K5 Stylesheet loading -- `@import` dropped: kernel.org.
+    NCT's own stderr diagnostic: `Style: at-rule without a
+    block skipped: @import "normalize.css"`. Proven
+    consequences: the body margin survives in NCT (client rect
+    (8, 8, 1264 wide) vs Chrome (0, 0, 1280)), the banner is
+    33 px taller (h1 metrics from the missing sheet), and all
+    265 paired boxes are beyond tolerance. PROVEN.
+  - K6 SVG image paint: sqlite logo (lead 3). Correct box,
+    black paint. Paint-side, recorded for the generalisation
+    gate; separable from K1's sizing signatures (same
+    subsystem).
+  - K7 Menubar text/padding metrics: sqlite. Menubar items
+    uniformly ~24 px narrower and ~12 px shorter with
+    cumulative dx drift along the row (to -154); branch
+    (padding not applied vs font metrics vs the menubar CSS
+    block not applied) INFERRED.
+- **Reprioritised backlog** (stage rule: causes shared across
+  several of the five first, then boxes affected; this is the
+  fix order for step 2):
+  1. K2 block/text height accumulation -- 5 of 5 sites, ~970
+     own-size-error boxes among the five plus the displacement
+     tail.
+  2. K1 replaced-element intrinsic sizing -- 3 of 5 sites
+     (+ sqlite); the largest single contributor to Wikipedia's
+     dy growth.
+  3. K3 positioning (floats / grid / flex / absolute) -- 3 of
+     5 sites (+ sqlite); carries arXiv's 315 displaced boxes
+     and Wikipedia's grid/header cases.
+  4. K4 quirks-mode table behaviour -- 1 of 5 sites but 703
+     boxes on HN; the mechanism is general (any no-doctype
+     table page).
+  5. K5 `@import` loading -- 1 of 5 sites, 265 boxes, narrow
+     mechanism, already diagnostic-proven.
+  6. K6 / K7 sqlite paint + menubar metrics -- the
+     generalisation-gate site's residuals.
+- **Capture-state caveats (recorded so the numbers are read
+  correctly):**
+  - The instrument returned an INVALID verdict for Hacker News:
+    Chrome's effective layout viewport measured 1280x1214 vs
+    NCT's 1280x800 (the other five sites match at 1280x800).
+    Layout widths agree (1280 both), both sides settled, and
+    the HN signatures are exact-arithmetic and corroborated by
+    the user's independent viewport observation, so the HN
+    evidence is reported as indicative; a viewport-clean HN
+    re-run is owed before any HN fix is called measured.
+  - Root-box heights are not comparable on Wikipedia and
+    Gutenberg: NCT reports the BODY box at the 800 px viewport
+    height where Chrome reports the full document height (a
+    capture-convention asymmetry on `height: 100%` bodies).
+    Cluster evidence above uses child boxes, not body heights.
+  - Gutenberg's footer pairing (dy = -3189) is read as
+    placement (the block's own dh = 0 and its children pair
+    consistently), not as a pairing error.
+- **Next discriminating evidence:** one reduced fixture per
+  cluster in backlog order (K2 line-height/margin pair, K1
+  sized-image trio, K3 float + grid pair, K4 quirks table,
+  K5 @import page), each run through the same instrument
+  before and after its fix; the Group A generalisation gate
+  (GNU, sqlite) closes the stage.
+- **Evidence reference:** this entry; raw compare/layout/report
+  outputs in `C:\dev\sf-census` on the rig (2026-12-06);
+  snapshot `20261206-235913-1321d7c5`.
