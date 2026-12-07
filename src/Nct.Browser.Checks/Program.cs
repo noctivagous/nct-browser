@@ -16082,6 +16082,42 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("211: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 212: a table's intrinsic widths come from the table algorithm
+// (simple-first geometry stage, block step 6 item 3(iv); gate
+// family A). Fixture-first verdict: the kernel #latest table
+// (floated, a colspan=2 label over a link and a button cell)
+// measured 305.9 wide against Chrome's 205 while every cell's own
+// width was exact. The cells were laid out by the table
+// algorithm, but the floated box's shrink-to-fit width came from
+// MaxContentOuter's GENERIC child walk, which reads rows and
+// cells as inline content -- summing rows that should stack,
+// dropping cell padding, and never adding border-spacing. The
+// same walk under-measured a plain floated table by its spacing
+// (74 against 80) and a padded single-cell table by its padding
+// plus spacing (91 against 115), its cell overflowing the box.
+// Max/MinContentOuter now take a table's intrinsic widths from
+// TableFormatting itself -- the cell intrinsics distributed
+// across spans, plus the edge spacing LayoutTableChildren adds
+// to its used width -- through a shared helper; a table with no
+// grid keeps the generic walk.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var table212Fetcher = new Table212Fetcher();
+    using var table212View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), table212Fetcher), table212Fetcher, networkGrant);
+    await table212View.NavigateAsync(new Uri("http://table212.test/"));
+    double W212(string id) => double.Parse((string)table212View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W212("ta") - W212("lnk") - W212("btn") - 6) < 0.75 && Math.Abs(W212("ta") - W212("lab") - 4) < 0.75,
+        $"212: page: the floated spanning table shrink-wraps to its columns (table {W212("ta")}, label {W212("lab")})");
+    Check(Math.Abs(W212("tb") - W212("b1") - W212("b2") - 6) < 0.75,
+        $"212: page: a plain floated table includes its border-spacing (table {W212("tb")})");
+    Check(Math.Abs(W212("tc") - W212("cc1") - 4) < 0.75,
+        $"212: page: a padded cell's table includes the padding and spacing (table {W212("tc")}, cell {W212("cc1")})");
+    Check(Math.Abs(W212("td2") - W212("cc2") - 4) < 0.75 && Math.Abs(W212("td2") - W212("tc")) < 0.75,
+        $"212: page: width: min-content reads the same table measure for an unbreakable cell (table {W212("td2")})");
+}
+else Console.WriteLine("212: skipped (native engines unavailable)");
+
 
 
 
@@ -18456,6 +18492,47 @@ sealed class Union211Fetcher : PageFetcher
         "<div id=\"don\"><a id=\"a1\" href=\"#\"><img id=\"im1\" width=\"135\" height=\"55\" src=\"x.png\" alt=\"\"></a></div>" +
         "<div><a id=\"a2\" href=\"#\"><span id=\"ib\"></span></a></div>" +
         "<div><a id=\"a3\" href=\"#\"><img id=\"im3\" width=\"60\" height=\"20\" src=\"x.png\" alt=\"\"></a></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 212 page: a floated table with a
+/// colspan label (the kernel #latest shape), a plain floated
+/// table, a floated table whose only cell is padded and
+/// unbreakable, and the same cell under width: min-content.</summary>
+sealed class Table212Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { font-family: Arial; font-size: 16px; margin: 0; }" +
+        "#ta { float: right; margin: 0; }" +
+        "#ta td { padding: 0; }" +
+        "#lab { font-size: 20px; padding-right: 25px; }" +
+        "#lnk { font-size: 44px; padding-left: 22px; padding-right: 11px; }" +
+        "#tb { float: left; }" +
+        "#tb td { padding: 0; }" +
+        "#tc { float: left; }" +
+        "#tc td { padding: 10px; }" +
+        "#td2 { width: min-content; }" +
+        "#td2 td { padding: 10px; }" +
+        "</style></head><body>" +
+        "<table id=\"ta\"><tr><td colspan=\"2\" id=\"lab\"><strong>Latest Release</strong></td></tr><tr><td id=\"lnk\"><a href=\"#\">7.3.8</a></td><td id=\"btn\"><img width=\"48\" height=\"48\" src=\"x.png\" alt=\"\"></td></tr></table>" +
+        "<table id=\"tb\"><tr><td id=\"b1\">Alpha</td><td id=\"b2\">Beta</td></tr></table>" +
+        "<table id=\"tc\"><tr><td id=\"cc1\">Unbreakable</td></tr></table>" +
+        "<table id=\"td2\"><tr><td id=\"cc2\">Unbreakable</td></tr></table>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
