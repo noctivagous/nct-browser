@@ -16814,6 +16814,70 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("225: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 226: a single-line column flex container's line takes the
+// container's content width (simple-first geometry stage, step 9
+// follow-up W9-1 -- the Vector client-preference radio rows).
+// The line cross size came from the widest item's natural
+// width, so a shrink-to-fit item had nothing to stretch to:
+// a Codex radio's label (display:inline-flex) stood at its
+// text width (54..86px across the three panels) where Chrome
+// stretches it to the row's full 164. Block and inline-block
+// items already filled the width, which is why only the
+// labels diverged. The line now takes the container's
+// resolved content width, the mirror of the row direction's
+// definite-height rule. Fixture-pinned against Chrome 158
+// through the controlled instrument: the inline-flex label,
+// a plain block and an inline-block all stand 164 wide in a
+// 164 panel; an align-self:flex-start label keeps its
+// natural width in both engines.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var flex226Fetcher = new FlexColumn226Fetcher();
+    using var flex226View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), flex226Fetcher), flex226Fetcher, networkGrant);
+    await flex226View.NavigateAsync(new Uri("http://flex226.test/"));
+    flex226View.Relayout(1280, 800);
+    double W226(string id) => double.Parse((string)flex226View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W226("l1") - 164) < 0.6,
+        $"226: page: an inline-flex item stretches to the column container's width (l1 {W226("l1")}, want 164)");
+    Check(Math.Abs(W226("l2") - 164) < 0.6 && Math.Abs(W226("l3") - 164) < 0.6,
+        $"226: page: block and inline-block items still fill the width (l2 {W226("l2")}, l3 {W226("l3")}, want 164 / 164)");
+    Check(Math.Abs(W226("l4") - 138.05) < 0.6,
+        $"226: page: align-self:flex-start keeps the natural width (l4 {W226("l4")}, want 138.05)");
+}
+else Console.WriteLine("226: skipped (native engines unavailable)");
+
+// ---------------------------------------------------------------------
+// 227: a run of floated children contributes its sum to the
+// max-content width (simple-first geometry stage, step 9
+// follow-up W9-3 -- the Vector footer icons). The intrinsic
+// walk took the widest child for every block-level child,
+// floated ones included, so a floated list of floated items
+// measured 114 (the widest icon plus its margin) against
+// Chrome's 224 (both icons and margins on one row), and the
+// items then wrapped inside the narrow list, stacking the
+// footer icons vertically and displacing the second by a
+// full row. Consecutive floats now accumulate into a run
+// sum; in-flow non-float content ends the run. Fixture-
+// pinned against Chrome 158 through the controlled
+// instrument: the two-icon list stands 224 x 56 with both
+// items on one row; a three-icon list stands 174 x 20.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var float227Fetcher = new FloatRun227Fetcher();
+    using var float227View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), float227Fetcher), float227Fetcher, networkGrant);
+    await float227View.NavigateAsync(new Uri("http://float227.test/"));
+    float227View.Relayout(1280, 800);
+    string R227(string id) => (string)float227View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width) + '/' + String(document.getElementById('{id}').getBoundingClientRect().height)");
+    double Y227(string id) => double.Parse((string)float227View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    Check(R227("icons") == "224/56" && Math.Abs(Y227("ia") - Y227("ib")) < 0.6,
+        $"227: page: a floated list of floated items measures the row sum (icons {R227("icons")}, want 224/56, items on one row)");
+    Check(R227("icons2") == "174/20",
+        $"227: page: three floated items sum the same way (icons2 {R227("icons2")}, want 174/20)");
+}
+else Console.WriteLine("227: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21652,6 +21716,90 @@ sealed class Ratio218Fetcher : PageFetcher
         "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         "/vb.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly)),
         "/one.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgOneDimension)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 226 page: column flex rows
+/// (the Codex radio shape) holding an inline-flex label, a
+/// plain block, an inline-block, and a flex-start label.</summary>
+sealed class FlexColumn226Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; }"
+        + "#panel { width: 164px; }"
+        + ".radio { display: flex; flex-direction: column; margin-bottom: 6px; position: relative; min-height: 20px; }"
+        + ".icon { position: absolute; left: 0; width: 18px; height: 18px; }"
+        + ".lab { display: inline-flex; padding-left: 26px; }"
+        + ".ib { display: inline-block; }"
+        + "</style></head><body>"
+        + "<div id=\"panel\">"
+        + "<div class=\"radio\" id=\"r1\"><span class=\"icon\"></span><label class=\"lab\" id=\"l1\">Automatic</label></div>"
+        + "<div class=\"radio\" id=\"r2\"><span class=\"icon\"></span><div id=\"l2\">Plain block child</div></div>"
+        + "<div class=\"radio\" id=\"r3\"><span class=\"icon\"></span><span class=\"ib\" id=\"l3\">Inline-block child</span></div>"
+        + "<div class=\"radio\" id=\"r4\"><span class=\"icon\"></span><label class=\"lab\" id=\"l4\" style=\"align-self: flex-start\">No-stretch label</label></div>"
+        + "</div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 227 page: floated lists of
+/// floated items (the Vector footer-icons shape) in a
+/// 600px wrapper.</summary>
+sealed class FloatRun227Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; }"
+        + "#wrap { width: 600px; }"
+        + "#icons { float: right; margin: 0; padding: 0; list-style: none; }"
+        + "#icons li { float: left; margin-left: 8px; }"
+        + "#icons2 { float: right; margin: 0; padding: 0; list-style: none; clear: right; }"
+        + "#icons2 li { float: left; margin-left: 8px; }"
+        + "</style></head><body>"
+        + "<div id=\"wrap\">"
+        + "<ul id=\"icons\"><li id=\"ia\"><div style=\"width:102px;height:56px\"></div></li><li id=\"ib\"><div style=\"width:106px;height:56px\"></div></li></ul>"
+        + "<ul id=\"icons2\"><li id=\"i2a\"><div style=\"width:60px;height:20px\"></div></li><li id=\"i2b\"><div style=\"width:40px;height:20px\"></div></li><li id=\"i2c\"><div style=\"width:50px;height:20px\"></div></li></ul>"
+        + "</div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
     };
 
