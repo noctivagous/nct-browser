@@ -1530,3 +1530,45 @@ Evidence reference.
 - **Evidence reference:** this entry; raw compare/layout/report
   outputs in `C:\dev\sf-census` on the rig (2026-12-06);
   snapshot `20261206-235913-1321d7c5`.
+- **CORRECTNESS-BLOCK ADDENDUM (advisor step 3, 2026-12-07):**
+  the block works the gate's confirmed correctness items in
+  the advisor's priority order; each item lands with its own
+  Checks section (195 onward -- 194 was taken by the DS
+  tranche's additive-registration landing) and its own entry
+  here and in the ledger.
+  ITEM 1 -- GRID repeat() BOUND (Checks section 195,
+  LANDED). Probes first (fixtures in C:\dev\cb-fix\r1 on the
+  rig; the controlled instrument, Chrome for Testing
+  158.0.8127.88): NCT's eager expansion matched Chrome's
+  item positions exactly at repeat counts making 3 / 1,000 /
+  50,000 / 100,000 / 200,000 / 1,000,000 tracks (the full
+  NCT run of all sizes took 5.0s). Two divergences. (1) A
+  nested repeat() -- repeat(2, repeat(3, 10px)) -- is
+  invalid grammar (a repeat() body admits no repeat());
+  Chrome drops the declaration (its items stack at 1264px
+  full width) while NCT expanded it (items 10px wide at
+  x 8/18). (2) The hostile count: Chrome, probed directly
+  over CDP, honours repeat(2147483647, 10px) -- its items
+  render 10px wide -- because it sizes repeated tracks
+  lazily; NCT's eager expansion of that declaration set out
+  to allocate on the order of a hundred gigabytes of track
+  list at parse time, so one hostile declaration was a
+  memory denial of service against any page load. Fix
+  (engine 2acff95): GridFormatting.ParseTemplate caps
+  expansion at 1,000,000 tracks per template -- counted in
+  expanded tracks, so multi-track bodies and multiple
+  repeats share it, checked before the offending repeat()
+  expands -- and a nested repeat() raises FormatException;
+  both reach the existing unreadable-template handling (the
+  stacked single-column fallback with a diagnostic). Chrome
+  stays exact far past the bound (10,000,000 tracks
+  measured exact; the hostile count honoured), so past the
+  bound NCT diverges BY DESIGN: the bound is a robustness
+  limit, not a behaviour match, and the engine's class
+  documentation says so; NCT is exact through the bound.
+  Post-fix fixture re-runs through the worktree build: the
+  nested page stacks at 1264px, matching Chrome; the
+  hostile page renders in ~3s, items stacked at the
+  container's width, the rest of the page normal. Checks
+  2916/0 (section 195's 10 the only additions), ParityChecks
+  exit 0.
