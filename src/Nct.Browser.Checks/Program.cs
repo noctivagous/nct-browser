@@ -14281,6 +14281,71 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("179: skipped (no Lexbor/JSC)");
 
+// ---- 180. The flex shorthand expands in the cascade
+// (simple-first geometry stage, step 2, cluster K3: the arXiv
+// columns). The cascade's offer-time expansion covered margin,
+// padding, border, background and font but not flex, so a flex
+// shorthand never produced flex-grow/shrink/basis offers: the
+// computed style carried the raw shorthand beside any longhands,
+// and layout's reader let the longhands win unconditionally --
+// a base rule's flex-basis:0 / flex-grow:1 defeated a later
+// flex:none outright, whatever the cascade positions said
+// (Bulma's .column.is-half-desktop: flex:none + width:50% inside
+// a min-width media query, over a base flex-basis:0; flex-grow:1).
+// The shorthand now expands at offer time like the others, at
+// its own cascade position, with the var() pending pass and the
+// wide-keyword pass covering it too.
+{
+    var doc180 = new BrowserDocument();
+    var body180 = doc180.CreateElement("body");
+    doc180.Insert(doc180.DocumentNode, body180);
+    BrowserDocument.Node Div180(string cls)
+    {
+        var d = doc180.CreateElement("div");
+        doc180.SetAttribute(d, "class", cls);
+        doc180.Insert(body180, d);
+        return d;
+    }
+    ComputedStyle Style180(string css, BrowserDocument.Node node)
+    {
+        var sheets = new[] { CssStylesheet.CreateUserAgent(), CssStylesheetParser.Parse(css) };
+        return Cascade.Compute(doc180, sheets)[node.Id];
+    }
+    var s180a = Style180(".a { flex-grow: 1; flex-shrink: 1; flex-basis: 0px; } .b { flex: none; }", Div180("a b"));
+    Check(s180a.Get("flex-grow") == "0" && s180a.Get("flex-shrink") == "0" && s180a.Get("flex-basis") == "auto",
+        $"180: a later flex:none beats an earlier rule's flex longhands (got {s180a.Get("flex-grow")}/{s180a.Get("flex-shrink")}/{s180a.Get("flex-basis")}, want 0/0/auto)");
+    var s180b = Style180(".a { flex-basis: 0px; flex-grow: 1; flex: none; }", Div180("a"));
+    Check(s180b.Get("flex-grow") == "0" && s180b.Get("flex-shrink") == "0" && s180b.Get("flex-basis") == "auto",
+        $"180: flex:none later in the same rule beats its own rule's longhands (got {s180b.Get("flex-grow")}/{s180b.Get("flex-shrink")}/{s180b.Get("flex-basis")}, want 0/0/auto)");
+    var s180c = Style180(".a { flex: none; } .b { flex-grow: 2; }", Div180("a b"));
+    Check(s180c.Get("flex-grow") == "2" && s180c.Get("flex-shrink") == "0" && s180c.Get("flex-basis") == "auto",
+        $"180: a later flex-grow longhand wins its own property; the shorthand supplies the rest (got {s180c.Get("flex-grow")}/{s180c.Get("flex-shrink")}/{s180c.Get("flex-basis")}, want 2/0/auto)");
+    var s180d = Style180(".a { flex: 1; }", Div180("a"));
+    Check(s180d.Get("flex-grow") == "1" && s180d.Get("flex-shrink") == "1" && s180d.Get("flex-basis") == "0%",
+        $"180: flex:1 expands to 1 1 0% (got {s180d.Get("flex-grow")}/{s180d.Get("flex-shrink")}/{s180d.Get("flex-basis")})");
+    var s180e = Style180(".a { --f: none; flex: var(--f); flex-grow: 1; }", Div180("a"));
+    Check(s180e.Get("flex-grow") == "1" && s180e.Get("flex-shrink") == "0" && s180e.Get("flex-basis") == "auto",
+        $"180: a var() flex shorthand expands at its own position (later flex-grow stands; got {s180e.Get("flex-grow")}/{s180e.Get("flex-shrink")}/{s180e.Get("flex-basis")}, want 1/0/auto)");
+    var s180f = Style180(".a { --f: none; flex-grow: 1; flex: var(--f); }", Div180("a"));
+    Check(s180f.Get("flex-grow") == "0" && s180f.Get("flex-shrink") == "0" && s180f.Get("flex-basis") == "auto",
+        $"180: a var() flex shorthand later than the longhand overrides it (got {s180f.Get("flex-grow")}/{s180f.Get("flex-shrink")}/{s180f.Get("flex-basis")}, want 0/0/auto)");
+    Console.WriteLine("flex shorthand cascade checks passed");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher180 = new K3PageFetcher();
+    using var view180 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher180), fetcher180, networkGrant);
+    await view180.NavigateAsync(new Uri("https://k3-180.test/"));
+    view180.Relayout(1280, 800);
+    double Rect180(string id, string dim) => double.Parse((string)view180.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect180("m1", "width") - 664) < 0.6,
+        $"180: the media-query flex:none + width:50% column lays out at 664, not the full 1280 (got {Rect180("m1", "width")})");
+    Check(Math.Abs(Rect180("m2", "width") - 664) < 0.6,
+        $"180: the same-rule flex:none + width:50% column lays out at 664 (got {Rect180("m2", "width")})");
+    Console.WriteLine("flex shorthand layout checks passed");
+}
+else Console.WriteLine("180: layout part skipped (no Lexbor/JSC)");
+
 
 
 
@@ -14674,6 +14739,55 @@ sealed class FontBase173Fetcher : PageFetcher
     }
 }
 
+
+/// <summary>The K3 sections' fetcher (180 onward): serves one
+/// fixture page per k3-NNN.test host, plus a viewBox-only SVG
+/// logo (200x90) for the replaced-element sections. Every
+/// unlisted path is a 404.</summary>
+sealed class K3PageFetcher : PageFetcher
+{
+    private const string Html180 = "<html><head><style>body{margin:0}"
+        + ".row{display:flex}"
+        + ".c1{flex-basis:0;flex-grow:1;flex-shrink:1;padding:12px}"
+        + "@media screen and (min-width:1024px){ .c1.half{flex:none;width:50%} }"
+        + ".c2{flex-basis:0;flex-grow:1;flex-shrink:1;padding:12px;flex:none;width:50%}"
+        + ".in{height:50px}"
+        + "</style></head><body>"
+        + "<div class=\"row\"><div class=\"c1 half\" id=\"m1\"><div class=\"in\"></div></div></div>"
+        + "<div class=\"row\"><div class=\"c2\" id=\"m2\"><div class=\"in\"></div></div></div>"
+        + "</body></html>";
+
+    private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
+    {
+        ["k3-180.test"] = Html180,
+    };
+
+    private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        if (Pages.TryGetValue(uri.Host, out var html) && uri.AbsolutePath == "/")
+            return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html));
+        if (uri.AbsolutePath == "/logo.svg")
+            return new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgLogo));
+        return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
 
 /// <summary>Section 175's fetcher (reused by 176-178): serves
 /// small generated pages plus PNG images of exact pixel sizes
