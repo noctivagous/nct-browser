@@ -318,6 +318,68 @@
         color: var(--ink-soft);
       }
 
+      /* ---------- Layout comparison ----------
+         The block itself is emitted by the assembler at the
+         layout-comparison placeholder, built from
+         measurements.json (the controlled measurement of record;
+         see README). It changes only when a new controlled
+         measurement lands, never with a capture round. */
+      .layout-comparison { margin-top: 96px; }
+      .lc-head {
+        grid-column: 1 / -1;
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 24px;
+        flex-wrap: wrap;
+        border-top: 4px solid var(--ink);
+        padding-top: 14px;
+      }
+      .lc-head h2 {
+        font-size: clamp(24px, 2.6vw, 34px);
+        line-height: 1.1;
+        font-weight: 700;
+        letter-spacing: -0.015em;
+        margin: 0;
+      }
+      .lc-band {
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        margin: 0;
+        white-space: nowrap;
+      }
+      .lc-band .red { color: var(--red); }
+      .lc-conditions {
+        grid-column: 4 / 13;
+        margin: 24px 0 0;
+        font-size: 15px;
+        line-height: 1.55;
+        color: var(--ink-soft);
+      }
+      .lc-list {
+        grid-column: 1 / -1;
+        list-style: none;
+        margin: 40px 0 0;
+        padding: 0;
+      }
+      .lc-row {
+        display: grid;
+        grid-template-columns: repeat(12, 1fr);
+        column-gap: var(--gutter);
+        align-items: baseline;
+        border-top: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
+        padding: 9px 0 7px;
+        font-size: 15px;
+        font-variant-numeric: tabular-nums;
+      }
+      .lc-name { grid-column: 1 / 6; font-weight: 600; }
+      .lc-boxes { grid-column: 6 / 9; color: var(--ink-soft); }
+      .lc-within { grid-column: 9 / 11; font-weight: 600; }
+      .lc-median { grid-column: 11 / 13; color: var(--ink-soft); }
+      .lc-notyet { grid-column: 6 / 13; color: var(--ink-soft); }
+
       /* ---------- Group headings ----------
          Emitted by the assembler into the entry stream, one before
          the first entry of each corpus group (see README). A quiet
@@ -415,6 +477,7 @@
         .intro-state { grid-column: 9 / 13; }
         .framing { grid-column: 1 / -1; }
         .last-updated { grid-column: 1 / -1; }
+        .lc-conditions { grid-column: 1 / -1; }
         .index-list { grid-template-columns: repeat(3, 1fr); }
         .entry-num { grid-column: 1 / 3; }
         .entry-name { grid-column: 3 / 10; }
@@ -447,6 +510,13 @@
         .shot-nct { grid-column: 1 / -1; }
         .shot-chrome { grid-column: 1 / -1; margin-top: 28px; }
         .about { margin-top: 72px; }
+        .layout-comparison { margin-top: 72px; }
+        .lc-conditions { grid-column: 1 / -1; }
+        .lc-name { grid-column: 1 / -1; }
+        .lc-boxes { grid-column: 1 / 6; }
+        .lc-within { grid-column: 6 / 9; }
+        .lc-median { grid-column: 9 / 13; }
+        .lc-notyet { grid-column: 1 / -1; }
         .about-head { grid-column: 1 / -1; }
         .about-body { grid-column: 1 / -1; border-top: none; padding-top: 4px; margin-top: 12px; }
         footer { margin-top: 72px; }
@@ -522,6 +592,8 @@
     <main>
 {{SITE_ROWS}}
     </main>
+
+{{LAYOUT_COMPARISON}}
 
     <section class="grid about" aria-label="About these comparisons">
       <div class="about-head"><h2>About these comparisons</h2></div>

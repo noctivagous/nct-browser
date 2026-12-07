@@ -2166,6 +2166,37 @@ Evidence reference.
   Heads: engine da1a228, browser 2cb114f. Next per the
   advisor's order: step 7, family B.
 
+- **Staged tolerance + the gate at the foundation band
+  (2026-12-07):** the staged-tolerance policy is recorded in
+  the ledger (fixture tolerance 1px permanently; page-level
+  acceptance banded by stage -- foundation band 8px on every
+  edge, tightening 8 -> 4 -> 2, each declared in advance,
+  never retroactively). The generalisation gate above is the
+  first measurement of record under the band. Its within-8px
+  shares, derived from the stored compares in C:\dev\sf-gate
+  (per-element layout deltas; a box is within band when its
+  largest edge difference is at most 8px; the derivation
+  reproduces the gate's recorded paired / within-1px /
+  median figures for all six sites): Wikipedia 1120 paired,
+  674 within (60.2%), median 5.24; Hacker News 744, 729
+  (98.0%), 0.43; kernel.org 265, 140 (52.8%), 7.76; arXiv
+  351, 322 (91.7%), 0.43; Gutenberg 334, 15 (4.5%), 218.65;
+  SQLite 104, 55 (52.9%), 3.97. Two derivation notes: the
+  stored deltas are rounded to two decimals, which explains
+  the six 1px-boundary disagreements with the files' own
+  within-tolerance flags (boxes whose stored largest edge
+  reads exactly 1.00 but were flagged beyond); and boxes
+  whose stored largest edge difference is exactly 8.00 are
+  counted within the band -- the band includes its edge --
+  their full-precision values are not recoverable from the
+  stored outputs. The shares now live in
+  front-info/measurements.json (the durable record the
+  controlled runs append to) and are published as the
+  front-info page's Layout comparison block; the sites the
+  gate did not measure (National Archives, Slashdot and all
+  rich/application sites) stand in the record and on the
+  page as not-yet-measured entries.
+
 ## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
 
 Source: the user's reading of the published front-info page, relayed

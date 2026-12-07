@@ -9956,3 +9956,14 @@ Live re-measurement (census instrument settings, the new snapshot; gate figures 
 - cppreference (Group B preview; not in the gate set, no before figures): 709 / 20 / 26.78 / 462. The section 214 float mechanism is fixture-exact; the live page's dominant remaining deltas are its header-tools cluster and other rich-page mechanisms -- Group B census territory (step 10), not family A residue.
 
 What remains of family A, precisely: (a) the kernel #releases table's column distribution -- many cells at dw -5..-27 under the table's content-sized auto layout; a distribution difference distinct from section 212's intrinsic path (the #latest shape is closed), unreduced; (b) the kernel banner h1 link at dy -9.2, unreduced; (c) clearance through a non-BFC collapse-through ancestor chain (section 213's remainder: the chain helpers cannot see floats); (d) float avoidance for a definite-width block table (section 212's remainder: position only); (e) vertical-align's remaining values and its text-bearing inline form (section 210's remainders); (f) grid auto-track stretching in a definite-width container (section 209's observation); (g) the SQLite sponsors line's dy -4.3 class, unreduced. Side findings recorded for their own families: the pre-wrap intrinsic under-measure (family D's white-space leg, section 206's entry) and the computed-style specified-token echo (a surface difference, section 206's entry). Final heads: browser main 2cb114f; engine main da1a228. Next per the advisor's order: step 7 -- family B, replaced-element sizing and participation.
+
+## Staged tolerance: banded page-level acceptance (policy, 2026-12-07)
+
+User direction, 2026-12-07, recorded as programme policy. Two tolerances, kept distinct:
+
+- FIXTURE tolerance stays 1px, permanently. A reduced case is expected to match exactly; no stage band ever applies to a fixture, and no fixture expectation is ever loosened by a band change.
+- PAGE-LEVEL acceptance is banded by stage. The foundation band is 8px on every edge: a paired box counts toward a page's within-band share when all four of its edge differences are within the band. The band tightens as stages firm -- 8 -> 4 -> 2 -- and each tightening is declared in advance for the stage it governs, never applied retroactively to claim a win. Stage claims and gate verdicts state the band in force; a verdict quoted without its band is incomplete.
+
+The foundation band (8px) is in force from the generalisation gate onward. The 1px figures stay in the internal records (this ledger and investigation (h)); the public page prints the banded summary (see the front-info parity summary entry that follows this policy's landing).
+
+Note for the advisor at its next check-in: its "don't relax tolerance" ruling was anti-goalpost-moving; a declared staged band is the opposite -- the bands and their tightening order are fixed in advance, in writing, here. Noted for the record, not re-litigated.
