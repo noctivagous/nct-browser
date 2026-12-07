@@ -1924,6 +1924,126 @@ Evidence reference.
   7cb1de8, browser 59cd5e9; refreshed Debug snapshot
   20261207-122528-921086f9 (dirty=false).
 
+  STEP 5 -- family D, line construction (sections 203-205).
+  Three items, each fixture-first with its own landing and
+  Checks section; the programme split and per-item detail are
+  in the ledger entries for sections 203, 204 and 205. What
+  follows is the mechanism record.
+
+  (1) LINE-CLAMP (section 203). The live Gutenberg rule is the
+  legacy combination -- display: -webkit-box; -webkit-box-
+  orient: vertical; -webkit-line-clamp: 3; overflow: hidden --
+  and NCT dropped all of it (the display value unimplemented,
+  the two properties unknown to the cascade). The fixture
+  matrix (15 fixtures, Chrome-pinned) established the
+  combination's exact shape: box-orient absent or horizontal
+  is inert, no -webkit-box display is inert, line-clamp: none
+  is inert, and overflow: hidden is NOT part of the trigger
+  (Chrome clamps with overflow visible). The ellipsis rule was
+  pinned by three independent probes (CDP Range geometry,
+  screenshot pixels, exact string widths): the last kept line
+  truncates character by character from its end until kept
+  width + the ellipsis advance (U+2026, 1em) fits the line
+  interval; the ellipsis takes the place of the first dropped
+  character, after any space preceding the cut; a word that
+  cannot shed one character within the interval drops whole;
+  an over-wide word truncates mid-word. The construction is
+  the advisor's shape: LayoutRun learns its lines from an
+  ordinary layout pass, truncates the item list (clipped items
+  and their inline-element parts removed, the truncated item's
+  parts clamped to its new length, a synthetic ellipsis word
+  appended), and the real layout runs on the clamped list --
+  so the clamped size is what block height, flex stretch and
+  baselines see, with no container-height arithmetic anywhere.
+  The clamp count threads from the box's style (OwnLineClamp:
+  the combination test) through LayoutBlockChildren, with
+  anonymous boxes passing an inherited clamp through and any
+  real child box stopping it. Intrinsic sizing is untouched.
+  Two surface divergences recorded: Chrome's Range/line
+  records still report a clamped box's clipped lines (they
+  remain in its layout tree at unclamped positions) where NCT
+  removes them -- painted output and element boxes agree; and
+  Chrome computes display: flow-root for a clamped -webkit-box
+  where NCT reports -webkit-box. Remainder: block-level
+  children of a -webkit-box clamp per inline run (unpinned,
+  absent from the live target); RTL truncation and the
+  kept-line-ends-in-a-break case unpinned.
+
+  (2) SECTION 185 REVISIT (section 204). The gate's shape (a
+  mid-run float at the run's top, y16 against Chrome's y56,
+  paragraph height equal) had TWO candidate mechanisms in the
+  code, and the fixtures showed the common one is not
+  Collect's: LayoutBlockChildren broke the run at a floated
+  child and placed it on the block cursor -- the preceding
+  run's BOTTOM -- so a float after one full line already sat a
+  line low, and the error compounded with the run's length
+  (six lines: y120 against y100; both sides: 140 of paragraph
+  against 120). Collect's run-top anchor only governed floats
+  nested inside inline elements (the section 185 shape
+  itself). Chrome's rule, verified numerically on every
+  fixture from CDP line probes: a float anchors to its line's
+  top when it fits in the line's remaining width (interval
+  right edge minus the accounted content right edge, trailing
+  hangs excluded) and to the next line's top when it does not
+  -- it behaves as an item that wraps. The fix routes floated
+  inline-level children into the run (the block-cursor path
+  keeps block-level floats) and has Collect compute the anchor
+  from a provisional layout of the items collected so far --
+  the run's own layout call with this float not yet placed --
+  taking the last line's top, or its bottom when the last item
+  breaks or the float does not fit. All seven fixtures exact
+  post-fix, the section 185 shapes unchanged, and the clamp
+  fixture set re-ran clean on the same build (the two items
+  share the line-construction ground, as the advisor directed
+  they be explored).
+
+  (3) PRE WHITE-SPACE (section 205). D1 was a UA-sheet gap,
+  not a line-builder gap: CreateUserAgent carried pre's
+  display and margin but neither white-space: pre nor
+  font-family: monospace, so the cascade handed line
+  construction the collapsed default while an author's
+  white-space: pre on a div worked through the same builder.
+  The UA rule now matches Chrome's for pre (xmp/listing share
+  it). D2: pre-line had no path in Collect at all. The fix
+  extracts the collapsing scan into a shared local function
+  over a text segment (ScanCollapsed) -- one code path for
+  normal flow and for each pre-line segment, so the modes
+  cannot drift -- and splits a pre-line node at its newlines
+  with a forced break between segments. Post-fix a <pre> is
+  geometrically identical to the author-styled control div
+  (57 at the 16px margin offset); the residual against Chrome
+  (45 at 13) is the standing UA-monospace class (Consolas at
+  Chrome's 13px fixed size against Courier New at the
+  inherited size), recorded in tools/compare and NOT taken
+  here. pre-wrap was measured correct pre-fix and is pinned
+  as found. One observation recorded unattributed: a
+  post-navigation textContent set on an initially empty <pre>
+  does not rebuild its text boxes in the Checks view (height
+  stays 0); the app-level fixture with the same set during
+  load reads correctly (57), so the script-set shape is
+  asserted there.
+
+  Tranche boundary. Kevlar anchor: bb-replay pass done, 0
+  diagnostics, 1315 elements. Gutenberg re-measured (census
+  instrument, gutpost pipeline): 334 paired / 18 within /
+  median edge 97.54 / 168 height-exact, against step 4's 334 /
+  15 / 246.36 / 168. The cover accounting in full: all 20
+  .cover_title cells at dh -0.02 (NCT 57.02 against Chrome
+  57.05), all 20 .cover_image cells and all 20 card
+  containers at the same -0.02 -- the gate's +58.15 median
+  (range +13.17..+173.35) and its ~+418 decomposition term are
+  gone. The page's remaining body delta (+122.21) sits in
+  below-fold sections outside this family; the within and
+  height-exact counts barely move because that mass still
+  shifts what follows it. Checks 2998 -> 3024 over the block
+  (sections 203/204/205 at 12/7/7, the section 128 pin amended
+  by 203); ParityChecks exit 0 at every landing. Heads:
+  engine ef59ef5, browser 30b5d48; refreshed Debug snapshot
+  20261207-134332-6ba97fcb (dirty=true -- an untracked
+  __pycache__ directory in the worktree; the code is exactly
+  the landed commits). Next per the advisor's order: step 6,
+  the remaining height/flow mechanisms (family A residuals).
+
 ## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
 
 Source: the user's reading of the published front-info page, relayed
