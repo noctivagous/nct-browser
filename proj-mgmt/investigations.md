@@ -259,6 +259,141 @@ Evidence reference.
     lead 2. Pattern PROVEN by the rects; which input (width /
     height attributes, CSS size, srcset density, viewBox) is
     dropped per signature is INFERRED -- the fixture question.
+    Step 2 (2026-12-06): the fixture question is ANSWERED and
+    the cluster is worked. Fixture reduction first (six local
+    pages, one sizing input varied at a time, through the same
+    instrument, Chrome 158 references): the three census
+    signatures decompose into five mechanisms; two of the
+    census's attributions do not survive the fixtures, and one
+    signature is not a sizing defect at all.
+    (S1) img width/height attributes never reached the cascade
+    -- the presentational-hints block mapped dimension
+    attributes for td/th/table/col only -- so every attributed
+    image sized from the decoded file's natural size alone.
+    Share: all 21 Wikipedia boxes (content photos at their
+    srcset candidates' natural sizes, 960x640 for a 400x267
+    slot; sister-project icons 120 wide for Chrome's 31-47).
+    Plain hints are the COMPLETE mechanism: with both
+    attributes present both dimensions are specified and no
+    derivation runs; with one, Chrome derives the other from
+    the NATURAL ratio, which the existing derivation already
+    did (fixture: a width-attribute-only image matches Chrome
+    to 0.01 px). FIXED, section 175 (engine 9b17231, browser
+    274d6a3).
+    (S2) A replaced box's width was never derived from a
+    specified height: the height direction derived through the
+    ratio, the width direction fell back to the intrinsic
+    width (or 300). Share: the Gutenberg logo (576x120 for
+    Chrome's 192x120 under height:120px, width:auto) and the
+    arXiv logo (300x39 for 87x39) -- and the same mechanism for
+    an SVG-as-img, whose rasterizer reports a 300x150-fitted
+    size (fixture: 86.67x39 once derived). FIXED, section 176
+    (engine bd2f660, browser cb1351d), together with (S4r) the
+    CSS aspect-ratio property, which existed nowhere in the
+    engine: on replaced boxes a specified ratio replaces the
+    intrinsic ratio in both transfer directions (auto &&
+    <ratio> defers to a natural ratio when one exists; a lone
+    ratio with no specified size transfers against the natural
+    width). Section 176's height derivation at first ran for
+    ANY box carrying a style ratio, so a plain block's content
+    height was replaced by the transferred height; section 177
+    gates the derivation to replaced boxes (proven by a 150 px
+    child inside a 120 px 16/9 block measuring 67.5).
+    (S4b) aspect-ratio on non-replaced boxes: the Gutenberg
+    covers (14 of its 15) are this, not a replaced-element
+    case -- the ratio sits on the container div (.cover_img,
+    width:100%, aspect-ratio: 2/3) and the img inside is
+    width/height:100%. Fixture-pinned semantics: the ratio
+    height is the PREFERRED height (content taller than the
+    ratio grows the box -- max(ratio height, content height),
+    min/max clamping after), the ratio height is definite for
+    children's percentage heights, and a definite height
+    derives a plain block's width through the ratio instead of
+    filling its container (60x90 in a 1280 container, not
+    1280x90). FIXED, section 177 (engine 054efd0, browser
+    2278908).
+    (S5) Signature 3 is REFUTED as an SVG/sizing defect: the
+    sqlite sponsors are RASTER images (png/gif) built by an
+    inline script with no dimension attributes, and the script
+    randomizes their order on every load. NCT's census heights
+    were exactly the four natural-ratio heights; Chrome's were
+    the natural heights plus ~14.3 on both axes -- twice 1ex
+    of padding (.onesponsor a img { padding:1ex }) that NCT
+    dropped because the ex unit did not exist: CssLengthUnit
+    had no Ex, 1ex failed to parse, and the length resolved to
+    nothing. FIXED as a unit, section 178 (engine a794014,
+    browser 56fae76): Ex resolves against the font's x-height,
+    measured through the text measurer beside ch (the host
+    supplies Skia font metrics, with the CSS half-em fallback
+    when a font carries no x-height); without a measured
+    x-height an ex length resolves to unset, the treatment ch
+    already had.
+    (S1b) The re-measurement exposed one more S1-family input:
+    in a <picture>, the SELECTED source's dimension attributes
+    are the img's hints. Wikipedia's two footer buttons carry
+    source width/height 88x31 and 84x29 under a
+    (min-width: 500px) media over an img whose own attributes
+    say 25x25 for the compact fallback; the host's selection
+    already weighed media and srcset (the selected file
+    loaded -- fixture p3 sized from the selected image's
+    natural size proves it), but the cascade read only the
+    img's own pair. Fixture-pinned rule: a selected source
+    carrying either attribute displaces the img's pair
+    wholesale (a dimension it lacks stays auto -- the height
+    then derives from the natural ratio); a selected source
+    carrying neither leaves the img's pair standing. FIXED,
+    section 179 (engine f3cb960, browser 53d2831); the cascade
+    mirrors selection on media + srcset presence, while the
+    host additionally weighs type and candidate validity when
+    picking the file to load.
+    REFUTED outright: the SVG attribute/viewBox conflict (the
+    attributes are the intrinsic dimensions and the viewBox
+    ratio only completes a missing dimension -- the rasterizer
+    already did exactly this; three fixture cases equal) and
+    srcset as a geometry mechanism (a no-attribute srcset image
+    matched Chrome before any fix; the attributed srcset cases
+    are S1).
+    WPT: the rig corpus holds no css/css-sizing aspect-ratio
+    suite and no html/rendering subtree -- the dimension-
+    attribute and aspect-ratio reftests were never extracted
+    (the same class as the known Tier 3 extraction gaps). The
+    128 aspect-ratio-named files present sit in tier-1
+    css-flexbox and css-grid and target flex/grid formatting
+    contexts, outside this tranche's block/replaced scope;
+    cited as existing-but-out-of-scope, not run. The fixture
+    evidence and the Chrome 158 references stand as the
+    tranche's proof.
+    K1 REMAINDER (one item, fixture-proven, not fixed): a
+    ratio-only replaced element with no specified size and no
+    attributes (a bare viewBox-only SVG img) fills its
+    containing block's width in Chrome (1279.98x575.89 in a
+    1280 container); NCT gives the 300x150-based default
+    (300x135). The intrinsic contract cannot yet express "a
+    ratio and no dimensions"; the CSS default-sizing rule for
+    that case is its own slice. Census share: 0 of the 42.
+    Re-measurement (census instrument settings; snapshot
+    20261207-050225-977dbe03, browser 53d2831 / engine
+    f3cb960, dirty=false; raw outputs in
+    C:\dev\sf-census-k1-final on the rig): own-size IMG/SVG
+    boxes -- Wikipedia 21 -> 0, Gutenberg 15 -> 0, arXiv 1 ->
+    0 (the census headline said 2 for arXiv; the second box
+    appears in neither side's paired extraction, before or
+    after), sqlite 4 -> 2 paired rows that are the sponsors'
+    random-order artifact: as a multiset the sponsor heights
+    are exact (NCT {54.7, 58.0, 62.0, 91.3, 101} = Chrome
+    {54.7, 58.0, 62.0, 91.3, 101}). Whole-page reads move only
+    where K1 displacement dominated: Wikipedia paired/within/
+    median-edge 1112/20/490.85 -> 1113/19/408.31 (228.72 in
+    the section-178-state run; the Main Page rotates between
+    captures), Gutenberg 333/3/219.80 -> 333/4/210.84, arXiv
+    unchanged at 351/1/26.93, sqlite 103/1/81.10 ->
+    103/1/92.87 (its median is other clusters' displacement,
+    not a K1 read). The fixture suite re-run on the final
+    snapshot matches Chrome within 0.01 px on every case
+    except the remainder case above, and the five picture
+    probes match exactly. Kevlar anchor at the tranche
+    boundary: bb-replay pass done, 0 diagnostics, settled at
+    1315 elements -- the recorded state.
   - K2 Block/text height accumulation (the earlier "heights"
     bucket, attributed): all six sites. Own-size-error boxes:
     Wikipedia 451, kernel.org 251, Gutenberg 181, HN 48, arXiv
