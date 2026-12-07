@@ -321,6 +321,111 @@ Evidence reference.
     own-size mass (451 census boxes; no webfont failure
     observed there); the displacement tail insofar as it is
     not K5/K3 fallout.
+     Step 2 tranche 2 (2026-12-06): the two questions
+    tranche 1 left open, taken in order. (A) Gutenberg's
+    font delivery -- the tranche-1 premise is REFUTED.
+    There is no @font-face anywhere in Gutenberg's
+    delivery: the homepage links exactly one stylesheet
+    (gutenberg-globals.css, 91,785 bytes, 849 rules), no
+    inline style blocks, no @import, no font-service
+    links; the only Open Sans mention is the :root
+    font-family stack ("Open Sans", Helvetica, Arial,
+    sans-serif), for which no faces exist to fetch --
+    NCT's capture log agrees (sheet fetched and parsed,
+    font collection completes with no @font-face
+    activity). The stack is unresolvable on the rig (Open
+    Sans and Helvetica are not installed; Arial is), and
+    an isolated fixture carrying the sheet's exact :root
+    and body rules matches Chrome on every element
+    (inherited line-height 1.6 applied, identical
+    fallback widths), so the font mechanism itself is
+    correct and Gutenberg's height mass is not a
+    font-delivery defect. Its decomposition: the largest
+    single component, the latest-books card titles
+    (SPAN.h5 dh +138..+148, driving the +182 card and
+    +376 rail deltas), is the rule display:-webkit-box
+    with -webkit-line-clamp:3 and overflow:hidden --
+    Chrome clamps the title to 3 lines (57 px); NCT
+    implements neither -webkit-box nor line-clamp, so the
+    title wraps in full (195 px). A missing feature, not
+    a K2 mechanism: TRANSFERRED out of K2 (line-clamp, a
+    slice of its own). The header slogan pair
+    (H1#slogan dh -21.4, P#sub-slogan dh -14.4) is PROVEN
+    a second missing feature: both rules size type with
+    clamp(), which the engine's value layer does not
+    implement (CssValues documents min()/max()/clamp()
+    as not part of the type). Fixture-pinned exactly:
+    font-size clamp(2rem, 3.8vw, 2.2rem) at a 1280 px
+    viewport measures 17.6 px tall in NCT (the inherited
+    16 px at line-height 1.1 -- the declaration never
+    lands) against Chrome's 38.7 (35.2 px applied). Also
+    TRANSFERRED (implementation shape recorded: CssCalc
+    gains function nodes resolved at ResolveLength time;
+    a linear sum cannot order mixed units before a
+    resolution context exists). The .cover_img delta
+    (+10.5) is aspect-ratio: 2/3 not applied (NCT sizes
+    from the image's intrinsic ratio) -- noted for K1's
+    fixture list. What remains of Gutenberg's 181 after
+    these attributions is the card rails' long tail of
+    small DIV deltas, not yet reduced. (B) Wikipedia's
+    own-size mass -- PROVEN and FIXED. The dominant
+    signature is the ten .mp-h2 section headings, each
+    dh -5.32 (NCT 30.68 vs Chrome 36.05). Delta-debugging
+    the real load.php bundle against a fixture carrying
+    the real ancestor chain isolated the interacting
+    pair: the skinning rule .mw-heading, h1, h2, h3, h4,
+    h5, h6 { display: flow-root; ... } and the headings'
+    own line-height: 1.375 rule -- the second applies in
+    isolation and stops applying whenever the first is
+    present. Reduced to one declaration: display:
+    flow-root alone reproduces (30.68), as do display:
+    run-in, display: contents and any unknown value
+    (display: banana); rule order and intervening rules
+    are irrelevant, and flow-root alone already sits 1 px
+    below the no-rule baseline. Mechanism (source-
+    confirmed in BoxGeneration.KindFor): box generation's
+    kind table mapped EVERY display value it did not
+    recognize to an inline box, so the heading laid out
+    as an inline box -- its height came from font metrics
+    alone and the block's line-height never applied.
+    FIXED as the general rule, in the engine: a display
+    declaration whose value box generation does not
+    implement is invalid, and the cascade drops it at
+    offer time, so the next declaration (typically the UA
+    sheet's) stands -- the CSS error-handling rule, and
+    what a browser does with an unsupported value;
+    flow-root itself is implemented as the block box it
+    is; the two-value display syntax (block flow-root,
+    inline flex, ...) normalizes to its legacy
+    single-keyword form; a var() resolving to an
+    unimplemented value is invalid at computed-value
+    time on the same rule (the UA declaration has
+    already lost by then, so that path takes the initial
+    value -- a recorded approximation in the code).
+    Checks section 174 (7 cascade-level + 3 layout-level
+    checks); section 128's unimplemented-value example
+    moves from flow-root to run-in, flow-root being
+    implemented now. Gates: defaults 2751/0,
+    ParityChecks 0, kevlar anchor identical (1315
+    elements, 0 diagnostics). Re-measurement (snapshot
+    20261207-030522-b428b2f2, same instrument, raw
+    outputs C:\dev\sf-census3): all ten Wikipedia H2
+    boxes dh -5.37 -> +0.03 (H2 boxes with |dh| > 1:
+    10 -> 0); page height-exact 908 -> 919; the page
+    median edge error is not compared across runs (the
+    Main Page rotates; the heading boxes are the
+    mechanism's own measure). kernel.org, the
+    no-regression control, is unchanged in every
+    measure; Gutenberg is unchanged in every paired
+    measure (its -webkit-box spans were inline boxes
+    before and are dropped-to-inline now -- the same
+    geometry until line-clamp exists). Remaining in K2:
+    Wikipedia's small pure-height residue (the SPAN
+    dh -4 group, the H1 +1 class), Gutenberg's rail
+    tail, and the displacement tail insofar as it is
+    not K5/K3 fallout. The two transferred features
+    (line-clamp, the calc math functions) leave the
+    cluster as their own slices.
   - K3 Positioning -- floats / grid / flex / absolute placement:
     Wikipedia, arXiv, Gutenberg, sqlite. Rect-proven cases:
     Wikipedia's `.vector-column-end` grid column sits at x = 44,
