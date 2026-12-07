@@ -14232,6 +14232,56 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("178: layout part skipped (no Lexbor/JSC)");
 
+// ---- 179. <picture> source dimension attributes (simple-first
+// geometry stage, step 2, cluster K1: the two Wikipedia footer
+// buttons). Section 175 made the img width/height attributes
+// presentational hints, but in a picture the hints are the
+// SELECTED source's dimension attributes: Wikipedia's footer
+// sources carry width/height 88x31 and 84x29 under a
+// (min-width: 500px) media, over an img whose own attributes say
+// 25x25 for the compact fallback. NCT loaded the selected image
+// (the host's selection already weighs media and srcset) and
+// then sized it by the img's own pair. Fixture-pinned against
+// Chrome 158: a selected source carrying either attribute
+// displaces the img's pair wholesale (a dimension the source
+// lacks stays auto -- q4's height comes from the natural ratio,
+// not the img's height attribute); a selected source carrying
+// neither leaves the img's pair standing (q5); a source whose
+// media fails is not selected at all (q2).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher179 = new K1ImageFetcher();
+    using var view179 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher179), fetcher179, networkGrant);
+    await view179.NavigateAsync(new Uri("https://k1-179.test/"));
+    for (var i = 0; i < 300 && view179.ImageCount < 2; i++) { view179.PumpScriptTasks(); await Task.Delay(10); }
+    view179.Relayout(1280, 800);
+    (double W, double H) Rect179(string id)
+    {
+        var r = view179.Evaluate($"JSON.stringify(document.getElementById('{id}').getBoundingClientRect())");
+        var w = double.Parse(System.Text.RegularExpressions.Regex.Match((string)r, "\"width\":([0-9.]+)").Groups[1].Value, CultureInfo.InvariantCulture);
+        var h = double.Parse(System.Text.RegularExpressions.Regex.Match((string)r, "\"height\":([0-9.]+)").Groups[1].Value, CultureInfo.InvariantCulture);
+        return (w, h);
+    }
+    var q1 = Rect179("q1");
+    Check(Math.Abs(q1.W - 88) < 0.6 && Math.Abs(q1.H - 31) < 0.6,
+        $"179: the selected source's dimension attributes are the img's hints (got {q1.W}x{q1.H}, want 88x31)");
+    var q2 = Rect179("q2");
+    Check(Math.Abs(q2.W - 25) < 0.6 && Math.Abs(q2.H - 25) < 0.6,
+        $"179: a source whose media fails is not selected; the img's own attributes stand (got {q2.W}x{q2.H}, want 25x25)");
+    var q3 = Rect179("q3");
+    Check(Math.Abs(q3.W - 88) < 0.6 && Math.Abs(q3.H - 31) < 0.6,
+        $"179: source attributes govern an img that carries none (got {q3.W}x{q3.H}, want 88x31)");
+    var q4 = Rect179("q4");
+    Check(Math.Abs(q4.W - 88) < 0.6 && Math.Abs(q4.H - 31) < 0.6,
+        $"179: a source width alone displaces the img's pair; the height derives from the natural ratio (got {q4.W}x{q4.H}, want 88x31)");
+    var q5 = Rect179("q5");
+    Check(Math.Abs(q5.W - 25) < 0.6 && Math.Abs(q5.H - 25) < 0.6,
+        $"179: a selected source with no dimension attributes leaves the img's pair standing (got {q5.W}x{q5.H}, want 25x25)");
+    Console.WriteLine("picture source dimension checks passed");
+}
+else Console.WriteLine("179: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -14662,6 +14712,14 @@ sealed class K1ImageFetcher : PageFetcher
         + "<div id=\"v5\" style=\"width:120px; aspect-ratio: 16 / 9\"><div style=\"height:40px\"></div></div>"
         + "</body></html>";
 
+    private const string Html179 = "<html><head><style>body { margin: 0; }</style></head><body>"
+        + "<picture><source media=\"(min-width: 500px)\" srcset=\"/wide.png\" width=\"88\" height=\"31\"><img id=\"q1\" src=\"/compact.png\" width=\"25\" height=\"25\"></picture>"
+        + "<picture><source media=\"(max-width: 500px)\" srcset=\"/wide.png\" width=\"88\" height=\"31\"><img id=\"q2\" src=\"/compact.png\" width=\"25\" height=\"25\"></picture>"
+        + "<picture><source media=\"(min-width: 500px)\" srcset=\"/wide.png\" width=\"88\" height=\"31\"><img id=\"q3\" src=\"/compact.png\"></picture>"
+        + "<picture><source media=\"(min-width: 500px)\" srcset=\"/wide.png\" width=\"88\"><img id=\"q4\" src=\"/compact.png\" width=\"25\" height=\"25\"></picture>"
+        + "<picture><source media=\"(min-width: 500px)\" srcset=\"/wide.png\"><img id=\"q5\" src=\"/compact.png\" width=\"25\" height=\"25\"></picture>"
+        + "</body></html>";
+
     private const string Html178 = "<html><head><style>body { margin: 0; }</style></head><body>"
         + "<img id=\"x1\" src=\"/sq.png\" style=\"width:200px; padding:1ex\">"
         + "<div id=\"x2\" style=\"width:10ex; height:10px\"></div>"
@@ -14675,6 +14733,12 @@ sealed class K1ImageFetcher : PageFetcher
         {
             if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html175));
             if (uri.AbsolutePath == "/big.png") return new FetchedPage(uri, 200, "image/png", null, Png(960, 640));
+        }
+        if (uri.Host == "k1-179.test")
+        {
+            if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html179));
+            if (uri.AbsolutePath == "/wide.png") return new FetchedPage(uri, 200, "image/png", null, Png(176, 62));
+            if (uri.AbsolutePath == "/compact.png") return new FetchedPage(uri, 200, "image/png", null, Png(50, 50));
         }
         if (uri.Host == "k1-178.test")
         {
