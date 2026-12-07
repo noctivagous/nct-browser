@@ -1832,3 +1832,25 @@ Evidence reference.
   time and the computed value reads EMPTY in NCT (the var
   path's standing landing), where Chrome computes the
   initial "inline".
+
+  BLOCK CLOSED. All seven items landed (sections 195-201;
+  section 194 was the DS tranche's, landed in parallel).
+  Checks moved 2906 -> 2974 over the block (68 new checks:
+  10 + 8 + 15 + 7 + 6 + 8 + 14), ParityChecks 0 at every
+  landing. Kevlar anchor at the block boundary: pass done,
+  0 diagnostics, settled at 1315 elements. Refreshed Debug
+  snapshot 20261207-120006-e85ffa14 (browser 7377361 /
+  engine 3718336, dirty=false). Open items the block
+  recorded but did not take: the section 196 adjacent
+  finding (a flex/grid item's no-inset abspos descendant
+  takes its static position from the item's measure-origin
+  layout -- the kept layout's own registration, unowned);
+  section 197's collection-time condition evaluation for
+  faces/keyframes (no re-evaluation on resize; the JS
+  document.fonts.load path does not re-check a blocked
+  face's conditions); section 201's pinned landings
+  (inline/flow-root list items take the block list-item
+  kind; a var() invalid at computed-value time reads an
+  empty computed display where Chrome computes "inline").
+  Next per the advisor's order: step 4, calc min()/max()/
+  clamp() in the shared value layer.
