@@ -14532,6 +14532,45 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("186: skipped (no Lexbor/JSC)");
 
+// ---- 187. Grid: template rows, named areas, placement and
+// the full track grammar (simple-first geometry stage, step 2,
+// cluster K3: the Vector body grid). LayoutGridChildren read
+// only grid-template-columns and auto-placed items row-major
+// in DOM order, rows always sized by content: every item of
+// Wikipedia's .mw-body stacked in one column at full width.
+// The track parser now covers minmax(), min-content,
+// max-content and repeat() (it threw on all of them, collapsing
+// the template to a single column); the cascade expands the
+// grid-template, grid-area, grid-row and grid-column
+// shorthands; placement resolves named areas and line values
+// before row-major auto-flow; rows size from their template
+// like columns do; and items stretch to their area. Track
+// sizing fits minmax content between its ends, grows it toward
+// the growth limit with the free space, then shares the rest
+// with fr tracks. Values fixture-pinned against Chrome 158.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher187 = new K3PageFetcher();
+    using var view187 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher187), fetcher187, networkGrant);
+    await view187.NavigateAsync(new Uri("https://k3-187.test/"));
+    view187.Relayout(1280, 800);
+    double Rect187(string id, string dim) => double.Parse((string)view187.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect187("ce", "left") - 972) < 0.6 && Math.Abs(Rect187("ce", "top")) < 0.6 && Math.Abs(Rect187("ce", "width") - 196) < 0.6 && Math.Abs(Rect187("ce", "height") - 1053) < 0.6,
+        $"187: the area-spanning item sits in its area, stretched over its rows (got {Rect187("ce", "left")},{Rect187("ce", "top")} {Rect187("ce", "width")}x{Rect187("ce", "height")}, want 972,0 196x1053)");
+    Check(Math.Abs(Rect187("tb", "width") - 948) < 0.6 && Math.Abs(Rect187("tb", "top")) < 0.6,
+        $"187: the minmax(0,59.25rem) column grows to its limit (tb width {Rect187("tb", "width")}, top {Rect187("tb", "top")}, want 948/0)");
+    Check(Math.Abs(Rect187("content", "top") - 53) < 0.6 && Math.Abs(Rect187("grid", "height") - 1053) < 0.6,
+        $"187: rows size from their template and content (content top {Rect187("content", "top")}, grid height {Rect187("grid", "height")}, want 53/1053)");
+    Check(Math.Abs(Rect187("g2", "height") - 120) < 0.6 && Math.Abs(Rect187("g2c", "top") - Rect187("g2", "top") - 50) < 0.6 && Math.Abs(Rect187("g2c", "height") - 70) < 0.6,
+        $"187: fixed row tracks size the rows and items stretch to them (g2 height {Rect187("g2", "height")}, third item offset {Rect187("g2c", "top") - Rect187("g2", "top")}, height {Rect187("g2c", "height")}, want 120/50/70)");
+    Check(Math.Abs(Rect187("pc", "left") - Rect187("g3", "left") - 220) < 0.6 && Math.Abs(Rect187("pc", "width") - 580) < 0.6 && Math.Abs(Rect187("ft", "top") - Rect187("g3", "top") - 520) < 0.6 && Math.Abs(Rect187("g3", "height") - 550) < 0.6,
+        $"187: the shorthand's area strings and a minmax(0,1fr) column resolve (pc offset {Rect187("pc", "left") - Rect187("g3", "left")}, width {Rect187("pc", "width")}, ft offset {Rect187("ft", "top") - Rect187("g3", "top")}, g3 height {Rect187("g3", "height")}, want 220/580/520/550)");
+    Check(Math.Abs(Rect187("g4c", "left") - Rect187("g4", "left") - 200) < 0.6,
+        $"187: repeat(3, 100px) expands to three tracks (third item offset {Rect187("g4c", "left") - Rect187("g4", "left")}, want 200)");
+    Console.WriteLine("grid template and areas checks passed");
+}
+else Console.WriteLine("187: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -15012,6 +15051,30 @@ sealed class K3PageFetcher : PageFetcher
         + "<div id=\"hdr\"><a id=\"logo\" href=\"#\"><img id=\"logoimg\" src=\"/logo.svg\" alt=\"\"></a><div id=\"next\"></div></div>"
         + "</body></html>";
 
+    private const string Html187 = "<html><head><style>body{margin:0}"
+        + "#grid{display:grid;width:1192px;column-gap:24px;grid-template:min-content min-content min-content 1fr / minmax(0,59.25rem) min-content;grid-template-areas:'titlebar-cx .' 'titlebar columnEnd' 'toolbar columnEnd' 'content columnEnd'}"
+        + "#tb{grid-area:titlebar;height:33px}"
+        + "#tools{grid-area:toolbar;height:20px}"
+        + "#ce{grid-area:columnEnd;width:196px}"
+        + "#cein{height:400px}"
+        + "#content{grid-area:content}"
+        + "#contentin{height:1000px}"
+        + "#g2{display:grid;grid-template-rows:50px 70px;grid-template-columns:100px 100px;width:200px}"
+        + ".cellin{height:10px}"
+        + "#g3{display:grid;width:800px;column-gap:24px;grid-template:'sn sn' min-content 'cs pc' 1fr 'ft ft' min-content / 12.25rem minmax(0,1fr)}"
+        + "#sn{grid-area:sn;height:20px}"
+        + "#cs{grid-area:cs;height:300px}"
+        + "#pc{grid-area:pc;height:500px}"
+        + "#ft{grid-area:ft;height:30px}"
+        + "#g4{display:grid;grid-template-columns:repeat(3,100px);width:300px}"
+        + ".g4cell{height:10px}"
+        + "</style></head><body>"
+        + "<div id=\"grid\"><div id=\"tb\"></div><div id=\"tools\"></div><div id=\"ce\"><div id=\"cein\"></div></div><div id=\"content\"><div id=\"contentin\"></div></div></div>"
+        + "<div id=\"g2\"><div><div class=\"cellin\"></div></div><div><div class=\"cellin\"></div></div><div id=\"g2c\"><div class=\"cellin\"></div></div><div><div class=\"cellin\"></div></div></div>"
+        + "<div id=\"g3\"><div id=\"sn\"></div><div id=\"cs\"></div><div id=\"pc\"></div><div id=\"ft\"></div></div>"
+        + "<div id=\"g4\"><div class=\"g4cell\"></div><div class=\"g4cell\"></div><div class=\"g4cell\" id=\"g4c\"></div></div>"
+        + "</body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
@@ -15021,6 +15084,7 @@ sealed class K3PageFetcher : PageFetcher
         ["k3-184.test"] = Html184,
         ["k3-185.test"] = Html185,
         ["k3-186.test"] = Html186,
+        ["k3-187.test"] = Html187,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
