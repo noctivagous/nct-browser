@@ -1133,7 +1133,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (node.Kind != BrowserNodeKind.Element) continue;
             if (string.Equals(node.Name, "style", StringComparison.OrdinalIgnoreCase))
-                sheets.Add(CssStylesheetParser.Parse(TextOf(node)));
+                sheets.Add(await ParseSheetExpandingImportsAsync(context, TextOf(node), null, childUri, null,
+                    new HashSet<string>(StringComparer.Ordinal), new List<string>(), context.Token));
             else if (string.Equals(node.Name, "link", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(node.GetAttribute("rel"), "stylesheet", StringComparison.OrdinalIgnoreCase)
                 && node.GetAttribute("href") is { Length: > 0 } href)
@@ -1142,7 +1143,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var target = new Uri(childUri, href);
                     var fetched = await FetchCheckedForContextAsync(context, target, context.Token);
-                    sheets.Add(CssStylesheetParser.Parse(Decode(fetched), target));
+                    sheets.Add(await ParseSheetExpandingImportsAsync(context, Decode(fetched), target, childUri, null,
+                        new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, new List<string>(), context.Token));
                 }
                 catch (Exception ex)
                 {
@@ -2441,6 +2443,91 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (node is not null) engine.DispatchEvent(node, type);
     }
 
+    /// <summary>Parses one stylesheet the host collected,
+    /// expanding its @import rules (CSS Cascading 5): the text
+    /// is probe-parsed for its valid imports; each import is
+    /// fetched (see ExpandImportAsync) and parsed under the
+    /// import's own layer / supports / media conditions; a
+    /// second parse then splices the imported sheets in at
+    /// their imports' positions, so cascade order, layer order
+    /// and font-face provenance are exactly the flattened
+    /// sheet's. A sheet without imports costs the one parse.
+    /// Imported texts are collected into importedTexts
+    /// (deepest first) so the keyframes pass sees @keyframes
+    /// the imported sheets declare. sheetUri is the sheet's
+    /// own URL (null for an inline &lt;style&gt;, whose imports
+    /// resolve against documentBase); chain holds the URLs of
+    /// the sheets currently being expanded above this one --
+    /// the cycle cut.</summary>
+    private async Task<CssStylesheet> ParseSheetExpandingImportsAsync(
+        PageContext context, string cssText, Uri? sheetUri, Uri? documentBase, CssImportRule? under,
+        HashSet<string> chain, List<string> importedTexts, CancellationToken cancellationToken)
+    {
+        var probe = under is null
+            ? CssStylesheetParser.Parse(cssText, sheetUri)
+            : CssStylesheetParser.ParseImported(cssText, sheetUri, under, null);
+        if (probe.Imports.Count == 0) return probe;
+        var expanded = new List<CssStylesheet?>();
+        foreach (var import in probe.Imports)
+            expanded.Add(await ExpandImportAsync(context, import, sheetUri ?? documentBase, chain, importedTexts, cancellationToken));
+        var queue = new Queue<CssStylesheet?>(expanded);
+        CssStylesheet? Next(CssImportRule _) => queue.Count > 0 ? queue.Dequeue() : null;
+        return under is null
+            ? CssStylesheetParser.Parse(cssText, sheetUri, Next)
+            : CssStylesheetParser.ParseImported(cssText, sheetUri, under, Next);
+    }
+
+    /// <summary>Fetches and expands one @import: the URL
+    /// resolves against the importing sheet's base (its own
+    /// URL, or the document's for an inline style); a URL
+    /// already on the chain is a cycle and is cut; a fetch
+    /// failure or a non-2xx answer splices nothing. The
+    /// parser records the outcome on the importing sheet (a
+    /// null return here is its "not loaded" diagnostic);
+    /// the specific reason goes to the debug log.</summary>
+    private async Task<CssStylesheet?> ExpandImportAsync(
+        PageContext context, CssImportRule import, Uri? importingBase,
+        HashSet<string> chain, List<string> importedTexts, CancellationToken cancellationToken)
+    {
+        if (importingBase is null)
+        {
+            BrowserDebugLog.Log("style", $"@import '{import.Url}' not fetched: the importing sheet has no base URL");
+            return null;
+        }
+        Uri target;
+        try { target = new Uri(importingBase, import.Url); }
+        catch (UriFormatException)
+        {
+            BrowserDebugLog.Log("style", $"@import '{import.Url}' not fetched: unresolvable against {importingBase}");
+            return null;
+        }
+        if (!chain.Add(target.AbsoluteUri))
+        {
+            BrowserDebugLog.Log("style", $"@import cycle cut at {target}");
+            return null;
+        }
+        try
+        {
+            var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
+            if (fetched.StatusCode is < 200 or >= 300)
+            {
+                BrowserDebugLog.Log("style", $"@import {target} answered HTTP {fetched.StatusCode}; nothing spliced");
+                return null;
+            }
+            var text = Decode(fetched);
+            var sheet = await ParseSheetExpandingImportsAsync(context, text, target, null, import, chain, importedTexts, cancellationToken);
+            importedTexts.Add(text);
+            return sheet;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.Log("style", $"@import {target} failed: {ex.Message}");
+            return null;
+        }
+        finally { chain.Remove(target.AbsoluteUri); }
+    }
+
     private async Task CollectAuthorStylesAsync(PageContext context, Uri? baseUri, CancellationToken cancellationToken, bool includeFonts = true)
     {
         context.AuthorSheets.Clear();
@@ -2463,7 +2550,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // document order. NCT_WORK_SCHEDULER=0 keeps the pre-scheduler
         // semaphore path, as with images.
         var fetchGate = new SemaphoreSlim(4);
-        var slots = new List<Task<(CssStylesheet? Sheet, string? Error, string? CssText)>>();
+        // A slot's FullText is its own text with its @imported
+        // sheets' texts spliced ahead of it (deepest first):
+        // what the stored sheet text and the keyframes pass
+        // see, so imported @keyframes survive. CssText stays
+        // the element's own text (the dynamic state's key).
+        var slots = new List<Task<(CssStylesheet? Sheet, string? Error, string? CssText, string? FullText)>>();
         // Parallel to slots: the link element each slot fetched for
         // (null for <style> slots), so the apply loop can settle the
         // element's load/error event with the fetch's outcome.
@@ -2473,7 +2565,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var slotOrigins = new List<string>();
         var outstanding = new List<WorkHandle<FetchedPage>>();
 
-        async Task<(CssStylesheet?, string?, string?)> FetchSheetLegacyAsync(Uri target, string href)
+        async Task<(CssStylesheet?, string?, string?, string?)> FetchSheetLegacyAsync(Uri target, string href)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -2485,17 +2577,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
                     var fetchMs = watch.ElapsedMilliseconds;
                     var cssText = Decode(fetched);
-                    var sheet = CssStylesheetParser.Parse(cssText, target);
+                    var importedTexts = new List<string>();
+                    var sheet = await ParseSheetExpandingImportsAsync(context, cssText, target, baseUri, null,
+                        new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedTexts, cancellationToken);
                     BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                     context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
-                    return (sheet, null, cssText);
+                    return (sheet, null, cssText, importedTexts.Count == 0 ? null
+                        : string.Join("\n", importedTexts) + "\n" + cssText);
                 }
                 finally { fetchGate.Release(); }
             }
-            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null); }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null, null); }
         }
 
-        async Task<(CssStylesheet?, string?, string?)> FetchSheetScheduledAsync(Uri target, string href)
+        async Task<(CssStylesheet?, string?, string?, string?)> FetchSheetScheduledAsync(Uri target, string href)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -2514,12 +2609,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var fetched = await handle.Result;
                 var fetchMs = watch.ElapsedMilliseconds;
                 var cssText = Decode(fetched);
-                var sheet = CssStylesheetParser.Parse(cssText, target);
+                var importedTexts = new List<string>();
+                var sheet = await ParseSheetExpandingImportsAsync(context, cssText, target, baseUri, null,
+                    new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedTexts, cancellationToken);
                 BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                 context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
-                return (sheet, null, cssText);
+                return (sheet, null, cssText, importedTexts.Count == 0 ? null
+                    : string.Join("\n", importedTexts) + "\n" + cssText);
             }
-            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null); }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null, null); }
+        }
+
+        async Task<(CssStylesheet?, string?, string?, string?)> ParseStyleSlotAsync(string text)
+        {
+            // An inline sheet's imports resolve against the
+            // document (the collection's baseUri): the sheet
+            // itself has no URL of its own.
+            var importedTexts = new List<string>();
+            var sheet = await ParseSheetExpandingImportsAsync(context, text, null, baseUri, null,
+                new HashSet<string>(StringComparer.Ordinal), importedTexts, cancellationToken);
+            return (sheet, null, text, importedTexts.Count == 0 ? null
+                : string.Join("\n", importedTexts) + "\n" + text);
         }
 
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
@@ -2527,8 +2637,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (string.Equals(element.Name, "style", StringComparison.OrdinalIgnoreCase))
             {
                 var cssText = TextOf(element);
-                var sheet = CssStylesheetParser.Parse(cssText);
-                slots.Add(Task.FromResult<(CssStylesheet?, string?, string?)>((sheet, null, cssText)));
+                slots.Add(ParseStyleSlotAsync(cssText));
                 slotLinks.Add(null);
                 slotOrigins.Add(element.Id);
             }
@@ -2560,7 +2669,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var slot = slots[slotIndex];
             if (context.Token.IsCancellationRequested) return;
-            var (sheet, error, cssText) = await slot;
+            var (sheet, error, cssText, fullText) = await slot;
             applied++;
             ReportProgress(context, "Loading styles and fonts", $"stylesheet {applied} of {slots.Count}");
             // Settle the link element's load/error with the fetch's
@@ -2575,14 +2684,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 context.AuthorSheets.Add(sheet);
                 context.AuthorSheetOrigins.Add(slotOrigins[slotIndex]);
-                context.AuthorSheetTexts.Add(cssText ?? "");
+                context.AuthorSheetTexts.Add(fullText ?? cssText ?? "");
                 // Sync the dynamic path's per-element state to
                 // what the collection applied: the key is the href
                 // for a link slot, the text for a style slot.
                 GetOrCreateDynamicSheetState(context, slotOrigins[slotIndex]).AppliedKey =
                     slotLinks[slotIndex] is { } appliedLink ? appliedLink.Href : cssText;
             }
-            if (cssText is not null) keyframesTexts.Add(cssText);
+            if (cssText is not null) keyframesTexts.Add(fullText ?? cssText);
         }
         // @keyframes live in the same text the engine parses (which
         // skips them with a diagnostic): collect them host-side so the
@@ -2617,9 +2726,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     // a success replaces it, a failure leaves the element with
     // no sheet; a rel change mid-flight does NOT disturb the
     // cycle (the completion revalidates connectedness and href,
-    // never rel). @import inside a dynamic sheet behaves exactly
-    // as in a collected one: the shared parser skips it with a
-    // diagnostic -- no import resolution exists on either path.
+    // never rel). @import inside a dynamic LINK sheet is
+    // expanded exactly as in a collected one (its fetch path
+    // expands before applying); inside a dynamic <style>
+    // element it is not -- the element's sheet is its text,
+    // applied synchronously, so the parser records the import
+    // and diagnoses it unresolved. A collected <style> does
+    // expand its imports, during the collection.
 
     private static PageContext.DynamicSheetState GetOrCreateDynamicSheetState(PageContext context, string nodeId)
     {
@@ -2739,8 +2852,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (fetched.StatusCode is < 200 or >= 300) error = $"HTTP {fetched.StatusCode}";
                 else
                 {
-                    cssText = Decode(fetched);
-                    sheet = CssStylesheetParser.Parse(cssText, target);
+                    var ownText = Decode(fetched);
+                    var importedTexts = new List<string>();
+                    sheet = await ParseSheetExpandingImportsAsync(context, ownText, target, null, null,
+                        new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedTexts, context.Token);
+                    cssText = importedTexts.Count == 0 ? ownText : string.Join("\n", importedTexts) + "\n" + ownText;
                 }
             }
             catch (Exception ex) { error = ex.Message; }
@@ -2941,10 +3057,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     {
                         // A @font-face source resolves against
                         // the stylesheet that declared it, not
-                        // the document (the sheet carries its
-                        // fetch URL as BaseUri; inline sheets
+                        // the document: the rule carries its
+                        // declaring sheet's URL (a face spliced
+                        // in from an @imported sheet keeps that
+                        // sheet's URL), the sheet's own BaseUri
+                        // stands behind it, and inline sheets
                         // fall back to the document URL).
-                        var fetched = await FetchCheckedForContextAsync(context, new Uri(item.Sheet.BaseUri ?? context.Uri, url), cancellationToken);
+                        var fetched = await FetchCheckedForContextAsync(context, new Uri(item.Face.BaseUri ?? item.Sheet.BaseUri ?? context.Uri, url), cancellationToken);
                         if (fetched.StatusCode != 200) { lastError = $"HTTP {fetched.StatusCode}"; continue; }
                         typeface = WebFontDecode.TypefaceFromBytes(fetched.Bytes);
                         if (typeface is null) { lastError = "the font data did not decode"; continue; }

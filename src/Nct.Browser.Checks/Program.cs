@@ -14690,6 +14690,127 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("190: skipped (no Lexbor/JSC)");
 
+// ---- 191. @import: imported stylesheets are fetched and
+// spliced in at the import position (simple-first geometry
+// stage, step 2, cluster K5: kernel.org's styling arrives
+// through main.css's @import of normalize.css, which the
+// parser skipped with a diagnostic, so the imported rules
+// never applied -- the census signature was the surviving UA
+// body margin, every kernel box displaced). The rule (CSS
+// Cascading 5): an @import in its valid position -- ahead of
+// every other rule except @charset rules and @layer
+// statements -- pulls its sheet in at that position; the
+// imported sheet resolves against the importing sheet's URL
+// (the document's, for an inline <style>), is parsed under
+// the import's layer / supports / media conditions, and its
+// @font-face rules keep their declaring sheet's URL for
+// source resolution (the section-173 rule, one level down).
+// Imports after other rules, or inside blocks, are ignored
+// and never fetched; nested imports recurse; a URL already
+// on the import chain is cut. The geometry expectations
+// below were measured against Chrome 158 on these fixture
+// shapes through the controlled comparison instrument.
+{
+    // The parser contract, without a page: recording, the
+    // valid-position window, condition stamping, splicing.
+    var probe191 = CssStylesheetParser.Parse("@import \"a191.css\" layer(imp) supports(display: block) screen and (min-width: 100px); div { width: 1px }");
+    Check(probe191.Imports.Count == 1 && probe191.Imports[0].Url == "a191.css" && probe191.Imports[0].Layer == "imp"
+        && probe191.Imports[0].Supports is { Satisfied: true } && probe191.Imports[0].Media is not null,
+        "191: a valid @import is recorded with its layer, supports and media conditions");
+    Check(probe191.Rules.Count == 1 && probe191.Diagnostics.Any(d => d.Contains("@import not resolved")),
+        "191: a parse without an import resolver records the import and diagnoses it unresolved");
+    var late191 = CssStylesheetParser.Parse("div { width: 1px } @import \"a191.css\";");
+    Check(late191.Imports.Count == 0 && late191.Diagnostics.Any(d => d.Contains("must precede")),
+        "191: an @import after a style rule is ignored and diagnosed");
+    var block191 = CssStylesheetParser.Parse("@media screen { @import \"a191.css\"; }");
+    Check(block191.Imports.Count == 0 && block191.Diagnostics.Any(d => d.Contains("top level")),
+        "191: an @import inside a block is ignored and diagnosed");
+    var layerImport191 = new CssImportRule("l191.css", "imp", null, null);
+    var layered191 = CssStylesheetParser.ParseImported("#lz { width: 44px }", new Uri("https://p191.test/css/l191.css"), layerImport191, null);
+    Check(layered191.Rules.Count == 1 && layered191.Rules[0].Layer == "imp" && layered191.LayerOrder.Contains("imp"),
+        "191: ParseImported stamps the import's layer on its rules and registers it first in the layer order");
+    var mediaImport191 = new CssImportRule("m191.css", null, null, CssStylesheetParser.TryParseMediaCondition("print"));
+    var medial191 = CssStylesheetParser.ParseImported("#mm { width: 1px }", new Uri("https://p191.test/css/m191.css"), mediaImport191, null);
+    Check(medial191.Rules.Count == 1 && medial191.Rules[0].Media is { } media191 && !new CssMediaContext(1280, 800).Matches(media191),
+        "191: ParseImported stamps the import's media condition (print does not match a screen context)");
+    var spliced191 = CssStylesheetParser.Parse("@import \"a191.css\"; div { width: 20px }", new Uri("https://p191.test/css/host.css"),
+        import => import.Url == "a191.css" ? CssStylesheetParser.Parse("div { width: 10px; height: 7px }") : null);
+    var doc191 = new BrowserDocument();
+    var body191 = doc191.CreateElement("body");
+    doc191.Insert(doc191.DocumentNode, body191);
+    var div191 = doc191.CreateElement("div");
+    doc191.Insert(body191, div191);
+    var styles191 = Cascade.Compute(doc191, new[] { spliced191 });
+    Check(styles191[div191.Id].Get("width") == "20px" && styles191[div191.Id].Get("height") == "7px",
+        "191: a resolved import splices at its position -- the importing sheet's later rule wins the tie, the imported rule's other property stands");
+    var faceSheet191 = CssStylesheetParser.Parse("@font-face { font-family: 'F191'; src: url('f.woff2'); }", new Uri("https://p191.test/css/deep/s.css"));
+    Check(faceSheet191.FontFaces.Count == 1 && faceSheet191.FontFaces[0].BaseUri == new Uri("https://p191.test/css/deep/s.css"),
+        "191: a parsed @font-face rule carries its declaring sheet's URL");
+    Console.WriteLine("import parser checks passed");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher191 = new Import191Fetcher();
+    using var view191 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher191), fetcher191, networkGrant);
+    double Rect191(string id, string dim) => double.Parse((string)view191.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    int Count191(string path) { lock (fetcher191.RequestedPaths) return fetcher191.RequestedPaths.Count(p => p == path); }
+    await view191.NavigateAsync(new Uri("https://import191.test/"));
+    await view191.RunScriptsAsync();
+    async Task<bool> F191Until(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)view191.Evaluate(expr) == true) return true; } catch { }
+            view191.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    var fonts191 = await F191Until("(function(){ var m = {}; document.fonts.forEach(function(f){ m[f.family] = f.status; }); return m['K191Face'] === 'loaded'; })()");
+    view191.Relayout(1280, 800);
+    Check(Math.Abs(Rect191("b", "top")) < 0.6 && Math.Abs(Rect191("b", "height") - 30) < 0.6,
+        $"191: the imported sheet applies -- body margin gone, #b at top {Rect191("b", "top")} height {Rect191("b", "height")} (want 0/30; the kernel.org signature)");
+    Check(Math.Abs(Rect191("a", "top") - 30) < 0.6 && Math.Abs(Rect191("a", "height") - 10) < 0.6,
+        $"191: the importing sheet's own rule still applies after the import (#a top {Rect191("a", "top")}, want 30)");
+    Check(Math.Abs(Rect191("x", "width") - 200) < 0.6 && Math.Abs(Rect191("x", "height") - 40) < 0.6,
+        $"191: import order -- the importing sheet's later rule wins the tie, the imported height stands (#x {Rect191("x", "width")}x{Rect191("x", "height")}, want 200x40)");
+    Check(Math.Abs(Rect191("y", "width") - 99) < 0.6 && Math.Abs(Rect191("y", "height") - 20) < 0.6,
+        $"191: a later document sheet beats the imported rules (#y width {Rect191("y", "width")}, want 99)");
+    Check(Math.Abs(Rect191("m", "height") - 22) < 0.6,
+        $"191: a media-qualified import applies only when its condition matches (#m height {Rect191("m", "height")} at 1280 wide, want 22)");
+    Check(Math.Abs(Rect191("n", "height") - 44) < 0.6 && Math.Abs(Rect191("n2", "height") - 15) < 0.6,
+        $"191: nested imports are followed (#n {Rect191("n", "height")}, #n2 {Rect191("n2", "height")}, want 44/15)");
+    Check(Math.Abs(Rect191("ca", "height") - 11) < 0.6 && Math.Abs(Rect191("cb", "height") - 13) < 0.6
+        && Count191("/css/ca.css") >= 1 && Count191("/css/ca.css") == Count191("/css/cb.css"),
+        $"191: a cyclic import is cut and both sheets' own rules apply (#ca {Rect191("ca", "height")}, #cb {Rect191("cb", "height")}; ca fetched {Count191("/css/ca.css")}x, cb {Count191("/css/cb.css")}x)");
+    Check(Math.Abs(Rect191("l", "height") - 10) < 0.6 && Count191("/css/late-imp.css") == 0,
+        $"191: a late @import is ignored and never fetched (#l height {Rect191("l", "height")}, want 10)");
+    Check(Math.Abs(Rect191("q", "width") - 66) < 0.6 && Math.Abs(Rect191("q", "height") - 12) < 0.6,
+        $"191: an @layer statement may precede an import (#q {Rect191("q", "width")}x{Rect191("q", "height")}, want 66x12)");
+    Check(Math.Abs(Rect191("r", "height") - 5) < 0.6 && Count191("/css/late2.css") == 0,
+        $"191: an @layer block closes the import window (#r height {Rect191("r", "height")}, want 5; the import was never fetched)");
+    Check(Math.Abs(Rect191("s", "height") - 21) < 0.6 && Math.Abs(Rect191("s", "width") - 88) > 1,
+        $"191: a supports-qualified import applies only when its condition holds (#s {Rect191("s", "width")}x{Rect191("s", "height")}, want height 21 and no 88px width)");
+    Check(Math.Abs(Rect191("z", "height") - 33) < 0.6 && Math.Abs(Rect191("z", "width") - 44) < 0.6,
+        $"191: a layered import loses to the importing sheet's unlayered rule but keeps its other property (#z {Rect191("z", "width")}x{Rect191("z", "height")}, want 44x33)");
+    Check(Math.Abs(Rect191("inl", "height") - 17) < 0.6,
+        $"191: an inline <style> import resolves against the document and applies (#inl height {Rect191("inl", "height")}, want 17)");
+    Check(Math.Abs(Rect191("gone", "height") - 14) < 0.6 && view191.StyleDiagnostics.Any(d => d.Contains("@import not loaded") && d.Contains("gone.css")),
+        $"191: a 404 import splices nothing, diagnoses, and the importing sheet's own rules stand (#gone height {Rect191("gone", "height")}, want 14)");
+    Check(fonts191 && Count191("/css/fonts/ahem.woff2") >= 1 && Count191("/fonts/ahem.woff2") == 0,
+        "191: an imported sheet's @font-face loads, its source resolved against the imported sheet (K191Face loaded; /css/fonts/ahem.woff2 requested, /fonts/ahem.woff2 never)");
+    var layout191 = view191.Relayout(1280, 800)!;
+    var fp191 = view191.Document!.Descendants(view191.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "fp");
+    var fpText191 = fp191.Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+    var fpWidth191 = layout191.Fragments.First(f => f.SourceNodeId == fpText191).BorderBox.Width;
+    Check(Math.Abs(fpWidth191 - 32) < 0.01, $"191: text in the imported sheet's face measures with the face's own metric ('XX' at 16px = 32; got {fpWidth191})");
+    view191.Relayout(2400, 900);
+    Check(Math.Abs(Rect191("m", "height") - 70) < 0.6 && Math.Abs(Rect191("m", "width") - 70) < 0.6,
+        $"191: at 2400 wide the wide media import takes over (#m {Rect191("m", "width")}x{Rect191("m", "height")}, want 70x70)");
+    Console.WriteLine("import expansion checks passed");
+}
+else Console.WriteLine("191: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -15083,6 +15204,102 @@ sealed class FontBase173Fetcher : PageFetcher
     }
 }
 
+
+/// <summary>Section 191's fetcher: one page pulling a dozen
+/// small sheets -- imports basic, ordered, media-qualified,
+/// nested, cyclic, late, layer-preceded, supports-qualified,
+/// an inline-style import, a 404 import, and an imported
+/// sheet whose @font-face source exists only at the imported
+/// sheet's own relative path. The late sheets are served but
+/// must never be requested. Every checked fetch path is
+/// recorded for the never-fetched and resolution
+/// assertions.</summary>
+sealed class Import191Fetcher : PageFetcher
+{
+    private static readonly string FontsDir = Path.Combine(AppContext.BaseDirectory, "Fonts");
+    private const string Html = "<html><head>"
+        + "<link rel=\"stylesheet\" href=\"css/main.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/order.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/media.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/nested.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/cycle.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/late.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/layerstmt.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/layerblock.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/supports.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/layerimp.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/font.css\">"
+        + "<link rel=\"stylesheet\" href=\"css/missing.css\">"
+        + "<style>@import \"inline-imp.css\"; #y { width: 99px; }</style>"
+        + "</head><body>"
+        + "<div id=\"b\"></div><div id=\"a\"></div><div id=\"x\"></div><div id=\"y\"></div>"
+        + "<div id=\"m\"></div><div id=\"n\"></div><div id=\"n2\"></div>"
+        + "<div id=\"ca\"></div><div id=\"cb\"></div><div id=\"l\"></div>"
+        + "<div id=\"q\"></div><div id=\"r\"></div><div id=\"s\"></div><div id=\"z\"></div>"
+        + "<div id=\"inl\"></div><div id=\"gone\"></div>"
+        + "<span id=\"fp\">XX</span>"
+        + "</body></html>";
+    private static readonly Dictionary<string, string> Sheets = new()
+    {
+        ["/css/main.css"] = "@import \"norm.css\"; #a { height: 10px; }",
+        ["/css/norm.css"] = "body { margin: 0; } #b { height: 30px; }",
+        ["/css/order.css"] = "@import \"imp.css\"; #x { width: 200px; }",
+        ["/css/imp.css"] = "#x { width: 100px; height: 40px; } #y { width: 111px; height: 20px; }",
+        ["/css/media.css"] = "@import \"wide.css\" screen and (min-width: 2000px); @import \"narrow.css\" screen and (max-width: 2000px);",
+        ["/css/wide.css"] = "#m { height: 70px; width: 70px; }",
+        ["/css/narrow.css"] = "#m { height: 22px; }",
+        ["/css/nested.css"] = "@import \"mid.css\";",
+        ["/css/mid.css"] = "@import \"base.css\"; #n2 { height: 15px; }",
+        ["/css/base.css"] = "#n { height: 44px; }",
+        ["/css/cycle.css"] = "@import \"ca.css\";",
+        ["/css/ca.css"] = "@import \"cb.css\"; #ca { height: 11px; }",
+        ["/css/cb.css"] = "@import \"ca.css\"; #cb { height: 13px; }",
+        ["/css/late.css"] = "#l { height: 10px; } @import \"late-imp.css\";",
+        ["/css/late-imp.css"] = "#l { height: 99px; width: 99px; }",
+        ["/css/layerstmt.css"] = "@layer base; @import \"lay.css\";",
+        ["/css/lay.css"] = "#q { width: 66px; height: 12px; }",
+        ["/css/layerblock.css"] = "@layer base { #r { height: 5px; } } @import \"late2.css\";",
+        ["/css/late2.css"] = "#r { width: 77px; }",
+        ["/css/supports.css"] = "@import \"sup.css\" supports(display: block); @import \"nosup.css\" supports(display: k191-nonexistent);",
+        ["/css/sup.css"] = "#s { height: 21px; }",
+        ["/css/nosup.css"] = "#s { width: 88px; }",
+        ["/css/layerimp.css"] = "@import \"layimp.css\" layer(imp); #z { height: 33px; }",
+        ["/css/layimp.css"] = "#z { height: 55px; width: 44px; }",
+        ["/css/font.css"] = "@import \"deep/impf.css\";",
+        ["/css/deep/impf.css"] = "@font-face { font-family: 'K191Face'; src: url('../fonts/ahem.woff2') format('woff2'); } #fp { font-family: 'K191Face'; font-size: 16px; }",
+        ["/css/missing.css"] = "@import \"gone.css\"; #gone { height: 14px; }",
+        ["/inline-imp.css"] = "#inl { height: 17px; }",
+    };
+    public readonly List<string> RequestedPaths = new();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(uri.AbsolutePath == "/"
+            ? new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html))
+            : Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (RequestedPaths) RequestedPaths.Add(uri.AbsolutePath);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (RequestedPaths) RequestedPaths.Add(uri.AbsolutePath);
+        return Task.FromResult(Serve(uri));
+    }
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        if (uri.AbsolutePath == "/css/fonts/ahem.woff2")
+            return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.woff2")));
+        if (Sheets.TryGetValue(uri.AbsolutePath, out var css))
+            return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(css));
+        return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+    }
+}
 
 /// <summary>The K3 sections' fetcher (180 onward): serves one
 /// fixture page per k3-NNN.test host, plus a viewBox-only SVG
