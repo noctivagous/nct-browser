@@ -19,3 +19,7 @@ src/Nct.Browser.Core/JavaScript/native/win-x64/*.dll
 
 # Local comparison scratch pages - never commit (swept in once by a broad git add; see the programme closure record)
 tools/compare/testpages-local/
+
+# Python bytecode caches (compare tooling)
+__pycache__/
+*.pyc
