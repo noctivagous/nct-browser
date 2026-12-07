@@ -8,7 +8,11 @@
  * callback; no lexbor pointers or ownership escape the DLL.
  *
  * Events: 1 element, 2 template element, 3 text, 4 comment, 5 doctype,
- * 6 end element. Attribute callbacks fire immediately after their element
+ * 6 end element, 7 document compatibility mode (nct_parse_html only,
+ * emitted before the walk; the mode rides in the namespace slot:
+ * 0 no-quirks, 1 quirks, 2 limited-quirks, lexbor's own determination
+ * from the doctype, tokenizer force-quirks included). Attribute
+ * callbacks fire immediately after their element
  * event, before any child events. A callback returning nonzero aborts the
  * walk. Namespace codes: 1 HTML, 2 SVG, 3 MathML, 0 other/none.
  */
@@ -137,6 +141,11 @@ __declspec(dllexport) int nct_parse_html(const unsigned char *data, size_t lengt
     if (status != LXB_STATUS_OK) {
         lxb_html_document_destroy(document);
         return 2;
+    }
+    if (on_event(ctx, 7, NULL,
+                 (int) lxb_dom_interface_document(document)->compat_mode, NULL)) {
+        lxb_html_document_destroy(document);
+        return 3;
     }
     int rc = nct_walk(lxb_dom_interface_node(document), on_event, on_attr, ctx, 0);
     lxb_html_document_destroy(document);

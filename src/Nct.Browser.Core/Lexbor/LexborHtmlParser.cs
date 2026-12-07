@@ -117,6 +117,7 @@ public sealed class LexborHtmlParser : IHtmlByteParser
 
         private readonly List<ImportedHtmlNode> roots = [];
         private readonly Stack<Pending> stack = new();
+        private HtmlCompatMode compatMode = HtmlCompatMode.NoQuirks;
         private List<ImportedHtmlNode> Current => stack.Count > 0 ? stack.Peek().Children : roots;
 
         public int OnEvent(IntPtr ctx, int kind, IntPtr name, int ns, IntPtr text)
@@ -134,6 +135,17 @@ public sealed class LexborHtmlParser : IHtmlByteParser
                     case 3: Current.Add(new(ImportedHtmlKind.Text, Text: Str(text))); break;
                     case 4: Current.Add(new(ImportedHtmlKind.Comment, Text: Str(text))); break;
                     case 5: Current.Add(new(ImportedHtmlKind.Doctype)); break;
+                    case 7:
+                        // The document compatibility mode, emitted by
+                        // the shim ahead of the walk (whole documents
+                        // only; fragments never carry one).
+                        compatMode = ns switch
+                        {
+                            1 => HtmlCompatMode.Quirks,
+                            2 => HtmlCompatMode.LimitedQuirks,
+                            _ => HtmlCompatMode.NoQuirks
+                        };
+                        break;
                     case 6:
                         var pending = stack.Pop();
                         Current.Add(new(pending.Kind, pending.Name, pending.Namespace, "", pending.Attributes, pending.Children));
@@ -150,7 +162,7 @@ public sealed class LexborHtmlParser : IHtmlByteParser
             catch { return 1; }
         }
 
-        public ParsedHtml Build() => new(roots, []);
+        public ParsedHtml Build() => new(roots, [], compatMode);
         private static string Str(IntPtr pointer) => pointer == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(pointer) ?? "";
         private static string? MapNamespace(int ns) => ns switch { 1 => HtmlNamespace, 2 => SvgNamespace, 3 => MathMlNamespace, _ => null };
     }

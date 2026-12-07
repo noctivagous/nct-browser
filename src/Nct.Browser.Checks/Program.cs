@@ -14599,6 +14599,62 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("188: skipped (no Lexbor/JSC)");
 
+// ---- 189. Compatibility mode and the table text-align cut
+// (simple-first geometry stage, step 2, cluster K4: Hacker
+// News). HN has no doctype, so it is a quirks-mode document,
+// and it wraps the page in <center>. Three rules meet there:
+// the parser's compatibility mode is now recorded on the
+// document (lexbor computes it; document.compatMode reports
+// it); the <center> element's text-align is the internal
+// -webkit-center value, which centres the element's own
+// inline content and its block-level children but is not
+// inherited into a table; and in quirks mode no text-align
+// value is inherited into a table at all. A plain author
+// text-align: center never moves a block box. Chrome 158
+// measured every expectation below on these fixture shapes
+// through the controlled comparison instrument.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher189 = new K3PageFetcher();
+    using var view189 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher189), fetcher189, networkGrant);
+    double Rect189(string id, string dim) => double.Parse((string)view189.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    string Eval189(string expr) => (string)view189.Evaluate(expr);
+    await view189.NavigateAsync(new Uri("https://k4-189a.test/"));
+    view189.Relayout(1280, 800);
+    Check(Eval189("document.compatMode") == "BackCompat",
+        "189: a doctype-less document reports compatMode BackCompat");
+    Check(Math.Abs(Rect189("ta", "left") - 490) < 0.6,
+        $"189: <center> centres its table child (ta left {Rect189("ta", "left")}, want 490)");
+    Check(Math.Abs(Rect189("tb", "left")) < 0.6,
+        $"189: author text-align:center does not move a table (tb left {Rect189("tb", "left")}, want 0)");
+    Check(Math.Abs(Rect189("tc", "left") - 140) < 0.6 && Math.Abs(Rect189("tccell", "left") - 140) < 0.6,
+        $"189: the nested table sits at its cell's left edge (tc left {Rect189("tc", "left")}, want 140)");
+    Check(Math.Abs(Rect189("tds", "left") - Rect189("tdc", "left")) < 0.6,
+        $"189: cell content is not centred through a table (tds inset {Rect189("tds", "left") - Rect189("tdc", "left")}, want 0)");
+    Check(Math.Abs(Rect189("tdd", "left") - Rect189("tdc2", "left") - 280) < 0.6,
+        $"189: a <center> inside a cell centres its block child (tdd inset {Rect189("tdd", "left") - Rect189("tdc2", "left")}, want 280)");
+    Check(Math.Abs(Rect189("tg", "left")) < 0.6 && Math.Abs(Rect189("tgs", "left") - Rect189("tgc", "left")) < 0.6,
+        $"189: quirks mode cuts text-align inheritance at the table (tg left {Rect189("tg", "left")}, tgs inset {Rect189("tgs", "left") - Rect189("tgc", "left")}, want 0/0)");
+    Check(Math.Abs(Rect189("tes", "left") - Rect189("tec", "left") - (Rect189("tec", "width") - Rect189("tes", "width")) / 2) < 0.75,
+        "189: text-align set on the cell itself still centres its content");
+    Check(Eval189("getComputedStyle(document.getElementById('ce1')).textAlign") == "-webkit-center",
+        "189: <center> computes text-align -webkit-center");
+    await view189.NavigateAsync(new Uri("https://k4-189b.test/"));
+    view189.Relayout(1280, 800);
+    Check(Eval189("document.compatMode") == "CSS1Compat",
+        "189: a doctype document reports compatMode CSS1Compat");
+    Check(Math.Abs(Rect189("ta", "left") - 490) < 0.6 && Math.Abs(Rect189("tb", "left")) < 0.6 && Math.Abs(Rect189("tc", "left") - 140) < 0.6,
+        "189: standards mode keeps the <center> placements (ta 490, tb 0, tc 140)");
+    Check(Math.Abs(Rect189("tds", "left") - Rect189("tdc", "left")) < 0.6,
+        "189: -webkit-center does not cross into a table in standards mode either");
+    Check(Math.Abs(Rect189("tgs", "left") - Rect189("tgc", "left") - (Rect189("tgc", "width") - Rect189("tgs", "width")) / 2) < 0.75,
+        "189: standards mode inherits author center into the table's cells");
+    Check(Eval189("getComputedStyle(document.getElementById('tg')).textAlign") == "center",
+        "189: the standards-mode table computes the inherited center");
+    Console.WriteLine("compat mode and table text-align checks passed");
+}
+else Console.WriteLine("189: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -15113,6 +15169,9 @@ sealed class K3PageFetcher : PageFetcher
         + "<div id=\"bar2\"><span id=\"hid2\"></span></div>"
         + "</body></html>";
 
+    private const string Html189A = "<html><head><style>body{margin:0}</style></head><body><center id=\"ce1\"><table id=\"ta\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></center><div style=\"text-align:center\"><table id=\"tb\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></div><center><table id=\"tcout\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"1000\"><tr><td id=\"tccell\"><table id=\"tc\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></td></tr></table></center><center><table id=\"td\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tdc\"><span id=\"tds\">Hello</span></td></tr><tr><td id=\"tdc2\"><center><div id=\"tdd\" style=\"width:40px;height:10px\"></div></center></td></tr></table></center><div style=\"text-align:center\"><table id=\"tg\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tgc\"><span id=\"tgs\">Hello</span></td></tr></table></div><table id=\"te\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tec\" style=\"text-align:center\"><span id=\"tes\">Hello</span></td></tr></table></body></html>";
+    private const string Html189B = "<!DOCTYPE html><html><head><style>body{margin:0}</style></head><body><center id=\"ce1\"><table id=\"ta\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></center><div style=\"text-align:center\"><table id=\"tb\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></div><center><table id=\"tcout\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"1000\"><tr><td id=\"tccell\"><table id=\"tc\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></td></tr></table></center><center><table id=\"td\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tdc\"><span id=\"tds\">Hello</span></td></tr><tr><td id=\"tdc2\"><center><div id=\"tdd\" style=\"width:40px;height:10px\"></div></center></td></tr></table></center><div style=\"text-align:center\"><table id=\"tg\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tgc\"><span id=\"tgs\">Hello</span></td></tr></table></div><table id=\"te\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tec\" style=\"text-align:center\"><span id=\"tes\">Hello</span></td></tr></table></body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
@@ -15124,6 +15183,8 @@ sealed class K3PageFetcher : PageFetcher
         ["k3-186.test"] = Html186,
         ["k3-187.test"] = Html187,
         ["k3-188.test"] = Html188,
+        ["k4-189a.test"] = Html189A,
+        ["k4-189b.test"] = Html189B,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";

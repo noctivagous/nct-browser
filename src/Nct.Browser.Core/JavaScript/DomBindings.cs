@@ -983,6 +983,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callPrepend = CallPrepend;
     private static readonly CallAsFunctionCallback callAppend = CallAppend;
     private static readonly GetPropertyCallback getDoctype = GetDoctype;
+    private static readonly GetPropertyCallback getCompatMode = GetCompatMode;
     private static readonly GetPropertyCallback getLang = GetLang;
     private static readonly SetPropertyCallback setLang = SetLang;
     private static readonly GetPropertyCallback getNavigatorCookieEnabled = GetNavigatorCookieEnabled;
@@ -8802,6 +8803,7 @@ internal sealed class DomBindings : IDisposable
         ("nodeType", getNodeType, null, 2),
         ("fonts", getDocumentFonts, null, 2),
         ("doctype", getDoctype, null, 2),
+        ("compatMode", getCompatMode, null, 2),
         ("URL", getDocumentURL, null, 2),
         ("location", getDocumentLocation, setDocumentLocation, 0),
         ("documentElement", getDocumentElement, null, 2),
@@ -8980,13 +8982,24 @@ internal sealed class DomBindings : IDisposable
 
     private static IntPtr GetDoctype(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
-        // The HTML import does not represent the doctype as a node
+        // The HTML import does not keep the doctype as a node
         // ("Document type was omitted" is its recorded diagnostic),
         // so document.doctype is null — the spec's answer for a
         // document with no doctype. The DocumentType global exists
         // so feature checks and instanceof references resolve.
         exception = IntPtr.Zero;
         return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetCompatMode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // The compatibility mode the parser derived from the
+        // doctype, recorded on the document at import:
+        // "BackCompat" for a quirks-mode document, "CSS1Compat"
+        // otherwise (limited-quirks included, as in Chrome).
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Bindings.document.CompatMode == HtmlCompatMode.Quirks ? "BackCompat" : "CSS1Compat");
     }
 
     private static IntPtr GetHead(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
