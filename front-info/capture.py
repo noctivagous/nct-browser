@@ -4,6 +4,7 @@
 Usage:
     python capture.py [--chrome PATH] [--port PORT] [--profile-dir DIR]
                       [--limit N] [--redo] [--timeout SEC]
+                      [--screenshot-mode viewport|full-document]
 
 Reads sites.json, launches headless Chrome with remote debugging, visits
 each site, and writes shot-<slug>.webp plus results.json (incrementally,
@@ -21,6 +22,13 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The rig's capture interpreter is an embedded distribution whose
+# sys.path does not include this script's directory; put HERE on
+# the path explicitly so the shared config imports wherever the
+# scripts are copied to (publish.ps1 run dirs included).
+sys.path.insert(0, HERE)
+import capture_config
 
 
 def slug_for(url):
@@ -108,11 +116,12 @@ class CDP:
             pass
 
 
-def capture_one(cdp_port, site, timeout, width=1280, height=800):
+def capture_one(cdp_port, site, timeout, width, height, screenshot_mode):
     """Returns (entry_dict, png_bytes_or_None)."""
     from urllib.parse import urlparse
     entry = {'name': site['name'], 'url': site['url'],
-             'slug': slug_for(site['url'])}
+             'slug': slug_for(site['url']),
+             'screenshotMode': screenshot_mode}
     target = http_json(
         f'http://127.0.0.1:{cdp_port}/json/new?about:blank',
         method='PUT')['webSocketDebuggerUrl']
@@ -149,7 +158,12 @@ def capture_one(cdp_port, site, timeout, width=1280, height=800):
             if k == 'load' and val is None:
                 val = wall_ms
             entry[k + 'TimeMs'] = val
-        shot = cdp.call('Page.captureScreenshot', {'format': 'png'})
+        # captureBeyondViewport stays False in viewport mode: the
+        # shot is the 1280x800 device-metrics viewport exactly.
+        shot = cdp.call('Page.captureScreenshot',
+                        {'format': 'png',
+                         'captureBeyondViewport':
+                             screenshot_mode == 'full-document'})
         png = base64.b64decode(shot['data'])
         entry['httpStatus'] = 200
         entry['failedRequests'] = failed
@@ -180,6 +194,19 @@ def to_webp(png_bytes, max_width=1280, quality=82):
     return out.getvalue()
 
 
+def assert_shot_size(path, expected):
+    """Fail the run loudly if a written screenshot is not exactly
+    the expected size (the viewport-mode dimension contract)."""
+    from PIL import Image
+    with Image.open(path) as img:
+        size = img.size
+    if size != expected:
+        print(f'ERROR: {path} is {size[0]}x{size[1]}, expected '
+              f'{expected[0]}x{expected[1]} (viewport mode)',
+              file=sys.stderr)
+        raise SystemExit(3)
+
+
 def load_json(path, default):
     try:
         with open(path, encoding='utf-8') as f:
@@ -199,6 +226,11 @@ def main(argv=None):
     ap.add_argument('--only', default=None)
     ap.add_argument('--redo', action='store_true')
     ap.add_argument('--timeout', type=int, default=45)
+    ap.add_argument('--screenshot-mode',
+                    default=capture_config.SCREENSHOT_MODE,
+                    choices=('viewport', 'full-document'),
+                    help='region to capture (default: the shared '
+                         'capture_config value)')
     args = ap.parse_args(argv)
 
     all_sites = load_json(os.path.join(HERE, 'sites.json'), [])
@@ -237,12 +269,20 @@ def main(argv=None):
                 results.append(prev[slug])
                 continue
             print(f'capture {slug} {site["url"]} ...', flush=True)
-            entry, png = capture_one(args.port, site, args.timeout)
+            entry, png = capture_one(
+                args.port, site, args.timeout,
+                capture_config.CAPTURE_WIDTH,
+                capture_config.CAPTURE_HEIGHT, args.screenshot_mode)
             entry['capturedAt'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
             if png:
-                with open(os.path.join(HERE, f'shot-{slug}.webp'),
-                          'wb') as f:
+                shot_path = os.path.join(HERE, f'shot-{slug}.webp')
+                with open(shot_path, 'wb') as f:
                     f.write(to_webp(png))
+                if args.screenshot_mode == 'viewport':
+                    assert_shot_size(
+                        shot_path,
+                        (capture_config.CAPTURE_WIDTH,
+                         capture_config.CAPTURE_HEIGHT))
                 entry['shot'] = f'shot-{slug}.webp'
             results.append(entry)
             with open(results_path, 'w', encoding='utf-8') as f:
