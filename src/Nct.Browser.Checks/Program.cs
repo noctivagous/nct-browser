@@ -14346,6 +14346,42 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("180: layout part skipped (no Lexbor/JSC)");
 
+// ---- 181. The flex automatic minimum size, and a column
+// container's min-height as its main-size floor (simple-first
+// geometry stage, step 2, cluster K3: the Gutenberg footer).
+// Gutenberg's body is a column flex container with
+// min-height:100vh whose .container child is flex:1 and whose
+// .footer follows it. NCT laid the footer at the document top
+// and generated no box for .container at all: with flex-basis
+// 0% the item's hypothetical size was 0, no automatic minimum
+// size floored it at its content size, and the container's
+// main size came out as the footer alone. Flexbox section 4.5:
+// with min-height auto, a column item's minimum is its content
+// height (zero only when its overflow is not visible); and the
+// container's used main size is floored by its own min-height,
+// so flex-grow distributes into the floor when the content is
+// short. All values fixture-pinned against Chrome 158.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher181 = new K3PageFetcher();
+    using var view181 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher181), fetcher181, networkGrant);
+    await view181.NavigateAsync(new Uri("https://k3-181.test/"));
+    view181.Relayout(1280, 800);
+    double Rect181(string id, string dim) => double.Parse((string)view181.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect181("m1", "height") - 3000) < 0.6 && Math.Abs(Rect181("c1", "height") - 3083) < 0.6,
+        $"181: a flex:1 column item keeps its 3000 content height (got item {Rect181("m1", "height")}, container {Rect181("c1", "height")}, want 3000/3083)");
+    Check(Math.Abs(Rect181("f1", "top") - Rect181("c1", "top") - 3000) < 0.6,
+        $"181: the footer follows the grown item, not the container top (offset {Rect181("f1", "top") - Rect181("c1", "top")}, want 3000)");
+    Check(Math.Abs(Rect181("m2", "height") - 717) < 0.6 && Math.Abs(Rect181("c2", "height") - 800) < 0.6,
+        $"181: flex-grow distributes the min-height floor (got item {Rect181("m2", "height")}, container {Rect181("c2", "height")}, want 717/800)");
+    Check(Math.Abs(Rect181("m3", "height") - 717) < 0.6 && Math.Abs(Rect181("c3", "height") - 800) < 0.6,
+        $"181: an overflow:hidden item's automatic minimum is zero, so it flexes to the floor (got item {Rect181("m3", "height")}, container {Rect181("c3", "height")}, want 717/800)");
+    Check(Math.Abs(Rect181("m4", "height") - 3000) < 0.6,
+        $"181: the longhand flex-basis:0% item also keeps its content height (got {Rect181("m4", "height")}, want 3000)");
+    Console.WriteLine("flex automatic minimum checks passed");
+}
+else Console.WriteLine("181: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -14757,9 +14793,21 @@ sealed class K3PageFetcher : PageFetcher
         + "<div class=\"row\"><div class=\"c2\" id=\"m2\"><div class=\"in\"></div></div></div>"
         + "</body></html>";
 
+    private const string Html181 = "<html><head><style>body{margin:0}"
+        + ".col{display:flex;flex-direction:column;min-height:100vh}"
+        + ".main{flex:1}.mainl{flex-grow:1;flex-shrink:1;flex-basis:0%}.mainh{flex:1;overflow:hidden}"
+        + ".tall{height:3000px}.small{height:100px}.foot{height:83px}"
+        + "</style></head><body>"
+        + "<div class=\"col\" id=\"c1\"><div class=\"main\" id=\"m1\"><div class=\"tall\"></div></div><div class=\"foot\" id=\"f1\"></div></div>"
+        + "<div class=\"col\" id=\"c2\"><div class=\"main\" id=\"m2\"><div class=\"small\"></div></div><div class=\"foot\" id=\"f2\"></div></div>"
+        + "<div class=\"col\" id=\"c3\"><div class=\"mainh\" id=\"m3\"><div class=\"tall\"></div></div><div class=\"foot\" id=\"f3\"></div></div>"
+        + "<div class=\"col\" id=\"c4\"><div class=\"mainl\" id=\"m4\"><div class=\"tall\"></div></div><div class=\"foot\" id=\"f4\"></div></div>"
+        + "</body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
+        ["k3-181.test"] = Html181,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
