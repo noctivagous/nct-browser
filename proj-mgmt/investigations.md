@@ -1143,6 +1143,347 @@ Evidence reference.
     REMAINDER: the uniform dh +0.22 on every menubar item is
     the recorded font-metric drift class, not this cluster;
     nothing else of K7 remains.
+- **Generalisation gate (2026-12-07) -- measurement only,
+  no product change:** the exact landed tree measured --
+  snapshot 20261207-091847-94e051cb (browser a03a132 /
+  engine 4cb78d6, dirty=false; a03a132 is records-only on
+  4e3c86a, so the tree is the K6/K7 landing tree) vs
+  Chrome for Testing 158.0.8127.88, UA pinned identically,
+  1280x800, --settle stable, tolerance 1px, layout
+  category. The census metric definitions were re-derived
+  and verified to reproduce all six census headlines
+  exactly from the census raw compares before any gate
+  number was taken. Raw outputs in C:\dev\sf-gate on the
+  rig.
+  PER-SITE VERDICTS (paired / within / median edge /
+  height-exact / intersecting / only-Chrome / only-NCT;
+  census -> gate):
+  - Wikipedia: 1117/20/490.95/881/100/5/3 ->
+    1120/202/5.24/962/757/3/3. The same main-page
+    rotation was served to both engines (headlines
+    identical to the K3 re-measurement); the verdict
+    rests on the paired boxes plus the structural
+    decompositions below, not on rotation-sensitive
+    aggregates.
+  - Hacker News: census-indicative 706/3/173.17/666 ->
+    744/523/0.43/707/740/0/0 (the K4 viewport-clean run
+    read 744/523/0.40/707/0/0; the median difference is
+    rotation noise). The layoutViewport metadata
+    correction (the Chrome dump's layoutViewport set to
+    its viewport, the K4 rule) was applied; the root box
+    is excluded on both sides.
+  - kernel.org: 265/0/56.00/11 -> 265/35/7.76/116/247/0/0,
+    identical to the K5-final read.
+  - arXiv: 351/0/26.94/318 -> 351/271/0.43/320/328/1/2.
+    NCT alone generates the #ds-nav-toggle button
+    (44x44) and its SVG -- a script/media responsive-state
+    difference at the header; Chrome's capture shows the
+    full nav with no toggle.
+  - Gutenberg: 333/3/219.49/138 ->
+    334/11/218.65/166/68/0/0, identical to the K3 read;
+    the page is now a two-feature page (below).
+  - SQLite: 103/1/81.44/74 -> 104/47/3.97/75/78/0/0.
+    Sponsor equivalent-state: the height multiset
+    {54.7, 58.0, 62.0, 91.3} and widths {200 x4} are
+    exactly equal in the two engines; per-slot pairing
+    differences are the randomised sponsor order, as
+    established in K1.
+  - GNU (www.gnu.org): NOT MEASURED. The host was
+    unreachable from the rig for the whole gate window
+    (the capture fetch failed on a connection timeout;
+    three independent probes over ~25 minutes also timed
+    out, for www.gnu.org and gnu.org alike). It captured
+    normally on 2026-12-06 (the stage-D publish) and
+    failed the 2026-12-07 00:00 publish capture the same
+    way. A rig-egress/network condition; no product
+    conclusion is drawn and the GNU verdict is deferred
+    to the first window in which the host answers.
+  KEVLAR: bb-replay rebuilt against the landed tree --
+  pass done, 0 diagnostics, settled at 1315 elements,
+  identical to the recorded state.
+  FIXTURE BATTERIES on the landed tree: K5 import matrix
+  12/12 exit 0. K1 sizing 6/7 exit 0; the svg page exits
+  1 with a divergent set byte-identical to the K1-era
+  compare -- the ratio-only remainder case and its
+  displacement tail, unchanged, not a regression. K3
+  battery 39/51 exit 0; the 12 exits were diffed
+  box-by-box against their tranche-era compares: 8 are
+  identical to their recorded states (f4b is the BODY
+  layoutRect convention only; the x2e family is the
+  recorded dh +4 flex-child-replaced strut remainder),
+  x2c/x4/x4d are BETTER than their stored compares
+  (sections 186 and 183; the stored compares predate
+  those landings), d5c improved (paired 0 -> 2). No K3
+  regressions. K4 battery: every fixture's measured
+  content boxes match Chrome; the exits are the BODY
+  root-box convention (height:100%) only. Two K4 surface
+  notes: (i) the cs probes' computed values match Chrome
+  except the table-cut elements' textAlign, where NCT's
+  getComputedStyle returns "" where Chrome returns the
+  resolved initial "start" -- the section 189 layout
+  effect is intact (all geometry matches; live HN is at
+  its K4-final state); whether NCT returned "start" at
+  section 189 time is not established by surviving
+  evidence, so this is recorded as a computed-style
+  surface difference, not a proven regression. (ii) NEW
+  FINDING, family D: a static 3-line <pre> lays out as
+  ONE line in NCT (18px) against Chrome's three (45px),
+  identically for parser-delivered and script-set text;
+  author white-space:pre on a div matches Chrome
+  exactly, and white-space:pre-line gives 1 line in NCT
+  against 3 in Chrome. Two mechanisms: (D1) the
+  UA/default white-space:pre for <pre> does not reach
+  line construction (author-specified pre works);
+  (D2) white-space:pre-line is not honoured in line
+  construction at all. Live Group A share as captured
+  is zero (no paired PRE boxes on any of the six gate
+  compares); <pre> is the canonical code element, so
+  Group B's documentation sites would meet it
+  throughout.
+  RE-CLUSTERING into mechanism families (replacing
+  K-origin bookkeeping):
+  A. Formatting-context height and flow participation.
+     - Wikipedia -193.4 (the .mw-page-container dh):
+       FIRST DIVERGENT CHILD IDENTIFIED. Flow is exact
+       (all deltas <= +0.3) through #mp-topbanner,
+       #mp-upper, #mp-middle and #mp-lower; the first
+       divergence is inside #mp-bottom:
+       #mp-sister-content -192.0, partly offset by
+       #mwKg (language links) +72.0, netting #mp-bottom
+       -119.8. The sister-projects list: Chrome lays
+       its 12 items in 2 columns x 6 rows (items 477
+       wide, list 384 tall); NCT lays them in 3 columns
+       (items 320 wide, list 192 tall) -- a
+       column-count / flex-basis width outcome, the
+       single largest Wikipedia contributor. #mwLA's
+       +72 has identical row/column structure in both
+       engines (65 items, 10 rows): a within-list
+       height difference (margins/line-height per
+       group), not a column outcome. Above that level:
+       content container -149.5 = content-text -115.5
+       + ~-32 elsewhere in #bodyContent (incl. the
+       language button -2.0; the remaining ~-30 not
+       decomposed to one child in this pass); footer
+       container -44.0 is a NET of #footer-icons +56.0
+       (its list wraps to 2 rows in NCT against
+       Chrome's 1; the footer PICTUREs +8.0/+9.7,
+       family B) offset by ~-118 in the footer's
+       remaining components (not decomposed below the
+       container in this pass). Page total -193.4 =
+       -149.5 + -44.0 (+0.1 rounding). Above
+       #mp-bottom every displacement is inherited; the
+       growth is local to the two lists named.
+     - kernel.org +51.7 (body dh): BOUNDARY-INTRODUCED
+       plus two local growths, NOT distributed; the
+       decomposition is exact (4.9 + 32.1 + 14.7 =
+       51.7). (i) +4.9 from ONE row of the #latest
+       table: the button link inside #latest_button is
+       4.9 taller (metrics/button class); everything
+       mid-page then rides at a constant +4.9/+5.0
+       (inherited), with a further +0.9 within-line
+       baseline offset on the #releases rows' inline
+       contents (drift class). (ii) A +32.1 boundary
+       step in the spacing immediately above
+       #contentinfo: no box with Chrome-y in [560,800]
+       differs in height except the footer itself --
+       a margin/spacing contribution at the footer
+       boundary. (iii) The footer's own +14.7, all
+       inside #donors: the donor logo links measure
+       dw -16 / dx +6 each and the address block grows
+       +14.7 (the logo line reflows taller). The
+       K5-named #latest placement cluster is pinned:
+       the table's dx = -102.6 with dw = +102.6 and
+       the RIGHT edges aligned -- NCT computes the
+       table 102.6 wider and it grows leftward; both
+       named cells (#latest_link, #latest_button) are
+       width-exact.
+     - SQLite +64 (this capture; +64.38 in the K6-era
+       capture) -- Q5 ANSWERED, and the advisor's
+       prior REFUTED: it is not one upstream float
+       contribution, and the header contributes
+       nothing (every header box is within tolerance).
+       The displacement is acquired inside the right
+       sidebar's navigation list (div.rightsidebar
+       dh +64.0 at dy 0), in quanta at the only two
+       list items (of 14) that contain nested ULs:
+       each contributes +32 of flow displacement but
+       only +16 of own height -- +16 above its nested
+       UL (inside the item's height; the nested UL
+       sits exactly +16 lower relative to its item in
+       both items) and +16 more below the item (not
+       in its height; it displaces the next sibling).
+       Item-top dy: item5 0 -> item6 +32 -> item7 +64,
+       constant thereafter. The signature is the
+       nested UL's UA margins (1em = 16.0 at the
+       sidebar's 16px) surviving in NCT where Chrome's
+       are zeroed or collapsed through -- margin-top
+       held inside the item's height, margin-bottom
+       collapsing through the item's bottom. The exact
+       sub-mechanism (the site sheet's reset not
+       reaching nested ULs vs a margin-collapsing
+       difference) is the correctness block's fixture
+       question; the gate pins the boundary (the
+       nested-UL boundaries inside the sidebar list),
+       the quantum (2 x 16 per item) and the count
+       (2 items).
+     - Gutenberg rail tail: after the two transferred
+       features are accounted, NO third mechanism of
+       size remains. This capture: body dh +382.0.
+       The slogan pair ~-36 is family C (clamp()).
+       The card growth ~+418 roots in the unclamped
+       card titles (family D): the title spans sum
+       +1322.9 gross over 20 cards, the first rail's
+       card links each carry dh +173.4, the
+       .cover_title cells carry the same growth, and
+       the .cover_image cells carry it again by flex
+       stretch -- the same growth counted in a
+       stretched sibling, not a separate mechanism;
+       the 66 card-link boxes' +3170 dh sum is the
+       same growth aggregated at the link level
+       (ancestor counting). Remaining after C and D:
+       .category-grid +65.6, .info-box +48.1 over 4,
+       per-card sub-10px tails.
+  B. Replaced-element sizing and box participation.
+     - HN logo link (the K4 remainder): REPRODUCED and
+       bisected. The bare shape (an anchor wrapping
+       only an 18x18 bordered img, in a table cell)
+       measures 20 wide in BOTH engines in all
+       variants (plain cell, whitespace around the
+       img, plain div). The live shape -- the img is
+       y18.svg with display:block, in a cell carrying
+       style="width:18px;padding-right:4px" inside a
+       padded width:100% table -- reproduces at 221.9
+       wide in NCT against Chrome's 20, for an
+       SVG-with-attributes img, a viewBox-only SVG img
+       and a raster GIF alike: not an SVG mechanism.
+       Bisection: removing the cell's specified width
+       restores NCT to 20 (Chrome then reads 236.9,
+       its own distribution); the doctype (quirks vs
+       standards) and the <center> wrapper are not
+       factors. Mechanism: when a table cell has a
+       specified width, NCT measures the inline-level
+       wrapper of a block replaced element at (or
+       near) the cell's distributed width instead of
+       the replaced element's width -- the live +22.8
+       (anchor 42.8 vs 20) and the fixture's +201.9
+       are the same mechanism at different
+       distributions. The advisor's hypothesis is
+       SUPPORTED with that refinement: this family's
+       intrinsic-width / inline-contribution axis,
+       triggered by the specified-width cell.
+     - Carried family-B items, states unchanged:
+       flex/grid blockification of replaced children
+       (the K3 remainder; container 43 vs 39 on the
+       arXiv header link); the ratio-only default
+       sizing remainder (the K1 svg fixture case,
+       byte-identical at the gate); picture-source
+       authority (the section 179 recorded divergence:
+       the cascade mirrors selection on media/srcset
+       presence, the host also weighs type/candidate
+       validity -- two selectors of one fact); the
+       Wikipedia footer PICTUREs (+8.0/+9.7, above);
+       height-constrained transfer (closed in K1 for
+       the measured shapes).
+  C. CSS value evaluation -- MEASURED STATE (fixture,
+     1280 viewport): font-size clamp(20px, 5vw, 40px)
+     gives an 18px line box in NCT against Chrome's 47
+     (clamp() not evaluated; the size falls back to the
+     default); width min(200px, 50%) gives 1264 (full
+     width) against 200; width max(200px, 50%) gives
+     1264 against 632. calc(100px + 10%) gives 226.4 in
+     BOTH engines -- basic calc() arithmetic works;
+     the min()/max()/clamp() functions are not
+     evaluated in the shared value layer. Live share:
+     the Gutenberg slogan pair ~-36.
+  D. Line construction -- MEASURED STATE: (i)
+     line-clamp: the Gutenberg accounting above (the
+     card-title growth is this family's whole live
+     mass). (ii) The section 185 approximation, now
+     fixture-pinned: a float inside inline content
+     after ~3 lines of text sits at the run's top in
+     NCT (y 16) against its line's top in Chrome
+     (y 56) -- a 40px placement difference (2 lines x
+     20px) with the paragraph's total height identical
+     (80 in both). (iii) The <pre> finding above
+     (D1/D2).
+  THE FIVE DISCRIMINATING QUESTIONS:
+  Q1. minmax(100px,1fr) 1fr in a 300px grid: NCT reads
+      100/100; Chrome reads 150/150. The advisor's
+      expectation of current behaviour is confirmed
+      exactly -- 100px of the container is left
+      undistributed; the minmax track's fraction
+      growth never happens.
+  Q2. Nested @import conditions: DROPPED in NCT, for
+      both condition kinds. Under an enclosing
+      (max-width: 100px) import (false at 1280), the
+      nested sheet's rules apply in NCT (target
+      333x33) and not in Chrome (1264x18); under an
+      enclosing supports(not (display: block)) import
+      (false), the nested rules likewise apply in NCT
+      (111x11) and not in Chrome. The true-condition
+      control ((min-width: 100px)) applies correctly
+      in both engines (222x22). One level of
+      conditions is honoured (the K5 matrix); the
+      second level loses the enclosing context.
+  Q3. Anonymous layers across sheets: THEY COLLIDE in
+      NCT. Sheet 1's anonymous layer carries width
+      100; sheet 2 declares a named layer (150)
+      before its own anonymous layer (200). Chrome
+      reads 200 (distinct layers; the later anonymous
+      layer is last). NCT reads 150: the second
+      sheet's anonymous rules joined the FIRST
+      sheet's anonymous layer (position 1), below
+      the named layer -- the per-sheet minted name
+      collides in the shared layer registry, as the
+      K5 remainder suspected.
+  Q4. Speculative-layout isolation: ONE EXPOSED SITE,
+      measured. Code audit: the section 188 flex
+      probe runs in a throwaway PositionedScope with
+      floats null (clean by construction; its fixture
+      matches Chrome exactly, the abspos child at the
+      same box); a BFC's floats get a fresh context
+      inside layout (section 184), and a fixture with
+      a float inside a narrowed BFC matches Chrome on
+      every box -- no float leak. BUT the section 184
+      float-narrowing path in block layout probes the
+      SAME child up to seven times against the REAL
+      PositionedScope with no rollback: an abspos
+      descendant of the probed block (with no
+      positioned ancestor) registers once per attempt,
+      at each attempt's static position, and
+      ResolvePositioned lays out every registration.
+      Fixtures: beside a 200px float, a narrowed
+      BFC's abspos descendant (50x30, static position)
+      reads as one box spanning width 250 (the union
+      of the probe-position and final-position
+      fragments) against Chrome's single 50-wide box
+      at the final position; in the drop-below case
+      the same descendant reads 50x130 spanning both
+      positions against Chrome's 50x30 at the final
+      one. The BFC's own box is exact in both
+      fixtures -- the leak is confined to the
+      positioned registrations of abandoned
+      candidates. (The dump reports the union of an
+      element's fragments, which is what makes the
+      double layout visible as one fat box; in paint
+      the descendant is drawn once per registration.)
+  Q5. Answered in family A (SQLite): the nested-UL
+      boundaries inside the sidebar list, 2 x 16px
+      per item, 2 items -- not one upstream flow
+      contribution.
+  STATE LIMITATIONS per verdict: Wikipedia -- one
+  rotation served to both engines (headlines identical
+  to the K3 run); structural claims rest on paired-box
+  decomposition. HN -- rotation noise on the median
+  only (0.43 vs 0.40); the metadata correction is a
+  dump correction, not a product behaviour. SQLite --
+  sponsor order randomised; the verdict rests on the
+  multiset equality plus the non-sponsor structure.
+  Gutenberg / kernel / arXiv -- independently loaded
+  pages; no rotation-sensitive content identified in
+  the compared boxes. GNU -- unmeasured (above). All
+  geometry is settle-stable geometry; equivalent
+  content beyond the noted cases is not established.
 - **Reprioritised backlog** (stage rule: causes shared across
   several of the five first, then boxes affected; this is the
   fix order for step 2):
