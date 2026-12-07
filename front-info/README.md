@@ -5,7 +5,11 @@ directory); nothing here runs server-side.
 
 ## Files
 
-- `sites.json` — the 25 sites (`name` + `url`). Edit to change the set.
+- `sites.json` -- the 25 sites (`name` + `url` + `group`, one of
+  `document` / `rich` / `application`). The array order is the page
+  order, and it is also group order: every `document` entry precedes
+  every `rich` entry, which precedes every `application` entry. Edit
+  to change the set.
 - `capture.py` — captures each site with headless Chrome over CDP:
   screenshot → `shot-<slug>.webp` (1280px, quality 82), plus load
   timing, failed requests and errors → `results.json` (written
@@ -45,7 +49,7 @@ them; a page with any `{{...}}` left in it must not be published.
 | `{{NCT_REVISION}}` | `<browser short sha> / <engine short sha>`, e.g. `bfd8e84 / c5d8f62` |
 | `{{CHROME_VERSION}}` | `Chrome for Testing <version>`, e.g. `Chrome for Testing 158.0.8127.88` |
 | `{{VIEWPORT}}` | `1280 × 800` |
-| `{{SITE_ROWS}}` | The 25 entry articles, in `sites.json` order (contract below) |
+| `{{SITE_ROWS}}` | The 25 entry articles in `sites.json` order, with a group heading before the first article of each group (contract below) |
 
 The published directory is: the assembled `index.html` at its root,
 `shots/` holding every `shot-<slug>.webp` and `nct-shot-<slug>.webp`
@@ -59,6 +63,28 @@ changes, edit the index list — and the display names below — in the
 same commit.
 
 ### Row contract for `{{SITE_ROWS}}`
+
+Before the first article of each group, the assembler emits one
+group heading:
+
+```html
+<div class="group-heading"><h2>Document-centred websites</h2></div>
+```
+
+The heading text is fixed by the site's `group` value in
+`sites.json`:
+
+| `group` | Heading |
+| --- | --- |
+| `document` | `Document-centred websites` |
+| `rich` | `Rich websites` |
+| `application` | `Web applications` |
+
+Because `sites.json` order is group order, the stream carries
+exactly three headings, in the order document, rich, application,
+each immediately before its group's first article. The template
+carries the `.group-heading` CSS; the heading elements themselves
+exist only in the assembled page.
 
 One `<article class="entry">` per site, numbered `01`–`25` in
 `sites.json` order (`id="site-NN"`, NN zero-padded). Display names are

@@ -304,6 +304,27 @@
         max-width: 30ch;
       }
 
+      /* ---------- Group headings ----------
+         Emitted by the assembler into the entry stream, one before
+         the first entry of each corpus group (see README). A quiet
+         red-ruled label on the same measure as the entry grid. */
+      .group-heading {
+        max-width: 1560px;
+        margin: 88px auto 0;
+        padding: 0 32px;
+      }
+      .group-heading:first-child { margin-top: 56px; }
+      .group-heading h2 {
+        border-top: 3px solid var(--red);
+        padding-top: 12px;
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        margin: 0;
+      }
+      .group-heading + .entry { margin-top: 48px; }
+
       /* ---------- About & footer ---------- */
       .about { margin-top: 96px; }
       .about-head {
@@ -402,6 +423,9 @@
         .framing { grid-column: 1 / -1; margin-top: 36px; }
         .last-updated { grid-column: 1 / -1; margin-top: 36px; }
         .index-list { grid-template-columns: repeat(2, 1fr); }
+        .group-heading { padding: 0 16px; margin-top: 64px; }
+        .group-heading:first-child { margin-top: 40px; }
+        .group-heading + .entry { margin-top: 40px; }
         .entry { margin-top: 56px; }
         .entry-num { grid-column: 1 / 4; }
         .entry-name { grid-column: 4 / 13; }
@@ -452,30 +476,30 @@
       </div>
       <ol class="index-list">
         <li><a href="#site-01"><span class="n">01</span>Wikipedia</a></li>
-        <li><a href="#site-02"><span class="n">02</span>OpenStreetMap</a></li>
-        <li><a href="#site-03"><span class="n">03</span>Apple</a></li>
-        <li><a href="#site-04"><span class="n">04</span>NASA</a></li>
-        <li><a href="#site-05"><span class="n">05</span>MDN Web Docs</a></li>
-        <li><a href="#site-06"><span class="n">06</span>GitHub</a></li>
-        <li><a href="#site-07"><span class="n">07</span>Python</a></li>
-        <li><a href="#site-08"><span class="n">08</span>Rust</a></li>
-        <li><a href="#site-09"><span class="n">09</span>The Linux Kernel Archives</a></li>
-        <li><a href="#site-10"><span class="n">10</span>Debian</a></li>
-        <li><a href="#site-11"><span class="n">11</span>Hacker News</a></li>
-        <li><a href="#site-12"><span class="n">12</span>HTML Standard (WHATWG)</a></li>
-        <li><a href="#site-13"><span class="n">13</span>cppreference</a></li>
-        <li><a href="#site-14"><span class="n">14</span>SQLite</a></li>
-        <li><a href="#site-15"><span class="n">15</span>arXiv</a></li>
-        <li><a href="#site-16"><span class="n">16</span>Project Gutenberg</a></li>
-        <li><a href="#site-17"><span class="n">17</span>Wikimedia Commons</a></li>
-        <li><a href="#site-18"><span class="n">18</span>National Weather Service</a></li>
-        <li><a href="#site-19"><span class="n">19</span>National Park Service</a></li>
-        <li><a href="#site-20"><span class="n">20</span>GOV.UK</a></li>
-        <li><a href="#site-21"><span class="n">21</span>Microsoft</a></li>
-        <li><a href="#site-22"><span class="n">22</span>Mozilla</a></li>
-        <li><a href="#site-23"><span class="n">23</span>Blender</a></li>
-        <li><a href="#site-24"><span class="n">24</span>DuckDuckGo</a></li>
-        <li><a href="#site-25"><span class="n">25</span>The Met</a></li>
+        <li><a href="#site-02"><span class="n">02</span>Hacker News</a></li>
+        <li><a href="#site-03"><span class="n">03</span>The Linux Kernel Archives</a></li>
+        <li><a href="#site-04"><span class="n">04</span>arXiv</a></li>
+        <li><a href="#site-05"><span class="n">05</span>Project Gutenberg</a></li>
+        <li><a href="#site-06"><span class="n">06</span>GNU</a></li>
+        <li><a href="#site-07"><span class="n">07</span>SQLite</a></li>
+        <li><a href="#site-08"><span class="n">08</span>Debian</a></li>
+        <li><a href="#site-09"><span class="n">09</span>cppreference</a></li>
+        <li><a href="#site-10"><span class="n">10</span>HTML Standard (WHATWG)</a></li>
+        <li><a href="#site-11"><span class="n">11</span>Python</a></li>
+        <li><a href="#site-12"><span class="n">12</span>Rust</a></li>
+        <li><a href="#site-13"><span class="n">13</span>GOV.UK</a></li>
+        <li><a href="#site-14"><span class="n">14</span>MDN Web Docs</a></li>
+        <li><a href="#site-15"><span class="n">15</span>Mozilla</a></li>
+        <li><a href="#site-16"><span class="n">16</span>Wikimedia Commons</a></li>
+        <li><a href="#site-17"><span class="n">17</span>National Weather Service</a></li>
+        <li><a href="#site-18"><span class="n">18</span>National Park Service</a></li>
+        <li><a href="#site-19"><span class="n">19</span>NASA</a></li>
+        <li><a href="#site-20"><span class="n">20</span>Apple</a></li>
+        <li><a href="#site-21"><span class="n">21</span>Library of Congress</a></li>
+        <li><a href="#site-22"><span class="n">22</span>Microsoft</a></li>
+        <li><a href="#site-23"><span class="n">23</span>DuckDuckGo</a></li>
+        <li><a href="#site-24"><span class="n">24</span>GitHub</a></li>
+        <li><a href="#site-25"><span class="n">25</span>OpenStreetMap</a></li>
       </ol>
     </nav>
 
@@ -485,7 +509,7 @@
 
     <section class="grid about" aria-label="About these comparisons">
       <div class="about-head"><h2>About these comparisons</h2></div>
-      <p class="about-body">The current NCT Browser images show full-document captures, while the Chrome images show the visible browser window. The capture method is being adjusted so that both browsers can be compared over the same visible area. Website content may change between visits. These images show visual output and do not establish whether every website feature works.</p>
+      <p class="about-body">Each screenshot shows the visible area of a website in a browser window measuring 1280 x 800 pixels, before scrolling down the page. The websites are loaded independently, so their content may differ between visits. These images show visual output and do not establish whether every website feature works.</p>
     </section>
 
     <footer>
