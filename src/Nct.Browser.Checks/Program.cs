@@ -14472,6 +14472,36 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("184: skipped (no Lexbor/JSC)");
 
+// ---- 185. A float inside inline content takes the float
+// path (simple-first geometry stage, step 2, cluster K3: the
+// SQLite logo). Box generation gives a floated replaced
+// element inside an inline element an inline-block box, and
+// the run collector placed it as a line item: the <a> wrapping
+// SQLite's floated logo image grew a phantom in-flow box that
+// pushed the following block (and with it the whole header)
+// down the page, while Chrome generates no box for the <a> at
+// all. The run collector now routes a floated element out of
+// the line: laid out as a box, placed into the run's float
+// context, contributing no line item; an inline element left
+// holding only the float registers no parts and reports no
+// fragment. Values fixture-pinned against Chrome 158.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher185 = new K3PageFetcher();
+    using var view185 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher185), fetcher185, networkGrant);
+    await view185.NavigateAsync(new Uri("https://k3-185.test/"));
+    view185.Relayout(1280, 800);
+    double Rect185(string id, string dim) => double.Parse((string)view185.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect185("logo", "left") - 8) < 0.6 && Math.Abs(Rect185("logo", "top") - 8) < 0.6 && Math.Abs(Rect185("logo", "width") - 200) < 0.6 && Math.Abs(Rect185("logo", "height") - 101) < 0.6,
+        $"185: the floated image inside the link is placed as a float (got {Rect185("logo", "left")},{Rect185("logo", "top")} {Rect185("logo", "width")}x{Rect185("logo", "height")}, want 8,8 200x101)");
+    Check(Math.Abs(Rect185("below", "top") - 8) < 0.6,
+        $"185: no phantom link box pushes the following block down (below top {Rect185("below", "top")}, want 8)");
+    Check(Math.Abs(Rect185("awrap2", "left") - 208) < 0.6 && Rect185("awrap2", "width") > 10 && Rect185("awrap2", "width") < 60,
+        $"185: a link wrapping a float and text reports only the text (left {Rect185("awrap2", "left")}, width {Rect185("awrap2", "width")}, want 208 and a text width)");
+    Console.WriteLine("float inside inline content checks passed");
+}
+else Console.WriteLine("185: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -14932,6 +14962,17 @@ sealed class K3PageFetcher : PageFetcher
         + "<div id=\"c4\"><div id=\"fl4\"></div></div>"
         + "</body></html>";
 
+    private const string Html185 = "<html><head><style>body{margin:8px}"
+        + "#logo{float:left;width:200px;height:101px}"
+        + "#below{height:10px}"
+        + "#c2{margin-top:150px}"
+        + "#logo2{float:left;width:200px;height:101px}"
+        + "</style></head><body>"
+        + "<a id=\"awrap\" href=\"#\"><img id=\"logo\" src=\"/logo.svg\" alt=\"\"></a>"
+        + "<div id=\"below\"></div>"
+        + "<div id=\"c2\"><a id=\"awrap2\" href=\"#\"><img id=\"logo2\" src=\"/logo.svg\" alt=\"\">hello</a></div>"
+        + "</body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
@@ -14939,6 +14980,7 @@ sealed class K3PageFetcher : PageFetcher
         ["k3-182.test"] = Html182,
         ["k3-183.test"] = Html183,
         ["k3-184.test"] = Html184,
+        ["k3-185.test"] = Html185,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
