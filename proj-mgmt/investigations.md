@@ -1854,3 +1854,72 @@ Evidence reference.
   empty computed display where Chrome computes "inline").
   Next per the advisor's order: step 4, calc min()/max()/
   clamp() in the shared value layer.
+
+  STEP 4 -- calc min()/max()/clamp() in the shared value layer
+  (section 202). The gate's family C: the functions were not
+  evaluated anywhere in the shared layer. A fixture matrix
+  against Chrome (35 probes: widths, paddings, margins, font
+  sizes, line heights, a flex gap, nested and arithmetic
+  combinations, the invalid set) pinned the behaviour before the
+  fix, including the two edges the brief named: clamp with min
+  above max yields the minimum (Chrome reads 300 for
+  clamp(300px, 100px, 200px)), and a percentage argument against
+  an indefinite base leaves the whole value unresolvable --
+  Chrome's height: min(200px, 50%) in an auto-height parent
+  behaves as automatic (30px of content); the percentage does
+  NOT resolve to zero. NCT pre-fix dropped every function probe
+  (widths read the 1000px container); the invalid set (mixed
+  number/length, wrong argument counts, an angle argument the
+  layer cannot type) was already dropped by both engines.
+
+  The fix is in CssCalc (engine CssValues.cs) only. A calc value
+  keeps its linear-sum representation and gains an optional node
+  tree (plain sums and numbers as leaves; min/max, clamp and
+  product/quotient nodes above them); ordering happens in
+  ResolveLength, against the caller's context, so percentages
+  stay deferred exactly as plain calc terms already were. All-
+  number functions fold to a plain number at parse time (min(2,
+  3) * 100px works, and a folded zero divisor is division by
+  zero). Arguments must agree in type -- all numbers or all
+  lengths/percentages; a mixed argument, a wrong count or an
+  empty list is an invalid value, and an unresolvable argument
+  makes the whole function unresolvable, which the property
+  layer already reads as unset -- the indefinite-base behaviour
+  falls out of the deferred design rather than a special case.
+  Every property that resolves through
+  CssCalc.Parse(...).ResolveLength(...) gains the functions with
+  no property-specific code: widths, heights, margins, paddings,
+  font sizes, line heights, flex gaps, media features, supports
+  validity. Two boundaries, stated precisely: grid track sizes
+  do NOT share this layer (GridFormatting parses track tokens
+  through CssLength directly; minmax() is grid grammar), so math
+  functions in track sizing remain unsupported there -- a
+  separate bounded gap; and the layer carries no
+  angle/time/frequency types (no such CssLengthUnit members), so
+  an angle-typed function stays unparseable exactly as an angle
+  calc() term was before this change.
+
+  Post-fix the fixture matrix matches Chrome on all 42 compared
+  elements (the compare verdict itself reads match). Section 202
+  carries 24 checks (16 value-level, 8 page-level). Gutenberg
+  re-measured with the census instrument: the slogan pair is
+  closed -- the H1 reads 38.72 against Chrome's 38.72 (gate:
+  17.60 against 38.72) and the sub-slogan 84.48 against 84.47
+  (gate: 69.60 against 84.47), its width now 1152, Chrome's
+  width (gate: 960); the pair's ~-36 is gone. Headline: 334
+  paired / 15 within / median edge 246.36 / 168 height-exact,
+  against the gate's 334 / 11 / 218.65 / 166. The body height
+  delta is +417.76, which is the gate's own decomposition with
+  the slogan term removed (gate: +382 = slogan -36 + card growth
+  +418); the residual is the recorded family D card growth, and
+  the median's rise is that same unclamped-title mass
+  distributing across this run's rotated card content. Gates:
+  Checks defaults 2998 / 0 (baseline 2974; section 202's 24 are
+  the only additions), ParityChecks exit 0, kevlar pass done / 0
+  diagnostics / 1315 elements. Landing note: browser main moved
+  during the item (the front-info corpus commit 4535fe1 --
+  Microsoft removed, USA.gov admitted; no code overlap); the
+  browser commit was rebased onto it and the Checks gate re-ran
+  on the rebased tree (2998 / 0) before the push. Heads: engine
+  7cb1de8, browser 59cd5e9; refreshed Debug snapshot
+  20261207-122528-921086f9 (dirty=false).
