@@ -15728,6 +15728,52 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("203: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 204: a float inside inline content takes its line's position
+// (simple-first geometry stage, block step 5; family D; the section
+// 185 revisit the gate fixture-pinned). The gate's shape: a float
+// surfacing after ~3 lines of text sat at y16 in NCT against y56 in
+// Chrome, the paragraph height identical -- NCT placed the float by
+// splitting the run at the floated child and putting it on the block
+// cursor, i.e. at the preceding run's BOTTOM, while Chrome anchors a
+// float to the line it is encountered on: that line's top when the
+// float fits in the line's remaining width, the next line's top when
+// it does not (it behaves as an item that wraps). The fix routes a
+// floated inline-level child (a span, an image) into the run it sits
+// in -- floated block-level children keep the block-cursor path --
+// and Collect anchors the placement by laying out the items
+// collected so far provisionally (the run's own layout call, this
+// float not yet in the context). Fixture-pinned against Chrome
+// (fx204, Arial 20px/20px, 300px paragraph, 50x30 floats): leading
+// float at the top; after 6 words (a full line, no room) at +20;
+// after 19 words at +60; after 38 words (room on the sixth line) at
+// +100 where the run-bottom rule read +120; floats on both sides at
+// +20/+60 with the paragraph at 120 (was 140); after a <br> at +20;
+// the section 185 link-wrapped shape unchanged.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var float204Fetcher = new Float204Fetcher();
+    using var float204View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), float204Fetcher), float204Fetcher, networkGrant);
+    await float204View.NavigateAsync(new Uri("http://float204.test/"));
+    double Top204(string id) => double.Parse((string)float204View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double H204(string id) => double.Parse((string)float204View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Top204("fa") - Top204("pa")) < 0.01 && Math.Abs(H204("pa") - 100) < 0.01,
+        $"204: page: a float leading its paragraph sits at the paragraph's top (float {Top204("fa")}, paragraph {Top204("pa")})");
+    Check(Math.Abs(Top204("fb") - Top204("pb") - 20) < 0.01,
+        $"204: page: a float after one full line (no room left on it) sits on the next line at +20 (got {Top204("fb") - Top204("pb")})");
+    Check(Math.Abs(Top204("fc") - Top204("pc") - 60) < 0.01,
+        $"204: page: a float after three lines with no room on the third sits at +60 (got {Top204("fc") - Top204("pc")})");
+    Check(Math.Abs(Top204("fd") - Top204("pd") - 100) < 0.01,
+        $"204: page: a float after six lines WITH room on the sixth sits on that line at +100 (got {Top204("fd") - Top204("pd")}; the run-bottom rule read +120)");
+    Check(Math.Abs(Top204("fel") - Top204("pe") - 20) < 0.01 && Math.Abs(Top204("fer") - Top204("pe") - 60) < 0.01 && Math.Abs(H204("pe") - 120) < 0.01,
+        $"204: page: floats on both sides mid-run sit at +20 and +60 and the paragraph reads 120 (got {Top204("fel") - Top204("pe")}/{Top204("fer") - Top204("pe")}/{H204("pe")}; was 40/80/140)");
+    Check(Math.Abs(Top204("ff") - Top204("pf") - 20) < 0.01,
+        $"204: page: a float right after a forced break starts the new line at +20 (got {Top204("ff") - Top204("pf")})");
+    Check(Math.Abs(H204("pg") - 20) < 0.01 && Math.Abs(Top204("fg") - Top204("pg")) < 0.01,
+        $"204: page: the section 185 shape is unchanged -- a link wrapping only a floated image leaves the container at its following block's 20 (got {H204("pg")})");
+}
+else Console.WriteLine("204: skipped (native engines unavailable)");
+
 
 
 
@@ -17792,6 +17838,43 @@ sealed class Clamp203Fetcher : PageFetcher
         "<div class=\"t\" id=\"k\">" + Words + "</div>" +
         "<div class=\"t\" id=\"l\">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbb cccc</div>" +
         "<div class=\"t\" id=\"m\">" + Words + "</div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 204 page: floated spans inside
+/// paragraphs of Arial 20px/20px at 300px wide -- a leading float, a
+/// float after a full line, after three lines, after six lines with
+/// room on the sixth, floats on both sides, a float after a forced
+/// break, and the section 185 link-wrapped image shape.</summary>
+sealed class Float204Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; } p { width: 300px; margin: 0 0 8px; font-family: Arial; font-size: 20px; line-height: 20px; }" +
+        ".fl { float: left; width: 50px; height: 30px; } .fr { float: right; width: 50px; height: 30px; }" +
+        ".c { width: 300px; font-family: Arial; font-size: 20px; line-height: 20px; } .c p { margin: 0; }" +
+        "</style></head><body>" +
+        "<p id=\"pa\"><span class=\"fl\" id=\"fa\"></span>aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz</p>" +
+        "<p id=\"pb\">aaaa bbbb cccc dddd eeee ffff <span class=\"fl\" id=\"fb\"></span>gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz</p>" +
+        "<p id=\"pc\">aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss <span class=\"fl\" id=\"fc\"></span>tttt uuuu vvvv wwww xxxx yyyy zzzz aaaa bbbb cccc dddd eeee ffff gggg hhhh</p>" +
+        "<p id=\"pd\">aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll <span class=\"fl\" id=\"fd\"></span>mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx</p>" +
+        "<p id=\"pe\">aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj <span class=\"fl\" id=\"fel\"></span>kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt <span class=\"fr\" id=\"fer\"></span>uuuu vvvv wwww xxxx yyyy zzzz aaaa bbbb cccc dddd eeee ffff</p>" +
+        "<p id=\"pf\">aaaa bbbb cccc dddd<br><span class=\"fl\" id=\"ff\"></span>eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp</p>" +
+        "<div class=\"c\" id=\"pg\"><a href=\"#\"><img id=\"fg\" width=\"50\" height=\"30\" style=\"float:left\" alt=\"\"></a><p id=\"after\">after</p></div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
