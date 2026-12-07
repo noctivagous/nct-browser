@@ -15922,6 +15922,48 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("207: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 208: flex auto margins (simple-first geometry stage, block step 6
+// item 6; the leads investigation's arXiv side finding). Fixture-
+// first verdict: an auto margin on a flex item absorbed nothing --
+// Edges() resolves auto to 0 and ResolveMain had no auto-margin
+// concept -- so margin-right: auto packed the items at the start
+// instead of pushing the next item to the end, margin-left: auto
+// did not push its item, and justify-content: flex-end won over an
+// auto margin that should have eaten the free space first. Per
+// flexbox 9.7, free space is distributed to auto margins before
+// justification (shared equally among a line's auto margins), on
+// the cross axis auto margins pre-empt alignment and stretch, and
+// with no positive free space they are zero. ResolveMain now
+// resolves the main axis; the placement loop resolves the cross
+// axis. Shapes pinned against Chrome: end-push, start-push, both-
+// sides centring, cross-axis push in a definite-height row, the
+// column direction's main axis, auto-over-justify, and a no-auto
+// justify control.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var flex208Fetcher = new Flex208Fetcher();
+    using var flex208View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), flex208Fetcher), flex208Fetcher, networkGrant);
+    await flex208View.NavigateAsync(new Uri("http://flex208.test/"));
+    double X208(string id) => double.Parse((string)flex208View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double Y208(string id) => double.Parse((string)flex208View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(X208("a2") - X208("fa") - 500) < 0.01 && Math.Abs(X208("a1") - X208("fa")) < 0.01,
+        $"208: page: margin-right: auto pushes the next item to the end (a2 at {X208("a2") - X208("fa")})");
+    Check(Math.Abs(X208("b1") - X208("fb") - 400) < 0.01 && Math.Abs(X208("b2") - X208("fb") - 500) < 0.01,
+        $"208: page: margin-left: auto pushes its own item (b1 at {X208("b1") - X208("fb")})");
+    Check(Math.Abs(X208("c1") - X208("fc") - 250) < 0.01,
+        $"208: page: auto margins on both sides centre the item (c1 at {X208("c1") - X208("fc")})");
+    Check(Math.Abs(Y208("d1") - Y208("fd") - 80) < 0.01,
+        $"208: page: a cross-axis margin-top: auto drops the item to the line's end (d1 at {Y208("d1") - Y208("fd")})");
+    Check(Math.Abs(X208("e1") - X208("fe")) < 0.01 && Math.Abs(X208("e2") - X208("fe") - 500) < 0.01,
+        $"208: page: an auto margin beats justify-content: flex-end (e1 at {X208("e1") - X208("fe")}, e2 at {X208("e2") - X208("fe")})");
+    Check(Math.Abs(Y208("f1") - Y208("ff") - 250) < 0.01,
+        $"208: page: in a column container margin-top: auto absorbs on the main axis (f1 at {Y208("f1") - Y208("ff")})");
+    Check(Math.Abs(X208("g1") - X208("fg") - 400) < 0.01 && Math.Abs(X208("g2") - X208("fg") - 500) < 0.01,
+        $"208: page: without auto margins justify-content still packs the line (g1 at {X208("g1") - X208("fg")})");
+}
+else Console.WriteLine("208: skipped (native engines unavailable)");
+
 
 
 
@@ -18137,6 +18179,58 @@ sealed class Flex207Fetcher : PageFetcher
         "<div id=\"ca\"><div id=\"a1\"></div><div id=\"a2\"></div><div id=\"a3\"></div><div id=\"a4\"></div><div id=\"a5\"></div><div id=\"a6\"></div></div>" +
         "<div id=\"cb\"><div id=\"b1\"></div><div id=\"b2\"></div><div id=\"b3\"></div><div id=\"b4\"></div></div>" +
         "<div id=\"cc\"><div id=\"c1\"></div><div id=\"c2\"></div><div id=\"c3\"></div><div id=\"c4\"></div></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 208 page: flex auto margins in
+/// every absorbing shape -- main-axis end/start push, both-sides
+/// centring, a cross-axis push, the column direction, auto against
+/// justify-content, and a no-auto control.</summary>
+sealed class Flex208Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; }" +
+        "#fa { display: flex; width: 600px; height: 20px; }" +
+        "#a1 { width: 100px; height: 20px; margin-right: auto; }" +
+        "#a2 { width: 100px; height: 20px; }" +
+        "#fb { display: flex; width: 600px; height: 20px; }" +
+        "#b1 { width: 100px; height: 20px; margin-left: auto; }" +
+        "#b2 { width: 100px; height: 20px; }" +
+        "#fc { display: flex; width: 600px; height: 20px; }" +
+        "#c1 { width: 100px; height: 20px; margin-left: auto; margin-right: auto; }" +
+        "#fd { display: flex; width: 600px; height: 100px; }" +
+        "#d1 { width: 100px; height: 20px; margin-top: auto; }" +
+        "#fe { display: flex; width: 600px; height: 20px; justify-content: flex-end; }" +
+        "#e1 { width: 100px; height: 20px; margin-right: auto; }" +
+        "#e2 { width: 100px; height: 20px; }" +
+        "#ff { display: flex; flex-direction: column; width: 100px; height: 300px; }" +
+        "#f1 { height: 50px; margin-top: auto; }" +
+        "#fg { display: flex; width: 600px; height: 20px; justify-content: flex-end; }" +
+        "#g1 { width: 100px; height: 20px; }" +
+        "#g2 { width: 100px; height: 20px; }" +
+        "</style></head><body>" +
+        "<div id=\"fa\"><div id=\"a1\"></div><div id=\"a2\"></div></div>" +
+        "<div id=\"fb\"><div id=\"b1\"></div><div id=\"b2\"></div></div>" +
+        "<div id=\"fc\"><div id=\"c1\"></div></div>" +
+        "<div id=\"fd\"><div id=\"d1\"></div></div>" +
+        "<div id=\"fe\"><div id=\"e1\"></div><div id=\"e2\"></div></div>" +
+        "<div id=\"ff\"><div id=\"f1\"></div></div>" +
+        "<div id=\"fg\"><div id=\"g1\"></div><div id=\"g2\"></div></div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
