@@ -14862,6 +14862,41 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - SVG-image style checks not run");
 
+// ---- 193. The sqlite menubar shape (simple-first geometry
+// stage, step 2, cluster K7). The census read sqlite's menubar
+// items ~24px narrower and ~12px shorter than Chrome's, the
+// drift accumulating along the bar to -154; the branch question
+// (padding not applied vs font metrics vs the menubar CSS not
+// applied) resolves to the mechanism section 178 fixed for the
+// sponsors on the same page: the links' padding is
+// 0.7ex 1.4ex, and before section 178 an ex length resolved to
+// nothing, so the padding was zero on both axes (2 x 1.4ex is
+// ~24px and 2 x 0.7ex ~12px at the page's 16px Verdana, whose
+// x-height the host now measures). These checks pin the shape
+// end to end -- floated li, block link, two-value ex padding,
+// items tiling with no cumulative drift -- so the unit cannot
+// regress silently in the shape that exposed it. Expectations
+// measured against Chrome 158 on this fixture through the
+// controlled instrument (items 71.23/71.45/146.58/103.34 wide,
+// 31.19 tall, the fourth item at x 289.27).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher193 = new Menu193Fetcher();
+    using var view193 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher193), fetcher193, networkGrant);
+    await view193.NavigateAsync(new Uri("https://menu193.test/"));
+    view193.Relayout(1280, 800);
+    double Rect193(string id, string dim) => double.Parse((string)view193.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect193("m1", "width") - 71.23) < 1.5,
+        $"193: the first menubar item carries its ex padding (width {Rect193("m1", "width")}, want ~71.23; the census's broken read was 47)");
+    Check(Math.Abs(Rect193("m1", "height") - 31.19) < 1.5,
+        $"193: the first menubar item's height carries its ex padding (height {Rect193("m1", "height")}, want ~31.19; broken was 19)");
+    Check(Math.Abs(Rect193("m2", "left") - Rect193("m1", "width")) < 0.6,
+        $"193: floated items tile (second item at x {Rect193("m2", "left")}, first item {Rect193("m1", "width")} wide)");
+    Check(Math.Abs(Rect193("m4", "left") - 289.27) < 2,
+        $"193: no cumulative drift along the bar (fourth item at x {Rect193("m4", "left")}, want ~289.27; the broken padding would put it near 216)");
+    Console.WriteLine("menubar ex padding checks passed");
+}
+else Console.WriteLine("193: skipped (no Lexbor/JSC)");
 
 
 
@@ -16750,6 +16785,28 @@ sealed class SvgStyleImgFetcher : PageFetcher
             _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
         });
     }
+}
+
+/// <summary>Section 193's fetcher: the sqlite.org menubar shape
+/// (floated li, block link, padding in ex) with the live page's
+/// texts, in isolation.</summary>
+sealed class Menu193Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>"
+        + "body{margin:0;font-family:Verdana,sans-serif}"
+        + ".menu ul{margin:0;list-style-type:none;padding:0;overflow:hidden;background-color:#044a64}"
+        + ".menu ul li{float:left}"
+        + ".menu ul li a{display:block;color:white;text-align:center;padding:0.7ex 1.4ex;text-decoration:none}"
+        + "</style></head><body>"
+        + "<div class=\"menu mainmenu\"><ul>"
+        + "<li><a id=\"m1\" href=\"#\">Home</a></li>"
+        + "<li><a id=\"m2\" href=\"#\">About</a></li>"
+        + "<li><a id=\"m3\" href=\"#\">Documentation</a></li>"
+        + "<li><a id=\"m4\" href=\"#\">Download</a></li>"
+        + "</ul></div></body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
 sealed class ManualClock : TimeProvider
