@@ -14655,6 +14655,41 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("189: skipped (no Lexbor/JSC)");
 
+// ---- 190. Row heights: a row's own height is its minimum
+// (simple-first geometry stage, step 2, cluster K4: Hacker
+// News's spacer rows). A row element's specified height
+// sizes the row even when the row has no cells at all
+// (HN's thirty 5px story spacers and its two 10px rows are
+// cell-less) or when its only cell is empty; taller cell
+// content still wins. Mode-independent: Chrome measures
+// the same boxes in quirks and standards documents, so
+// both pages assert the same numbers. Expectations
+// measured on these shapes through the comparison
+// instrument.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher190 = new K3PageFetcher();
+    using var view190 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher190), fetcher190, networkGrant);
+    double Rect190(string id, string dim) => double.Parse((string)view190.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    foreach (var host190 in new[] { "k4-190a.test", "k4-190b.test" })
+    {
+        await view190.NavigateAsync(new Uri($"https://{host190}/"));
+        view190.Relayout(1280, 800);
+        Check(Math.Abs(Rect190("r1", "height") - 5) < 0.6,
+            $"190: a cell-less row takes its specified height ({host190} r1 {Rect190("r1", "height")}, want 5)");
+        Check(Math.Abs(Rect190("r2", "height") - 7) < 0.6 && Math.Abs(Rect190("c2", "height") - 7) < 0.6,
+            $"190: an empty cell's row keeps the row's height ({host190} r2 {Rect190("r2", "height")}, c2 {Rect190("c2", "height")}, want 7/7)");
+        Check(Math.Abs(Rect190("r3", "height") - 9) < 0.6,
+            $"190: a cell's own height still sizes its row ({host190} r3 {Rect190("r3", "height")}, want 9)");
+        Check(Math.Abs(Rect190("r4", "top") - 39) < 0.6 && Math.Abs(Rect190("t", "height") - 57) < 0.6,
+            $"190: later rows sit below the spacers ({host190} r4 top {Rect190("r4", "top")}, table {Rect190("t", "height")}, want 39/57)");
+        Check(Math.Abs(Rect190("m1", "height") - 18) < 0.6,
+            $"190: the row height is a minimum -- taller content wins ({host190} m1 {Rect190("m1", "height")}, want 18)");
+    }
+    Console.WriteLine("row minimum height checks passed");
+}
+else Console.WriteLine("190: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -15172,6 +15207,9 @@ sealed class K3PageFetcher : PageFetcher
     private const string Html189A = "<html><head><style>body{margin:0}</style></head><body><center id=\"ce1\"><table id=\"ta\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></center><div style=\"text-align:center\"><table id=\"tb\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></div><center><table id=\"tcout\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"1000\"><tr><td id=\"tccell\"><table id=\"tc\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></td></tr></table></center><center><table id=\"td\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tdc\"><span id=\"tds\">Hello</span></td></tr><tr><td id=\"tdc2\"><center><div id=\"tdd\" style=\"width:40px;height:10px\"></div></center></td></tr></table></center><div style=\"text-align:center\"><table id=\"tg\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tgc\"><span id=\"tgs\">Hello</span></td></tr></table></div><table id=\"te\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tec\" style=\"text-align:center\"><span id=\"tes\">Hello</span></td></tr></table></body></html>";
     private const string Html189B = "<!DOCTYPE html><html><head><style>body{margin:0}</style></head><body><center id=\"ce1\"><table id=\"ta\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></center><div style=\"text-align:center\"><table id=\"tb\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></div><center><table id=\"tcout\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"1000\"><tr><td id=\"tccell\"><table id=\"tc\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"300\"><tr><td>Cell</td></tr></table></td></tr></table></center><center><table id=\"td\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tdc\"><span id=\"tds\">Hello</span></td></tr><tr><td id=\"tdc2\"><center><div id=\"tdd\" style=\"width:40px;height:10px\"></div></center></td></tr></table></center><div style=\"text-align:center\"><table id=\"tg\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tgc\"><span id=\"tgs\">Hello</span></td></tr></table></div><table id=\"te\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"600\"><tr><td id=\"tec\" style=\"text-align:center\"><span id=\"tes\">Hello</span></td></tr></table></body></html>";
 
+    private const string Html190A = "<html><head><style>body{margin:0}</style></head><body><table id=\"t\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"400\"><tr id=\"r0\"><td>Alpha</td></tr><tr id=\"r1\" style=\"height:5px\"></tr><tr id=\"r2\" style=\"height:7px\"><td id=\"c2\"></td></tr><tr id=\"r3\"><td id=\"c3\" style=\"height:9px\"></td></tr><tr id=\"r4\"><td>Beta</td></tr></table><table id=\"t2\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"400\"><tr id=\"m1\" style=\"height:5px\"><td>Tall</td></tr></table></body></html>";
+    private const string Html190B = "<!DOCTYPE html><html><head><style>body{margin:0}</style></head><body><table id=\"t\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"400\"><tr id=\"r0\"><td>Alpha</td></tr><tr id=\"r1\" style=\"height:5px\"></tr><tr id=\"r2\" style=\"height:7px\"><td id=\"c2\"></td></tr><tr id=\"r3\"><td id=\"c3\" style=\"height:9px\"></td></tr><tr id=\"r4\"><td>Beta</td></tr></table><table id=\"t2\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"400\"><tr id=\"m1\" style=\"height:5px\"><td>Tall</td></tr></table></body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
@@ -15185,6 +15223,8 @@ sealed class K3PageFetcher : PageFetcher
         ["k3-188.test"] = Html188,
         ["k4-189a.test"] = Html189A,
         ["k4-189b.test"] = Html189B,
+        ["k4-190a.test"] = Html190A,
+        ["k4-190b.test"] = Html190B,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
