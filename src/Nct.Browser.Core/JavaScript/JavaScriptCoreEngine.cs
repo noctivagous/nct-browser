@@ -629,8 +629,25 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            moduleSources.Clear();
-            foreach (var (key, source) in sources) moduleSources[key] = source;
+            // DS item (C) fix (section 194): bulk registration
+            // is ADDITIVE -- the first registration of a source
+            // wins and no bulk call ever removes one. The pass
+            // supplies its accumulated set before each element's
+            // evaluation, and each final URL is discovered once
+            // per pass, so the pass's own registrations are
+            // unaffected; what changes is that a source a dynamic
+            // walk registered additively is no longer destroyed
+            // by a later element's bulk call (the demotion section
+            // 164C measured as a cost, whose refetch section 194
+            // showed is a correctness exposure: a failed refetch
+            // makes an already-evaluated module's later insertions
+            // fail, and a changed-source refetch leaves the
+            // registry holding a source the native loader never
+            // evaluated). The realm is per-navigation (one engine
+            // per page context), so a source retained for the
+            // realm's life is retained for the page's life only.
+            foreach (var (key, source) in sources)
+                if (!moduleSources.ContainsKey(key)) moduleSources[key] = source;
             // DS3 coherence: a source the pass registers is
             // Available in the persistent registry too, so a
             // dynamic walk (or a state query) sees one realm
@@ -645,7 +662,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         TraceModule($"sources registered: {sources.Count} modules");
     }
 
-    /// <summary>Replaces the redirect alias map for this context:
+    /// <summary>Merges into the redirect alias map for this context:
     /// requested URL → final response URL, as discovery learned it
     /// from the transport. The shim's resolve step canonicalizes
     /// every specifier through it, so a module's identity, its
@@ -659,8 +676,13 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            moduleAliases.Clear();
-            foreach (var (requested, final) in aliases) moduleAliases[requested] = final;
+            // Additive, like SetModuleSources (the section-194
+            // fix): the first registration of an alias wins and
+            // no bulk call removes one, so a redirect a dynamic
+            // fetch learned cannot be unlearned by a later bulk
+            // registration that does not mention it.
+            foreach (var (requested, final) in aliases)
+                if (!moduleAliases.ContainsKey(requested)) moduleAliases[requested] = final;
         }
     }
 
@@ -671,15 +693,16 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
     // realm's lifetime. It never links or evaluates anything:
     // the native loader does that, from the registered sources,
     // with its own cycle and live-binding semantics. The
-    // navigation pass's replacement registration above stays
-    // the pass's own tool; the registry derives availability
-    // from the sources actually present, so the two paths read
-    // one coherent realm state.
+    // navigation pass's bulk registration above is additive
+    // too; the registry derives availability from the sources
+    // actually present, so the two paths read one coherent
+    // realm state.
     //
-    // THE SEAM (DS4 -- the full statement is the registry's own
-    // contract in ModuleRegistry.cs): bulk replacement demotes
-    // every entry whose source it removes to NotRequested
-    // (availability is derived, never stored past its source);
+    // THE SEAM (DS4, amended by the DS item (C) fix in section
+    // 194 -- the full statement is the registry's own contract
+    // in ModuleRegistry.cs): bulk registration merges and
+    // never removes, so a registered source -- the pass's or a
+    // dynamic walk's -- stays available for the realm's life;
     // additive registration never discards an existing source;
     // ModuleRegistryKey (canonical URL + type) is the one
     // identity, and the source tables key by the same canonical
@@ -705,9 +728,13 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
             // Availability is derived from the sources actually
             // registered: a source the pass or the on-demand
             // path registered reads Available with no DS3
-            // bookkeeping at all, and a stored Available whose
-            // source a replacement registration removed reads
-            // NotRequested again (a later walk refetches).
+            // bookkeeping at all. Registration never removes a
+            // source (the section-194 additive rule), so a
+            // stored Available always has its source; the
+            // derivation stays the authority regardless, and a
+            // stored Available with no source (unreachable
+            // while registration is additive) still reads
+            // NotRequested rather than a stale Available.
             if (present) return ModuleRegistryState.Available;
             var stored = moduleRegistry.TryGetValue(key with { Url = canonical }, out var s) ? s
                 : moduleRegistry.TryGetValue(key, out var rs) ? rs

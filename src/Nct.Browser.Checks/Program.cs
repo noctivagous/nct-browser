@@ -12920,14 +12920,17 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     }
 
     // ---------- 164C: mixed parser/dynamic module
-    // registration -- the bulk-replacement seam, measured.
+    // registration -- the bulk-registration seam, measured.
     // A parser classic inserts two dynamic modules (one via a
-    // redirect alias); two parser module elements follow. The
-    // pass's per-element bulk registration replaces the source
-    // table wholesale, so the dynamically registered sources
-    // are demoted; a later insertion of the same modules must
-    // refetch (the seam's measured cost) yet evaluate exactly
-    // once (the native loader's identity holds).
+    // redirect alias); two parser module elements follow. As
+    // landed in DS4, the pass's per-element bulk registration
+    // replaced the source table wholesale and demoted the
+    // dynamically registered sources, so a later insertion
+    // refetched them (the seam's then-measured cost) yet
+    // evaluated exactly once. Section 194 amended the rule:
+    // bulk registration is additive, so the sources survive
+    // and re-insertion fetches nothing -- the expectations
+    // below pin the amended behaviour.
     {
         var fetcher164c = new DS164Fetcher();
         using var view164c = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher164c), fetcher164c, networkGrant);
@@ -12959,16 +12962,16 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         Check(S164c("window.__dynEvt.d1 === 'load' && window.__dynEvt.d2 === 'load' ? 'yes' : 'no'") == "yes",
             "164C: both dynamic modules (direct and redirect-aliased) complete with load events");
         Check(S164c("window.__p1Done === true && window.__p2 === true ? 'yes' : 'no'") == "yes",
-            "164C: both parser module elements evaluated (the second element's bulk registration is the demoting act)");
+            "164C: both parser module elements evaluated (the second element's bulk registration lands after the dynamic registrations)");
         Check(S164c("window.__dEvals === 1 && window.__d2Evals === 1 ? 'yes' : 'no'") == "yes",
             "164C: each dynamic module evaluated exactly once in the mixed pass");
         view164c.Evaluate("window.__insmod('/ds164/dyn.js', 'd1b'); window.__insmod('/ds164/redir.js', 'd2b');");
         Check(await WaitC164("window.__dynEvt.d1b === 'load' && window.__dynEvt.d2b === 'load' ? 'yes' : 'no'"),
             "164C: re-inserted dynamic modules complete again after the pass");
-        Check(LegacyCount164("/ds164/dyn.js") == 2 && LegacyCount164("/ds164/redir.js") == 2,
-            "164C: the demoted modules are REFETCHED on re-insertion (the bulk replacement removed their additively registered sources -- the seam's measured cost)");
+        Check(LegacyCount164("/ds164/dyn.js") == 1 && LegacyCount164("/ds164/redir.js") == 1,
+            "164C: re-inserted modules are NOT refetched (bulk registration is additive since section 194; as landed in DS4 the bulk replacement demoted them and each was refetched once -- the seam's then-measured cost)");
         Check(S164c("window.__dEvals === 1 && window.__d2Evals === 1 ? 'yes' : 'no'") == "yes",
-            "164C: the refetched modules are NOT re-evaluated (one evaluation identity per module across entry points)");
+            "164C: the re-inserted modules are NOT re-evaluated (one evaluation identity per module across entry points)");
     }
 
     // ---------- 164D: author content headers through a
@@ -14897,6 +14900,231 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("menubar ex padding checks passed");
 }
 else Console.WriteLine("193: skipped (no Lexbor/JSC)");
+
+// ---- 194. DS item (C) diagnostic fixtures + the bounded
+// correctness fix (advisor ruling at the DS (C) review: DEFER
+// the epoch-scoped redesign; the registry bulk-replacement
+// seam is measured architectural debt with a potential
+// correctness exposure, and three diagnostic fixtures decide
+// whether it promotes). The fixtures, run against the
+// pre-fix tree, measured:
+// (a) REFETCH-AFTER-DEMOTION 404: a dynamic module evaluated
+//     once, demoted by the parser elements' bulk registrations,
+//     then re-inserted with the transport answering 404 -- the
+//     element fired ERROR and a third insertion errored again
+//     with no further fetch (the failed refetch parked the key
+//     Failed), while a runtime import() of the same URL still
+//     resolved with the evaluated module's exports: a
+//     successfully evaluated module had become unavailable to
+//     the element path because a redundant refetch failed.
+//     PAGE-VISIBLE -- the promotion trigger.
+// (b) REFETCH WITH DIFFERENT SOURCE: the refetched source was
+//     registered and its graph walked (a dependency the
+//     evaluated module never had was fetched), while the
+//     native loader kept the evaluated module (no second
+//     evaluation; import() still served v1): the managed
+//     registry and the native loader held different modules
+//     under one identity. With the replacement source's
+//     dependency answering 404, the re-inserted element fired
+//     ERROR on a phantom dependency of a module that was
+//     never evaluated. PAGE-VISIBLE in that form.
+// (c) BULK REGISTRATION OVERLAPPING AN OUTSTANDING FETCH:
+//     claims and waiters settled correctly in every
+//     interleaving (one fetch, one evaluation, no hang),
+//     whether the bulk set excluded or included the fetching
+//     module; the engine-level probes pin the waiter semantics
+//     (a waiter is released with the settling call's state --
+//     the coordinator's walks re-read the derived state, which
+//     is why the pairing is not page-visible).
+// THE FIX (the advisor's simpler candidate): the navigation
+// pass already supplies its ACCUMULATED sources before each
+// parser-module evaluation, so the engine's bulk registration
+// (SetModuleSources / SetModuleAliases) is now ADDITIVE --
+// first-registration-wins, never removing an entry -- instead
+// of wholesale replacement. The pass's own registrations are
+// unaffected (each final URL is discovered once per pass);
+// dynamically registered sources and aliases now survive
+// later bulk calls, so the demotion and its refetch -- and
+// both exposures above -- no longer occur. The realm is
+// per-navigation (one engine per page context), so the
+// retention is page-scoped. The epoch-scoped redesign stays
+// deferred; DS4 seam rule 1 is amended in ModuleRegistry.cs.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScriptCoreEngine.ModulesAvailable)
+{
+    string S194(BrowserPageView v, string expr) => v.Evaluate(expr)?.ToString() ?? "";
+    async Task<bool> Wait194(BrowserPageView v, string expr, int timeoutMs = 25000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            v.PumpScriptTasks();
+            if (S194(v, expr) == "yes") return true;
+            await Task.Delay(15);
+        }
+        return S194(v, expr) == "yes";
+    }
+    int Count194(DS194Fetcher f, string path)
+    {
+        lock (f.LegacyRequests)
+        {
+            var n = 0;
+            foreach (var p in f.LegacyRequests) if (p == path) n++;
+            return n;
+        }
+    }
+
+    // (a) 194A: refetch-after-demotion returns 404. dyn-a.js
+    // is evaluated once inside the pass; its second fetch (the
+    // one the demotion used to force) answers 404. keep-a.js
+    // is the control: its second fetch still succeeds.
+    {
+        var f = new DS194Fetcher();
+        using var view194 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), f), f, networkGrant);
+        await view194.NavigateAsync(new Uri("https://example.com/ds194/a"));
+        await view194.RunScriptsAsync();
+        Check(await Wait194(view194, "window.__counts && window.__counts.winload === 1 && window.__evt.a1 === 'load' && window.__evt.k1 === 'load' ? 'yes' : 'no'"),
+            "194A: the mixed page settles (window load; both dynamic modules load inside the pass)");
+        Check(S194(view194, "String(window.__aEvals)") == "1" && S194(view194, "String(window.__keepEvals)") == "1"
+            && Count194(f, "/ds194/dyn-a.js") == 1 && Count194(f, "/ds194/keep-a.js") == 1,
+            "194A: phase 1 evaluates each dynamic module exactly once, each fetched once");
+        view194.Evaluate("window.__insmod('/ds194/dyn-a.js', 'a2'); window.__insmod('/ds194/keep-a.js', 'k2'); import('https://example.com/ds194/dyn-a.js').then(function(ns){ window.__aImport = ns.token; }, function(){ window.__aImport = 'rejected'; });");
+        Check(await Wait194(view194, "window.__evt.a2 && window.__evt.k2 && window.__aImport ? 'yes' : 'no'")
+            && S194(view194, "window.__evt.a2") == "load" && S194(view194, "window.__evt.k2") == "load",
+            "194A: re-insertion completes with load events even though a refetch would now answer 404 (an already-evaluated module does not become unavailable)");
+        Check(Count194(f, "/ds194/dyn-a.js") == 1 && Count194(f, "/ds194/keep-a.js") == 1,
+            "194A: the re-inserted modules are NOT refetched (bulk registration is additive: a dynamically registered source survives the pass's bulk registrations)");
+        Check(S194(view194, "String(window.__aEvals)") == "1" && S194(view194, "String(window.__keepEvals)") == "1",
+            "194A: the re-inserted modules are NOT re-evaluated (one evaluation identity per module)");
+        Check(S194(view194, "window.__aImport") == "a-v1",
+            "194A: a runtime import() of the same module resolves with the evaluated module's exports (managed and native availability agree)");
+        view194.Evaluate("window.__insmod('/ds194/dyn-a.js', 'a3');");
+        Check(await Wait194(view194, "window.__evt.a3 ? 'yes' : 'no'") && S194(view194, "window.__evt.a3") == "load"
+            && Count194(f, "/ds194/dyn-a.js") == 1,
+            "194A: a third insertion also loads, still without a fetch (no failed-refetch poisoning of the key)");
+    }
+
+    // (b) 194B: refetch-after-demotion returns DIFFERENT
+    // source. The second fetch of dyn-b.js serves a v2 body
+    // (a new token, its own counter, an import of dep2.js
+    // that v1 never had). Both dep2 variants (served / 404)
+    // must be inert: the replacement source is never fetched.
+    foreach (var dep2Fails in new[] { false, true })
+    {
+        var btag = dep2Fails ? "194B (dep2 404)" : "194B (dep2 served)";
+        var f = new DS194Fetcher { Dep2Fails = dep2Fails };
+        using var view194 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), f), f, networkGrant);
+        await view194.NavigateAsync(new Uri("https://example.com/ds194/b"));
+        await view194.RunScriptsAsync();
+        Check(await Wait194(view194, "window.__counts && window.__counts.winload === 1 && window.__evt.b1 === 'load' ? 'yes' : 'no'")
+            && S194(view194, "String(window.__bEvals)") == "1" && Count194(f, "/ds194/dyn-b.js") == 1,
+            $"{btag}: the dynamic module evaluates exactly once inside the pass, fetched once");
+        view194.Evaluate("window.__insmod('/ds194/dyn-b.js', 'b2'); import('https://example.com/ds194/dyn-b.js').then(function(ns){ window.__bImport = ns.token; }, function(){ window.__bImport = 'rejected'; });");
+        Check(await Wait194(view194, "window.__evt.b2 && window.__bImport ? 'yes' : 'no'") && S194(view194, "window.__evt.b2") == "load",
+            $"{btag}: re-insertion loads (the replacement source is never consulted)");
+        Check(Count194(f, "/ds194/dyn-b.js") == 1 && Count194(f, "/ds194/dep2.js") == 0,
+            $"{btag}: no refetch -- the replacement source and its phantom dependency are never fetched, so the managed graph cannot diverge from the evaluated graph");
+        Check(S194(view194, "String(window.__bEvals)") == "1" && S194(view194, "String(window.__b2Evals)") == "0" && S194(view194, "String(window.__dep2Evals)") == "0",
+            $"{btag}: the replacement source is never evaluated; the evaluated graph is unchanged");
+        Check(S194(view194, "window.__bImport") == "b-v1",
+            $"{btag}: a runtime import() resolves with the originally evaluated module's exports (one module identity, managed and native)");
+    }
+
+    // (c1) 194C: a bulk registration lands while a dynamic
+    // fetch is outstanding, the bulk set EXCLUDING the
+    // fetching module; a second element for the same module
+    // parks on the claim.
+    {
+        var f = new DS194Fetcher();
+        using var view194 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), f), f, networkGrant);
+        await view194.NavigateAsync(new Uri("https://example.com/ds194/c1"));
+        await view194.RunScriptsAsync();
+        Check(await Wait194(view194, "window.__counts && window.__counts.winload === 1 && window.__evt.s1 === 'load' && window.__evt.s2 === 'load' ? 'yes' : 'no'", 30000),
+            "194C: both elements for one in-flight module complete with load and window load fires (the parked waiter settles; no hang)");
+        Check(Count194(f, "/ds194/slow-c.js") == 1 && S194(view194, "String(window.__slowEvals)") == "1",
+            "194C: the parked walk shares the claim across the mid-flight bulk registration -- one fetch, one evaluation");
+    }
+
+    // (c2) 194D: a bulk registration lands while a dynamic
+    // fetch is outstanding, the bulk set INCLUDING the
+    // fetching module (a parser element imports the same URL;
+    // the pass fetches its own copy, fast, while the dynamic
+    // fetch is slow).
+    {
+        var f = new DS194Fetcher();
+        using var view194 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), f), f, networkGrant);
+        await view194.NavigateAsync(new Uri("https://example.com/ds194/c2"));
+        await view194.RunScriptsAsync();
+        Check(await Wait194(view194, "window.__counts && window.__counts.winload === 1 && window.__evt.sh1 === 'load' ? 'yes' : 'no'", 30000)
+            && S194(view194, "String(window.__pc2 === true)") == "true",
+            "194D: the dynamic element completes after its outstanding fetch settles across an including bulk registration; the parser element evaluated; window load fires");
+        Check(Count194(f, "/ds194/shared-c.js") == 2 && S194(view194, "String(window.__sharedEvals)") == "1",
+            "194D: the pass fetched its own copy (discovery does not join the registry claim) yet the module evaluated exactly once");
+    }
+
+    // (c3) 194E: engine-level claim/waiter probes -- the
+    // interleavings a page produces only indirectly, pinned
+    // at the registry API the coordinator consumes.
+    {
+        var engP = new JavaScriptCoreEngine();
+        var docP = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:ds194 probes"), null).Document;
+        engP.BindDocument(docP);
+        async Task<bool> PumpP(Func<bool> done)
+        {
+            for (var i = 0; i < 200 && !done(); i++) { engP.RunTasks(); await Task.Delay(5); }
+            return done();
+        }
+        // P1: an additively registered module, then a bulk
+        // registration that does not name it.
+        var kP1 = new ModuleRegistryKey("https://probe.test/one.js");
+        engP.RegisterModuleSource(kP1, "export const v = 1;");
+        Check(engP.GetModuleState(kP1) == ModuleRegistryState.Available,
+            "194E-P1: an additively registered module reads Available");
+        engP.SetModuleSources(new Dictionary<string, string> { ["https://probe.test/other.js"] = "export const o = 1;" });
+        Check(engP.GetModuleState(kP1) == ModuleRegistryState.Available
+            && engP.TryGetModuleSource(kP1, out var p1Src, out _) && p1Src == "export const v = 1;",
+            "194E-P1: a bulk registration that does not name it no longer demotes it (the additive rule; pre-fix this read NotRequested with no source)");
+        // P2: a claimed fetch, a bulk registration INCLUDING
+        // the key, then the outstanding fetch fails.
+        var kP2 = new ModuleRegistryKey("https://probe.test/two.js");
+        Check(engP.TryBeginModuleFetch(kP2),
+            "194E-P2: a fetch claim is granted for a not-requested module");
+        ModuleRegistryState? p2Waiter = null;
+        engP.WhenModuleSettled(kP2, s => p2Waiter = s);
+        engP.SetModuleSources(new Dictionary<string, string> { ["https://probe.test/two.js"] = "export const v = 'bulk';" });
+        engP.FailModuleFetch(kP2, "probe failure");
+        Check(await PumpP(() => p2Waiter is not null) && p2Waiter == ModuleRegistryState.Failed,
+            "194E-P2: a parked waiter is released with the SETTLING call's state (Failed) when the outstanding fetch fails -- the pinned waiter semantics");
+        Check(engP.GetModuleState(kP2) == ModuleRegistryState.Available
+            && engP.TryGetModuleSource(kP2, out var p2Src, out _) && p2Src == "export const v = 'bulk';",
+            "194E-P2: yet the state read derives Available from the bulk-registered source (the pairing the coordinator's re-read relies on; the released state alone is not the module's state)");
+        // P3: a claimed fetch, a bulk registration EXCLUDING
+        // the key, then the fetch completes.
+        var kP3 = new ModuleRegistryKey("https://probe.test/three.js");
+        var p3Claim = engP.TryBeginModuleFetch(kP3);
+        ModuleRegistryState? p3Waiter = null;
+        engP.WhenModuleSettled(kP3, s => p3Waiter = s);
+        engP.SetModuleSources(new Dictionary<string, string> { ["https://probe.test/other3.js"] = "export const o = 1;" });
+        engP.CompleteModuleFetch(kP3, "export const v = 'fetched';", "https://probe.test/three.js");
+        Check(p3Claim && await PumpP(() => p3Waiter is not null) && p3Waiter == ModuleRegistryState.Available
+            && engP.GetModuleState(kP3) == ModuleRegistryState.Available
+            && engP.TryGetModuleSource(kP3, out var p3Src, out _) && p3Src == "export const v = 'fetched';",
+            "194E-P3: a claim outstanding across an excluding bulk registration settles Available with its fetched source");
+        // P4: a claimed fetch, a bulk registration INCLUDING
+        // the key, then the fetch completes with a different
+        // source.
+        var kP4 = new ModuleRegistryKey("https://probe.test/four.js");
+        var p4Claim = engP.TryBeginModuleFetch(kP4);
+        engP.SetModuleSources(new Dictionary<string, string> { ["https://probe.test/four.js"] = "export const v = 'bulk';" });
+        engP.CompleteModuleFetch(kP4, "export const v = 'fetched';", "https://probe.test/four.js");
+        Check(p4Claim && engP.GetModuleState(kP4) == ModuleRegistryState.Available
+            && engP.TryGetModuleSource(kP4, out var p4Src, out _) && p4Src == "export const v = 'bulk';",
+            "194E-P4: when a bulk registration and a completing fetch name the same module, the first registration wins (module identity is stable)");
+        engP.Dispose();
+    }
+    Console.WriteLine("DS item (C) diagnostic + additive bulk registration checks passed");
+}
+else Console.WriteLine("194: skipped (no Lexbor/JSC/modules)");
+
 
 
 
@@ -18136,6 +18364,156 @@ sealed class DS164Fetcher : PageFetcher
             if (scriptRequest.Uri.AbsolutePath == path)
                 return Task.FromResult(Res(SriBody(key)));
         return Task.FromResult(new FetchedPage(scriptRequest.Uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")));
+    }
+}
+
+
+/// <summary>Serves the section-194 fixtures (DS item (C)
+/// diagnostics): mixed parser/dynamic pages whose module
+/// transport changes its answer on the SECOND fetch of a URL --
+/// the fetch the bulk-replacement demotion used to make
+/// necessary before the section-194 fix made bulk registration
+/// additive (a regression that reintroduced the refetch would
+/// be measured by these fixtures, not masked).
+/// dyn-a.js answers 404 from its second fetch on; dyn-b.js
+/// answers with a different source (a new token, its own
+/// counter, an import of dep2.js that v1 never had);
+/// shared-c.js delays its first (dynamic) fetch 1500ms and its
+/// second (the pass's own discovery fetch) 100ms, so a bulk
+/// registration lands while the dynamic fetch is outstanding.
+/// Every module fetch funnels through the legacy script entry
+/// and is counted per path in LegacyRequests.</summary>
+sealed class DS194Fetcher : PageFetcher
+{
+    public readonly List<string> LegacyRequests = new();
+    public bool Dep2Fails;
+
+    private int Nth(string path)
+    {
+        lock (LegacyRequests)
+        {
+            var n = 0;
+            foreach (var p in LegacyRequests) if (p == path) n++;
+            return n;
+        }
+    }
+
+    private const string PageA = """
+        <!DOCTYPE html><html><body><script>
+        window.__counts = { winload: 0 };
+        window.addEventListener('load', function(){ window.__counts.winload++; });
+        window.__aEvals = 0; window.__keepEvals = 0; window.__evt = {};
+        function insmod(src, key){ var s = document.createElement('script'); s.type = 'module'; s.src = src; s.addEventListener('load', function(){ window.__evt[key] = 'load'; }); s.addEventListener('error', function(){ window.__evt[key] = 'error'; }); document.body.appendChild(s); }
+        window.__insmod = insmod;
+        insmod('/ds194/dyn-a.js', 'a1');
+        insmod('/ds194/keep-a.js', 'k1');
+        </script>
+        <script type="module" src="/ds194/p1.js"></script>
+        <script type="module" src="/ds194/p2.js"></script>
+        </body></html>
+        """;
+
+    private const string PageB = """
+        <!DOCTYPE html><html><body><script>
+        window.__counts = { winload: 0 };
+        window.addEventListener('load', function(){ window.__counts.winload++; });
+        window.__bEvals = 0; window.__b2Evals = 0; window.__dep2Evals = 0; window.__evt = {};
+        function insmod(src, key){ var s = document.createElement('script'); s.type = 'module'; s.src = src; s.addEventListener('load', function(){ window.__evt[key] = 'load'; }); s.addEventListener('error', function(){ window.__evt[key] = 'error'; }); document.body.appendChild(s); }
+        window.__insmod = insmod;
+        insmod('/ds194/dyn-b.js', 'b1');
+        </script>
+        <script type="module" src="/ds194/p1.js"></script>
+        <script type="module" src="/ds194/p2.js"></script>
+        </body></html>
+        """;
+
+    private const string PageC1 = """
+        <!DOCTYPE html><html><body><script>
+        window.__counts = { winload: 0 };
+        window.addEventListener('load', function(){ window.__counts.winload++; });
+        window.__slowEvals = 0; window.__evt = {};
+        function insmod(src, key){ var s = document.createElement('script'); s.type = 'module'; s.src = src; s.addEventListener('load', function(){ window.__evt[key] = 'load'; }); s.addEventListener('error', function(){ window.__evt[key] = 'error'; }); document.body.appendChild(s); }
+        window.__insmod = insmod;
+        insmod('/ds194/slow-c.js', 's1');
+        insmod('/ds194/slow-c.js', 's2');
+        </script>
+        <script type="module" src="/ds194/p-c1.js"></script>
+        </body></html>
+        """;
+
+    private const string PageC2 = """
+        <!DOCTYPE html><html><body><script>
+        window.__counts = { winload: 0 };
+        window.addEventListener('load', function(){ window.__counts.winload++; });
+        window.__sharedEvals = 0; window.__evt = {};
+        function insmod(src, key){ var s = document.createElement('script'); s.type = 'module'; s.src = src; s.addEventListener('load', function(){ window.__evt[key] = 'load'; }); s.addEventListener('error', function(){ window.__evt[key] = 'error'; }); document.body.appendChild(s); }
+        window.__insmod = insmod;
+        insmod('/ds194/shared-c.js', 'sh1');
+        </script>
+        <script type="module" src="/ds194/p-c2.js"></script>
+        </body></html>
+        """;
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var html = uri.AbsolutePath switch
+        {
+            "/ds194/a" => PageA,
+            "/ds194/b" => PageB,
+            "/ds194/c1" => PageC1,
+            "/ds194/c2" => PageC2,
+            _ => null,
+        };
+        return Task.FromResult(html is null
+            ? new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""))
+            : new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html)));
+    }
+
+    public override async Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (LegacyRequests) LegacyRequests.Add(uri.AbsolutePath);
+        FetchedPage Page(string body) => new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(body));
+        FetchedPage NotFound() => new(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""));
+        switch (uri.AbsolutePath)
+        {
+            case "/ds194/dyn-a.js":
+                await Task.Delay(300, cancellationToken);
+                return Nth("/ds194/dyn-a.js") >= 2
+                    ? NotFound()
+                    : Page("window.__aEvals = (window.__aEvals || 0) + 1; export const token = 'a-v1';");
+            case "/ds194/keep-a.js":
+                await Task.Delay(300, cancellationToken);
+                return Page("window.__keepEvals = (window.__keepEvals || 0) + 1; export const token = 'keep';");
+            case "/ds194/dyn-b.js":
+                await Task.Delay(300, cancellationToken);
+                return Nth("/ds194/dyn-b.js") >= 2
+                    ? Page("import './dep2.js'; window.__b2Evals = (window.__b2Evals || 0) + 1; export const token = 'b-v2';")
+                    : Page("window.__bEvals = (window.__bEvals || 0) + 1; export const token = 'b-v1';");
+            case "/ds194/dep2.js":
+                await Task.Delay(50, cancellationToken);
+                return Dep2Fails
+                    ? NotFound()
+                    : Page("window.__dep2Evals = (window.__dep2Evals || 0) + 1; export const dep = 1;");
+            case "/ds194/slow-c.js":
+                await Task.Delay(1500, cancellationToken);
+                return Page("window.__slowEvals = (window.__slowEvals || 0) + 1; export const slowc = 1;");
+            case "/ds194/shared-c.js":
+                await Task.Delay(Nth("/ds194/shared-c.js") >= 2 ? 100 : 1500, cancellationToken);
+                return Page("window.__sharedEvals = (window.__sharedEvals || 0) + 1; export const shared = 1;");
+            case "/ds194/p-c2.js":
+                return Page("import './shared-c.js'; window.__pc2 = true; export const pc2 = 1;");
+            case "/ds194/p-c1.js":
+                return Page("window.__pc1 = true; export const pc1 = 1;");
+            case "/ds194/p1.js":
+                return Page("import './depslow.js'; window.__p1 = true; await new Promise(function(r){ setTimeout(r, 50); }); window.__p1Done = true; export const p1 = 1;");
+            case "/ds194/depslow.js":
+                await Task.Delay(900, cancellationToken);
+                return Page("export const slow = 1;");
+            case "/ds194/p2.js":
+                return Page("window.__p2 = true; export const p2 = 1;");
+            default: return NotFound();
+        }
     }
 }
 

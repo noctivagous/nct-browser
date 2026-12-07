@@ -25,8 +25,8 @@ public readonly record struct ModuleRegistryKey(string Url, string Type = "");
 /// (DomBindings) consumes for module scripts (DS3): the
 /// persistent realm-owned module registry and the native module
 /// entry kick. Implemented by JavaScriptCoreEngine, which owns
-/// the registry for its realm; the navigation pass keeps its own
-/// replacement-semantics registration (SetModuleSources /
+/// the registry for its realm; the navigation pass registers
+/// through the same tables with its bulk calls (SetModuleSources /
 /// SetModuleAliases), and the two stay coherent because the
 /// registry derives availability from the sources actually
 /// registered, whichever path put them there.
@@ -39,21 +39,35 @@ public readonly record struct ModuleRegistryKey(string Url, string Type = "");
 /// THE REGISTRY SEAM (DS4, recorded explicitly because the next
 /// programme stage builds on it -- these rules must not drift
 /// implicitly):
-/// 1. BULK REPLACEMENT DEMOTES. SetModuleSources /
-///    SetModuleAliases REPLACE the source and alias tables
-///    wholesale (they are the navigation pass's tool, invoked
-///    with the pass's full set). Any registry entry whose source
-///    a replacement removes DEMOTES to NotRequested: availability
-///    is derived from the sources actually present
-///    (GetModuleState checks the tables first), so a stored
-///    Available can never outlive its source. A later walk
-///    refetches a demoted module; it never reads a stale
-///    Available.
-/// 2. ADDITIVE REGISTRATION NEVER DISCARDS. The incremental
-///    path -- RegisterModuleSource and CompleteModuleFetch --
-///    is first-registration-wins and never removes or
-///    overwrites a registered source, so no incremental
-///    registration can lose module state another path is using.
+/// 1. BULK REGISTRATION IS ADDITIVE (amended by the DS item
+///    (C) fix, section 194; the DS4 form of this rule -- bulk
+///    replacement demoting dynamically registered modules to
+///    NotRequested, refetched on re-request -- is superseded).
+///    SetModuleSources / SetModuleAliases MERGE the pass's
+///    accumulated set into the source and alias tables,
+///    first-registration-wins, and never remove an entry: a
+///    source or alias registered by ANY path stays registered
+///    for the realm's life. Availability is still derived from
+///    the sources actually present (GetModuleState checks the
+///    tables first), so the registry can never read a stale
+///    Available for a source that is not there. The realm is
+///    per-navigation, so the stability this buys is exactly
+///    page-scoped. What the amendment removes: the demotion's
+///    refetch, which section 194's fixtures showed is a
+///    correctness exposure, not only a cost -- a refetch that
+///    fails makes a successfully evaluated module's later
+///    insertions fail, and a refetch returning different
+///    source leaves the registry holding text the native
+///    loader never evaluated (its walks scan the wrong graph).
+///    Module identity stays realm-owned; a parser pass's
+///    registration set is an accumulation, never an epoch
+///    that can invalidate established module identity.
+/// 2. ADDITIVE REGISTRATION NEVER DISCARDS. Every path --
+///    the incremental RegisterModuleSource / CompleteModuleFetch
+///    and the bulk calls of rule 1 alike -- is
+///    first-registration-wins and never removes or overwrites
+///    a registered source, so no registration can lose module
+///    state another path is using.
 /// 3. IDENTITY IS DEFINED ONCE. A module's registry identity is
 ///    ModuleRegistryKey (canonical URL + type), defined here;
 ///    its source-table identity is the same canonical URL

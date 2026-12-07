@@ -15668,10 +15668,12 @@ internal sealed class DomBindings : IDisposable
                     if (!host.TryGetModuleSource(registryKey, out var source, out var canonical))
                     {
                         // Available on the state read, sourceless
-                        // on this one (a replacement registration
-                        // removed it in between): fail the walk
-                        // rather than kick a graph the loader
-                        // cannot serve.
+                        // on this one: availability is derived
+                        // from source presence and registration
+                        // never removes a source, so the pairing
+                        // should not occur -- fail the walk rather
+                        // than kick a graph the loader cannot
+                        // serve, defensively.
                         walk.Failure ??= $"the module {key} is registered as available but has no source";
                         continue;
                     }
