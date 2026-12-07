@@ -1628,3 +1628,66 @@ Evidence reference.
   resolution against the final position), separate from
   isolation. It affects any no-inset abspos descendant of a
   flex/grid item, probe or no probe.
+
+  ITEM 3 -- NESTED @import CONDITIONS (Checks section 197,
+  LANDED). The gate's Q2: an import nested inside a
+  media/supports-conditioned import lost the enclosing
+  condition at the second level. Root cause, traced: the
+  browser's expansion recursion parses each imported sheet
+  under the import rule AS RECORDED IN THE IMPORTING SHEET'S
+  PROBE PARSE -- and the inner import rule, as written in the
+  mid sheet's text, carries no conditions; the outer import's
+  conditions lived only in the mid sheet's own initial parse
+  context and were never composed into the rules the mid
+  sheet recorded. The engine's splice appends an imported
+  sheet's rules verbatim, so composition belongs at record
+  time: the import rule a sheet records must already carry
+  every condition enclosing it. Fix (engine 86d7bbf):
+  CssImportRule.ComposeInside(media, layer, supports) --
+  media and supports AND-composed (null-aware), layers
+  dotted-composed (outer.inner); ParseRuleList hands its
+  current context to ProcessImport, which composes BEFORE
+  recording the import and before the resolver sees it, so
+  the probe parse, the expansion parse and the splice all
+  carry the same fully-composed rule -- one shared
+  provenance + conditional-context representation, no
+  reconstruction from flattened text. Because an imported
+  sheet's initial context IS its (composed) import rule,
+  composition is uniform at every level. The same context
+  now reaches the two text-derived consumers. @font-face:
+  faces previously carried NO conditions at all (a face
+  inside @media was collected unconditionally);
+  ParseFontFace stamps the parse context on the rule
+  (CssFontFaceRule.Media / Supports), and the browser's
+  font collection evaluates it: a blocked face is never
+  fetched, the filter runs before the fetch dedup (an
+  unconditioned twin rule still fetches), and a blocked
+  rule whose FontFaceSet entry no fetchable twin shares is
+  settled back to unloaded (FontFaceSet.MarkUnloaded) --
+  seeding marks entries loading in anticipation of the
+  fetch pass, and an unsettled entry would hold
+  document.fonts.ready open forever. @keyframes: the
+  expansion now records per-sheet segments (imported text
+  paired with the composed import rule that produced it,
+  PageContext.AuthorSheetKeyframeSegments parallel to the
+  sheet lists; dynamic sheets thread their segments through
+  the completion queue too), and SetKeyframes is built per
+  segment through a context-aware KeyframesParser.Parse:
+  a segment whose import context fails contributes nothing,
+  and @media / @supports wrappers inside a segment gate
+  their blocks the same way (the historical single-string
+  parse keeps its documented unconditional behaviour for
+  its other callers). Evidence: the gate fixtures through
+  the worktree App over loopback HTTP read exactly Chrome
+  (#t 1264x18 unapplied through the false media chain, #t3
+  1264 through the false supports chain, #t2 222x22 through
+  the true control chain); the K5 @import matrix stays
+  12/12. Recorded approximations, not silent: condition
+  evaluation for faces and keyframes happens at collection
+  time against the view's current viewport (1024x768
+  fallback before the first layout, mirroring the image
+  pass) -- a later resize does not re-evaluate already
+  collected faces or keyframes; an explicit
+  document.fonts.load() of a condition-blocked face goes
+  through the entry-driven JS load path, which does not
+  re-check the rule's conditions.
