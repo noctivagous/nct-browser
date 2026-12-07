@@ -1727,3 +1727,34 @@ Evidence reference.
   is the real network, and the checked stylesheet path takes
   it (the first linked-shape attempt failed on a DNS lookup
   for the fake host, not on the layer logic).
+
+  ITEM 5 -- FINAL-RESPONSE-URI BASE + FONT DEDUP KEY
+  (Checks section 199, LANDED). Probe first (custom
+  redirect server on the rig, C:\\dev\\cb-fix\\r5): a sheet at
+  /redir/main.css answering 302 to /real/main.css, whose
+  relative @import names different files in the two
+  directories -- Chrome resolved against the FINAL URI
+  (222 wide), NCT against the REQUEST URI (111): the
+  transport already carried the final URI
+  (FetchedPage.FinalUri, from the response's request
+  message), but every fetched-sheet parse used the request
+  URI as the sheet URI. Fix (browser da187b8): the five
+  fetched-sheet parse sites (collection legacy + scheduled,
+  import expansion, dynamic links, child frames) pass
+  fetched.FinalUri into the expansion, so the sheet's
+  BaseUri -- and everything resolved from it (imports,
+  url()s, font sources) -- is the final URI. The cycle-cut
+  chain still keys on request URIs (it tracks the expansion
+  in flight, not bases). Font dedup: the section 173 key
+  (PageContext.FontFacesFetched, built inline) and the
+  FontFaceSet entry identity both gain the rule's stamped
+  BaseUri -- the key is now built by PageFontFace.RuleKey
+  with the base appended, GetOrAddRule matches on it, and
+  PageFontFace carries it; the section 197 blocked-face
+  shared-entry test compares it too. Same family + same
+  relative source under two bases is now two entries, two
+  fetches (Checks: both /a/dup.woff2 and /b/dup.woff2
+  fetched once, two Dup199 faces loaded; the redirected
+  sheet's face loads from the final base and the
+  request-base source is never fetched). Post-fix the
+  redirect fixture reads 222 in NCT, matching Chrome.
