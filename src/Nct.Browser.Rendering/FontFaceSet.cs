@@ -63,10 +63,17 @@ public sealed class PageFontFace : IFontFaceHandle
 
     string IFontFaceHandle.Status => StatusName;
 
+    /// <summary>The stylesheet base the rule was declared under
+    /// (section 199): part of the entry's identity -- the same
+    /// family and relative source under two different bases are
+    /// two faces. Null for script-constructed faces.</summary>
+    public Uri? BaseUri { get; internal set; }
+
     /// <summary>The rule identity the background fetch deduplicates
-    /// on (the same key as PageContext.FontFacesFetched).</summary>
-    public static string RuleKey(string family, IEnumerable<string> sources, int weightMin, int weightMax, string style) =>
-        family + "|" + string.Join(",", sources) + "|" + weightMin + "-" + weightMax + "|" + style;
+    /// on (the same key as PageContext.FontFacesFetched). The
+    /// stylesheet base is part of the key (section 199).</summary>
+    public static string RuleKey(string family, IEnumerable<string> sources, int weightMin, int weightMax, string style, Uri? baseUri = null) =>
+        family + "|" + string.Join(",", sources) + "|" + weightMin + "-" + weightMax + "|" + style + "|" + (baseUri?.AbsoluteUri ?? "");
 }
 
 /// <summary>The context's font faces in insertion order: one entry
@@ -143,6 +150,7 @@ public sealed class FontFaceSet
             foreach (var face in faces)
             {
                 if (face.Source == first
+                    && face.BaseUri == rule.BaseUri
                     && string.Equals(face.Family, rule.Family, StringComparison.OrdinalIgnoreCase)
                     && face.WeightMin == rule.WeightMin && face.WeightMax == rule.WeightMax
                     && string.Equals(face.Style, rule.Style, StringComparison.OrdinalIgnoreCase))
@@ -154,6 +162,7 @@ public sealed class FontFaceSet
             var seeded = new PageFontFace(rule.Family, first, rule.WeightMin, rule.WeightMax, rule.Style)
             {
                 Status = PageFontStatus.Loading,
+                BaseUri = rule.BaseUri,
             };
             faces.Add(seeded);
             return seeded;

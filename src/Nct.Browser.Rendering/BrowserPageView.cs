@@ -1143,7 +1143,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var target = new Uri(childUri, href);
                     var fetched = await FetchCheckedForContextAsync(context, target, context.Token);
-                    sheets.Add(await ParseSheetExpandingImportsAsync(context, Decode(fetched), target, childUri, null,
+                    sheets.Add(await ParseSheetExpandingImportsAsync(context, Decode(fetched), fetched.FinalUri, childUri, null,
                         new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, new List<(string Text, CssImportRule? Context)>(), "frame/" + node.Id, context.Token));
                 }
                 catch (Exception ex)
@@ -2526,7 +2526,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 return null;
             }
             var text = Decode(fetched);
-            var sheet = await ParseSheetExpandingImportsAsync(context, text, target, null, import, chain, importedSegments, childKey, cancellationToken);
+            var sheet = await ParseSheetExpandingImportsAsync(context, text, fetched.FinalUri, null, import, chain, importedSegments, childKey, cancellationToken);
             importedSegments.Add((text, import));
             return sheet;
         }
@@ -2590,7 +2590,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var fetchMs = watch.ElapsedMilliseconds;
                     var cssText = Decode(fetched);
                     var importedSegments = new List<(string Text, CssImportRule? Context)>();
-                    var sheet = await ParseSheetExpandingImportsAsync(context, cssText, target, baseUri, null,
+                    // Section 199: the sheet's base is its FINAL
+                    // response URI (after redirects), not the
+                    // request URI -- imports and url()s resolve
+                    // against where the sheet actually came from
+                    // (Chrome: a 302'd sheet's relative import
+                    // reads 222 from the target directory where
+                    // the request directory's file reads 111).
+                    var sheet = await ParseSheetExpandingImportsAsync(context, cssText, fetched.FinalUri, baseUri, null,
                         new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedSegments, sheetKey, cancellationToken);
                     BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                     context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
@@ -2622,7 +2629,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var fetchMs = watch.ElapsedMilliseconds;
                 var cssText = Decode(fetched);
                 var importedSegments = new List<(string Text, CssImportRule? Context)>();
-                var sheet = await ParseSheetExpandingImportsAsync(context, cssText, target, baseUri, null,
+                var sheet = await ParseSheetExpandingImportsAsync(context, cssText, fetched.FinalUri, baseUri, null,
                     new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedSegments, sheetKey, cancellationToken);
                 BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                 context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
@@ -2873,7 +2880,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var ownText = Decode(fetched);
                     var importedSegments = new List<(string Text, CssImportRule? Context)>();
-                    sheet = await ParseSheetExpandingImportsAsync(context, ownText, target, null, null,
+                    sheet = await ParseSheetExpandingImportsAsync(context, ownText, fetched.FinalUri, null, null,
                         new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedSegments, node.Id, context.Token);
                     cssText = importedSegments.Count == 0 ? ownText : string.Join("\n", importedSegments.Select(s => s.Text)) + "\n" + ownText;
                     segments = new List<(string Text, CssImportRule? Context)>(importedSegments) { (ownText, null) };
@@ -3074,7 +3081,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     blocked.Add(face);
                     continue;
                 }
-                var key = face.Family + "|" + string.Join(",", face.Sources.Select(s => s.Url)) + "|" + face.WeightMin + "-" + face.WeightMax + "|" + face.Style;
+                // Section 199: the dedup key carries the
+                // stylesheet base (the rule's stamped BaseUri):
+                // the same family declared with the same relative
+                // source under two different bases is two faces,
+                // not one -- each resolves against its own base.
+                var key = PageFontFace.RuleKey(face.Family, face.Sources.Select(s => s.Url), face.WeightMin, face.WeightMax, face.Style, face.BaseUri);
                 if (!context.FontFacesFetched.Add(key)) continue;
                 faces.Add((sheet, face, context.Fonts.GetOrAddRule(face)));
             }
@@ -3083,6 +3095,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var first = face.Sources.FirstOrDefault().Url;
             var shared = faces.Any(f => f.Entry.Source == first
+                && f.Entry.BaseUri == face.BaseUri
                 && string.Equals(f.Entry.Family, face.Family, StringComparison.OrdinalIgnoreCase)
                 && f.Entry.WeightMin == face.WeightMin && f.Entry.WeightMax == face.WeightMax
                 && string.Equals(f.Entry.Style, face.Style, StringComparison.OrdinalIgnoreCase));

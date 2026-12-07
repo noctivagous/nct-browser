@@ -15423,6 +15423,52 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(impWidth == 60, $"198: two imported sheets' anonymous layers are distinct occurrences (the last import's layer wins; read {impWidth}, a collision reads 45)");
 }
 else Console.WriteLine("198: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// 199: Final-response-URI stylesheet base + font dedup key
+// (simple-first geometry stage, bounded correctness block
+// item 5). A stylesheet's base is its FINAL response URI
+// after redirects (CSSOM / Fetch): the probe (a sheet at
+// /redir/main.css answering 302 to /real/main.css, whose
+// relative @import names different files in the two
+// directories) read 222 in Chrome -- the import resolved
+// against /real/ -- and 111 in NCT, which parsed the sheet
+// under the REQUEST uri. Every fetched-sheet parse now takes
+// FetchedPage.FinalUri as the sheet uri (collection, import
+// expansion, dynamic links, child frames). And the section
+// 173 font dedup key gains the stylesheet base: the same
+// family declared with the same relative source under two
+// different bases is two faces (the FontFacesFetched key and
+// the FontFaceSet entry identity both carry the rule's
+// stamped BaseUri now).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher199 = new Redirect199Fetcher();
+    using var view199 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher199), fetcher199, networkGrant);
+    await view199.NavigateAsync(new Uri("http://base199.test/"));
+    await view199.RunScriptsAsync();
+    var tWidth199 = double.Parse((string)view199.Evaluate("String(document.getElementById('t').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(tWidth199 == 222, $"199: the redirected sheet's relative import resolves against the FINAL response URI (#t width {tWidth199}, want 222; the request base reads 111)");
+    int Req199(string path) { lock (fetcher199.RequestedPaths) return fetcher199.RequestedPaths.Count(p => p == path); }
+    Check(Req199("/redir/inner.css") == 0, $"199: the request-directory import is never fetched (fetched {Req199("/redir/inner.css")}x)");
+    async Task<bool> F199Until(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)view199.Evaluate(expr) == true) return true; } catch { }
+            view199.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    var dupSettled199 = await F199Until("(function(){ var n = 0, loaded = 0; document.fonts.forEach(function(f){ if (f.family === 'Dup199') { n++; if (f.status === 'loaded') loaded++; } }); return n === 2 && loaded === 2; })()");
+    Check(dupSettled199, "199: the same family + relative source under two stylesheet bases is TWO faces, both loaded (not deduped into one)");
+    Check(Req199("/a/dup.woff2") == 1 && Req199("/b/dup.woff2") == 1,
+        $"199: both bases' font sources are fetched (a {Req199("/a/dup.woff2")}x, b {Req199("/b/dup.woff2")}x; a base-less dedup fetches only the first)");
+    var redirFont199 = await F199Until("(function(){ var s = ''; document.fonts.forEach(function(f){ if (f.family === 'Redir199') s = f.status; }); return s === 'loaded'; })()");
+    Check(redirFont199, "199: a face declared in the redirected sheet resolves its source against the final URI (loaded; the request base serves undecodable bytes)");
+    Check(Req199("/redir/r.woff2") == 0, $"199: the request-base font source is never fetched (fetched {Req199("/redir/r.woff2")}x)");
+}
+else Console.WriteLine("199: skipped (native engines unavailable)");
 
 
 
@@ -17362,6 +17408,76 @@ sealed class Menu193Fetcher : PageFetcher
 /// occurrences. FetchCheckedAsync is overridden as in the
 /// other fetchers: the base implementation is the real
 /// network, which the checked stylesheet path would take.</summary>
+
+/// <summary>Serves the section 199 shapes. The transport
+/// simulates the redirect exactly as the real fetcher reports
+/// it: the /redir/main.css response carries FinalUri
+/// /real/main.css with the real sheet's bytes. The two
+/// directories hold different inner.css widths (222 final /
+/// 111 request) and different font bytes (decodable at the
+/// final base, garbage at the request base); /a and /b declare
+/// the same family with the same relative source.</summary>
+sealed class Redirect199Fetcher : PageFetcher
+{
+    private static readonly string FontsDir = Path.Combine(AppContext.BaseDirectory, "Fonts");
+    public readonly List<string> RequestedPaths = new();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (RequestedPaths) RequestedPaths.Add(uri.AbsolutePath);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (RequestedPaths) RequestedPaths.Add(uri.AbsolutePath);
+        return Task.FromResult(Serve(uri));
+    }
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        switch (uri.AbsolutePath)
+        {
+            case "/":
+                return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+                    "<!DOCTYPE html><html><head>" +
+                    "<link rel=\"stylesheet\" href=\"/redir/main.css\">" +
+                    "<link rel=\"stylesheet\" href=\"/a/fonts.css\">" +
+                    "<link rel=\"stylesheet\" href=\"/b/fonts.css\">" +
+                    "</head><body><div id=\"t\">x</div></body></html>"));
+            case "/redir/main.css":
+                // The redirect, as the real transport reports it:
+                // the request was /redir/main.css, the response's
+                // final URI is /real/main.css.
+                return new FetchedPage(new Uri(uri, "/real/main.css"), 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(
+                    "@import \"inner.css\"; @font-face { font-family: 'Redir199'; src: url('r.woff2') format('woff2'); } #t { height: 12px; }"));
+            case "/real/inner.css":
+                return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#t { width: 222px; }"));
+            case "/redir/inner.css":
+                return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#t { width: 111px; }"));
+            case "/a/fonts.css":
+                return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(
+                    "@font-face { font-family: 'Dup199'; src: url('dup.woff2') format('woff2'); }"));
+            case "/b/fonts.css":
+                return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(
+                    "@font-face { font-family: 'Dup199'; src: url('dup.woff2') format('woff2'); }"));
+            case "/a/dup.woff2":
+            case "/b/dup.woff2":
+            case "/real/r.woff2":
+                return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.woff2")));
+            case "/redir/r.woff2":
+                return new FetchedPage(uri, 200, "font/woff2", null, Encoding.UTF8.GetBytes("not a font"));
+            default:
+                return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+        }
+    }
+}
+
 sealed class Layer198Fetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
