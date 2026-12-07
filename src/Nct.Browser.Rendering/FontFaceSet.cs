@@ -170,6 +170,22 @@ public sealed class FontFaceSet
         }
     }
 
+    /// <summary>Settles an entry back to unloaded (section 197):
+    /// a rule whose conditional context does not admit it on this
+    /// page is never fetched, so the loading state seeding gave
+    /// it in anticipation of the fetch pass must not persist (it
+    /// would hold document.fonts.ready open forever).</summary>
+    internal void MarkUnloaded(PageFontFace face)
+    {
+        lock (gate)
+        {
+            if (!faces.Contains(face)) return;
+            face.Status = PageFontStatus.Unloaded;
+            face.Typeface = null;
+            face.Error = null;
+        }
+    }
+
     internal void MarkLoaded(PageFontFace face, SKTypeface typeface)
     {
         lock (gate)

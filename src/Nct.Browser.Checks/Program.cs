@@ -15258,6 +15258,117 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("speculative-layout isolation checks passed");
 }
 else Console.WriteLine("196: skipped (no Lexbor/JSC)");
+// ---- 197. Nested @import conditions propagate (simple-first
+// geometry stage, bounded correctness block, item 3; the
+// generalisation gate's Q2). An import nested inside a
+// conditioned import lost the enclosing condition at the
+// second level: the inner import was recorded bare, so the
+// inner sheet was parsed under its own (empty) context and
+// its rules applied unconditionally -- the gate's fixtures
+// read 333x33 and 111x11 where Chrome applies nothing
+// (1264 wide). The parser now composes every import it
+// records or hands to a resolver with the conditional
+// context the import's own sheet was parsed under
+// (CssImportRule.ComposeInside: media and supports
+// AND-combine, layers nest as dotted paths), so the record a
+// resolver receives IS the complete provenance + condition
+// context at any depth, and ParseImported under it carries
+// the conditions onto every rule, font face and keyframes
+// segment the expansion produces. Font faces gained the
+// context fields they never had (a face under a failing
+// condition was collected and fetched unconditionally); the
+// host now skips fetching/registering such faces, leaving
+// their FontFaceSet entries unloaded. Keyframes segments
+// carry their composed import context through collection,
+// and the keyframes parser gates on it (and on @media /
+// @supports wrappers inside a text).
+{
+    var innerText197 = "#t { width: 333px; }";
+    var midText197 = "@import \"inner.css\"; #m { height: 21px; }";
+    CssStylesheet? Resolve197(CssImportRule import) => import.Url switch
+    {
+        "mid.css" => CssStylesheetParser.ParseImported(midText197, new Uri("https://imp197.test/mid.css"), import, Resolve197),
+        "inner.css" => CssStylesheetParser.ParseImported(innerText197, new Uri("https://imp197.test/inner.css"), import, null),
+        _ => null,
+    };
+    var mediaSheet197 = CssStylesheetParser.Parse("@import \"mid.css\" (max-width: 100px);", new Uri("https://imp197.test/main.css"), Resolve197);
+    var tRule197 = mediaSheet197.Rules.Single(r => r.Declarations.Any(d => d.Property == "width"));
+    Check(tRule197.Media is { } tMedia197 && !new CssMediaContext(1280, 800).Matches(tMedia197) && new CssMediaContext(50, 800).Matches(tMedia197),
+        "197: a nested import's rules carry the enclosing import's media condition, composed at the second level");
+    var mRule197 = mediaSheet197.Rules.Single(r => r.Declarations.Any(d => d.Property == "height"));
+    Check(mRule197.Media is { } mMedia197 && !new CssMediaContext(1280, 800).Matches(mMedia197),
+        "197: the mid sheet's own rules keep the same condition (the composition is uniform at every level)");
+    var supSheet197 = CssStylesheetParser.Parse("@import \"mid.css\" supports(not (display: block));", new Uri("https://imp197.test/main.css"), Resolve197);
+    var tSup197 = supSheet197.Rules.Single(r => r.Declarations.Any(d => d.Property == "width"));
+    Check(tSup197.Supports is { Satisfied: false },
+        "197: a nested import's rules carry the enclosing import's supports condition (unsatisfied here)");
+    var layerSheet197 = CssStylesheetParser.Parse("@import \"mid.css\" layer(outer);", new Uri("https://imp197.test/main.css"),
+        import => import.Url == "mid.css"
+            ? CssStylesheetParser.ParseImported("@import \"inner.css\" layer(inner); #m { height: 21px; }", new Uri("https://imp197.test/mid.css"), import,
+                inner => CssStylesheetParser.ParseImported(innerText197, new Uri("https://imp197.test/inner.css"), inner, null))
+            : null);
+    var tLayer197 = layerSheet197.Rules.Single(r => r.Declarations.Any(d => d.Property == "width"));
+    var mLayer197 = layerSheet197.Rules.Single(r => r.Declarations.Any(d => d.Property == "height"));
+    Check(tLayer197.Layer == "outer.inner" && mLayer197.Layer == "outer",
+        $"197: layers compose as nested paths across imports (inner rules read {tLayer197.Layer}, mid's own {mLayer197.Layer})");
+    var probe197 = CssStylesheetParser.ParseImported(midText197, new Uri("https://imp197.test/mid.css"),
+        new CssImportRule("mid.css", null, null, CssStylesheetParser.TryParseMediaCondition("(max-width: 100px)")), null);
+    Check(probe197.Imports.Count == 1 && probe197.Imports[0].Media is { } recMedia197 && !new CssMediaContext(1280, 800).Matches(recMedia197),
+        "197: an imported sheet records its own imports composed with the context it was parsed under");
+    var faceSheet197 = CssStylesheetParser.Parse("@media (max-width: 100px) { @font-face { font-family: 'F197'; src: url('f.woff2'); } }", new Uri("https://imp197.test/s.css"));
+    Check(faceSheet197.FontFaces.Count == 1 && faceSheet197.FontFaces[0].Media is { } faceMedia197 && !new CssMediaContext(1280, 800).Matches(faceMedia197),
+        "197: a @font-face inside @media carries the condition on the rule");
+    var faceImport197 = CssStylesheetParser.Parse("@import \"fmid.css\" (max-width: 100px);", new Uri("https://imp197.test/main.css"),
+        import => CssStylesheetParser.ParseImported("@font-face { font-family: 'F197B'; src: url('f.woff2'); }", new Uri("https://imp197.test/fmid.css"), import, null));
+    Check(faceImport197.FontFaces.Count == 1 && faceImport197.FontFaces[0].Media is { } fiMedia197 && !new CssMediaContext(1280, 800).Matches(fiMedia197),
+        "197: a @font-face in an imported sheet carries the import's condition");
+    Console.WriteLine("nested import condition checks passed");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher197 = new Import197Fetcher();
+    using var view197 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher197), fetcher197, networkGrant);
+    double Rect197(string id, string dim) => double.Parse((string)view197.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    await view197.NavigateAsync(new Uri("https://imp197.test/"));
+    view197.Relayout(1280, 800);
+    Check(Rect197("t", "width") > 1000 && Math.Abs(Rect197("t", "height") - 18) < 1.6,
+        $"197: the false-media chain applies nothing at the second level (#t {Rect197("t", "width")}x{Rect197("t", "height")}, Chrome 1264x18; the inner rules used to apply at 333x33)");
+    Check(Rect197("t3", "width") > 1000,
+        $"197: the false-supports chain applies nothing at the second level (#t3 width {Rect197("t3", "width")}, Chrome 1264; the inner rules used to apply at 111)");
+    Check(Math.Abs(Rect197("t2", "width") - 222) < 0.6 && Math.Abs(Rect197("t2", "height") - 22) < 0.6,
+        $"197: the true-condition control chain still applies (#t2 {Rect197("t2", "width")}x{Rect197("t2", "height")}, want 222x22)");
+    await view197.NavigateAsync(new Uri("https://imp197.test/font.html"));
+    await view197.RunScriptsAsync();
+    async Task<bool> F197Until(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)view197.Evaluate(expr) == true) return true; } catch { }
+            view197.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    var ctlLoaded197 = await F197Until("(function(){ var m = {}; document.fonts.forEach(function(f){ m[f.family] = f.status; }); return m['Ctl197'] === 'loaded'; })()");
+    Check(ctlLoaded197, "197: the unconditional face loads (the font collection ran)");
+    int CondFetches197() { lock (fetcher197.RequestedPaths) return fetcher197.RequestedPaths.Count(p => p == "/fonts/cond.woff2"); }
+    Check(CondFetches197() == 0, $"197: the face under the false nested media is never fetched (fetched {CondFetches197()}x)");
+    var condStatus197 = (string)view197.Evaluate("(function(){ var s = 'absent'; document.fonts.forEach(function(f){ if (f.family === 'Cond197') s = f.status; }); return s; })()");
+    Check(condStatus197 == "unloaded", $"197: the conditioned face stays in the set, unloaded (read {condStatus197})");
+    var clock197 = new ManualClock();
+    using var animView197 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher197), fetcher197, networkGrant);
+    animView197.SetAnimationClock(clock197);
+    await animView197.NavigateAsync(new Uri("https://imp197.test/anim.html"));
+    animView197.Relayout(1280, 800);
+    var bNode197 = animView197.Document!.GetElementById("b")!;
+    var cNode197 = animView197.Document!.GetElementById("c2")!;
+    Check(animView197.GetPageAnimations(bNode197.Id, false).Count == 0 && (animView197.GetAnimatedProperty(bNode197.Id, "width") ?? "") == "50px",
+        $"197: keyframes defined through the false-media import chain do not resolve (animations listed: {animView197.GetPageAnimations(bNode197.Id, false).Count}, width {animView197.GetAnimatedProperty(bNode197.Id, "width") ?? "<null>"}, want none/50px)");
+    Check(animView197.GetPageAnimations(cNode197.Id, false).Count == 1 && (animView197.GetAnimatedProperty(cNode197.Id, "width") ?? "") == "100px",
+        $"197: keyframes through the true-condition chain resolve and run (animations listed: {animView197.GetPageAnimations(cNode197.Id, false).Count}, width {animView197.GetAnimatedProperty(cNode197.Id, "width") ?? "<null>"}, want 1/100px)");
+    Console.WriteLine("nested import page checks passed");
+}
+else Console.WriteLine("197: skipped (no Lexbor/JSC)");
 
 
 
@@ -17179,6 +17290,80 @@ sealed class Menu193Fetcher : PageFetcher
 /// the section 184 probes used to register once per attempt),
 /// the four audited flex / grid speculative sites, and a
 /// no-probe control.</summary>
+/// <summary>Section 197's fetcher: the generalisation gate's Q2
+/// import chains (a false media, a true media control, and a
+/// false supports, each with a bare nested import inside), a
+/// font chain whose mid sheet declares a face under the false
+/// media beside an unconditional control face, and an animation
+/// chain whose inner sheet defines keyframes under the false
+/// media beside a true-condition control. Font paths serve the
+/// suite's Ahem font bytes.</summary>
+sealed class Import197Fetcher : PageFetcher
+{
+    private static readonly string FontsDir = Path.Combine(AppContext.BaseDirectory, "Fonts");
+    private const string Html = "<html><head>"
+        + "<link rel=\"stylesheet\" href=\"css/main.css\">"
+        + "</head><body>"
+        + "<div id=\"t\">target</div><div id=\"t2\">target2</div><div id=\"t3\">target3</div>"
+        + "</body></html>";
+    private const string FontHtml = "<html><head>"
+        + "<link rel=\"stylesheet\" href=\"css/fontmain.css\">"
+        + "</head><body><span id=\"fp\">XX</span></body></html>";
+    private const string AnimHtml = "<html><head>"
+        + "<link rel=\"stylesheet\" href=\"css/animm.css\">"
+        + "</head><body><div id=\"b\"></div><div id=\"c2\"></div></body></html>";
+    private static readonly Dictionary<string, string> Sheets = new()
+    {
+        ["/css/main.css"] = "@import \"mid.css\" (max-width: 100px); @import \"mid2.css\" (min-width: 100px); @import \"mids.css\" supports(not (display: block)); #c { height: 10px; }",
+        ["/css/mid.css"] = "@import \"inner.css\"; #t { height: 21px; }",
+        ["/css/inner.css"] = "#t { width: 333px; height: 33px; }",
+        ["/css/mid2.css"] = "@import \"inner2.css\";",
+        ["/css/inner2.css"] = "#t2 { width: 222px; height: 22px; }",
+        ["/css/mids.css"] = "@import \"inners.css\";",
+        ["/css/inners.css"] = "#t3 { width: 111px; height: 11px; }",
+        ["/css/fontmain.css"] = "@import \"fontmid.css\" (max-width: 100px); @import \"fontctl.css\";",
+        ["/css/fontmid.css"] = "@font-face { font-family: 'Cond197'; src: url('../fonts/cond.woff2') format('woff2'); } #fp { font-family: 'Cond197'; }",
+        ["/css/fontctl.css"] = "@font-face { font-family: 'Ctl197'; src: url('../fonts/ctl.woff2') format('woff2'); }",
+        ["/css/animm.css"] = "@import \"anim-mid.css\" (max-width: 100px); @import \"anim-ctl.css\" (min-width: 100px); #b { animation: grow 10s linear; width: 50px; height: 10px; } #c2 { animation: growc 10s linear; width: 50px; height: 10px; }",
+        ["/css/anim-mid.css"] = "@import \"anim-inner.css\";",
+        ["/css/anim-inner.css"] = "@keyframes grow { from { width: 100px; } to { width: 200px; } }",
+        ["/css/anim-ctl.css"] = "@keyframes growc { from { width: 100px; } to { width: 200px; } }",
+    };
+    public readonly List<string> RequestedPaths = new();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(uri.AbsolutePath switch
+        {
+            "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+            "/font.html" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(FontHtml)),
+            "/anim.html" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(AnimHtml)),
+            _ => Serve(uri),
+        });
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (RequestedPaths) RequestedPaths.Add(uri.AbsolutePath);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (RequestedPaths) RequestedPaths.Add(uri.AbsolutePath);
+        return Task.FromResult(Serve(uri));
+    }
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        if (uri.AbsolutePath is "/fonts/cond.woff2" or "/fonts/ctl.woff2")
+            return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.woff2")));
+        if (Sheets.TryGetValue(uri.AbsolutePath, out var css))
+            return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(css));
+        return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+    }
+}
+
 sealed class Scope196Fetcher : PageFetcher
 {
     private static string Page(string style, string body) =>

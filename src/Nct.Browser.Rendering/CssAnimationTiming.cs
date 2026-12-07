@@ -15,7 +15,7 @@ namespace Nct.Browser.Rendering;
 /// in PageAnimations.cs; this file has no clock and no document.
 ///
 /// Not covered (documented gaps vs the css-animations / css-transitions
-/// WPT suites): @keyframes inside @media (treated as unconditional),
+/// WPT suites): @keyframes inside @media (gated only in the context-aware parse),
 /// vendor-prefixed @-webkit-keyframes, iterationStart, timeline /
 /// scroll-driven animations, composite modes, per-keyframe
 /// timing-function overrides, linear() easing, jump-none/jump-both
@@ -46,7 +46,24 @@ internal static class CssPropName
 /// engine (stylesheet text and fetched CSS alike).</summary>
 internal static class KeyframesParser
 {
-    public static List<CssKeyframesRule> Parse(string css)
+    public static List<CssKeyframesRule> Parse(string css) => ParseCore(css, null);
+
+    /// <summary>Parses @keyframes under a conditional context
+    /// (section 197): the context of the sheet the text came
+    /// from -- the composed @import conditions it was fetched
+    /// under -- gates the whole text, and @media / @supports
+    /// blocks inside the text gate the keyframes they wrap,
+    /// evaluated against the page's media context. The
+    /// context-free Parse keeps the historical behaviour for
+    /// callers that have no context to offer.</summary>
+    public static List<CssKeyframesRule> Parse(string css, CssImportRule? context, CssMediaContext mediaContext)
+    {
+        if (context?.Supports is { Satisfied: false }) return [];
+        if (context?.Media is { } media && !mediaContext.Matches(media)) return [];
+        return ParseCore(css, mediaContext);
+    }
+
+    private static List<CssKeyframesRule> ParseCore(string css, CssMediaContext? mediaContext)
     {
         var result = new List<CssKeyframesRule>();
         if (string.IsNullOrEmpty(css)) return result;
@@ -55,6 +72,44 @@ internal static class KeyframesParser
         {
             int at = IndexOfInsensitive(css, "@keyframes", i);
             int atW = IndexOfInsensitive(css, "@-webkit-keyframes", i);
+            if (mediaContext is not null)
+            {
+                // A conditional block that opens before the next
+                // @keyframes is handled first: entered when its
+                // condition holds (the continuing scan finds the
+                // keyframes inside), skipped whole when it does
+                // not. Nested wrappers compose the same way, one
+                // level per pass of the scan.
+                int atM = FindWrapper(css, "@media", i);
+                int atS = FindWrapper(css, "@supports", i);
+                int wrapper = atM < 0 ? atS : atS < 0 ? atM : Math.Min(atM, atS);
+                int nextKf = at < 0 ? atW : atW < 0 ? at : Math.Min(at, atW);
+                if (wrapper >= 0 && (nextKf < 0 || wrapper < nextKf))
+                {
+                    bool isMedia = wrapper == atM;
+                    i = wrapper + (isMedia ? "@media".Length : "@supports".Length);
+                    int preludeStart = i;
+                    while (i < css.Length && css[i] != '{' && css[i] != ';')
+                    {
+                        if (css[i] is '"' or '\'') SkipString(css, ref i);
+                        else i++;
+                    }
+                    if (i >= css.Length || css[i] == ';') { if (i < css.Length) i++; continue; }
+                    var prelude = css[preludeStart..i].Trim();
+                    bool holds = isMedia
+                        ? CssStylesheetParser.TryParseMediaCondition(prelude) is { } condition && mediaContext.Matches(condition)
+                        : CssSupports.Evaluate(prelude, static _ => { }).Satisfied;
+                    i++; // consume '{'
+                    if (holds) continue;
+                    int skipDepth = 1;
+                    while (i < css.Length && skipDepth > 0)
+                    {
+                        if (css[i] is '"' or '\'') SkipString(css, ref i);
+                        else { if (css[i] == '{') skipDepth++; else if (css[i] == '}') skipDepth--; i++; }
+                    }
+                    continue;
+                }
+            }
             if (at < 0 && atW < 0) break;
             // Prefer whichever comes first; vendor-prefixed rules are
             // carried under their unprefixed name (a documented
@@ -80,6 +135,23 @@ internal static class KeyframesParser
             result.Add(new(name, ParseStops(block)));
         }
         return result;
+    }
+
+    /// <summary>The next occurrence of a conditional at-rule
+    /// name that is followed by a prelude delimiter (whitespace,
+    /// '(' or '{'), so a longer identifier that merely starts
+    /// with the name does not count.</summary>
+    private static int FindWrapper(string text, string name, int start)
+    {
+        int i = start;
+        while (true)
+        {
+            int at = IndexOfInsensitive(text, name, i);
+            if (at < 0) return -1;
+            int after = at + name.Length;
+            if (after >= text.Length || char.IsWhiteSpace(text[after]) || text[after] is '(' or '{') return at;
+            i = after;
+        }
     }
 
     private static List<CssKeyframeStop> ParseStops(string block)

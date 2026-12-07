@@ -156,6 +156,19 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// set changes.</summary>
     internal List<string> AuthorSheetTexts { get; } = [];
 
+    /// <summary>Each AuthorSheets entry's text as keyframes
+    /// segments (parallel list): the sheet's @imported texts,
+    /// deepest first, each paired with the composed @import
+    /// context it was fetched under, then the sheet's own text
+    /// with a null context (section 197). The keyframes pass
+    /// parses segments under their contexts, so an animation
+    /// defined in a sheet imported under a failing condition
+    /// does not resolve -- where AuthorSheetTexts' flattened
+    /// join would have lost the conditions entirely. Dynamic
+    /// sheets, which do not expand imports, carry their own
+    /// text as a single null-context segment.</summary>
+    internal List<List<(string Text, CssImportRule? Context)>> AuthorSheetKeyframeSegments { get; } = [];
+
     /// <summary>One stylesheet element's dynamic-path state:
     /// the href a fetch is in flight for (links only) and the
     /// key -- href for a link, text for a &lt;style&gt; -- whose
