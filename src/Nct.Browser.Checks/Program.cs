@@ -7961,8 +7961,8 @@ else Console.WriteLine("127: skipped (no Lexbor)");
     }
     Check(SupportsWidth("@supports (display: flex) { div { width: 111px } }") == "111px",
         "128: @supports with a supported property+value applies its rules");
-    Check(SupportsWidth("@supports (display: flow-root) { div { width: 111px } }") is null,
-        "128: a display value the engine does not implement (flow-root) does not apply - the value form decides, not just the property");
+    Check(SupportsWidth("@supports (display: run-in) { div { width: 111px } }") is null,
+        "128: a display value the engine does not implement (run-in) does not apply - the value form decides, not just the property");
     Check(SupportsWidth("@supports (position: sticky) { div { width: 111px } }") is null
         && SupportsWidth("@supports (position: fixed) { div { width: 111px } }") == "111px",
         "128: position: sticky (parsed but never positioned) is unsupported while position: fixed applies");
@@ -13995,6 +13995,76 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("font-face stylesheet-base checks passed");
 }
 else Console.WriteLine("173: skipped (no Lexbor/JSC)");
+
+// ---- 174. Unimplemented display values are dropped by the
+// cascade; flow-root is implemented (simple-first geometry
+// stage, step 2, cluster K2 tranche 2: the Wikipedia mass).
+// Box generation's kind table defaulted every display value it
+// did not recognize to an inline box, so an h2 with
+// display:flow-root (valid CSS; MediaWiki sets it on every
+// heading) laid out as an inline box: its height came from font
+// metrics alone and the block's line-height never applied
+// (fixture-pinned: 30.68px against Chrome's 36.05px on the
+// reduced heading). The cascade now drops a display declaration
+// whose value the engine does not implement -- the CSS
+// error-handling rule, and what a browser does with an
+// unsupported value -- so the next declaration (typically the
+// UA sheet's) stands; flow-root itself is implemented as the
+// block box it is, and the two-value display syntax normalizes
+// to its legacy single-keyword form.
+{
+    var doc174 = new BrowserDocument();
+    var body174 = doc174.CreateElement("body");
+    doc174.Insert(doc174.DocumentNode, body174);
+    var div174 = doc174.CreateElement("div");
+    doc174.Insert(body174, div174);
+    var span174 = doc174.CreateElement("span");
+    doc174.Insert(body174, span174);
+    string? DisplayOf174(string css, bool span)
+    {
+        var sheets = new[] { CssStylesheet.CreateUserAgent(), CssStylesheetParser.Parse(css) };
+        var styles = Cascade.Compute(doc174, sheets);
+        return styles[(span ? span174 : div174).Id].Get("display");
+    }
+    Check(DisplayOf174("div { display: flow-root }", false) == "flow-root",
+        "174: display:flow-root computes to flow-root (implemented as a block box)");
+    Check(DisplayOf174("div { display: run-in }", false) == "block",
+        "174: display:run-in is dropped by the cascade and the UA block stands");
+    Check(DisplayOf174("div { display: banana }", false) == "block",
+        "174: an unknown display value is dropped and the UA block stands");
+    Check(DisplayOf174("span { display: banana }", true) is null,
+        "174: an unknown display value on a span is dropped (no UA display: inline stands)");
+    Check(DisplayOf174("div { display: block flow-root }", false) == "flow-root",
+        "174: the two-value form block flow-root normalizes to flow-root");
+    Check(DisplayOf174("span { display: inline flow-root }", true) == "inline-block",
+        "174: the two-value form inline flow-root normalizes to inline-block");
+    var sheet174 = CssStylesheetParser.Parse("@supports (display: flow-root) { div { width: 111px } }");
+    Check(Cascade.Compute(doc174, sheet174)[div174.Id].Get("width") == "111px",
+        "174: @supports (display: flow-root) applies now that the value is implemented");
+    Console.WriteLine("display value checks passed");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server174 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok174"));
+    server174.SetRoot("""
+        <html><head><title>174</title><style>
+        body { margin: 0; font-family: Arial, sans-serif; }
+        #fr { display: flow-root; font-size: 20px; line-height: 2; }
+        #ri { display: run-in; font-size: 20px; line-height: 2; }
+        #bn { display: banana; font-size: 20px; line-height: 2; }
+        </style></head>
+        <body><h2 id="fr">Flow root heading</h2><div id="ri">Run in div</div><div id="bn">Banana div</div></body></html>
+        """);
+    var fetcher174 = new PageFetcher();
+    using var view174 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher174), fetcher174, networkGrant);
+    await view174.NavigateAsync(new Uri($"http://127.0.0.1:{server174.Port}/"));
+    double Height174(string id) => double.Parse((string)view174.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), System.Globalization.CultureInfo.InvariantCulture);
+    Check(Math.Abs(Height174("fr") - 40) < 0.6, $"174: a flow-root heading lays out as a block box (line-height applies; height {Height174("fr")}, want 40)");
+    Check(Math.Abs(Height174("ri") - 40) < 0.6, $"174: a run-in div keeps its UA block layout (height {Height174("ri")}, want 40)");
+    Check(Math.Abs(Height174("bn") - 40) < 0.6, $"174: a div with an unknown display value keeps its UA block layout (height {Height174("bn")}, want 40)");
+    Console.WriteLine("display layout checks passed");
+}
+else Console.WriteLine("174: layout part skipped (no Lexbor/JSC)");
 
 
 
