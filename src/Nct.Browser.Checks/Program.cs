@@ -14502,6 +14502,36 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("185: skipped (no Lexbor/JSC)");
 
+// ---- 186. A replaced element's intrinsic width transfers a
+// definite CSS height through the aspect ratio (simple-first
+// geometry stage, step 2, cluster K3: the arXiv logo). The
+// logo is a viewBox-only SVG (ratio 200/90) styled height:39px
+// inside a flex link: its used width is 39 x ratio = 86.7, and
+// the link -- a flex item sized by its max-content -- must
+// measure the same 86.7. NCT's used width for the image was
+// already right, but the intrinsic (max-content) measure took
+// the image's raw intrinsic width, so the link measured 300
+// (the default object width the host reports for a
+// dimensionless SVG) and shoved the header's remaining items
+// across the bar. The intrinsic measure now applies the same
+// height-through-ratio transfer as used layout (section 176).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher186 = new K3PageFetcher();
+    using var view186 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher186), fetcher186, networkGrant);
+    await view186.NavigateAsync(new Uri("https://k3-186.test/"));
+    view186.Relayout(1280, 800);
+    double Rect186(string id, string dim) => double.Parse((string)view186.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect186("logoimg", "width") - 86.7) < 0.6,
+        $"186: the height-constrained SVG image sizes by its ratio (got {Rect186("logoimg", "width")}, want 86.7)");
+    Check(Math.Abs(Rect186("logo", "width") - 86.7) < 0.6,
+        $"186: the flex link's max-content width is the transferred width, not the raw intrinsic width (got {Rect186("logo", "width")}, want 86.7)");
+    Check(Math.Abs(Rect186("next", "left") - 86.7) < 0.6,
+        $"186: the following header item sits at the transferred width (got {Rect186("next", "left")}, want 86.7)");
+    Console.WriteLine("replaced intrinsic ratio transfer checks passed");
+}
+else Console.WriteLine("186: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -14973,6 +15003,15 @@ sealed class K3PageFetcher : PageFetcher
         + "<div id=\"c2\"><a id=\"awrap2\" href=\"#\"><img id=\"logo2\" src=\"/logo.svg\" alt=\"\">hello</a></div>"
         + "</body></html>";
 
+    private const string Html186 = "<html><head><style>body{margin:0}"
+        + "#hdr{display:flex;align-items:center}"
+        + "#logo{display:flex;flex-shrink:0}"
+        + "#logo img{height:39px}"
+        + "#next{width:100px;height:20px}"
+        + "</style></head><body>"
+        + "<div id=\"hdr\"><a id=\"logo\" href=\"#\"><img id=\"logoimg\" src=\"/logo.svg\" alt=\"\"></a><div id=\"next\"></div></div>"
+        + "</body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
@@ -14981,6 +15020,7 @@ sealed class K3PageFetcher : PageFetcher
         ["k3-183.test"] = Html183,
         ["k3-184.test"] = Html184,
         ["k3-185.test"] = Html185,
+        ["k3-186.test"] = Html186,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
