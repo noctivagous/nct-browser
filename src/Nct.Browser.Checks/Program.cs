@@ -15469,6 +15469,53 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(Req199("/redir/r.woff2") == 0, $"199: the request-base font source is never fetched (fetched {Req199("/redir/r.woff2")}x)");
 }
 else Console.WriteLine("199: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// 200: Grid fraction allocation (simple-first geometry stage,
+// bounded correctness block item 6; the generalisation gate's
+// Q1). Three defects, each probed against Chrome first
+// (fixture: four grids in 300/400px containers): (a) the
+// fraction step subtracted the flexible tracks' own bases
+// from the space they share -- minmax(100px,1fr) 1fr in 300px
+// read 100/100 where Chrome reads 150/150; the step is now
+// the spec's find-the-size-of-an-fr with freezing (a base
+// above its share freezes and the fr size recomputes:
+// minmax(200px,1fr) 1fr reads 200/100, was 200/50). (b) A
+// fractional minmax MINIMUM was silently mapped to 0; the
+// min end's grammar admits no <flex>, so the template now
+// rejects (Chrome drops the declaration: the items stack in
+// one column). (c) Track lengths resolved against a
+// hard-coded 16px / zero-viewport context -- 10em tracks in
+// a font-size:10px grid read 160 where Chrome reads 100;
+// ParseTemplate takes the grid container's length context.
+{
+    var q1Tracks = GridFormatting.ParseTemplate("minmax(100px, 1fr) 1fr");
+    var q1Sizes = GridFormatting.ResolveTracks(q1Tracks, 300, 0, i => (0.0, 0.0));
+    Check(q1Sizes[0] == 150 && q1Sizes[1] == 150,
+        $"200: minmax(100px,1fr) 1fr in 300px resolves 150/150 (got {q1Sizes[0]}/{q1Sizes[1]}; the base-subtracting step read 100/100)");
+    var freezeTracks = GridFormatting.ParseTemplate("minmax(200px, 1fr) 1fr");
+    var freezeSizes = GridFormatting.ResolveTracks(freezeTracks, 300, 0, i => (0.0, 0.0));
+    Check(freezeSizes[0] == 200 && freezeSizes[1] == 100,
+        $"200: an over-share base freezes and the fr size recomputes (got {freezeSizes[0]}/{freezeSizes[1]}, want 200/100)");
+    Check(Throws<FormatException>(() => GridFormatting.ParseTemplate("minmax(1fr, 100px)")),
+        "200: a fractional minmax minimum is invalid grammar (the template rejects, as Chrome drops the declaration)");
+    var emTracks = GridFormatting.ParseTemplate("10em 10em", new CssLengthContext(10, 16, null, 0, 0));
+    Check(emTracks.Count == 2 && emTracks[0].Kind == GridTrackKind.Fixed && emTracks[0].Value == 100 && emTracks[1].Value == 100,
+        $"200: track lengths resolve against the given context (10em at a 10px font reads {(emTracks.Count > 0 ? emTracks[0].Value : -1)}, want 100; the hard-coded 16px read 160)");
+}
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var gridFetcher = new Grid200Fetcher();
+    using var gridView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gridFetcher), gridFetcher, networkGrant);
+    await gridView.NavigateAsync(new Uri("http://grid200.test/"));
+    double GW(string id) => double.Parse((string)gridView.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double GY(string id) => double.Parse((string)gridView.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    Check(GW("a1") == 150 && GW("a2") == 150, $"200: the gate shape on a page: 150/150 (got {GW("a1")}/{GW("a2")})");
+    Check(GW("b1") == 200 && GW("b2") == 100, $"200: the freezing shape on a page: 200/100 (got {GW("b1")}/{GW("b2")})");
+    Check(GW("c1") == 400 && GW("c2") == 400 && GY("c2") > GY("c1"), $"200: the fr-minimum template is dropped and its items stack in one column (got c1 {GW("c1")}, c2 {GW("c2")} at tops {GY("c1")}/{GY("c2")})");
+    Check(GW("d1") == 100 && GW("d2") == 100, $"200: 10em tracks at font-size 10px read 100/100 on a page (got {GW("d1")}/{GW("d2")}; the hard-coded context read 160)");
+}
+else Console.WriteLine("200: skipped (native engines unavailable)");
 
 
 
@@ -17417,6 +17464,43 @@ sealed class Menu193Fetcher : PageFetcher
 /// 111 request) and different font bytes (decodable at the
 /// final base, garbage at the request base); /a and /b declare
 /// the same family with the same relative source.</summary>
+
+/// <summary>Serves the section 200 probe page: the gate's Q1
+/// shape, the freezing shape, the invalid fr-minimum shape
+/// and the font-relative track shape, each a grid whose two
+/// items' widths are read back.</summary>
+sealed class Grid200Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        ".g { display: grid; width: 300px; }" +
+        "#g1 { grid-template-columns: minmax(100px, 1fr) 1fr; }" +
+        "#g2 { grid-template-columns: minmax(200px, 1fr) 1fr; }" +
+        "#g3 { grid-template-columns: minmax(1fr, 100px) 100px; width: 400px; }" +
+        "#g4 { grid-template-columns: 10em 10em; width: 400px; font-size: 10px; }" +
+        ".i { height: 10px; }" +
+        "</style></head><body>" +
+        "<div class=\"g\" id=\"g1\"><div class=\"i\" id=\"a1\"></div><div class=\"i\" id=\"a2\"></div></div>" +
+        "<div class=\"g\" id=\"g2\"><div class=\"i\" id=\"b1\"></div><div class=\"i\" id=\"b2\"></div></div>" +
+        "<div class=\"g\" id=\"g3\"><div class=\"i\" id=\"c1\"></div><div class=\"i\" id=\"c2\"></div></div>" +
+        "<div class=\"g\" id=\"g4\"><div class=\"i\" id=\"d1\"></div><div class=\"i\" id=\"d2\"></div></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
 sealed class Redirect199Fetcher : PageFetcher
 {
     private static readonly string FontsDir = Path.Combine(AppContext.BaseDirectory, "Fonts");
