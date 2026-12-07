@@ -578,6 +578,223 @@ Evidence reference.
     nav block (18 boxes, dh = 0) sits at the document top in
     NCT (dy = -3189). Sqlite: the header float/absolute case in
     lead 3.
+    Step 2 (2026-12-06/07): the fixture question is ANSWERED
+    and the cluster is worked. Fixture reduction first: some
+    sixty local pages (C:\dev\k3-fix on the rig) through the
+    same instrument, one input varied at a time, Chrome 158
+    references, run against the K1-final snapshot. The four
+    census cases decompose into eight mechanisms; no two
+    census cases share one, except that sqlite's header
+    exercises two float defects at once. Per family:
+    FLOATS. The basic shape is correct (a float beside a
+    block: the block's box stays full width, its text narrows
+    -- fixture f1 matches). Three defects: (i) a block that
+    establishes a block formatting context (overflow:hidden)
+    did not narrow beside a float -- it stayed full width
+    under it (f1b: 800 wide at x=0 vs Chrome's 600 at x=200);
+    (ii) floats were placed against the root containing
+    block, not their own -- a right float in an 800-wide
+    container sat at the ICB's x=980 instead of 500, and in a
+    margin-offset container the floats ignored the offset
+    entirely (f2/f2b); vertical placement was already
+    correct (the census-era guess that floats stack wrongly
+    is refuted); (iii) a float inside an inline element took
+    the inline path and contributed in-flow height: an <a>
+    wrapping only a floated img generated a phantom in-flow
+    box (200x17) that pushed the following block down and
+    grew the container (f3b) -- this is the sqlite header's
+    +105: the logo's <a> wrap is exactly that shape. Clear
+    itself works (f4, the .menu::before shape, matches), so
+    the census displacement does not come from clear.
+    FIXED: (i)+(ii) in section 184 -- float placement takes
+    the containing block (the parent block's content box),
+    a box that establishes a BFC gets a fresh float context
+    (its floats are scoped to it and contained by it), and a
+    BFC / flex / grid block narrows beside floats of the
+    surrounding context; (iii) in section 185 -- LayoutRun's
+    collection routes a floated node down the float path
+    (laid out, placed into the run's float context, no line
+    item, no fragment contribution), so a link wrapping a
+    float and text reports only its text. The full sqlite
+    header shape (f4b: logo float in a link, right tagline
+    float, menu with a clearing ::before, floated LIs) now
+    matches Chrome box for box on every element -- body,
+    logo, tagline, menu, search and both LIs identical; the
+    fixture's compare still exits 1 on the BODY element's
+    layoutRect alone (NCT reports it at its document offset
+    (8,8), Chrome at (0,0); the client rects are identical)
+    -- the standing root-box capture-convention asymmetry
+    from the census caveats, not a layout difference.
+    FLEX. Four defects. (i) The flex shorthand lost to the
+    flex longhands regardless of cascade order or
+    specificity: the shorthand was wired into none of the
+    cascade's expansion sites, and the layout reader let any
+    longhand override it -- Bulma's base flex-basis:0 /
+    flex-grow:1 plus a media-query flex:none / width:50%
+    produced a 1280-wide column where Chrome gives 664
+    (x1a/x1c; the longhand controls x1b/x1f/x1g/x1h and the
+    width-under-basis control x1d all match, and media
+    evaluation itself is fine). FIXED, section 180:
+    CssShorthand.ExpandFlex (the CSS Flexbox expansion:
+    none = 0 0 auto, auto = 1 1 auto, initial = 0 1 auto,
+    omitted shrink defaults to 1, omitted basis to 0%) wired
+    into all three cascade sites, as section 174 did for
+    display. (ii) A column flex item with flex-basis 0 / 0%
+    in an indefinite-height container collapsed to zero
+    height and took the container's height accounting with
+    it (x5 family; with basis auto, or a definite container
+    height, all correct) -- this is Gutenberg's shape
+    exactly (.container{flex:1} between a header and a
+    footer in a min-height:100vh column body: the container
+    box was absent from the dump, the body stood at 800 and
+    the footer sat at y=0). Two sub-defects: no automatic
+    minimum size for flex items, and the column container's
+    main size never took its min-height. FIXED, section 181:
+    the item's content main size is measured once and serves
+    both the basis-auto base and the automatic minimum
+    (visible overflow only, capped by a finite max), and the
+    column containerMain falls back to min-height. (iii)
+    Absolutely-positioned children contributed to their
+    parent's intrinsic (max-content) width: a relative flex
+    item with a 32 px in-flow child and a 186 px abspos
+    child measured 186 (x3). FIXED, section 182: the
+    intrinsic-sizing walks (max-content, min-content,
+    inline info, inline min width) skip out-of-flow
+    children. (iv) Inline-level flex/grid containers did not
+    shrink to fit: an inline-flex button with width:auto
+    took the full containing-block width (1280 vs Chrome's
+    34 icon-only / 101.3 with text) and then centred its
+    icon inside the too-wide box (x4 family; the block-level
+    control matches) -- the Vector dropdown's second half.
+    FIXED, section 183: the shrink-to-fit width branch
+    admits inline-level Flex/Grid boxes.
+    FLEX / REPLACED. One more, proven against the live
+    arXiv header: the logo img itself measured correctly
+    (86.67x39) but its flex link measured 300 wide (x2c;
+    the definite-width control x2d matches) -- the
+    intrinsic measure took the img's raw intrinsic width
+    instead of transferring its definite height through
+    the ratio. For a viewBox-only SVG the host's intrinsic
+    size is the default object size fitted to the ratio
+    (the live logo: viewBox 0 0 246.98 111.12, no dimension
+    attributes, CSS height 39px), so the ratio is right and
+    the width is not a content width; section 176's used-
+    layout transfer already used it correctly and the
+    intrinsic path did not. FIXED, section 186: max-content
+    and min-content measure a replaced element at
+    height-times-ratio when a definite CSS height and an
+    effective ratio both exist (the section 176 rule,
+    box-sizing included). The inflated 300 px measure is
+    also what collapsed arXiv's header nav (its script
+    collapses the nav when the header overflows), so the
+    census's stacked ds nav rides on this fix.
+    GRID. The .mw-body shape stacked every item in one
+    full-width column in DOM order (d1/d2 identical for the
+    shorthand and the longhands; d4 the same). Four defects:
+    grid-template-rows was never read (rows always sized to
+    content; the container's height came from content alone
+    -- d7: rows 10/10 and container ~20 against Chrome's
+    50/70 and 120); grid-template-areas and grid-area were
+    ignored (placement was pure row-major auto-flow; no
+    spanning; items not stretched to their area); the track
+    parser threw on minmax() / min-content / max-content /
+    repeat(), discarding the whole columns template to a
+    single full-width column (the Vector case); and the
+    grid-template shorthand was never expanded by the
+    cascade. (The d5 family's empty NCT dump is not a
+    crash: with the rows template ignored, empty items make
+    every box 0-height and the dump omits 0-height boxes in
+    both engines.) FIXED, section 187: the parser accepts
+    the full track grammar (named-line tokens skipped;
+    auto-fill/auto-fit repeats rejected); track sizing
+    measures content tracks from their span-1 items, grows
+    tracks toward their growth limits with the free space
+    (the maximize step), then divides the remainder among
+    fraction tracks -- fraction tracks take no part in
+    maximize, which the first full gate caught consuming
+    the very space the fraction step divides (ParityChecks'
+    own grid check failed on the same defect independently);
+    areas are parsed and items placed into them with
+    spanning and stretch, one-axis and auto placement
+    flowing around the placed items; the grid-template,
+    grid-area, grid-row and grid-column shorthands expand
+    in the cascade. The pre-change stacked layout is kept
+    verbatim as the fallback for a grid with no columns
+    template and no areas.
+    ABSOLUTE. Containing-block resolution through a static
+    intermediate is correct (a2 matches). One defect: the
+    static position of an out-of-flow flex child was the
+    container's content origin, where Chrome places it as
+    the sole flex item (a1: a centred 1x1 span in a 400x60
+    centred flex container at (0,0) vs Chrome's
+    (199.5,29.5)) -- the Vector hidden dropdown label's
+    placement half, and arXiv's sr-only skip link ((23,5) vs
+    Chrome's (1256,25)). FIXED, section 188: the flex
+    collection site measures the child at its fit-content
+    size (a probe layout in a throwaway scope, which
+    registers nothing) and records the sole-item position
+    (justify-content along the main axis, align-items /
+    align-self across it); with an indefinite container
+    height the extent falls back to the child's own size,
+    which centres nothing -- the definite cases are exact.
+    Gates: each landing green on defaults + ParityChecks
+    (2779 -> 2816 over the nine sections, 37 checks);
+    section 184 took three gate attempts (the recorded
+    AbortSignal.timeout wall-clock flake once; once a check
+    expectation of the tranche's own that was wrong --
+    cross-container float avoidance is correct CSS, and the
+    check page was fixed, not the engine) and section 187
+    two (a build error in the tranche's own fallback
+    signature, then the maximize/fraction defect above).
+    Kevlar anchor at the tranche boundary: bb-replay pass
+    done, 0 diagnostics, settled at 1315 elements -- the
+    recorded state.
+    Re-measurement (census instrument settings; snapshot
+    20261207-065444-7d782ae7, browser a62bb4c / engine
+    acece6b, dirty=false; raw outputs in C:\dev\sf-census-k3
+    on the rig; paired / within / median edge / height-exact,
+    census -> K3): arXiv 351/0/26.94/318 -> 351/271/0.43/320
+    (median |dy| 26.94 -> 0.09; boxes with |dy| > 1: 345 ->
+    21 -- the page ride is gone); Wikipedia
+    1117/20/490.95/881 -> 1120/202/5.24/962 (median |dy|
+    452.37 -> 3.05 -- the stacking catastrophe is gone; the
+    Main Page rotates between captures, so the paired count
+    moves); Gutenberg 333/3/219.49/138 -> 334/11/218.65/166
+    (no box is displaced by more than ~365 px and none sits
+    at the document top -- the footer-at-top signature is
+    gone; the remaining error is a height ride of ~+210
+    below a card rail whose links each carry dh +21.6 from
+    chromeY ~771 down: the line-clamp transfer's territory
+    and the K2 rail tail, not a positioning mechanism);
+    sqlite 103/1/81.44/74 -> 104/47/4.04/75 (median |dy|
+    81.44 -> 0.38 -- the +105 header shift is gone; the
+    remaining tail is content-height accumulation below the
+    header plus K6/K7, not positioning). Wikipedia's tail
+    is likewise a height shortfall, not displacement: the
+    page container is dh -193 at the top with dx/dy ~ 0 and
+    the error accumulates downward -- the K2 residue class.
+    Fixture spot re-runs on the final snapshot: f3b, x1a,
+    x5 and d1 exit 0 (all failed before the tranche); f4b
+    exits 1 on the root layoutRect convention alone, above.
+    K3 REMAINDER (named, fixture-proven where stated):
+    (i) a replaced element as a flex child takes the
+    inline-run path, so a flex container whose only child
+    is an img stands 43 tall against Chrome's 39 (x2e; the
+    img itself is 39 in both, a plain-div child matches,
+    and a block container's 43 is correct line-box
+    behaviour) -- box generation does not blockify replaced
+    elements under flex/grid parents, so the img enters
+    flex layout as a run entry and picks up the line box's
+    strut descent; census share: the arXiv header link's
+    height (43 vs 39). (ii) Section 185 places a float
+    that follows wrapped lines within its run at the run's
+    top (recorded approximation in the code). (iii) Grid:
+    negative line numbers and named-line placement are not
+    supported, and a grid longhand written after the
+    shorthand overrides it only through cascade expansion
+    order. (iv) Section 188's indefinite-height fallback,
+    above. The K1 remainder (ratio-only default sizing) is
+    unchanged.
   - K4 Quirks-mode table behaviour: Hacker News only (of the
     five), but 703 of HN's 706 boxes trace here (lead 1):
     alignment inherited into the table (table placement +

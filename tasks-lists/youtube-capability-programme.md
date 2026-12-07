@@ -9352,3 +9352,130 @@ Fixture: Checks section 179 (5 checks, served page): the Wikipedia shape -> 88x3
 - Kevlar anchor: bb-replay on the captured pair, rebuilt against this tree -- pass completes with 0 diagnostics, settled state {elements: 1315}, identical to the last recorded state.
 - Re-measurement: snapshot 20261207-050225-977dbe03 published via tools\refresh-shortcuts.ps1 from the worktree (browser 53d2831, engine f3cb960, dirty=false); Wikipedia, Gutenberg, arXiv and sqlite re-run with the census instrument settings (raw outputs in C:\dev\sf-census-k1-final on the rig). Own-size IMG/SVG boxes: Wikipedia 21 -> 0, Gutenberg 15 -> 0, arXiv 1 -> 0, sqlite 4 -> 2 paired rows that are the sponsors' random-order artifact (as a multiset the sponsor heights are exact: NCT {54.7, 58.0, 62.0, 91.3, 101} = Chrome's). The five picture probes match Chrome exactly, and the full K1 fixture suite matches within 0.01 px on every case except the recorded remainder (a bare viewBox-only SVG img: Chrome fills the container width, NCT gives the 300x150-based default -- the intrinsic contract cannot yet express ratio-only; investigation (h) K1 addendum).
 - Changed files: engine f3cb960 (csharp/Nct.Layout/Browser/Cascade.cs -- picture hint resolution); browser 53d2831 (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 179 and the fetcher's 179 routes), the investigation (h) K1 addendum and the section 175-179 entries. The user's main checkout untouched.
+
+## The flex shorthand expands in the cascade (Checks section 180, 2026-12-06)
+
+Context. Cluster K3, flex family. Fixture reduction (the Bulma shape): a base rule flex-basis:0 / flex-grow:1 plus a media-query (min-width:1024px) flex:none / width:50% produced a 1280-wide column in NCT against Chrome's 664; the same-rule variant failed identically, while the longhand controls, flex:0 0 auto, flex:initial, flex:none standalone and the width-under-basis control all matched, and media evaluation itself is fine. The shorthand was wired into none of the cascade's expansion sites, and DocumentLayout's reader let any longhand override the shorthand unconditionally, so a shorthand declaration never landed at all.
+
+Product change. CssShorthand.ExpandFlex implements the CSS Flexbox expansion (none = 0 0 auto, auto = 1 1 auto, initial = 0 1 auto; numeric tokens are grow then shrink; the remaining token is the basis; omitted shrink defaults to 1, omitted basis to 0%; a third numeric token is a basis only when unitless zero; negative factors or surplus tokens make the declaration invalid), and flex is wired into all three cascade sites (the offer branch, the var() pending pass, the wide-keyword pass), as section 174 did for display.
+
+Fixture: Checks section 180 (8 checks -- 6 cascade-level, 2 layout-level on a served page): the media-query shape and the same-rule shape both give 664-wide columns at a 1280 viewport.
+
+### Verification
+
+- Checks: defaults 2787 / 0 failures -- the baseline was 2779; section 180's 8 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps, first attempt clean.
+- Kevlar anchor: not re-run at this landing; the tranche-boundary run is recorded under section 188.
+- Changed files: engine 0795aed (csharp/Nct.Layout/Browser/CssValues.cs -- ExpandFlex; csharp/Nct.Layout/Browser/Cascade.cs -- the three wiring sites); browser c10a47c (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 180 and the K3 fetcher). The user's main checkout untouched.
+
+## Flex automatic minimum size; the column container takes its min-height (Checks section 181, 2026-12-06)
+
+Context. Cluster K3, flex family -- Gutenberg's shape. A column flex item with flex-basis 0 / 0% in an indefinite-height container (height auto, even with min-height:100vh on the container) collapsed to zero height: the item was absent from the layout dump, the container's height ignored its content, and the following item sat at y=0. In the live page (.container{flex:1} in a min-height:100vh column body) the container box is absent, the body stands at 800 and the footer sits at the document top. With basis auto, or a definite container height, every fixture matched. Two sub-defects: flex items had no automatic minimum size, and the column container's main size never took min-height.
+
+Product change. In LayoutFlexChildren the item's content main size is measured once and serves both the basis-auto base size and the automatic minimum size: when min-width/min-height is auto or absent and the item's overflow in the main axis is visible, the minimum is the content size (capped at a finite maximum); non-visible overflow gives a zero minimum. The column containerMain now falls back height -> definite content height -> min-height -> indefinite. The min-height resolves in a context carrying the real viewport dimensions (the first gate's one failure traced to 100vh resolving against a zero viewport height in the height read's context; the container had still come out right through LayoutBoxCore's own clamp).
+
+Fixture: Checks section 181 (5 checks, served page): the Gutenberg shape keeps its 3000 px content height with the container at 3083 and the footer offset by 3000; flex-grow distributes a min-height floor (item 717, container 800); overflow:hidden zeroes the automatic minimum (717/800); the longhand flex-basis:0% form keeps the content height.
+
+### Verification
+
+- Checks: defaults 2792 / 0 failures -- the baseline was 2787; section 181's 5 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps; the first attempt failed the one min-height check described above and the re-run after the context fix was clean (both attempts recorded in the investigation (h) K3 addendum's gate note).
+- Kevlar anchor: not re-run at this landing; the tranche-boundary run is recorded under section 188.
+- Changed files: engine 035deef (csharp/Nct.Layout/Browser/DocumentLayout.cs -- LayoutFlexChildren); browser d40ba46 (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 181 and the fetcher's 181 routes). The user's main checkout untouched.
+
+## Intrinsic sizing skips out-of-flow children (Checks section 182, 2026-12-07)
+
+Context. Cluster K3, flex family. A relative flex item containing a 32 px in-flow child and a 186 px absolutely-positioned child measured 186 wide in NCT against Chrome's 32: the out-of-flow child contributed to its parent's max-content width (its own placement was already correct). This is half of the Vector dropdown signature (the abspos hidden label sizing its wrapper).
+
+Product change. The intrinsic-sizing walks skip out-of-flow children: MaxContentOuterCore, MinContentOuterCore and InlineInfo skip a child whose style positions it out of flow, and InlineMinWidth filters them the same way. In-flow measurement is unchanged.
+
+Fixture: Checks section 182 (3 checks, served page): the positioned ancestor measures 32 wide, the next flex item offsets by 32, and the abspos panel itself still measures 186.
+
+### Verification
+
+- Checks: defaults 2795 / 0 failures -- the baseline was 2792; section 182's 3 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps, first attempt clean.
+- Kevlar anchor: not re-run at this landing; the tranche-boundary run is recorded under section 188.
+- Changed files: engine 8a2e331 (csharp/Nct.Layout/Browser/DocumentLayout.cs -- the intrinsic-sizing walks); browser e428cd1 (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 182 and the fetcher's 182 routes). The user's main checkout untouched.
+
+## Inline-level flex and grid boxes shrink to fit (Checks section 183, 2026-12-07)
+
+Context. Cluster K3, flex family. An inline-flex box with width:auto took the full containing-block width (1280) instead of shrinking to fit (Chrome: 34 for an icon-only button, ~101.3 with in-flow text), and its icon then centred inside the too-wide box -- the Vector dropdown's other half. The block-level display:flex control matched. Box generation blockifies flex/grid items under flex/grid parents and flex items take a forced width, so the gap was only the inline-level atomic case in normal flow.
+
+Product change. LayoutBoxCore's shrink-to-fit width branch admits inline-level Flex/Grid boxes (display inline-flex / inline-grid) alongside the existing atomic cases.
+
+Fixture: Checks section 183 (3 checks, served page): the icon-only button measures 34 wide with its icon centred at offset 7; the text button measures ~101.3.
+
+### Verification
+
+- Checks: defaults 2798 / 0 failures -- the baseline was 2795; section 183's 3 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps, first attempt clean.
+- Kevlar anchor: not re-run at this landing; the tranche-boundary run is recorded under section 188.
+- Changed files: engine 2506981 (csharp/Nct.Layout/Browser/DocumentLayout.cs -- LayoutBoxCore); browser 6e08a67 (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 183 and the fetcher's 183 routes). The user's main checkout untouched.
+
+## Floats: containing-block placement, BFC scoping and narrowing (Checks section 184, 2026-12-07)
+
+Context. Cluster K3, float family. Three fixture-proven defects: an overflow:hidden block beside a 200x101 float stayed (0,0,800x54) where Chrome narrows it to (200,0,600x54); floats were placed against the root containing block (a right float in an 800-wide container at x=980, the ICB's edge, instead of 500; in a margin-offset container the floats ignored the offset); and floats were neither scoped to nor contained by a block formatting context. The basic float shape (block box full width, text narrows) and vertical stacking already matched.
+
+Product change. FloatFormatting.Place takes the containing block (the parent block's content box) and AvailableIn answers against it; LayoutBlockChildren passes the parent's content box at the float branch. A box that establishes a BFC (positioned out-of-flow, floated, display:flow-root, or overflow hidden/auto/scroll) gets a fresh float context: its floats are scoped to it, and its height contains them. In-flow block children that narrow beside floats (BFC boxes and flex/grid containers; tables excluded) are probe-laid at full width to settle definite sizes, then re-laid into the float-free interval -- a definite-width child that cannot fit drops below the blocking floats.
+
+Fixture: Checks section 184 (4 checks, served page): the BFC block narrows to offset 200 / width 600; a right float lands at offset 500 in its 800 container; an offset container's floats land at 100/600; a BFC contains its float (height 101).
+
+### Verification
+
+- Checks: defaults 2802 / 0 failures -- the baseline was 2798; section 184's 4 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps, on the third attempt: the first hit the recorded AbortSignal.timeout wall-clock flake (run aborted at ok=212; re-ran), the second failed one check whose expectation was the tranche's own error (a float inside a non-BFC container legitimately avoids an earlier float in the shared context, so the expected x was wrong, not the engine; the check page was fixed to clear the earlier float's band).
+- Kevlar anchor: not re-run at this landing; the tranche-boundary run is recorded under section 188.
+- Changed files: engine 4494c61 (csharp/Nct.Layout/Browser/FloatFormatting.cs -- containing-block placement and availability; csharp/Nct.Layout/Browser/DocumentLayout.cs -- the float branch, BFC scoping/containment, narrowing); browser 70da3b7 (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 184 and the fetcher's 184 routes). The user's main checkout untouched.
+
+## A float inside inline content takes the float path (Checks section 185, 2026-12-07)
+
+Context. Cluster K3, float family -- the sqlite header's +105. An <a> wrapping only a floated img generated an in-flow box for the link at (0,87,200x17) in NCT, pushing the following block to y=105 and growing the container to 115; Chrome generates no box for the link, the following block sits at y=0 and the container is 10. A float inside an inline element contributed in-flow height because LayoutRun collected it as inline content. (A link wrapping a float plus text reported the full line width in NCT against Chrome's text-only fragment; the block below was already right in both.)
+
+Product change. LayoutRun's collection routes a floated node down the float path before the inline/atomic branches: the node is laid out via LayoutBox, placed into the run's float context at the run's top against the run's rect (clearance applied), and its fragments are merged as float fragments -- it contributes no line item and no inline fragment, so a tracked inline element left with no parts gets no union fragment. A float that follows wrapped lines within its run is placed at the run's top (recorded approximation in the code).
+
+Fixture: Checks section 185 (3 checks, served page): the floated img inside a link lands at (8,8) at 200x101; the following block sits at top 8 (no phantom); a link wrapping a float plus text reports only its text (left 208, width in the text band).
+
+### Verification
+
+- Checks: defaults 2805 / 0 failures -- the baseline was 2802; section 185's 3 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps, first attempt clean.
+- Kevlar anchor: not re-run at this landing; the tranche-boundary run is recorded under section 188.
+- Changed files: engine 4ed13e0 (csharp/Nct.Layout/Browser/DocumentLayout.cs -- LayoutRun collection); browser 1291f87 (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 185 and the fetcher's 185 routes). The user's main checkout untouched.
+
+## Intrinsic width transfers a replaced element's definite height through its ratio (Checks section 186, 2026-12-07)
+
+Context. Cluster K3, flex/replaced. The arXiv logo: the img itself measured 86.67x39 correctly in NCT, but its flex link (display:flex, flex-shrink:0) measured 300 wide against Chrome's 86.66 -- the intrinsic (max-content) measure took the img's raw intrinsic width instead of transferring its definite height through the ratio. The live logo is a viewBox-only SVG (viewBox 0 0 246.98 111.12, no dimension attributes, CSS height:39px / width:auto); under the section 65 host contract a viewBox-only SVG rasterizes into the default object size preserving ratio, so the reported intrinsic size (300x135 for the fixture's 200x90 logo) carries the correct ratio but is not a content width. Section 176's used-layout transfer already applied the rule; the intrinsic path did not. A probe gate run separated the two exactly: the img check passed at 86.7 while the link check failed at 300. The inflated measure is also what collapses arXiv's header nav (its script collapses the nav when the header measures too wide).
+
+Product change. MaxContentOuterCore and MinContentOuterCore resolve a replaced element's specified width through a transfer helper: when the element reports a positive intrinsic size, is an image (or image button), has a definite CSS height (percentage heights do not transfer) and an effective aspect ratio (section 176's, style ratio over intrinsic), the intrinsic width is the height transferred through the ratio, with section 176's box-sizing math mirrored exactly.
+
+Fixture: Checks section 186 (3 checks, served page): the img measures 86.7, its flex link measures 86.7, and the next flex item offsets by 86.7.
+
+### Verification
+
+- Checks: defaults 2808 / 0 failures -- the baseline was 2805; section 186's 3 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps; the probe run described in Context preceded the fix and the full gate after it was clean.
+- Kevlar anchor: not re-run at this landing; the tranche-boundary run is recorded under section 188.
+- Changed files: engine fca245d (csharp/Nct.Layout/Browser/DocumentLayout.cs -- the transfer helper and its two call sites); browser b19904d (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 186 and the fetcher's 186 routes, including the /logo.svg route). The user's main checkout untouched.
+
+## Grid: templates, areas and track sizing replace the stacked fallback (Checks section 187, 2026-12-07)
+
+Context. Cluster K3, grid family. The .mw-body shape (grid-template shorthand or longhands plus grid-template-areas, an item spanning rows 2-4 by grid-area) stacked every item in one full-width column in DOM order in NCT. Four defects: grid-template-rows was never read (rows always content-sized; the container's height came from content alone -- a 50px/70px rows fixture gave rows 10/10 and container ~20 against Chrome's 50/70 and 120); grid-template-areas and grid-area were ignored (pure row-major auto-flow, no spanning, no stretch to the area); the track parser threw on minmax() / min-content / max-content / repeat(), discarding the whole columns template to a single full-width column; and the grid-template shorthand was never expanded by the cascade. (One fixture family's empty NCT dump is not a crash: with the rows template ignored, empty items make every box 0-height, and the dump omits 0-height boxes in both engines.)
+
+Product change. GridFormatting's parser is parenthesis-aware and accepts the full track grammar: fixed, percent, fraction, min-content, max-content, minmax() between any two ends, and repeat() with a numeric count (auto-fill/auto-fit are rejected); named-line tokens are skipped. Track resolution measures content-sized tracks from their span-1 items, grows tracks toward their growth limits with the free space (the maximize step), then divides the remainder among fraction tracks, floored at their minmax minimums; on an indefinite axis, fraction and percent tracks fall back to content measures. Fraction tracks take no part in the maximize step. DocumentLayout parses grid-template-areas into named rectangles, places fully-placed items first, then one-axis items, then auto items in row-major flow (implicit rows created), stretches auto-sized items to their area, and keeps the pre-change stacked layout verbatim as the fallback for a grid with no columns template and no areas. The grid-template, grid-area, grid-row and grid-column shorthands expand in the cascade (grid-template splits rows/columns at the top-level slash and pairs area strings with the size token that follows them; grid-area copies missing trailing values across the diagonal). Negative line numbers and named-line placement are not supported.
+
+Fixture: Checks section 187 (6 checks, served page): the .mw-body shape places the spanning item at (972,0) at 196x1053 with the titlebar at width 948 and the grid at height 1053; fixed 50/70 rows give a 120 container with items stretched to their rows; a shorthand with area strings and a minmax(0,1fr) column resolves (offsets 220/520, width 580, height 550); repeat(3, 100px) offsets the third item by 200.
+
+### Verification
+
+- Checks: defaults 2814 / 0 failures -- the baseline was 2808; section 187's 6 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps, on the third attempt: the first failed at build (the stacked fallback referenced a variable outside its signature -- the tranche's own error, fixed by passing the box in); the second failed one check (a minmax(0,1fr) column resolved to width 0: the maximize step had grown the fraction-maxed track by all the free space and the fraction step then divided a remainder of zero -- fraction tracks are now excluded from maximize) and ParityChecks' own grid check failed on the same defect independently; the third attempt was clean.
+- Kevlar anchor: not re-run at this landing; the tranche-boundary run is recorded under section 188.
+- Changed files: engine 2a7dcb3 (csharp/Nct.Layout/Browser/GridFormatting.cs -- the track grammar and resolution; csharp/Nct.Layout/Browser/CssValues.cs -- the grid shorthand expansions; csharp/Nct.Layout/Browser/Cascade.cs -- the wiring; csharp/Nct.Layout/Browser/DocumentLayout.cs -- areas, placement, the stacked fallback); browser d0f8e74 (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 187 and the fetcher's 187 routes). The user's main checkout untouched.
+
+## The static position of an out-of-flow flex child is its sole-item position (Checks section 188, 2026-12-07)
+
+Context. Cluster K3, absolute family. An absolutely positioned child of a flex container with auto insets takes its static position, which for a flex container is its position as the sole flex item; NCT recorded the container's content origin, so a centred 1x1 hidden span in a 400x60 centred flex container sat at (0,0) against Chrome's (199.5,29.5) -- the Vector hidden label's placement half, and arXiv's sr-only skip link ((23,5) against Chrome's (1256,25)). Containing-block resolution through a static intermediate already matched. This closes the K3 tranche: sections 180-188, nine landings.
+
+Product change. LayoutFlexChildren's out-of-flow collection site computes the sole-item position: the child is measured at its fit-content size (an intrinsic width when its width is auto, then a probe layout at that width in a throwaway PositionedScope, which registers nothing), and the recorded static position applies justify-content along the main axis and align-items / align-self across it, on margin-box extents. With an indefinite container height the extent falls back to the child's own outer size, which centres nothing; the definite cases (fixed-height bars and buttons) are exact.
+
+Fixture: Checks section 188 (2 checks, served page): the centred 1x1 abspos span lands at (199.5,29.5); a flex-end container's 10x10 abspos child lands at the end offsets (390,50).
+
+### Verification
+
+- Checks: defaults 2816 / 0 failures -- the baseline was 2814; section 188's 2 checks are the only additions. ParityChecks exit 0. Gates ran with explicit worktree paths (C:\dev\nct-yt1), build and run as separate steps, first attempt clean.
+- Kevlar anchor: bb-replay on the captured pair, rebuilt against this tree -- pass completes with 0 diagnostics, settled state {elements: 1315}, identical to the last recorded state.
+- Re-measurement: snapshot 20261207-065444-7d782ae7 published via tools\refresh-shortcuts.ps1 from the worktree (browser a62bb4c, engine acece6b, dirty=false); arXiv, Wikipedia, Gutenberg and sqlite re-run with the census instrument settings (raw outputs in C:\dev\sf-census-k3 on the rig). Paired / within / median edge / height-exact, census -> K3: arXiv 351/0/26.94/318 -> 351/271/0.43/320 (median |dy| 26.94 -> 0.09; the page ride is gone); Wikipedia 1117/20/490.95/881 -> 1120/202/5.24/962 (median |dy| 452.37 -> 3.05; the Main Page rotates between captures); Gutenberg 333/3/219.49/138 -> 334/11/218.65/166 (no box displaced by more than ~365 px and none at the document top -- the footer-at-top signature is gone; the remaining error is a card-rail height ride, the line-clamp transfer's territory and the K2 tail, not positioning); sqlite 103/1/81.44/74 -> 104/47/4.04/75 (median |dy| 81.44 -> 0.38; the +105 header shift is gone; the tail is content-height accumulation below the header plus K6/K7). Fixture spot re-runs on the final snapshot: f3b, x1a, x5 and d1 exit 0 (all failed before the tranche); the full sqlite header fixture f4b matches Chrome box for box on every element and exits 1 only on the BODY layoutRect convention (NCT (8,8) vs Chrome (0,0); client rects identical -- the census's standing root-box capture asymmetry). The K3 remainder is named in the investigation (h) K3 addendum: a replaced element as a flex child takes the inline-run path (+4 px line-box height; the arXiv header link's 43 vs 39), the section 185 mid-run float approximation, grid negative lines / named lines, and this section's indefinite-height fallback.
+- Changed files: engine acece6b (csharp/Nct.Layout/Browser/DocumentLayout.cs -- the flex collection site); browser a62bb4c (external/nct-layout-engine pointer, src/Nct.Browser.Checks/Program.cs -- section 188 and the fetcher's 188 routes), the investigation (h) K3 addendum and the section 180-188 entries. The user's main checkout untouched.
