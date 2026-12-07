@@ -82,6 +82,40 @@ internal static class SvgImageRasterizer
     /// black). Any failure here falls back to the empty map --
     /// presentation attributes still paint -- rather than losing
     /// the image.</summary>
+    /// <summary>Whether the fetched image is an SVG document whose
+    /// root carries a viewBox and neither an absolute width nor
+    /// height -- an intrinsic aspect ratio with no intrinsic size.
+    /// The raster size is then a fitted default (see IntrinsicSize),
+    /// not a natural size, and the loading page's layout applies
+    /// the ratio-only default sizing. Raster formats, and SVGs
+    /// with an absolute dimension (one dimension plus the viewBox
+    /// ratio fixes the other -- a real natural size), are
+    /// natural-sized.</summary>
+    public static bool IsRatioOnly(FetchedPage fetched)
+    {
+        if (!LexborHtmlParser.IsAvailable) return false;
+        if (!LooksLikeSvg(fetched)) return false;
+        lock (Gate)
+        {
+            try
+            {
+                var result = new BrowserDocumentSlot().Load(Parser, fetched.Bytes, "utf-8");
+                var document = result.Document;
+                if (document is null) return false;
+                var svg = document.Descendants(document.DocumentNode)
+                    .FirstOrDefault(n => string.Equals(n.Name, "svg", StringComparison.OrdinalIgnoreCase));
+                if (svg is null) return false;
+                if (ParseLength(svg.GetAttribute("width")) is not null || ParseLength(svg.GetAttribute("height")) is not null) return false;
+                if (svg.GetAttribute("viewBox") is not { } vb) return false;
+                var parts = vb.Split([' ', ',', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+                return parts.Length == 4
+                    && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var vbW) && vbW > 0
+                    && double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var vbH) && vbH > 0;
+            }
+            catch { return false; }
+        }
+    }
+
     private static IReadOnlyDictionary<string, ComputedStyle> ImageStyles(BrowserDocument document, FetchedPage fetched, int width, int height)
     {
         try

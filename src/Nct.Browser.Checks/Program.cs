@@ -3402,7 +3402,10 @@ else Console.WriteLine("skip: lexbor or JSC unavailable - URL/Image checks not r
 // inline <svg> painted. The decode path now falls back to
 // rasterizing the file with the inline painter (SvgImageRasterizer):
 // the root's width/height give the intrinsic size; a viewBox-only
-// SVG fits the default object size (300x150) preserving ratio.
+// SVG's RASTER fits the default object size (300x150) preserving
+// ratio -- but it has no natural size, so since section 218 its
+// BOX fills the containing block's width with the height through
+// the ratio (the ratio-only default sizing), not the fitted size.
 // A genuinely undecodable resource still reports the diagnostic.
 if (LexborHtmlParser.IsAvailable)
 {
@@ -3419,7 +3422,7 @@ if (LexborHtmlParser.IsAvailable)
     var iconBox = svgImgView.Layout!.Fragments.First(f => f.SourceNodeId == iconNode.Id && f.Text is null).BorderBox;
     var ratioBox = svgImgView.Layout!.Fragments.First(f => f.SourceNodeId == ratioNode.Id && f.Text is null).BorderBox;
     Check(Math.Abs(iconBox.Width - 40) < 0.6 && Math.Abs(iconBox.Height - 20) < 0.6, $"svg-img: width/height attributes give the intrinsic size (box {iconBox.Width}x{iconBox.Height})");
-    Check(Math.Abs(ratioBox.Width - 150) < 0.6 && Math.Abs(ratioBox.Height - 150) < 0.6, $"svg-img: a viewBox-only SVG fits 300x150 preserving ratio (box {ratioBox.Width}x{ratioBox.Height})");
+    Check(Math.Abs(ratioBox.Width - 784) < 0.6 && Math.Abs(ratioBox.Height - 784) < 0.6, $"svg-img: a viewBox-only SVG has no natural size -- the box fills the containing width, height through the ratio (section 218; box {ratioBox.Width}x{ratioBox.Height})");
     using var svgSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
     svgImgView.Paint(svgSurface.Canvas, 800);
     svgSurface.Canvas.Flush();
@@ -16321,6 +16324,55 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("217: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 218: ratio-only default sizing (simple-first geometry stage,
+// block step 7 item 3; the K1 remainder). A viewBox-only SVG img
+// has an intrinsic ratio and no intrinsic size: the host's
+// rasterizer fits it within the default object size (300x150) to
+// paint it, and layout took that fitted size as a natural size --
+// a bare such img measured 300x135 where Chrome fills the
+// containing block's width and derives the height through the
+// ratio (1280x575.89 at this viewport; the K1 svg fixture's d2,
+// the battery's one divergent case since section 179). The
+// intrinsic contract now expresses ratio-only end to end: the
+// rasterizer reports it (an SVG root with a viewBox and no
+// absolute dimension), the view records it per node, box
+// generation carries it on the box, and layout fills the
+// containing block's width when neither a CSS size nor a definite
+// height governs -- the height then derives through the ratio by
+// the existing transfer. The definite-height transfer (r5, the
+// section 176 shape), a CSS width (r4), the dimension attributes
+// (r3) and a one-absolute-dimension SVG (r7: a real natural size)
+// are the controls. The intrinsic (max-content) measure still
+// contributes the fitted size for a ratio-only img -- a
+// shrink-to-fit context has no containing width to fill at
+// measure time; recorded as this item's remainder.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ratio218Fetcher = new Ratio218Fetcher();
+    using var ratio218View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ratio218Fetcher), ratio218Fetcher, networkGrant);
+    await ratio218View.NavigateAsync(new Uri("http://ratio218.test/"));
+    for (var i = 0; i < 300 && ratio218View.ImageCount < 7; i++) { ratio218View.PumpScriptTasks(); await Task.Delay(10); }
+    ratio218View.Relayout(1280, 800);
+    double W218(string id) => double.Parse((string)ratio218View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H218(string id) => double.Parse((string)ratio218View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W218("r1") - 1280) < 0.6 && Math.Abs(H218("r1") - 576) < 0.6,
+        $"218: page: a bare viewBox-only SVG img fills its container's width (r1 {W218("r1")}x{H218("r1")}, want 1280x576)");
+    Check(Math.Abs(W218("r2") - 400) < 0.6 && Math.Abs(H218("r2") - 180) < 0.6,
+        $"218: page: the fill tracks the container, not the viewport (r2 {W218("r2")}x{H218("r2")}, want 400x180)");
+    Check(Math.Abs(W218("r3") - 100) < 0.6 && Math.Abs(H218("r3") - 45) < 0.6,
+        $"218: page: dimension attributes still govern a ratio-only image (r3 {W218("r3")}x{H218("r3")}, want 100x45)");
+    Check(Math.Abs(W218("r4") - 200) < 0.6 && Math.Abs(H218("r4") - 90) < 0.6,
+        $"218: page: a CSS width derives the height through the ratio (r4 {W218("r4")}x{H218("r4")}, want 200x90)");
+    Check(Math.Abs(W218("r5") - 86.67) < 0.6 && Math.Abs(H218("r5") - 39) < 0.6,
+        $"218: page: a definite height still transfers through the ratio (r5 {W218("r5")}x{H218("r5")}, want 86.67x39)");
+    Check(Math.Abs(W218("r6") - 1280) < 0.6 && Math.Abs(H218("r6") - 576) < 0.6,
+        $"218: page: a ratio-only img inside an inline wrapper fills the same width (r6 {W218("r6")}x{H218("r6")}, want 1280x576)");
+    Check(Math.Abs(W218("r7") - 100) < 0.6 && Math.Abs(H218("r7") - 50) < 0.6,
+        $"218: page: an SVG with one absolute dimension has a natural size and does not fill (r7 {W218("r7")}x{H218("r7")}, want 100x50)");
+}
+else Console.WriteLine("218: skipped (native engines unavailable)");
+
 
 
 
@@ -21121,6 +21173,49 @@ sealed class Pic217Fetcher : PageFetcher
     {
         check(uri);
         lock (requestsGate) imageRequests.Add(uri.OriginalString);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 218 page: a bare viewBox-only SVG
+/// img in two container widths, the governed controls (dimension
+/// attributes, a CSS width, a CSS height), an inline-wrapped img,
+/// and a one-absolute-dimension SVG control.</summary>
+sealed class Ratio218Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>body { margin: 0; font-family: Arial; font-size: 16px; }</style></head><body>"
+        + "<div><img id=\"r1\" src=\"/vb.svg\"></div>"
+        + "<div style=\"width:400px\"><img id=\"r2\" src=\"/vb.svg\"></div>"
+        + "<div><img id=\"r3\" src=\"/vb.svg\" width=\"100\" height=\"45\"></div>"
+        + "<div><img id=\"r4\" src=\"/vb.svg\" style=\"width:200px\"></div>"
+        + "<div><img id=\"r5\" src=\"/vb.svg\" style=\"height:39px\"></div>"
+        + "<div><span><img id=\"r6\" src=\"/vb.svg\"></span></div>"
+        + "<div><img id=\"r7\" src=\"/one.svg\"></div>"
+        + "</body></html>";
+
+    private const string SvgViewBoxOnly = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 246.98 111.12\"><rect width=\"246.98\" height=\"111.12\" fill=\"#c00\"/></svg>";
+    private const string SvgOneDimension = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" viewBox=\"0 0 200 100\"><rect width=\"200\" height=\"100\" fill=\"#00c\"/></svg>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        "/vb.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly)),
+        "/one.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgOneDimension)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
         return Task.FromResult(Serve(uri));
     }
 

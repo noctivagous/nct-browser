@@ -266,6 +266,12 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// under the gate) and disposed with the context.</summary>
     internal List<SKImage> RetiredImages { get; } = [];
     internal Dictionary<string, (double Width, double Height)> ImageSizes { get; } = new(StringComparer.Ordinal);
+    /// <summary>Nodes whose current image has an intrinsic ratio
+    /// but no intrinsic size (a viewBox-only SVG image): the size
+    /// in ImageSizes is the rasterizer's fitted default, not a
+    /// natural size, and the engine's ratio-only default sizing
+    /// applies to the node.</summary>
+    internal HashSet<string> RatioOnlyImages { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, BrowserDocument.Node> SvgRoots { get; } = new(StringComparer.Ordinal);
 
     // ---- Form controls (this navigation's own) ----

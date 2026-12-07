@@ -1326,7 +1326,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 lock (context.ResourceGate)
                 {
                     accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
-                    if (accepted) AcceptImage(context, nodeId, src, image);
+                    if (accepted) AcceptImage(context, nodeId, src, image, SvgImageRasterizer.IsRatioOnly(fetched));
                 }
                 if (!accepted) { image.Dispose(); return; }
                 if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
@@ -1412,7 +1412,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 lock (context.ResourceGate)
                 {
                     accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
-                    if (accepted) AcceptImage(context, nodeId, src, image);
+                    if (accepted) AcceptImage(context, nodeId, src, image, SvgImageRasterizer.IsRatioOnly(fetched));
                 }
                 if (!accepted) { image.Dispose(); return; }
                 if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
@@ -1482,7 +1482,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         lock (context.ResourceGate)
         {
             accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
-            if (accepted) AcceptImage(context, nodeId, src, image);
+            if (accepted) AcceptImage(context, nodeId, src, image, SvgImageRasterizer.IsRatioOnly(fetched));
         }
         if (!accepted) { image.Dispose(); return; }
         if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
@@ -1507,12 +1507,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// image it replaces (disposed with the context, since a paint
     /// may still hold the reference) and recording the source it
     /// came from. Callers hold the resource gate.</summary>
-    private static void AcceptImage(PageContext context, string nodeId, string src, SKImage image)
+    private static void AcceptImage(PageContext context, string nodeId, string src, SKImage image, bool ratioOnly = false)
     {
         if (context.Images.TryGetValue(nodeId, out var replaced)) context.RetiredImages.Add(replaced);
         context.Images[nodeId] = image;
         context.ImageSources[nodeId] = src;
         context.ImageSizes[nodeId] = (image.Width, image.Height);
+        if (ratioOnly) context.RatioOnlyImages.Add(nodeId); else context.RatioOnlyImages.Remove(nodeId);
         context.ImageRevision++;
     }
 
@@ -1522,6 +1523,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context is null) return null;
         lock (context.ResourceGate)
             return context.ImageSizes.TryGetValue(sourceNodeId, out var size) ? size : null;
+    }
+
+    /// <summary>Whether the node's collected image has an
+    /// intrinsic ratio but no intrinsic size (a viewBox-only SVG
+    /// image), for the engine's ratio-only default sizing: the
+    /// recorded size is the rasterizer's fitted default, not a
+    /// natural size.</summary>
+    public bool IsRatioOnly(string sourceNodeId)
+    {
+        var context = current;
+        if (context is null) return false;
+        lock (context.ResourceGate)
+            return context.RatioOnlyImages.Contains(sourceNodeId);
     }
 
     // ---- The SVG geometry contract, host side ----
