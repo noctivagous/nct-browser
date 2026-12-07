@@ -16235,6 +16235,45 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("215: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 216: a replaced element as a flex/grid child stands at its own
+// height (simple-first geometry stage, block step 7 item 1; the K3
+// remainder, CLOSED BY SECTION 209 -- a checks-only section, the
+// section 193 precedent). The K3 remainder named the mechanism: a
+// replaced element as a flex child took the inline-run path and
+// picked up the line box's strut descent, so a flex container
+// whose only child was an img stood 43 tall against Chrome's 39
+// (the arXiv header link's height). Section 209's re-blockification
+// of replaced leaves under flex/grid parents closed it -- the img
+// is a flex item, not a run member, and no strut participates --
+// and the live arXiv link re-measures 39 against Chrome's 39 on
+// this tree. This section pins the closure on the arXiv shape
+// itself (a flex link whose only child is a viewBox-only SVG img
+// at a CSS height), a raster control, a grid child, and the
+// block-container contrast, where the strut DOES apply and the
+// container stands taller: the line-box behaviour both engines
+// agree on, and the proof the flex shapes are not merely taking
+// the block path.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var flex216Fetcher = new Flex216Fetcher();
+    using var flex216View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), flex216Fetcher), flex216Fetcher, networkGrant);
+    await flex216View.NavigateAsync(new Uri("http://flex216.test/"));
+    for (var i = 0; i < 300 && flex216View.ImageCount < 4; i++) { flex216View.PumpScriptTasks(); await Task.Delay(10); }
+    flex216View.Relayout(1280, 800);
+    double H216(string id) => double.Parse((string)flex216View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    double W216(string id) => double.Parse((string)flex216View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(H216("fa") - 39) < 0.6 && Math.Abs(W216("ia") - 86.67) < 0.6,
+        $"216: page: a flex link whose only child is a viewBox-only SVG img stands at the img's height (link {H216("fa")}, img {W216("ia")} wide)");
+    Check(Math.Abs(H216("fb") - 39) < 0.6,
+        $"216: page: a flex container whose only child is a height-set raster img stands at 39 (container {H216("fb")})");
+    Check(Math.Abs(H216("fc") - 35) < 0.6,
+        $"216: page: a grid container's replaced child stands at its own height (container {H216("fc")})");
+    Check(H216("fd") - H216("fa") > 3 && H216("fd") - H216("fa") < 5.5,
+        $"216: page: the same img in a block container keeps the line box's strut descent (block {H216("fd")} against flex {H216("fa")})");
+}
+else Console.WriteLine("216: skipped (native engines unavailable)");
+
 
 
 
@@ -20938,4 +20977,52 @@ sealed class KC151Fetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section 216 page: the arXiv header-link
+/// shape (a flex link whose only child is a viewBox-only SVG img
+/// at a CSS height), a raster flex control, a grid child, and the
+/// block-container contrast.</summary>
+sealed class Flex216Fetcher : PageFetcher
+{
+    private static byte[] Png(int w, int h)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(w, h));
+        surface.Canvas.Clear(SkiaSharp.SKColors.Red);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string Html = "<html><head><style>body { margin: 0; font-family: Arial; font-size: 16px; }</style></head><body>"
+        + "<a id=\"fa\" style=\"display:flex\" href=\"#\"><img id=\"ia\" src=\"/logo.svg\" style=\"height:39px\"></a>"
+        + "<div id=\"fb\" style=\"display:flex\"><img id=\"ib\" src=\"/logo.png\" style=\"height:39px\"></div>"
+        + "<div id=\"fc\" style=\"display:grid\"><img id=\"ic\" width=\"30\" height=\"35\" src=\"/logo.png\"></div>"
+        + "<div id=\"fd\"><img id=\"id\" src=\"/logo.svg\" style=\"height:39px\"></div>"
+        + "</body></html>";
+
+    private const string SvgViewBoxOnly = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 246.98 111.12\"><rect width=\"246.98\" height=\"111.12\" fill=\"#c00\"/></svg>";
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html));
+        if (uri.AbsolutePath == "/logo.svg") return new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly));
+        if (uri.AbsolutePath == "/logo.png") return new FetchedPage(uri, 200, "image/png", null, Png(300, 134));
+        return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
 }
