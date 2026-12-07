@@ -15883,6 +15883,45 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("206: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 207: flex line breaking uses the clamped hypothetical size
+// (simple-first geometry stage, block step 6 item 2; gate family A).
+// Fixture-first verdict: the Wikipedia sister-projects list --
+// display:flex with flex-wrap:wrap, items flex: 1 0 25% with
+// min-width: 20em in a 954px container -- broke in NCT on the
+// UNCLAMPED flex base size (238.5): four items were packed per
+// row and then clamped to 320 in the size array, overflowing the
+// container at 192 tall; Chrome breaks lines on the hypothetical
+// main size (the flex base clamped by min/max, flexbox 9.3) and
+// lays two grown 477px items per row, 384 tall. ResolveMain's
+// line breaking summed the raw base while its own size array
+// started from the clamped value; the breaking now clamps the
+// same way. A max-width shape pins the other clamp direction and
+// an unclamped control guards the plain path.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var flex207Fetcher = new Flex207Fetcher();
+    using var flex207View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), flex207Fetcher), flex207Fetcher, networkGrant);
+    await flex207View.NavigateAsync(new Uri("http://flex207.test/"));
+    double X207(string id) => double.Parse((string)flex207View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double Y207(string id) => double.Parse((string)flex207View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double W207(string id) => double.Parse((string)flex207View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H207(string id) => double.Parse((string)flex207View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Y207("a2") - Y207("a1")) < 0.01 && Math.Abs(X207("a2") - X207("a1") - 475) < 0.01,
+        $"207: page: the min-clamped items break two per row and grow to fill it (a2 at {X207("a2") - X207("a1")}, same row {Y207("a2") - Y207("a1")})");
+    Check(Math.Abs(Y207("a3") - Y207("a1") - 20) < 0.01,
+        $"207: page: the third min-clamped item wraps to the second row (got {Y207("a3") - Y207("a1")})");
+    Check(Math.Abs(Y207("a5") - Y207("a1") - 40) < 0.01 && Math.Abs(H207("ca") - 60) < 0.01,
+        $"207: page: six min-clamped items make three rows (a5 at {Y207("a5") - Y207("a1")}, container {H207("ca")})");
+    Check(Math.Abs(W207("b1") - 200) < 0.01 && Math.Abs(Y207("b2") - Y207("b1")) < 0.01 && Math.Abs(X207("b2") - X207("b1") - 200) < 0.01,
+        $"207: page: the max-clamped items break two per row at the max (b1 {W207("b1")}, b2 at {X207("b2") - X207("b1")})");
+    Check(Math.Abs(Y207("b3") - Y207("b1") - 20) < 0.01,
+        $"207: page: the third max-clamped item wraps (got {Y207("b3") - Y207("b1")})");
+    Check(Math.Abs(Y207("c4") - Y207("c1")) < 0.01 && Math.Abs(X207("c4") - X207("c1") - 300) < 0.01,
+        $"207: page: unclamped items still break on their base size (c4 at {X207("c4") - X207("c1")})");
+}
+else Console.WriteLine("207: skipped (native engines unavailable)");
+
 
 
 
@@ -18063,6 +18102,41 @@ sealed class List206Fetcher : PageFetcher
         "<li id=\"m2\"><a href=\"#\">B</a><ul id=\"n4\" style=\"margin-top: 6px\"><li><a href=\"#\">Sub</a></li></ul></li>" +
         "<li id=\"m3\"><a href=\"#\">C</a></li>" +
         "</ul></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 207 page: flex-wrap line breaking
+/// against a min-width clamp (the Wikipedia sister-projects shape),
+/// a max-width clamp, and an unclamped control.</summary>
+sealed class Flex207Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; }" +
+        "#ca { display: flex; flex-wrap: wrap; width: 950px; }" +
+        "#ca > div { flex: 1 0 25%; min-width: 320px; height: 20px; }" +
+        "#cb { display: flex; flex-wrap: wrap; width: 500px; }" +
+        "#cb > div { flex: 0 0 60%; max-width: 200px; height: 20px; }" +
+        "#cc { display: flex; flex-wrap: wrap; width: 500px; }" +
+        "#cc > div { flex: 0 0 100px; height: 20px; }" +
+        "</style></head><body>" +
+        "<div id=\"ca\"><div id=\"a1\"></div><div id=\"a2\"></div><div id=\"a3\"></div><div id=\"a4\"></div><div id=\"a5\"></div><div id=\"a6\"></div></div>" +
+        "<div id=\"cb\"><div id=\"b1\"></div><div id=\"b2\"></div><div id=\"b3\"></div><div id=\"b4\"></div></div>" +
+        "<div id=\"cc\"><div id=\"c1\"></div><div id=\"c2\"></div><div id=\"c3\"></div><div id=\"c4\"></div></div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
