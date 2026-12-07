@@ -16425,6 +16425,61 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("219: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 220: object-fit and object-position in the replaced paint
+// (simple-first geometry stage, block step 7 item 5; the leads
+// item 5b, DebConf). The img BOX was exact and the paint inside
+// it stretched the raster to the content box whatever the style
+// said -- FragmentPainter drew fill unconditionally. The paint
+// now computes the concrete object size per CSS Images (fill,
+// contain, cover, none, scale-down), places it per
+// object-position and clips to the content box, in both the img
+// path and the image-button control path. Pixel-pinned at the
+// paint level, in the section 65 manner: the source is 100x100,
+// red on the left half and blue on the right, with a white dot
+// at (25, 25) -- the dot's landing place separates the fits
+// (under fill it stretches to (50, 25) of a 200x100 box; under
+// contain it sits at (75, 25), the object letterboxed; under
+// cover at (50, 0), the object overflowing vertically; under
+// none and a fitting scale-down at (75, 25) with the page
+// background beside it). The page background is dark grey so
+// unpainted box area is distinguishable from the dot.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fit220Fetcher = new Fit220Fetcher();
+    using var fit220View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fit220Fetcher), fit220Fetcher, networkGrant);
+    await fit220View.NavigateAsync(new Uri("http://fit220.test/"));
+    for (var i = 0; i < 300 && fit220View.ImageCount < 7; i++) { fit220View.PumpScriptTasks(); await Task.Delay(10); }
+    fit220View.Relayout(1280, 800);
+    double RX220(string id) => double.Parse((string)fit220View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double RY220(string id) => double.Parse((string)fit220View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    using var fit220Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1280, 800));
+    fit220View.Paint(fit220Surface.Canvas, 1280);
+    fit220Surface.Canvas.Flush();
+    using var fit220Snapshot = fit220Surface.Snapshot();
+    using var fit220Bitmap = SkiaSharp.SKBitmap.FromImage(fit220Snapshot);
+    SkiaSharp.SKColor Px220(string id, int dx, int dy) => fit220Bitmap.GetPixel((int)RX220(id) + dx, (int)RY220(id) + dy);
+    bool IsWhite220(SkiaSharp.SKColor p) => p.Red > 200 && p.Green > 200 && p.Blue > 200;
+    bool IsRed220(SkiaSharp.SKColor p) => p.Red > 150 && p.Green < 100 && p.Blue < 100;
+    bool IsBlue220(SkiaSharp.SKColor p) => p.Blue > 150 && p.Red < 100 && p.Green < 100;
+    bool IsGrey220(SkiaSharp.SKColor p) => p.Red is > 30 and < 90 && Math.Abs(p.Red - p.Green) < 12 && Math.Abs(p.Green - p.Blue) < 12;
+    Check(IsWhite220(Px220("f1", 75, 25)) && IsGrey220(Px220("f1", 25, 25)) && IsBlue220(Px220("f1", 125, 20)) && IsRed220(Px220("f1", 60, 80)),
+        $"220: paint: contain letterboxes the whole image inside the box (f1 dot {Px220("f1", 75, 25)}, beside {Px220("f1", 25, 25)})");
+    Check(IsWhite220(Px220("f2", 50, 1)) && IsRed220(Px220("f2", 50, 25)) && IsBlue220(Px220("f2", 150, 25)),
+        $"220: paint: cover fills the box and crops the overflow (f2 dot {Px220("f2", 50, 1)}, below {Px220("f2", 50, 25)})");
+    Check(IsWhite220(Px220("f3", 50, 25)) && IsRed220(Px220("f3", 25, 60)) && IsBlue220(Px220("f3", 175, 60)),
+        $"220: paint: fill (the default) still stretches to the box (f3 dot {Px220("f3", 50, 25)})");
+    Check(IsWhite220(Px220("f4", 75, 25)) && IsGrey220(Px220("f4", 25, 25)),
+        $"220: paint: none paints at natural size, centered by default (f4 dot {Px220("f4", 75, 25)})");
+    Check(IsWhite220(Px220("f5", 75, 25)) && IsGrey220(Px220("f5", 25, 25)),
+        $"220: paint: scale-down with room to spare behaves as none (f5 dot {Px220("f5", 75, 25)})");
+    Check(IsWhite220(Px220("f6", 12, 12)) && IsBlue220(Px220("f6", 40, 40)),
+        $"220: paint: scale-down without room behaves as contain (f6 dot {Px220("f6", 12, 12)})");
+    Check(IsWhite220(Px220("f7", 25, 25)) && IsGrey220(Px220("f7", 175, 50)) && IsBlue220(Px220("f7", 75, 80)),
+        $"220: paint: object-position moves the concrete object (f7 dot {Px220("f7", 25, 25)}, past the object {Px220("f7", 175, 50)})");
+}
+else Console.WriteLine("220: skipped (native engines unavailable)");
+
 
 
 
@@ -21307,6 +21362,60 @@ sealed class Cell219Fetcher : PageFetcher
         "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         "/logo.png" => new FetchedPage(uri, 200, "image/png", null, Png(18, 18)),
         "/wide.png" => new FetchedPage(uri, 200, "image/png", null, Png(60, 20)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 220 page: one 100x100 source
+/// (red left half, blue right half, a white dot at (25, 25))
+/// shown under each object-fit value and one object-position,
+/// on a dark grey page.</summary>
+sealed class Fit220Fetcher : PageFetcher
+{
+    private static byte[] Quad()
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(100, 100));
+        var canvas = surface.Canvas;
+        using var red = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(220, 30, 30) };
+        using var blue = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(30, 30, 220) };
+        using var white = new SkiaSharp.SKPaint { Color = SkiaSharp.SKColors.White };
+        canvas.DrawRect(new SkiaSharp.SKRect(0, 0, 50, 100), red);
+        canvas.DrawRect(new SkiaSharp.SKRect(50, 0, 100, 100), blue);
+        canvas.DrawCircle(25, 25, 5, white);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string Html = "<html><head><style>body { margin: 0; background: #333333; } div { line-height: 0; }</style></head><body>"
+        + "<div><img id=\"f1\" src=\"/quad.png\" style=\"width:200px;height:100px;object-fit:contain\"></div>"
+        + "<div><img id=\"f2\" src=\"/quad.png\" style=\"width:200px;height:100px;object-fit:cover\"></div>"
+        + "<div><img id=\"f3\" src=\"/quad.png\" style=\"width:200px;height:100px\"></div>"
+        + "<div><img id=\"f4\" src=\"/quad.png\" style=\"width:200px;height:100px;object-fit:none\"></div>"
+        + "<div><img id=\"f5\" src=\"/quad.png\" style=\"width:200px;height:100px;object-fit:scale-down\"></div>"
+        + "<div><img id=\"f6\" src=\"/quad.png\" style=\"width:50px;height:50px;object-fit:scale-down\"></div>"
+        + "<div><img id=\"f7\" src=\"/quad.png\" style=\"width:200px;height:100px;object-fit:contain;object-position:left top\"></div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        "/quad.png" => new FetchedPage(uri, 200, "image/png", null, Quad()),
         _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
     };
 

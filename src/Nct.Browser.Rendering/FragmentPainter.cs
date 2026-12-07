@@ -74,7 +74,7 @@ public static class FragmentPainter
     /// <summary>Paints the fragments onto any canvas (a live view surface, or a
     /// bitmap for export). The caller owns clearing and scaling.</summary>
     /// <param name="images">Optional decoded-image lookup by source node id; a
-    /// box fragment with an image draws it into its content box (object-fit: fill).</param>
+    /// box fragment with an image draws it into its content box under the element's object-fit and object-position.</param>
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
@@ -213,7 +213,7 @@ public static class FragmentPainter
                 {
                     var content = fragment.ContentBox;
                     if (PaintTrace.Enabled) PaintTrace.Images++;
-                    canvas.DrawImage(image, new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
+                    PaintReplacedImage(canvas, image, content, style);
                 }
                 if (fragment.SourceNodeId is { } svgNodeId && document is not null
                     && svgRoots is not null && svgRoots.TryGetValue(svgNodeId, out var svgNode))
@@ -250,7 +250,7 @@ public static class FragmentPainter
                 if (fragment.SourceNodeId is { } controlNodeId && controls?.Invoke(controlNodeId) is { } controlInfo)
                 {
                     if (PaintTrace.Enabled) PaintTrace.Controls++;
-                    PaintControl(canvas, fragment, controlInfo, images?.Invoke(controlNodeId));
+                    PaintControl(canvas, fragment, controlInfo, images?.Invoke(controlNodeId), style);
                 }
             }
             else
@@ -536,7 +536,104 @@ public static class FragmentPainter
     /// a text input's value (or its placeholder, grayed) clipped to the
     /// content box, with the caret when focused; a button's label,
     /// centred. A focused control gets an accent ring inside its border.</summary>
-    private static void PaintControl(SKCanvas canvas, Fragment fragment, ControlPaintInfo info, SKImage? image = null)
+    /// <summary>Paints a replaced element's image into its content
+    /// box under object-fit and object-position (CSS Images):
+    /// fill stretches the image to the box (the default); contain
+    /// scales it whole inside the box (letterboxed); cover scales
+    /// it to fill the box, cropping the overflow; none paints it
+    /// at its natural size; scale-down is none when the natural
+    /// size fits the box, else contain. The concrete object size
+    /// is placed per object-position and the paint is clipped to
+    /// the content box, which is where cover and none crop.
+    /// Before section 220 the paint always stretched (fill),
+    /// whatever the style said: the box was exact and the picture
+    /// inside it was not (the DebConf banner, leads item 5b).</summary>
+    private static void PaintReplacedImage(SKCanvas canvas, SKImage image, Rect content, ComputedStyle? style)
+    {
+        var box = new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height));
+        double bw = content.Width, bh = content.Height, iw = image.Width, ih = image.Height;
+        if (iw <= 0 || ih <= 0 || bw <= 0 || bh <= 0) { canvas.DrawImage(image, box); return; }
+        double ow, oh;
+        switch ((style?.Get("object-fit") ?? "fill").Trim().ToLowerInvariant())
+        {
+            case "contain": { double s = Math.Min(bw / iw, bh / ih); ow = iw * s; oh = ih * s; break; }
+            case "cover": { double s = Math.Max(bw / iw, bh / ih); ow = iw * s; oh = ih * s; break; }
+            case "none": ow = iw; oh = ih; break;
+            case "scale-down":
+                if (iw <= bw && ih <= bh) { ow = iw; oh = ih; }
+                else { double s = Math.Min(bw / iw, bh / ih); ow = iw * s; oh = ih * s; }
+                break;
+            default: ow = bw; oh = bh; break;
+        }
+        var (offX, offY) = ObjectPositionOffset(style?.Get("object-position"), bw - ow, bh - oh, bw, bh);
+        double dx = content.X + offX, dy = content.Y + offY;
+        canvas.Save();
+        canvas.ClipRect(box);
+        canvas.DrawImage(image, new SKRect((float)dx, (float)dy, (float)(dx + ow), (float)(dy + oh)));
+        canvas.Restore();
+    }
+
+    /// <summary>Resolves object-position to the concrete object's
+    /// offset from the content box's top-left. freeX/freeY are the
+    /// free space per axis (box minus object; negative when the
+    /// object overflows, as under cover). A percentage aligns the
+    /// same relative point of object and box -- an offset of
+    /// free * p; a bare length is an offset from the start edge;
+    /// the keyword forms pair a keyword with an optional offset
+    /// from that edge (a percentage offset there is of the box's
+    /// own size). An axis no value names is centered; the default
+    /// is 50% 50%.</summary>
+    private static (double X, double Y) ObjectPositionOffset(string? raw, double freeX, double freeY, double boxW, double boxH)
+    {
+        double? x = null, y = null;
+        if (raw is not null)
+        {
+            var tokens = raw.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                var token = tokens[i].ToLowerInvariant();
+                if (token is "left" or "right")
+                {
+                    double off = 0;
+                    if (i + 1 < tokens.Length && TryPositionLength(tokens[i + 1], boxW, out var edge)) { off = edge; i++; }
+                    x = token == "left" ? off : freeX - off;
+                }
+                else if (token is "top" or "bottom")
+                {
+                    double off = 0;
+                    if (i + 1 < tokens.Length && TryPositionLength(tokens[i + 1], boxH, out var edge)) { off = edge; i++; }
+                    y = token == "top" ? off : freeY - off;
+                }
+                else if (token == "center")
+                {
+                    if (x is null) x = freeX / 2; else if (y is null) y = freeY / 2;
+                }
+                else if (!token.EndsWith('%') && TryPositionLength(token, 0, out var len))
+                {
+                    if (x is null) x = len; else if (y is null) y = len;
+                }
+                else if (token.EndsWith('%') && double.TryParse(token[..^1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var pct))
+                {
+                    if (x is null) x = freeX * pct / 100; else if (y is null) y = freeY * pct / 100;
+                }
+            }
+        }
+        return (x ?? freeX / 2, y ?? freeY / 2);
+    }
+
+    /// <summary>A position component as a length: a percentage
+    /// resolves against the given basis (the box's size, for the
+    /// keyword-offset form); a px length or a bare number is
+    /// itself. Other units do not resolve here.</summary>
+    private static bool TryPositionLength(string token, double basis, out double value)
+    {
+        value = 0;
+        if (token.EndsWith('%') && double.TryParse(token[..^1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var pct)) { value = basis * pct / 100; return true; }
+        var number = token.EndsWith("px", StringComparison.OrdinalIgnoreCase) ? token[..^2] : token;
+        return double.TryParse(number, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out value);
+    }
+
+    private static void PaintControl(SKCanvas canvas, Fragment fragment, ControlPaintInfo info, SKImage? image = null, ComputedStyle? style = null)
     {
         if (info.Kind == ControlKind.Hidden) return;
         if (info.Disabled)
@@ -545,14 +642,14 @@ public static class FragmentPainter
             // layer (the focus ring below stays outside it — a disabled
             // control is never focused, so none is drawn).
             canvas.SaveLayer(new SKPaint { Color = new SKColor(0, 0, 0, 150) });
-            PaintControlContent(canvas, fragment, info, image);
+            PaintControlContent(canvas, fragment, info, image, style);
             canvas.Restore();
             return;
         }
-        PaintControlContent(canvas, fragment, info, image);
+        PaintControlContent(canvas, fragment, info, image, style);
     }
 
-    private static void PaintControlContent(SKCanvas canvas, Fragment fragment, ControlPaintInfo info, SKImage? image)
+    private static void PaintControlContent(SKCanvas canvas, Fragment fragment, ControlPaintInfo info, SKImage? image, ComputedStyle? style = null)
     {
         var content = fragment.ContentBox;
         var typeface = FontResolver.Resolve(info.Face);
@@ -781,7 +878,7 @@ public static class FragmentPainter
         else if (info.Kind == ControlKind.ImageButton)
         {
             if (image is not null)
-                canvas.DrawImage(image, new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
+                PaintReplacedImage(canvas, image, content, style);
         }
         else if (info.Kind == ControlKind.Select)
         {
