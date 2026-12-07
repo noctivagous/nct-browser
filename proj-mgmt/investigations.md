@@ -803,6 +803,124 @@ Evidence reference.
     inventory, and the -5-per-story drift all agree); the
     quirks inheritance cut-off is the standard mechanism and is
     the fixture question.
+    Step 2 (2026-12-07): the fixture question is ANSWERED
+    and the cluster is worked -- and the owed viewport-clean
+    HN re-run came first, because it changed what the census
+    numbers mean. THE INVALID VERDICT, ROOT-CAUSED: the
+    compare judges each dump's page.layoutViewport; the
+    Chrome capture fills that field from
+    documentElement.clientWidth/clientHeight, and CSSOM View
+    gives the root element the viewport special case only in
+    no-quirks documents -- in quirks mode the special case
+    moves to body, and the root's clientHeight is its own
+    padding-box height. Probe pages through both engines
+    (C:\dev\k4-fix on the rig) pin it exactly: quirks mode
+    with 2000px of content records 1280x2016 on the Chrome
+    side while its body clientHeight and innerHeight read
+    800; standards probes read 800 throughout. Both engines
+    laid HN out against 1280x800; the field is metadata only
+    (the root element is excluded from both dumps). RUN-SETUP
+    FIX (no product change): the Chrome dump's layoutViewport
+    is set to the same dump's page.viewport (innerWidth /
+    innerHeight; DSF 1, device metrics pinned) before the
+    offline compare. VALID BASELINE (2026-12-07, snapshot
+    20261207-065444-7d782ae7, browser a62bb4c / engine
+    acece6b): paired 712 / within 3 / median edge error
+    179.24 (layout category, max of the four edge deltas) /
+    height-exact 671 / only-in-Chrome 32 / only-in-NCT 0.
+    The census's indicative numbers (706/3/173.17/666/32)
+    stand as read.
+    FIXTURES (fourteen local pages: quirks and standards
+    variants of seven shapes, C:\dev\k4-fix): the census's
+    standard explanation is confirmed for one signature,
+    refined for the second, and the third is not a quirks
+    mechanism at all. Chrome's computed styles settle the
+    model: the center element computes text-align:
+    -webkit-center (a distinct value, returned verbatim by
+    getComputedStyle); a table's INHERITED text-align reads
+    start when the inherited value is -webkit-center (either
+    mode) or the document is quirks (any value); a plain
+    author center inherits into a standards-mode table
+    normally; and an author text-align: center never moves a
+    table box in either mode -- only -webkit-center centres
+    block-level children, tables and fixed-width blocks
+    alike, and it keeps centring through plain descendants
+    (a div inside center centres its own block child) and
+    inside a cell (HN's vote-arrow center centres its div in
+    Chrome; NCT placed it at the cell edge). NCT before the
+    fix had none of this: no compatibility-mode
+    representation anywhere (the importer dropped the
+    doctype with the diagnostic "compatibility mode is not
+    represented"), center computed plain center, and block
+    layout centred a TABLE child under any center-valued
+    container -- the fixture shapes diverged from Chrome in
+    five distinct ways.
+    FIXED, section 189 (engine 9feaefd, browser a3fe72d):
+    the mode is represented end to end -- lexbor computes
+    it (its document compat_mode, tokenizer force-quirks
+    included); the native shim emits it as event kind 7
+    ahead of the walk; ParsedHtml carries it; HtmlImport
+    records it on BrowserDocument.CompatMode; script reads
+    it as document.compatMode (BackCompat for quirks,
+    CSS1Compat otherwise, limited-quirks included --
+    Chrome-probed). The center UA rule yields
+    -webkit-center; the cascade cuts text-align inheritance
+    into a table box under quirks (any value) or an
+    inherited -webkit-center (any mode), the table's own
+    cascaded value untouched and inheriting into its cells
+    normally; block layout centres block-level children
+    only under -webkit-center; inline layout maps
+    -webkit-center to center. The doctype NODE is still not
+    kept (document.doctype stays null); only the mode is
+    recorded.
+    SPACER ROWS. HN's 32 missing boxes are exactly its
+    cell-less rows: thirty spacer rows at height:5px, the
+    10px row in #hnmain and the 10px morespace row. Chrome
+    boxes them in BOTH modes, as it boxes a row whose only
+    cell is empty when the height is on the row; NCT
+    generated row heights from cells alone, so both shapes
+    collapsed to zero height and vanished from the dump.
+    FIXED, section 190 (engine 295d713, browser 327a193):
+    a row element's specified height is the row's minimum
+    height (CSS 2.1 17.5.3) -- TableFormatting seeds the
+    row tracks with the minimums the table site resolves
+    from each row's height (lengths only; percentages
+    behave as auto against the indefinite table height);
+    taller cell content still wins.
+    Gates: each landing green (Checks 2816 -> 2830 ->
+    2840, 0 failures; ParityChecks exit 0 at both).
+    Kevlar anchor at the tranche boundary: bb-replay pass
+    done, 0 diagnostics, settled at 1315 elements -- the
+    recorded state, unchanged.
+    Re-measurement (same instrument settings and the same
+    run-setup correction; snapshot 20261207-073634-fa95aa6b,
+    browser 327a193 / engine 295d713, dirty=false; raw
+    outputs in C:\dev\k4-work on the rig; HN rotates between
+    captures, so the paired count moves): 712/3/179.24/671
+    with 32 only-in-Chrome -> 744/523/0.40/707 with 0
+    (paired / within / median edge / height-exact /
+    only-in-Chrome). Body dh: census -174 -> -4 (its dx/dy
+    of 8 is the recorded Chrome-side capture artifact). All
+    three census signatures are gone from the live page.
+    K4 REMAINDER (named): (i) the header logo cell: the
+    anchor wrapping the 20px logo img measures 42.8 wide in
+    NCT against Chrome's 20 (the img itself is 20x20 in
+    both), the cell follows it (46.8 vs 24), and the
+    header's inline content shifts ~22.6px -- all 13
+    beyond-20px boxes in the after run are this cell and
+    its dependents. Not a quirks mechanism and not one of
+    the cluster's signatures: an inline-measurement question
+    around an anchor wrapping a block replaced element,
+    mechanism not isolated. (ii) One footer table sits at
+    dy +6 with dh 0 (four boxes, its row and cell included).
+    (iii) The remaining beyond-tolerance mass is the
+    recorded font-metric drift class (157 of 228 beyond-1px
+    boxes at <= 2px by the max-edge measure). (iv) The
+    doctype node itself is not represented (document.doctype
+    null); only the mode is. (v) A table's align attribute
+    still maps to text-align as a presentational hint where
+    a browser maps align=center on a table to auto margins
+    -- unprobed, no HN share.
   - K5 Stylesheet loading -- `@import` dropped: kernel.org.
     NCT's own stderr diagnostic: `Style: at-rule without a
     block skipped: @import "normalize.css"`. Proven
