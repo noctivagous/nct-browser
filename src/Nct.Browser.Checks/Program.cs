@@ -15964,6 +15964,58 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("208: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 209: replaced leaves are flex/grid items, and whitespace-only
+// runs are not items (simple-first geometry stage, block step 6
+// item 5; the leads investigation's OpenStreetMap item).
+// Fixture-first verdict, two mechanisms. (1) BoxGeneration
+// blockifies inline-level children of flex/grid parents BEFORE
+// the element branches, and the img/canvas/iframe/svg branches
+// then re-assign InlineBlock for display:inline -- so a
+// display:inline image inside a flex container kept an
+// inline-level kind, joined the container's inline run as a run
+// member instead of becoming an item, and stacked with the run's
+// text: the OSM title anchor (display:inline-flex, img + text)
+// measured 63 tall against Chrome's 35, and two images in a plain
+// flex row picked up the run's strut descent (39 against 35).
+// The replaced leaves are blockified again just before the box is
+// added; form controls are NOT re-blockified (their run-entry
+// path in flex layout is established, section 188). (2) A
+// whitespace-only text run between two items became an item and
+// attracted gaps on both sides (+4.4 on the anchor, +4.3 on the
+// second item); per item construction an anonymous item
+// containing only whitespace is not rendered -- Chrome drops it
+// under white-space: pre and pre-wrap too (measured), so the
+// entry loops drop such runs unconditionally, in grid as in flex
+// (in grid the phantom run took a track and wrapped the next
+// item to a second row). The containers' own intrinsic measures
+// walk the same children, so they skip whitespace-only text
+// children of flex/grid containers too, and such children no
+// longer count for the gap term -- an inline-flex anchor's
+// fit-content width carried the same +4 phantom after its items
+// were already right.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var flex209Fetcher = new Flex209Fetcher();
+    using var flex209View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), flex209Fetcher), flex209Fetcher, networkGrant);
+    await flex209View.NavigateAsync(new Uri("http://flex209.test/"));
+    double X209(string id) => double.Parse((string)flex209View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double Y209(string id) => double.Parse((string)flex209View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double W209(string id) => double.Parse((string)flex209View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H209(string id) => double.Parse((string)flex209View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(H209("a") - 35) < 0.01 && Math.Abs(H209("t") - 35) < 0.01 && Math.Abs(Y209("im") - Y209("a")) < 0.01,
+        $"209: page: an img and text in an inline-flex anchor form one row (anchor {H209("a")}, heading {H209("t")})");
+    Check(Math.Abs(X209("bs2") - X209("b") - W209("bs1") - 4) < 0.6 && Math.Abs(W209("b") - W209("bs1") - 4 - W209("bs2")) < 0.6,
+        $"209: page: a whitespace-only run between flex items is not an item (second item at {X209("bs2") - X209("b")}, anchor {W209("b")})");
+    Check(Math.Abs(H209("c") - 35) < 0.01 && Math.Abs(X209("cim2") - X209("cim") - 30) < 0.01,
+        $"209: page: two images in a flex row sit side by side at their own height (container {H209("c")})");
+    Check(Math.Abs(Y209("g2") - Y209("g1")) < 0.01 && X209("g2") > X209("g1") + W209("g1"),
+        $"209: page: a whitespace-only run takes no grid track (second item at {X209("g2") - X209("g1")}, row offset {Y209("g2") - Y209("g1")})");
+    Check(Math.Abs(X209("p2") - X209("e") - W209("p1") - 4) < 0.6 && Math.Abs(X209("q2") - X209("f") - W209("q1") - 4) < 0.6,
+        $"209: page: the whitespace run is dropped under white-space: pre and pre-wrap too (pre {X209("p2") - X209("e")}, pre-wrap {X209("q2") - X209("f")})");
+}
+else Console.WriteLine("209: skipped (native engines unavailable)");
+
 
 
 
@@ -18231,6 +18283,47 @@ sealed class Flex208Fetcher : PageFetcher
         "<div id=\"fe\"><div id=\"e1\"></div><div id=\"e2\"></div></div>" +
         "<div id=\"ff\"><div id=\"f1\"></div></div>" +
         "<div id=\"fg\"><div id=\"g1\"></div><div id=\"g2\"></div></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 209 page: an inline-flex anchor
+/// holding an image and text (the OpenStreetMap title shape), a
+/// whitespace-only run between flex items, two images in a flex
+/// row, a whitespace run inside a grid, and the pre / pre-wrap
+/// whitespace shapes.</summary>
+sealed class Flex209Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; }" +
+        "h1 { display: flex; align-items: center; margin: 0; font-size: 20px; }" +
+        "a.icon-link { display: inline-flex; gap: 4px; align-items: center; }" +
+        "#b { display: inline-flex; gap: 4px; align-items: center; }" +
+        "#c { display: flex; width: 400px; }" +
+        "#d { display: grid; grid-template-columns: auto auto; gap: 4px; }" +
+        "#e { display: flex; white-space: pre; gap: 4px; }" +
+        "#f { display: flex; white-space: pre-wrap; gap: 4px; }" +
+        "</style></head><body>" +
+        "<h1 id=\"t\"><a class=\"icon-link\" id=\"a\" href=\"#\"><img id=\"im\" width=\"30\" height=\"35\" src=\"x.png\" alt=\"\"> OpenStreetMap</a></h1>" +
+        "<div><a id=\"b\" href=\"#\"><span id=\"bs1\">First</span> <span id=\"bs2\">Second</span></a></div>" +
+        "<div id=\"c\"><img id=\"cim\" width=\"30\" height=\"35\" src=\"x.png\" alt=\"\"><img id=\"cim2\" width=\"30\" height=\"35\" src=\"x.png\" alt=\"\"></div>" +
+        "<div id=\"d\"><span id=\"g1\">First</span> <span id=\"g2\">Second</span></div>" +
+        "<div id=\"e\"><span id=\"p1\">A</span> <span id=\"p2\">B</span></div>" +
+        "<div id=\"f\"><span id=\"q1\">A</span> <span id=\"q2\">B</span></div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
