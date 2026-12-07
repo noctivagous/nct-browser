@@ -16877,6 +16877,49 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("227: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 228: the automatic minimum floors a flex item's resolved
+// size without inflating its base, and a lone inline-level
+// element is a flex item in its own right (simple-first
+// geometry stage, step 9 follow-ups G9-1 and G9-2 -- the
+// Gutenberg info boxes and search form). Two defects: (1)
+// ResolveMain started every item at its min-clamped size, so
+// two flex:1 (basis 0) boxes with different min-contents
+// split a 1152 container 586.79/535.21 instead of Chrome's
+// 561/561 -- the larger minimum kept its head start through
+// the equal grow distribution; the automatic minimum now
+// travels separately (AutoMinMain) and only floors targets
+// and final sizes. (2) An inline-level child of a flex
+// container became an anonymous run item measured by its
+// inline size alone: the search form's text input (width:
+// 100%) kept its control-metrics width, never shrank against
+// its button, and the button wrapped to a second line; a
+// lone element run is now a node entry, so its width, basis,
+// grow, shrink and margins all apply. Fixture-pinned against
+// Chrome 158 through the controlled instrument: both box
+// pairs stand 561/561; the input and button share one row
+// filling the 500px form, both 38 tall.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var flex228Fetcher = new FlexMin228Fetcher();
+    using var flex228View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), flex228Fetcher), flex228Fetcher, networkGrant);
+    await flex228View.NavigateAsync(new Uri("http://flex228.test/"));
+    flex228View.Relayout(1280, 800);
+    double W228(string id) => double.Parse((string)flex228View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H228(string id) => double.Parse((string)flex228View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    double Y228(string id) => double.Parse((string)flex228View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W228("b1") - 561) < 0.6 && Math.Abs(W228("b2") - 561) < 0.6,
+        $"228: page: flex:1 boxes split the container equally whatever their min-contents (b1 {W228("b1")}, b2 {W228("b2")}, want 561 / 561)");
+    Check(Math.Abs(W228("c1") - 561) < 0.6 && Math.Abs(W228("c2") - 561) < 0.6,
+        $"228: page: the basis-0 longhand splits the same way (c1 {W228("c1")}, c2 {W228("c2")}, want 561 / 561)");
+    Check(Math.Abs(W228("si") + W228("sb") - 500) < 0.6 && Math.Abs(Y228("si") - Y228("sb")) < 0.6,
+        $"228: page: the search input shrinks against its button on one row (input {W228("si")} + button {W228("sb")}, want 500 together, same row)");
+    Check(Math.Abs(H228("si") - 38) < 0.6 && Math.Abs(H228("sb") - 38) < 0.6,
+        $"228: page: both form items stretch to the row height (input {H228("si")}, button {H228("sb")}, want 38 / 38)");
+}
+else Console.WriteLine("228: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21754,6 +21797,48 @@ sealed class FlexColumn226Fetcher : PageFetcher
         + "<div class=\"radio\" id=\"r3\"><span class=\"icon\"></span><span class=\"ib\" id=\"l3\">Inline-block child</span></div>"
         + "<div class=\"radio\" id=\"r4\"><span class=\"icon\"></span><label class=\"lab\" id=\"l4\" style=\"align-self: flex-start\">No-stretch label</label></div>"
         + "</div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 228 page: two flex:1 box
+/// pairs with unequal contents (shorthand and basis-0
+/// longhand) and the flex search form whose lone input and
+/// button are inline-level elements.</summary>
+sealed class FlexMin228Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; }"
+        + ".row { display: flex; gap: 30px; width: 1152px; }"
+        + ".a { flex: 1; padding: 20px; }"
+        + ".b { flex-grow: 1; flex-shrink: 1; flex-basis: 0%; padding: 20px; }"
+        + ".search-form { display: flex; width: 500px; }"
+        + ".search-input { padding: 9px 16px; border: 2px solid #333; width: 100%; font-size: 14px; }"
+        + ".search-button { border: none; padding: 0px 24px; font-size: 16px; }"
+        + "</style></head><body>"
+        + "<div class=\"row\"><div class=\"a\" id=\"b1\">A considerably longer text content for the first box with many words in it to measure</div><div class=\"a\" id=\"b2\">Short text</div></div>"
+        + "<div class=\"row\"><div class=\"b\" id=\"c1\">A considerably longer text content for the first box with many words in it to measure</div><div class=\"b\" id=\"c2\">Short text</div></div>"
+        + "<form class=\"search-form\"><input class=\"search-input\" id=\"si\" type=\"text\" name=\"query\"><button class=\"search-button\" id=\"sb\" type=\"submit\">Search</button></form>"
         + "</body></html>";
 
     private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
