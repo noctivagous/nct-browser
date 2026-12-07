@@ -16692,6 +16692,44 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("222: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 223: the plain table distribution beyond the max-content sum
+// (simple-first geometry stage, step 9 follow-up -- kernel.org
+// family A remainder (a): the #releases table was the site's
+// whole out-of-band set, 103 of 103 boxes). With no specified or
+// percentage column anywhere, NCT distributed the target width
+// from min-content in proportion to (max - min) in every regime.
+// Chrome (and the CSS 2.1 auto-layout rule) interpolates that
+// way only BETWEEN the min and max sums; beyond the max-content
+// sum the columns scale in proportion to max-content (each takes
+// max * target / maxSum). On the kernel shape (a width:100%
+// table whose max sum is far under the table width) the
+// interpolation starved the rigid columns and fed the flexible
+// one. Fixture-pinned against Chrome 158 through the controlled
+// instrument: t1 and t3 are beyond-max tables (Chrome 272.72 /
+// 627.28 and 275.75 / 424.25; NCT read 96.02 / 803.98 and
+// 315.94 / 384.06), t2 and t4 are intermediate controls both
+// engines already agreed on. The section 219 fixtures (the
+// specified-column branch) re-run in this gate unchanged.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var dist223Fetcher = new Dist223Fetcher();
+    using var dist223View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), dist223Fetcher), dist223Fetcher, networkGrant);
+    await dist223View.NavigateAsync(new Uri("http://dist223.test/"));
+    dist223View.Relayout(1280, 800);
+    double W223(string id) => double.Parse((string)dist223View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W223("t1a") - 272.72) < 0.6 && Math.Abs(W223("t1b") - 627.28) < 0.6,
+        $"223: page: beyond the max sum the columns scale with max-content (t1 {W223("t1a")} / {W223("t1b")}, want 272.72 / 627.28)");
+    Check(Math.Abs(W223("t3a") - 275.75) < 0.6 && Math.Abs(W223("t3b") - 424.25) < 0.6,
+        $"223: page: a rigid column grows past its max-content in the same regime (t3 {W223("t3a")} / {W223("t3b")}, want 275.75 / 424.25)");
+    Check(Math.Abs(W223("t2a") - 237.44) < 0.6 && Math.Abs(W223("t2b") - 262.56) < 0.6,
+        $"223: page: between the sums the (max - min) interpolation stands (t2 {W223("t2a")} / {W223("t2b")}, want 237.44 / 262.56)");
+    Check(Math.Abs(W223("t4a") - 288.05) < 0.6 && Math.Abs(W223("t4b") - 169.69) < 0.6 && Math.Abs(W223("t4c") - 142.27) < 0.6,
+        $"223: page: the three-column intermediate control stands (t4 {W223("t4a")} / {W223("t4b")} / {W223("t4c")}, want 288.05 / 169.69 / 142.27)");
+}
+else Console.WriteLine("223: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21527,6 +21565,35 @@ sealed class Ratio218Fetcher : PageFetcher
         "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         "/vb.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly)),
         "/one.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgOneDimension)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 223 page: four unsized tables in
+/// Courier New whose min/max-content sums place two beyond the
+/// max-content sum and two between the sums.</summary>
+sealed class Dist223Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>body { margin: 0; font-family: 'Courier New', monospace; font-size: 16px; } table { border-collapse: separate; border-spacing: 0; table-layout: auto; } td { padding: 0; }</style></head><body><table id=\"t1\" style=\"width:900px\"><tr><td id=\"t1a\">xxxxxxxxxx</td><td id=\"t1b\">xxxxx xxxxx xxxxx xxxxx</td></tr></table><table id=\"t2\" style=\"width:500px\"><tr><td id=\"t2a\">xxxxxxxxxxxxxxxxxxxx x x x</td><td id=\"t2b\">xxxxxxxxxx xxxxxxxxxx xxxxxxxxxx</td></tr></table><table id=\"t3\" style=\"width:700px\"><tr><td id=\"t3a\">xxxxxxxxxxxxxxxxxxxx x x x</td><td id=\"t3b\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</td></tr></table><table id=\"t4\" style=\"width:600px\"><tr><td id=\"t4a\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</td><td id=\"t4b\">xxxxx xxxxx xxxxx xxxxx</td><td id=\"t4c\">xxxxxxxxxxxx xxx</td></tr></table></body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
     };
 
