@@ -2242,6 +2242,45 @@ Evidence reference.
   element itself, and object-position's three-value and
   calc forms.
 
+- **Step 8 addendum -- SVG gradients (section 221, 2026-12-07):**
+  the section 192 remainder closed. Gradient fills and strokes
+  painted nothing in SvgPainter (any non-colour paint value
+  resolved to null); now linearGradient and radialGradient
+  paint as Chrome 158 paints them, in inline SVG and in SVG
+  image documents alike. The model was measured before it was
+  built (28 inline + 6 image probe fixtures, 97 samples): the
+  ramp is parameterized in gradient space with
+  gradientTransform composed inside the bounding-box map; the
+  object bounding box is the path's TIGHT bounds; userSpaceOnUse
+  percentages resolve against the nearest viewBox viewport,
+  which a nested viewBox-less svg inherits from its outer svg.
+  Two fixture-caught implementation facts: SKPath.Bounds is the
+  control-point box (the builders use ComputeTightBounds), and
+  the page painter paints a nested svg both as a subtree member
+  and as its own root, so a viewBox-less root now takes its
+  percentage basis from its nearest svg ancestor
+  (AncestorViewportSize) and the two paints agree. Radial is in
+  through the two-point conical shader (an offset focal point
+  matches the model exactly). Checks 3104 -> 3141 / 0 (gate
+  attempts a/c the known AbortSignal flake at ok=212; b and d
+  each bisected one real fixture failure, a20 then a21);
+  ParityChecks exit 0; kevlar 1315 / 0; snapshot
+  20261207-203012-fd6a961e (browser 0362cf0 / engine 46a685b,
+  dirty=false). The live banner: NCT distinct colours in the
+  200x101 crop 95 -> 172 and the #0f80cc share 17.6% -> 7.3%
+  (Chrome 505 / 6.2%); warped onto Chrome's content band the
+  ramp profile matches within 0-3 per channel -- the residual
+  is the standing rasterizer model (rasterize at intrinsic
+  392x177, stretch into the img box) against Chrome's direct
+  render at the used size, not the gradient. The SVG paint
+  boundary that remains: patterns, markers, filters, masks,
+  clip paths, dash arrays and SVG text paint nothing (the
+  documented not-in-v1 set); radial r% under userSpaceOnUse is
+  implemented per spec (normalized diagonal) but unprobed.
+  With step 8 the planned correction sequence is complete;
+  the stage's acceptance is step 9's Group A measurement at
+  the foundation band.
+
 ## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
 
 Source: the user's reading of the published front-info page, relayed
