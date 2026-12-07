@@ -15575,6 +15575,95 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(CD("e") == "", $"201: a var() resolving to flex list-item is invalid at computed-value time and the property is unset (computed '{CD("e")}' -- the var path's standing landing is an unset property, where Chrome computes the initial inline; it must not read list-item)");
 }
 else Console.WriteLine("201: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// 202: min()/max()/clamp() in the shared value layer (simple-first
+// geometry stage, block step 4; family C). A CssCalc linear sum
+// cannot order mixed units before a resolution context exists, so
+// a value carrying a math function keeps a node tree whose leaves
+// are plain sums and numbers, and the ordering happens in
+// ResolveLength against the caller's context: percentages inside
+// a function resolve against the same base as a sum's own
+// percentage terms, deferred to resolution time. An argument that
+// cannot resolve makes the whole value unresolvable -- the answer
+// Chrome gives for a percentage height against an indefinite base
+// (the declaration behaves as automatic; the percentage does not
+// resolve to 0). All-number functions fold to a plain number at
+// parse time. Chrome references for every value below were
+// fixture-pinned at a 1280x800 viewport in a 1000px container
+// (fx202): min(200px, 50%) 200, max 500, the clamp pair 300/200,
+// clamp(300px, 100px, 200px) 300, the indefinite-percentage height
+// at its 30px content height.
+{
+    var ctx202 = new CssLengthContext(16, 16, 1000, 1280, 800);
+    var ctx202NoBase = new CssLengthContext(16, 16, null, 1280, 800);
+    bool Near202(double? value, double want) => value is { } v && Math.Abs(v - want) < 0.01;
+    Check(Near202(CssCalc.Parse("min(200px, 50%)").ResolveLength(ctx202), 200)
+        && Near202(CssCalc.Parse("max(200px, 50%)").ResolveLength(ctx202), 500),
+        "202: min(200px, 50%) resolves to 200 and max(200px, 50%) to 500 against a 1000px base");
+    Check(Near202(CssCalc.Parse("clamp(200px, 50%, 300px)").ResolveLength(ctx202), 300)
+        && Near202(CssCalc.Parse("clamp(200px, 10%, 300px)").ResolveLength(ctx202), 200),
+        "202: clamp() takes the maximum at 50% and the minimum at 10% of a 1000px base");
+    Check(Near202(CssCalc.Parse("clamp(300px, 100px, 200px)").ResolveLength(ctx202), 300),
+        "202: clamp() with a minimum above the maximum yields the minimum");
+    Check(Near202(CssCalc.Parse("min(123px)").ResolveLength(ctx202), 123)
+        && Near202(CssCalc.Parse("max(10px, 25%, 90px, 5em)").ResolveLength(ctx202), 250),
+        "202: a single-argument min() and a four-argument mixed-unit max() (25% of 1000) resolve");
+    Check(Near202(CssCalc.Parse("min(30em, 250px)").ResolveLength(new CssLengthContext(10, 16, 1000, 1280, 800)), 250),
+        "202: min(30em, 250px) at a 10px font resolves the em against the context font (300) and takes 250");
+    Check(Near202(CssCalc.Parse("calc(min(400px, 60%) + 10px)").ResolveLength(ctx202), 410)
+        && Near202(CssCalc.Parse("min(calc(100px + 50px), 200px)").ResolveLength(ctx202), 150),
+        "202: functions nest in both directions (a min() inside calc(), a calc() inside min())");
+    Check(Near202(CssCalc.Parse("clamp(100px, min(50%, 450px), 400px)").ResolveLength(ctx202), 400)
+        && Near202(CssCalc.Parse("max(min(clamp(50px, 200px, 150px), 120px), 90px)").ResolveLength(ctx202), 120),
+        "202: functions nest inside functions (clamp of a min, max of a min of a clamp)");
+    Check(Near202(CssCalc.Parse("calc(max(100px, 20%) * 2)").ResolveLength(ctx202), 400)
+        && Near202(CssCalc.Parse("calc(min(500px, 90%) / 2)").ResolveLength(ctx202), 250),
+        "202: arithmetic over a function node (a product and a quotient of a min()/max())");
+    Check(Near202(CssCalc.Parse("calc(100px + max(50%, 10px))").ResolveLength(ctx202), 600)
+        && Near202(CssCalc.Parse("calc(min(600px, 80%) / max(2, 4))").ResolveLength(ctx202), 150)
+        && Near202(CssCalc.Parse("calc(600px / min(2, 4))").ResolveLength(ctx202), 300),
+        "202: a function as an addend, and folded number functions as a divisor and a factor's peer");
+    Check(CssCalc.Parse("min(2, 3)").IsNumber && CssCalc.Parse("min(2, 3)").Number == 2
+        && CssCalc.Parse("clamp(1, 2.5, 2)").IsNumber && CssCalc.Parse("clamp(1, 2.5, 2)").Number == 2
+        && Near202(CssCalc.Parse("calc(min(2, 3) * 100px)").ResolveLength(ctx202), 200),
+        "202: all-number min()/clamp() fold to plain numbers at parse time and scale lengths in calc()");
+    Check(Near202(CssFontSize.Resolve("clamp(2rem, 3.8vw, 2.2rem)", 16, 16, 1280, 800), 35.2),
+        "202: the Gutenberg slogan clamp(2rem, 3.8vw, 2.2rem) resolves to 35.2px at a 1280px viewport");
+    Check(CssCalc.Parse("min(200px, 50%)").ResolveLength(ctx202NoBase) is null
+        && CssCalc.Parse("max(200px, 50%)").ResolveLength(ctx202NoBase) is null
+        && Near202(CssCalc.Parse("min(200px, 300px)").ResolveLength(ctx202NoBase), 200),
+        "202: a percentage argument with no base leaves the whole function unresolvable (deferred resolution); a percentage-free function still resolves");
+    Check(Near202(CssCalc.Parse("calc(min(200px, 50%) * 0)").ResolveLength(ctx202NoBase), 0),
+        "202: a zero factor settles a product over an unresolvable function, as scaling a plain sum to zero terms does");
+    Check(Near202(CssCalc.Parse("min(-10px, 5px)").ResolveLength(ctx202), -10)
+        && Near202(CssCalc.Parse("max(-10px, -25px)").ResolveLength(ctx202), -10),
+        "202: negative arguments order as numbers (min(-10px, 5px) is -10; the fx202 margin probe in Chrome)");
+    Check(!CssCalc.TryParse("min(100px, 5)", out _) && !CssCalc.TryParse("min(5, 100px)", out _)
+        && !CssCalc.TryParse("clamp(1px, 2px)", out _) && !CssCalc.TryParse("clamp(1px, 2px, 3px, 4px)", out _)
+        && !CssCalc.TryParse("min()", out _) && !CssCalc.TryParse("max()", out _) && !CssCalc.TryParse("min(100px,)", out _),
+        "202: mixed-type arguments, wrong argument counts and empty argument lists are invalid values");
+    Check(!CssCalc.TryParse("calc(min(100px, 5) + 10px)", out _) && !CssCalc.TryParse("min(100px, 10deg)", out _)
+        && !CssCalc.TryParse("calc(100px / min(0, 0))", out _),
+        "202: an invalid function poisons its calc(), an unknown unit is invalid, and a folded zero divisor is division by zero");
+}
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var calc202Fetcher = new Calc202Fetcher();
+    using var calc202View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), calc202Fetcher), calc202Fetcher, networkGrant);
+    await calc202View.NavigateAsync(new Uri("http://calc202.test/"));
+    double CW202(string id) => double.Parse((string)calc202View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double CH202(string id) => double.Parse((string)calc202View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(CW202("a") - 200) < 0.01, $"202: page: width min(200px, 50%) in a 1000px container reads 200 (got {CW202("a")})");
+    Check(Math.Abs(CW202("b") - 300) < 0.01, $"202: page: width clamp(200px, 50%, 300px) reads 300 (got {CW202("b")})");
+    Check(Math.Abs(CW202("c") - 410) < 0.01, $"202: page: width calc(min(400px, 60%) + 10px) reads 410 (got {CW202("c")})");
+    Check(Math.Abs(CW202("d") - 1000) < 0.01, $"202: page: width min(100px, 5) is invalid and the box stays automatic at 1000 (got {CW202("d")})");
+    Check(Math.Abs(CH202("e") - 38.72) < 0.01, $"202: page: the slogan clamp resolves the font size to 35.2px (a 1.1 line-height reads 38.72, got {CH202("e")}; the unimplemented clamp read 17.6)");
+    Check(Math.Abs(CH202("f") - 20) < 0.01, $"202: page: line-height min(2, 3) at a 10px font reads 20 (got {CH202("f")})");
+    Check(Math.Abs(CH202("g") - 30) < 0.01, $"202: page: height min(200px, 50%) against an indefinite base behaves as automatic and reads its 30px content height (got {CH202("g")})");
+    Check(Math.Abs(CW202("h") - 130) < 0.01, $"202: page: padding-left clamp(10px, 5%, 30px) on a 100px box reads 130 (got {CW202("h")})");
+}
+else Console.WriteLine("202: skipped (native engines unavailable)");
 
 
 
@@ -17546,6 +17635,48 @@ sealed class Display201Fetcher : PageFetcher
         "</style></head><body>" +
         "<div id=\"a\">a</div><div id=\"b\">b</div><div id=\"c\">c</div><div id=\"d\">d</div><div id=\"e\">e</div>" +
         "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 202 page: math-function probes in a
+/// 1000px container -- two width functions, a calc() over a min(),
+/// an invalid mixed-type min(), the Gutenberg slogan clamp on a
+/// text block, a number-typed line-height function, a percentage
+/// height function against an indefinite base, and a clamped
+/// padding.</summary>
+sealed class Calc202Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        ".ct { width: 1000px; }" +
+        "#a { width: min(200px, 50%); height: 10px; }" +
+        "#b { width: clamp(200px, 50%, 300px); height: 10px; }" +
+        "#c { width: calc(min(400px, 60%) + 10px); height: 10px; }" +
+        "#d { width: min(100px, 5); height: 10px; }" +
+        "#e { font-size: clamp(2rem, 3.8vw, 2.2rem); line-height: 1.1; }" +
+        "#f { font-size: 10px; line-height: min(2, 3); }" +
+        "#g { height: min(200px, 50%); }" +
+        "#g > div { height: 30px; }" +
+        "#h { width: 100px; height: 10px; padding-left: clamp(10px, 5%, 30px); }" +
+        "</style></head><body><div class=\"ct\">" +
+        "<div id=\"a\"></div><div id=\"b\"></div><div id=\"c\"></div><div id=\"d\"></div>" +
+        "<div id=\"e\">Slogan</div><div id=\"f\">Line</div>" +
+        "<div><div id=\"g\"><div></div></div></div>" +
+        "<div id=\"h\"></div>" +
+        "</div></body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
