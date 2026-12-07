@@ -1030,11 +1030,119 @@ Evidence reference.
     black paint. Paint-side, recorded for the generalisation
     gate; separable from K1's sizing signatures (same
     subsystem).
+    Step 2 (2026-12-07): the cluster is worked. BASELINE,
+    PIXEL-LEVEL (the geometry instrument cannot see paint): on
+    the K5 snapshot the logo crop -- the box is (9,1) 200x101 in
+    BOTH engines' dumps -- measures 97.0% #000000 with 5
+    distinct colours in NCT against Chrome's white 69.4% /
+    #003b57 8.4% / #0f80cc 6.2% with 509 distinct colours.
+    FIXTURE REDUCTION (eleven local SVG-as-img pages through
+    the same instrument, pixel samples, Chrome 158 references;
+    C:\dev\k67-fix on the rig): the control (fill as a
+    presentation attribute) paints; every shape whose paint
+    lives in a style attribute or a <style> element falls to
+    black or loses -- a style-attribute fill, a <style> rule, a
+    style inherited through a <g>, a style-carried stroke with
+    fill:none (its interior filled black too), style opacity,
+    currentColor against a style-carried color, and a style
+    attribute competing with a presentation attribute (the
+    attribute won, against the cascade order). A gradient fill
+    paints NOTHING (the sample stays page white) -- the
+    painter's documented not-in-v1 boundary, a separate
+    feature, not this mechanism. MECHANISM (code-level):
+    SvgImageRasterizer handed SvgPainter an empty style map,
+    so a fetched SVG got no cascade at all; the painter
+    resolves computed style, then the presentation attribute,
+    then the inherited/initial values, so an element styled
+    only by a style attribute or a sheet fell back to the SVG
+    initials (fill black, stroke none). The banner is the pure
+    case: an Inkscape export carrying ALL its paint in style
+    attributes (zero fill attributes in the file). FIXED,
+    section 192 (browser f41979e; no engine change): the
+    rasterizer cascades the image document itself -- the UA
+    sheet plus the document's <style> elements in document
+    order, parsed against the image's URL, resolved by the
+    engine cascade with the raster size as the media viewport
+    (the treatment a child frame's document gets) -- and hands
+    the computed styles to the painter. Presentation
+    attributes still carry whatever the cascade leaves unset;
+    external references are still never fetched (an @import
+    in an image sheet records unresolved, as any parse without
+    a resolver); a cascade failure falls back to the empty
+    map rather than losing the image. POST-FIX: every fixture
+    sample matches Chrome (the opacity blend within one
+    channel on one sample); the local banner copy reads white
+    68% / #0f80cc 18% / #003b57 11% with 95 distinct colours
+    against Chrome's 69% / 6% / 8% with 505 -- the dominant
+    structure matches, and the share difference is the
+    gradient remainder below. GATES: Checks 2874/0 (section
+    192's 9 checks), ParityChecks 0; kevlar anchor at the
+    tranche boundary identical (1315 elements, 0
+    diagnostics). RE-MEASUREMENT (snapshot
+    20261207-090340-e807d732, browser 4e3c86a / engine
+    4cb78d6, dirty=false; raw outputs in C:\dev\k67-fix\final):
+    the live logo crop is white 68.2% / #0f80cc 17.6% /
+    #003b57 11.0%, 95 distinct colours (Chrome 69.4% / 6.2% /
+    8.4%, 509) -- the black is gone. The page's geometry reads
+    are capture-variant (the sponsor script rotates): the
+    pre-tranche baseline read 104/52/0.90-1.02/75 and the
+    final read 104/47/4.04/75 (paired / within / median edge
+    / height-exact), with the beyond-2px structure identical
+    in both runs (a uniform dy +64.38 ride on the content link
+    list below the header -- the standing below-header
+    accumulation the K3 addendum named, not a header
+    mechanism); neither landing in this tranche can move a
+    box (192 is paint-path only, 193 is checks only). K6
+    REMAINDER (named): (i) gradient fills -- with patterns,
+    markers, filters, masks and clip paths -- remain
+    SvgPainter's documented not-in-v1 boundary: the banner's
+    one gradient-filled path of ten paints nothing, which is
+    the whole remaining pixel difference in the crop
+    (Chrome's gradient intermediates are its extra ~410
+    colours); a linear-gradient slice is separable and
+    unbuilt. (ii) The cascade's diagnostics statics
+    (LastTimings / LastInlineDiagnostics) are shared with the
+    page path, so an image decode on another thread can
+    overwrite them between a page cascade and its read --
+    diagnostics only, no computed result is affected;
+    recorded, not fixed.
   - K7 Menubar text/padding metrics: sqlite. Menubar items
     uniformly ~24 px narrower and ~12 px shorter with
     cumulative dx drift along the row (to -154); branch
     (padding not applied vs font metrics vs the menubar CSS
     block not applied) INFERRED.
+    Step 2 (2026-12-07): the branch is ANSWERED and the
+    cluster is worked -- the mechanism is section 178's,
+    already landed in K1; this step identifies it, proves the
+    shape on a fixture, and pins it (Checks section 193; no
+    product change). THE SHAPE (from the live stylesheet):
+    .mainmenu ul li { float: left }; each item a block link,
+    .menu ul li a { display: block; padding: 0.7ex 1.4ex };
+    body font Verdana at the default 16px. THE MECHANISM:
+    before section 178 the ex unit did not exist, so an ex
+    length resolved to nothing and the padding was zero on
+    both axes; the arithmetic is exact -- Verdana's x-height
+    at 16px measures ~8.7px, so 2 x 1.4ex ~ 24px of width and
+    2 x 0.7ex ~ 12px of height, the census's deltas to the
+    pixel. The other two branches are refuted: the sheet
+    applied (the items float, the links are block) and the
+    text measures within the standing drift class. FIXTURE
+    PROOF: a local page carrying the exact shape (floated li,
+    block link, the two-value ex padding, the live texts, the
+    Verdana stack) through the controlled instrument matches
+    Chrome on every item -- 71.23/71.45/146.58/103.34 wide,
+    31.19 tall, tiling x 0 / 71.23 / 142.69 / 289.27, NCT
+    within 0.07px on each -- identically before and after
+    this tranche, and the live page's items pair within
+    0.6px in both tranche runs with no cumulative drift (dx
+    within +-0.6 on every paired item). PINNED, section 193
+    (browser 4e3c86a; 4 checks: the first item's width and
+    height against the Chrome-measured fixture values, the
+    items tiling, the fourth item's x against the no-drift
+    expectation). Gates: Checks 2878/0, ParityChecks 0. K7
+    REMAINDER: the uniform dh +0.22 on every menubar item is
+    the recorded font-metric drift class, not this cluster;
+    nothing else of K7 remains.
 - **Reprioritised backlog** (stage rule: causes shared across
   several of the five first, then boxes affected; this is the
   fix order for step 2):
