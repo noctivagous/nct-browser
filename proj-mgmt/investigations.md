@@ -2197,6 +2197,51 @@ Evidence reference.
   rich/application sites) stand in the record and on the
   page as not-yet-measured entries.
 
+- **Step 7 addendum -- family B, replaced-element sizing and
+  participation (sections 216-220, 2026-12-07):** the family
+  closed as one contract. Item 1 (the K3 flex-child strut
+  remainder) was already closed by section 209 and is pinned
+  checks-only by section 216; the live arXiv header logo link
+  reads 39 in both engines. Item 4 consolidated picture-source
+  selection into the engine (ImageSelection): the cascade's
+  section 179 mirror and the host's selector disagreed exactly
+  on sources failing the type/validity tests, which lent their
+  dimension attributes to boxes for images that never load
+  (88x31 against Chrome's 25x25 / 60x20). Item 3 gave the
+  intrinsic contract a ratio-only expression end to end
+  (rasterizer, view, box, layout): a bare viewBox-only SVG img
+  fills its containing block's width, the height through the
+  ratio (300x135 against Chrome's 1280x575.89 before). Item 2
+  aligned the table-cell measure: a cell measures by content,
+  its width property is the table algorithm's (track-space,
+  folded into max-content, held at desired in both the
+  under-full and over-full distributions) -- the HN logo cell
+  is exact on the live page (24.00 cell, 20.00 img, both
+  engines; gate-era 47.63 / 43.63). Item 5 implemented
+  object-fit / object-position in the replaced paint (the
+  DebConf shape: box exact, paint stretched). Checks
+  3074 -> 3104 / 0; kevlar 1315 / 0; snapshot
+  20261207-194344-591f89c9 (browser e61226d / engine
+  46a685b, dirty=false). Controls held: Wikipedia
+  1112 / 222 / 4.43 / 970, SQLite 112 / 96 / 0.38 / 86.
+  Two residuals recorded by the step's probes: (i) an
+  inline-flex / inline-grid atomic as a line's sole content
+  takes the container's height in NCT (40 with a 1px border)
+  where Chrome's line box adds the strut descent below the
+  baseline-aligned atomic (44) -- line construction, section
+  210-adjacent, NOT family B; the inline-block and bare-img
+  controls agree in both engines. (ii) Sharpening evidence
+  for family A remainder (a): with no specified width
+  anywhere, Chrome distributes a table's excess in
+  proportion to max-content (a 24px-max cell read 51.78 =
+  24 x 1280/593.2 in the probe) where NCT's plain branch
+  distributes in proportion to (max - min) and the cell
+  stays 24. Family B's own remainders: the ratio-only
+  intrinsic contribution (the fitted size stands in
+  shrink-to-fit measures), object-fit on an inline <svg>
+  element itself, and object-position's three-value and
+  calc forms.
+
 ## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
 
 Source: the user's reading of the published front-info page, relayed
