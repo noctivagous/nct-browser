@@ -7968,8 +7968,8 @@ else Console.WriteLine("127: skipped (no Lexbor)");
         "128: position: sticky (parsed but never positioned) is unsupported while position: fixed applies");
     Check(SupportsWidth("@supports (unknown-prop-xyz: 1) { div { width: 111px } }") is null,
         "128: an unknown property does not apply");
-    Check(SupportsWidth("@supports (-webkit-line-clamp: 2) { div { width: 111px } }") is null,
-        "128: -webkit-line-clamp (queried by YouTube's CSS) is not implemented and does not apply");
+    Check(SupportsWidth("@supports (-webkit-line-clamp: 2) { div { width: 111px } }") == "111px",
+        "128: -webkit-line-clamp (queried by YouTube's CSS) is implemented since section 203 and applies (this check pinned its absence before 203)");
     Check(SupportsWidth("@supports (width: NaNpx) { div { width: 111px } }") is null
         && SupportsWidth("@supports (width: calc(100% - 10px)) { div { width: 111px } }") == "111px",
         "128: a length value form the parser rejects (NaNpx) is unsupported; a calc() length is supported");
@@ -15665,6 +15665,69 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("202: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 203: the legacy -webkit-line-clamp combination as line construction
+// (simple-first geometry stage, block step 5; family D). The clamp
+// exists only as the whole combination -- display:-webkit-box (or
+// -webkit-inline-box) + -webkit-box-orient:vertical + a positive
+// -webkit-line-clamp -- and overflow plays no part in it (Chrome
+// clamps with overflow visible). Construction, not height
+// arithmetic: the run lays out its lines, the lines past the count
+// are removed, the last kept line is truncated character by character
+// from its end until an ellipsis (measured in the line's last word's
+// font) fits the line's remaining width -- the ellipsis takes the
+// place of the first dropped character, after any space that precedes
+// it -- and the clamped item list is what every downstream consumer
+// (block height, flex stretch, baselines) sees. Chrome references
+// fixture-pinned (fx203, Arial 20px/25px in a 200px box, five natural
+// lines): clamp 1/2/3 read 25/50/75; the flex sibling stretches to
+// the clamped 50; padding+border read 74; no-orient, horizontal
+// orient, no-box and clamp:none all read the natural 125; clamp 1's
+// line reads "aaaa bbbb cccc ddd" + ellipsis (one character cut --
+// the full line plus the 20px ellipsis exceeds 200 by 10.16, one
+// 11.13 character covers it); clamp 2's second line drops "iiii"
+// whole (each single-character step still exceeds); the exact-fit
+// page appends the ellipsis without cutting.
+{
+    Check(CssSupports.IsImplementedDisplayValue("-webkit-box") && CssSupports.IsImplementedDisplayValue("-webkit-inline-box"),
+        "203: -webkit-box and -webkit-inline-box are implemented display values (the cascade no longer drops the combination's display)");
+}
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var clamp203Fetcher = new Clamp203Fetcher();
+    using var clamp203View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), clamp203Fetcher), clamp203Fetcher, networkGrant);
+    await clamp203View.NavigateAsync(new Uri("http://clamp203.test/"));
+    double CH203(string id) => double.Parse((string)clamp203View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    BrowserDocument.Node N203(string id) => clamp203View.Document!.Descendants(clamp203View.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+    List<LayoutLine> Lines203(string id) => clamp203View.Layout!.Lines.Where(l => l.BlockSourceNodeId == N203(id).Id).ToList();
+    string Text203(string id, int line) => string.Concat(Lines203(id)[line].Fragments.Select(f => f.Text));
+    bool HasEllipsis203(string id) => Lines203(id).Any(l => l.Fragments.Any(f => f.Text == "\u2026"));
+    Check(Math.Abs(CH203("a") - 25) < 0.01 && Lines203("a").Count == 1 && Text203("a", 0) == "aaaabbbbccccddd\u2026",
+        $"203: page: line-clamp 1 reads 25 with one line, its text cut by one character and closed by the ellipsis (got h {CH203("a")}, lines {Lines203("a").Count}, text '{(Lines203("a").Count > 0 ? Text203("a", 0) : "")}')");
+    Check(Math.Abs(CH203("b") - 50) < 0.01 && Lines203("b").Count == 2 && Text203("b", 1) == "eeeeffffgggghhhh\u2026",
+        $"203: page: line-clamp 2 reads 50 with two lines, the second dropping its last word whole before the ellipsis (got h {CH203("b")}, lines {Lines203("b").Count})");
+    Check(Math.Abs(CH203("c") - 25) < 0.01 && Lines203("c").Count == 1 && !HasEllipsis203("c"),
+        $"203: page: content shorter than the clamp keeps its natural one line and gains no ellipsis (got h {CH203("c")})");
+    Check(Math.Abs(CH203("d") - 75) < 0.01 && Lines203("d").Count == 3 && !HasEllipsis203("d"),
+        $"203: page: content exactly at the clamp count keeps all three lines and gains no ellipsis (got h {CH203("d")})");
+    Check(Math.Abs(CH203("e") - 75) < 0.01 && Lines203("e").Count == 3 && Text203("e", 2) == "jjjjkkkkllllmmmm\u2026",
+        $"203: page: one word past the clamp appends the ellipsis to the third line without cutting it (got h {CH203("e")})");
+    Check(Math.Abs(CH203("fa") - 50) < 0.01 && Math.Abs(CH203("fs") - 50) < 0.01,
+        $"203: page: in a flex row the clamped item reads 50 and the stretching sibling follows it to 50 (got {CH203("fa")}/{CH203("fs")}; both read 100 unclamped)");
+    Check(Math.Abs(CH203("g") - 74) < 0.01,
+        $"203: page: the clamp composes with padding and border (two lines plus 20 padding plus 4 border read 74, got {CH203("g")})");
+    Check(Math.Abs(CH203("h") - 125) < 0.01 && Math.Abs(CH203("i") - 125) < 0.01,
+        $"203: page: -webkit-box with no box-orient, and with horizontal orient, does not clamp (both read the natural 125, got {CH203("h")}/{CH203("i")})");
+    Check(Math.Abs(CH203("j") - 125) < 0.01 && Math.Abs(CH203("m") - 125) < 0.01,
+        $"203: page: line-clamp on a plain block, and line-clamp:none on the full combination, are inert (both read 125, got {CH203("j")}/{CH203("m")})");
+    Check(Math.Abs(CH203("k") - 50) < 0.01,
+        $"203: page: the clamp applies without overflow:hidden (reads 50, got {CH203("k")}; overflow is not part of the combination)");
+    Check(Math.Abs(CH203("l") - 25) < 0.01 && Lines203("l").Count == 1 && Text203("l", 0) == "aaaaaaaaaaaaaaaa\u2026",
+        $"203: page: a single word wider than the box is cut mid-word to sixteen characters plus the ellipsis (got h {CH203("l")}, text '{(Lines203("l").Count > 0 ? Text203("l", 0) : "")}')");
+}
+else Console.WriteLine("203: skipped (native engines unavailable)");
+
 
 
 
@@ -17677,6 +17740,59 @@ sealed class Calc202Fetcher : PageFetcher
         "<div><div id=\"g\"><div></div></div></div>" +
         "<div id=\"h\"></div>" +
         "</div></body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 203 page: the legacy line-clamp
+/// combination over one shared text (Arial 20px/25px, 200px wide, five
+/// natural lines) -- clamp counts 1/2/3, short and exact content, a
+/// flex row with a stretching sibling, padding and border, the inert
+/// variants (no orient, horizontal orient, no box display, clamp
+/// none), a clamp without overflow:hidden, and a single over-wide
+/// word.</summary>
+sealed class Clamp203Fetcher : PageFetcher
+{
+    private const string Words = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt";
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; }" +
+        ".t { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; width: 200px; font-family: Arial; font-size: 20px; line-height: 25px; }" +
+        "#a { -webkit-line-clamp: 1; } #b { -webkit-line-clamp: 2; } #c { -webkit-line-clamp: 3; }" +
+        "#d { -webkit-line-clamp: 3; } #e { -webkit-line-clamp: 3; } #k { -webkit-line-clamp: 2; overflow: visible; }" +
+        "#l { -webkit-line-clamp: 1; } #m { -webkit-line-clamp: none; }" +
+        "#g { -webkit-line-clamp: 2; padding: 10px; border: 2px solid #000; }" +
+        "#h { display: -webkit-box; -webkit-line-clamp: 2; overflow: hidden; width: 200px; font-family: Arial; font-size: 20px; line-height: 25px; }" +
+        "#i { display: -webkit-box; -webkit-box-orient: horizontal; -webkit-line-clamp: 2; overflow: hidden; width: 200px; font-family: Arial; font-size: 20px; line-height: 25px; }" +
+        "#j { display: block; -webkit-line-clamp: 2; overflow: hidden; width: 200px; font-family: Arial; font-size: 20px; line-height: 25px; }" +
+        ".row { display: flex; } #fa { -webkit-line-clamp: 2; } .sib { width: 100px; }" +
+        "</style></head><body>" +
+        "<div class=\"t\" id=\"a\">" + Words + "</div>" +
+        "<div class=\"t\" id=\"b\">" + Words + "</div>" +
+        "<div class=\"t\" id=\"c\">aaaa bbbb</div>" +
+        "<div class=\"t\" id=\"d\">aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm</div>" +
+        "<div class=\"t\" id=\"e\">aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn</div>" +
+        "<div class=\"row\"><div class=\"t\" id=\"fa\">aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp</div><div class=\"sib\" id=\"fs\"></div></div>" +
+        "<div class=\"t\" id=\"g\">" + Words + "</div>" +
+        "<div id=\"h\">" + Words + "</div>" +
+        "<div id=\"i\">" + Words + "</div>" +
+        "<div id=\"j\">" + Words + "</div>" +
+        "<div class=\"t\" id=\"k\">" + Words + "</div>" +
+        "<div class=\"t\" id=\"l\">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbb cccc</div>" +
+        "<div class=\"t\" id=\"m\">" + Words + "</div>" +
+        "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
