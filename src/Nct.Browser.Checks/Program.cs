@@ -15516,6 +15516,65 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(GW("d1") == 100 && GW("d2") == 100, $"200: 10em tracks at font-size 10px read 100/100 on a page (got {GW("d1")}/{GW("d2")}; the hard-coded context read 160)");
 }
 else Console.WriteLine("200: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// 201: Display grammar validation (simple-first geometry
+// stage, bounded correctness block item 7). NormalizeDisplayValue
+// used to DROP the parts it did not recognize: any trailing
+// list-item was stripped and the rest mapped on its own, so
+// "flex list-item" and "none list-item" silently became a
+// plain list-item. Chrome's acceptance, probed value by value
+// over CDP, follows the CSS Display grammar exactly: a
+// list-item form is a set (one list-item, at most one outside
+// block/inline, at most one inside flow/flow-root, any order)
+// and a two-keyword form is one outside + one inside in
+// either order; combinations outside the grammar (flex
+// list-item, none list-item, inline block, block table-cell,
+// inline-grid block, block flow flow) are dropped by Chrome
+// as invalid values. The normalizer now validates: a valid
+// form maps to its legacy keyword, an invalid one is returned
+// unchanged so IsImplementedDisplayValue rejects it and the
+// cascade drops the declaration (the section 174 rule).
+{
+    Check(CssSupports.NormalizeDisplayValue("flex block") == "flex",
+        "201: an order-free outside/inside pair is preserved (flex block reads flex)");
+    Check(CssSupports.NormalizeDisplayValue("flow block") == "block",
+        "201: flow block reads block (the pair is order-free)");
+    Check(CssSupports.NormalizeDisplayValue("block flow-root") == "flow-root"
+        && CssSupports.NormalizeDisplayValue("inline flow-root") == "inline-block",
+        "201: the flow-root pairs map to their legacy keywords");
+    Check(CssSupports.NormalizeDisplayValue("inline table") == "inline-table",
+        "201: inline table normalizes to inline-table (valid grammar; the kind is then the implemented-set test's business)");
+    Check(CssSupports.NormalizeDisplayValue("block list-item") == "list-item"
+        && CssSupports.NormalizeDisplayValue("inline list-item") == "list-item"
+        && CssSupports.NormalizeDisplayValue("flow-root list-item") == "list-item"
+        && CssSupports.NormalizeDisplayValue("list-item inline flow-root") == "list-item",
+        "201: every valid list-item form (any order, block/inline, flow/flow-root) maps to the list-item kind");
+    Check(!CssSupports.IsImplementedDisplayValue("flex list-item"),
+        "201: flex list-item is invalid grammar (a list-item's inside is flow or flow-root), not a list-item");
+    Check(!CssSupports.IsImplementedDisplayValue("none list-item") && !CssSupports.IsImplementedDisplayValue("contents list-item"),
+        "201: a display-box keyword never combines (none list-item is invalid, not a list-item)");
+    Check(!CssSupports.IsImplementedDisplayValue("inline block") && !CssSupports.IsImplementedDisplayValue("block flow flow")
+        && !CssSupports.IsImplementedDisplayValue("block table-cell") && !CssSupports.IsImplementedDisplayValue("inline-grid block")
+        && !CssSupports.IsImplementedDisplayValue("grid list-item") && !CssSupports.IsImplementedDisplayValue("table list-item"),
+        "201: two outsides, two insides, an internal keyword or a legacy keyword in a combination are all invalid");
+    Check(CssSupports.IsImplementedDisplayValue("flex") && CssSupports.IsImplementedDisplayValue("block list-item")
+        && !CssSupports.IsImplementedDisplayValue("run-in"),
+        "201: single keywords are judged as before (flex in, run-in out)");
+}
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var dispFetcher = new Display201Fetcher();
+    using var dispView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), dispFetcher), dispFetcher, networkGrant);
+    await dispView.NavigateAsync(new Uri("http://display201.test/"));
+    string CD(string id) => (string)dispView.Evaluate($"getComputedStyle(document.getElementById('{id}')).display");
+    Check(CD("a") == "block", $"201: display:flex list-item drops as invalid and the earlier block declaration stands (computed {CD("a")}; the parts-dropping normalizer read list-item)");
+    Check(CD("b") == "block", $"201: display:none list-item drops as invalid and the earlier block declaration stands (computed {CD("b")})");
+    Check(CD("d") == "flex", $"201: display:flex block is a valid order-free pair and computes to flex (computed {CD("d")}; the old normalizer dropped it as unrecognized)");
+    Check(CD("c") == "list-item", $"201: display:inline flow-root list-item is valid and takes the list-item kind (computed {CD("c")}; Chrome computes the two-value form, the engine has one list-item kind)");
+    Check(CD("e") == "", $"201: a var() resolving to flex list-item is invalid at computed-value time and the property is unset (computed '{CD("e")}' -- the var path's standing landing is an unset property, where Chrome computes the initial inline; it must not read list-item)");
+}
+else Console.WriteLine("201: skipped (native engines unavailable)");
 
 
 
@@ -17469,6 +17528,41 @@ sealed class Menu193Fetcher : PageFetcher
 /// shape, the freezing shape, the invalid fr-minimum shape
 /// and the font-relative track shape, each a grid whose two
 /// items' widths are read back.</summary>
+
+/// <summary>Serves the section 201 page: five elements whose
+/// display declarations exercise the grammar at the cascade --
+/// two invalid list-item combinations over an earlier block
+/// declaration, one valid order-free pair, one valid inline
+/// list-item form, and one var() resolving to an invalid
+/// combination.</summary>
+sealed class Display201Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "#a { display: block; display: flex list-item; }" +
+        "#b { display: block; display: none list-item; }" +
+        "#c { display: inline flow-root list-item; }" +
+        "#d { display: flex block; }" +
+        "#e { --d: flex list-item; display: var(--d); }" +
+        "</style></head><body>" +
+        "<div id=\"a\">a</div><div id=\"b\">b</div><div id=\"c\">c</div><div id=\"d\">d</div><div id=\"e\">e</div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
 sealed class Grid200Fetcher : PageFetcher
 {
     private const string Html = "<!DOCTYPE html><html><head><style>" +
