@@ -1793,3 +1793,42 @@ Evidence reference.
   identical summaries to its recorded state on all 50
   recorded fixtures (no regressions; the recorded residuals
   stand).
+
+  ITEM 7 -- DISPLAY GRAMMAR VALIDATION (Checks section 201,
+  LANDED). NormalizeDisplayValue mapped the two-value
+  display syntax by DROPPING parts it did not recognize: a
+  trailing list-item was stripped and the remainder mapped
+  alone, so "flex list-item" and "none list-item" silently
+  became a plain list-item, and order variants it had no
+  switch entry for ("flex block") fell out as unrecognized.
+  Chrome's acceptance, probed value by value over CDP
+  (59 values; inline retention + computed display), follows
+  the CSS Display grammar exactly: a list-item form is a
+  SET -- one list-item, at most one outside (block/inline),
+  at most one inside (flow/flow-root), in ANY order -- and
+  a two-keyword form is one outside + one inside (flow /
+  flow-root / flex / grid / table / ruby) in either order.
+  Combinations outside the grammar are dropped by Chrome as
+  invalid values: flex/grid/table/ruby list-item, none /
+  contents list-item, inline block, block flow flow, block
+  table-cell, inline-grid block, run-in forms. Fix (engine
+  3718336): the normalizer validates -- a valid form maps
+  to its legacy keyword; an invalid one is returned
+  unchanged, so IsImplementedDisplayValue rejects it and
+  both cascade paths (the offer-time filter and the var()
+  computed-value-time recheck) drop the declaration as an
+  invalid value per the section 174 rule. Every valid
+  list-item form maps to the engine's one list-item kind:
+  Chrome computes "inline list-item" and "flow-root
+  list-item" as two-value forms, and box generation has no
+  separate kind for them (recorded approximation). "inline
+  table" still normalizes to inline-table and then fails
+  the implemented-set test, as before. Landing note: the
+  browser commit was rebased over a front-info corpus
+  commit (d764fae) that landed on main during this item;
+  gates re-ran on the rebased tree (2974/0, ParityChecks 0).
+  Also recorded from the checks: a var() resolving to an
+  invalid display combination is unset at computed-value
+  time and the computed value reads EMPTY in NCT (the var
+  path's standing landing), where Chrome computes the
+  initial "inline".
