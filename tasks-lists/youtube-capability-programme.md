@@ -9823,3 +9823,136 @@ Admission check (2026-12-07, from the rig, through the capture scripts' own path
 Tom's Hardware: a direct fetch of https://www.tomshardware.com/ returned 200 with the real homepage (title "Tom's Hardware: For The Hardcore PC Enthusiast", 1.79 MB of HTML, no redirect). Chrome captured it ok (httpStatus 200, finalUrl unchanged, load 31,012 ms; the failed subresources are one net::ERR_BLOCKED_BY_ORB and one advertising pixel at 403). NCT received the intended site and then failed on it: two captures (15,354 ms and 6,655 ms) both end at exit 1 with the error "Index was outside the bounds of the array" and no screenshot written. The debug log shows the document fetched and the page context published for the real URL, six @font-face registrations from the site's own CDN (vanilla.futurecdn.net), the load proceeding through its images stage, and the exception raised in a script run after publication, with no failed requests and no redirect. That is NCT's own script processing failing on the page's scripts -- a platform failure on a site that was received, not a wall: the server served NCT the same document it served Chrome, and no challenge or block page is being admitted. The site's row will show the generic failure line on the NCT side until the platform defect is fixed. This is the page the user has commissioned a targeted loading diagnosis for (sequenced after the Group B census); the December 4 sentinel had NCT loading it in 52.5 s with 938 paired elements, two module failures and three selector exceptions, so today's deterministic script-stage exception is itself a datum for that diagnosis. Admission stands on the standing rule: both engines must receive the intended site, not a challenge -- NCT rendering success is not the admission condition.
 
 Changed files: front-info/sites.json (the two entries appended at their group ends), front-info/index.html (the index list regenerated at 27 entries; the three count lines), front-info/README.md (the corpus counts), this entry. publish.ps1 changes in the workshop only: ExpectedSites 25 -> 27, the bare count in its config (a backup is kept beside it as publish.ps1.bak-20261207-corpus27; the file otherwise carries the metrics tranche's state as landed). daily.ps1 carries no count rule -- its one "25-site" mention is a prose comment, left as is. No manual publish: the next 4-hourly run picks the new corpus up through the repo-head gate.
+
+## Nested lists carry no UA block margins (Checks section 206, 2026-12-07)
+
+Step 6 item 1 (gate Q5's open sub-mechanism): the SQLite sidebar's +64 displacement. Fixture-first verdict (eight shapes, s1a-s1h): NOT the site sheet's reset failing to reach nested ULs (author resets -- child and descendant forms -- reach them in NCT exactly as in Chrome) and NOT a margin-collapsing difference (a plain collapsing control agrees in both engines). Chrome's UA sheet zeroes the block margins of a list nested inside another list ("nested lists have no top/bottom margins"), with the descendant combinator -- it reaches a list nested through an intermediate div, and across the ul/ol boundary; NCT's UA sheet lacked the rule, so each nested UL cost its 1em above (inside its li) and 1em below (displacing the next item): 2 items x 2 x 16px = the gate's +64.
+
+Fix: Cascade.CreateUserAgent gains the rule as four separate sheet.Add calls ("ul ul", "ul ol", "ol ul", "ol ol" -> margin-top: 0; margin-bottom: 0). Recorded trap: CssStylesheet.Add parses ONE complex selector and throws FormatException on a comma list; the first attempt at this section used a single comma-list Add, CreateUserAgent threw, the UA sheet broke pipeline-wide and the Checks run died deterministically in section 4. The four-Add form is the only safe spelling until Add learns lists.
+
+Also landed in this section's browser commit, a test correction with its own evidence: section 205's pre-wrap pin ("preserved spaces wrap to two lines at 50") failed deterministically on the step-6 base tree. A/B (the engine change stashed) reproduced the failure identically, so it pre-exists step 6. Chrome measures the fixture's sequence at 87px in its 90px box -- one line, height 25 -- and NCT agrees at 25; the pin recorded a font-state-dependent wrap within 3px of the threshold. The fixture now uses a 60px box, where both engines wrap decisively to the pinned two lines (verified in the harness in both engines before the change). The same re-measurement found a real defect, recorded here as an open item for family D's white-space leg: NCT's pre-wrap INTRINSIC measure under-counts preserved spaces (a shrink-to-fit probe reads 75.6 against Chrome's 87.0 max-content).
+
+Surface note: the section's computed-style check pins the surface's specified-token echo ("0"; a top-level list reads "1em"); Chrome resolves both to px ("0px", "16px") -- a standing surface difference of the class the generalisation gate recorded for textAlign, not a layout difference. All eight geometric checks are relational and unaffected.
+
+### Verification
+
+- Checks: defaults 3033 / 0 failures (baseline 3024; section 206's 9 are the only additions, and the corrected 205 pin passes). ParityChecks exit 0. Live-shape verification: the s1a fixture's sidebar height delta fell from +64.4 to +0.4 (the standing font-metric class).
+- Changed files: engine fd41545 (csharp/Nct.Layout/Browser/Cascade.cs); browser 2761a06 (the engine pointer; src/Nct.Browser.Checks/Program.cs -- section 206, its fetcher, and the section 205 pin correction).
+
+## Flex line breaking uses the clamped hypothetical size (Checks section 207, 2026-12-07)
+
+Step 6 item 2 (gate family A): the Wikipedia sister-projects columns. Fixture-first verdict: the real construction is display:flex with flex-wrap:wrap, items flex: 1 0 25% with min-width: 20em. ResolveMain's line breaking summed the UNCLAMPED flex base (238.5 in the 954px container), packing three items per row before the size array clamped each to 320 and overflowed; its own size array already started from the clamped value. Chrome breaks on the hypothetical main size -- the base clamped by min/max (flexbox 9.3) -- and lays two grown 477px items per row.
+
+Fix: ResolveMain's line breaking computes each item's outer size through the existing ClampMain. A max-width shape pins the other clamp direction; an unclamped control guards the plain path.
+
+### Verification
+
+- Checks: defaults 3039 / 0 failures (section 207's 6 added). ParityChecks exit 0. The w1a fixture (the real construction) is exact post-fix: 12 items at 477, two per row, the list 954x306 identical to Chrome.
+- Changed files: engine 7f93e16 (csharp/Nct.Layout/Browser/FlexFormatting.cs); browser 04ab580 (pointer; Program.cs section 207 + fetcher).
+
+## Flex auto margins absorb free space (Checks section 208, 2026-12-07)
+
+Step 6 item 6 (the leads investigation's arXiv side finding). Fixture-first verdict: an auto margin on a flex item absorbed nothing -- Edges() resolves auto to 0 and ResolveMain had no auto-margin concept -- so margin-right: auto packed the items at the start, margin-left: auto did not push its item, and justify-content: flex-end won over an auto margin that should have eaten the free space first.
+
+Fix (flexbox 9.7): FlexItem gains main-axis auto flags; ResolveMain distributes a line's remaining free space equally among its auto margins after grow/shrink, before justify-content (which then sees none); the placement loop resolves cross-axis auto margins the same way (both share -- the item centres; one takes all) and they pre-empt alignment and stretch for the item. MarginAuto now answers for every side (its shorthand switch previously answered for left/right only; the existing left/right answers are unchanged).
+
+### Verification
+
+- Checks: defaults 3046 / 0 failures (section 208's 7 added). ParityChecks exit 0. The f208 fixture set (end-push, start-push, both-sides centring, cross-axis push, column main axis, auto-over-justify, no-auto control) agrees with Chrome on every element post-fix (compare verdict clean).
+- Changed files: engine 229f152 (FlexFormatting.cs; DocumentLayout.cs -- MarginAuto, the marginAutos record, the placement loop); browser de0fd06 (pointer; Program.cs section 208 + fetcher).
+
+## Replaced leaves are flex/grid items; whitespace-only runs are not items (Checks section 209, 2026-12-07)
+
+Step 6 item 5 (the leads investigation's OpenStreetMap item). Two mechanisms, both fixture-proven. (1) BoxGeneration blockifies inline-level children of flex/grid parents BEFORE the element branches, and the img/canvas/iframe/svg branches then re-assign InlineBlock for display:inline -- so a display:inline image inside a flex container kept an inline-level kind, joined the container's inline run as a run member instead of becoming an item, and stacked with the run's text: the OSM title anchor measured 63 tall against Chrome's 35, and two images in a plain flex row picked up the run's strut descent (39 against 35). The replaced leaves are blockified again just before the box is added; form controls are NOT re-blockified (their run-entry path in flex layout is established, section 188). (2) A whitespace-only text run between two items became an item and attracted gaps (+4.4 on its anchor, +4.3 on the next item); per item construction an anonymous item containing only whitespace is not rendered. Chrome drops it under white-space: pre and pre-wrap too (measured), so the flex and grid entry loops drop such runs unconditionally -- in grid the phantom run took a track and wrapped the next item to a second row. The containers' own intrinsic measures walk the same children, so Max/MinContentOuter skip whitespace-only text children of flex/grid containers too, and such children no longer count for the flex gap term -- an inline-flex anchor's fit-content width carried the same +4 phantom after its items were already right.
+
+Observation recorded, not taken: in a definite-width grid container Chrome stretches auto tracks to fill (the f209 grid shape reads tracks of 626/650 against NCT's content-sized 31/54). Item placement is exact; track stretching is a separate grid-sizing mechanism.
+
+### Verification
+
+- Checks: defaults 3051 / 0 failures (section 209's 5 added). ParityChecks exit 0. The f209 shapes (OSM anchor, whitespace between items, image pair, grid whitespace, pre/pre-wrap) match Chrome post-fix except the recorded track-stretch widths.
+- Changed files: engine 464b323 (BoxGeneration.cs; DocumentLayout.cs); browser 2d44185 (pointer; Program.cs section 209 + fetcher; rebased over the concurrent front-info landing 5d79d25).
+
+## vertical-align: middle for atomic inline items (Checks section 210, 2026-12-07)
+
+Step 6 item 3(i) (gate family A, the kernel decomposition). Fixture-first verdict: Collect mapped vertical-align only for top/bottom and treated everything else as baseline, so a middle-aligned image sat its bottom margin edge on the baseline and the line grew by the strut's descent beneath it: the kernel #latest button cell read 52 against Chrome's 48, and the #donors logos' centres missed each other by 5.
+
+Fix (CSS 2.1 10.8.1): for a middle-aligned atomic item (inline-block or replaced), Collect substitutes a synthetic baseline of half the item's margin-box height plus half the PARENT's x-height (the measurer's XHeight, fontSize/2 fallback) -- the item centres on baseline - xHeight/2 and grows the line by exactly its extents above and below that point, in both line paths, since both consume the item's baseline. Remainders, recorded: vertical-align on text-bearing inline elements is not modelled, and neither are the text-top/text-bottom/sub/super/length values.
+
+### Verification
+
+- Checks: defaults 3054 / 0 failures (section 210's 3 added). ParityChecks exit 0. The f210 fixture set (table-cell button shape, two-logo centre shape, top-aligned control) is pixel-exact against Chrome post-fix.
+- Changed files: engine 936363e (DocumentLayout.cs); browser 063ed17 (pointer; Program.cs section 210 + fetcher).
+
+## An inline element's union spans the margin box (Checks section 211, 2026-12-07)
+
+Step 6 item 3(iii-b) (gate family A, the kernel decomposition). Fixture-first verdict: the union loop in LayoutRun converted an atomic part's placed rect -- its margin box -- down to the border box before taking the element's horizontal extents, so an anchor wrapping a margined image reported the image's border width and started at its border edge: every kernel #donors anchor read 16 narrow and 6 right of Chrome (their logos carry 8px side margins; Chrome's anchor spans the full margin box, 151 for a 135 logo).
+
+Fix: the conversion is removed; the margin box is the extent, for replaced and inline-block children alike. The element's vertical extent remains its own font box, as before.
+
+### Verification
+
+- Checks: defaults 3057 / 0 failures (section 211's 3 added). ParityChecks exit 0. Live confirmation at the tranche boundary: the #donors anchors' width deltas on kernel.org read 0.00 (was -16).
+- Changed files: engine e35a79f (DocumentLayout.cs); browser d3b4c24 (pointer; Program.cs section 211 + fetcher; rebased over the concurrent front-info landing 53b1977).
+
+## A table's intrinsic widths come from the table algorithm (Checks section 212, 2026-12-07)
+
+Step 6 item 3(iv) (gate family A, the kernel decomposition). Fixture-first verdict: the kernel #latest table (floated, a colspan=2 label over a link and a button cell) measured 305.9 wide against Chrome's 205 while every cell's own width was exact. The cells were laid out by the table algorithm, but the floated box's shrink-to-fit width came from MaxContentOuter's GENERIC child walk, which reads rows and cells as inline content -- summing rows that should stack, dropping cell padding, and never adding border-spacing. The same walk under-measured a plain floated table by its spacing (74 against 80) and a padded single-cell table by its padding plus spacing (91 against 115), its cell overflowing the box.
+
+Fix: a TableIntrinsicWidths helper collects the grid exactly as LayoutTableChildren collects it, contributes each cell's intrinsics the same way, and reads TableFormatting's own measure (edge spacing included); Max/MinContentOuter use it for tables. A table with no grid keeps the generic walk. Captions are not part of the helper's measure (recorded approximation; the captioned shrink-to-fit shape is not in the target set).
+
+Remainder observed on the verification fixture: a block-level table with a definite width (width: min-content) beside a float does not move to avoid the float in NCT, where Chrome shifts it right of the float; its width is exact. Position only; a float-avoidance question for block-level replaced/BFC-adjacent boxes, not the intrinsic path.
+
+### Verification
+
+- Checks: defaults 3061 / 0 failures (section 212's 4 added). ParityChecks exit 0. The k1a fixture (the real kernel shape) reads 204.9 against Chrome's 205.0 post-fix (was 305.9).
+- Changed files: engine 3630cdf (DocumentLayout.cs); browser 8ab60c0 (pointer; Program.cs section 212 + fetcher).
+
+## Clearance absorbs the top margin (Checks section 213, 2026-12-07)
+
+Step 6 item 3(ii) (gate family A, the kernel decomposition). Fixture-first verdict: LayoutBlockChildren applied clearance to the bare cursor and then added the child's collapsed top margin on top, so a cleared box landed at the float's bottom PLUS its margin -- the kernel footer's +32.1 boundary step (a 2em margin over the floated #latest table).
+
+Fix (CSS 2.1 9.5.2): the margin-collapsed position is computed first, and clearance floors it at the float's bottom margin edge -- the margin is absorbed, not added. Controls pinned: clear with no float (the margin applies whole), a float with no clear (the box slides under at its margin), and a margin larger than the float's height (the margin wins outright; no clearance is added).
+
+Remainder, precisely: through a non-BFC ancestor chain the cleared box's margin still escapes upward by the collapse-through chain (the chain helpers cannot see the float context, so they cannot know clearance will bind and inhibit the collapse). The direct shapes -- the kernel's among them -- are exact.
+
+### Verification
+
+- Checks: defaults 3065 / 0 failures (section 213's 4 added). The gate run's local session was interrupted by a runtime restart mid-run; the run itself survived on the rig and its output file records the full 3065 / 0 -- no re-run was needed and none was counted twice. ParityChecks exit 0. The f213b fixture set (BFC-wrapped shapes) is exact against Chrome post-fix.
+- Changed files: engine 81311ac (DocumentLayout.cs); browser fd0149f (pointer; Program.cs section 213 + fetcher).
+
+## A floated block-level box after inline content shares its line (Checks section 214, 2026-12-07)
+
+Step 6 item 4 (leads 6a, cppreference). Fixture-first verdict: section 204 routed floated inline-level children into the run they sit in, but a floated block-level child still took the block path at the preceding run's bottom -- one line too low (the cppreference title floats, y 26 against Chrome's 8) -- and box generation's anonymous-run wrapping stranded the float as the run's sibling, outside the run entirely.
+
+Fix, two halves: WrapInlineRuns now wraps a floated block-level box WITH the run it sits in (an out-of-flow positioned box never joins), so the sequence reaches layout whole; and LayoutBlockChildren's run collection accepts a floated candidate of any kind, Collect's kind-agnostic float placement anchoring it to its line's position while the run's lines shorten around it through the shared float context. A float after a block sibling never reaches the run loop and keeps the block path at the cursor. A left float after text shifts the text right of itself, as Chrome does.
+
+### Verification
+
+- Checks: defaults 3069 / 0 failures (section 214's 4 added; the section 184/185/204 float fixtures re-ran clean in the same gate, as the item required). ParityChecks exit 0. The f214 fixture set (right float, left float with text shift, after-block control, cannot-fit control) is exact against Chrome post-fix.
+- Changed files: engine d5e428a (BoxGeneration.cs; DocumentLayout.cs); browser 8bbdee5 (pointer; Program.cs section 214 + fetcher).
+
+## Positioned registrations travel with translated items (Checks section 215, 2026-12-07)
+
+Step 6 item 7 (the section 196 adjacent finding). Fixture-first verdict: a flex, grid or table item is laid out at the origin and its fragments are translated into place, but a positioned descendant registered during that origin layout kept its origin-space static position in the shared scope, so ResolvePositioned placed a no-inset abspos descendant at the item's measure-origin -- (0,50)/(0,0)/(0,20)/(0,20) against Chrome's (8,58)/(8,8)/(8,28)/(8,28) in the section 196 shapes. The table-cell descendant leaked the same way ((0,20) against (20,120) on the verification fixture).
+
+Fix: a TranslateScopeRange helper beside the section 196 scope machinery moves an item's registration range by the same delta as its fragments. It is applied in the flex placement loop (element and run entries, across stretch re-layouts via the existing scope-shift bookkeeping), in the grid final loop (template and stacked paths, run entries included), and in table cell placement. A block-flow control was and stays exact.
+
+### Verification
+
+- Checks: attempt 1 died at the known AbortSignal wall-clock flake (Program.cs line 1057, ok=212); attempt 2, defaults 3074 / 0 failures (section 215's 5 added). Both attempts reported. ParityChecks exit 0. The f215 shapes (flex deep, flex direct, block control, grid item, table cell) are exact against Chrome post-fix.
+- Changed files: engine da1a228 (DocumentLayout.cs); browser 2cb114f (pointer; Program.cs section 215 + fetcher).
+
+## Block step 6 closed: family A (sections 206-215, 2026-12-07)
+
+The advisor's step 6 is complete: all seven items landed, each fixture-first with its own Checks section and gates per landing (Checks defaults + ParityChecks, explicit worktree paths). Checks moved 3024 / 0 to 3074 / 0 over the block (50 new checks: 9+6+7+5+3+3+4+4+4+5). ParityChecks exit 0 at every landing. Two gate incidents, both recorded in their entries: the section 205 pre-wrap pin correction at section 206's gate (a stale pin, A/B-proven to pre-date the block), and one AbortSignal flake at section 215's first attempt (re-run clean). Two landings were rebased over concurrent front-info commits (5d79d25, 53b1977); one engine push needed a single retry after a transient proxy failure, verified by ls-remote before the browser pointer was relied on.
+
+Tranche boundary: the kevlar anchor holds -- bb-replay against the baseboot capture: pass done, 0 diagnostics, settled at 1315 elements, identical to every prior landing. Refresh-shortcuts from the geometry worktree: the verified Debug snapshot is 20261207-183701-309ab05e (browser 2cb114f / engine da1a228, dirty=false).
+
+Live re-measurement (census instrument settings, the new snapshot; gate figures from the generalisation gate for comparison):
+
+- SQLite: 112 paired / 96 within / median edge 0.38 / 86 height-exact, against the gate's 104 / 47 / 3.97 / 75. The nested-UL signature is gone from the divergence list; what remains is the sponsors line's small dy class and metric-class deltas (the BODY height delta is the standing root-box capture convention, not a layout difference).
+- Wikipedia: 1112 / 220 / 4.43 / 970, against 1120 / 202 / 5.24 / 962. The sister-projects construction is exact in its fixture; the page's remaining mass is the recorded font-metric drift and other families (paired count moved with live page variance).
+- kernel.org: 265 / 87 / 5.38 / 121, against 265 / 35 / 7.76 / 116. The #latest table, the #donors anchors (width deltas 0.00) and the #contentinfo boundary no longer appear in the divergence list -- items 3(i), 3(iii-b), 3(iv) and 3(ii) closed their shapes on the live page.
+- cppreference (Group B preview; not in the gate set, no before figures): 709 / 20 / 26.78 / 462. The section 214 float mechanism is fixture-exact; the live page's dominant remaining deltas are its header-tools cluster and other rich-page mechanisms -- Group B census territory (step 10), not family A residue.
+
+What remains of family A, precisely: (a) the kernel #releases table's column distribution -- many cells at dw -5..-27 under the table's content-sized auto layout; a distribution difference distinct from section 212's intrinsic path (the #latest shape is closed), unreduced; (b) the kernel banner h1 link at dy -9.2, unreduced; (c) clearance through a non-BFC collapse-through ancestor chain (section 213's remainder: the chain helpers cannot see floats); (d) float avoidance for a definite-width block table (section 212's remainder: position only); (e) vertical-align's remaining values and its text-bearing inline form (section 210's remainders); (f) grid auto-track stretching in a definite-width container (section 209's observation); (g) the SQLite sponsors line's dy -4.3 class, unreduced. Side findings recorded for their own families: the pre-wrap intrinsic under-measure (family D's white-space leg, section 206's entry) and the computed-style specified-token echo (a surface difference, section 206's entry). Final heads: browser main 2cb114f; engine main da1a228. Next per the advisor's order: step 7 -- family B, replaced-element sizing and participation.

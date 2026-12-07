@@ -2044,6 +2044,128 @@ Evidence reference.
   the landed commits). Next per the advisor's order: step 6,
   the remaining height/flow mechanisms (family A residuals).
 
+  STEP 6 -- family A, formatting-context height and flow
+  participation (sections 206-215). Seven items from the gate
+  and the leads record, each fixture-first with its own Checks
+  section; Checks 3024 -> 3074 over the block, ParityChecks
+  exit 0 at every landing, the kevlar anchor identical at the
+  boundary (1315 elements, 0 diagnostics).
+
+  (1) NESTED-LIST UA MARGINS (section 206; gate Q5's open
+  sub-mechanism, the SQLite +64). Neither of the gate's two
+  candidate mechanisms: author resets reach nested ULs in NCT
+  exactly as in Chrome (child and descendant forms both), and
+  plain margin collapsing agrees. The missing piece was a UA
+  rule -- Chrome's sheet zeroes the block margins of a list
+  nested inside another list, descendant combinator (it
+  reaches through an intermediate div, and across ul/ol).
+  CreateUserAgent carries it now, as four separate Add calls:
+  CssStylesheet.Add parses one complex selector and throws on
+  a comma list, and the first attempt's comma spelling broke
+  the whole UA sheet (the gate died in section 4) -- recorded
+  as a trap for the next UA edit. Two side findings: section
+  205's pre-wrap pin was stale (A/B-proven pre-existing;
+  Chrome and NCT both read one line at the 90px box, and the
+  fixture now pins the decisive 60px wrap), and NCT's pre-wrap
+  intrinsic measure under-counts preserved spaces (75.6
+  against Chrome's 87.0 max-content) -- an open item for
+  family D's white-space leg.
+
+  (2) FLEX LINE BREAKING (section 207; the Wikipedia
+  sister-projects columns). ResolveMain broke lines on the
+  raw flex base while its own size array started clamped --
+  an internal inconsistency, not a missing concept. The
+  breaking now clamps through the existing ClampMain
+  (hypothetical main size, flexbox 9.3); the real
+  construction is exact in its fixture (12 items at 477, two
+  per row, the list 954x306 as Chrome).
+
+  (3) KERNEL +51.7 DECOMPOSITION (sections 210-213). The four
+  sub-mechanisms were four separate defects, none of them the
+  height-accumulation class they were booked under:
+  (i) vertical-align: middle unhandled for atomic inline
+  items -- a synthetic baseline (half the margin-box height
+  plus half the parent's x-height) reproduces Chrome's model
+  in the shared ascent/descent line paths (210);
+  (ii) clearance applied to the bare cursor with the margin
+  added on top -- the margin-collapsed position is now
+  computed first and clearance floors it (213; the
+  collapse-through-chain corner is recorded as a remainder:
+  the chain helpers cannot see floats);
+  (iii) the inline union trimmed a child atomic box's
+  margins, reading the #donors anchors 16 narrow -- the
+  union spans the margin box (211; live width deltas 0.00);
+  (iv) the #latest table's width came from the generic
+  intrinsic walk (rows read as inline content, summed;
+  padding and border-spacing dropped) while its cells were
+  laid out by the table algorithm -- a table's intrinsic
+  widths now come from TableFormatting itself (212).
+
+  (4) FLOAT-LINE SHARING (section 214; leads 6a). A floated
+  block-level box after inline content took the block path
+  at the run's bottom; section 204's run routing covered
+  only inline-level floats, and WrapInlineRuns stranded the
+  float outside the anonymous run wrapper entirely. Both
+  halves fixed: floated block-level boxes wrap WITH their
+  run, and the run collection accepts a floated candidate
+  of any kind. The 184/185/204 fixtures re-ran clean.
+
+  (5) INLINE-FLEX REPLACED+TEXT STACKING (section 209; the
+  leads OSM item). Two mechanisms: the replaced-leaf
+  branches in BoxGeneration re-assign InlineBlock for
+  display:inline AFTER the flex/grid blockification has
+  run, so the image joined the run instead of becoming an
+  item (controls deliberately not re-blockified, section
+  188's path); and a whitespace-only run between items
+  became an item attracting gaps -- dropped now in the
+  flex/grid entry loops and in the containers' intrinsic
+  measures, under pre/pre-wrap too (Chrome measured).
+  Observed, not taken: grid auto tracks do not stretch to
+  fill a definite-width container.
+
+  (6) FLEX AUTO MARGINS (section 208; the arXiv side
+  finding). No auto-margin concept existed in flex layout.
+  ResolveMain now distributes a line's remaining free
+  space to its auto margins before justify-content; the
+  placement loop resolves cross-axis autos against
+  alignment and stretch; MarginAuto answers for every side
+  (it previously answered for left/right only).
+
+  (7) POSITIONED REGISTRATION ORIGIN (section 215; the
+  section 196 adjacent finding). Items laid out at the
+  origin (flex, grid, table cells) had their fragments
+  translated into place but their positioned descendants'
+  registrations left in origin space. TranslateScopeRange
+  moves each item's registration range by its fragments'
+  delta, in the flex placement loop, both grid paths, and
+  table cell placement.
+
+  Tranche boundary. Kevlar anchor: bb-replay pass done, 0
+  diagnostics, 1315 elements. Refreshed Debug snapshot
+  20261207-183701-309ab05e (browser 2cb114f, engine
+  da1a228, dirty=false). Live re-measurement (census
+  instrument): SQLite 112/96/0.38/86 against the gate's
+  104/47/3.97/75 -- the nested-UL signature is gone from
+  the divergence list; Wikipedia 1112/220/4.43/970 against
+  1120/202/5.24/962; kernel.org 265/87/5.38/121 against
+  265/35/7.76/116 -- the #latest table, the #donors
+  anchors and the #contentinfo boundary no longer appear
+  in its divergence list; cppreference (Group B preview, no
+  gate baseline) 709/20/26.78/462, its remaining mass in
+  the header-tools cluster and other rich-page mechanisms.
+  What remains of family A, precisely: the kernel
+  #releases table's column distribution (dw -5..-27, a
+  distribution difference distinct from section 212's
+  intrinsic path); the kernel banner h1 link at dy -9.2;
+  clearance through a non-BFC collapse-through chain
+  (213's remainder); float avoidance for a definite-width
+  block table (212's remainder, position only);
+  vertical-align's remaining values and text-bearing form
+  (210's remainders); grid auto-track stretching (209's
+  observation); the SQLite sponsors line's dy -4.3 class.
+  Heads: engine da1a228, browser 2cb114f. Next per the
+  advisor's order: step 7, family B.
+
 ## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
 
 Source: the user's reading of the published front-info page, relayed
