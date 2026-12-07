@@ -269,6 +269,58 @@ Evidence reference.
     Gutenberg 143, kernel 14). The accumulation is MEASURED; the
     split between line-height, margin non-collapse and padding
     per site is INFERRED.
+    Step 2 tranche 1 (2026-12-06): the split is now MEASURED
+    for the largest sub-cause. Fixture reduction (three local
+    pages through the same instrument): a local-font battery
+    (line-height normal vs explicit, inline rects, a padded
+    table cell, sibling and parent/child margin collapse)
+    matches Chrome exactly -- line-height computation, margin
+    collapse, padding and (with a font actually loaded) text
+    measurement and line-breaking are all REFUTED as causes.
+    The dominant proven sub-cause is webfont loading:
+    @font-face source URLs declared in EXTERNAL stylesheets
+    were resolved against the DOCUMENT base URL instead of the
+    stylesheet's own URL, so the Font-Squirrel pattern (a
+    sheet in theme/css/ declaring ../fonts/...) 404'd and the
+    page fell back to a local font's metrics (kernel.org
+    oxygen/oswald, arXiv IBM Plex + STIX: NCT's own
+    diagnostics recorded the 404s; URL probes return 200 only
+    at the stylesheet-relative path). A fixture mirroring
+    kernel.org's shape reproduced the census signature
+    exactly (TD link h 17 vs Chrome 23) and its
+    inline-stylesheet control matched Chrome. FIXED: fetched
+    sheets carry their URL as the resolution base (engine
+    CssStylesheet.BaseUri; CollectFontFacesAsync resolves
+    each source against its declaring sheet; inline sheets
+    keep the document base) -- Checks section 173, ledger
+    entry of the same date. Re-measurement (snapshot
+    20261207-020829-a594ccb6, same instrument settings, raw
+    outputs C:\dev\sf-census2): kernel.org height-exact
+    boxes 11 -> 116 of 265, boxes with |dh| > 1 down
+    251 -> 149, median |dw| 2.44 -> 0.45; the 404 diagnostics
+    are gone and the debug log shows the faces registering
+    from their stylesheet-relative URLs (kernel, arXiv).
+    Kernel's median |dy| rose 54 -> 111: with the font
+    component removed, the still-missing normalize.css
+    margins (K5) accumulate unmasked -- own-size measures all
+    improved; position error on kernel is now K5/K3
+    territory. arXiv's numbers are unchanged (its text
+    heights ride on explicit line-heights; the loaded faces
+    change nothing measurable there). Gutenberg is UNCHANGED
+    in every measure and no Open Sans fetch is attempted
+    during its capture at all: its @font-face rules never
+    reach the fetch stage, a distinct mechanism (the
+    declaration's home -- possibly an @import chain, K5, or
+    a sheet the collector does not surface) that the next
+    K2 tranche fixtures first. Wikipedia's median edge error
+    improved 490.95 -> 325.29 with paired count identical;
+    the Main Page's rotating content makes that movement
+    indicative, not attributed. HN and sqlite are unchanged,
+    as expected (no webfont dependence). Remaining in K2:
+    the Gutenberg font-delivery mechanism; Wikipedia's
+    own-size mass (451 census boxes; no webfont failure
+    observed there); the displacement tail insofar as it is
+    not K5/K3 fallout.
   - K3 Positioning -- floats / grid / flex / absolute placement:
     Wikipedia, arXiv, Gutenberg, sqlite. Rect-proven cases:
     Wikipedia's `.vector-column-end` grid column sits at x = 44,
