@@ -14066,6 +14066,59 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("174: layout part skipped (no Lexbor/JSC)");
 
+// ---- 175. img width/height attributes are dimension
+// presentational hints (simple-first geometry stage, step 2,
+// cluster K1 signature 1: the Wikipedia overscale). The cascade's
+// hint table mapped width/height only for td/th/table/col, so an
+// img's attributes never reached its computed style and layout
+// sized every image from the decoded file's natural size -- a
+// thumbnail declared 400x267 rendered at its 960x640 natural
+// size (or at the 2x srcset candidate's). HTML's rendering rules
+// map the img dimension attributes to width/height exactly like
+// the table tags'. Fixture-pinned against Chrome 158: attrs alone
+// give the attribute size; a CSS width overrides the width hint
+// while the height hint stands (no ratio re-derivation between
+// two specified dimensions).
+{
+    var doc175 = new BrowserDocument();
+    var body175 = doc175.CreateElement("body");
+    doc175.Insert(doc175.DocumentNode, body175);
+    var img175 = doc175.CreateElement("img");
+    doc175.SetAttribute(img175, "width", "400");
+    doc175.SetAttribute(img175, "height", "267");
+    doc175.Insert(body175, img175);
+    var imgPct175 = doc175.CreateElement("img");
+    doc175.SetAttribute(imgPct175, "width", "50%");
+    doc175.Insert(body175, imgPct175);
+    ComputedStyle Style175(string css, BrowserDocument.Node node)
+    {
+        var sheets = new[] { CssStylesheet.CreateUserAgent(), CssStylesheetParser.Parse(css) };
+        return Cascade.Compute(doc175, sheets)[node.Id];
+    }
+    Check(Style175("", img175).Get("width") == "400px" && Style175("", img175).Get("height") == "267px",
+        "175: img width/height attributes compute to px lengths");
+    Check(Style175("img { width: 200px }", img175).Get("width") == "200px" && Style175("img { width: 200px }", img175).Get("height") == "267px",
+        "175: an author width overrides the width hint; the height hint stands");
+    Check(Style175("", imgPct175).Get("width") == "50%",
+        "175: a percentage width attribute stays a percentage hint");
+    Console.WriteLine("img dimension hint checks passed");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher175 = new K1ImageFetcher();
+    using var view175 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher175), fetcher175, networkGrant);
+    await view175.NavigateAsync(new Uri("https://k1-175.test/"));
+    for (var i = 0; i < 200 && view175.ImageCount < 1; i++) { view175.PumpScriptTasks(); await Task.Delay(10); }
+    double Rect175(string id, string dim) => double.Parse((string)view175.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect175("h1", "width") - 400) < 0.6 && Math.Abs(Rect175("h1", "height") - 267) < 0.6,
+        $"175: an img with 400x267 attributes lays out at 400x267, not its 960x640 natural size (got {Rect175("h1", "width")}x{Rect175("h1", "height")})");
+    Check(Math.Abs(Rect175("h2", "width") - 200) < 0.6 && Math.Abs(Rect175("h2", "height") - 267) < 0.6,
+        $"175: CSS width 200px + height attribute 267 lays out at 200x267 (got {Rect175("h2", "width")}x{Rect175("h2", "height")})");
+    Console.WriteLine("img dimension layout checks passed");
+}
+else Console.WriteLine("175: layout part skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -14451,6 +14504,53 @@ sealed class FontBase173Fetcher : PageFetcher
             case "/ahem-inline.woff2": return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.woff2")));
             default: return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
         }
+    }
+}
+
+
+/// <summary>Section 175's fetcher (reused by 176-178): serves
+/// small generated pages plus PNG images of exact pixel sizes
+/// (encoded with Skia at construction) and one viewBox-only SVG,
+/// keyed by host. Every unlisted path is a 404.</summary>
+sealed class K1ImageFetcher : PageFetcher
+{
+    private static byte[] Png(int w, int h)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(w, h));
+        surface.Canvas.Clear(SkiaSharp.SKColors.Red);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string Html175 = "<html><head><style>body { margin: 0; }</style></head><body>"
+        + "<img id=\"h1\" src=\"/big.png\" width=\"400\" height=\"267\">"
+        + "<img id=\"h2\" src=\"/big.png\" width=\"400\" height=\"267\" style=\"width:200px\">"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        if (uri.Host == "k1-175.test")
+        {
+            if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html175));
+            if (uri.AbsolutePath == "/big.png") return new FetchedPage(uri, 200, "image/png", null, Png(960, 640));
+        }
+        return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
     }
 }
 
