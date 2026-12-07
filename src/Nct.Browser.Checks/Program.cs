@@ -16198,6 +16198,43 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("214: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 215: positioned registrations travel with translated items
+// (simple-first geometry stage, block step 6 item 7; the section
+// 196 adjacent finding). Fixture-first verdict: a flex, grid or
+// table item is laid out at the origin and its fragments are
+// translated into place, but a positioned descendant registered
+// during that origin layout kept its origin-space static
+// position in the shared scope -- ResolvePositioned then placed
+// a no-inset abspos descendant at the item's measure-origin
+// instead of its placed position ((0,50)/(0,0)/(0,20) against
+// Chrome's (8,58)/(8,8)/(8,28) in the section 196 shapes; the
+// table-cell descendant leaked the same way). The placement
+// loops now translate each item's registration range by the
+// same delta as its fragments (a small helper beside the
+// section 196 scope machinery), in flex, grid (template and
+// stacked paths, run entries included) and table layout. A
+// block-flow control was and stays exact.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var pos215Fetcher = new Pos215Fetcher();
+    using var pos215View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pos215Fetcher), pos215Fetcher, networkGrant);
+    await pos215View.NavigateAsync(new Uri("http://pos215.test/"));
+    double X215(string id) => double.Parse((string)pos215View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double Y215(string id) => double.Parse((string)pos215View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(X215("p1") - X215("i1")) < 0.01 && Math.Abs(Y215("p1") - Y215("i1") - 50) < 0.01,
+        $"215: page: an abspos descendant of a flex item registers at the item's placed position (p1 at {X215("p1") - X215("i1")}, {Y215("p1") - Y215("i1")})");
+    Check(Math.Abs(X215("p2") - X215("i2")) < 0.01 && Math.Abs(Y215("p2") - Y215("i2")) < 0.01,
+        $"215: page: a direct abspos child of a flex item takes the item's content origin (p2 at {X215("p2") - X215("i2")}, {Y215("p2") - Y215("i2")})");
+    Check(Math.Abs(X215("p3") - X215("wrap")) < 0.01 && Math.Abs(Y215("p3") - Y215("wrap") - 20) < 0.01,
+        $"215: page: the block-flow control is unchanged (p3 at {X215("p3") - X215("wrap")}, {Y215("p3") - Y215("wrap")})");
+    Check(Math.Abs(X215("p4") - X215("g1")) < 0.01 && Math.Abs(Y215("p4") - Y215("g1") - 20) < 0.01,
+        $"215: page: an abspos descendant of a grid item registers at its cell (p4 at {X215("p4") - X215("g1")}, {Y215("p4") - Y215("g1")})");
+    Check(Math.Abs(X215("p5") - X215("tab") - 34) < 0.75 && Math.Abs(Y215("p5") - Y215("tab") - 22) < 0.75,
+        $"215: page: an abspos descendant of a table cell registers at the cell (p5 at {X215("p5") - X215("tab")}, {Y215("p5") - Y215("tab")})");
+}
+else Console.WriteLine("215: skipped (native engines unavailable)");
+
 
 
 
@@ -18686,6 +18723,43 @@ sealed class Float214Fetcher : PageFetcher
         "<div class=\"c\" id=\"cb\"><span id=\"tb\">Title text here</span><div class=\"fl\" id=\"fb\"></div></div>" +
         "<div class=\"c\" id=\"cc\"><div class=\"blk\" id=\"bk\"></div><div class=\"fr\" id=\"fc\"></div></div>" +
         "<div class=\"c\" id=\"cd\"><span id=\"td\">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</span><div class=\"fr\" id=\"fd\"></div></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 215 page: no-inset absolutely
+/// positioned descendants inside a flex item (deep and direct),
+/// a block-flow control, a grid item, and a table cell.</summary>
+sealed class Pos215Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { font-family: Arial; font-size: 16px; }" +
+        "#flex { display: flex; }" +
+        ".i1 { width: 100px; }" +
+        ".in { height: 50px; }" +
+        ".in20 { height: 20px; }" +
+        ".ab { position: absolute; width: 20px; height: 20px; }" +
+        "#grid { display: grid; grid-template-columns: 100px 100px; }" +
+        "#tab td { padding: 0; }" +
+        "</style></head><body>" +
+        "<div id=\"flex\"><div class=\"i1\" id=\"i1\"><div><div class=\"in\"></div><div class=\"ab\" id=\"p1\"></div></div></div><div class=\"i1\" id=\"i2\"><div class=\"ab\" id=\"p2\"></div></div></div>" +
+        "<div id=\"wrap\"><div class=\"in20\"></div><div class=\"ab\" id=\"p3\"></div></div>" +
+        "<div id=\"grid\"><div id=\"g0\"></div><div id=\"g1\"><div class=\"in20\"></div><div class=\"ab\" id=\"p4\"></div></div></div>" +
+        "<table id=\"tab\"><tr><td id=\"t0\" style=\"width:30px\">x</td><td id=\"t1\"><div class=\"in20\"></div><div class=\"ab\" id=\"p5\"></div></td></tr></table>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
