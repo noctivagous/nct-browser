@@ -15793,6 +15793,16 @@ else Console.WriteLine("204: skipped (native engines unavailable)");
 // the parser-delivered shape) and a <pre> is now geometrically identical to an
 // author-styled pre div in NCT; pre-line breaks at newlines while
 // collapsing spaces; pre-wrap was already correct and is pinned
+// as-is. Correction (made at section 206's gate): the pf pin
+// originally used a 90px box, where the preserved sequence
+// measures 87px in Chrome -- within 3px of the wrap threshold,
+// so the pin flipped with font state (50 at step 5's gate, 25
+// on re-measurement, both engines then agreeing). The fixture
+// now uses a 60px box, where both engines wrap decisively to
+// the pinned two lines. (The same re-measurement found NCT's
+// pre-wrap INTRINSIC measure under-counting preserved spaces
+// -- 75.6 against Chrome's 87.0 max-content -- recorded as an
+// open item in section 206's ledger entry.)
 // as-is. The remaining cross-engine delta on <pre> is the standing
 // UA-monospace class (Chrome: Consolas at its 13px fixed size; NCT:
 // Courier New at the inherited size), recorded in tools/compare and
@@ -15824,6 +15834,54 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "205: page: the UA monospace family reaches the computed style of a <pre>");
 }
 else Console.WriteLine("205: skipped (native engines unavailable)");
+
+// ---------------------------------------------------------------------
+// 206: nested-list UA margins (simple-first geometry stage, block
+// step 6 item 1; gate Q5's open sub-mechanism). Fixture-first verdict:
+// the SQLite sidebar's +64 was NOT the site sheet's reset failing to
+// reach nested ULs (author resets reach them in NCT exactly as in
+// Chrome) and NOT a margin-collapsing difference (plain collapsing
+// shapes agree) -- Chrome's UA sheet zeroes the block margins of a
+// list nested inside another list ("nested lists have no top/bottom
+// margins"), and NCT's UA sheet lacked the rule, so each nested UL
+// cost its 1em above (inside its li) and 1em below (displacing the
+// next item): 2 items x 2 x 16px = the gate's +64. The UA sheet now
+// carries the rule with Chrome's descendant combinator, so it also
+// reaches a list nested through an intermediate box. Assertions are
+// relational at a pinned 20px line-height.
+// The computed-style check pins the surface's specified-token echo
+// ("0", and "1em" for a top-level list); Chrome resolves both to
+// px ("0px", "16px") -- a standing surface difference of the
+// class the generalisation gate recorded for textAlign, not a
+// layout difference: every geometric assertion here is relational
+// and unaffected.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var list206Fetcher = new List206Fetcher();
+    using var list206View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), list206Fetcher), list206Fetcher, networkGrant);
+    await list206View.NavigateAsync(new Uri("http://list206.test/"));
+    double Y206(string id) => double.Parse((string)list206View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double H206(string id) => double.Parse((string)list206View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Y206("n1") - Y206("i2") - 20) < 0.01,
+        $"206: page: a nested ul starts immediately after its item's line, no UA margin above it (got {Y206("n1") - Y206("i2")})");
+    Check(Math.Abs(H206("i2") - 80) < 0.01,
+        $"206: page: the item holding a nested ul is line + nested list only (got {H206("i2")})");
+    Check(Math.Abs(Y206("i3") - Y206("i2") - 80) < 0.01,
+        $"206: page: no UA margin below the nested ul displaces the next item (got {Y206("i3") - Y206("i2")})");
+    Check(Math.Abs(H206("outer") - 120) < 0.01,
+        $"206: page: the outer list's height carries no nested margins (got {H206("outer")})");
+    Check(Math.Abs(Y206("n2") - Y206("j2") - 20) < 0.01 && Math.Abs(H206("j2") - 40) < 0.01,
+        $"206: page: a ul nested in an ol is zeroed the same way (offset {Y206("n2") - Y206("j2")}, item {H206("j2")})");
+    Check(Math.Abs(Y206("n3") - Y206("k2") - 20) < 0.01,
+        $"206: page: the rule reaches a list nested through an intermediate div (got {Y206("n3") - Y206("k2")})");
+    Check(Math.Abs(Y206("topul") - Y206("before") - H206("before") - 16) < 0.01,
+        $"206: page: a top-level ul keeps its 1em UA margin (got {Y206("topul") - Y206("before") - H206("before")})");
+    Check(Math.Abs(Y206("n4") - Y206("m2") - 26) < 0.01 && Math.Abs(Y206("m3") - Y206("m2") - 46) < 0.01,
+        $"206: page: an author margin on a nested ul wins over the UA rule (offset {Y206("n4") - Y206("m2")}, next {Y206("m3") - Y206("m2")})");
+    Check((string)list206View.Evaluate("getComputedStyle(document.getElementById('n1')).marginTop") == "0",
+        "206: page: the nested ul's computed margin-top is the UA rule's 0 (the surface echoes the specified token; Chrome resolves it to 0px -- a recorded surface difference)");
+}
+else Console.WriteLine("206: skipped (native engines unavailable)");
 
 
 
@@ -17955,8 +18013,56 @@ sealed class Pre205Fetcher : PageFetcher
         "<div id=\"pc\" style=\"white-space:pre-line; font-family:Arial; font-size:20px; line-height:25px; width:400px\">alpha    beta\ngamma delta   epsilon\nzeta eta</div>" +
         "<div id=\"pd\" style=\"white-space:pre-line; font-family:Arial; font-size:20px; line-height:25px; width:120px\">alpha beta gamma delta\nepsilon zeta eta theta iota</div>" +
         "<div id=\"pe\" style=\"white-space:pre; font-family:monospace\">alpha beta\ngamma delta\nepsilon zeta</div>" +
-        "<div id=\"pf\" style=\"white-space:pre-wrap; font-family:Arial; font-size:20px; line-height:25px; width:90px\">aa   bb cc</div>" +
+        "<div id=\"pf\" style=\"white-space:pre-wrap; font-family:Arial; font-size:20px; line-height:25px; width:60px\">aa   bb cc</div>" +
         "<script>document.getElementById('pb').textContent = 'one two\\nthree four\\nfive six';</script>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 206 page: nested lists in the SQLite
+/// sidebar's shapes (ul in ul, ul in ol, a list nested through a div),
+/// a top-level control, and an author-margin override.</summary>
+sealed class List206Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; }" +
+        ".w { width: 230px; line-height: 20px; }" +
+        "</style></head><body>" +
+        "<div class=\"w\" id=\"sb\"><ul id=\"outer\">" +
+        "<li id=\"i1\"><a href=\"#\">Features</a></li>" +
+        "<li id=\"i2\"><a href=\"#\">Syntax</a><ul id=\"n1\"><li><a href=\"#\">Pragmas</a></li><li><a href=\"#\">Functions</a></li><li><a href=\"#\">Datatypes</a></li></ul></li>" +
+        "<li id=\"i3\"><a href=\"#\">The CLI</a></li>" +
+        "</ul></div>" +
+        "<div class=\"w\" id=\"sb2\"><ol id=\"outer2\">" +
+        "<li id=\"j1\"><a href=\"#\">One</a></li>" +
+        "<li id=\"j2\"><a href=\"#\">Two</a><ul id=\"n2\"><li><a href=\"#\">Sub</a></li></ul></li>" +
+        "<li id=\"j3\"><a href=\"#\">Three</a></li>" +
+        "</ol></div>" +
+        "<div class=\"w\" id=\"sb3\"><ul id=\"outer3\">" +
+        "<li id=\"k1\"><a href=\"#\">Top</a></li>" +
+        "<li id=\"k2\"><a href=\"#\">Mid</a><div><ul id=\"n3\"><li><a href=\"#\">Deep</a></li></ul></div></li>" +
+        "<li id=\"k3\"><a href=\"#\">End</a></li>" +
+        "</ul></div>" +
+        "<div id=\"ctl\"><div id=\"before\" style=\"height:10px\"></div><ul id=\"topul\"><li><a href=\"#\">Top level</a></li></ul></div>" +
+        "<div class=\"w\" id=\"sb4\"><ul id=\"outer4\">" +
+        "<li id=\"m1\"><a href=\"#\">A</a></li>" +
+        "<li id=\"m2\"><a href=\"#\">B</a><ul id=\"n4\" style=\"margin-top: 6px\"><li><a href=\"#\">Sub</a></li></ul></li>" +
+        "<li id=\"m3\"><a href=\"#\">C</a></li>" +
+        "</ul></div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
