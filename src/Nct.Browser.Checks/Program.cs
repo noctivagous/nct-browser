@@ -14410,7 +14410,31 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("182: skipped (no Lexbor/JSC)");
 
-
+// ---- 183. An inline-level flex or grid box shrink-wraps
+// (simple-first geometry stage, step 2, cluster K3: the
+// Vector icon-only button). An inline-flex box with
+// width:auto filled its containing block's whole width
+// (1280) instead of taking its fit-content width, and its
+// justify-content then centred the icon inside the inflated
+// box. Inline-level flex/grid boxes now take the same
+// shrink-to-fit branch as inline-blocks. Values fixture-
+// pinned against Chrome 158.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher183 = new K3PageFetcher();
+    using var view183 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher183), fetcher183, networkGrant);
+    await view183.NavigateAsync(new Uri("https://k3-183.test/"));
+    view183.Relayout(1280, 800);
+    double Rect183(string id, string dim) => double.Parse((string)view183.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect183("b1", "width") - 34) < 0.6,
+        $"183: an icon-only inline-flex button shrink-wraps to its min-width plus borders (got {Rect183("b1", "width")}, want 34)");
+    Check(Math.Abs(Rect183("i1", "left") - Rect183("b1", "left") - 7) < 0.6,
+        $"183: the icon centres inside the shrink-wrapped box (offset {Rect183("i1", "left") - Rect183("b1", "left")}, want 7)");
+    Check(Math.Abs(Rect183("b2", "width") - 101.3) < 2.5,
+        $"183: an inline-flex button with in-flow text shrink-wraps to icon, gap and text (got {Rect183("b2", "width")}, want about 101.3)");
+    Console.WriteLine("inline-flex shrink-to-fit checks passed");
+}
+else Console.WriteLine("183: skipped (no Lexbor/JSC)");
 
 
 
@@ -14845,11 +14869,21 @@ sealed class K3PageFetcher : PageFetcher
         + "<div id=\"bar\"><div id=\"dd\"><div id=\"btn\"></div><div id=\"content\"><div id=\"contentinner\"></div></div></div><div id=\"next\"></div></div>"
         + "</body></html>";
 
+    private const string Html183 = "<html><head><style>body{margin:0}"
+        + ".btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:32px;min-height:32px;padding:0;border:1px solid #000}"
+        + ".icon{width:20px;height:20px}"
+        + ".txt{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden}"
+        + "</style></head><body>"
+        + "<div><label class=\"btn\" id=\"b1\"><span class=\"icon\" id=\"i1\"></span><span class=\"txt\">Main menu</span></label></div>"
+        + "<div><label class=\"btn\" id=\"b2\"><span class=\"icon\"></span><span>Main menu</span></label></div>"
+        + "</body></html>";
+
     private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
     {
         ["k3-180.test"] = Html180,
         ["k3-181.test"] = Html181,
         ["k3-182.test"] = Html182,
+        ["k3-183.test"] = Html183,
     };
 
     private const string SvgLogo = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 90\"><rect width=\"200\" height=\"90\" fill=\"#888\"/></svg>";
