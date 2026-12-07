@@ -1758,3 +1758,38 @@ Evidence reference.
   sheet's face loads from the final base and the
   request-base source is never fetched). Post-fix the
   redirect fixture reads 222 in NCT, matching Chrome.
+
+  ITEM 6 -- GRID FRACTION ALLOCATION (Checks section 200,
+  LANDED). The gate's Q1 plus the brief's two riders, each
+  probed first (one fixture, four grids; fixtures in
+  C:\\dev\\cb-fix\\r6): (a) minmax(100px,1fr) 1fr in 300px --
+  Chrome 150/150, NCT 100/100: the fraction step computed
+  the sharable space as available minus ALL track sizes
+  INCLUDING the flexible tracks' own bases, then handed
+  each flexible track max(base, its share of that reduced
+  remainder). The step is now the spec's find-the-size-of-
+  an-fr: the sharable space is what remains after the
+  NON-flexible tracks and the gaps; each flexible track
+  takes max(base, factor x fr size); a track whose base
+  exceeds its share freezes at its base, leaves the pool,
+  and the fr size recomputes -- the freezing shape
+  minmax(200px,1fr) 1fr reads 200/100 in Chrome and now in
+  NCT (was 200/50). (b) A fractional minmax MINIMUM was
+  silently mapped to Fixed 0 behind a comment claiming the
+  spec ignores it; the min end's grammar admits no <flex>,
+  so minmax(1fr, 100px) is invalid -- ParseEnd now throws
+  and the template falls back (Chrome drops the
+  declaration: the probe's items stack full width, 400/400
+  in one column; NCT read 100/100). (c) Track lengths
+  resolved against a hard-coded CssLengthContext(16, 16,
+  null, 0, 0): 10em tracks in a font-size:10px grid read
+  160 against Chrome's 100, and viewport units resolved
+  against a zero viewport. ParseTemplate gains a context
+  overload (the context-free one keeps the historical
+  default for its other callers) and grid layout passes the
+  container's own width context for both axes. Post-fix
+  the probe fixture is byte-identical to Chrome on all
+  eight items, and the K3 fixture battery re-run reads
+  identical summaries to its recorded state on all 50
+  recorded fixtures (no regressions; the recorded residuals
+  stand).
