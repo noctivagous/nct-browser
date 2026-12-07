@@ -16156,6 +16156,48 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("213: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 214: a floated block-level box after inline content shares its
+// line (simple-first geometry stage, block step 6 item 4; the
+// leads investigation's cppreference item). Fixture-first
+// verdict: section 204 routed floated INLINE-level children into
+// the run they sit in, but a floated block-level child (a div)
+// still took the block path and was placed at the preceding run's
+// bottom -- one line too low (the cppreference title floats:
+// y 26 against Chrome's 8), and the run's text never narrowed
+// around it. The block path remains right when no run precedes
+// (a float after a block sibling starts at the cursor). The
+// run-collection loop now accepts a floated candidate of any
+// kind: Collect's float placement is kind-agnostic, so the float
+// anchors to its line's position and the run's lines shorten
+// around it through the shared float context, exactly as for an
+// inline-level float. A left float after text shifts the text
+// right of itself, as Chrome does. And because box generation
+// wraps a mixed container's inline runs in anonymous boxes --
+// which used to strand the float outside the run as its sibling
+// -- WrapInlineRuns now wraps a floated block-level box WITH
+// the run it sits in (out-of-flow positioned boxes never join),
+// so the sequence reaches the run collection whole in block
+// containers too, not just in unwrapped contexts like cells.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var float214Fetcher = new Float214Fetcher();
+    using var float214View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), float214Fetcher), float214Fetcher, networkGrant);
+    await float214View.NavigateAsync(new Uri("http://float214.test/"));
+    double X214(string id) => double.Parse((string)float214View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double Y214(string id) => double.Parse((string)float214View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double H214(string id) => double.Parse((string)float214View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Y214("fa") - Y214("ca")) < 0.01 && Math.Abs(X214("fa") - X214("ca") - 650) < 0.01,
+        $"214: page: a right float after text shares the text's line (float at {Y214("fa") - Y214("ca")}, {X214("fa") - X214("ca")})");
+    Check(Math.Abs(Y214("fb") - Y214("cb")) < 0.01 && Math.Abs(X214("tb") - X214("cb") - 150) < 0.01,
+        $"214: page: a left float after text shares the line and the text shifts right of it (float at {Y214("fb") - Y214("cb")}, text at {X214("tb") - X214("cb")})");
+    Check(Math.Abs(Y214("fc") - Y214("cc") - 30) < 0.01,
+        $"214: page: a float after a block sibling still starts at the cursor (float at {Y214("fc") - Y214("cc")})");
+    Check(Math.Abs(Y214("fd") - Y214("cd") - 40) < 0.01 && Math.Abs(H214("cd") - 40) < 0.01,
+        $"214: page: a float that cannot fit beside an overflowing line still drops below it (float at {Y214("fd") - Y214("cd")})");
+}
+else Console.WriteLine("214: skipped (native engines unavailable)");
+
 
 
 
@@ -18609,6 +18651,41 @@ sealed class Clear213Fetcher : PageFetcher
         "<div class=\"w\" id=\"w2\"><div class=\"clr\" id=\"c2\"></div></div>" +
         "<div class=\"w\" id=\"w3\"><div class=\"fl\" id=\"f3\"></div><div class=\"nc\" id=\"c3\"></div></div>" +
         "<div class=\"w\" id=\"w4\"><div class=\"fl40\" id=\"f4\"></div><div class=\"big\" id=\"c4\"></div></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 214 page: a floated div after
+/// inline content on both sides (the cppreference shape), a
+/// float after a block sibling as control, and a float after an
+/// overflowing unbreakable line.</summary>
+sealed class Float214Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }" +
+        ".c { width: 800px; }" +
+        ".fr { float: right; width: 150px; height: 20px; }" +
+        ".fl { float: left; width: 150px; height: 20px; }" +
+        ".blk { height: 30px; }" +
+        "</style></head><body>" +
+        "<div class=\"c\" id=\"ca\"><span id=\"ta\">Title text here</span><div class=\"fr\" id=\"fa\"></div><p id=\"pa\">Following paragraph.</p></div>" +
+        "<div class=\"c\" id=\"cb\"><span id=\"tb\">Title text here</span><div class=\"fl\" id=\"fb\"></div></div>" +
+        "<div class=\"c\" id=\"cc\"><div class=\"blk\" id=\"bk\"></div><div class=\"fr\" id=\"fc\"></div></div>" +
+        "<div class=\"c\" id=\"cd\"><span id=\"td\">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</span><div class=\"fr\" id=\"fd\"></div></div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
