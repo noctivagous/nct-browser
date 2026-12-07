@@ -13943,6 +13943,60 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("172: skipped (no Lexbor)");
 
+// ---- 173. @font-face sources resolve against the stylesheet
+// that declares them (simple-first geometry stage, step 2,
+// cluster K2's proven sub-cause: webfont loads failing with a
+// 404 because CollectFontFacesAsync resolved every source
+// against the document URL). The kernel.org pattern: a sheet at
+// /theme/css/main.css declares src url('../fonts/...'), which
+// against the document names a path that does not exist, so the
+// face 404s and the page silently falls back (the K2 height
+// signature on kernel.org and arXiv: TD/A heights from fallback
+// metrics). The fixture mirrors that shape exactly: the font
+// exists ONLY at the stylesheet-relative path, the
+// document-relative path is served a 404, and the fetcher
+// records every requested path. The control pins the other
+// half of the rule: an inline <style> face's relative source
+// still resolves against the document.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var f173Fetch = new FontBase173Fetcher();
+    using var f173View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), f173Fetch), f173Fetch, networkGrant);
+    await f173View.NavigateAsync(new Uri("https://fontbase173.test/"));
+    await f173View.RunScriptsAsync();
+    async Task<bool> F173Until(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)f173View.Evaluate(expr) == true) return true; } catch { }
+            f173View.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    var f173Landed = await F173Until("(function(){ var m = {}; document.fonts.forEach(function(f){ m[f.family] = f.status; }); return m['Kern173'] === 'loaded' && m['Inline173'] === 'loaded'; })()");
+    Check(f173Landed,
+        "173: the external-sheet @font-face reaches status loaded (source resolved against its stylesheet); the inline control loads too");
+    Check(f173Fetch.RequestedPaths.Contains("/theme/fonts/ahem.woff2"),
+        "173: the font was requested at the stylesheet-relative path /theme/fonts/ahem.woff2");
+    Check(!f173Fetch.RequestedPaths.Contains("/fonts/ahem.woff2"),
+        "173: the document-relative path /fonts/ahem.woff2 was never requested");
+    Check(!f173View.StyleDiagnostics.Any(d => d.Contains("Kern173")),
+        "173: no @font-face diagnostic for the stylesheet-declared face");
+    var f173Layout = f173View.Relayout(600, 300)!;
+    double F173Width(int idx)
+    {
+        var ps = f173View.Document!.Descendants(f173View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+        var tid = ps[idx].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+        return f173Layout.Fragments.First(f => f.SourceNodeId == tid).BorderBox.Width;
+    }
+    Check(Math.Abs(F173Width(0) - 32) < 0.01, $"173: text in the stylesheet-loaded face measures with the face's own metric ('XX' at 16px = 32; got {F173Width(0)})");
+    Check(Math.Abs(F173Width(0) - F173Width(1)) < 0.01, $"173: the stylesheet-loaded face and the inline control face measure identically ({F173Width(0)} vs {F173Width(1)})");
+    Console.WriteLine("font-face stylesheet-base checks passed");
+}
+else Console.WriteLine("173: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -14273,6 +14327,58 @@ sealed class Woff2126Fetcher : PageFetcher
             case "/corrupt.woff2":
                 var full = File.ReadAllBytes(Path.Combine(FontsDir, "roboto-latin.woff2"));
                 return new FetchedPage(uri, 200, "font/woff2", null, full[..(full.Length * 3 / 5)]);
+            default: return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+        }
+    }
+}
+
+
+/// <summary>Section 173's fetcher: a page linking a stylesheet
+/// in a subdirectory (theme/css/main.css) whose @font-face source
+/// is ../fonts/ahem.woff2 -- the kernel.org shape. The font bytes
+/// (the Checks Fonts folder's Ahem WOFF2) are served ONLY at the
+/// stylesheet-relative path /theme/fonts/ahem.woff2; the
+/// document-relative resolution /fonts/ahem.woff2 is a 404, as is
+/// anything unlisted. An inline &lt;style&gt; face with a
+/// document-relative source is the control. Every checked fetch
+/// path is recorded for the resolution assertions.</summary>
+sealed class FontBase173Fetcher : PageFetcher
+{
+    private static readonly string FontsDir = Path.Combine(AppContext.BaseDirectory, "Fonts");
+    private const string Html = "<html><head>"
+        + "<link rel=\"stylesheet\" href=\"theme/css/main.css\">"
+        + "<style>@font-face { font-family: 'Inline173'; src: url('ahem-inline.woff2') format('woff2'); } .i { font-family: 'Inline173'; }</style>"
+        + "</head><body><p class=\"k\">XX</p><p class=\"i\">XX</p></body></html>";
+    private const string Css = "@font-face { font-family: 'Kern173'; src: url('../fonts/ahem.woff2') format('woff2'); }"
+        + "p { font-size: 16px; margin: 0; } .k { font-family: 'Kern173'; }";
+    public readonly List<string> RequestedPaths = new();
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(uri.AbsolutePath == "/"
+            ? new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html))
+            : Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (RequestedPaths) RequestedPaths.Add(uri.AbsolutePath);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        lock (RequestedPaths) RequestedPaths.Add(uri.AbsolutePath);
+        return Task.FromResult(Serve(uri));
+    }
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        switch (uri.AbsolutePath)
+        {
+            case "/theme/css/main.css": return new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(Css));
+            case "/theme/fonts/ahem.woff2": return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.woff2")));
+            case "/ahem-inline.woff2": return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "ahem.woff2")));
             default: return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
         }
     }

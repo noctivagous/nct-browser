@@ -1140,8 +1140,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 try
                 {
-                    var fetched = await FetchCheckedForContextAsync(context, new Uri(childUri, href), context.Token);
-                    sheets.Add(CssStylesheetParser.Parse(Decode(fetched)));
+                    var target = new Uri(childUri, href);
+                    var fetched = await FetchCheckedForContextAsync(context, target, context.Token);
+                    sheets.Add(CssStylesheetParser.Parse(Decode(fetched), target));
                 }
                 catch (Exception ex)
                 {
@@ -2484,7 +2485,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
                     var fetchMs = watch.ElapsedMilliseconds;
                     var cssText = Decode(fetched);
-                    var sheet = CssStylesheetParser.Parse(cssText);
+                    var sheet = CssStylesheetParser.Parse(cssText, target);
                     BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                     context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
                     return (sheet, null, cssText);
@@ -2513,7 +2514,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var fetched = await handle.Result;
                 var fetchMs = watch.ElapsedMilliseconds;
                 var cssText = Decode(fetched);
-                var sheet = CssStylesheetParser.Parse(cssText);
+                var sheet = CssStylesheetParser.Parse(cssText, target);
                 BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
                 context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
                 return (sheet, null, cssText);
@@ -2739,7 +2740,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 else
                 {
                     cssText = Decode(fetched);
-                    sheet = CssStylesheetParser.Parse(cssText);
+                    sheet = CssStylesheetParser.Parse(cssText, target);
                 }
             }
             catch (Exception ex) { error = ex.Message; }
@@ -2904,20 +2905,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // registered in declaration order once their fetches
         // settle, so registration never depends on completion
         // order. Each face keeps its own source fallback order.
-        var faces = new List<(CssFontFaceRule Rule, PageFontFace Entry)>();
+        var faces = new List<(CssStylesheet Sheet, CssFontFaceRule Rule, PageFontFace Entry)>();
         foreach (var sheet in context.AuthorSheets)
         {
             foreach (var face in sheet.FontFaces)
             {
                 var key = face.Family + "|" + string.Join(",", face.Sources.Select(s => s.Url)) + "|" + face.WeightMin + "-" + face.WeightMax + "|" + face.Style;
                 if (!context.FontFacesFetched.Add(key)) continue;
-                faces.Add((face, context.Fonts.GetOrAddRule(face)));
+                faces.Add((sheet, face, context.Fonts.GetOrAddRule(face)));
             }
         }
         if (faces.Count == 0) return;
         var gate = new SemaphoreSlim(4);
         var done = 0;
-        async Task<(CssFontFaceRule Face, PageFontFace Entry, SKTypeface? Typeface, string? UsedUrl, string? Error, long Ms)> FetchFaceAsync((CssFontFaceRule Face, PageFontFace Entry) item)
+        async Task<(CssFontFaceRule Face, PageFontFace Entry, SKTypeface? Typeface, string? UsedUrl, string? Error, long Ms)> FetchFaceAsync((CssStylesheet Sheet, CssFontFaceRule Face, PageFontFace Entry) item)
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             await gate.WaitAsync(cancellationToken);
@@ -2938,7 +2939,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     try
                     {
-                        var fetched = await FetchCheckedForContextAsync(context, new Uri(context.Uri, url), cancellationToken);
+                        // A @font-face source resolves against
+                        // the stylesheet that declared it, not
+                        // the document (the sheet carries its
+                        // fetch URL as BaseUri; inline sheets
+                        // fall back to the document URL).
+                        var fetched = await FetchCheckedForContextAsync(context, new Uri(item.Sheet.BaseUri ?? context.Uri, url), cancellationToken);
                         if (fetched.StatusCode != 200) { lastError = $"HTTP {fetched.StatusCode}"; continue; }
                         typeface = WebFontDecode.TypefaceFromBytes(fetched.Bytes);
                         if (typeface is null) { lastError = "the font data did not decode"; continue; }
