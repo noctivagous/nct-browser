@@ -15124,6 +15124,64 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && JavaScri
     Console.WriteLine("DS item (C) diagnostic + additive bulk registration checks passed");
 }
 else Console.WriteLine("194: skipped (no Lexbor/JSC/modules)");
+// ---- 195. Grid repeat() expansion is bounded, and a nested
+// repeat() is invalid (simple-first geometry stage, bounded
+// correctness block, item 1: the advisor's IMMEDIATE grid
+// robustness item). ParseTemplate expanded repeat() eagerly
+// and without limit: repeat(2147483647, 10px) -- one hostile
+// declaration -- set out to allocate on the order of a
+// hundred gigabytes of track list at parse time; and a
+// nested repeat() multiplied out (repeat(100,
+// repeat(100, 10px)) made 10,000 tracks) where the grammar
+// admits no repeat() inside a repeat() body and Chrome drops
+// the declaration outright (fixture-measured: its items
+// stack at full width). Expansion is now capped at
+// 1,000,000 tracks per template -- the count is on TRACKS,
+// so multi-track bodies and multiple repeats share it --
+// and a nested repeat() raises FormatException; either way
+// the caller treats the template like any other unreadable
+// one (the single-column fallback, with a diagnostic).
+// Chrome sizes repeated tracks lazily and stays exact far
+// past the bound (fixture-measured exact at 10,000,000
+// tracks and at the hostile count, its items 10px wide in
+// both), so past the bound NCT diverges by design: the
+// bound is a robustness limit, not a behaviour match. NCT
+// is exact through the bound (the probes at 1,000 / 50,000
+// / 100,000 / 200,000 / 1,000,000 tracks matched Chrome
+// before the change and still do).
+{
+    Check(GridFormatting.ParseTemplate("repeat(3, 10px)").Count == 3,
+        "195: an ordinary repeat expands to its count");
+    Check(GridFormatting.ParseTemplate("repeat(2, 10px 20px)").Count == 4,
+        "195: a multi-track repeat body expands per repetition");
+    Check(GridFormatting.ParseTemplate("repeat(1000000, 1px)").Count == 1000000,
+        "195: a template at the expansion bound still expands in full");
+    Check(Throws<FormatException>(() => GridFormatting.ParseTemplate("repeat(1000001, 1px)")),
+        "195: one track past the bound is rejected, not expanded");
+    Check(Throws<FormatException>(() => GridFormatting.ParseTemplate("repeat(2147483647, 10px)")),
+        "195: the hostile count is rejected at parse time (it set out to allocate ~100 GB of track list)");
+    Check(Throws<FormatException>(() => GridFormatting.ParseTemplate("repeat(600000, 1px) repeat(600000, 1px)")),
+        "195: the bound is on the template's total, shared across repeats");
+    Check(Throws<FormatException>(() => GridFormatting.ParseTemplate("repeat(500001, 1px 2px)")),
+        "195: the bound counts tracks, not repetitions (a two-track body at 500,001 repetitions is past it)");
+    Check(Throws<FormatException>(() => GridFormatting.ParseTemplate("repeat(2, repeat(3, 10px))")),
+        "195: a nested repeat() is invalid grammar and is rejected (Chrome drops the declaration)");
+    Console.WriteLine("grid repeat bound checks passed");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher195 = new Repeat195Fetcher();
+    using var view195 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher195), fetcher195, networkGrant);
+    await view195.NavigateAsync(new Uri("https://repeat195.test/"));
+    view195.Relayout(1280, 800);
+    double Rect195(string id, string dim) => double.Parse((string)view195.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect195("ha", "width") - Rect195("hostile", "width")) < 0.6 && Math.Abs(Rect195("hb", "top") - Rect195("ha", "top") - 10) < 0.6,
+        $"195: the hostile template falls back to the stacked single column (ha width {Rect195("ha", "width")} of {Rect195("hostile", "width")}, hb stacked below ha)");
+    Check(Math.Abs(Rect195("na", "width") - 10) < 0.6 && Math.Abs(Rect195("nb", "left") - Rect195("na", "left") - 10) < 0.6,
+        $"195: an ordinary repeat on the same page still lays out as tracks (na width {Rect195("na", "width")}, nb offset {Rect195("nb", "left") - Rect195("na", "left")})");
+    Console.WriteLine("grid repeat page checks passed");
+}
+else Console.WriteLine("195: skipped (no Lexbor/JSC)");
 
 
 
@@ -17032,6 +17090,25 @@ sealed class Menu193Fetcher : PageFetcher
         + "<li><a id=\"m3\" href=\"#\">Documentation</a></li>"
         + "<li><a id=\"m4\" href=\"#\">Download</a></li>"
         + "</ul></div></body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 195's fetcher: one grid whose template is
+/// the hostile repeat count (it must fall back to the stacked
+/// single column) and one ordinary repeat grid beside it.</summary>
+sealed class Repeat195Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>"
+        + "body{margin:0}"
+        + "#hostile{display:grid;grid-template-columns:repeat(2147483647, 10px)}"
+        + "#normal{display:grid;grid-template-columns:repeat(3, 10px)}"
+        + ".i{height:10px}"
+        + "</style></head><body>"
+        + "<div id=\"hostile\"><div class=\"i\" id=\"ha\"></div><div class=\"i\" id=\"hb\"></div></div>"
+        + "<div id=\"normal\"><div class=\"i\" id=\"na\"></div><div class=\"i\" id=\"nb\"></div></div>"
+        + "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
