@@ -1028,7 +1028,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // keeps the plain src rule.
             var src = isInputImage
                 ? element.GetAttribute("src")
-                : ImageSourceSelection.Select(element, viewportWidth, viewportHeight);
+                : ImageSelection.SelectImageUrl(element, new CssMediaContext(viewportWidth, viewportHeight));
             if (src is { Length: > 0 }) targets.Add((element.Id, src));
         }
         return targets;

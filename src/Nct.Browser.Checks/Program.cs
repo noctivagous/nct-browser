@@ -16274,6 +16274,53 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("216: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 217: picture selection has one authority (simple-first geometry
+// stage, block step 7 item 4; the section 179 recorded divergence).
+// Section 179's dimension hints followed the cascade's mirror of
+// selection (the media condition and srcset presence); the host's
+// file selection additionally weighed the source's type and its
+// srcset's candidate validity -- two selectors of one fact. For a
+// source the host passes over, the box was sized by that source's
+// dimension attributes for an image that never loads: an
+// unsupported-type source's 88x31 over the img's own 25x25, a
+// no-valid-candidate source's 88x31 over the next source's 60x20.
+// Selection now lives in the engine (ImageSelection) with both
+// consumers on it: the cascade takes the hints from the source
+// SelectSource returns, and the host fetches the URL
+// SelectImageUrl returns. Fixture-pinned against Chrome 158
+// through the controlled instrument: q1, q2, q4 and q5 below
+// diverged before this section (88x31 where Chrome reads the
+// fallback's or the next source's pair); q3 is the section 179
+// control and read 88x31 throughout. The fetch assertions pin
+// the other consumer: the passed-over sources are never
+// requested, the selected ones are.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var pic217Fetcher = new Pic217Fetcher();
+    using var pic217View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pic217Fetcher), pic217Fetcher, networkGrant);
+    await pic217View.NavigateAsync(new Uri("http://pic217.test/"));
+    for (var i = 0; i < 300 && pic217View.ImageCount < 5; i++) { pic217View.PumpScriptTasks(); await Task.Delay(10); }
+    pic217View.Relayout(1280, 800);
+    double W217(string id) => double.Parse((string)pic217View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H217(string id) => double.Parse((string)pic217View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W217("q1") - 25) < 0.6 && Math.Abs(H217("q1") - 25) < 0.6,
+        $"217: page: an unsupported-type source is passed over for hints too (q1 {W217("q1")}x{H217("q1")}, want the img's 25x25)");
+    Check(Math.Abs(W217("q2") - 60) < 0.6 && Math.Abs(H217("q2") - 20) < 0.6,
+        $"217: page: a source with no valid candidate yields to the next source (q2 {W217("q2")}x{H217("q2")}, want 60x20)");
+    Check(Math.Abs(W217("q3") - 88) < 0.6 && Math.Abs(H217("q3") - 31) < 0.6,
+        $"217: page: the section 179 control still takes the selected source's pair (q3 {W217("q3")}x{H217("q3")}, want 88x31)");
+    Check(Math.Abs(W217("q4") - 60) < 0.6 && Math.Abs(H217("q4") - 20) < 0.6,
+        $"217: page: an unsupported-type source ahead of a valid one does not lend its attributes (q4 {W217("q4")}x{H217("q4")}, want 60x20)");
+    Check(Math.Abs(W217("q5") - 25) < 0.6 && Math.Abs(H217("q5") - 25) < 0.6,
+        $"217: page: with every source passed over, the img's own pair stands (q5 {W217("q5")}x{H217("q5")}, want 25x25)");
+    var requested217 = pic217Fetcher.ImageRequests;
+    Check(requested217.Any(u => u.EndsWith("/second.png")) && requested217.Any(u => u.EndsWith("/own.png")) && requested217.Any(u => u.EndsWith("/third.png"))
+        && !requested217.Any(u => u.EndsWith("/future.png")) && !requested217.Any(u => u.EndsWith("/bad.png")),
+        $"217: the fetch follows the same selection (requested: {string.Join(", ", requested217)})");
+}
+else Console.WriteLine("217: skipped (native engines unavailable)");
+
 
 
 
@@ -21017,6 +21064,63 @@ sealed class Flex216Fetcher : PageFetcher
     public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 217 page: picture shapes where the
+/// cascade's section 179 mirror and the host's file selection
+/// disagreed (an unsupported type, a srcset with no valid
+/// candidate), plus the section 179 control. Records the image
+/// requests so the test can assert which files the selection
+/// actually fetched.</summary>
+sealed class Pic217Fetcher : PageFetcher
+{
+    private static byte[] Png(int w, int h)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(w, h));
+        surface.Canvas.Clear(SkiaSharp.SKColors.Red);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string Html = "<html><head><style>body { margin: 0; }</style></head><body>"
+        + "<picture><source type=\"image/x-future-format\" srcset=\"/future.png\" width=\"88\" height=\"31\"><img id=\"q1\" src=\"/own.png\" width=\"25\" height=\"25\"></picture>"
+        + "<picture><source srcset=\"/bad.png 0w\" width=\"88\" height=\"31\"><source srcset=\"/second.png\" width=\"60\" height=\"20\"><img id=\"q2\" src=\"/own.png\" width=\"25\" height=\"25\"></picture>"
+        + "<picture><source media=\"(min-width: 500px)\" srcset=\"/third.png\" width=\"88\" height=\"31\"><img id=\"q3\" src=\"/own.png\" width=\"25\" height=\"25\"></picture>"
+        + "<picture><source type=\"image/x-future-format\" srcset=\"/future.png\" width=\"88\" height=\"31\"><source srcset=\"/second.png\" width=\"60\" height=\"20\"><img id=\"q4\" src=\"/own.png\" width=\"25\" height=\"25\"></picture>"
+        + "<picture><source srcset=\"/bad.png 0w\" width=\"88\" height=\"31\"><img id=\"q5\" src=\"/own.png\" width=\"25\" height=\"25\"></picture>"
+        + "</body></html>";
+
+    private readonly object requestsGate = new();
+    private readonly List<string> imageRequests = [];
+    public List<string> ImageRequests { get { lock (requestsGate) return [.. imageRequests]; } }
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        "/own.png" => new FetchedPage(uri, 200, "image/png", null, Png(50, 50)),
+        "/second.png" => new FetchedPage(uri, 200, "image/png", null, Png(120, 40)),
+        "/third.png" => new FetchedPage(uri, 200, "image/png", null, Png(176, 62)),
+        "/future.png" => new FetchedPage(uri, 200, "image/png", null, Png(176, 62)),
+        "/bad.png" => new FetchedPage(uri, 200, "image/png", null, Png(100, 100)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        lock (requestsGate) imageRequests.Add(uri.OriginalString);
         return Task.FromResult(Serve(uri));
     }
 
