@@ -16373,6 +16373,58 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("218: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 219: a table cell measures by its content; its width property
+// belongs to the table algorithm (simple-first geometry stage,
+// block step 7 item 2 -- the Hacker News logo-link cell, bisected
+// at the generalisation gate). Three defects compounded. The
+// intrinsic cores read a cell's width property as the cell's own
+// intrinsic width (LayoutBoxCore has always nulled it at layout),
+// so a specified-width cell measured itself at the property plus
+// padding whatever it held. The specified width then reached the
+// distribution in content space while every other width there is
+// track (border-box) space. And the under-full distribution grew
+// every column pro-rata to desired, specified columns included,
+// so the phantom measure absorbed a share of the table's excess:
+// the HN shape (an 18px cell, 4px padding, an anchor wrapping a
+// block 18x18 img) measured 47.63 against Chrome's 24, the anchor
+// filling the inflated cell at 43.63 against 20. Now the cores
+// exclude the property for cells, the specified width reaches
+// TableFormatting in track space and raises the cell's
+// max-content contribution to at least itself, and a specified
+// (or percentage) column holds at its desired width in the
+// distribution -- the excess belongs to the columns the author
+// did not size, and so does the deficit: in an over-full table
+// a px-specified column still stands at its desired width
+// (Chrome: 104 and 504 beside an over-long text column, which
+// absorbs the whole shortfall toward its min-content).
+// Fixture-pinned against Chrome 158
+// through the controlled instrument: c1 is the HN shape, c2 the
+// width-over-content case (104), c3 content-over-width (64);
+// c4 is the no-specified-width control.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var cell219Fetcher = new Cell219Fetcher();
+    using var cell219View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), cell219Fetcher), cell219Fetcher, networkGrant);
+    await cell219View.NavigateAsync(new Uri("http://cell219.test/"));
+    for (var i = 0; i < 300 && cell219View.ImageCount < 2; i++) { cell219View.PumpScriptTasks(); await Task.Delay(10); }
+    cell219View.Relayout(1280, 800);
+    double W219(string id) => double.Parse((string)cell219View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W219("c1cell") - 24) < 0.6,
+        $"219: page: the HN logo cell is its content plus padding (c1cell {W219("c1cell")}, want 24)");
+    Check(Math.Abs(W219("c1a") - 20) < 0.6,
+        $"219: page: the anchor inside it wraps the replaced content, not the distributed width (c1a {W219("c1a")}, want 20)");
+    Check(Math.Abs(W219("c1img") - 20) < 0.6,
+        $"219: page: the block img stands at its own size (c1img {W219("c1img")}, want 20)");
+    Check(Math.Abs(W219("c2cell") - 104) < 0.6,
+        $"219: page: a specified width over the content holds at the specified track width (c2cell {W219("c2cell")}, want 104)");
+    Check(Math.Abs(W219("c3cell") - 64) < 0.6,
+        $"219: page: content over the specified width holds at the content width (c3cell {W219("c3cell")}, want 64)");
+    Check(W219("c4a") > 0 && W219("c4b") > 0 && Math.Abs(W219("c4a") + W219("c4b") - 1280) < 0.6,
+        $"219: page: with no specified width the plain distribution still fills the table (c4 {W219("c4a")} + {W219("c4b")})");
+}
+else Console.WriteLine("219: skipped (native engines unavailable)");
+
 
 
 
@@ -21207,6 +21259,54 @@ sealed class Ratio218Fetcher : PageFetcher
         "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         "/vb.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly)),
         "/one.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgOneDimension)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 219 page: the Hacker News logo-cell
+/// shape (a specified-width cell, an inline anchor wrapping a
+/// block img), the width-over-content and content-over-width
+/// variants, and a no-specified-width control table.</summary>
+sealed class Cell219Fetcher : PageFetcher
+{
+    private static byte[] Png(int w, int h)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(w, h));
+        surface.Canvas.Clear(SkiaSharp.SKColors.Red);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string LongText = "A much longer text cell whose max-content width is large enough that the table is under-full and the excess has somewhere to go when the columns are distributed across the table width.";
+
+    private const string Html = "<html><head><style>body { margin: 0; font-family: Arial; font-size: 16px; } table { border-collapse: separate; border-spacing: 0; } td { padding: 0; }</style></head><body>"
+        + "<table style=\"width:100%\"><tr><td id=\"c1cell\" style=\"width:18px;padding-right:4px\"><a id=\"c1a\" href=\"/x\"><img id=\"c1img\" src=\"/logo.png\" width=\"18\" height=\"18\" style=\"display:block;border:1px solid #000\"></a></td><td>" + LongText + "</td></tr></table>"
+        + "<table style=\"width:100%\"><tr><td id=\"c2cell\" style=\"width:100px;padding-right:4px\">Hi</td><td>" + LongText + "</td></tr></table>"
+        + "<table style=\"width:100%\"><tr><td id=\"c3cell\" style=\"width:18px;padding-right:4px\"><img src=\"/wide.png\" width=\"60\" height=\"20\"></td><td>" + LongText + "</td></tr></table>"
+        + "<table style=\"width:100%\"><tr><td id=\"c4a\">Alpha</td><td id=\"c4b\">Beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau.</td></tr></table>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        "/logo.png" => new FetchedPage(uri, 200, "image/png", null, Png(18, 18)),
+        "/wide.png" => new FetchedPage(uri, 200, "image/png", null, Png(60, 20)),
         _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
     };
 
