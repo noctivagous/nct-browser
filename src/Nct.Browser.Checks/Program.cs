@@ -16771,6 +16771,50 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("224: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 225: a block does not collapse through itself when its in-flow
+// content separates its margins (simple-first geometry stage,
+// step 9 follow-up S9-1 -- the slashdot article tails). NCT's
+// self-collapse test looked only at the box itself (zero height,
+// no border or padding on either side), so a footer whose only
+// in-flow child is a clearfix ::after collapsed through itself:
+// its top margin, bottom margin and the preceding sibling's
+// 20px bottom margin merged into one 20px chain, and the
+// floated article holding it stood 10px short (Chrome 130 for
+// the fixture's floated wrapper, NCT 120), stepping every
+// following article up by the same 10. The ::after is a real
+// in-flow child -- it carries a line box and a specified
+// height -- so the margins are NOT adjoining; an identical
+// footer holding only an empty in-flow div still collapses
+// through (the div collapses through too), and an ::after with
+// empty content does as well. ContentCollapsesThrough now
+// walks the in-flow content: a block child must itself
+// collapse through on both sides with collapsing content, and
+// no text, replaced box, control, forced break or atomic
+// inline may appear. Fixture-pinned against Chrome 158 through
+// the controlled instrument (the s91o/s91p shapes): w1 130,
+// w2 120, w3 130, w4 120, w5 130.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var sc225Fetcher = new SelfCollapse225Fetcher();
+    using var sc225View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), sc225Fetcher), sc225Fetcher, networkGrant);
+    await sc225View.NavigateAsync(new Uri("http://sc225.test/"));
+    sc225View.Relayout(1280, 800);
+    double H225(string id) => double.Parse((string)sc225View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(H225("w1") - 130) < 0.6,
+        $"225: page: a clearfix ::after keeps its parent's margins apart (w1 {H225("w1")}, want 130)");
+    Check(Math.Abs(H225("w2") - 120) < 0.6,
+        $"225: page: an empty in-flow div still lets the parent collapse through (w2 {H225("w2")}, want 120)");
+    Check(Math.Abs(H225("w3") - 130) < 0.6,
+        $"225: page: floated children plus the ::after -- the slashdot footer shape (w3 {H225("w3")}, want 130)");
+    Check(Math.Abs(H225("w4") - 120) < 0.6,
+        $"225: page: an ::after with empty content generates no line box and does not separate the margins (w4 {H225("w4")}, want 120)");
+    Check(Math.Abs(H225("w5") - 130) < 0.6,
+        $"225: page: a zero-height child carrying a line box separates the margins (w5 {H225("w5")}, want 130)");
+}
+else Console.WriteLine("225: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21608,6 +21652,54 @@ sealed class Ratio218Fetcher : PageFetcher
         "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         "/vb.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly)),
         "/one.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgOneDimension)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 225 page: floated wrappers
+/// whose last child is a zero-height footer (margin-bottom
+/// 10px) after a sibling with a 20px bottom margin -- the
+/// footer's in-flow content varies across the five cases
+/// (clearfix ::after, empty div, floats plus ::after, empty
+/// ::after, a line-box child).</summary>
+sealed class SelfCollapse225Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; }"
+        + ".bodym { height: 100px; margin-bottom: 20px; }"
+        + ".fl { float: left; width: 100%; }"
+        + "footer { margin: 0 0 10px; }"
+        + ".cfx:after { content: \".\"; display: block; clear: both; visibility: hidden; line-height: 0; height: 0; }"
+        + ".cfxe:after { content: \"\"; display: block; clear: both; visibility: hidden; line-height: 0; height: 0; }"
+        + ".fl-l { float: left; } .fl-r { float: right; }"
+        + ".z { line-height: 0; height: 0; font-size: 0; }"
+        + ".clear { clear: both; }"
+        + "</style></head><body>"
+        + "<div class=\"fl\" id=\"w1\"><div class=\"bodym\"></div><footer class=\"cfx\"></footer></div><div class=\"clear\"></div>"
+        + "<div class=\"fl\" id=\"w2\"><div class=\"bodym\"></div><footer><div></div></footer></div><div class=\"clear\"></div>"
+        + "<div class=\"fl\" id=\"w3\"><div class=\"bodym\"></div><footer class=\"cfx\"><div class=\"fl-l\"></div><div class=\"fl-r\"><span></span></div></footer></div><div class=\"clear\"></div>"
+        + "<div class=\"fl\" id=\"w4\"><div class=\"bodym\"></div><footer class=\"cfxe\"></footer></div><div class=\"clear\"></div>"
+        + "<div class=\"fl\" id=\"w5\"><div class=\"bodym\"></div><footer><div class=\"z\">x</div></footer></div><div class=\"clear\"></div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
     };
 
