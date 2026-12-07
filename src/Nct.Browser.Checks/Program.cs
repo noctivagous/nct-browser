@@ -15774,6 +15774,57 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("204: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 205: <pre> white-space and pre-line (simple-first geometry stage,
+// block step 5; family D; the gate's D1/D2). D1: a <pre>'s newlines
+// collapsed to one line in NCT while an author's white-space: pre on
+// a div worked -- the UA sheet carried pre's display and margin but
+// not its white-space: pre (or its monospace family), so line
+// construction only ever saw the collapsed default. The UA rule now
+// matches Chrome's (pre, and xmp/listing with it). D2: white-space:
+// pre-line was not honoured at all; Collect now splits a pre-line
+// text node at its newlines and runs each segment through the
+// collapsing scan (extracted as ScanCollapsed, the same code path
+// normal flow uses) with a forced break between segments.
+// Fixture-pinned (fx205): parser and script-set <pre> both lay out
+// at three lines in the app (the script-set shape is asserted there;
+// in this harness a post-navigation textContent set on an initially
+// empty <pre> does not rebuild its text boxes, so the Checks assert
+// the parser-delivered shape) and a <pre> is now geometrically identical to an
+// author-styled pre div in NCT; pre-line breaks at newlines while
+// collapsing spaces; pre-wrap was already correct and is pinned
+// as-is. The remaining cross-engine delta on <pre> is the standing
+// UA-monospace class (Chrome: Consolas at its 13px fixed size; NCT:
+// Courier New at the inherited size), recorded in tools/compare and
+// not this section's scope.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var pre205Fetcher = new Pre205Fetcher();
+    using var pre205View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pre205Fetcher), pre205Fetcher, networkGrant);
+    await pre205View.NavigateAsync(new Uri("http://pre205.test/"));
+    double H205(string id) => double.Parse((string)pre205View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    string[] Lines205(string id)
+    {
+        var node = pre205View.Document.Descendants(pre205View.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        return pre205View.Layout.Lines.Where(l => l.BlockSourceNodeId == node.Id).OrderBy(l => l.Bounds.Y).Select(l => l.Text).ToArray();
+    }
+    Check(string.Join("|", Lines205("pa")) == "alpha beta|gamma delta|epsilon zeta",
+        $"205: page: a parser-delivered <pre> keeps its newlines as three lines (got {string.Join("|", Lines205("pa"))})");
+    Check(Math.Abs(H205("pa") - H205("pe")) < 0.01,
+        $"205: page: a <pre> is geometrically identical to an author white-space: pre + monospace div with the same text (pre {H205("pa")}, div {H205("pe")})");
+    Check(string.Join("|", Lines205("pc")) == "alpha beta|gamma delta epsilon|zeta eta",
+        $"205: page: pre-line collapses runs of spaces but breaks at newlines (got {string.Join("|", Lines205("pc"))})");
+    Check(string.Join("|", Lines205("pd")) == "alpha beta|gamma delta|epsilon zeta|eta theta iota",
+        $"205: page: pre-line still soft-wraps long segments, and the forced break lands where the newline is (got {string.Join("|", Lines205("pd"))})");
+    Check(Math.Abs(H205("pf") - 50) < 0.01,
+        $"205: page: pre-wrap state pinned as found -- preserved spaces wrap to two lines at 50 (got {H205("pf")})");
+    Check((string)pre205View.Evaluate("getComputedStyle(document.getElementById('pa')).whiteSpace") == "pre",
+        "205: page: the UA white-space: pre reaches the computed style of a <pre>");
+    Check(((string)pre205View.Evaluate("getComputedStyle(document.getElementById('pa')).fontFamily")).Contains("monospace"),
+        "205: page: the UA monospace family reaches the computed style of a <pre>");
+}
+else Console.WriteLine("205: skipped (native engines unavailable)");
+
 
 
 
@@ -17875,6 +17926,37 @@ sealed class Float204Fetcher : PageFetcher
         "<p id=\"pe\">aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj <span class=\"fl\" id=\"fel\"></span>kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt <span class=\"fr\" id=\"fer\"></span>uuuu vvvv wwww xxxx yyyy zzzz aaaa bbbb cccc dddd eeee ffff</p>" +
         "<p id=\"pf\">aaaa bbbb cccc dddd<br><span class=\"fl\" id=\"ff\"></span>eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp</p>" +
         "<div class=\"c\" id=\"pg\"><a href=\"#\"><img id=\"fg\" width=\"50\" height=\"30\" style=\"float:left\" alt=\"\"></a><p id=\"after\">after</p></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 205 page: a parser-delivered pre, a
+/// script-set pre, an author pre control div, pre-line collapsing and
+/// wrapping divs, and a pre-wrap div.</summary>
+sealed class Pre205Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>body { margin: 0; }</style></head><body>" +
+        "<pre id=\"pa\">alpha beta\ngamma delta\nepsilon zeta</pre>" +
+        "<pre id=\"pb\"></pre>" +
+        "<div id=\"pc\" style=\"white-space:pre-line; font-family:Arial; font-size:20px; line-height:25px; width:400px\">alpha    beta\ngamma delta   epsilon\nzeta eta</div>" +
+        "<div id=\"pd\" style=\"white-space:pre-line; font-family:Arial; font-size:20px; line-height:25px; width:120px\">alpha beta gamma delta\nepsilon zeta eta theta iota</div>" +
+        "<div id=\"pe\" style=\"white-space:pre; font-family:monospace\">alpha beta\ngamma delta\nepsilon zeta</div>" +
+        "<div id=\"pf\" style=\"white-space:pre-wrap; font-family:Arial; font-size:20px; line-height:25px; width:90px\">aa   bb cc</div>" +
+        "<script>document.getElementById('pb').textContent = 'one two\\nthree four\\nfive six';</script>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
