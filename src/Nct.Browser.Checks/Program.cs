@@ -16118,6 +16118,44 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("212: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 213: clearance absorbs the top margin (simple-first geometry
+// stage, block step 6 item 3(ii); gate family A). Fixture-first
+// verdict: LayoutBlockChildren applied clearance to the bare
+// cursor and then added the child's collapsed top margin on top,
+// so a cleared box landed at the float's bottom PLUS its margin:
+// the kernel footer's boundary step read +32.1 (a 2em margin over
+// a floated table). Per CSS 2.1 9.5.2 the margin-collapsed
+// position is computed first and clearance pushes the border top
+// to the float's bottom margin edge only when the margin did not
+// already take it there. The margin position is now computed
+// first and clearance floors it. Controls: clear with no float
+// (margin applies whole), a float with no clear (the box slides
+// under at its margin), and a margin larger than the float's
+// height (the margin wins, no clearance is added). Recorded
+// remainder: through a non-BFC ancestor chain the cleared box's
+// margin still escapes upward by the collapse-through chain --
+// inhibiting that needs the float context inside the chain
+// computation, which the chain helpers do not see; the direct
+// shapes (the kernel's) are exact.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var clear213Fetcher = new Clear213Fetcher();
+    using var clear213View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), clear213Fetcher), clear213Fetcher, networkGrant);
+    await clear213View.NavigateAsync(new Uri("http://clear213.test/"));
+    double Y213(string id) => double.Parse((string)clear213View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double H213(string id) => double.Parse((string)clear213View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Y213("c1") - Y213("w1") - 100) < 0.01 && Math.Abs(H213("w1") - 110) < 0.01,
+        $"213: page: a cleared box lands at the float's bottom, its margin absorbed (c1 at {Y213("c1") - Y213("w1")}, wrapper {H213("w1")})");
+    Check(Math.Abs(Y213("c2") - Y213("w2") - 32) < 0.01,
+        $"213: page: clear with no float keeps the whole margin (c2 at {Y213("c2") - Y213("w2")})");
+    Check(Math.Abs(Y213("c3") - Y213("w3") - 32) < 0.01,
+        $"213: page: a float with no clear leaves the box at its margin (c3 at {Y213("c3") - Y213("w3")})");
+    Check(Math.Abs(Y213("c4") - Y213("w4") - 64) < 0.01 && Math.Abs(H213("w4") - 74) < 0.01,
+        $"213: page: a margin past the float's bottom wins outright (c4 at {Y213("c4") - Y213("w4")}, wrapper {H213("w4")})");
+}
+else Console.WriteLine("213: skipped (native engines unavailable)");
+
 
 
 
@@ -18533,6 +18571,44 @@ sealed class Table212Fetcher : PageFetcher
         "<table id=\"tb\"><tr><td id=\"b1\">Alpha</td><td id=\"b2\">Beta</td></tr></table>" +
         "<table id=\"tc\"><tr><td id=\"cc1\">Unbreakable</td></tr></table>" +
         "<table id=\"td2\"><tr><td id=\"cc2\">Unbreakable</td></tr></table>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 213 page: clearance against a
+/// float with a smaller top margin (the kernel footer shape), a
+/// no-float control, a no-clear control, and a margin larger
+/// than the float -- each in its own BFC wrapper so the shapes
+/// stay independent.</summary>
+sealed class Clear213Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; }" +
+        ".w { overflow: hidden; }" +
+        ".fl { float: left; width: 100px; height: 100px; }" +
+        ".fl40 { float: left; width: 100px; height: 40px; }" +
+        ".clr { clear: both; margin-top: 32px; height: 10px; }" +
+        ".big { clear: both; margin-top: 64px; height: 10px; }" +
+        ".nc { margin-top: 32px; height: 10px; }" +
+        "</style></head><body>" +
+        "<div class=\"w\" id=\"w1\"><div class=\"fl\" id=\"f1\"></div><div class=\"clr\" id=\"c1\"></div></div>" +
+        "<div class=\"w\" id=\"w2\"><div class=\"clr\" id=\"c2\"></div></div>" +
+        "<div class=\"w\" id=\"w3\"><div class=\"fl\" id=\"f3\"></div><div class=\"nc\" id=\"c3\"></div></div>" +
+        "<div class=\"w\" id=\"w4\"><div class=\"fl40\" id=\"f4\"></div><div class=\"big\" id=\"c4\"></div></div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
