@@ -15182,6 +15182,82 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("grid repeat page checks passed");
 }
 else Console.WriteLine("195: skipped (no Lexbor/JSC)");
+// ---- 196. Speculative layout leaves no positioned
+// registrations behind (simple-first geometry stage, bounded
+// correctness block, item 2; the generalisation gate's Q4).
+// Layout probes a box more than once in several places -- the
+// section 184 float-narrowing attempts in block layout, the
+// flex content measure and column run measure, and the flex /
+// grid stretch re-layouts -- and every probe used to register
+// its positioned descendants into the SHARED PositionedScope,
+// so ResolvePositioned laid each one out once per attempt.
+// The gate measured the block case: beside a 200px float, a
+// narrowed BFC's abspos descendant read as one box 250 wide
+// (the union of the probe-position and final-position
+// fragments) against Chrome's single 50x30 box, and 50x130 in
+// the drop-below case against Chrome's 50x30. The fix gives
+// every speculative layout an isolated registration trail:
+// pure measures (whose result is a number) run against a
+// throwaway scope, the section 184 attempts roll the scope
+// back to its entry count before each attempt so only the
+// kept attempt's registrations survive, and the stretch
+// re-layouts replace the discarded layout's registration
+// range in place. The section 188 flex abspos probe already
+// used a throwaway scope and is unchanged. The checks pin
+// the three gate shapes by geometry (Chrome's values) and
+// every audited site by fragment count: a positioned element
+// ends with exactly ONE fragment, as the control shape (no
+// probes anywhere) does.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    async Task<(BrowserPageView View, LayoutResult Layout)> Load196(string page)
+    {
+        var fetcher = new Scope196Fetcher();
+        var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher), fetcher, networkGrant);
+        await view.NavigateAsync(new Uri("https://scope196.test/" + page));
+        return (view, view.Relayout(1280, 800)!);
+    }
+    double Rect196(BrowserPageView view, string id, string dim) => double.Parse((string)view.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    int Fragments196(BrowserPageView view, LayoutResult layout, string id) => layout.Fragments.Count(f => f.SourceNodeId == view.Document!.GetElementById(id)!.Id);
+
+    var (ctlView, ctlLayout) = await Load196("ctl");
+    Check(Fragments196(ctlView, ctlLayout, "ab") == 1,
+        $"196: control -- an abspos element with no speculative layout anywhere has exactly one fragment (read {Fragments196(ctlView, ctlLayout, "ab")})");
+
+    var (aView, aLayout) = await Load196("q4a");
+    Check(Fragments196(aView, aLayout, "ab") == 1 && Math.Abs(Rect196(aView, "ab", "width") - 50) < 0.6 && Math.Abs(Rect196(aView, "ab", "height") - 30) < 0.6
+        && Math.Abs(Rect196(aView, "ab", "left") - Rect196(aView, "bfc", "left")) < 0.6 && Math.Abs(Rect196(aView, "ab", "top") - (Rect196(aView, "bfc", "top") + Rect196(aView, "bfc", "height"))) < 0.6,
+        $"196: beside the float, the narrowed BFC's abspos descendant is ONE 50x30 box at the final position (Chrome 208/58; read {Rect196(aView, "ab", "left")}/{Rect196(aView, "ab", "top")} {Rect196(aView, "ab", "width")}x{Rect196(aView, "ab", "height")}, {Fragments196(aView, aLayout, "ab")} fragments; the probe attempts used to leave it 250 wide)");
+
+    var (bView, bLayout) = await Load196("q4b");
+    Check(Fragments196(bView, bLayout, "ab") == 1 && Math.Abs(Rect196(bView, "ab", "width") - 50) < 0.6 && Math.Abs(Rect196(bView, "ab", "height") - 30) < 0.6
+        && Math.Abs(Rect196(bView, "ab", "left") - Rect196(bView, "bfc", "left")) < 0.6 && Math.Abs(Rect196(bView, "ab", "top") - (Rect196(bView, "bfc", "top") + Rect196(bView, "bfc", "height"))) < 0.6,
+        $"196: the definite-width BFC that fits beside the float: same single box (Chrome 208/76; read {Rect196(bView, "ab", "left")}/{Rect196(bView, "ab", "top")} {Rect196(bView, "ab", "width")}x{Rect196(bView, "ab", "height")}, {Fragments196(bView, bLayout, "ab")} fragments)");
+
+    var (eView, eLayout) = await Load196("q4e");
+    Check(Fragments196(eView, eLayout, "ab") == 1 && Math.Abs(Rect196(eView, "ab", "width") - 50) < 0.6 && Math.Abs(Rect196(eView, "ab", "height") - 30) < 0.6
+        && Math.Abs(Rect196(eView, "ab", "left") - Rect196(eView, "bfc", "left")) < 0.6 && Math.Abs(Rect196(eView, "ab", "top") - (Rect196(eView, "bfc", "top") + Rect196(eView, "bfc", "height"))) < 0.6,
+        $"196: the drop-below case: one 50x30 box below the float (Chrome 8/158; read {Rect196(eView, "ab", "left")}/{Rect196(eView, "ab", "top")} {Rect196(eView, "ab", "width")}x{Rect196(eView, "ab", "height")}, {Fragments196(eView, eLayout, "ab")} fragments; the abandoned above-float attempts used to stretch it to 130 tall)");
+
+    var (f1View, f1Layout) = await Load196("f1");
+    Check(Fragments196(f1View, f1Layout, "ab") == 1,
+        $"196: the flex column content measure leaves no registration (the item's abspos descendant has {Fragments196(f1View, f1Layout, "ab")} fragments, expected 1)");
+
+    var (f2View, f2Layout) = await Load196("f2");
+    Check(Fragments196(f2View, f2Layout, "ab") == 1,
+        $"196: the flex column run measure leaves no registration (the inline-block's abspos descendant has {Fragments196(f2View, f2Layout, "ab")} fragments, expected 1)");
+
+    var (f3View, f3Layout) = await Load196("f3");
+    Check(Fragments196(f3View, f3Layout, "ab") == 1,
+        $"196: the flex stretch re-layout replaces the natural layout's registrations (the item's abspos descendant has {Fragments196(f3View, f3Layout, "ab")} fragments, expected 1)");
+
+    var (f4View, f4Layout) = await Load196("f4");
+    Check(Fragments196(f4View, f4Layout, "ab") == 1,
+        $"196: the grid stretch re-layout replaces the natural layout's registrations (the item's abspos descendant has {Fragments196(f4View, f4Layout, "ab")} fragments, expected 1)");
+
+    Console.WriteLine("speculative-layout isolation checks passed");
+}
+else Console.WriteLine("196: skipped (no Lexbor/JSC)");
 
 
 
@@ -17098,6 +17174,53 @@ sealed class Menu193Fetcher : PageFetcher
 /// <summary>Section 195's fetcher: one grid whose template is
 /// the hostile repeat count (it must fall back to the stacked
 /// single column) and one ordinary repeat grid beside it.</summary>
+/// <summary>Section 196's fetcher: the generalisation gate's
+/// three Q4 shapes (a float beside a BFC whose abspos descendant
+/// the section 184 probes used to register once per attempt),
+/// the four audited flex / grid speculative sites, and a
+/// no-probe control.</summary>
+sealed class Scope196Fetcher : PageFetcher
+{
+    private static string Page(string style, string body) =>
+        "<!DOCTYPE html><html><head><style>" + style + "</style></head><body>" + body + "</body></html>";
+
+    private static readonly System.Collections.Generic.Dictionary<string, string> Pages = new()
+    {
+        ["ctl"] = Page(
+            "#ab{position:absolute;width:50px;height:30px}",
+            "<div id=\"wrap\"><p id=\"tx\">Plain flow text.</p><span id=\"ab\"></span></div>"),
+        ["q4a"] = Page(
+            "#wrap{width:800px}#fl{float:left;width:200px;height:100px}#bfc{overflow:hidden}#ab{position:absolute;width:50px;height:30px}",
+            "<div id=\"wrap\"><div id=\"fl\"></div><div id=\"bfc\"><p id=\"tx\">Some text inside the block formatting context that sits beside the float here.</p><span id=\"ab\"></span></div></div>"),
+        ["q4b"] = Page(
+            "#wrap{width:800px}#fl{float:left;width:200px;height:100px}#bfc{overflow:hidden;width:300px}#ab{position:absolute;width:50px;height:30px}",
+            "<div id=\"wrap\"><div id=\"fl\"></div><div id=\"bfc\"><p id=\"tx\">Some text inside the definite width block beside the float.</p><span id=\"ab\"></span></div></div>"),
+        ["q4e"] = Page(
+            "#wrap{width:800px}#fl{float:left;width:200px;height:100px}#bfc{overflow:hidden;width:700px}#ab{position:absolute;width:50px;height:30px}",
+            "<div id=\"wrap\"><div id=\"fl\"></div><div id=\"bfc\"><p id=\"tx\">Text in the wide block that must drop below the float to fit.</p><span id=\"ab\"></span></div></div>"),
+        ["f1"] = Page(
+            "#fx{display:flex;flex-direction:column;width:300px}#ab{position:absolute;width:50px;height:30px}",
+            "<div id=\"fx\"><div id=\"item\"><p id=\"tx\">Text in the column item.</p><span id=\"ab\"></span></div></div>"),
+        ["f2"] = Page(
+            "#fx{display:flex;flex-direction:column;width:300px}#ib{display:inline-block;width:60px;height:20px}#ab{position:absolute;width:50px;height:30px}",
+            "<div id=\"fx\"><span id=\"run\"><span id=\"ib\"><span id=\"ab\"></span></span></span></div>"),
+        ["f3"] = Page(
+            "#fx{display:flex;width:300px;height:100px}#item{width:100px}#in{height:20px}#ab{position:absolute;width:50px;height:30px}",
+            "<div id=\"fx\"><div id=\"item\"><div id=\"in\"></div><span id=\"ab\"></span></div></div>"),
+        ["f4"] = Page(
+            "#g{display:grid;grid-template-columns:200px;grid-template-rows:100px;width:200px}#in{height:20px}#ab{position:absolute;width:50px;height:30px}",
+            "<div id=\"g\"><div id=\"item\"><div id=\"in\"></div><span id=\"ab\"></span></div></div>"),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        var key = uri.AbsolutePath.Trim('/');
+        return Task.FromResult(Pages.TryGetValue(key, out var html)
+            ? new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(html))
+            : new FetchedPage(uri, 404, "text/html", "utf-8", Encoding.UTF8.GetBytes("")));
+    }
+}
+
 sealed class Repeat195Fetcher : PageFetcher
 {
     private const string Html = "<!DOCTYPE html><html><head><style>"
