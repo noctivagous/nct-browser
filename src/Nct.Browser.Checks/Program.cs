@@ -14118,6 +14118,45 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("175: layout part skipped (no Lexbor/JSC)");
 
+// ---- 176. Replaced-element ratio transfer (simple-first
+// geometry stage, step 2, cluster K1 signature 2 + the
+// aspect-ratio case): a definite height and an auto width size a
+// replaced element by its aspect ratio (the style's
+// aspect-ratio, else the intrinsic ratio), and a specified
+// aspect-ratio replaces the intrinsic ratio in the height
+// derivation. Before this, layout never derived a width from a
+// height and never read aspect-ratio at all: a height:120px logo
+// rendered at its natural 576 width, and an 86px-wide cover with
+// aspect-ratio 2/3 took its image's natural height. All values
+// fixture-pinned against Chrome 158.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher176 = new K1ImageFetcher();
+    using var view176 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher176), fetcher176, networkGrant);
+    await view176.NavigateAsync(new Uri("https://k1-176.test/"));
+    for (var i = 0; i < 300 && view176.ImageCount < 6; i++) { view176.PumpScriptTasks(); await Task.Delay(10); }
+    // getBoundingClientRect reads the published layout snapshot;
+    // the first snapshot predates the image decodes, so publish a
+    // fresh layout with the intrinsic sizes in hand first.
+    view176.Relayout(1280, 800);
+    double Rect176(string id, string dim) => double.Parse((string)view176.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect176("w1", "width") - 192) < 0.6 && Math.Abs(Rect176("w1", "height") - 120) < 0.6,
+        $"176: a 576x360 image at height:120px lays out 192x120 (width derived through the intrinsic ratio; got {Rect176("w1", "width")}x{Rect176("w1", "height")})");
+    Check(Math.Abs(Rect176("w2", "width") - 87.31) < 0.6 && Math.Abs(Rect176("w2", "height") - 39) < 0.6,
+        $"176: a 300x134 image at height:39px lays out 87.31x39 (got {Rect176("w2", "width")}x{Rect176("w2", "height")})");
+    Check(Math.Abs(Rect176("w3", "width") - 86) < 0.6 && Math.Abs(Rect176("w3", "height") - 129) < 0.6,
+        $"176: width:86px + aspect-ratio 2/3 lays out 86x129, not the natural-ratio 86x43 (got {Rect176("w3", "width")}x{Rect176("w3", "height")})");
+    Check(Math.Abs(Rect176("w4", "width") - 40) < 0.6 && Math.Abs(Rect176("w4", "height") - 60) < 0.6,
+        $"176: height:60px + aspect-ratio 2/3 lays out 40x60 (width derived through the specified ratio; got {Rect176("w4", "width")}x{Rect176("w4", "height")})");
+    Check(Math.Abs(Rect176("w5", "width") - 200) < 0.6 && Math.Abs(Rect176("w5", "height") - 300) < 0.6,
+        $"176: aspect-ratio 2/3 alone keeps the natural width and derives the height (200x300; got {Rect176("w5", "width")}x{Rect176("w5", "height")})");
+    Check(Math.Abs(Rect176("w6", "width") - 86.67) < 0.6 && Math.Abs(Rect176("w6", "height") - 39) < 0.6,
+        $"176: a viewBox-only SVG image at height:39px lays out 86.67x39 (got {Rect176("w6", "width")}x{Rect176("w6", "height")})");
+    Console.WriteLine("replaced ratio transfer checks passed");
+}
+else Console.WriteLine("176: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -14528,12 +14567,31 @@ sealed class K1ImageFetcher : PageFetcher
         + "<img id=\"h2\" src=\"/big.png\" width=\"400\" height=\"267\" style=\"width:200px\">"
         + "</body></html>";
 
+    private const string Html176 = "<html><head><style>body { margin: 0; }</style></head><body>"
+        + "<img id=\"w1\" src=\"/wide.png\" style=\"height:120px\">"
+        + "<img id=\"w2\" src=\"/logo.png\" style=\"height:39px\">"
+        + "<img id=\"w3\" src=\"/sq.png\" style=\"width:86px; aspect-ratio: 2 / 3\">"
+        + "<img id=\"w4\" src=\"/sq.png\" style=\"height:60px; aspect-ratio: 2 / 3\">"
+        + "<img id=\"w5\" src=\"/sq.png\" style=\"aspect-ratio: 2 / 3\">"
+        + "<img id=\"w6\" src=\"/logo.svg\" style=\"height:39px\">"
+        + "</body></html>";
+
+    private const string SvgViewBoxOnly = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 246.98 111.12\"><rect width=\"246.98\" height=\"111.12\" fill=\"#c00\"/></svg>";
+
     private static FetchedPage Serve(Uri uri)
     {
         if (uri.Host == "k1-175.test")
         {
             if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html175));
             if (uri.AbsolutePath == "/big.png") return new FetchedPage(uri, 200, "image/png", null, Png(960, 640));
+        }
+        if (uri.Host == "k1-176.test")
+        {
+            if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html176));
+            if (uri.AbsolutePath == "/wide.png") return new FetchedPage(uri, 200, "image/png", null, Png(576, 360));
+            if (uri.AbsolutePath == "/logo.png") return new FetchedPage(uri, 200, "image/png", null, Png(300, 134));
+            if (uri.AbsolutePath == "/sq.png") return new FetchedPage(uri, 200, "image/png", null, Png(200, 100));
+            if (uri.AbsolutePath == "/logo.svg") return new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly));
         }
         return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
     }
