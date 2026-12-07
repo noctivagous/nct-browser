@@ -16016,6 +16016,42 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("209: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 210: vertical-align: middle for atomic inline items (simple-
+// first geometry stage, block step 6 item 3(i); gate family A).
+// Fixture-first verdict: Collect mapped vertical-align only for
+// top/bottom and treated everything else as baseline, so a
+// middle-aligned image sat its bottom margin edge on the
+// baseline and the line grew by the strut's descent beneath it:
+// the kernel #latest button cell read 52 against Chrome's 48,
+// and the #donors logos' centres missed each other by 5 (34
+// against 30 for the pair's line). Per CSS 2.1 10.8.1 the box's
+// vertical midpoint sits on the line's baseline shifted up by
+// half the parent's x-height; in the line builder's
+// ascent/descent model that is a synthetic baseline of half the
+// item's margin-box height plus half the x-height, which places
+// the centre exactly there and grows the line by the item's
+// extents above and below that point. Collect now substitutes
+// that baseline for middle-aligned atomic items (inline-blocks
+// and replaced elements). vertical-align on text-bearing inline
+// elements, and the text-top/text-bottom/sub/super/length
+// values, remain unmodelled -- recorded remainders.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var va210Fetcher = new Va210Fetcher();
+    using var va210View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), va210Fetcher), va210Fetcher, networkGrant);
+    await va210View.NavigateAsync(new Uri("http://va210.test/"));
+    double Y210(string id) => double.Parse((string)va210View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double H210(string id) => double.Parse((string)va210View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(H210("cell") - 48) < 0.6 && Math.Abs(Y210("bim") - Y210("cell")) < 0.6,
+        $"210: page: a middle-aligned 48px image gives its cell its own height (cell {H210("cell")})");
+    Check(Math.Abs(H210("don") - 30) < 0.6 && Math.Abs(Y210("d2") + 10 - Y210("d1") - 15) < 0.6,
+        $"210: page: two middle-aligned logos share a centre (line {H210("don")}, centre offset {Y210("d2") + 10 - Y210("d1") - 15})");
+    Check(Math.Abs(H210("top") - 20) < 0.6,
+        $"210: page: a top-aligned image still takes the line's top (container {H210("top")})");
+}
+else Console.WriteLine("210: skipped (native engines unavailable)");
+
 
 
 
@@ -18324,6 +18360,41 @@ sealed class Flex209Fetcher : PageFetcher
         "<div id=\"d\"><span id=\"g1\">First</span> <span id=\"g2\">Second</span></div>" +
         "<div id=\"e\"><span id=\"p1\">A</span> <span id=\"p2\">B</span></div>" +
         "<div id=\"f\"><span id=\"q1\">A</span> <span id=\"q2\">B</span></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 210 page: a middle-aligned image
+/// in a table cell (the kernel #latest button shape), two
+/// middle-aligned logos of different heights (the #donors shape),
+/// and a top-aligned control.</summary>
+sealed class Va210Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; }" +
+        "#ta td { padding: 0; }" +
+        "#lnk { display: block; }" +
+        "#lnk img { vertical-align: middle; }" +
+        "#don img { vertical-align: middle; }" +
+        "#top img { vertical-align: top; }" +
+        "</style></head><body>" +
+        "<table id=\"ta\"><tr><td id=\"cell\"><a id=\"lnk\" href=\"#\"><img id=\"bim\" width=\"48\" height=\"48\" src=\"x.png\" alt=\"\"></a></td></tr></table>" +
+        "<div id=\"don\"><img id=\"d1\" width=\"40\" height=\"30\" src=\"x.png\" alt=\"\"><img id=\"d2\" width=\"20\" height=\"20\" src=\"x.png\" alt=\"\"></div>" +
+        "<div id=\"top\"><img id=\"tim\" width=\"20\" height=\"20\" src=\"x.png\" alt=\"\">Text</div>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
