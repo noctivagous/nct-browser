@@ -16919,6 +16919,40 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("228: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 229: an inline-level absolutely positioned box after an
+// inline run takes its static position at the run's last
+// line end (simple-first geometry stage, step 9 follow-up
+// S9-2 -- the Slashdot byline). The block loop registered
+// every positioned child at the block cursor -- the next
+// line's start -- so a byline span that Chrome continues on
+// the current line (at the preceding text's end, one line
+// up and 169px right in the fixture) sat a full line lower
+// at the content edge. The loop now remembers the last
+// run's end point and line top; an inline-level positioned
+// child that fits on that line registers there. Fixture-
+// pinned against Chrome 158 through the controlled
+// instrument: b1 continues the line; the after-a-block and
+// first-child cases keep the block-cursor position.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var abs229Fetcher = new AbsStatic229Fetcher();
+    using var abs229View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), abs229Fetcher), abs229Fetcher, networkGrant);
+    await abs229View.NavigateAsync(new Uri("http://abs229.test/"));
+    abs229View.Relayout(1280, 800);
+    double X229(string id) => double.Parse((string)abs229View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double Y229(string id) => double.Parse((string)abs229View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(X229("b1") - 189.38) < 0.6 && Math.Abs(Y229("b1") - 5) < 0.6,
+        $"229: page: a positioned inline box continues the line it follows (b1 {X229("b1")} / {Y229("b1")}, want 189.38 / 5)");
+    Check(Math.Abs(X229("b2") - 20) < 0.6 && Math.Abs(Y229("b2") - 67.41) < 0.6,
+        $"229: page: after a block sibling the block-cursor position stands (b2 {X229("b2")} / {Y229("b2")}, want 20 / 67.41)");
+    Check(Math.Abs(X229("b3") - 20) < 0.6 && Math.Abs(Y229("b3") - 77.41) < 0.6,
+        $"229: page: a positioned first child keeps the content origin (b3 {X229("b3")} / {Y229("b3")}, want 20 / 77.41)");
+}
+else Console.WriteLine("229: skipped (native engines unavailable)");
+
+
+
 
 
 
@@ -21797,6 +21831,45 @@ sealed class FlexColumn226Fetcher : PageFetcher
         + "<div class=\"radio\" id=\"r3\"><span class=\"icon\"></span><span class=\"ib\" id=\"l3\">Inline-block child</span></div>"
         + "<div class=\"radio\" id=\"r4\"><span class=\"icon\"></span><label class=\"lab\" id=\"l4\" style=\"align-self: flex-start\">No-stretch label</label></div>"
         + "</div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 229 page: a padded details
+/// bar holding a positioned byline span after inline text,
+/// after a block, and as a first child (the Slashdot
+/// article-head shapes).</summary>
+sealed class AbsStatic229Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; }"
+        + ".details { padding: 5px 20px; font-size: 13.6px; line-height: 22.4px; width: 600px; }"
+        + ".byline { position: absolute; height: 20px; padding-left: 10px; }"
+        + ".blk { height: 30px; }"
+        + "</style></head><body>"
+        + "<div class=\"details\" id=\"d1\"><span id=\"s1\">Posted by <span>editor</span> on Monday</span><span class=\"byline\" id=\"b1\">by Jane Doe</span></div>"
+        + "<div class=\"details\" id=\"d2\"><div class=\"blk\"></div><span class=\"byline\" id=\"b2\">after a block</span></div>"
+        + "<div class=\"details\" id=\"d3\"><span class=\"byline\" id=\"b3\">first child</span><span id=\"s3\">trailing text here</span></div>"
         + "</body></html>";
 
     private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
