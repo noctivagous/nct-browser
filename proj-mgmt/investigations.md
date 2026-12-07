@@ -1691,3 +1691,39 @@ Evidence reference.
   document.fonts.load() of a condition-blocked face goes
   through the entry-driven JS load path, which does not
   re-check the rule's conditions.
+
+  ITEM 4 -- ANONYMOUS-LAYER IDENTITY (Checks section 198,
+  LANDED). The gate's Q3: CssStylesheet.NextAnonymousLayerName
+  minted from a per-sheet counter, so every sheet's first
+  anonymous layer had the SAME name; two sheets in one cascade
+  merged their anonymous layers into one, and the merged
+  layer's order position was the first sheet's -- the gate
+  fixture (three style elements: anonymous 100, then named
+  150 + anonymous 200) read 150 in NCT against Chrome's 200.
+  Only two minting sites exist (an anonymous @layer block;
+  the bare layer keyword in an @import prelude), both through
+  the sheet, so the fix keys the sheet: the parser stamps an
+  occurrence key (CssStylesheet.AnonymousLayerKey, from the
+  new sheetKey parameter on Parse / ParseImported) and minted
+  names carry it when present; unkeyed parses (built sheets,
+  engine-level parses, the UA sheet) mint exactly the
+  historical names, so single-sheet behaviour is unchanged.
+  The browser supplies the keys: a collected sheet is keyed
+  by its element id -- stable across the probe and expansion
+  parses and every re-parse of the same element, unique per
+  element; an imported sheet's key is its importer's key plus
+  the import's position in the importing sheet, so the same
+  URL imported from two places is two occurrences (and the
+  probe and expansion parses of one sheet enumerate its
+  imports in the same order, so the keys agree). Child-frame
+  sheets are keyed under a frame prefix, dynamic sheets by
+  their element, shadow sheets by host + style element.
+  Evidence: the gate fixture reads 200 in Checks and through
+  the worktree App over loopback HTTP (Chrome 200); the
+  linked variant reads 200; two imported sheets' anonymous
+  layers stay distinct (60, where a collision reads 45).
+  Checks-writing note: the section's fetcher must override
+  FetchCheckedAsync -- the PageFetcher base implementation
+  is the real network, and the checked stylesheet path takes
+  it (the first linked-shape attempt failed on a DNS lookup
+  for the fake host, not on the layer logic).
