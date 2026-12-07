@@ -11,13 +11,18 @@ namespace Nct.Browser.Rendering;
 /// for — by rasterizing it with the inline-SVG painter. A fetched
 /// SVG is parsed as a standalone document (the HTML parser's
 /// foreign-content rules build the same subtree inline SVG uses)
-/// and painted by SvgPainter with no page styles, so presentation
-/// attributes carry the appearance, as they do for an image
-/// document in a browser. The document's own &lt;style&gt; rules do
-/// not apply (no cascade runs for it) — the same boundary the
-/// painter already has. External references are never fetched:
-/// SVG-as-image is self-contained by specification, and the
-/// painter resolves use only within the document.</summary>
+/// and painted by SvgPainter with the image document's OWN
+/// styles: an SVG image document is a document of its own, so it
+/// gets its own cascade -- the UA sheet, its &lt;style&gt; elements
+/// and its elements' style attributes, resolved by the engine
+/// cascade with the raster size as the media viewport -- never
+/// the loading page's styles. Presentation attributes still
+/// carry whatever the cascade leaves unset (the painter's
+/// fallback). External references are never fetched: SVG-as-image
+/// is self-contained by specification (an @import in an image
+/// document's sheet is recorded unresolved, like any parse
+/// without a resolver), and the painter resolves use only within
+/// the document.</summary>
 internal static class ImageDecoding
 {
     public static SKImage? Decode(FetchedPage fetched)
@@ -57,11 +62,48 @@ internal static class SvgImageRasterizer
                 using var surface = SKSurface.Create(new SKImageInfo(width, height));
                 if (surface is null) return null;
                 surface.Canvas.Clear(SKColors.Transparent);
-                SvgPainter.Paint(surface.Canvas, svg, document, EmptyStyles, new SKRect(0, 0, width, height));
+                SvgPainter.Paint(surface.Canvas, svg, document, ImageStyles(document, fetched, width, height), new SKRect(0, 0, width, height));
                 return surface.Snapshot();
             }
             catch { return null; }
         }
+    }
+
+    /// <summary>The image document's own computed styles: the UA
+    /// sheet plus the document's &lt;style&gt; elements (in document
+    /// order, parsed against the image's URL), cascaded over the
+    /// parsed document with the raster size as the media viewport
+    /// -- the same treatment a child frame's document gets. An
+    /// image whose paint lives in style attributes or style
+    /// elements (the Inkscape export shape) depends on this: with
+    /// no computed styles the painter sees only presentation
+    /// attributes, and an element styled purely by attributes of
+    /// the other kind falls back to the SVG initial values (fill
+    /// black). Any failure here falls back to the empty map --
+    /// presentation attributes still paint -- rather than losing
+    /// the image.</summary>
+    private static IReadOnlyDictionary<string, ComputedStyle> ImageStyles(BrowserDocument document, FetchedPage fetched, int width, int height)
+    {
+        try
+        {
+            var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
+            foreach (var node in document.Descendants(document.DocumentNode))
+            {
+                if (node.Kind != BrowserNodeKind.Element) continue;
+                if (string.Equals(node.Name, "style", StringComparison.OrdinalIgnoreCase))
+                    sheets.Add(CssStylesheetParser.Parse(TextOf(node), fetched.FinalUri));
+            }
+            return Cascade.Compute(document, sheets, new CssMediaContext(width, height));
+        }
+        catch { return EmptyStyles; }
+    }
+
+    private static string TextOf(BrowserDocument.Node element)
+    {
+        var builder = new System.Text.StringBuilder();
+        foreach (var child in element.Children)
+            if (child.Kind == BrowserNodeKind.Text) builder.Append(child.Text);
+        return builder.ToString();
     }
 
     private static bool LooksLikeSvg(FetchedPage fetched)

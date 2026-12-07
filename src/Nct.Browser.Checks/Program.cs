@@ -14810,6 +14810,59 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("import expansion checks passed");
 }
 else Console.WriteLine("191: skipped (no Lexbor/JSC)");
+// ---- 192. SVG-as-image carries its own cascade (simple-first
+// geometry stage, step 2, cluster K6: sqlite.org's header logo,
+// an Inkscape-exported banner whose paint lives entirely in
+// style attributes, painted solid black under a correct box).
+// Section 65's rasterizer handed SvgPainter an empty style map,
+// so an SVG image document got no cascade at all: style
+// attributes and <style> elements were dropped and every shape
+// fell back to the SVG initial values (fill black, stroke
+// none). The rasterizer now cascades the image document itself
+// -- UA sheet, its <style> elements, its elements' style
+// attributes -- with the raster size as the media viewport, the
+// treatment a child frame's document gets; presentation
+// attributes still carry whatever the cascade leaves unset.
+// Expectations measured against Chrome 158 on these shapes
+// through the controlled instrument (pixel samples).
+if (LexborHtmlParser.IsAvailable)
+{
+    var svgStyleFetch = new SvgStyleImgFetcher();
+    using var svgStyleView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), svgStyleFetch), svgStyleFetch, networkGrant);
+    await svgStyleView.NavigateAsync(new Uri("https://svgstyle.test/"));
+    for (int i = 0; i < 200 && svgStyleView.ImageCount < 6; i++) await Task.Delay(50);
+    Check(svgStyleView.ImageCount == 6, $"192: all six SVG images land (count {svgStyleView.ImageCount})");
+    svgStyleView.Relayout(800, 600);
+    var svgStyleBoxes = new Dictionary<string, Nct.Layout.Rect>();
+    foreach (var img in svgStyleView.Document!.Descendants(svgStyleView.Document.DocumentNode).Where(n => n.Name == "img"))
+        svgStyleBoxes[img.GetAttribute("src")!] = svgStyleView.Layout!.Fragments.First(f => f.SourceNodeId == img.Id && f.Text is null).BorderBox;
+    Check(Math.Abs(svgStyleBoxes["styled.svg"].Width - 100) < 0.6 && Math.Abs(svgStyleBoxes["styled.svg"].Height - 60) < 0.6,
+        $"192: the styled SVG's box is its attribute size (box {svgStyleBoxes["styled.svg"].Width}x{svgStyleBoxes["styled.svg"].Height})");
+    using var svgStyleSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    svgStyleView.Paint(svgStyleSurface.Canvas, 800);
+    svgStyleSurface.Canvas.Flush();
+    using var svgStyleSnapshot = svgStyleSurface.Snapshot();
+    using var svgStyleBitmap = SkiaSharp.SKBitmap.FromImage(svgStyleSnapshot);
+    SkiaSharp.SKColor Px192(string src, double dx, double dy) => svgStyleBitmap.GetPixel((int)(svgStyleBoxes[src].X + dx), (int)(svgStyleBoxes[src].Y + dy));
+    var attrPx192 = Px192("attr.svg", 50, 30);
+    Check(attrPx192.Red > 200 && attrPx192.Green < 60 && attrPx192.Blue < 60, $"192: a presentation-attribute fill still paints (pixel {attrPx192})");
+    var styledPx192 = Px192("styled.svg", 50, 30);
+    Check(styledPx192.Green > 200 && styledPx192.Red < 60 && styledPx192.Blue < 60, $"192: a style-attribute fill paints, not the black initial value (pixel {styledPx192})");
+    var sheetPx192 = Px192("sheet.svg", 50, 30);
+    Check(sheetPx192.Blue > 200 && sheetPx192.Red < 60 && sheetPx192.Green < 60, $"192: a <style> element rule in the image document paints (pixel {sheetPx192})");
+    var inheritPx192 = Px192("inherit.svg", 50, 30);
+    Check(inheritPx192.Red > 200 && inheritPx192.Blue > 200 && inheritPx192.Green < 60, $"192: a style-attribute fill on a <g> reaches its children (pixel {inheritPx192})");
+    var orderPx192 = Px192("order.svg", 50, 30);
+    Check(orderPx192.Green > 200 && orderPx192.Blue > 200 && orderPx192.Red < 60, $"192: the style attribute beats the presentation attribute (pixel {orderPx192})");
+    var strokeEdgePx192 = Px192("stroke.svg", 5, 30);
+    Check(strokeEdgePx192.Red > 200 && strokeEdgePx192.Green < 60 && strokeEdgePx192.Blue < 60, $"192: a style-attribute stroke paints (pixel {strokeEdgePx192})");
+    var strokeInPx192 = Px192("stroke.svg", 50, 30);
+    Check(strokeInPx192.Red > 240 && strokeInPx192.Green > 240 && strokeInPx192.Blue > 240, $"192: fill:none in a style attribute leaves the interior unpainted (pixel {strokeInPx192})");
+    Console.WriteLine("Browser SVG-image style checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - SVG-image style checks not run");
+
+
 
 
 
@@ -16655,6 +16708,50 @@ sealed class SvgImgFetcher : PageFetcher
 
 /// <summary>A fetcher whose responses are scripted per URL. Gated URLs
 /// signal their arrival, then wait for Release (or cancellation).</summary>
+
+/// <summary>Section 192's fetcher: a page of six SVG-file images
+/// whose paint is carried by each of the SVG styling sources --
+/// a presentation attribute, a style attribute, a &lt;style&gt;
+/// element, a style attribute on a &lt;g&gt;, a style attribute
+/// competing with a presentation attribute, and a style-carried
+/// stroke with fill:none.</summary>
+sealed class SvgStyleImgFetcher : PageFetcher
+{
+    private const string Html = "<html><body>"
+        + "<img src=\"attr.svg\">"
+        + "<img src=\"styled.svg\">"
+        + "<img src=\"sheet.svg\">"
+        + "<img src=\"inherit.svg\">"
+        + "<img src=\"order.svg\">"
+        + "<img src=\"stroke.svg\">"
+        + "</body></html>";
+    private const string Head = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"60\">";
+    private const string AttrSvg = Head + "<rect width=\"100\" height=\"60\" fill=\"#ff0000\"/></svg>";
+    private const string StyledSvg = Head + "<rect width=\"100\" height=\"60\" style=\"fill:#00ff00\"/></svg>";
+    private const string SheetSvg = Head + "<style>.c{fill:#0000ff}</style><rect class=\"c\" width=\"100\" height=\"60\"/></svg>";
+    private const string InheritSvg = Head + "<g style=\"fill:#ff00ff\"><rect width=\"100\" height=\"60\"/></g></svg>";
+    private const string OrderSvg = Head + "<rect width=\"100\" height=\"60\" fill=\"#0000ff\" style=\"fill:#00ffff\"/></svg>";
+    private const string StrokeSvg = Head + "<rect x=\"5\" y=\"5\" width=\"90\" height=\"50\" style=\"fill:none;stroke:#ff0000;stroke-width:10\"/></svg>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/attr.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(AttrSvg)),
+            "/styled.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(StyledSvg)),
+            "/sheet.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SheetSvg)),
+            "/inherit.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(InheritSvg)),
+            "/order.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(OrderSvg)),
+            "/stroke.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(StrokeSvg)),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+    }
+}
+
 sealed class ManualClock : TimeProvider
 {
     private long ticks;
