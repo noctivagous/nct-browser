@@ -16636,6 +16636,63 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("221: skipped (no Lexbor) - gradient image checks not run");
 
+// ---------------------------------------------------------------------
+// 222: the border-box padding floor (simple-first geometry stage,
+// step 9 follow-up A9-1 -- the archives.gov logo). Under
+// border-box sizing the specified size names the border box, but
+// the content box floors at zero: when padding and border alone
+// exceed the specified size, the border box grows to hold them.
+// NCT took the specified size as the final border-box size, so
+// the logo anchor (display:block; height:0; padding-top:13.1124%
+// -- the aspect-ratio image-replacement shape) collapsed to zero
+// height and generated no box at all: #logo stood 50 tall against
+// Chrome's 112 and the header's dy cascade followed. The floor
+// now applies in the specified width and height selections of
+// LayoutBoxCore, and the min/max-height clamp re-derives the
+// border height from the floored content height, so clamping
+// cannot pull the box below the padding sum either. Fixture-
+// pinned against Chrome 158 through the controlled instrument:
+// the logo replica (a 640 wrapper, #logo at padding
+// 25px 20% 25px 15px, the anchor at width:100% of the 473
+// content width with padding-top 13.1124% of it = 62.02), the
+// px and percentage variants on both axes, the border-sum case,
+// the min/max cases, and the content-box / auto-height controls.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var floor222Fetcher = new Floor222Fetcher();
+    using var floor222View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), floor222Fetcher), floor222Fetcher, networkGrant);
+    await floor222View.NavigateAsync(new Uri("http://floor222.test/"));
+    floor222View.Relayout(1280, 800);
+    double W222(string id) => double.Parse((string)floor222View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H222(string id) => double.Parse((string)floor222View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W222("a1") - 473) < 0.6 && Math.Abs(H222("a1") - 62.02) < 0.6,
+        $"222: page: the logo anchor stands at its padding-top height (a1 {W222("a1")}x{H222("a1")}, want 473x62.02)");
+    Check(Math.Abs(H222("logo") - 112.02) < 0.6,
+        $"222: page: the logo block wraps the anchor plus its own padding (logo h {H222("logo")}, want 112.02)");
+    Check(Math.Abs(H222("a2") - 100) < 0.6,
+        $"222: page: a percentage padding-top floors a zero height (a2 h {H222("a2")}, want 100)");
+    Check(Math.Abs(H222("a3") - 100) < 0.6,
+        $"222: page: the content-box control is unchanged (a3 h {H222("a3")}, want 100)");
+    Check(Math.Abs(H222("a4") - 118) < 0.6,
+        $"222: page: an auto height keeps its padding and its line (a4 h {H222("a4")}, want 118)");
+    Check(Math.Abs(H222("a5") - 50) < 0.6,
+        $"222: page: a px padding-top floors a zero height (a5 h {H222("a5")}, want 50)");
+    Check(Math.Abs(W222("w1") - 60) < 0.6,
+        $"222: page: the floor applies to width too (w1 w {W222("w1")}, want 60)");
+    Check(Math.Abs(W222("w2") - 80) < 0.6,
+        $"222: page: a specified width under its padding grows to the padding (w2 w {W222("w2")}, want 80)");
+    Check(Math.Abs(H222("h1") - 70) < 0.6,
+        $"222: page: border joins padding in the floor sum (h1 h {H222("h1")}, want 70)");
+    Check(Math.Abs(H222("h2") - 40) < 0.6,
+        $"222: page: a height above zero but under its padding stands at the padding (h2 h {H222("h2")}, want 40)");
+    Check(Math.Abs(H222("h3") - 40) < 0.6,
+        $"222: page: a min-height under the padding sum does not shrink the floored box (h3 h {H222("h3")}, want 40)");
+    Check(Math.Abs(H222("h4") - 40) < 0.6,
+        $"222: page: a max-height under the padding sum does not shrink the floored box (h4 h {H222("h4")}, want 40)");
+}
+else Console.WriteLine("222: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21470,6 +21527,60 @@ sealed class Ratio218Fetcher : PageFetcher
         "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         "/vb.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgViewBoxOnly)),
         "/one.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(SvgOneDimension)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+/// <summary>Serves the section 222 page: the archives.gov logo
+/// replica (a border-box block at height:0 whose height is a
+/// percentage padding-top), the px/percentage variants on both
+/// axes, the border-sum and min/max cases, and the content-box /
+/// auto-height controls.</summary>
+sealed class Floor222Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "* { box-sizing: border-box; } body { margin: 0; font-family: Arial; font-size: 16px; }"
+        + "#logo-wrapper { width: 640px; padding: 0 15px; }"
+        + "#logo { padding: 25px 20% 25px 15px; }"
+        + "#logo a { display: block; width: 100%; height: 0; padding-top: 13.1124%; text-indent: -9000px; }"
+        + "#b { width: 400px; } #b a { display: block; width: 200px; height: 0; padding-top: 25%; }"
+        + "#c { width: 400px; } #c a { display: block; box-sizing: content-box; width: 200px; height: 0; padding-top: 25%; }"
+        + "#d { width: 400px; } #d a { display: block; width: 200px; padding-top: 25%; }"
+        + "#e { width: 400px; } #e a { display: block; width: 200px; height: 0; padding-top: 50px; }"
+        + "#w1 { width: 0; padding: 0 30px; height: 10px; }"
+        + "#w2 { width: 50px; padding-left: 80px; height: 10px; }"
+        + "#h1 { height: 0; border-top: 30px solid #000; padding-top: 40px; width: 100px; }"
+        + "#h2 { height: 20px; padding-top: 40px; width: 100px; }"
+        + "#h3 { height: 0; padding-top: 40px; min-height: 10px; width: 100px; }"
+        + "#h4 { height: 0; padding-top: 40px; max-height: 30px; width: 100px; }"
+        + "</style></head><body>"
+        + "<div id=\"logo-wrapper\"><div id=\"logo\"><a id=\"a1\" href=\"/\">The U.S. National Archives Home</a></div></div>"
+        + "<div id=\"b\"><a id=\"a2\" href=\"/\">x</a></div>"
+        + "<div id=\"c\"><a id=\"a3\" href=\"/\">x</a></div>"
+        + "<div id=\"d\"><a id=\"a4\" href=\"/\">x</a></div>"
+        + "<div id=\"e\"><a id=\"a5\" href=\"/\">x</a></div>"
+        + "<div id=\"w1\"></div><div id=\"w2\"></div>"
+        + "<div id=\"h1\"></div><div id=\"h2\"></div><div id=\"h3\"></div><div id=\"h4\"></div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
         _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
     };
 
