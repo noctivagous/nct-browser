@@ -9,6 +9,14 @@ Usage:
 Reads sites.json, launches headless Chrome with remote debugging, visits
 each site, and writes shot-<slug>.webp plus results.json (incrementally,
 so interrupted runs resume). Results + tiers.json feed index.html.
+
+Each site is loaded three times: the first load is the full capture
+(screenshot + stats); loads two and three are timing-only. The load
+metric is navigation start -> the page's load event, read from the
+page's own PerformanceNavigationTiming entry. The three attempt values
+land in the entry as loadMsAttempts (null for a failed attempt) and
+loadMsMedian (the median of the attempts; present only when at least
+two attempts succeeded).
 """
 import argparse
 import base64
@@ -116,8 +124,93 @@ class CDP:
             pass
 
 
+def read_load_event_ms(cdp):
+    """Navigation start -> load event in ms, from the page's own
+    PerformanceNavigationTiming entry (its loadEventEnd is already
+    relative to the navigation time origin). Falls back to the
+    legacy performance.timing pair, which carries the same values.
+    Returns None when neither is readable or the load event has
+    not completed -- a timing attempt counts only with a real
+    navigation-timing value, never a wall-clock substitute."""
+    try:
+        val = cdp.call('Runtime.evaluate', {
+            'expression': ('(function(){var es=performance.'
+                           'getEntriesByType("navigation");'
+                           'if(es&&es.length&&es[0].loadEventEnd>0)'
+                           'return es[0].loadEventEnd;'
+                           'var t=performance.timing;'
+                           'return (t&&t.loadEventEnd&&t.navigationStart)'
+                           '?(t.loadEventEnd-t.navigationStart):0;})()'),
+            'returnByValue': True})['result']['value']
+    except Exception:
+        return None
+    if not val:
+        return None
+    return int(round(val))
+
+
+def median_ms(values):
+    """Median of the successful (non-None) attempt values; None
+    when fewer than two attempts succeeded."""
+    vals = sorted(v for v in values if v is not None)
+    if len(vals) < 2:
+        return None
+    n = len(vals)
+    mid = n // 2
+    if n % 2:
+        return vals[mid]
+    return (vals[mid - 1] + vals[mid]) / 2
+
+
+def timing_one(cdp_port, site, timeout, width, height):
+    """Timing-only load: navigate a fresh target, wait for the load
+    event, read the navigation timing, close the target. No
+    screenshot, no drain. Returns int ms, or None for a failed
+    attempt (transport error, or the load event did not fire within
+    the timeout)."""
+    target = http_json(
+        f'http://127.0.0.1:{cdp_port}/json/new?about:blank',
+        method='PUT')['webSocketDebuggerUrl']
+    cdp = CDP(target)
+    cdp.failed = []
+    try:
+        cdp.call('Page.enable')
+        cdp.call('Network.enable')
+        cdp.call('Runtime.enable')
+        cdp.call('Emulation.setDeviceMetricsOverride',
+                 {'width': width, 'height': height,
+                  'deviceScaleFactor': 1, 'mobile': False})
+        cdp.call('Network.clearBrowserCache')
+        cdp.call('Page.navigate', {'url': site['url']})
+        try:
+            cdp.wait_event('Page.loadEventFired', timeout=timeout)
+        except TimeoutError:
+            return None
+        # loadEventEnd is stamped as the load event completes; poll
+        # briefly in case the timing entry lags the CDP event.
+        deadline = time.time() + 5
+        while True:
+            val = read_load_event_ms(cdp)
+            if val is not None or time.time() >= deadline:
+                return val
+            time.sleep(0.25)
+    except Exception:
+        return None
+    finally:
+        cdp.close()
+        try:
+            http_json(
+                f'http://127.0.0.1:{cdp_port}/json/close/{target.split("/")[-1]}',
+                method='PUT')
+        except Exception:
+            pass
+
+
 def capture_one(cdp_port, site, timeout, width, height, screenshot_mode):
-    """Returns (entry_dict, png_bytes_or_None)."""
+    """Returns (entry_dict, png_bytes_or_None, attempt_ms_or_None).
+    The attempt value is the full capture's own load metric
+    (PerformanceNavigationTiming), or None when the load event did
+    not fire within the timeout or no timing value was readable."""
     from urllib.parse import urlparse
     entry = {'name': site['name'], 'url': site['url'],
              'slug': slug_for(site['url']),
@@ -158,6 +251,13 @@ def capture_one(cdp_port, site, timeout, width, height, screenshot_mode):
             if k == 'load' and val is None:
                 val = wall_ms
             entry[k + 'TimeMs'] = val
+        # The metric attempt for this load: the navigation-timing
+        # value only. When the load event timed out above, the
+        # attempt failed -- the wall-clock fallback recorded in
+        # loadTimeMs is a capture statistic, not the metric.
+        attempt = None
+        if not entry.get('load_timeout'):
+            attempt = read_load_event_ms(cdp)
         # captureBeyondViewport stays False in viewport mode: the
         # shot is the 1280x800 device-metrics viewport exactly.
         shot = cdp.call('Page.captureScreenshot',
@@ -168,11 +268,11 @@ def capture_one(cdp_port, site, timeout, width, height, screenshot_mode):
         entry['httpStatus'] = 200
         entry['failedRequests'] = failed
         entry['ok'] = True
-        return entry, png
+        return entry, png, attempt
     except Exception as e:  # noqa - per-site errors must not stop the run
         entry['ok'] = False
         entry['error'] = f'{type(e).__name__}: {e}'[:300]
-        return entry, None
+        return entry, None, None
     finally:
         cdp.close()
         try:
@@ -269,10 +369,20 @@ def main(argv=None):
                 results.append(prev[slug])
                 continue
             print(f'capture {slug} {site["url"]} ...', flush=True)
-            entry, png = capture_one(
+            entry, png, attempt = capture_one(
                 args.port, site, args.timeout,
                 capture_config.CAPTURE_WIDTH,
                 capture_config.CAPTURE_HEIGHT, args.screenshot_mode)
+            # Loads two and three are timing-only: the metric is
+            # the median of the three attempts (see module docstring).
+            attempts = [attempt]
+            for _ in range(2):
+                attempts.append(timing_one(
+                    args.port, site, args.timeout,
+                    capture_config.CAPTURE_WIDTH,
+                    capture_config.CAPTURE_HEIGHT))
+            entry['loadMsAttempts'] = attempts
+            entry['loadMsMedian'] = median_ms(attempts)
             entry['capturedAt'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
             if png:
                 shot_path = os.path.join(HERE, f'shot-{slug}.webp')
@@ -289,6 +399,8 @@ def main(argv=None):
                 json.dump(results, f, indent=1)
             print(f'  ok={entry["ok"]} '
                   f'load={entry.get("loadTimeMs")}ms '
+                  f'median={entry.get("loadMsMedian")}ms '
+                  f'attempts={entry.get("loadMsAttempts")} '
                   f'failed={len(entry.get("failedRequests", []))}')
         for s in all_sites:
             if slug_for(s['url']) not in run_slugs and slug_for(

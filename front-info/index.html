@@ -304,6 +304,20 @@
         max-width: 30ch;
       }
 
+      /* ---------- Load line ----------
+         Emitted by the assembler into each entry, under the
+         screenshot pair: the run's median load times (see README).
+         A quiet data line on the entry grid's full measure. */
+      .load-line {
+        grid-column: 1 / -1;
+        margin: 16px 0 0;
+        font-size: 14px;
+        font-weight: 500;
+        letter-spacing: 0.02em;
+        font-variant-numeric: tabular-nums;
+        color: var(--ink-soft);
+      }
+
       /* ---------- Group headings ----------
          Emitted by the assembler into the entry stream, one before
          the first entry of each corpus group (see README). A quiet
@@ -509,7 +523,7 @@
 
     <section class="grid about" aria-label="About these comparisons">
       <div class="about-head"><h2>About these comparisons</h2></div>
-      <p class="about-body">Each screenshot shows the visible area of a website in a browser window measuring 1280 x 800 pixels, before scrolling down the page. The websites are loaded independently, so their content may differ between visits. These images show visual output and do not establish whether every website feature works.</p>
+      <p class="about-body">Each screenshot shows the visible area of a website in a browser window measuring 1280 x 800 pixels, before scrolling down the page. The websites are loaded independently, so their content may differ between visits. These images show visual output and do not establish whether every website feature works. Load times are measured from navigation start to the load event, as the median of three loads, on the capture machine and network at that run; each browser's figure comes from that browser's own instrumentation of the same event.</p>
     </section>
 
     <footer>

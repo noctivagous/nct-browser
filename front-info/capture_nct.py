@@ -7,12 +7,27 @@ For each site in sites.json runs:
 and records wall-clock time, exit code and diagnostics into
 results-nct.json (same shape as results.json).
 
+Each site is loaded three times: the first load is the full capture;
+loads two and three are timing-only runs (navigation + the run's
+--log output, no screenshot, no report). The load metric is
+navigation start -> the page's load event on the engine's own
+navigation clock: the engine stamps its PerformanceTiming
+loadEventEnd at the end of the navigation pipeline, and the [nav]
+stage record in the --log output carries that stamp's offset from
+navigation start for the main context (see parse_load_event_ms).
+The three attempt values land in the entry as loadMsAttempts (null
+for a failed attempt) and loadMsMedian (the median of the attempts;
+present only when at least two attempts succeeded). The entry's
+loadTimeMs stays what it always was -- the wall-clock of the whole
+capture subprocess -- and is NOT the metric.
+
 Usage: python capture_nct.py [--exe PATH] [--timeout SEC] [--redo] [--only SLUG|--limit N]
     [--screenshot-mode viewport|full-document]
 """
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -25,10 +40,32 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # scripts are copied to (publish.ps1 run dirs included).
 sys.path.insert(0, HERE)
 import capture_config
-DEFAULT_EXE = (r'C:\Users\jprat\Documents\GitHub'
-               r'\nct-browser-slice-control-metrics\src\Nct.Browser.App'
-               r'\bin\Debug\net10.0-windows10.0.19041.0\win-x64'
-               r'\Nct.Browser.App.exe')
+
+
+def _snapshot_exe():
+    """The current published snapshot's exe: line 1 of the snapshot
+    pointer file the publish pipeline itself resolves (publish.ps1
+    $Config SnapshotPointer). Returns None when unreadable."""
+    pointer = r'C:\dev\nct-browser-snapshots\current-debug.txt'
+    try:
+        with open(pointer, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    return line
+    except OSError:
+        pass
+    return None
+
+
+# Default exe: the published snapshot the pipeline uses. (The old
+# default pointed at a retired slice checkout whose build predates
+# --screenshot-mode, so a bare manual run failed; the pipeline was
+# unaffected because it always passes --exe explicitly.)
+DEFAULT_EXE = _snapshot_exe() or (
+    r'C:\Users\jprat\Documents\GitHub\nct-browser\src\Nct.Browser.App'
+    r'\bin\Debug\net10.0-windows10.0.19041.0\win-x64'
+    r'\Nct.Browser.App.exe')
 
 
 def slug_for(url):
@@ -61,6 +98,84 @@ def load_json(path, default):
             return json.load(f)
     except (OSError, ValueError):
         return default
+
+
+NAV_PUBLISHED = re.compile(r'published page context gen=(\d+) uri=(\S*)')
+NAV_STAGE = re.compile(r'stage (\S+) gen=(\d+) elapsed=(\d+)ms')
+
+
+def parse_load_event_ms(log_path, final_url):
+    """The engine's load-event time for the top-level navigation,
+    read from a headless run's --log output. The engine stamps
+    PerformanceTiming loadEventEnd immediately after the navigation
+    pipeline's final ('scripts') stage, on the context clock that
+    starts at navigation start, so the main context's 'scripts'
+    stage elapsed IS the load-event offset (the same value the
+    page's performance.timing reports, minus navigationStart). The
+    main context is the generation whose published URI matches the
+    navigation's final URL; failing that, the lowest generation
+    with a completed pipeline. Returns None when no completed
+    pipeline is recorded (a failed navigation stamps nothing)."""
+    try:
+        with open(log_path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return None
+    published = {}
+    stages = {}
+    for line in text.splitlines():
+        m = NAV_PUBLISHED.search(line)
+        if m:
+            published[int(m.group(1))] = m.group(2)
+        m = NAV_STAGE.search(line)
+        if m:
+            stages.setdefault(int(m.group(2)), {})[m.group(1)] = \
+                int(m.group(3))
+    candidates = [g for g, st in stages.items() if 'scripts' in st]
+    if not candidates:
+        return None
+    gen = None
+    for g in candidates:
+        if final_url and published.get(g) == final_url:
+            gen = g
+            break
+    if gen is None:
+        gen = min(candidates)
+    return stages[gen]['scripts']
+
+
+def median_ms(values):
+    """Median of the successful (non-None) attempt values; None
+    when fewer than two attempts succeeded."""
+    vals = sorted(v for v in values if v is not None)
+    if len(vals) < 2:
+        return None
+    n = len(vals)
+    mid = n // 2
+    if n % 2:
+        return vals[mid]
+    return (vals[mid - 1] + vals[mid]) / 2
+
+
+def timing_attempt(exe, url, timeout, log_path, final_url):
+    """Timing-only load: a fresh headless process navigates and
+    writes its --log output; the load metric is parsed from the
+    log. No screenshot, no report, no layout outputs. Returns int
+    ms, or None for a failed attempt (timeout, nonzero exit, or no
+    completed navigation pipeline in the log)."""
+    cmd = [exe, '--headless', '--url', url,
+           '--width', str(capture_config.CAPTURE_WIDTH),
+           '--height', str(capture_config.CAPTURE_HEIGHT),
+           '--screenshot-mode', capture_config.SCREENSHOT_MODE,
+           '--log', log_path]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    if p.returncode != 0:
+        return None
+    return parse_load_event_ms(log_path, final_url)
 
 
 def main(argv=None):
@@ -129,10 +244,13 @@ def main(argv=None):
         layout = os.path.join(HERE, f'nct-layout-{slug}.json')
         chrome_layout = os.path.join(HERE, f'chrome-layout-{slug}.json')
         compare = os.path.join(HERE, f'layout-compare-{slug}.json')
+        log1 = os.path.join(HERE, f'nct-log-{slug}.txt')
+        attempt1 = None
         t0 = time.time()
         try:
             cmd = [args.exe, '--headless', '--url', site['url'],
                    '--screenshot', shot, '--report', report,
+                   '--log', log1,
                    '--width', str(capture_config.CAPTURE_WIDTH),
                    '--height', str(capture_config.CAPTURE_HEIGHT),
                    '--screenshot-mode', args.screenshot_mode]
@@ -187,11 +305,27 @@ def main(argv=None):
                             entry['layoutCompare'][k] = by_lower[k]
             except Exception as e:  # noqa - keep going
                 entry['failedRequests'] = [f'report unreadable: {e}']
+            # The full capture's own metric attempt comes from the
+            # same instrument as the timing-only runs: the --log
+            # stage record. A capture that did not complete its
+            # navigation records no stamp, so the attempt fails.
+            if entry['ok']:
+                attempt1 = parse_load_event_ms(
+                    log1, entry.get('finalUrl'))
         except subprocess.TimeoutExpired:
             entry['ok'] = False
             entry['loadTimeMs'] = int((time.time() - t0) * 1000)
             entry['error'] = f'timeout after {args.timeout}s (killed)'
             entry['failedRequests'] = []
+        # Loads two and three are timing-only (see module docstring).
+        attempts = [attempt1]
+        for n in (2, 3):
+            attempts.append(timing_attempt(
+                args.exe, site['url'], args.timeout,
+                os.path.join(HERE, f'nct-log-{slug}-a{n}.txt'),
+                entry.get('finalUrl')))
+        entry['loadMsAttempts'] = attempts
+        entry['loadMsMedian'] = median_ms(attempts)
         entry['shot'] = f'nct-shot-{slug}.webp' if os.path.exists(shot) else None
         if entry['shot'] and args.screenshot_mode == 'viewport':
             assert_shot_size(shot, (capture_config.CAPTURE_WIDTH,
@@ -201,6 +335,8 @@ def main(argv=None):
         with open(out_path, 'w', encoding='utf-8') as f:
             json.dump(results, f, indent=1)
         print(f'  ok={entry["ok"]} load={entry.get("loadTimeMs")}ms '
+              f'median={entry.get("loadMsMedian")}ms '
+              f'attempts={entry.get("loadMsAttempts")} '
               f'exit={entry.get("exitCode")}')
     for s in all_sites:
         sl = slug_for(s['url'])
