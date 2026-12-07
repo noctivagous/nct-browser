@@ -928,6 +928,104 @@ Evidence reference.
     (8, 8, 1264 wide) vs Chrome (0, 0, 1280)), the banner is
     33 px taller (h1 metrics from the missing sheet), and all
     265 paired boxes are beyond tolerance. PROVEN.
+    Step 2 (2026-12-07): the cluster is worked. TODAY'S
+    HANDLING, AS FOUND (code-level): the engine parser is
+    synchronous and pure (text -> sheet) and cannot fetch;
+    an @import is a `;`-terminated at-rule, so it fell into
+    the generic "at-rule without a block skipped" diagnostic
+    and was dropped whatever its position; nothing anywhere
+    resolved one. The cascade's source order is a rule's
+    flattened position across the sheet list, then position
+    within the sheet's rule list (BrowserSelector.Order is
+    stamped at parse but never consumed for ordering), so
+    splicing an imported sheet's rules into the importing
+    sheet at the import point is order-exact; the only
+    consumer of a sheet's BaseUri was font-face collection.
+    FIXTURES (twelve local pages, C:\dev\k5-fix on the rig,
+    served over loopback HTTP through the same instrument;
+    Chrome 158 reference values): the kernel signature
+    (imported body margin: Chrome's first box at (0,0) vs
+    NCT's (8,8)); ordering (imported rules lose ties to the
+    importing sheet's later rules and to later document
+    sheets, and stand otherwise); media-qualified imports
+    (the max-width import applies at 1280, the min-width
+    one does not); nesting; a cycle (both sheets' own rules
+    apply, the chain cut); a late import (ignored); an
+    @layer statement before an import (valid, applies); an
+    @layer BLOCK before an import (the import is dropped --
+    only statements may precede, Chrome-confirmed); a
+    supports-qualified pair (bare-declaration form:
+    supports(display: block) applies in Chrome, an unknown
+    value's does not); a layered import (loses to the
+    importing sheet's unlayered rule, keeps its other
+    property); an inline <style> import; and an imported
+    sheet's @font-face with a stylesheet-relative src (the
+    section-173 interaction: Chrome measures the face's own
+    metric, NCT the fallback's). Pre-fix NCT failed every
+    case but the two ignore-cases it matched by dropping
+    everything; post-fix all twelve fixtures exit 0 with
+    NCT's boxes identical to Chrome's on every measured
+    box. FIXED, section 191 (engine 4cb78d6, browser
+    8ea8b6b): the parser records @import rules in their
+    valid position (the window: only @charset rules,
+    @layer statements and other imports may precede; the
+    first style rule, block at-rule or other statement
+    closes it; inside a block an import is never valid)
+    and, given an import resolver, splices the imported
+    sheet in at the import point (layer order registered,
+    font faces and rules appended in order, diagnostics
+    carried over). ParseImported parses the imported text
+    under the import's layer / supports / media conditions
+    as its initial context. The supports() argument admits
+    the bare-declaration form Chrome accepts, wrapped for
+    the shared evaluator (the first Checks attempt failed
+    exactly here: CssSupports wants the parenthesised
+    term). @font-face rules carry their declaring sheet's
+    base URI (stamped at parse), and font collection
+    prefers it, so an imported sheet's faces resolve
+    against the imported sheet. In the browser, collection
+    (linked, inline <style>, iframe child) and the dynamic
+    link path expand imports through a probe parse plus an
+    expansion pass: each import is fetched through the
+    checked transport against the importing sheet's URL
+    (the document's for inline styles), cycles cut by the
+    chain of sheets being expanded, a failed or non-2xx
+    import splicing nothing; the imported texts join the
+    sheet's stored text so imported @keyframes survive.
+    Gates: Checks 2840 -> 2865 ok / 0 failed (third
+    attempt: attempt 1 the supports form above, attempt 2
+    the section-115 picker-intent flake that attempts 1
+    and 3 pass); ParityChecks exit 0. Kevlar anchor at the
+    boundary: bb-replay pass done, 0 diagnostics, settled
+    at 1315 elements -- the recorded state, unchanged.
+    Re-measurement (snapshot 20261207-083201-b46d0f65,
+    browser 8ea8b6b / engine 4cb78d6, dirty=false; raw
+    outputs in C:\dev\sf-census-k5): kernel.org, census ->
+    post-K2 -> K5: 265/0/56/11 -> 265/0/117/116 ->
+    265/35/7.76/116 (paired / within / median edge /
+    height-exact; the median is the max of the four edge
+    deltas). The stderr no longer carries the @import
+    diagnostic; the root box sits at dx 0 / dy 0, and 247
+    of 265 boxes intersect their Chrome pairs (19 at
+    census). The control, arXiv, is unmoved (351/271/
+    0.43/320 post-K3 -> 351/270/0.43/319; page-rotation
+    noise). K5 REMAINDER (named): (i) kernel's residual is
+    not import-shaped: body dh +52 of content-height
+    accumulation (the K2 residue / font-metric class), and
+    one table cluster -- the #latest table and its button
+    sit ~103 px left of Chrome's with dy ~0 -- a placement
+    question for the generalisation gate to cluster.
+    (ii) A dynamic <style> element's imports are not
+    expanded (its sheet applies synchronously; the parser
+    records and diagnoses them); shadow-tree sheets are
+    likewise unexpanded (no fetch context). (iii)
+    Anonymous-layer names are minted per sheet, so an
+    anonymous layer in an imported sheet can share a name
+    with one in the importing sheet -- the standing
+    multi-sheet approximation, unchanged. (iv) An import
+    fetch is a checked fetch like any other: a page
+    without the network capability fails its imports
+    closed, with the parser's not-loaded diagnostic.
   - K6 SVG image paint: sqlite logo (lead 3). Correct box,
     black paint. Paint-side, recorded for the generalisation
     gate; separable from K1's sizing signatures (same
