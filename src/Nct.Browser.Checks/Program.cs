@@ -15369,6 +15369,60 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("nested import page checks passed");
 }
 else Console.WriteLine("197: skipped (no Lexbor/JSC)");
+// ---------------------------------------------------------------------
+// 198: Anonymous-layer identity (simple-first geometry stage,
+// bounded correctness block item 4; the generalisation gate's
+// Q3). Anonymous-layer names are minted per sheet, from a
+// per-sheet counter -- so two sheets in one cascade used to
+// mint the SAME name for DIFFERENT layers, and their rules
+// merged into one layer (the gate fixture: three <style>
+// elements minting two anonymous layers around a named one
+// read 150 where Chrome reads 200, the named layer wrongly
+// ordered after the merged anonymous one). The parser now
+// stamps each sheet with a host-supplied occurrence key
+// (CssStylesheet.AnonymousLayerKey, from Parse / ParseImported's
+// sheetKey): the browser keys sheets by their element (stable
+// across the probe / expansion parses and every re-parse of
+// the same element) and extends the key with the import's
+// position for imported sheets, so names are unique per
+// cascade + stylesheet occurrence and consistent across
+// parses. Unkeyed parses keep the historical names.
+{
+    var anonText = "@layer { #a { width: 1px; } }";
+    var keyedA = CssStylesheetParser.Parse(anonText, null, null, "sheet-a");
+    var keyedB = CssStylesheetParser.Parse(anonText, null, null, "sheet-b");
+    Check(keyedA.Rules[0].Layer is { } layerA && keyedB.Rules[0].Layer is { } layerB && layerA != layerB,
+        "198: two sheet occurrences mint different anonymous-layer names for identical text");
+    var keyedA2 = CssStylesheetParser.Parse(anonText, null, null, "sheet-a");
+    Check(keyedA2.Rules[0].Layer == keyedA.Rules[0].Layer,
+        "198: the same key mints the same name across parses (probe / expansion consistency)");
+    var unkeyed = CssStylesheetParser.Parse(anonText);
+    Check(unkeyed.Rules[0].Layer == "\u0001anon-0",
+        "198: an unkeyed parse keeps the historical per-sheet name");
+    var bareImport = new CssImportRule("x.css", "bare", null, null);
+    var importedKeyed = CssStylesheetParser.ParseImported(anonText, null, bareImport, null, "sheet-a/0");
+    Check(importedKeyed.Rules[0].Layer is { } importedLayer && importedLayer != keyedA.Rules[0].Layer
+        && importedLayer.StartsWith("bare.", StringComparison.Ordinal),
+        "198: an imported sheet's key composes with its layer path (a distinct occurrence, under the import's layer)");
+}
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var layerFetcher = new Layer198Fetcher();
+    async Task<double> LayerWidth(string path, string id)
+    {
+        using var layerView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), layerFetcher), layerFetcher, networkGrant);
+        await layerView.NavigateAsync(new Uri("http://layer198.test" + path));
+        return double.Parse((string)layerView.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    }
+    var q3Width = await LayerWidth("/q3.html", "t");
+    Check(q3Width == 200, $"198: the gate fixture reads 200 (three distinct anonymous/named layers; read {q3Width}, the collision read 150)");
+    var q3LinkWidth = await LayerWidth("/q3link.html", "t");
+    Check(q3LinkWidth == 200, $"198: the same shape with the second sheet LINKED reads 200 (fetched sheets are keyed occurrences too; read {q3LinkWidth})");
+    var impWidth = await LayerWidth("/imp.html", "u");
+    Check(impWidth == 60, $"198: two imported sheets' anonymous layers are distinct occurrences (the last import's layer wins; read {impWidth}, a collision reads 45)");
+}
+else Console.WriteLine("198: skipped (native engines unavailable)");
 
 
 
@@ -17298,6 +17352,62 @@ sealed class Menu193Fetcher : PageFetcher
 /// chain whose inner sheet defines keyframes under the false
 /// media beside a true-condition control. Font paths serve the
 /// suite's Ahem font bytes.</summary>
+
+
+
+/// <summary>Serves the section 198 layer-identity shapes:
+/// the gate's Q3 fixture verbatim (three style elements),
+/// the same shape with the second sheet linked, and two
+/// imported sheets whose anonymous layers must stay distinct
+/// occurrences. FetchCheckedAsync is overridden as in the
+/// other fetchers: the base implementation is the real
+/// network, which the checked stylesheet path would take.</summary>
+sealed class Layer198Fetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/q3.html" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<!DOCTYPE html><html><head><title>q3</title>" +
+            "<style>@layer { #t { width: 100px; } }</style>" +
+            "<style>@layer named { #t { width: 150px; } } @layer { #t { width: 200px; } }</style>" +
+            "<style>#t { height: 10px; }</style></head>" +
+            "<body><div id=\"t\"></div></body></html>")),
+        "/q3link.html" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<!DOCTYPE html><html><head><title>q3link</title>" +
+            "<style>@layer { #t { width: 100px; } }</style>" +
+            "<link rel=\"stylesheet\" href=\"/css/s2.css\">" +
+            "<style>#t { height: 10px; }</style></head>" +
+            "<body><div id=\"t\"></div></body></html>")),
+        "/css/s2.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(
+            "@layer named { #t { width: 150px; } } @layer { #t { width: 200px; } }")),
+        "/imp.html" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<!DOCTYPE html><html><head><title>imp</title>" +
+            "<style>@import \"/css/imp1.css\"; @layer mid { #u { width: 45px; } }</style>" +
+            "<style>@import \"/css/imp2.css\";</style></head>" +
+            "<body><div id=\"u\"></div></body></html>")),
+        "/css/imp1.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(
+            "@layer { #u { width: 30px; } }")),
+        "/css/imp2.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(
+            "@layer { #u { width: 60px; } }")),
+        _ => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("<!DOCTYPE html><html><body></body></html>")),
+    };
+}
+
 sealed class Import197Fetcher : PageFetcher
 {
     private static readonly string FontsDir = Path.Combine(AppContext.BaseDirectory, "Fonts");
