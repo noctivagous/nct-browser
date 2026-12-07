@@ -2453,6 +2453,57 @@ Evidence reference.
     body does not carry?
 
 
+- **Step 9 follow-ups addendum -- the named blockers worked
+  (2026-12-07):** sections 222-229 of Checks; the ledger's
+  follow-ups section carries the landings. The addendum's
+  fixture questions, corrected where the evidence went the
+  other way: A9-1 was not replaced-content participation --
+  the #logo anchor is height:0 with padding-top:13.1124%
+  under border-box, and the missing rule was the border-box
+  padding floor (the border box grows to the padding sum).
+  A9-2 was not a float -- the homepage row is a CSS table,
+  and the defect was the percentage column's desired width
+  (max-content must not raise it; percentage columns hold,
+  then satisfy in document order). Kernel (a) confirmed as
+  stated: beyond the max-content sum the plain distribution
+  scales by max-content. S9-1 was not inter-article spacing:
+  the -10.1 lives in the articles' own heights -- a floated
+  article whose zero-height footer holds only a clearfix
+  ::after collapsed through itself, because the self-collapse
+  test never looked at the content; a content walk
+  (ContentCollapsesThrough) is the fix, with the empty
+  ::after (content:"") still collapsing and the text-bearing
+  one not. S9-2: the byline's static position was the block
+  cursor; it now continues the preceding run's last line.
+  W9-1/W9-3 shared no mechanism: the dropdown labels were a
+  column-flex line measuring its widest item (plus an
+  unhonoured align-self), the footer icons a max-content
+  walk taking the widest float instead of the row sum.
+  G9-1/G9-2 shared the flex family but not a mechanism: the
+  automatic minimum inflated flex bases in ResolveMain, and
+  inline-level children of a flex container were one
+  anonymous run item, so the search input's width:100%
+  never engaged (its height difference to Chrome, 38 vs 16
+  at step 9, was the same item seen from the other side --
+  as a flex item it stretches to the row; the control-metrics
+  class does not own it). Still open, precisely: W9-2 (the
+  #mwLg header-band row and list columns; not reduced to a
+  fixture), S9-3 (block-in-inline: an inline element holding
+  a block-level child widens to the full line -- trigger
+  isolated by bisection to the child's display:block, float
+  and position irrelevant; not fixed), S9-4 (text-indent is
+  unimplemented in the engine, either sign; and positioned
+  boxes nested in inline elements take the containing
+  block's corner as their static position), S9-5 (control
+  metrics, standing), S9-6 (body height vs the floated
+  sidebar's margin-box bottom; replicas agree, trigger not
+  isolated). Boundary re-measurement (median of 3, step 9
+  settings, snapshot 20261207-224414-814c84c3): kernel.org
+  and archives.gov join Hacker News at the foundation band;
+  aggregate 73.4% within band (gate six 86.9%); the stage
+  verdict is revised in the ledger. Raw outputs in
+  C:\dev\sf9f\m1..m3 on the rig.
+
 ## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
 
 Source: the user's reading of the published front-info page, relayed
