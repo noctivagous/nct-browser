@@ -18301,6 +18301,52 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("256: skipped (no Lexbor/JSC)");
 
+// 257: the W9-2 riders (Group A closure item 1.2) -- three
+// remainders from the step-9 residue work, each reduced to its
+// mechanism. (a) A link followed by a full stop at a float-narrowed
+// line end: the shaped segment stream offered a break between the
+// link and the stop, where UAX #14 forbids one before closing
+// punctuation, so the link stayed on the line while Chrome wrapped
+// the unit whole. A fragment's NoBreakBefore now describes the
+// boundary BEFORE it (the character rules across the boundary, and
+// nowrap suppression scoped to the nowrap element's own span), and
+// the line builder backtracks to the last permitted opportunity
+// when a glued unit straddles the line end instead of overflowing
+// the line with the unit's head. (b) The .hlist distribution and
+// centring: the same span scoping restores the break at a nowrap
+// item's start boundary (the per-line item count now matches), the
+// union hang trim takes the line's direction from the run's base
+// level rather than its first visual word, and text-align centres
+// and right-anchors on the hang-excluded content extent. (c) Flex
+// and grid items establish an independent formatting context:
+// their auto heights contain floated descendants (a plain block's
+// do not; a BFC's do), and an auto-width item's max-content adds
+// inline content beside a float run instead of taking the wider of
+// the two. Fixture-pinned against Chrome 158 through the
+// controlled instrument.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var rd257Fetcher = new Riders257Fetcher();
+    using var rd257View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), rd257Fetcher), rd257Fetcher, networkGrant);
+    await rd257View.NavigateAsync(new Uri("http://riders257.test/"));
+    rd257View.Relayout(1280, 800);
+    double X257(string id) => double.Parse((string)rd257View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double Y257(string id) => double.Parse((string)rd257View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    double W257(string id) => double.Parse((string)rd257View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H257(string id) => double.Parse((string)rd257View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Y257("alink") - Y257("ali") - 56) < 0.6 && Math.Abs(X257("alink") - 25.59) < 0.6 && Math.Abs(W257("alink") - 86.28) < 0.6 && Math.Abs(H257("ali") - 78) < 0.6,
+        $"257a: the link and its full stop wrap together to the third line beside the float (alink x {X257("alink")} dy {Y257("alink") - Y257("ali")} w {W257("alink")}, ali h {H257("ali")}, want 25.59 / 56 / 86.28 / 78)");
+    Check(Math.Abs(X257("bli1") - 21.23) < 0.6 && Math.Abs(Y257("bli13") - Y257("bli1")) < 0.6 && Math.Abs(Y257("bli14") - Y257("bli1") - 26) < 0.6 && Math.Abs(W257("bli13") - 56.03) < 0.6 && Math.Abs(H257("bhlist") - 52) < 0.6,
+        $"257b: the centred hlist breaks after the thirteenth item and centres on the hang-excluded extent (bli1 x {X257("bli1")}, bli13 dy {Y257("bli13") - Y257("bli1")} w {W257("bli13")}, bli14 dy {Y257("bli14") - Y257("bli1")}, ul h {H257("bhlist")}, want 21.23 / 0 / 56.03 / 26 / 52)");
+    Check(Math.Abs(W257("cfi") - 300) < 0.6 && Math.Abs(H257("cfi") - 100) < 0.6 && Math.Abs(W257("cgi") - 400) < 0.6 && Math.Abs(H257("cgi") - 100) < 0.6,
+        $"257c: flex and grid items contain their floats (cfi {W257("cfi")}x{H257("cfi")}, cgi {W257("cgi")}x{H257("cgi")}, want 300x100 / 400x100)");
+    Check(Math.Abs(H257("cbi") - 22.4) < 0.6 && Math.Abs(H257("cbfc") - 100) < 0.6 && Math.Abs(H257("cci") - 22.4) < 0.6,
+        $"257c: the plain block does not contain its float; the BFC wrapper's height does (cbi h {H257("cbi")}, cbfc h {H257("cbfc")}, cci h {H257("cci")}, want 22.4 / 100 / 22.4)");
+    Check(Math.Abs(H257("cai") - 100) < 0.6,
+        $"257c: an auto-width flex item contains its float too (cai h {H257("cai")}, want 100)");
+}
+else Console.WriteLine("257: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -24553,6 +24599,53 @@ body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }
 <div class="w300" id="ew3"><span id="es3"><span class="blk" id="eb3">ONLY</span></span></div>
 <div class="w300" id="rw"><span id="rsp">aa <span class="blk" id="rbl">BLOCK</span> cc</span></div>
 <div id="sw"><span id="sib"><span id="ssp">aa <span class="blk" id="sbl">BLOCK</span> cc</span></span></div>
+</body></html>
+""";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Serves the section 257 page: the three W9-2 rider
+/// constructions -- the centred horizontal list with nowrap items
+/// and ::after separators, the float-narrowed link with its
+/// trailing full stop, and the flex/grid float-containment cases
+/// with their block and BFC controls.</summary>
+sealed class Riders257Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; }
+#bwrap { width: 954px; font-size: 16px; line-height: 26px; }
+ul.hlist { text-align: center; margin: 0; padding: 0; }
+.hlist li { display: inline; }
+.hlist li::after { content: "\a0 \B7\ "; }
+.hlist a { white-space: nowrap; }
+#acol { width: 503px; font-size: 16px; line-height: 26px; margin-top: 40px; }
+.aimg { float: right; width: 121px; height: 208px; margin-left: 8px; background: #ccc; }
+#acol ul { margin: 4.8px 0 0 25.6px; padding: 0; }
+.csec { font-family: sans-serif; font-size: 14px; line-height: 1.6; margin-top: 60px; }
+.csec .fl { float: left; width: 100px; height: 100px; background: #ccc; }
+#cflex { display: flex; width: 400px; }
+#cgrid { display: grid; grid-template-columns: 400px; width: 400px; }
+#cblk { width: 400px; }
+#cbfc { width: 400px; overflow: hidden; }
+#cauto { display: flex; width: 400px; }
+.w300 { width: 300px; }
+</style></head><body>
+<div id="bwrap">
+<ul class="hlist" id="bhlist"><li id="bli1"><a href="#">English</a></li><li><a href="#">Deutsch</a></li><li><a href="#">Fran&ccedil;ais</a></li><li><a href="#">Espa&ntilde;ol</a></li><li><a href="#">Italiano</a></li><li><a href="#">Portugu&ecirc;s</a></li><li><a href="#">Nederlands</a></li><li><a href="#">Polski</a></li><li><a href="#">Svenska</a></li><li><a href="#">Dansk</a></li><li><a href="#">Suomi</a></li><li><a href="#">Magyar</a></li><li id="bli13"><a href="#">Catal&agrave;</a></li><li id="bli14"><a href="#">Rom&acirc;n&#259;</a></li><li><a href="#">T&uuml;rk&ccedil;e</a></li><li><a href="#">Bahasa</a></li></ul>
+</div>
+<div id="acol">
+<div class="aimg"></div>
+<ul><li>First item with enough text to fill a line beside the float and wrap onto a second line of text here now.</li><li id="ali">The <a href="#">parliament of Papua New Guinea</a> rejects the <b><a href="#">2019 independence referendum</a></b> of <a href="#" id="alink">Bougainville</a>.</li></ul>
+</div>
+<div class="csec">
+<div id="cflex"><div class="w300" id="cfi"><div class="fl"></div>short</div></div>
+<div id="cgrid"><div id="cgi"><div class="fl"></div>short</div></div>
+<div id="cblk"><div id="cbi"><div class="fl"></div>short</div></div>
+<div id="cbfc"><div id="cci"><div class="fl"></div>short</div></div>
+<div id="cauto"><div id="cai"><div class="fl"></div>alpha beta gamma delta epsilon zeta</div></div>
+</div>
 </body></html>
 """;
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
