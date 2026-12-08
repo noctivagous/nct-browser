@@ -16991,6 +16991,52 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"230: page: a forced break still breaks under nowrap (nbr {H230("nbr")}, nb2 dy {Y230("nb2") - Y230("nbr")}, want 40 / 21)");
 }
 else Console.WriteLine("230: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// 231: an out-of-flow child never promotes its inline
+// parent, and a positioned element nested inside inline
+// content registers with its in-flow static position
+// (simple-first geometry stage, step 9 residue S9-3 --
+// the Slashdot comment-count badge). Box generation
+// promoted any inline element holding a block-level child
+// to a block container; an absolutely positioned
+// display:block child blockifies, so Slashdot's .cmntcnt
+// span became a full-line block and the story link dropped
+// a line, where Chrome keeps the span at its text width.
+// The promotion now fires only for in-flow block-level
+// children. The companion gap: Collect had no positioned
+// handling at all, so once the parent stayed inline the
+// badge vanished -- Collect now leaves a zero-size marker
+// for an abspos/fixed element inside a run and registers
+// it, once lines are final, at the marker's line position;
+// a position:relative inline element collects its
+// positioned descendants into its own scope, resolved
+// against its union box (the .cmntcnt containing-block
+// case). Fixture-pinned against Chrome 158 through the
+// controlled instrument: the span reads 25.51 wide, the
+// link stays on line 1, the ICB badge sits at (11, 797),
+// and the relative span's badge at (+11, +14) inside it.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var bi231Fetcher = new BlockInInline231Fetcher();
+    using var bi231View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), bi231Fetcher), bi231Fetcher, networkGrant);
+    await bi231View.NavigateAsync(new Uri("http://bi231.test/"));
+    bi231View.Relayout(1280, 800);
+    double X231(string id) => double.Parse((string)bi231View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double Y231(string id) => double.Parse((string)bi231View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    double W231(string id) => double.Parse((string)bi231View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W231("sp1") - 25.51) < 0.6,
+        $"231: page: the span wrapping an abspos block child keeps its text width (sp1 {W231("sp1")}, want 25.51)");
+    Check(Math.Abs(Y231("a1") - Y231("sp1")) < 0.6,
+        $"231: page: the following link stays on the first line (a1 dy vs span {Y231("a1") - Y231("sp1")}, want 0)");
+    Check(Math.Abs(X231("sl1") - 11) < 0.6 && Math.Abs(Y231("sl1") - 797) < 0.6,
+        $"231: page: the badge resolves against the initial containing block (sl1 {X231("sl1")} / {Y231("sl1")}, want 11 / 797)");
+    Check(Math.Abs(W231("sp2") - 25.51) < 0.6,
+        $"231: page: the relative span stays at its text width (sp2 {W231("sp2")}, want 25.51)");
+    Check(Math.Abs(X231("sl2") - X231("sp2") - 11) < 0.6 && Math.Abs(Y231("sl2") - Y231("sp2") - 14) < 0.6,
+        $"231: page: the badge resolves against its relative inline ancestor (sl2 rel {X231("sl2") - X231("sp2")} / {Y231("sl2") - Y231("sp2")}, want 11 / 14)");
+}
+else Console.WriteLine("231: skipped (native engines unavailable)");
+
 
 
 
@@ -21897,6 +21943,46 @@ sealed class FlexColumn226Fetcher : PageFetcher
     }
 }
 
+
+
+/// <summary>Serves the section 231 page: an inline span
+/// holding text and an absolutely positioned display:block
+/// badge (the Slashdot comment count), and a
+/// position:relative inline span holding the same badge
+/// before its count text.</summary>
+sealed class BlockInInline231Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }"
+        + ".ab { position: absolute; display: block; left: 11px; bottom: -3px; width: 6px; height: 6px; }"
+        + ".rel { position: relative; }"
+        + ".ab2 { position: absolute; left: 11px; bottom: -3px; width: 6px; height: 6px; }"
+        + "</style></head><body>"
+        + "<div id=\"w\" style=\"width:252px\"><span id=\"sp1\">116<span class=\"ab\" id=\"sl1\"></span></span> <a id=\"a1\" href=\"#\">Cop Pulled Over a Mom And Two Teens At Gunpoint After Another Mistaken Flock Alert</a></div>"
+        + "<div id=\"w2\" style=\"width:252px\"><span class=\"rel\" id=\"sp2\"><span class=\"ab2\" id=\"sl2\"></span><span id=\"cnt2\">116</span></span> <a id=\"a2\" href=\"#\">Cop Pulled Over</a></div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
 
 /// <summary>Serves the section 230 page: the Wikipedia
 /// language panel's count row (two width:100% bars around a
