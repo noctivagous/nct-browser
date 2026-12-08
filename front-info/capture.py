@@ -149,6 +149,35 @@ def read_load_event_ms(cdp):
     return int(round(val))
 
 
+def plain_result_line(entry, timeout):
+    """One plain-language line per site for the operator watching
+    the console: what happened, and on failure the cause as far as
+    it is known. Console text only; results.json is unchanged."""
+    slug = entry.get('slug', '?')
+    if entry.get('ok'):
+        line = f'  {slug}: captured OK'
+        median = entry.get('loadMsMedian')
+        if median is not None:
+            line += f' (load median {median} ms over 3 loads)'
+        else:
+            line += (' (load time not measured: fewer than 2 of '
+                     '3 loads timed)')
+        if entry.get('load_timeout'):
+            line += (f'; the page did not finish loading within '
+                     f'{timeout}s, screenshot taken anyway')
+        n_failed = len(entry.get('failedRequests') or [])
+        if n_failed:
+            line += f'; {n_failed} subresource request(s) failed'
+        return line
+    if entry.get('load_timeout'):
+        cause = f'the page did not finish loading within {timeout}s'
+    elif entry.get('error'):
+        cause = f"capture error: {entry['error']}"
+    else:
+        cause = 'capture failed for an unknown reason'
+    return f'  {slug}: FAILED -- {cause}'
+
+
 def median_ms(values):
     """Median of the successful (non-None) attempt values; None
     when fewer than two attempts succeeded."""
@@ -343,6 +372,20 @@ def main(argv=None):
     prev = {r.get('slug'): r for r in load_json(results_path, [])}
     results = []
     run_slugs = set()
+    run_started = time.time()
+    run_ok = 0
+    run_failed = []
+    run_skipped = 0
+    print('=' * 68, flush=True)
+    print('Front-info capture -- Chrome pass', flush=True)
+    print(f'Started: {time.strftime("%Y-%m-%d %H:%M:%S")}', flush=True)
+    print(f'Capturing {len(sites)} site(s); the list comes from '
+          f'{os.path.join(HERE, "sites.json")}', flush=True)
+    print(f'Output directory: {HERE}', flush=True)
+    print(f'Screenshot mode: {args.screenshot_mode} '
+          f'({capture_config.CAPTURE_WIDTH}x'
+          f'{capture_config.CAPTURE_HEIGHT})', flush=True)
+    print('=' * 68, flush=True)
     profile = args.profile_dir or os.path.join(HERE, '.chrome-profile')
     os.makedirs(profile, exist_ok=True)
 
@@ -365,6 +408,7 @@ def main(argv=None):
             slug = slug_for(site['url'])
             run_slugs.add(slug)
             if slug in prev and not args.redo:
+                run_skipped += 1
                 print(f'skip {slug} (have results; use --redo to refresh)')
                 results.append(prev[slug])
                 continue
@@ -397,11 +441,11 @@ def main(argv=None):
             results.append(entry)
             with open(results_path, 'w', encoding='utf-8') as f:
                 json.dump(results, f, indent=1)
-            print(f'  ok={entry["ok"]} '
-                  f'load={entry.get("loadTimeMs")}ms '
-                  f'median={entry.get("loadMsMedian")}ms '
-                  f'attempts={entry.get("loadMsAttempts")} '
-                  f'failed={len(entry.get("failedRequests", []))}')
+            if entry['ok']:
+                run_ok += 1
+            else:
+                run_failed.append(entry)
+            print(plain_result_line(entry, args.timeout), flush=True)
         for s in all_sites:
             if slug_for(s['url']) not in run_slugs and slug_for(
                     s['url']) in prev:
@@ -410,6 +454,17 @@ def main(argv=None):
             json.dump(results, f, indent=1)
     finally:
         chrome.terminate()
+    elapsed = time.time() - run_started
+    print('-' * 68, flush=True)
+    print(f'Chrome pass finished in {elapsed:.0f}s: {run_ok} of '
+          f'{run_ok + len(run_failed)} site(s) captured cleanly'
+          f' ({run_skipped} skipped, already had results).',
+          flush=True)
+    if run_failed:
+        print('Failed: ' + ', '.join(
+            e.get('slug', '?') for e in run_failed), flush=True)
+    print(f'Screenshots: shot-<site>.webp files in {HERE}', flush=True)
+    print(f'Results file: {results_path}', flush=True)
     print(f'wrote {results_path} ({len(results)} sites)')
     return 0
 

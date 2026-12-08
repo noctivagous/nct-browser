@@ -144,6 +144,35 @@ def parse_load_event_ms(log_path, final_url):
     return stages[gen]['scripts']
 
 
+def plain_result_line(entry, timeout):
+    """One plain-language line per site for the operator watching
+    the console: what happened, and on failure the cause as far as
+    it is known (the same classification publish.ps1's failure
+    lines use). Console text only; results-nct.json is unchanged."""
+    slug = entry.get('slug', '?')
+    if entry.get('ok'):
+        line = f'  {slug}: captured OK'
+        median = entry.get('loadMsMedian')
+        if median is not None:
+            line += f' (load median {median} ms over 3 loads)'
+        else:
+            line += (' (load time not measured: fewer than 2 of '
+                     '3 loads timed)')
+        return line
+    err = entry.get('error') or ''
+    code = entry.get('exitCode')
+    if 'timeout' in err:
+        cause = (f'the browser did not finish loading within the '
+                 f'allotted time ({timeout}s) and was stopped')
+    elif code is not None and (code < 0 or code >= 2147483648):
+        cause = f'the browser crashed (exit code {code})'
+    elif err:
+        cause = f'capture failed: {err}'
+    else:
+        cause = 'capture failed (no screenshot was produced)'
+    return f'  {slug}: FAILED -- {cause}'
+
+
 def median_ms(values):
     """Median of the successful (non-None) attempt values; None
     when fewer than two attempts succeeded."""
@@ -218,6 +247,18 @@ def main(argv=None):
     prev = {r.get('slug'): r for r in load_json(out_path, [])}
     results = []
     run_slugs = set()
+    run_started = time.time()
+    run_ok = 0
+    run_failed = []
+    run_skipped = 0
+    print('=' * 68, flush=True)
+    print('Front-info capture -- NCT Browser pass', flush=True)
+    print(f'Started: {time.strftime("%Y-%m-%d %H:%M:%S")}', flush=True)
+    print(f'Capturing {len(sites)} site(s); the list comes from '
+          f'{os.path.join(HERE, "sites.json")}', flush=True)
+    print(f'NCT executable: {args.exe}', flush=True)
+    print(f'Output directory: {HERE}', flush=True)
+    print('=' * 68, flush=True)
 
     try:
         rev = subprocess.run(
@@ -232,6 +273,7 @@ def main(argv=None):
         slug = slug_for(site['url'])
         run_slugs.add(slug)
         if slug in prev and not args.redo:
+            run_skipped += 1
             print(f'skip {slug} (have results; use --redo to refresh)')
             results.append(prev[slug])
             continue
@@ -334,16 +376,29 @@ def main(argv=None):
         results.append(entry)
         with open(out_path, 'w', encoding='utf-8') as f:
             json.dump(results, f, indent=1)
-        print(f'  ok={entry["ok"]} load={entry.get("loadTimeMs")}ms '
-              f'median={entry.get("loadMsMedian")}ms '
-              f'attempts={entry.get("loadMsAttempts")} '
-              f'exit={entry.get("exitCode")}')
+        if entry['ok']:
+            run_ok += 1
+        else:
+            run_failed.append(entry)
+        print(plain_result_line(entry, args.timeout), flush=True)
     for s in all_sites:
         sl = slug_for(s['url'])
         if sl not in run_slugs and sl in prev:
             results.append(prev[sl])
     with open(out_path, 'w', encoding='utf-8') as f:
         json.dump(results, f, indent=1)
+    elapsed = time.time() - run_started
+    print('-' * 68, flush=True)
+    print(f'NCT Browser pass finished in {elapsed:.0f}s: {run_ok} of '
+          f'{run_ok + len(run_failed)} site(s) captured cleanly'
+          f' ({run_skipped} skipped, already had results).',
+          flush=True)
+    if run_failed:
+        print('Failed: ' + ', '.join(
+            e.get('slug', '?') for e in run_failed), flush=True)
+    print(f'Screenshots: nct-shot-<site>.webp files in {HERE}',
+          flush=True)
+    print(f'Results file: {out_path}', flush=True)
     print(f'wrote {out_path} ({len(results)} sites)')
     return 0
 

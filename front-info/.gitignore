@@ -9,3 +9,5 @@ chrome-layout-*.json
 nct-layout-*.json
 layout-compare-*.json
 nct-report-*.json
+nct-log-*.txt
+.chrome-profile/
