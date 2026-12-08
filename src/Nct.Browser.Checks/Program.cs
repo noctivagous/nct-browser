@@ -17273,6 +17273,78 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("236: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 237: per-side borders and outline (leads backlog block A item 3
+// -- lead 6b, refined by the leads investigation: NCT painted a
+// border only when all four sides were set the same way, because
+// the painter stroked one rect from the shorthand's top width and
+// color; a single-side border painted 0, a single-side color
+// override was lost, and outline did not paint at all).
+// BorderPaint resolves each side's own width, style and color
+// (per-side longhand over the shorthand's edge; currentColor the
+// default) and paints solid sides as mitered trapezoids inside
+// the border box, double as two third-width bands, groove/ridge
+// as two tone bands, inset/outset as one tone per side, dashed
+// and dotted as centerline strokes; the fieldset legend gap is
+// cut out of the top side. Outline resolves from its longhands
+// or the shorthand's tokens (the cascade has no outline
+// expansion) and paints as a ring at outline-offset. Border
+// radius is not applied to per-side borders (the old stroke
+// ignored it too) -- recorded as this item's remainder.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var b237Fetcher = new Borders237Fetcher();
+    using var b237View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), b237Fetcher), b237Fetcher, networkGrant);
+    await b237View.NavigateAsync(new Uri("http://b237.test/"));
+    b237View.Relayout(1280, 800);
+    var b237Boxes = new Dictionary<string, Nct.Layout.Rect>();
+    foreach (var el in b237View.Document!.Descendants(b237View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") is not null))
+    {
+        var frag = b237View.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == el.Id && f.Text is null);
+        if (frag is not null) b237Boxes[el.GetAttribute("id")!] = frag.BorderBox;
+    }
+    using var b237Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1280, 800));
+    b237View.Paint(b237Surface.Canvas, 1280);
+    b237Surface.Canvas.Flush();
+    using var b237Snapshot = b237Surface.Snapshot();
+    using var b237Bitmap = SkiaSharp.SKBitmap.FromImage(b237Snapshot);
+    SkiaSharp.SKColor Px237(string id, int dx, int dy) => b237Bitmap.GetPixel((int)(b237Boxes[id].X + dx), (int)(b237Boxes[id].Y + dy));
+    bool Is237(SkiaSharp.SKColor p, int r, int g, int b) =>
+        Math.Abs(p.Red - r) <= 6 && Math.Abs(p.Green - g) <= 6 && Math.Abs(p.Blue - b) <= 6;
+    bool White237(SkiaSharp.SKColor p) => Is237(p, 255, 255, 255);
+    int Lum237(SkiaSharp.SKColor p) => (p.Red + p.Green + p.Blue) / 3;
+
+    Check(Is237(Px237("b1", 50, 41), 255, 0, 0) && White237(Px237("b1", 50, 1)) && White237(Px237("b1", 1, 20)),
+        $"237: a border-bottom alone paints (b1 bottom {Px237("b1", 50, 41)}, top {Px237("b1", 50, 1)}, left {Px237("b1", 1, 20)})");
+    Check(Is237(Px237("b2", 50, 1), 0, 0, 255) && White237(Px237("b2", 50, 38)),
+        $"237: a border-top alone paints at its own width (b2 top {Px237("b2", 50, 1)}, bottom {Px237("b2", 50, 38)})");
+    Check(Is237(Px237("b3", 2, 20), 0, 200, 0) && White237(Px237("b3", 50, 1)) && White237(Px237("b3", 97, 20)),
+        $"237: longhand-only sides resolve width, style and color (b3 left {Px237("b3", 2, 20)}, top {Px237("b3", 50, 1)}, right {Px237("b3", 97, 20)})");
+    Check(Is237(Px237("b4", 50, 43), 204, 0, 0) && Is237(Px237("b4", 50, 1), 51, 51, 51),
+        $"237: a single-side color override wins over the shorthand color (b4 bottom {Px237("b4", 50, 43)}, top {Px237("b4", 50, 1)})");
+    Check(Is237(Px237("b5", 50, 0), 0, 0, 0) && Is237(Px237("b5", 105, 20), 0, 0, 0) && Is237(Px237("b5", 50, 42), 0, 0, 0) && Is237(Px237("b5", 1, 20), 0, 0, 0) && White237(Px237("b5", 50, 2)),
+        $"237: the four-value width list gives each side its own width (b5 top {Px237("b5", 50, 0)}, right {Px237("b5", 105, 20)}, bottom {Px237("b5", 50, 42)}, left {Px237("b5", 1, 20)}, below-top {Px237("b5", 50, 2)})");
+    Check(Is237(Px237("b6", 50, -2), 204, 0, 0) && White237(Px237("b6", 50, 2)),
+        $"237: an outline paints as a ring around the border box (b6 ring {Px237("b6", 50, -2)}, inside {Px237("b6", 50, 2)})");
+    Check(Is237(Px237("b7", 50, -6), 204, 0, 0) && White237(Px237("b7", 50, -2)),
+        $"237: outline-offset moves the ring out (b7 ring {Px237("b7", 50, -6)}, gap {Px237("b7", 50, -2)})");
+    bool b8Gap = false;
+    for (int x = 0; x < 100; x++) if (White237(Px237("b8", x, 1))) { b8Gap = true; break; }
+    Check(Is237(Px237("b8", 2, 1), 0, 0, 0) && b8Gap,
+        $"237: a dashed side paints dashes with gaps (b8 first-dash {Px237("b8", 2, 1)}, gap-found {b8Gap})");
+    Check(Is237(Px237("b9", 50, 1), 0, 0, 0) && White237(Px237("b9", 50, 3)) && Is237(Px237("b9", 50, 5), 0, 0, 0),
+        $"237: a double border paints two bands and a gap (b9 outer {Px237("b9", 50, 1)}, gap {Px237("b9", 50, 3)}, inner {Px237("b9", 50, 5)})");
+    Check(Lum237(Px237("b10", 50, 1)) < Lum237(Px237("b10", 50, 4)) - 10 && Lum237(Px237("b10", 50, 50)) > Lum237(Px237("b10", 50, 47)) + 10,
+        $"237: a groove border splits each side into dark and light bands (b10 top-outer {Px237("b10", 50, 1)}, top-inner {Px237("b10", 50, 4)}, bottom-outer {Px237("b10", 50, 50)}, bottom-inner {Px237("b10", 50, 47)})");
+    Check(White237(Px237("b11", 50, 1)) && White237(Px237("b11", 1, 20)),
+        $"237: border-style hidden paints nothing (b11 top {Px237("b11", 50, 1)}, left {Px237("b11", 1, 20)})");
+    Check(White237(Px237("b12", 50, 1)),
+        $"237: a none style in the shorthand paints nothing (b12 top {Px237("b12", 50, 1)})");
+    Check(Is237(Px237("b13", 50, 1), 51, 51, 51) && Is237(Px237("b13", 1, 20), 51, 51, 51),
+        $"237: the uniform case still paints all sides (b13 top {Px237("b13", 50, 1)}, left {Px237("b13", 1, 20)})");
+}
+else Console.WriteLine("237: skipped (native engines unavailable)");
+
 
 
 
@@ -22828,6 +22900,39 @@ sealed class Grad221Fetcher : PageFetcher
 <svg id="r2" width="220" height="80" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><defs><radialGradient id="r2g" gradientUnits="userSpaceOnUse" cx="110" cy="40" r="40" fx="90" fy="40"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/></radialGradient></defs><circle cx="110" cy="40" r="40" fill="url(#r2g)"/></svg>
 <svg id="r3" width="220" height="80" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><defs><radialGradient id="r3g"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/></radialGradient></defs><rect x="10" y="10" width="200" height="60" fill="url(#r3g)"/></svg>
 <svg id="a21" width="220" height="70" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="a21g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient></defs><path d="M10,60 C10,10 210,10 210,60 L210,65 L10,65 Z" fill="url(#a21g)"/></svg></body></html>
+""";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 237's fetcher: one page of border and
+/// outline fixtures (no subresources).</summary>
+sealed class Borders237Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+div{width:100px;height:40px}
+#b1{border-bottom:2px solid rgb(255,0,0)}
+#b2{border-top:4px solid rgb(0,0,255)}
+#b3{border-left-width:6px;border-left-style:solid;border-left-color:rgb(0,200,0)}
+#b4{border:2px solid rgb(51,51,51);border-bottom-color:rgb(204,0,0)}
+#b5{border-width:1px 2px 3px 4px;border-style:solid;border-color:rgb(0,0,0)}
+#b6{margin:20px;outline:3px solid rgb(204,0,0)}
+#b7{margin:20px;outline:3px solid rgb(204,0,0);outline-offset:5px}
+#b8{border-top:4px dashed rgb(0,0,0)}
+#b9{border:6px double rgb(0,0,0)}
+#b10{border:6px groove rgb(192,192,192)}
+#b11{border:4px hidden rgb(255,0,0)}
+#b12{border:2px none rgb(255,0,0)}
+#b13{border:2px solid rgb(51,51,51);border-radius:3px}
+</style></head><body>
+<div id="b1"></div><div id="b2"></div><div id="b3"></div><div id="b4"></div>
+<div id="b5"></div><div id="b6"></div><div id="b7"></div><div id="b8"></div>
+<div id="b9"></div><div id="b10"></div><div id="b11"></div><div id="b12"></div>
+<div id="b13"></div>
+</body></html>
 """;
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>

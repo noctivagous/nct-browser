@@ -233,7 +233,6 @@ public static class FragmentPainter
                 // size, position, repeat, origin and clip.
                 BackgroundPaint.Paint(canvas, fragment, skRect, style, backgroundImages);
                 BoxShadow.PaintInset(canvas, skRect, style);
-                double borderWidth = BorderWidth(style);
                 if (fragment.SourceNodeId is { } imageNodeId && images?.Invoke(imageNodeId) is { } image)
                 {
                     var content = fragment.ContentBox;
@@ -247,27 +246,21 @@ public static class FragmentPainter
                     SvgPainter.Paint(canvas, svgNode, document, styles,
                         new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
                 }
-                if (borderWidth > 0 && ParseColor(style?.Get("border-color")) is { } bc && bc.Alpha > 0)
+                // Per-side borders (BorderPaint): each side
+                // paints at its own computed width, style and
+                // color -- a single-side border, a per-side color
+                // override and the dashed/double/two-tone styles
+                // all reach the canvas here. A fieldset's legend
+                // sits ON its top border: the gap span is cut out
+                // of the top side, never painted through.
+                if (BorderPaint.HasBorder(style))
                 {
-                    using var borderPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = (float)borderWidth, Color = bc };
                     var legendGap = legendGaps is not null
                         ? (fragment.SourceNodeId is { } legendId && legendGaps.TryGetValue(legendId, out var committedGap) ? committedGap : (Rect?)null)
                         : FieldsetLegendGap(layout, document, fragment);
-                    if (legendGap is { } gap)
-                    {
-                        // A fieldset's legend sits ON its top border:
-                        // the border is painted in segments around the
-                        // legend's box, never through it.
-                        float top = (float)rect.Y, left = (float)rect.X, right = (float)(rect.X + rect.Width), bottom = (float)(rect.Y + rect.Height);
-                        canvas.DrawLine(left, top, (float)gap.X, top, borderPaint);
-                        canvas.DrawLine((float)(gap.X + gap.Width), top, right, top, borderPaint);
-                        canvas.DrawLine(right, top, right, bottom, borderPaint);
-                        canvas.DrawLine(right, bottom, left, bottom, borderPaint);
-                        canvas.DrawLine(left, bottom, left, top, borderPaint);
-                    }
-                    else
-                        canvas.DrawRect(skRect, borderPaint);
+                    BorderPaint.Paint(canvas, skRect, style, legendGap);
                 }
+                BorderPaint.PaintOutline(canvas, skRect, style);
                 // Form controls: the background and border above are the
                 // control's chrome (from the UA sheet); the host's
                 // control state paints the content — value or label,
@@ -1030,18 +1023,6 @@ public static class FragmentPainter
         var legendFragment = layout.Fragments.FirstOrDefault(f => f.SourceNodeId == legend.Id && f.Text is null);
         if (legendFragment is null || Math.Abs(legendFragment.BorderBox.Y - fragment.BorderBox.Y) > 0.6) return null;
         return legendFragment.BorderBox;
-    }
-
-    private static double BorderWidth(ComputedStyle? style)
-    {
-        var raw = style?.Get("border-width");
-        if (raw is null) return 0;
-        try
-        {
-            var edges = CssShorthand.ParseEdges(raw);
-            return edges.Top.Resolve(new CssLengthContext(16, 16, null, 0, 0)) ?? 0;
-        }
-        catch (FormatException) { return 0; }
     }
 
     private static double FontSizeOf(ComputedStyle? style)
