@@ -18929,6 +18929,135 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 else Console.WriteLine("265: skipped (no Lexbor/JSC)");
 
 
+// ---------------------------------------------------------------------
+// 266: Constructable stylesheets (Stage 3 CSSOM lane, queue 8.1, first
+// verifiable section). ED CSSOM-1 sections 6.1 (the constructor and the
+// create-a-constructed-CSSStyleSheet steps), 6.1.1 (the StyleSheet base)
+// and 6.1.2 (replace/replaceSync and the constructed sheet's cssRules
+// visibility). Expected values come from the ED text; where the ED
+// leaves serialization to measurement, from Chrome for Testing 158 on
+// this rig (the block record names the probes). Out of scope here:
+// insertRule/deleteRule (8.6), the deprecated rules/addRule/removeRule
+// members, adoptedStyleSheets (8.2) and cascade application (fenced, so
+// no layout or paint is touched by this section).
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var view266 = new BrowserPageView(new BrowserSession(new FakeParser(), fetcher), fetcher);
+    await view266.LoadBytesAsync(Encoding.UTF8.GetBytes("text:constructable"));
+    await view266.RunScriptsAsync();
+    string S266(string s) => view266.Evaluate(s) as string ?? "";
+    bool B266(string s) => S266(s) == "yes";
+    async Task<bool> WaitFor266(Func<bool> condition)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            if (condition()) return true;
+            await Task.Delay(10);
+        }
+        return condition();
+    }
+    Check(B266("(function(){ return (typeof CSSStyleSheet === 'function' && typeof StyleSheet === 'function' && typeof CSSRule === 'function' && typeof CSSRuleList === 'function' && typeof MediaList === 'function') ? 'yes' : 'no'; })()"),
+        "266: the constructable-stylesheet interfaces exist as globals (ED 6.1/6.1.1/6.1.2/6.4.1/4.4)");
+    Check(B266("CSSStyleSheet.length === 0 ? 'yes' : 'no'"),
+        "266: the CSSStyleSheet constructor takes no required arguments");
+    Check(B266("(function(){ var names = ['StyleSheet','CSSRule','CSSRuleList','MediaList','CSSStyleRule','CSSMediaRule','CSSSupportsRule','CSSFontFaceRule','CSSPageRule','CSSKeyframesRule','CSSKeyframeRule','CSSNamespaceRule']; for (var k = 0; k < names.length; k++) { try { new window[names[k]](); return 'no'; } catch (e) { if (!(e instanceof TypeError)) return 'no'; } } return 'yes'; })()"),
+        "266: the non-constructible stylesheet interfaces throw TypeError when constructed");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); return (Object.getPrototypeOf(CSSStyleSheet.prototype) === StyleSheet.prototype && Object.getPrototypeOf(s) === CSSStyleSheet.prototype && Object.getPrototypeOf(s.cssRules) === CSSRuleList.prototype && Object.getPrototypeOf(s.media) === MediaList.prototype && CSSStyleSheet.prototype.constructor === CSSStyleSheet) ? 'yes' : 'no'; })()"),
+        "266: the prototype chain is StyleSheet -> CSSStyleSheet with identical list and media prototypes");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('div{color:red}'); var r = s.cssRules[0]; return ((s instanceof CSSStyleSheet) && (s instanceof StyleSheet) && (r instanceof CSSRule) && (r instanceof CSSStyleRule) && !(r instanceof CSSMediaRule) && (s.cssRules instanceof CSSRuleList) && (s.media instanceof MediaList)) ? 'yes' : 'no'; })()"),
+        "266: sheets, rules, lists and media resolve through their interfaces");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('div{color:red}'); return (Object.prototype.toString.call(s) === '[object CSSStyleSheet]' && Object.prototype.toString.call(s.cssRules[0]) === '[object CSSStyleRule]' && Object.prototype.toString.call(s.cssRules) === '[object CSSRuleList]' && Object.prototype.toString.call(s.media) === '[object MediaList]') ? 'yes' : 'no'; })()"),
+        "266: the wrappers carry their interface tags");
+    Check(B266("(function(){ return (CSSRule.STYLE_RULE === 1 && CSSRule.CHARSET_RULE === 2 && CSSRule.IMPORT_RULE === 3 && CSSRule.MEDIA_RULE === 4 && CSSRule.FONT_FACE_RULE === 5 && CSSRule.PAGE_RULE === 6 && CSSRule.MARGIN_RULE === 9 && CSSRule.NAMESPACE_RULE === 10 && CSSRule.prototype.STYLE_RULE === 1 && CSSRule.prototype.NAMESPACE_RULE === 10) ? 'yes' : 'no'; })()"),
+        "266: the historical CSSRule type constants sit on the constructor and the prototype (ED 6.4.2)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); return (s.type === 'text/css' && s.href === document.URL && s.title === null && s.ownerNode === null && s.parentStyleSheet === null && s.ownerRule === null && (s.media instanceof MediaList) && s.media.mediaText === '' && s.media.length === 0 && s.disabled === false && s.cssRules.length === 0) ? 'yes' : 'no'; })()"),
+        "266: a fresh sheet carries the constructed defaults (ED 6.1/6.1.1: text/css, document-URL href, null title/owner/parent, empty media, unset disabled)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); return (s.cssRules === s.cssRules && s.media === s.media) ? 'yes' : 'no'; })()"),
+        "266: cssRules and media are SameObject across reads (ED 6.1.1/6.1.2)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(null); return (s.type === 'text/css' && s.media.mediaText === '' && s.disabled === false && s.cssRules.length === 0) ? 'yes' : 'no'; })()"),
+        "266: a null init dictionary builds the defaults");
+    Check(B266("(function(){ var vals = [5, 'x', true]; for (var k = 0; k < vals.length; k++) { try { new CSSStyleSheet(vals[k]); return 'no'; } catch (e) { if (!(e instanceof TypeError)) return 'no'; } } return 'yes'; })()"),
+        "266: a non-dictionary init value throws TypeError");
+    Check(B266("(function(){ try { CSSStyleSheet(); return 'no'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'no'; } })()"),
+        "266: calling the constructor without new throws TypeError");
+    Check(B266("(function(){ var s = new CSSStyleSheet({ disabled: true }); var was = s.disabled === true; s.disabled = false; return (was && s.disabled === false) ? 'yes' : 'no'; })()"),
+        "266: the disabled init flag sets the flag and the attribute writes through (ED 6.1/6.1.1)");
+    Check(B266("(function(){ var s = new CSSStyleSheet({ media: 'screen and (min-width: 1px)' }); return (s.media.mediaText === 'screen and (min-width: 1px)' && s.media.length === 1 && s.media.item(0) === 'screen and (min-width: 1px)' && s.media[0] === 'screen and (min-width: 1px)') ? 'yes' : 'no'; })()"),
+        "266: a string media init builds the MediaList query (ED 6.1: create a MediaList object)");
+    Check(B266("(function(){ var s = new CSSStyleSheet({ media: 'screen, print' }); return (s.media.length === 2 && s.media.item(0) === 'screen' && s.media.item(1) === 'print' && s.media[1] === 'print') ? 'yes' : 'no'; })()"),
+        "266: a comma media init parses to two queries");
+    Check(B266("(function(){ var a = new CSSStyleSheet({ media: 'screen' }); var b = new CSSStyleSheet({ media: a.media }); return (b.media.mediaText === 'screen' && b.media !== a.media) ? 'yes' : 'no'; })()"),
+        "266: a MediaList media init copies the queries onto a new list (ED 6.1: serialize, then create)");
+    Check(B266("(function(){ var s = new CSSStyleSheet({ media: '!!!' }); return (s.media.mediaText === 'not all' && s.media.length === 1) ? 'yes' : 'no'; })()"),
+        "266: an unparseable media query normalizes to not all");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.media = 'print'; var a = (s.media.mediaText === 'print' && s.media.length === 1); s.media.mediaText = 'screen'; return (a && s.media.mediaText === 'screen') ? 'yes' : 'no'; })()"),
+        "266: sheet.media assignment forwards to mediaText and mediaText writes reparse (ED 6.1.1 PutForwards, 4.4)");
+    Check(B266("(function(){ var s = new CSSStyleSheet({ baseURL: 'https://example.com/a/' }); var t = new CSSStyleSheet({ baseURL: '::::' }); var n = new CSSStyleSheet({ baseURL: null }); return (s.type === 'text/css' && t.cssRules.length === 0 && n.href === document.URL) ? 'yes' : 'no'; })()"),
+        "266: the baseURL init stores without throwing and leaves the rest of the state alone");
+    view266.Evaluate("window.__r266 = 'pending'; window.__s266 = new CSSStyleSheet(); var __p266 = window.__s266.replace('div{color:red}'); window.__isp266 = (__p266 instanceof Promise) ? 'yes' : 'no'; __p266.then(function (v) { window.__r266 = (v === window.__s266) ? 'resolved-self' : 'resolved-other'; }, function (e) { window.__r266 = 'rejected:' + e.name; });");
+    Check(S266("window.__isp266") == "yes",
+        "266: replace() returns a promise (ED 6.1.2)");
+    Check(await WaitFor266(() => S266("window.__r266") == "resolved-self"),
+        "266: the replace() promise resolves with the sheet itself (ED 6.1.2)");
+    view266.Evaluate("window.__o266 = []; var __s266b = new CSSStyleSheet(); __s266b.replace('div{color:red}').then(function () { window.__o266.push('then'); }); window.__o266.push('sync');");
+    Check(await WaitFor266(() => S266("window.__o266.join(',')") == "sync,then"),
+        "266: the replace() continuation runs after the synchronous tail (a real promise)");
+    view266.Evaluate("window.__e266 = new CSSStyleSheet(); window.__e266.replaceSync('div{color:red}');");
+    Check((double?)view266.Evaluate("window.__e266.cssRules.length") == 1 && S266("window.__e266.cssRules[0].cssText") == "div { color: red; }"
+        && (double?)view266.Evaluate("window.__e266.cssRules[0].type") == 1,
+        "266: replaceSync() installs one style rule, typed 1 with its serialization");
+    Check(B266("(function(){ var r = window.__e266.cssRules[0]; return ((r.parentStyleSheet === window.__e266) && r.parentRule === null && window.__e266.cssRules.item(0) === r && window.__e266.cssRules.item(99) === null && window.__e266.cssRules[99] === undefined) ? 'yes' : 'no'; })()"),
+        "266: the rule links its sheet, item() pins identity, and misses read null/undefined (ED 6.4.1/6.4.2)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@import url(x.css); div{color:red}'); return (s.cssRules.length === 1 && s.cssRules[0].cssText === 'div { color: red; }') ? 'yes' : 'no'; })()"),
+        "266: replaceSync() strips @import rules from the installed list (ED 6.1.2)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('div{color:red}span{background:blue}'); return (s.cssRules.length === 2 && s.cssRules[0].cssText === 'div { color: red; }' && s.cssRules[1].cssText === 'span { background: blue; }') ? 'yes' : 'no'; })()"),
+        "266: replaceSync() installs every top-level rule in order");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); var ret = s.replaceSync('p{margin:0}'); return (String(ret) === 'undefined' && s.cssRules.length === 1 && s.cssRules[0].cssText === 'p { margin: 0; }') ? 'yes' : 'no'; })()"),
+        "266: replaceSync() returns undefined with its effect visible before it returns");
+    view266.Evaluate("window.__d266a = 'pending'; window.__d266b = 'pending'; window.__d266 = new CSSStyleSheet(); window.__d266.replace('div{color:red}').then(function () { window.__d266a = 'resolved'; }, function (e) { window.__d266a = 'rejected:' + e.name; }); window.__d266.replace('span{color:blue}').then(function () { window.__d266b = 'resolved'; }, function (e) { window.__d266b = 'rejected:' + e.name; });");
+    Check(await WaitFor266(() => S266("window.__d266a") == "resolved" && S266("window.__d266b") == "resolved"),
+        "266: back-to-back replace() calls both resolve (the measured order)");
+    Check(B266("(function(){ return (window.__d266.cssRules.length === 1 && window.__d266.cssRules[0].cssText === 'span { color: blue; }') ? 'yes' : 'no'; })()"),
+        "266: the last back-to-back replace() wins");
+    view266.Evaluate("window.__z266 = 'pending'; new CSSStyleSheet().replace().then(function () { window.__z266 = 'resolved'; }, function (e) { window.__z266 = 'rejected:' + e.name; });");
+    Check(await WaitFor266(() => S266("window.__z266") == "resolved"),
+        "266: replace() with no text resolves (the undefined-text rule parses to nothing)");
+    Check(B266("(function(){ try { new CSSStyleSheet().replaceSync(); return 'no'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'no'; } })()"),
+        "266: replaceSync() with no text throws TypeError");
+    view266.Evaluate("window.__u266 = 'pending'; CSSStyleSheet.prototype.replace.call({}).then(function () { window.__u266 = 'resolved'; }, function (e) { window.__u266 = 'rejected:' + e.name; });");
+    Check(await WaitFor266(() => S266("window.__u266") == "rejected:NotAllowedError"),
+        "266: replace() on a non-sheet rejects with NotAllowedError (ED 6.1.2: the constructed flag is unset)");
+    Check(B266("(function(){ try { CSSStyleSheet.prototype.replaceSync.call({}, 'div{color:red}'); return 'no'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'no'; } })()"),
+        "266: replaceSync() on a non-sheet throws TypeError (the brand, before the ED steps)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('div{color:red}'); s.cssRules[0].cssText = 'zzz'; s.cssRules[0] = null; return (s.cssRules[0].cssText === 'div { color: red; }' && s.cssRules.length === 1) ? 'yes' : 'no'; })()"),
+        "266: cssText assignment is a no-op and the read-only list keeps its rule (ED 6.4.1/6.4.2)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@foo { bar: baz }'); var t = new CSSStyleSheet(); t.replaceSync('!!! div{color:red}'); return (s.cssRules.length === 0 && t.cssRules.length === 0) ? 'yes' : 'no'; })()"),
+        "266: unknown at-rules and invalid selector text install nothing");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('div{color:red} } span{color:blue}'); var u = new CSSStyleSheet(); u.replaceSync('div{color:red'); var v = new CSSStyleSheet(); v.replaceSync('@charset \"utf-8\"; div{color:red}'); var w = new CSSStyleSheet(); w.replaceSync('/* c */ div{color:red} /* d */'); return (s.cssRules.length === 1 && s.cssRules[0].cssText === 'div { color: red; }' && u.cssRules.length === 1 && v.cssRules.length === 1 && w.cssRules.length === 1 && w.cssRules[0].cssText === 'div { color: red; }') ? 'yes' : 'no'; })()"),
+        "266: stray braces, unclosed blocks, charset rules and comments recover per the measured grammar");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@media screen { div{color:red} }'); var m = s.cssRules[0]; return (s.cssRules.length === 1 && m.type === 4 && (m instanceof CSSMediaRule) && m.cssText === '@media screen {\\n  div { color: red; }\\n}' && m.parentRule === null && m.parentStyleSheet === s) ? 'yes' : 'no'; })()"),
+        "266: @media installs a typed grouping rule with its nested text (ED 6.1.2 parse, 6.4.2 serialization)");
+    Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@supports (display: grid) { div{color:red} }'); return s.cssRules[0].cssText; })()") == "@supports (display: grid) {\n  div { color: red; }\n}",
+        "266: @supports serializes with its nested rule");
+    Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@font-face { font-family: x; src: url(a.woff) }'); return s.cssRules[0].type + '|' + s.cssRules[0].cssText + '|' + s.cssRules[0].constructor.name; })()") == "5|@font-face { font-family: x; src: url(\"a.woff\"); }|CSSFontFaceRule",
+        "266: @font-face installs a typed rule with its interface name");
+    Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@keyframes spin { from { opacity: 0 } to { opacity: 1 } }'); return s.cssRules[0].type + '|' + s.cssRules[0].constructor.name + '|' + s.cssRules[0].cssText; })()") == "7|CSSKeyframesRule|@keyframes spin {\n  0% { opacity: 0; }\n  100% { opacity: 1; }\n}",
+        "266: @keyframes installs a typed rule with normalized keyframe selectors");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@keyframes spin { from { opacity: 0 } to { opacity: 1 } }'); var k = s.cssRules[0]; return (k.cssRules === undefined && true) ? 'yes' : 'no'; })()"),
+        "266: keyframe grouping keeps the slice surface (no nested cssRules yet)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@page { color: red }'); var p = s.cssRules[0]; return (p.type === 6 && (p instanceof CSSPageRule) && p.cssText.indexOf('@page') === 0) ? 'yes' : 'no'; })()"),
+        "266: @page installs a typed rule");
+    Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@media !!! { div{color:red} }'); return s.cssRules[0].cssText; })()") == "@media not all {\n  div { color: red; }\n}",
+        "266: an unparseable @media prelude normalizes to not all");
+    Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@namespace url(http://www.w3.org/1999/xhtml); div{color:red}'); return s.cssRules.length + '|' + s.cssRules[0].type + '|' + s.cssRules[0].cssText; })()") == "2|10|@namespace url(http://www.w3.org/1999/xhtml);",
+        "266: @namespace survives as a typed rule ahead of the style rule");
+    view266.Evaluate("window.__l266 = new CSSStyleSheet(); window.__list266 = window.__l266.cssRules; window.__l266.replaceSync('div{color:red}');");
+    Check(B266("(function(){ return (window.__list266.length === 1 && window.__list266 === window.__l266.cssRules && window.__list266[0].cssText === 'div { color: red; }') ? 'yes' : 'no'; })()"),
+        "266: the cssRules list is live: a pre-replace reference sees the installed rules (ED 6.1.2 note)");
+    Console.WriteLine("constructable stylesheet checks passed");
+}
+else Console.WriteLine("266: skipped (no JSC)");
+
 
 
 
