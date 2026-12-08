@@ -17451,8 +17451,303 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("239: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 240: UA link defaults (leads backlog block B item 1 -- the
+// leads found the UA sheet carried no `a` rule at all: a bare
+// link painted in the inherited text colour, (0,0,0) on arXiv,
+// against Chrome's (0,0,238), and underlined nowhere because
+// text-decoration was not painted at all). The UA sheet now
+// carries Chrome's link rules in Chrome's spelling
+// (a:-webkit-any-link: the selector engine reads the prefixed
+// pseudo as :any-link, which is also how author sheets spell
+// it), the text-decoration shorthand expands in the cascade,
+// and the painter draws the decoration lines an element
+// establishes across its inline descendants' text. The u/ins
+// and s/strike/del UA decorations ride the same machinery.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var link240Fetcher = new Link240Fetcher();
+    using var link240View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), link240Fetcher), link240Fetcher, networkGrant);
+    await link240View.NavigateAsync(new Uri("http://link240.test/"));
+    link240View.Relayout(1280, 800);
+    string CS240(string id, string property) => (string)link240View.Evaluate($"getComputedStyle(document.getElementById('{id}')).getPropertyValue('{property}')");
+    Check(CS240("a1", "color") == "rgb(0, 0, 238)",
+        $"240: a bare link computes to Chrome's link colour (a1 color {CS240("a1", "color")})");
+    Check(CS240("a1", "text-decoration-line") == "underline",
+        $"240: a bare link computes text-decoration-line underline (a1 {CS240("a1", "text-decoration-line")})");
+    Check(CS240("a2", "color") == "rgb(200, 0, 0)",
+        $"240: an author colour beats the UA link colour (a2 {CS240("a2", "color")})");
+    Check(CS240("a3", "text-decoration-line") == "none",
+        $"240: an author text-decoration:none resets the UA underline (a3 {CS240("a3", "text-decoration-line")})");
+    Check(CS240("a4", "color") == "rgb(1, 2, 3)",
+        $"240: an author a:-webkit-any-link rule matches (a4 {CS240("a4", "color")})");
+    using var link240Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1280, 800));
+    link240View.Paint(link240Surface.Canvas, 1280);
+    link240Surface.Canvas.Flush();
+    using var link240Snapshot = link240Surface.Snapshot();
+    using var link240Bitmap = SkiaSharp.SKBitmap.FromImage(link240Snapshot);
+    // The longest horizontal run of near-(r,g,b) pixels inside a
+    // text fragment's band: a decoration line is a solid run
+    // under (or through) the glyphs, where glyph rows break.
+    int LongestRun240(string text, int r, int g, int b, double fromFrac, double toFrac)
+    {
+        var frag = link240View.Layout!.Fragments.First(f => f.Text is not null && f.Text.Contains(text));
+        int best = 0;
+        int y0 = (int)(frag.BorderBox.Y + frag.BorderBox.Height * fromFrac);
+        int y1 = (int)(frag.BorderBox.Y + frag.BorderBox.Height * toFrac);
+        for (int y = Math.Max(0, y0); y <= Math.Min(799, y1); y++)
+        {
+            int run = 0;
+            for (int x = (int)frag.BorderBox.X; x < frag.BorderBox.X + frag.BorderBox.Width; x++)
+            {
+                var p = link240Bitmap.GetPixel(x, y);
+                bool hit = Math.Abs(p.Red - r) <= 40 && Math.Abs(p.Green - g) <= 40 && Math.Abs(p.Blue - b) <= 40;
+                run = hit ? run + 1 : 0;
+                if (run > best) best = run;
+            }
+        }
+        return best;
+    }
+    Check(LongestRun240("bare", 0, 0, 238, 0.55, 1.15) >= 25,
+        $"240: the bare link's underline paints in the link colour (run {LongestRun240("bare", 0, 0, 238, 0.55, 1.15)})");
+    Check(LongestRun240("author", 200, 0, 0, 0.55, 1.15) >= 25,
+        $"240: the author-coloured link's underline takes the author colour (run {LongestRun240("author", 200, 0, 0, 0.55, 1.15)})");
+    Check(LongestRun240("reset", 0, 0, 238, 0.55, 1.15) < 25,
+        $"240: the reset link paints no underline (run {LongestRun240("reset", 0, 0, 238, 0.55, 1.15)})");
+    Check(LongestRun240("underlined", 0, 0, 0, 0.55, 1.15) >= 25,
+        $"240: a <u> element's underline paints (run {LongestRun240("underlined", 0, 0, 0, 0.55, 1.15)})");
+    Check(LongestRun240("struck", 0, 0, 0, 0.35, 0.75) >= 20,
+        $"240: an <s> element's line-through paints through the glyphs (run {LongestRun240("struck", 0, 0, 0, 0.35, 0.75)})");
+    Check(LongestRun240("plain", 0, 0, 0, 0.55, 1.15) < 25,
+        $"240: plain text paints no decoration (run {LongestRun240("plain", 0, 0, 0, 0.55, 1.15)})");
+}
+else Console.WriteLine("240: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 241: list markers (leads backlog block B item 2 -- the UA
+// sheet carried no list-style-type and li was display:block,
+// so no marker concept existed anywhere: Hacker News,
+// Wikipedia and Slashdot lists all rendered without bullets
+// or numbers). The UA sheet now gives li display:list-item
+// and the list types (disc / decimal, nested ul circle then
+// square by ancestor depth), the type attribute is a
+// presentational hint, box generation computes each item's
+// marker (bullet glyph, or its counter text from the DOM
+// ordinal -- start / reversed / value included), layout
+// places the marker fragment against the item's first line
+// (outside markers hang off the border box's start edge by
+// Chrome's measured geometry; inside markers lead the line),
+// and the painter draws glyph shapes and counter text.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var list241Fetcher = new List241Fetcher();
+    using var list241View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), list241Fetcher), list241Fetcher, networkGrant);
+    await list241View.NavigateAsync(new Uri("http://list241.test/"));
+    list241View.Relayout(1280, 800);
+    string CS241(string expr, string property) => (string)list241View.Evaluate($"getComputedStyle({expr}).getPropertyValue('{property}')");
+    Check(CS241("document.getElementById('i1')", "display") == "list-item",
+        $"241: li computes to display:list-item (got {CS241("document.getElementById('i1')", "display")})");
+    Check(CS241("document.getElementById('u1')", "list-style-type") == "disc",
+        $"241: ul computes list-style-type disc (got {CS241("document.getElementById('u1')", "list-style-type")})");
+    Check(CS241("document.querySelector('#u2 ul')", "list-style-type") == "circle",
+        $"241: a nested ul computes circle (got {CS241("document.querySelector('#u2 ul')", "list-style-type")})");
+    Check(CS241("document.getElementById('o1')", "list-style-type") == "decimal",
+        $"241: ol computes list-style-type decimal (got {CS241("document.getElementById('o1')", "list-style-type")})");
+    Check(CS241("document.getElementById('o5')", "list-style-type") == "lower-alpha",
+        $"241: the type=a attribute is a presentational hint for lower-alpha (got {CS241("document.getElementById('o5')", "list-style-type")})");
+    string IdOf241(string htmlId) => list241View.Document!.GetElementById(htmlId)!.Id;
+    var boxes241 = new Dictionary<string, Fragment>();
+    foreach (var f in list241View.Layout!.Fragments)
+        if (f.Text is null && f.SourceNodeId is { } sid241 && !boxes241.ContainsKey(sid241)) boxes241[sid241] = f;
+    List<Fragment> MarkersOf241(string htmlId) => list241View.Layout!.Fragments.Where(f => f.SourceNodeId == IdOf241(htmlId) && (f.MarkerText is not null || f.MarkerGlyph is not ListMarkerGlyph.None)).ToList();
+    Check(Math.Abs(boxes241[IdOf241("i1")].BorderBox.X - 40) < 1.5,
+        $"241: the item box itself does not move (i1 x {boxes241[IdOf241("i1")].BorderBox.X}, want 40)");
+    var i1Markers = MarkersOf241("i1");
+    Check(i1Markers.Count == 1 && i1Markers[0].MarkerGlyph == ListMarkerGlyph.Disc
+        && Math.Abs(i1Markers[0].BorderBox.X - 23.9) < 1.5 && Math.Abs(i1Markers[0].BorderBox.Width - 4.8) < 0.9,
+        $"241: the disc marker sits at Chrome's measured offset (count {i1Markers.Count}, x {(i1Markers.Count > 0 ? i1Markers[0].BorderBox.X : -1)}, w {(i1Markers.Count > 0 ? i1Markers[0].BorderBox.Width : -1)})");
+    Check(MarkersOf241("n1") is [{ MarkerText: "1." }] n1m && Math.Abs(n1m[0].BorderBox.X + n1m[0].BorderBox.Width - 40) < 1.5,
+        $"241: the first ol item's counter is '1.' ending at the border edge (got {(MarkersOf241("n1").FirstOrDefault()?.MarkerText ?? "none")})");
+    Check(MarkersOf241("n2").FirstOrDefault()?.MarkerText == "2.", "241: the second ol item counts 2.");
+    Check(MarkersOf241("s7").FirstOrDefault()?.MarkerText == "7.", "241: ol start=7 begins at 7.");
+    Check(MarkersOf241("r1").FirstOrDefault()?.MarkerText == "3." && MarkersOf241("r2").FirstOrDefault()?.MarkerText == "2." && MarkersOf241("r3").FirstOrDefault()?.MarkerText == "1.",
+        "241: a reversed ol counts down from its item count (3. 2. 1.)");
+    Check(MarkersOf241("v9").FirstOrDefault()?.MarkerText == "9." && MarkersOf241("v10").FirstOrDefault()?.MarkerText == "10.",
+        "241: li value=9 sets its own ordinal and the next item follows (9. 10.)");
+    Check(MarkersOf241("nest1").FirstOrDefault()?.MarkerGlyph == ListMarkerGlyph.Circle, "241: the nested item's marker is a circle");
+    Check(MarkersOf241("sq1").FirstOrDefault()?.MarkerGlyph == ListMarkerGlyph.Square, "241: list-style-type:square gives a square marker");
+    Check(MarkersOf241("ta1").FirstOrDefault()?.MarkerText == "a." && MarkersOf241("ta2").FirstOrDefault()?.MarkerText == "b.",
+        "241: type=a counts a. b.");
+    Check(MarkersOf241("no1").Count == 0, "241: list-style:none suppresses the marker");
+    var in1Markers = MarkersOf241("in1");
+    var in1Text = list241View.Layout!.Fragments.First(f => f.Text == "inside");
+    Check(in1Markers.Count == 1 && Math.Abs(in1Markers[0].BorderBox.X - 40) < 1.5 && Math.Abs(in1Text.BorderBox.X - 60.9) < 2.5,
+        $"241: an inside marker leads the line at the content edge and the text shifts by its box (marker x {(in1Markers.Count > 0 ? in1Markers[0].BorderBox.X : -1)}, text x {in1Text.BorderBox.X})");
+    using var list241Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1280, 800));
+    list241View.Paint(list241Surface.Canvas, 1280);
+    list241Surface.Canvas.Flush();
+    using var list241Snapshot = list241Surface.Snapshot();
+    using var list241Bitmap = SkiaSharp.SKBitmap.FromImage(list241Snapshot);
+    int DarkIn241(Fragment f)
+    {
+        int count = 0;
+        for (int y = Math.Max(0, (int)f.BorderBox.Y - 1); y < Math.Min(800, f.BorderBox.Y + f.BorderBox.Height + 1); y++)
+            for (int x = Math.Max(0, (int)f.BorderBox.X - 1); x < Math.Min(1280, f.BorderBox.X + f.BorderBox.Width + 1); x++)
+            { var p = list241Bitmap.GetPixel(x, y); if (p.Red < 100 && p.Green < 100 && p.Blue < 100) count++; }
+        return count;
+    }
+    Check(i1Markers.Count == 1 && DarkIn241(i1Markers[0]) >= 8,
+        $"241: the disc paints ink (dark pixels {(i1Markers.Count > 0 ? DarkIn241(i1Markers[0]) : 0)})");
+    Check(MarkersOf241("n1") is [{ } n1Marker] && DarkIn241(n1Marker) >= 8,
+        "241: the counter text paints ink");
+}
+else Console.WriteLine("241: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 243: range-syntax media queries (leads backlog block B
+// item 3 -- Media Queries 4 comparison forms were never
+// evaluated: the media parser required a colon in every
+// parenthesized term, so (width > 1044px) made the whole
+// condition unparseable and the block dropped at every width;
+// MDN's wide layout, keyed on exactly that form, never
+// applied). The parser now reads comparison forms (feature
+// first or value first, single or chained) into range terms
+// on the query, the shared evaluation path (this context
+// backs @media in the cascade and matchMedia in the DOM
+// bindings alike) compares them, and a bare feature reads as
+// the boolean context.
+{
+    var sheet243 = CssStylesheetParser.Parse("""
+        @media (width > 1044px) { div { width: 500px } }
+        @media (400px <= width <= 1200px) { div { height: 60px } }
+        @media (width <= 600px) { div { min-height: 30px } }
+        @media screen and (height >= 700px) { div { max-height: 90px } }
+        """);
+    bool M243(int rule, double w, double h = 800) => sheet243.Rules[rule].Media is { } m && new CssMediaContext(w, h).Matches(m);
+    Check(sheet243.Rules.Count == 4, $"243: all four range-form blocks parse (rules {sheet243.Rules.Count})");
+    Check(!M243(0, 1044) && M243(0, 1045) && M243(0, 1280),
+        "243: (width > 1044px) is strict at the boundary");
+    Check(M243(1, 400) && M243(1, 1200) && !M243(1, 399) && !M243(1, 1201),
+        "243: the chained form (400px <= width <= 1200px) is inclusive at both ends");
+    Check(M243(2, 600) && !M243(2, 601), "243: (width <= 600px) includes its boundary");
+    Check(M243(3, 300, 700) && !M243(3, 300, 699), "243: (height >= 700px) composes with a media type");
+    var classic243 = CssStylesheetParser.Parse("@media (min-width: 700px) { div { width: 1px } }");
+    Check(classic243.Rules.Count == 1 && classic243.Rules[0].Media is { } cm243
+        && new CssMediaContext(700, 800).Matches(cm243) && !new CssMediaContext(699, 800).Matches(cm243),
+        "243: the classic min-width form still evaluates as before");
+    var mm243 = CssStylesheetParser.TryParseMediaCondition("(width > 1044px)");
+    Check(mm243 is not null && !new CssMediaContext(1000, 800).Matches(mm243) && new CssMediaContext(1280, 800).Matches(mm243),
+        "243: the standalone parse (matchMedia's path) evaluates range forms");
+    var bool243 = CssStylesheetParser.TryParseMediaCondition("(width)");
+    Check(bool243 is not null && new CssMediaContext(1280, 800).Matches(bool243) && !new CssMediaContext(0, 800).Matches(bool243),
+        "243: a bare (width) reads as the boolean context");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var media243Fetcher = new Media243Fetcher();
+    using var media243View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), media243Fetcher), media243Fetcher, networkGrant);
+    await media243View.NavigateAsync(new Uri("http://media243.test/"));
+    media243View.Relayout(1280, 800);
+    Fragment Fold243() => media243View.Layout!.Fragments.First(f => f.Text is null && f.SourceNodeId == media243View.Document!.GetElementById("fold")!.Id);
+    Check(Math.Abs(Fold243().BorderBox.Width - 500) < 1.5,
+        $"243: at 1280 the (width > 1044px) rule sizes the fold (w {Fold243().BorderBox.Width}, want 500)");
+    Check((string)media243View.Evaluate("String(matchMedia('(width > 1044px)').matches)") == "true",
+        "243: matchMedia agrees at 1280");
+    media243View.Relayout(800, 800);
+    Check(Math.Abs(Fold243().BorderBox.Width - 200) < 1.5,
+        $"243: at 800 the (width <= 1044px) rule sizes the fold (w {Fold243().BorderBox.Width}, want 200)");
+    Check((string)media243View.Evaluate("String(matchMedia('(width > 1044px)').matches)") == "false",
+        "243: matchMedia agrees at 800");
+}
+else Console.WriteLine("243: view part skipped (native engines unavailable)");
+
+// ---------------------------------------------------------------------
+// 244: logical properties (leads backlog block B item 4 --
+// inset-inline-start:50% on Apple's hero resolved to nothing:
+// the cascade carried no logical properties at all, so the
+// declaration sat in the computed style unread while left:50%
+// on the same element worked). The logical shorthands expand
+// at offer time (and in the var() pending pass) into logical
+// longhands, and ResolveStyle translates each logical
+// longhand onto its physical counterpart under the element's
+// direction -- horizontal-tb only: inline-start is left in
+// ltr and right in rtl, block-start is top -- competing by
+// cascade position, so a stronger physical declaration still
+// wins and a weaker one yields. Vertical writing modes are
+// out of scope (recorded with the section).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var logical244Fetcher = new Logical244Fetcher();
+    using var logical244View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), logical244Fetcher), logical244Fetcher, networkGrant);
+    await logical244View.NavigateAsync(new Uri("http://logical244.test/"));
+    logical244View.Relayout(1280, 800);
+    string IdOf244(string htmlId) => logical244View.Document!.GetElementById(htmlId)!.Id;
+    var boxes244 = new Dictionary<string, Fragment>();
+    foreach (var f in logical244View.Layout!.Fragments)
+        if (f.Text is null && f.SourceNodeId is { } sid244 && !boxes244.ContainsKey(sid244)) boxes244[sid244] = f;
+    string CS244(string id, string property) => (string)logical244View.Evaluate($"getComputedStyle(document.getElementById('{id}')).getPropertyValue('{property}')");
+    Check(Math.Abs(boxes244[IdOf244("hero")].BorderBox.X - 640) < 1.5 && Math.Abs(boxes244[IdOf244("hero")].BorderBox.Y - 10) < 1.5,
+        $"244: the Apple shape -- inset-inline-start:50% places the hero (x {boxes244[IdOf244("hero")].BorderBox.X}, y {boxes244[IdOf244("hero")].BorderBox.Y}, want 640/10)");
+    Check(CS244("hero", "left") == "50%",
+        $"244: the hero's computed left carries the translated value (got {CS244("hero", "left")})");
+    Check(Math.Abs(boxes244[IdOf244("heroR")].BorderBox.X - 540) < 1.5,
+        $"244: in rtl, inset-inline-start is the right edge (x {boxes244[IdOf244("heroR")].BorderBox.X}, want 540)");
+    Check(Math.Abs(boxes244[IdOf244("m")].BorderBox.X - 30) < 1.5,
+        $"244: margin-inline-start offsets the box (x {boxes244[IdOf244("m")].BorderBox.X}, want 30)");
+    Check(Math.Abs(boxes244[IdOf244("mi")].BorderBox.X - 12) < 1.5,
+        $"244: the two-value margin-inline shorthand takes start first (x {boxes244[IdOf244("mi")].BorderBox.X}, want 12)");
+    Check(Math.Abs(boxes244[IdOf244("b")].BorderBox.Width - 56) < 1.5 && CS244("b", "border-left-width") == "6px",
+        $"244: border-inline-start lands on the left border in ltr (w {boxes244[IdOf244("b")].BorderBox.Width}, border-left-width {CS244("b", "border-left-width")})");
+    Check(Math.Abs(boxes244[IdOf244("sz")].BorderBox.Width - 120) < 1.5 && Math.Abs(boxes244[IdOf244("sz")].BorderBox.Height - 33) < 1.5,
+        $"244: inline-size / block-size size the box (w {boxes244[IdOf244("sz")].BorderBox.Width}, h {boxes244[IdOf244("sz")].BorderBox.Height}, want 120/33)");
+    Check(Math.Abs(boxes244[IdOf244("winA")].BorderBox.X - 640) < 1.5,
+        $"244: at equal strength the later declaration wins -- left then inset-inline-start takes the logical (x {boxes244[IdOf244("winA")].BorderBox.X}, want 640)");
+    Check(Math.Abs(boxes244[IdOf244("winB")].BorderBox.X - 10) < 1.5,
+        $"244: at equal strength the later declaration wins -- inset-inline-start then left takes the physical (x {boxes244[IdOf244("winB")].BorderBox.X}, want 10)");
+    Check(Math.Abs(boxes244[IdOf244("pd")].ContentBox.X - (boxes244[IdOf244("pd")].BorderBox.X + 25)) < 1.5,
+        $"244: padding-inline-start insets the content (content x {boxes244[IdOf244("pd")].ContentBox.X}, border x {boxes244[IdOf244("pd")].BorderBox.X})");
+}
+else Console.WriteLine("244: skipped (native engines unavailable)");
+
+// ---------------------------------------------------------------------
+// 245: JS-delivered stylesheets -- the ResourceLoader shape
+// (leads backlog block B item 5, the Codex stylesheet-
+// application gap on Wikimedia Commons). MediaWiki's loader
+// buffers each module's CSS and flushes it into a <style>
+// element on the next animation frame (addEmbeddedCSS ->
+// requestAnimationFrame -> newStyleTag: createElement +
+// createTextNode + appendChild to head); modules with styles
+// are not "ready" -- and the Codex appearance menu does not
+// finish building -- until the flush's callbacks fire. The
+// fixture reproduces that delivery shape exactly, with the
+// Codex radio rule itself as the payload's second half: if
+// the flushed sheet lands, the input takes its Codex box.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var dyn245Fetcher = new Dyn245Fetcher();
+    using var dyn245View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), dyn245Fetcher), dyn245Fetcher, networkGrant);
+    var clock245 = new ManualClock();
+    dyn245View.SetAnimationClock(clock245);
+    await dyn245View.NavigateAsync(new Uri("http://dyn245.test/"));
+    await dyn245View.RunScriptsAsync();
+    Fragment BoxOf245(string id) => dyn245View.Layout!.Fragments.First(f => f.Text is null && f.SourceNodeId == dyn245View.Document!.GetElementById(id)!.Id);
+    dyn245View.Relayout(1280, 800);
+    Check(Math.Abs(BoxOf245("ctl").BorderBox.Width - 222) < 1.5,
+        $"245: a style element inserted directly by script applies (control; ctl width {BoxOf245("ctl").BorderBox.Width}, want 222)");
+    Check(BoxOf245("t").BorderBox.Width > 1000,
+        $"245: before the frame, the buffered sheet has not applied (t width {BoxOf245("t").BorderBox.Width})");
+    clock245.Advance(TimeSpan.FromMilliseconds(50));
+    dyn245View.PulseAnimationFrame();
+    for (int i = 0; i < 50; i++) { dyn245View.PumpScriptTasks(); await Task.Delay(10); }
+    Check((string)dyn245View.Evaluate("String(window.__flushed245)") == "true",
+        "245: the animation-frame flush ran");
+    dyn245View.Relayout(1280, 800);
+    Check(Math.Abs(BoxOf245("t").BorderBox.Width - 333) < 1.5,
+        $"245: the rAF-flushed sheet applies (t width {BoxOf245("t").BorderBox.Width}, want 333)");
+    Check(Math.Abs(BoxOf245("cdxi").BorderBox.Width - 20) < 1.5,
+        $"245: the Codex radio input takes its sheet width through the same path (width {BoxOf245("cdxi").BorderBox.Width}, want 20)");
+}
+else Console.WriteLine("245: skipped (native engines unavailable)");
 
 
 
@@ -23018,6 +23313,223 @@ sealed class Grad221Fetcher : PageFetcher
 /// the document, and the same generated 40x40 tile served at each
 /// base's resolution (and deliberately NOT at the wrong one).
 /// Requested paths are recorded.</summary>
+sealed class Media243Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+#fold{height:50px;background:#336699}
+@media (width > 1044px){#fold{width:500px}}
+@media (width <= 1044px){#fold{width:200px}}
+</style></head><body>
+<div id="fold"></div>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+sealed class Dyn245Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0}</style>
+<script>
+var s0 = document.createElement('style');
+s0.appendChild(document.createTextNode('#ctl{width:222px}'));
+document.head.appendChild(s0);
+</script>
+</head><body>
+<div id="ctl" style="height:30px"></div>
+<div id="t" style="height:30px"></div>
+<label class="cdx-radio"><input id="cdxi" class="cdx-radio__input" type="radio"><span class="cdx-radio__icon"></span></label>
+<script>
+window.__flushed245 = false;
+var buf245 = '#t{width:333px}.cdx-radio__input{opacity:0;position:absolute;left:0;min-width:20px;min-height:20px;width:calc(var(--font-size-medium,1rem) + 4px);height:calc(var(--font-size-medium,1rem) + 4px)}';
+requestAnimationFrame(function () {
+  var s = document.createElement('style');
+  s.appendChild(document.createTextNode(buf245));
+  document.head.appendChild(s);
+  window.__flushed245 = true;
+});
+</script>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+
+sealed class Logical244Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff;font-family:Arial}
+#hero{position:absolute;inset-inline-start:50%;inset-block-start:10px;width:100px;height:40px;background:#336699}
+#heroR{position:absolute;inset-inline-start:50%;top:60px;width:100px;height:40px;direction:rtl;background:#336699}
+#m{margin-inline-start:30px;width:50px;height:20px;background:#993366}
+#mi{margin-inline:12px 20px;width:50px;height:20px;background:#993366}
+#b{border-inline-start:6px solid rgb(1, 2, 3);width:50px;height:20px;background:#eeeeee}
+#sz{inline-size:120px;block-size:33px;background:#eeeeee}
+#winA{position:absolute;left:10px;inset-inline-start:50%;top:120px;width:50px;height:20px;background:#336699}
+#winB{position:absolute;inset-inline-start:50%;left:10px;top:160px;width:50px;height:20px;background:#336699}
+#pd{padding-inline-start:25px;width:50px;height:20px;background:#eeeeee}
+</style></head><body>
+<div id="hero"></div>
+<div id="heroR"></div>
+<div id="m"></div>
+<div id="mi"></div>
+<div id="b"></div>
+<div id="sz"></div>
+<div id="winA"></div>
+<div id="winB"></div>
+<div id="pd">x</div>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+
+sealed class List241Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff;font-family:Arial;font-size:16px}
+</style></head><body>
+<ul id="u1"><li id="i1">one</li><li id="i2">two</li></ul>
+<ol id="o1"><li id="n1">first</li><li id="n2">second</li></ol>
+<ol id="o2" start="7"><li id="s7">seven</li></ol>
+<ol id="o3" reversed><li id="r1">rfirst</li><li id="r2">rsecond</li><li id="r3">rthird</li></ol>
+<ul id="u2"><li>outer<ul><li id="nest1">nested</li></ul></li></ul>
+<ol id="o4"><li value="9" id="v9">nine</li><li id="v10">ten</li></ol>
+<ul id="u3" style="list-style-type:square"><li id="sq1">square item</li></ul>
+<ul id="u4" style="list-style-position:inside"><li id="in1">inside item</li></ul>
+<ol id="o5" type="a"><li id="ta1">alpha</li><li id="ta2">beta</li></ol>
+<ul id="u5" style="list-style:none"><li id="no1">no marker</li></ul>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+
+sealed class Link240Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff;font-family:Arial}
+div{font-size:20px;line-height:30px}
+#author a{color:rgb(200, 0, 0)}
+#reset a{text-decoration:none}
+#anylink a:-webkit-any-link{color:rgb(1, 2, 3)}
+</style></head><body>
+<div><a id="a1" href="/x">bare link</a></div>
+<div id="author"><a id="a2" href="/x">author link</a></div>
+<div id="reset"><a id="a3" href="/x">reset link</a></div>
+<div id="anylink"><a id="a4" href="/x">anylink rule</a></div>
+<div><u id="u1">underlined</u> <s id="s1">struck</s></div>
+<div>plain text</div>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
 sealed class Bg239Fetcher : PageFetcher
 {
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Requested = new();

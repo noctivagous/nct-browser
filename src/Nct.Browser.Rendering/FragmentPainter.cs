@@ -262,6 +262,29 @@ public static class FragmentPainter
                     BorderPaint.Paint(canvas, skRect, style, legendGap);
                 }
                 BorderPaint.PaintOutline(canvas, skRect, style);
+                // A list marker glyph (leads backlog block B item
+                // 2): the fragment's rect IS the measured ink
+                // square (0.3em, placed by layout); the shape is
+                // inscribed in it, in the item's text colour.
+                if (fragment.MarkerGlyph is not ListMarkerGlyph.None)
+                {
+                    using var markerPaint = new SKPaint { Color = ParseColor(style?.Get("color")) ?? SKColors.Black, IsAntialias = true };
+                    float markerCx = (float)(rect.X + rect.Width / 2), markerCy = (float)(rect.Y + rect.Height / 2), markerR = (float)(rect.Width / 2);
+                    switch (fragment.MarkerGlyph)
+                    {
+                        case ListMarkerGlyph.Disc:
+                            canvas.DrawCircle(markerCx, markerCy, markerR, markerPaint);
+                            break;
+                        case ListMarkerGlyph.Circle:
+                            markerPaint.Style = SKPaintStyle.Stroke;
+                            markerPaint.StrokeWidth = Math.Max(1f, markerR / 3f);
+                            canvas.DrawCircle(markerCx, markerCy, markerR - markerPaint.StrokeWidth / 2, markerPaint);
+                            break;
+                        case ListMarkerGlyph.Square:
+                            canvas.DrawRect(new SKRect((float)rect.X, (float)rect.Y, (float)(rect.X + rect.Width), (float)(rect.Y + rect.Height)), markerPaint);
+                            break;
+                    }
+                }
                 // Form controls: the background and border above are the
                 // control's chrome (from the UA sheet); the host's
                 // control state paints the content — value or label,
@@ -322,6 +345,7 @@ public static class FragmentPainter
                     if (drawWatch is not null) PaintTrace.DrawMs += drawWatch.ElapsedMilliseconds;
                     advance += shaped.Width;
                 }
+                PaintTextDecorations(canvas, document, styles, fragment, rect.X + fragment.GlyphOffsetX, rect.X + advance, baselineY, font, fontSize, textPaint.Color);
                 if (textWatch is not null) PaintTrace.TextMs += textWatch.ElapsedMilliseconds;
             }
             if (transformed) canvas.Restore();
@@ -529,6 +553,89 @@ public static class FragmentPainter
                 PaintCentered(canvas, names[i], popup.Face, popup.FontSize, cx + m.Cell / 2, cy, m.Row, white);
             }
             else PaintCentered(canvas, names[i], popup.Face, popup.FontSize, cx + m.Cell / 2, cy, m.Row, text);
+        }
+    }
+
+    /// <summary>Paints a text fragment's decorations (CSS Text
+    /// Decoration): the underline / overline / line-through lines
+    /// the nearest decoration-carrying ancestor-or-self element
+    /// establishes. Decorations are not inherited as a property --
+    /// the element that declares one draws it across its inline
+    /// descendants' text -- so the carrier is found by walking the
+    /// fragment's ancestry to the first element whose computed
+    /// text-decoration-line is present and not none (an element's
+    /// own none adds no decoration of its own; it does not erase
+    /// an ancestor's). The walk stops at an out-of-flow or atomic
+    /// boundary (a floated, absolutely positioned or inline-block
+    /// ancestor starts an independent formatting context the
+    /// decoration does not cross). The line colour is the
+    /// carrier's text-decoration-color, or its color when the
+    /// decoration colour is currentcolor (the initial value);
+    /// thickness is the carrier's text-decoration-thickness, or
+    /// the font's own underline thickness for auto / from-font.
+    /// Only the solid style is drawn; double / dotted / dashed /
+    /// wavy read as solid (recorded with leads block B item 1).</summary>
+    private static void PaintTextDecorations(SKCanvas canvas, BrowserDocument? document, IReadOnlyDictionary<string, ComputedStyle> styles, Fragment fragment, double x0, double x1, double baselineY, SKFont font, double fontSize, SKColor textColor)
+    {
+        if (document is null || fragment.SourceNodeId is not { } startId || x1 - x0 < 0.5) return;
+        ComputedStyle? carrier = null;
+        string? line = null;
+        var node = document.GetById(startId);
+        bool self = true;
+        while (node is not null)
+        {
+            if (node.Kind == BrowserNodeKind.Element && styles.TryGetValue(node.Id, out var style))
+            {
+                if (!self)
+                {
+                    var display = style.Get("display");
+                    if (style.Get("float") is "left" or "right"
+                        || style.Get("position") is "absolute" or "fixed"
+                        || display is "inline-block" or "inline-table" or "inline-flex" or "inline-grid")
+                        break;
+                }
+                if (style.Get("text-decoration-line") is { } declared
+                    && !declared.Trim().Equals("none", StringComparison.OrdinalIgnoreCase))
+                { carrier = style; line = declared; break; }
+            }
+            self = false;
+            node = node.Parent;
+        }
+        if (carrier is null || line is null) return;
+        var metrics = font.Metrics;
+        double thickness = metrics.UnderlineThickness is { } fontThickness && fontThickness > 0
+            ? fontThickness : Math.Max(1, fontSize * 0.05);
+        if (carrier.Get("text-decoration-thickness") is { } thicknessRaw
+            && !thicknessRaw.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase)
+            && !thicknessRaw.Trim().Equals("from-font", StringComparison.OrdinalIgnoreCase)
+            && CssCalc.TryParse(thicknessRaw, out var thicknessCalc)
+            && thicknessCalc.ResolveLength(new CssLengthContext(fontSize, fontSize, null, 1280, 800)) is { } thicknessPx
+            && thicknessPx > 0)
+            thickness = thicknessPx;
+        var color = textColor;
+        if (carrier.Get("text-decoration-color") is { } decorationColor
+            && !decorationColor.Trim().Equals("currentcolor", StringComparison.OrdinalIgnoreCase)
+            && ParseColor(decorationColor) is { } parsedDecoration) color = parsedDecoration;
+        else if (ParseColor(carrier.Get("color")) is { } carrierColor) color = carrierColor;
+        using var paint = new SKPaint { Color = color, IsAntialias = true };
+        void Bar(double top) => canvas.DrawRect(new SKRect((float)x0, (float)top, (float)x1, (float)(top + thickness)), paint);
+        foreach (var part in line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            switch (part.ToLowerInvariant())
+            {
+                case "underline":
+                    double offset = metrics.UnderlinePosition is { } fontPosition ? fontPosition : Math.Max(1, fontSize * 0.08);
+                    Bar(baselineY + offset);
+                    break;
+                case "line-through":
+                    double strike = metrics.XHeight > 0 ? metrics.XHeight / 2 : fontSize * 0.26;
+                    Bar(baselineY - strike - thickness / 2);
+                    break;
+                case "overline":
+                    double cap = metrics.CapHeight > 0 ? metrics.CapHeight : fontSize * 0.72;
+                    Bar(baselineY - cap - thickness);
+                    break;
+            }
         }
     }
 
