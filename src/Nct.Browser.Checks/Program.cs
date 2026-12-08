@@ -17067,6 +17067,30 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"232: page: the hidden label keeps its size (h1 w {W232("h1")}, want 1)");
 }
 else Console.WriteLine("232: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// Section 233: a clearing line break pushes the following line below
+// the floats it clears, and extends its container when it is the last
+// content. Chrome-pinned (simple-first geometry stage, step 9 residue
+// S9-6: the sqlite.org trailing <br clear="both">).
+// ---------------------------------------------------------------------
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var cb233Fetcher = new ClearBr233Fetcher();
+    using var cb233View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), cb233Fetcher), cb233Fetcher, networkGrant);
+    await cb233View.NavigateAsync(new Uri("http://cb233.test/"));
+    cb233View.Relayout(1280, 800);
+    double X233(string id) => double.Parse((string)cb233View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double Y233(string id) => double.Parse((string)cb233View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    double H233(string id) => double.Parse((string)cb233View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(H233("c1") - 340) < 0.6,
+        $"233: page: the container extends over the cleared line (c1 h {H233("c1")}, want 340)");
+    Check(Math.Abs(Y233("a1") - Y233("c1") - 321) < 0.6,
+        $"233: page: the line after a clearing break sits at the floats' margin-box bottom (a1 dy {Y233("a1") - Y233("c1")}, want 321)");
+    Check(Math.Abs(H233("c3") - 320) < 0.6,
+        $"233: page: a trailing clearing break extends its container to the floats' bottom (c3 h {H233("c3")}, want 320)");
+}
+else Console.WriteLine("233: skipped (native engines unavailable)");
+
 
 
 
@@ -21977,6 +22001,44 @@ sealed class FlexColumn226Fetcher : PageFetcher
 
 
 
+
+
+/// <summary>Serves the section 233 page: a clearing break with
+/// content after it, and a trailing clearing break (the sqlite.org
+/// shape).</summary>
+sealed class ClearBr233Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }"
+        + ".fl { float: right; width: 200px; height: 300px; margin: 10px; background: #ddd; }"
+        + ".fl3 { float: right; width: 200px; height: 300px; margin: 10px; background: #ddd; }"
+        + "#c1 p, #c3 p { margin: 0; }"
+        + "</style></head><body>"
+        + "<div id=\"c1\"><div class=\"fl\"></div><p>Short content.</p><br id=\"b1\" clear=\"both\"><span id=\"a1\">after</span></div>"
+        + "<div id=\"c3\"><div class=\"fl3\"></div><p>Short content.</p><br id=\"b3\" clear=\"both\"></div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
 
 /// <summary>Serves the section 232 page: text-indent in its length,
 /// percentage and negative forms, plus a positioned span nested inside
