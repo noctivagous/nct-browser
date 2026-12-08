@@ -18637,6 +18637,163 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 else Console.WriteLine("261: skipped (no Lexbor/JSC)");
 
 
+// 262: SVG dump emission (R7, emit arm). NCT's layout boxes the
+// SVG-internal classes its geometry provider evaluates -- shapes,
+// g-unions, nested-svg unions and boxable uses -- and the layout
+// dump emits each as the union of its fragments by source node,
+// like any other box. Pinned here at the dump's inputs (the
+// fragments) and at the dump's selection rule (the union mirror),
+// so a future change that silently drops an emitted class fails.
+// Text and textPath make no fragment (the provider has no text
+// case); zero-area fill geometry, empty containers, defs
+// originals, style-display:none subtrees, dangling uses and uses
+// of text make none either. Those classes are the compare's
+// coverage taxonomy, pinned in section 263.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var svg262Fetcher = new Svg262Fetcher();
+    using var view262 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), svg262Fetcher), svg262Fetcher, networkGrant);
+    await view262.NavigateAsync(new Uri("http://svg262.test/"));
+    await view262.RunScriptsAsync();
+    view262.Relayout(1280, 800);
+    bool B262(string s) => (view262.Evaluate(s) as string ?? "") == "yes";
+    Nct.Layout.Rect Frag262(string id)
+    {
+        var node = view262.Document!.GetElementById(id)!;
+        return view262.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+    }
+    bool HasFrag262(string id)
+    {
+        var node = view262.Document!.GetElementById(id);
+        return node is not null && view262.Layout!.Fragments.Any(f => f.SourceNodeId == node.Id && f.Text is null);
+    }
+    bool Near262(double a, double b) => Math.Abs(a - b) < 0.6;
+    bool Box262(string id, double x, double y, double w, double h)
+    {
+        var r = Frag262(id);
+        return Near262(r.X, x) && Near262(r.Y, y) && Near262(r.Width, w) && Near262(r.Height, h);
+    }
+    Check(Box262("p1", 10, 10, 100, 50), "262: a path fragments at its geometry bounds (p1 100x50 at 10,10)");
+    Check(Box262("r1", 130, 10, 100, 50), "262: a rect fragments at its attribute box (r1 100x50 at 130,10)");
+    Check(Box262("pg1", 250, 10, 60, 50), "262: a polygon fragments at its points union (pg1 60x50 at 250,10)");
+    Check(Box262("pl1", 300, 100, 150, 60), "262: a polyline fragments at its points union (pl1 150x60 at 300,100)");
+    Check(Box262("c1", 345, 10, 50, 50), "262: a circle fragments at its bounding square (c1 50x50 at 345,10)");
+    Check(Box262("l1", 10, 100, 100, 60), "262: a diagonal line fragments at its endpoints union (l1 100x60 at 10,100)");
+    Check(Box262("e1", 130, 100, 100, 60), "262: an ellipse fragments at its bounding box (e1 100x60 at 130,100)");
+    Check(Box262("u1", 10, 310, 60, 40) && Box262("u2", 100, 310, 30, 30) && Box262("uxl", 200, 310, 30, 30),
+        "262: a use fragments at its target bounds plus x/y, through href and xlink:href alike (u1 60x40, u2/uxl 30x30)");
+    Check(Box262("u3", 150, 310, 30, 30), "262: a use of a g fragments at the referenced union (u3 30x30 at 150,310)");
+    Check(Box262("g1", 10, 610, 150, 90) && Box262("g2", 100, 610, 60, 90),
+        "262: a g fragments as the union of its children, transforms composed (g1 150x90, g2 60x90)");
+    Check(Box262("gc1", 120, 610, 40, 40) && Box262("gp1", 100, 670, 60, 30),
+        "262: children under a translated g carry the translation (gc1 40x40 at 120,610; gp1 60x30 at 100,670)");
+    Check(Box262("ns1", 300, 610, 40, 40) && Box262("nr1", 300, 610, 40, 40),
+        "262: a nested svg with filling content fragments at the mapped union, child with it (ns1/nr1 40x40 at 300,610)");
+    Check(Box262("s1", 0, 0, 500, 300) && Box262("s2", 0, 300, 500, 300)
+        && Box262("s3", 0, 600, 500, 300) && Box262("s4", 0, 900, 400, 200),
+        "262: the svg roots fragment at their viewports (s1/s2/s3 500x300, s4 400x200)");
+    // The dump's selection rule, mirrored: keep one entry per
+    // source node that owns a positive-area, non-marker fragment
+    // (text runs, markers, the root element and zero-area boxes
+    // never reach the dump's element walk). The emitted set is
+    // exactly the emitted classes above -- nothing unboxable leaks
+    // in, nothing emitted drops out.
+    var all262 = view262.Document!.Descendants(view262.Document!.DocumentNode)
+        .Where(n => n.Kind == BrowserNodeKind.Element).ToList();
+    var bySid262 = new Dictionary<string, BrowserDocument.Node>();
+    foreach (var n in all262) bySid262[n.Id] = n;
+    var rootSid262 = all262[0].Id;
+    var emittedIds262 = new HashSet<string>();
+    foreach (var frag in view262.Layout!.Fragments)
+    {
+        if (frag.SourceNodeId is not { } sid) continue;
+        // Text runs key by their text node and markers by theirs:
+        // the dump's element walk passes over both, as it does
+        // over the root element and zero-area boxes.
+        if (frag.Text is not null) continue;
+        if (frag.MarkerText is not null || frag.MarkerGlyph != Nct.Layout.Browser.ListMarkerGlyph.None) continue;
+        var r = frag.BorderBox;
+        if (r.Width <= 0 || r.Height <= 0) continue;
+        if (!bySid262.TryGetValue(sid, out var nd)) continue;
+        if (sid == rootSid262) continue;
+        emittedIds262.Add(nd.GetAttribute("id") ?? "<" + nd.Name + ">");
+    }
+    var wantIds262 = new HashSet<string> { "<body>", "s1", "s2", "s3", "s4", "p1", "r1", "pg1", "pl1", "c1", "l1", "e1",
+        "u1", "u2", "u3", "uxl", "g1", "gr1", "g2", "gc1", "gp1", "ns1", "nr1" };
+    Check(emittedIds262.SetEquals(wantIds262),
+        "262: the dump rule emits exactly the emitted classes (missing: " +
+        string.Join(",", wantIds262.Except(emittedIds262)) + "; extra: " + string.Join(",", emittedIds262.Except(wantIds262)) + ")");
+    Check(!HasFrag262("t1") && !HasFrag262("ts1") && !HasFrag262("ts2") && !HasFrag262("t2") && !HasFrag262("tp1") && !HasFrag262("deft"),
+        "262: text, tspan and textPath make no fragment (the provider has no text case)");
+    Check(!HasFrag262("gempty") && !HasFrag262("defp") && !HasFrag262("pdn") && !HasFrag262("ubad") && !HasFrag262("utext"),
+        "262: empty containers, defs originals, display:none subtrees, dangling uses and uses of text make no fragment");
+    var rzNode262 = view262.Document!.GetElementById("rzero")!;
+    Check(view262.Layout!.Fragments.Where(f => f.SourceNodeId == rzNode262.Id && f.Text is null)
+        .All(f => f.BorderBox.Width <= 0 || f.BorderBox.Height <= 0),
+        "262: a zero-area shape contributes no positive-area fragment, so the dump rule skips it");
+    Check(B262("(function(){ var r = document.getElementById('p1').getBoundingClientRect(); return (r.x === 10 && r.y === 10 && r.width === 100 && r.height === 50) ? 'yes' : 'no'; })()"),
+        "262: the script surface reads the emitted path box (p1 100x50 at 10,10)");
+    Check(B262("(function(){ var r = document.getElementById('u1').getBoundingClientRect(); var g = document.getElementById('g1').getBoundingClientRect(); return (r.x === 10 && r.y === 310 && r.width === 60 && g.width === 150) ? 'yes' : 'no'; })()"),
+        "262: the script surface reads the emitted use and g-union boxes (u1 60 wide, g1 150 wide)");
+    Console.WriteLine("svg dump emission checks passed");
+}
+else Console.WriteLine("262: skipped (no Lexbor/JSC)");
+
+// ---------------------------------------------------------------------
+// 263: SVG coverage classes (R7, classify arm). Unpaired SVG-internal
+// boxes route to text / use-shadow / shape by tag; anything else
+// stays divergence. Pinned here against SvgCoverage itself -- the
+// exact unit the layout-compare instrument calls -- so a future
+// change that silently re-folds a coverage class into divergence
+// fails. Pure Core contract: no page, no natives needed.
+Check(SvgCoverage.ClassFor("tspan") == "text" && SvgCoverage.ClassFor("TEXT") == "text"
+    && SvgCoverage.ClassFor("textPath") == "text" && SvgCoverage.ClassFor("TEXTPATH") == "text",
+    "263: text, tspan and textPath (any case) are the text coverage class");
+Check(SvgCoverage.ClassFor("use") == "use-shadow" && SvgCoverage.ClassFor("USE") == "use-shadow",
+    "263: use (any case) is the use-shadow coverage class");
+Check(SvgCoverage.ClassFor("svg") == "shape" && SvgCoverage.ClassFor("g") == "shape"
+    && SvgCoverage.ClassFor("path") == "shape" && SvgCoverage.ClassFor("RECT") == "shape"
+    && SvgCoverage.ClassFor("polygon") == "shape" && SvgCoverage.ClassFor("Polyline") == "shape"
+    && SvgCoverage.ClassFor("circle") == "shape" && SvgCoverage.ClassFor("ELLIPSE") == "shape"
+    && SvgCoverage.ClassFor("line") == "shape" && SvgCoverage.ClassFor("G") == "shape",
+    "263: svg, g and the geometry leaves (any case) are the shape coverage class");
+Check(SvgCoverage.ClassFor("div") is null && SvgCoverage.ClassFor("SPAN") is null && SvgCoverage.ClassFor("a") is null
+    && SvgCoverage.ClassFor("BUTTON") is null && SvgCoverage.ClassFor("img") is null
+    && SvgCoverage.ClassFor("") is null && SvgCoverage.ClassFor(null) is null,
+    "263: HTML tags, the empty tag and a missing tag are not coverage (they stay divergence)");
+{
+    var chrome263 = new List<(string StableId, string? Tag)>
+    {
+        ("id:t1", "text"), ("id:ts1", "TSPAN"), ("id:tp1", "textPath"),
+        ("id:u1", "use"), ("id:p1", "path"), ("id:g1", "G"), ("id:s1", "svg"),
+        ("id:d1", "div"), ("id:a1", "A"), ("id:x1", null),
+    };
+    var nct263 = new List<(string StableId, string? Tag)>
+    {
+        ("id:g2", "g"), ("id:r2", "RECT"), ("id:b2", "button"),
+    };
+    var part263 = SvgCoverage.Partition(chrome263, nct263);
+    Check(part263.Chrome.Text.Count == 3 && part263.Chrome.Text[0] == "id:t1"
+        && part263.Chrome.Text[1] == "id:ts1" && part263.Chrome.Text[2] == "id:tp1",
+        "263: chrome-side text boxes land in the text bucket in input order");
+    Check(part263.Chrome.UseShadow.Count == 1 && part263.Chrome.UseShadow[0] == "id:u1",
+        "263: a chrome-side use lands in the use-shadow bucket");
+    Check(part263.Chrome.Shape.Count == 3 && part263.Chrome.Shape[0] == "id:p1"
+        && part263.Chrome.Shape[1] == "id:g1" && part263.Chrome.Shape[2] == "id:s1",
+        "263: chrome-side svg, g and path land in the shape bucket in input order");
+    Check(part263.Chrome.Divergence.Count == 3 && part263.Chrome.Divergence[0] == "id:d1"
+        && part263.Chrome.Divergence[1] == "id:a1" && part263.Chrome.Divergence[2] == "id:x1",
+        "263: HTML and untagged chrome-side boxes stay divergence in input order");
+    Check(part263.Nct.Shape.Count == 2 && part263.Nct.Shape[0] == "id:g2" && part263.Nct.Shape[1] == "id:r2"
+        && part263.Nct.Divergence.Count == 1 && part263.Nct.Divergence[0] == "id:b2"
+        && part263.Nct.Text.Count == 0 && part263.Nct.UseShadow.Count == 0,
+        "263: the nct side partitions symmetrically (g/rect to shape, button to divergence)");
+    var empty263 = SvgCoverage.Partition([], []);
+    Check(empty263.Chrome.Text.Count == 0 && empty263.Chrome.UseShadow.Count == 0 && empty263.Chrome.Shape.Count == 0
+        && empty263.Chrome.Divergence.Count == 0 && empty263.Nct.Divergence.Count == 0,
+        "263: empty unpaired sets partition to empty buckets");
+}
+Console.WriteLine("svg coverage classification checks passed");
 
 
 
@@ -25354,4 +25511,57 @@ sealed class ControlMetrics261Fetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
             Encoding.UTF8.GetBytes(uri.AbsolutePath == "/quirks" ? Quirks : Std)));
+}
+sealed class Svg262Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; }
+svg { display: block; }
+</style></head><body>
+<svg id="s1" width="500" height="300" xmlns="http://www.w3.org/2000/svg">
+  <path id="p1" d="M10,10 L110,10 L110,60 L10,60 Z"/>
+  <rect id="r1" x="130" y="10" width="100" height="50"/>
+  <polygon id="pg1" points="250,10 310,10 310,60 250,60"/>
+  <polyline id="pl1" points="300,100 350,160 400,100 450,160"/>
+  <circle id="c1" cx="370" cy="35" r="25"/>
+  <line id="l1" x1="10" y1="100" x2="110" y2="160"/>
+  <ellipse id="e1" cx="180" cy="130" rx="50" ry="30"/>
+  <rect id="rzero" x="250" y="100" width="0" height="40"/>
+  <g id="gempty"></g>
+</svg>
+<svg id="s2" width="500" height="300" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <path id="defp" d="M0,0 L60,0 L60,40 L0,40 Z"/>
+    <rect id="defr" x="0" y="0" width="30" height="30"/>
+    <g id="defg"><circle id="defc" cx="15" cy="15" r="15"/></g>
+    <text id="deft" x="0" y="0" font-size="16">label</text>
+  </defs>
+  <use id="u1" href="#defp" x="10" y="10"/>
+  <use id="u2" href="#defr" x="100" y="10"/>
+  <use id="u3" href="#defg" x="150" y="10"/>
+  <use id="uxl" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#defr" x="200" y="10"/>
+  <use id="ubad" href="#no-such-id" x="250" y="10"/>
+  <use id="utext" href="#deft" x="300" y="10"/>
+  <path id="pdn" style="display:none" d="M0,0 L10,0 L10,10 Z"/>
+</svg>
+<svg id="s3" width="500" height="300" xmlns="http://www.w3.org/2000/svg">
+  <g id="g1">
+    <rect id="gr1" x="10" y="10" width="80" height="40"/>
+    <g id="g2" transform="translate(100,0)">
+      <circle id="gc1" cx="40" cy="30" r="20"/>
+      <path id="gp1" d="M0,70 L60,70 L30,100 Z"/>
+    </g>
+  </g>
+  <svg id="ns1" x="300" y="10" width="40" height="40" viewBox="0 0 10 10"><rect id="nr1" x="0" y="0" width="10" height="10"/></svg>
+</svg>
+<svg id="s4" width="400" height="200" xmlns="http://www.w3.org/2000/svg">
+  <text id="t1" x="10" y="50" font-size="20">Hello <tspan id="ts1">World</tspan><tspan id="ts2"> Again</tspan></text>
+  <defs><path id="tcurve" d="M10,150 C100,50 300,50 390,150"/></defs>
+  <text id="t2" font-size="16"><textPath id="tp1" href="#tcurve">Curved label here</textPath></text>
+</svg>
+</body></html>
+""";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }

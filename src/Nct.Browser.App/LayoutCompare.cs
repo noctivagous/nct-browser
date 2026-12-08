@@ -70,6 +70,15 @@ namespace Nct.Browser.App;
 /// consent page against the app shell is not a layout mismatch).
 /// The parser is strict: a missing or non-numeric rect component
 /// is a malformed record, never a silent zero.
+///
+/// COVERAGE (Stage 2, R7). Unpaired SVG-internal boxes are named
+/// coverage classes, not layout divergence: text (text/tspan/
+/// textpath, which NCT never boxes), use-shadow (use elements
+/// whose referenced content NCT cannot evaluate), shape (svg/g
+/// and geometry leaves left unpaired). They leave the
+/// only-on-one-side lists, land in coverage.svg by class, and do
+/// not count toward the mismatch verdict; paired boxes of any
+/// tag still compare geometrically.
 /// </summary>
 public static class LayoutCompare
 {
@@ -970,6 +979,14 @@ public static class LayoutCompare
             }
             return map;
         }
+        static Dictionary<string, string?> FirstTag(List<Box> boxes)
+        {
+            var map = new Dictionary<string, string?>(StringComparer.Ordinal);
+            foreach (var box in boxes) map.TryAdd(box.StableId, box.TagName);
+            return map;
+        }
+        var nctTag = FirstTag(nct.Elements);
+        var chromeTag = FirstTag(chrome.Elements);
         var nctById = Group(nct.Elements);
         var chromeById = Group(chrome.Elements);
         var pairs = new List<Pair>();
@@ -1061,6 +1078,18 @@ public static class LayoutCompare
             for (int i = 0; i < ours.Count; i++) if (!usedOurs[i] && !consumedOurs[i]) onlyInNct.Add(id);
             for (int j = 0; j < theirs.Count; j++) if (!usedTheirs[j] && !consumedTheirs[j]) onlyInChrome.Add(id);
         }
+        // ---- SVG coverage (Stage 2, R7) --------------------------------
+        // Unpaired SVG-internal boxes are named coverage classes
+        // (text / use-shadow / shape), not layout divergence: route
+        // them out of the only-on-one-side lists by tag, and run the
+        // verdict on the divergence remainder only. Paired boxes are
+        // untouched -- a class both sides box still compares
+        // geometrically, whatever its tag.
+        var svgCoverage = SvgCoverage.Partition(
+            onlyInChrome.Select(id => (id, chromeTag.GetValueOrDefault(id))),
+            onlyInNct.Select(id => (id, nctTag.GetValueOrDefault(id))));
+        onlyInNct = svgCoverage.Nct.Divergence.ToList();
+        onlyInChrome = svgCoverage.Chrome.Divergence.ToList();
         int missing = onlyInNct.Count + onlyInChrome.Count;
 
         // ---- categories ----------------------------------------------
@@ -1202,7 +1231,12 @@ public static class LayoutCompare
 
         var report = new
         {
-            schemaVersion = 1,
+            // Schema 2 (Stage 2, R7): adds coverage.svg (the named
+            // SVG coverage classes) and the summary's
+            // coverageOnlyInNct / coverageOnlyInChrome counts; the
+            // top-level onlyInNct / onlyInChrome lists and counts
+            // now carry divergence only.
+            schemaVersion = 2,
             kind = "layout-compare",
             url = nct.Url,
             verdict = new { @class = verdict, exitCode, reasons },
@@ -1229,6 +1263,17 @@ public static class LayoutCompare
                 documentsCaptured = 1,
                 frameInternalsCaptured = nct.FrameInternalsCaptured && chrome.FrameInternalsCaptured,
                 note = "element counts and all metrics cover the top document's light-DOM tree only; frame embedding elements are included, frame internals are not (both engines)",
+                // Stage 2, R7: unpaired SVG-internal boxes by coverage
+                // class (text / use-shadow / shape). These boxes left
+                // the only-on-one-side lists above and do not count
+                // as layout divergence; the per-class lists name every
+                // box that left divergence.
+                svg = new Dictionary<string, object>
+                {
+                    [SvgCoverage.Text] = new { onlyInChrome = svgCoverage.Chrome.Text, onlyInNct = svgCoverage.Nct.Text },
+                    [SvgCoverage.UseShadow] = new { onlyInChrome = svgCoverage.Chrome.UseShadow, onlyInNct = svgCoverage.Nct.UseShadow },
+                    [SvgCoverage.Shape] = new { onlyInChrome = svgCoverage.Chrome.Shape, onlyInNct = svgCoverage.Nct.Shape },
+                },
             },
             matching = new { strong, order, ambiguous = ambiguous.Count },
             malformed = new { nct = nct.Malformed, chrome = chrome.Malformed },
@@ -1242,6 +1287,8 @@ public static class LayoutCompare
                 beyondTolerance = primary.Beyond,
                 onlyInNct = onlyInNct.Count,
                 onlyInChrome = onlyInChrome.Count,
+                coverageOnlyInNct = svgCoverage.Nct.Text.Count + svgCoverage.Nct.UseShadow.Count + svgCoverage.Nct.Shape.Count,
+                coverageOnlyInChrome = svgCoverage.Chrome.Text.Count + svgCoverage.Chrome.UseShadow.Count + svgCoverage.Chrome.Shape.Count,
                 ambiguous = ambiguous.Count,
                 nctElements = nct.Elements.Count,
                 chromeElements = chrome.Elements.Count,
