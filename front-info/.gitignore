@@ -5,6 +5,8 @@
 *.jpg
 results.json
 results-nct.json
+failures.json
+capture-build.txt
 chrome-layout-*.json
 nct-layout-*.json
 layout-compare-*.json
