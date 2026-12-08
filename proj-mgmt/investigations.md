@@ -3290,3 +3290,277 @@ ledger's block B entry. Per-lead dispositions:
   at the foundation band, and the stage's acceptance remains
   a Group A question; Group B's correction block works the
   R-order above.
+
+## (k) Tom's Hardware targeted loading diagnosis (2026-12-08)
+
+Commissioned at the corpus admission of Tom's Hardware (ledger, 2026-12-07):
+the NCT capture of https://www.tomshardware.com/ exited 1 in ~7 seconds,
+stderr exactly "NCT Browser: Index was outside the bounds of the array.",
+deterministic across runs, where the December 4 sentinel had loaded the
+page in 52.5s with 938 paired elements, two module failures and three
+selector exceptions. The brief's seven establishment items, answered in
+order, then the endpoint.
+
+### Reproduction and the shape of the failure
+
+The snapshot exe (browser 8668eff / engine 74f3878, dirty=false) reproduced
+it in ~7.1s: exit 1, the one-line stderr, and NO screenshot, report or
+diagnostics files. The debug log showed the pipeline reaching the images
+stage (130 images collected, fonts registered) and then, at 3806ms,
+"[script] script run after publication failed: Index was outside the bounds
+of the array." -- with no "JavaScriptCore engine created" and no
+"running N script(s)" line. The script-stage failure is caught inside the
+pipeline (script failures are diagnostics, never navigation failures), so
+the process death came later: the harness's own unprotected Relayout threw
+the same exception. One layout exception, thrown twice.
+
+Minimal diagnostic surfacing was added (see "Instrumentation" below): the
+script-stage catch sites now log the full exception. The instrumented run's
+stack: IndexOutOfRangeException at DocumentLayout.Engine.LayoutGridChildren
+(DocumentLayout.cs:3430), reached from Layout() via RelayoutCore from
+RunScriptsAsync line 3310 -- the PRE-SCRIPT layout checkpoint. No script
+ever ran. The failure is a layout-engine crash, not a JS-host failure;
+investigation (i)'s section-245 Wikimedia case is a different mechanism
+(that page passed layout and reached script execution).
+
+### The first causal divergence (proven)
+
+LayoutGridChildren derives the column count as
+max(grid-template-columns count, grid-template-areas column count), sizes
+the explicit tracks from grid-template-columns alone, and then indexes the
+track-width array by the area-derived count. When grid-template-areas
+names MORE columns than grid-template-columns lists, the array is shorter
+than the loop. The row axis already pads its template to the area-derived
+row count (DocumentLayout.cs:3463-3464); the column axis never got the
+same padding. LayoutGridStacked derives its count from its own tracks and
+is internally consistent -- the hazard is only the main grid path.
+
+The page's trigger is spec-valid. The masthead element
+([data-component-name="SiteHeader:Masthead"]>div) carries
+grid-template-areas: var(--site-header-grid-template-areas,
+"logo locale-selector social-icons sign-in search") and
+grid-template-columns: var(--site-header-grid-template-columns,
+minmax(25%,1fr) auto); its inline style sets ONLY the areas variable, to
+'logo locale-selector social-icons subscribe sign-in search' -- six area
+columns against two explicit tracks. The extra area columns are implicit
+tracks (grid-auto-columns, initial value auto). Chrome lays it out; NCT
+crashed. A mobile variant (7 areas vs 3 tracks) sits behind a
+max-width:699px media query.
+
+Sentinel comparison: NCT changed, not (only) the page. Engine commit
+2a7dcb3 ("Grid layout implements the template instead of stacking",
+section 187) landed 2026-12-07 00:50 CST -- after the December 4 sentinel.
+Before it, every grid took the stacked fallback and this crash was
+impossible. The section-187 areas implementation introduced the hazard.
+
+### Item 1 -- served HTML equivalence
+
+Fetches of https://www.tomshardware.com/ with NCT's user agent
+(NctBrowser/0.1) and with a Chrome 158 user agent are byte-identical:
+HTTP 200, 1,789,924 bytes, SHA-256
+9F0BFB5E7474B648BBD7604AEF8D380707A909391A8A7AB3134DE5C3A6815173 -- also
+matching NCT's own fetch log ("bytes=1789924"). The server serves NCT the
+identical document.
+
+### Item 2 -- timings, separately
+
+NCT (post-fix run, pipeline stage stamps on the navigation clock): fetch
+222ms; parse complete 270ms; styles 719ms (23 author sheets, 5682 rules);
+published 723ms; images 1173ms; the scripts stage's pre-script layout
+checkpoint took 3462ms; scripts stage end (incl. the dynamic-obligation
+wait) 7686ms; whole capture process 9126ms. Pre-fix, the run died at the
+3806ms mark inside the scripts stage: DOMContentLoaded and load never
+fired and readyState never left "loading".
+
+Chrome 158 (PerformanceNavigationTiming, same machine): responseEnd
+191ms; domInteractive 708ms; DOMContentLoaded end 868ms; domComplete
+6378ms; loadEventEnd 6393ms. (The admission record's Chrome load of
+31,012ms was the census's cold full-settle measurement under different
+conditions; both figures stand in their own contexts.)
+
+### Item 3 -- first script exception, first failing module
+
+Post-fix, the script pass runs 93 scripts. In execution order the first
+failure is module 19 (NCT numbering), the LocaleSelector vite chunk
+(.../Region/LocaleSelector/LocaleSelector.ts-DYXdd1RJ.js), at 2ms after
+its evaluation started: "undefined is not an object (evaluating
+'window.reliableDOMContentLoaded.then')". Module 24
+(RegionRedirectBanner) fails identically. Module 25 (an inline module)
+fails on a selector list (item 5). No classic script throws before them.
+Later dynamic-script failures, logged but not in the page diagnostics:
+a ReferenceError for XMLHttpRequestEventTarget (dynamic inline), a
+ReferenceError for PerformanceObserver, a TypeError on
+'n.pathname.charAt', and the champagne script's own malformed selector
+(item 5). The page diagnostics carry exactly four entries: the two
+reliableDOMContentLoaded module failures and the two selector throws --
+the sentinel's named gaps, reproduced.
+
+### Item 4 -- window.reliableDOMContentLoaded: definer, consumers, order
+
+Definer: inline classic script, document position 35 of 93 -- a Future plc
+bootstrap IIFE that assigns window.reliableDOMContentLoaded = a Promise
+resolving on DOMContentLoaded (with a thenable fallback when Promise is
+absent), alongside reliablePageLoad and ccpaAppliesPromise. Chrome CDP
+trap evidence: the global is set at readyState "loading", 216ms into the
+navigation (assignment from the inline script at page line 2605), and is
+an object at DOMContentLoaded (827ms) and at load.
+
+Consumers: the LocaleSelector module (module script element at document
+position 18) and the RegionRedirectBanner module (position 23); both call
+window.reliableDOMContentLoaded.then(...) at module top level.
+
+The divergence is execution ORDER. HTML defers module scripts: in Chrome
+all modules evaluate after parsing completes, i.e. after classic script
+35 has run, so the global exists. NCT's script pass executes each script
+as its element is reached in document order -- the code says so in terms
+("Modules are deferred in HTML; in this architecture everything runs
+post-parse in document order, so the module's graph executes when its
+element is reached"). Modules at positions 18 and 23 therefore evaluate
+BEFORE classic script 35 executes, and the global is still undefined.
+This is the mechanism behind the sentinel's two module failures: a
+general platform divergence (module deferral), not a page defect and not
+a JS-engine defect. A fix means re-scheduling module evaluation after the
+classic pass in RunScriptsAsync, with the async-interleaving and
+dynamic-obligation semantics re-pinned -- a tranche of its own, NOT
+attempted here. Ready-to-build reduction: a page whose module element
+precedes an inline classic script that sets window.__lateGlobal = {};
+the module reads it at top level. Spec result: defined. NCT today:
+TypeError at evaluation.
+
+### Item 5 -- the exact selectors
+
+Script-side selector rejections were previously invisible (the
+diagnostics carried only "Unsupported selector syntax at N."); the new
+[selector] debug-log line (below) names them. Every rejection on this
+page except one is a comma-separated selector LIST, which
+BrowserSelector.Parse does not accept at top level:
+
+- module 25 (diagnostics): '[x-data],[x-init]' -- fails at the comma,
+  offset 8. (Alpine.js's bootstrap query.)
+- script 87 (diagnostics): 'a.kiosq-allow-user, a.kiosq-allow-granted'
+  -- comma at offset 18.
+- thrown and caught inside dynamic scripts (log only):
+  'link[rel="stylesheet"],link[rel="preload"],style' (comma at 22),
+  '.close-btn, #close-bnt' (10),
+  '.hawk-placeholder,.hawk-nest,.hawk-base,.hawk-root,.ecom-root' (17),
+  '#article-body a, #gallery-body a, .article-body a,
+  .p-body-pageContent a' (15).
+- the exception: 'script[src="https://champagne.futurecdn.net/
+  champagne.js]' -- "Unterminated attribute value"; the page's own
+  selector is malformed (missing closing quote) and Chrome rejects it
+  too. Not an NCT gap.
+
+The sentinel's "three selector exceptions" are this same class; today
+two reach the page diagnostics and four more are thrown-and-caught in
+dynamic scripts. Selector lists are valid input to querySelector,
+querySelectorAll, matches and closest; supporting them means
+BrowserSelector.Parse (or the four DOM binding sites) accepting a list --
+an engine change with cascade-specificity and memoisation surface (the
+type's Source-keyed matched-set memo and the ParityChecks selector pins).
+Proven mechanism, deliberately not fixed in this tranche; the reduction
+is any of the strings above against querySelectorAll.
+
+(For completeness: the hundreds of [style] "selector skipped" lines are
+the stylesheet path -- Tailwind arbitrary-value classes with escaped
+brackets/colons -- a separate, already-known stylesheet-side gap, not
+script exceptions.)
+
+### Item 6 -- duplicate fetches, incl. the post-script collection pass
+
+Stylesheets: BOTH external stylesheets (the vite main-styles sheet and
+the hawk ecomwidgets sheet) are fetched exactly 2x -- once by the
+pre-publish collection (23 author sheets, 5682 rules) and once by the
+post-script recollection (28 sheets, 5940 rules; scripts added five).
+The post-script pass re-fetches and re-parses linked sheets instead of
+reusing the first pass's text. Images are re-collected in three passes
+(130, then 131, then 131) -- collection passes, with no evidence of
+duplicate image network fetches. Modules: each module evaluates once;
+dynamic script fetches (17, sequence-numbered) are each fetched once.
+The two consent bundles are fetched from URLs containing a literal
+"undefined" path segment (www.tomshardware.com/undefined/unified/...)
+and 404 in NCT; the same construction in Chrome does not produce those
+URLs (item 7's consent wall is the visible correlate; the base-URL
+mechanism is unproven and is the next investigation's opening question).
+
+### Item 7 -- JavaScript disabled, both browsers
+
+Chrome with script execution disabled (CDP Emulation): the page
+completes; the server-rendered editorial structure is present --
+masthead, News Stream, Quick Takes, Reviews, Best Picks, CPUs,
+Graphics Cards headings; 544 links.
+
+NCT with JavaScriptCore.dll absent (scripts skipped cleanly, the
+build's own no-JS path): capture exit 0; the full document lays out --
+3229 elements, 2669 text fragments, content height 11,037px -- masthead,
+navigation (Best Picks, CPUs, GPUs, News, Laptops) and article
+headlines all present as laid-out text. The principal editorial content
+is server-rendered and renders in both browsers with JS disabled.
+
+With JS ENABLED in NCT the picture differs, and this is the page's
+state after this tranche's work: the capture completes (exit 0, ~9-10s)
+and the scripts run, but the final laid-out page is a single
+full-viewport fixed iframe (100vw x 100vh, z-index 2147483647) over an
+overflow:hidden body -- the consent framework's interstitial; the
+editorial content produces no boxes (6 elements, content height 16).
+The sentinel's 938 compared pairs say the December 4 page under NCT
+rendered content; whether the page's consent behaviour changed since,
+or the sentinel harness's settle path differed, is not established by
+this diagnosis. The /undefined/ bundle 404s (item 6) are the standing
+correlate.
+
+### Endpoint -- fixture and fix (landed)
+
+Fixture first: Checks section 246 ("grid areas wider than template")
+pins the masthead shape against Chrome-measured boxes: areas
+"a b c d e f" over grid-template-columns:100px 100px in an exact-fit
+400px container -- explicit tracks place their items (a 0/100, b 100/100)
+and the four implicit columns size to content (c 200/50, d 250/50,
+e 300/50, f 350/50); a one-track/three-area variant; an areas==template
+control; a row-axis control. Pre-fix, the full Checks run passed all
+3309 baseline checks and then DIED at section 246 with the same
+IndexOutOfRangeException (Program.cs, section 246's Relayout) -- the
+fixture-first proof.
+
+Fix (engine, general): in LayoutGridChildren, pad the column template
+with implicit Auto tracks up to the area-derived column count -- the
+grid-auto-columns initial value, mirroring the row axis's existing
+padding five lines below. Five added lines, no other change. Chrome
+also STRETCHES auto tracks into free space (measured: explicit
+100px auto auto in a 600px container gives 250px auto tracks, not
+their 50px max-content base); NCT's track sizing does not do this
+stretch -- recorded here as a separate remainder, deliberately kept
+out of section 246 (its containers are exact-fit so no free-space
+distribution is in play).
+
+Gates on the landed state: Checks 3315/0 (3309 baseline + 6 new),
+ParityChecks exit 0, kevlar anchor 1315/0. Landed as engine 07c2663
+(the padding), browser be29676 (section 246 plus the engine pointer)
+and browser 570773f (the instrumentation below); refresh-shortcuts
+verified snapshot 20261208-065615-5fd12d38, dirty=false. The Tom's
+capture after the fix: exit 0 in ~10s with screenshot, report and
+diagnostics written (state as item 7 describes).
+
+### Instrumentation (landed with this diagnosis)
+
+Two diagnostic-surfaced additions, no behaviour change: (1) the two
+"script run after publication failed" catch sites in BrowserPageView
+now log the full exception to the debug log -- without this, the crash
+was a bare message with no stack; (2) the four script-facing selector
+parse sites in DomBindings (querySelector, querySelectorAll, matches,
+closest) log the rejected selector text before the FormatException
+continues to the script -- the stylesheet path always logged its
+skipped selectors; the script path was silent, which is why the
+sentinel's three selector exceptions were never named until now.
+
+### Not attempted here (recorded, in order)
+
+1. Module deferral re-scheduling (item 4) -- the sentinel's two module
+   failures' mechanism; its own tranche with the reduction above.
+2. Top-level selector lists in the script-facing parse (item 5).
+3. Post-script stylesheet recollection refetch (item 6) -- reuse the
+   first pass's sheet text.
+4. The consent-wall state (item 7): why the CMP bundle base resolves
+   to "undefined" under NCT -- opening question for the next Tom's
+   investigation.
+5. Auto-track free-space stretch in grid track sizing (endpoint
+   remainder).
