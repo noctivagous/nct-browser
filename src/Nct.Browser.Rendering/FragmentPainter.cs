@@ -182,6 +182,29 @@ public static class FragmentPainter
                 }
             }
             var style = fragment.SourceNodeId is { } id && styles.TryGetValue(id, out var s) ? s : null;
+            // visibility is inherited with per-element override, so
+            // an element's computed value is the effective one: a
+            // hidden or collapsed fragment paints nothing -- no
+            // background, border, text or replaced content -- while
+            // a descendant whose own computed value is visible
+            // still paints when its turn comes. Text fragments
+            // carry their text node's id, which has no computed
+            // style of its own, so the value resolves through the
+            // ancestry to the nearest element that carries one.
+            // The skip precedes the transform save and the effect
+            // sync, so both canvas stacks stay balanced.
+            var visibility = style?.Get("visibility");
+            if (visibility is null && fragment.SourceNodeId is { } visId && document is not null)
+            {
+                var cursor = document.GetById(visId)?.Parent;
+                while (visibility is null && cursor is not null)
+                {
+                    if (styles.TryGetValue(cursor.Id, out var ancestorStyle)) visibility = ancestorStyle.Get("visibility");
+                    cursor = cursor.Parent;
+                }
+            }
+            if (visibility?.Trim().ToLowerInvariant() is "hidden" or "collapse")
+            { if (PaintTrace.Enabled) PaintTrace.Culled++; continue; }
             bool transformed = false;
             if (hasMatrix)
             {

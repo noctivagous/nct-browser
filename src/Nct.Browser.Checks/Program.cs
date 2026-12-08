@@ -17206,6 +17206,73 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("235: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 236: visibility and opacity at paint (leads backlog block A
+// item 2 -- the leads found visibility:hidden subtrees computed
+// but PAINTED: Commons' hidden menu items rendered as stray text
+// and Apple's visibility:hidden flyouts drew over the page;
+// opacity:0 likewise painted at full strength). visibility is
+// inherited with per-element override, so the painter now skips
+// any fragment whose computed visibility is hidden or collapse --
+// the element's own background, border, text and content -- while
+// a descendant whose own computed value is visible still paints.
+// opacity becomes a group op in CssVisualEffects: the element
+// renders with its mask, clip and filters into a layer that
+// blends as a whole (an opacity:0 ancestor therefore suppresses
+// its whole subtree; a child cannot override it back). v5 pins
+// the group semantics against the per-element reading: the
+// overlap of two opaque children reads as the top child blended
+// once, not two blends deep.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var vis236Fetcher = new Vis236Fetcher();
+    using var vis236View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), vis236Fetcher), vis236Fetcher, networkGrant);
+    await vis236View.NavigateAsync(new Uri("http://vis236.test/"));
+    vis236View.Relayout(1280, 800);
+    var vis236Boxes = new Dictionary<string, Nct.Layout.Rect>();
+    foreach (var el in vis236View.Document!.Descendants(vis236View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") is not null))
+    {
+        var frag = vis236View.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == el.Id && f.Text is null);
+        if (frag is not null) vis236Boxes[el.GetAttribute("id")!] = frag.BorderBox;
+    }
+    using var vis236Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1280, 800));
+    vis236View.Paint(vis236Surface.Canvas, 1280);
+    vis236Surface.Canvas.Flush();
+    using var vis236Snapshot = vis236Surface.Snapshot();
+    using var vis236Bitmap = SkiaSharp.SKBitmap.FromImage(vis236Snapshot);
+    SkiaSharp.SKColor Px236(string id, int dx, int dy) => vis236Bitmap.GetPixel((int)(vis236Boxes[id].X + dx), (int)(vis236Boxes[id].Y + dy));
+    bool Is236(SkiaSharp.SKColor p, int r, int g, int b, int tol = 8) =>
+        Math.Abs(p.Red - r) <= tol && Math.Abs(p.Green - g) <= tol && Math.Abs(p.Blue - b) <= tol;
+    int BlueInk236(string id)
+    {
+        var box = vis236Boxes[id]; int count = 0;
+        for (int y = (int)box.Y; y < box.Y + box.Height; y += 2)
+            for (int x = (int)box.X; x < box.X + box.Width; x += 2)
+            { var p = vis236Bitmap.GetPixel(x, y); if (p.Blue > 150 && p.Red < 100 && p.Green < 100) count++; }
+        return count;
+    }
+
+    Check(Is236(Px236("v1", 50, 30), 255, 0, 0) && Is236(Px236("v1", 150, 30), 255, 0, 0),
+        $"236: a visibility:hidden child's background does not paint (v1 child {Px236("v1", 50, 30)}, parent {Px236("v1", 150, 30)}, want red/red)");
+    Check(Is236(Px236("v2", 50, 30), 0, 0, 255) && Is236(Px236("v2", 150, 30), 255, 255, 255),
+        $"236: a visibility:visible descendant of a hidden parent paints, the parent does not (v2 child {Px236("v2", 50, 30)}, parent-only {Px236("v2", 150, 30)}, want blue/white)");
+    Check(Is236(Px236("v3", 100, 30), 255, 255, 255),
+        $"236: opacity:0 paints nothing (v3 {Px236("v3", 100, 30)}, want white)");
+    Check(Is236(Px236("v4", 100, 30), 128, 128, 128),
+        $"236: opacity:0.5 blends the element halfway over the page (v4 {Px236("v4", 100, 30)}, want ~128 grey)");
+    Check(Is236(Px236("v5", 50, 30), 128, 128, 255) && Is236(Px236("v5", 150, 30), 255, 128, 128),
+        $"236: group opacity blends the rendered subtree once (v5 overlap {Px236("v5", 50, 30)} want ~128,128,255; single {Px236("v5", 150, 30)} want ~255,128,128)");
+    Check(Is236(Px236("v6", 50, 30), 255, 255, 255),
+        $"236: an opacity:0 group suppresses its children too (v6 {Px236("v6", 50, 30)}, want white)");
+    Check(BlueInk236("v7") == 0,
+        $"236: hidden text leaves no glyph pixels (v7 ink {BlueInk236("v7")}, want 0)");
+    Check(BlueInk236("v8") > 0,
+        $"236: the visible control text does paint (v8 ink {BlueInk236("v8")}, want > 0)");
+    Check(Is236(Px236("v9c", 50, 30), 0, 200, 0),
+        $"236: visibility re-overridden visible two levels down paints (v9c {Px236("v9c", 50, 30)}, want green)");
+}
+else Console.WriteLine("236: skipped (native engines unavailable)");
+
 
 
 
@@ -22761,6 +22828,46 @@ sealed class Grad221Fetcher : PageFetcher
 <svg id="r2" width="220" height="80" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><defs><radialGradient id="r2g" gradientUnits="userSpaceOnUse" cx="110" cy="40" r="40" fx="90" fy="40"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/></radialGradient></defs><circle cx="110" cy="40" r="40" fill="url(#r2g)"/></svg>
 <svg id="r3" width="220" height="80" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><defs><radialGradient id="r3g"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/></radialGradient></defs><rect x="10" y="10" width="200" height="60" fill="url(#r3g)"/></svg>
 <svg id="a21" width="220" height="70" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="a21g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient></defs><path d="M10,60 C10,10 210,10 210,60 L210,65 L10,65 Z" fill="url(#a21g)"/></svg></body></html>
+""";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 236's fetcher: one page of visibility and
+/// opacity fixtures (no subresources).</summary>
+sealed class Vis236Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+#v1{width:200px;height:60px;background:rgb(255,0,0)}
+#v1c{width:100px;height:60px;visibility:hidden;background:rgb(0,0,255)}
+#v2{width:200px;height:60px;visibility:hidden;background:rgb(255,0,0)}
+#v2c{width:100px;height:60px;visibility:visible;background:rgb(0,0,255)}
+#v3{width:200px;height:60px;opacity:0;background:rgb(255,0,0)}
+#v4{width:200px;height:60px;opacity:0.5;background:rgb(0,0,0)}
+#v5{position:relative;width:200px;height:60px;opacity:0.5}
+#v5a{height:60px;background:rgb(255,0,0)}
+#v5b{position:absolute;left:0;top:0;width:100px;height:60px;background:rgb(0,0,255)}
+#v6{width:200px;height:60px;opacity:0}
+#v6c{width:100px;height:60px;background:rgb(0,0,255)}
+#v7{width:200px;height:60px;color:rgb(0,0,255);font-size:40px;visibility:hidden}
+#v8{width:200px;height:60px;color:rgb(0,0,255);font-size:40px}
+#v9{width:200px;height:60px;visibility:hidden}
+#v9p{visibility:visible}
+#v9c{width:100px;height:60px;background:rgb(0,200,0)}
+</style></head><body>
+<div id="v1"><div id="v1c"></div></div>
+<div id="v2"><div id="v2c"></div></div>
+<div id="v3"></div>
+<div id="v4"></div>
+<div id="v5"><div id="v5a"></div><div id="v5b"></div></div>
+<div id="v6"><div id="v6c"></div></div>
+<div id="v7">HH</div>
+<div id="v8">HH</div>
+<div id="v9"><div id="v9p"><div id="v9c"></div></div></div>
+</body></html>
 """;
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>

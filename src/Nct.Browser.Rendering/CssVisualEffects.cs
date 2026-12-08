@@ -62,7 +62,7 @@ namespace Nct.Browser.Rendering;
 /// </summary>
 public static class CssVisualEffects
 {
-    public enum EffectKind { Filter, Clip, Mask }
+    public enum EffectKind { Filter, Clip, Mask, Opacity }
 
     public enum FilterKind
     {
@@ -280,7 +280,8 @@ public static class CssVisualEffects
 
     public readonly record struct EffectOp(
         EffectKind Kind, string NodeId, int Ordinal,
-        FilterFn? Filter, ClipShape? Clip, MaskSpec? Mask, SKMatrix Matrix);
+        FilterFn? Filter, ClipShape? Clip, MaskSpec? Mask, SKMatrix Matrix,
+        double Opacity = 1);
 
     internal sealed record NodeChain(EffectOp[] Ops, bool Hidden)
     {
@@ -296,8 +297,9 @@ public static class CssVisualEffects
 
     /// <summary>True when any computed style carries an effect this
     /// slice consumes (a hidden content-visibility, a filter, a
-    /// clip-path, or a mask). The common no-effect document pays one
-    /// style pass and no grouping work, mirroring CssTransform.</summary>
+    /// clip-path, a mask, or a group opacity below 1). The common
+    /// no-effect document pays one style pass and no grouping work,
+    /// mirroring CssTransform.</summary>
     public static bool UsesEffects(IReadOnlyDictionary<string, ComputedStyle> styles)
     {
         foreach (var (_, style) in styles)
@@ -306,8 +308,22 @@ public static class CssVisualEffects
             if (!IsNone(style.Get("filter"))) return true;
             if (!IsNone(style.Get("clip-path"))) return true;
             if (!IsNone(style.Get("mask-image")) || !IsNone(style.Get("mask"))) return true;
+            if (GroupOpacity(style) is not null) return true;
         }
         return false;
+    }
+
+    /// <summary>The element's group opacity: the parsed opacity
+    /// value when it is a real number below 1 (0 included -- the
+    /// group still forms and blends to nothing); null when the
+    /// property is absent, invalid, or 1 or more (no group).</summary>
+    private static double? GroupOpacity(ComputedStyle? style)
+    {
+        var raw = style?.Get("opacity");
+        if (raw is null) return null;
+        if (!double.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var value)) return null;
+        if (double.IsNaN(value) || value >= 1) return null;
+        return Math.Max(0, value);
     }
 
     /// <summary>Per-fragment effect chains for one paint. Needs the
@@ -387,6 +403,13 @@ public static class CssVisualEffects
         if (hidden) return new NodeChain([], true);
         var ops = new List<EffectOp>();
         SKMatrix matrix = transforms is not null && transforms.TryGetValue(node.Id, out var m) ? m : SKMatrix.Identity;
+        // Group opacity is the element's outermost own op: the
+        // element renders with its mask, clip and filters into the
+        // group, and the group blends as a whole. Like the filter
+        // it needs no own box, so it applies to box-less elements
+        // too.
+        if (GroupOpacity(style) is { } opacity)
+            ops.Add(new EffectOp(EffectKind.Opacity, node.Id, 0, null, null, null, SKMatrix.Identity, opacity));
         if (boxes.TryGetValue(node.Id, out var box) && box.Width > 0 && box.Height > 0)
         {
             double fontSize = FontSizeOf(style);
@@ -404,9 +427,10 @@ public static class CssVisualEffects
         if (ops.Count == 0) return parent.Hidden ? parent : new NodeChain(parent.Ops, false);
         var combined = new EffectOp[parent.Ops.Length + ops.Count];
         parent.Ops.CopyTo(combined, 0);
-        // Within one element the mask is outermost, then the clip, then
-        // the filter functions in reverse CSS order (already emitted so);
-        // the ancestor's ops stay outside all of them.
+        // Within one element the opacity group is outermost, then
+        // the mask, then the clip, then the filter functions in
+        // reverse CSS order (already emitted so); the ancestor's
+        // ops stay outside all of them.
         ops.CopyTo(combined, parent.Ops.Length);
         return new NodeChain(combined, false);
     }
@@ -435,6 +459,10 @@ public static class CssVisualEffects
         {
             case EffectKind.Filter:
                 using (var paint = op.Filter!.ToPaint())
+                    canvas.SaveLayer(paint);
+                break;
+            case EffectKind.Opacity:
+                using (var paint = new SKPaint { Color = new SKColor(255, 255, 255, (byte)Math.Round(255 * Math.Clamp(op.Opacity, 0, 1))) })
                     canvas.SaveLayer(paint);
                 break;
             case EffectKind.Clip:
