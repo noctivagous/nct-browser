@@ -1,5 +1,9 @@
 > RECONCILED 2026-12-08 -- tasks-lists reconciliation (Leg 1).
 > DONE 1 / PARTIAL 8 / OPEN 2 / SUPERSEDED 0 / UNVERIFIED 0 (of 11 entries).
+> Leg 2 correction pass 2026-12-08: counts regenerated from the
+> disposition register (tasks-lists/reconciliation-2026-12-08-
+> register.md); see the reconciliation record's LEG 2
+> CORRECTIONS section.
 > Basis: the capability ledger through section 255 (code 0a4c0e4,
 > records 7b52f0d), proj-mgmt/investigations.md (h)-(k) including
 > the Group B correction-block addendum, front-info/

@@ -7,6 +7,21 @@ with evidence. Leg 2 (an advisor review of this reconciliation) is
 a separate step and is not pre-empted here; this leg stands on the
 records alone.
 
+## Leg 2 correction pass (2026-12-08)
+
+The advisor's challenger review accepted Leg 1 as a substantial
+reconciliation but returned it for a bounded correction pass.
+That pass has been applied to this record: the item-level
+disposition register now exists as the companion file
+tasks-lists/reconciliation-2026-12-08-register.md, and every
+count below regenerates from it. The corrections, each with its
+evidence, are listed in the LEG 2 CORRECTIONS section near the
+end of this file; the residue, the FORM DRIFT list and the
+UNVERIFIED / DECISION OWED sections below are the corrected
+forms. No original task-list text was rewritten in this pass
+either; the per-file reconciliation headers were updated only
+where the register's counts changed.
+
 ## Basis
 
 - tasks-lists/youtube-capability-programme.md (the capability
@@ -41,28 +56,43 @@ so and states the current form.
 
 ## Counts by file (entries as counted item by item)
 
-| File | DONE | PARTIAL | OPEN | SUPERSEDED | UNVERIFIED | Total |
-|---|---|---|---|---|---|---|
-| browser-priority-backlog.md | 1 | 8 | 2 | 0 | 0 | 11 |
-| priority-task-lists.md | 38 | 7 | 7 | 1 | 0 | 53 |
-| priority-programme-record.md | 25 | 6 | 2 | 3 | 0 | 36 |
-| tasks-12-4.txt | 1 | 2 | 0 | 0 | 6 | 9 |
-| tier3-priority-slices.md | 8 | 5 | 2 | 1 | 0 | 16 |
-| major-browser-feature-programmes.md | 9 | 18 | 6 | 0 | 1 | 34 |
-| web-platform-api-programme.md | 29 | 24 | 2 | 0 | 0 | 55 |
-| javascript-module-scripts.md | 11 | 8 | 1 | 2 | 1 | 23 |
-| page-work-model.md | 3 | 8 | 17 | 0 | 1 | 29 |
-| page-work-scheduler.md | 21 | 2 | 0 | 1 | 0 | 24 |
-| responsiveness.md | 13 | 3 | 8 | 2 | 0 | 26 |
-| layout-compare.md | 38 | 9 | 10 | 7 | 4 | 68 |
-| scrolling-and-paint-performance.md | 23 | 7 | 4 | 1 | 3 | 38 |
-| youtube-capability-programme.md | 38 | 17 | 41 | 3 | 9 | 108 |
-| TOTAL | 258 | 124 | 102 | 19 | 27 | 530 |
+| File | DONE | PARTIAL | OPEN | SUPERSEDED | DECISION OWED | UNVERIFIED | Total |
+|---|---|---|---|---|---|---|---|
+| browser-priority-backlog.md | 1 | 8 | 2 | 0 | 0 | 0 | 11 |
+| priority-task-lists.md | 38 | 7 | 7 | 1 | 0 | 0 | 53 |
+| priority-programme-record.md | 25 | 6 | 2 | 3 | 0 | 0 | 36 |
+| tasks-12-4.txt | 1 | 2 | 0 | 0 | 0 | 6 | 9 |
+| tier3-priority-slices.md | 8 | 5 | 2 | 1 | 0 | 0 | 16 |
+| major-browser-feature-programmes.md | 9 | 18 | 6 | 0 | 0 | 1 | 34 |
+| web-platform-api-programme.md | 29 | 24 | 2 | 0 | 0 | 0 | 55 |
+| javascript-module-scripts.md | 11 | 8 | 1 | 2 | 0 | 1 | 23 |
+| page-work-model.md | 3 | 8 | 17 | 0 | 0 | 1 | 29 |
+| page-work-scheduler.md | 21 | 2 | 0 | 1 | 0 | 0 | 24 |
+| responsiveness.md | 13 | 5 | 8 | 0 | 0 | 0 | 26 |
+| layout-compare.md | 39 | 9 | 10 | 7 | 0 | 3 | 68 |
+| scrolling-and-paint-performance.md | 23 | 7 | 4 | 1 | 0 | 3 | 38 |
+| youtube-capability-programme.md | 41 | 21 | 47 | 3 | 1 | 6 | 119 |
+| TOTAL | 262 | 130 | 108 | 19 | 7 | 15 | 541 |
+
+Counts by item kind (register): implementation 297,
+investigation 93, verification-debt 102, decision-owed 27,
+standing-obligation 22.
 
 Notes on the counts: entry granularity differs by file (a Priority
 section, a checkbox, a ledger bullet), so the totals are a census
-of listed items, not a progress percentage. Two of the backlog's
-OPEN entries are standing rules/procedure, not work. The ledger's
+of listed items, not a progress percentage. The Leg 2 register
+holds 541 rows against Leg 1's 530 entries: the correction pass
+split several grouped Leg 1 entries into their named items (the
+section 155 INCOMPLETE verdicts; the ledger inventory group) and
+added five rows for residuals that had no item-level home
+(register LED-115 to LED-119). Leg 1's central table also
+mis-stated responsiveness.md (SUPERSEDED 2 / UNVERIFIED 0): the
+file's own header (SUPERSEDED 0 / UNVERIFIED 2) was the correct
+side, as the UNVERIFIED section's contents showed; the register
+regeneration corrects the table, and the two responsiveness
+items then moved to PARTIAL under the Leg 2 corrections. Two
+of the backlog's OPEN entries are standing rules/procedure,
+not work. The ledger's
 counts cover only items carrying an open/remainder/standing marker
 plus its major arcs; items the ledger itself closed at their own
 entry were not re-dispositioned. Current gate state at the
@@ -87,9 +117,21 @@ and residue blocks, 5 of 8 Group A sites stand at or near the
 foundation band and the stage remains open on exactly items
 1.1-1.5 (ledger step-9 residue entry).
 
-- 1.1 S9-5 general control-metrics calibration: the buttons family
-  closed by section 255; the general tranche is still owed
-  (carried as Group B R8; see also Group 9).
+Exit contract (item kinds, per the Leg 2 pass): items 1.1-1.5 are
+the stage's ACCEPTANCE BLOCKERS -- the stage does not close
+while they stand. Within them, 1.2's riders are DIAGNOSIS
+RESIDUALS (characterized, not yet isolated to a mechanism) and
+the rest are implementation remainders. Items 1.6 and 1.7 are
+BOUNDED CONFORMANCE GAPS recorded in this group but NOT named in
+the ledger's stage-open statement: they may remain after the
+stage is accepted, and closing the stage does not close them.
+
+- 1.1 S9-5 general control-metrics calibration: section 255
+  closed ONE defect in this family -- the childless-button
+  intrinsic-metrics defect (see the narrowed closure at FORM
+  DRIFT 8) -- not the buttons family and not this tranche; the
+  general calibration is still owed (carried as Group B R8;
+  see also Group 9).
 - 1.2 W9-2 riders (section 230): the #mp-itn single-link wrap is
   characterized but not isolated (a ~3px available-width band;
   every isolated replica agrees with Chrome); the .hlist
@@ -126,12 +168,17 @@ balancing rule.
 
 - 2.1 CSS multi-column layout itself: not implemented at all;
   stands as its own tranche (investigation (j) addendum R1(a)).
-- 2.2 Dependents: MDN sidebar construction unreduced; usa.gov
-  card list (dh +2126) unreduced; the usa.gov identifier list and
-  loc.gov footer columns carry the multicolumn signature.
-- 2.3 loc.gov tile section (ul 12,888 NCT vs 915 Chrome) did not
-  reduce; its rules are not in base.css under the trending-items
-  name (investigation (j) addendum R1(b)).
+- 2.2 Dependents with the ESTABLISHED multicolumn signature:
+  the usa.gov identifier list and the loc.gov footer columns
+  carry the measured signature of 2.1 and close with it.
+- 2.3 R1 INVESTIGATIONS (dependent hypotheses, not proven
+  multicolumn cases): the MDN sidebar construction and the
+  usa.gov card list (dh +2126) are unreduced and stay
+  investigations under R1 until a mechanism is proven; the
+  loc.gov tile section (ul 12,888 NCT vs 915 Chrome) did not
+  reduce and its rules are not in base.css under the
+  trending-items name (investigation (j) addendum R1(b)) --
+  it likewise stays an R1 investigation, not a dependent.
 
 ### Group 3 -- Group B continuation, census order
 
@@ -166,7 +213,10 @@ balancing rule.
   isolated gov.uk construction reads 38 = 38 before and after
   section 255); the +19 signature is two content lines, pointing
   at live-page context, likely the flex/button-group interplay
-  of 3.5. R8 remains partially open on this case.
+  of 3.5. The case keeps its R8 classification; 3.5 (R6) is a
+  CANDIDATE dependency, not a proven mechanism, and ONE
+  investigation -- the R8 live-page investigation -- owns the
+  case. R8 remains partially open on this case.
 - 3.7 R9 table column distribution, not reduced: Commons tagline
   td 546/426 vs 588/384; adjacent to sections 219/223 as recorded.
 - 3.8 R7 SVG internals in the dumps, accounted not fixed: 197 of
@@ -210,6 +260,18 @@ balancing rule.
 - 4.8 K5 remainder: @import inside dynamic <style> stays
   unexpanded; the parser records and diagnoses such imports
   (section 191 covers collected sheets).
+- 4.9 Section 197 sibling remainder: an explicit
+  document.fonts.load() of a condition-blocked face uses the
+  entry-driven JS load path, which does not re-check the rule's
+  conditions (ledger section 197 remainder; register LED-115).
+  Homed here with 4.7 by the Leg 2 pass.
+- 4.10 Section 201 remainders: (a) a var() resolving to an
+  invalid display value reads an EMPTY computed value where
+  Chrome reads the initial "inline" -- a measured defect, OPEN
+  (register LED-104); (b) the single list-item box-kind is a
+  pinned landing of section 201, PARTIAL as recorded (register
+  LED-116). Both were named in the bounded-correctness close
+  without a residue home; the Leg 2 pass homes them here.
 
 ### Group 5 -- Script-host standing items
 
@@ -252,7 +314,16 @@ balancing rule.
   adapter of section 2.1 was not built (the runner composes the
   existing engine and bindings directly).
 
-### Group 6 -- WHATWG long-document strategy (decision owed)
+### Group 6 -- WHATWG long-document strategy (DECISION CHECKPOINT)
+
+This group is a decision checkpoint, not a queue position: no
+work starts from it until the objective is established. The
+objective to be decided is one of: bounded capture (the page is
+measured within a stated bound), faster full-document layout
+(the whole document lays out, quicker), or incremental
+presentation (the reader sees a usable page before the full
+layout completes). The options below serve different objectives
+and are not interchangeable.
 
 Investigation (i) lead 7 measured the WHATWG single-page spec at
 ~130-144s per full layout pass with repeated passes per capture
@@ -262,12 +333,15 @@ recorded not-measured). Options recorded, analysis only, nothing
 built: (1) settle/capture criteria -- one full pass plus a
 bounded quiet window (harness-sized); (4) capture-path streaming
 or tiling of the report/dump serialisation plus a
-viewport-capped paint surface (harness-sized); (3) cascade
-selector indexing (rule bucketing by tag/id/class -- bounded,
-helps every large page; shared with item 10.3); (2) incremental
-layout and (5) viewport-windowed layout/paint (programme-level,
-to be chosen deliberately). No decision is recorded in the
-ledger or the git history.
+viewport-capped paint surface (harness-sized); (3) profile and
+improve the EXISTING cascade selector indexing -- Cascade.cs at
+engine 7b97797 already buckets rules by RightmostIndexKey
+across tag/id/class and memoises matched selector sets, so the
+lever is profiling and improving that indexing, not introducing
+it (bounded, helps every large page; shared with item 10.3);
+(2) incremental layout and (5) viewport-windowed layout/paint
+(programme-level, to be chosen deliberately). No decision is
+recorded in the ledger or the git history.
 
 ### Group 7 -- Paint-layer and value-layer remainders
 
@@ -306,6 +380,12 @@ From leads block A/B "What remains" and the in-section remainders:
   Section 203 remainder: line-clamp applies per inline run;
   block-level interleaved children are unpinned. Section 205:
   the monospace residual is a recorded class, untouched.
+- 7.9 Font capability backlog: TTC-flavoured WOFF2 -- OPEN,
+  deferred. Woff2Decoder.cs rejects the 'ttcf' flavor
+  explicitly (line 50: collections unsupported), on the
+  recorded ground that web @font-face never serves
+  collections. Homed here by the Leg 2 pass (register
+  LED-110); the ledger carried it as a standing limitation.
 
 ### Group 8 -- Stage 3 CSSOM lane (stage ladder order)
 
@@ -325,6 +405,15 @@ From leads block A/B "What remains" and the in-section remainders:
   ElementInternals, customized built-ins, autonomous
   new Ctor(), child-frame cascade, ::before/::after in shadow,
   filter/clip extension into shadow content.
+- 8.5 link.sheet population: not built (recorded gap at
+  sections 154/155; kevlar's gate checks element existence,
+  not .sheet). Homed in this lane by the Leg 2 pass (register
+  LED-117).
+- 8.6 Stylesheet error semantics: the collection path settles
+  a 404 as load while the dynamic path status-checks -- the
+  collection should consume the same rule (section 155
+  remaining gaps). Homed in this lane by the Leg 2 pass
+  (register LED-118).
 
 ### Group 9 -- Control-family pilot series (pre-approved, R8 pattern)
 
@@ -355,7 +444,12 @@ is the wider programme's standing residue.
   layout-duration improvement on BOTH fixtures.
 - 10.3 Cascade cost: selector match ~4-5s remains dominant on
   NVIDIA-class pages (responsiveness.md isolated runs); the
-  selector-indexing lever is shared with item 6.1 option (3).
+  lever is profiling and improving the existing indexing
+  (shared with Group 6 option (3)): Cascade.cs at engine
+  7b97797 already buckets by RightmostIndexKey and memoises
+  matched selector sets (the selector-text memoisation item
+  therefore stands PARTIAL -- the memo exists; its NVIDIA
+  improvement is unverified, register RSP-26).
 - 10.4 User/rig items: the user's thumb-drag hand verification
   (both axes) is still owed; the 150% display-scale cell was
   never run; direction-reversal and diagonal measurements were
@@ -397,8 +491,29 @@ is the wider programme's standing residue.
   for those two measures"); the full gated-fixture set for late
   discovery / viewport changes / superseded navigation (P5-4)
   beyond the coverage that exists.
+- 11.4 Incremental HTML parsing (home assigned by the Leg 2
+  pass): the streaming-HTML implementation items of
+  major-browser-feature-programmes.md section 5 -- the
+  incremental input/import prototype with bounded buffers and
+  chunk-gated fixtures (register MBF-16, OPEN) and the
+  unsupported-behaviour record with the full-buffer fallback
+  retained (MBF-17, PARTIAL) -- belong to the page-work /
+  lifecycle family and are queued here. The section 5.1
+  design-reconciliation record is a separate item of
+  verification debt (register MBF-15), not part of this
+  implementation item.
 
 ### Group 12 -- Platform programmes, dependency order
+
+Dependency note (Leg 2 pass): STRUCTURED CLONE is a shared
+platform prerequisite, not a per-programme detail -- the
+dedicated-worker pilot (12.1), IndexedDB (12.2) and page
+messaging must build on ONE serialization mechanism and must
+not define incompatible ones; the Stage 2 feasibility work on
+structured clone (stage ladder) therefore gates the shape of
+all three. Media (12.3) is INDEPENDENT of IndexedDB: neither
+waits on the other. Structured clone for history state stands
+at 12.8 (register LED-119).
 
 - 12.1 Dedicated-worker pilot: defined in full (realm, origin,
   messaging, task queue, limits, termination), pilot not built;
@@ -483,18 +598,23 @@ is the wider programme's standing residue.
   investigation (a)/(b) stands as a platform gap, "not a boot
   cause", with no closure entry.
 
-### Group 13 -- Standing items and verification debt
+### Group 13 -- Standing obligations and verification debt
 
-- 13.1 The per-slice completion checklists (browser-priority-
-  backlog.md, priority-task-lists.md, web-platform-api-
-  programme.md per-slice items) are standing procedure; they
-  apply to every future slice and are not closable items.
-- 13.2 Verification debt: the comparison suite / staircase
-  restoration recorded in the ledger's standing items; the
-  Phase 5 second viewport in layout-compare.md was NOT RUN (its
+- 13.1 PERMANENT STANDING OBLIGATIONS (not closable, not
+  executable work): the per-slice completion checklists
+  (browser-priority-backlog.md, priority-task-lists.md,
+  web-platform-api-programme.md per-slice items) are standing
+  procedure; they apply to every future slice and are not
+  closable items.
+- 13.2 EXECUTABLE VERIFICATION WORK (verification debt with
+  named items): the comparison suite / staircase restoration
+  recorded in the ledger's standing items; the Phase 5 second
+  viewport in layout-compare.md was NOT RUN (its
   comparable-state condition was not met); the
   conformance-at-scale WPT census (corpora live outside the
-  repo and never enter it).
+  repo and never enter it); the section 155 INCOMPLETE compare
+  verdicts (register LED-120, separated as measurement debt
+  by the Leg 2 pass).
 - 13.3 State note, not an item: at the Group B corrections
   boundary (measurements run group-b-corrections-2026-12-08)
   the rich-site aggregate stands at 6462 paired / 817 within
@@ -564,10 +684,13 @@ as recorded. The original texts are unchanged in their files.
    wider responsiveness programme remains open (Group 10).
 8. R8 in the (j) addendum. Listed: "R8 -- not reduced; census
    statement stands." Current form: the same day, the R8 pilot
-   landed section 255 (0a4c0e4, records 7b52f0d) -- the
-   childless-button host-metrics mechanism is closed and the
-   census statement stands only for the live-page case (3.6)
-   and the general calibration (1.1).
+   landed section 255 (0a4c0e4, records 7b52f0d) -- the closure
+   unit is the childless-button INTRINSIC-METRICS defect (the
+   phantom content line and the 24px floor in GetControlMetrics),
+   not the buttons family and not host metrics generally
+   (narrowed by the Leg 2 pass); the census statement stands
+   for the live-page case (3.6) and the general calibration
+   (1.1).
 9. Web-platform section 4.3. Listed: ticked [x] for
    Blob/File/FormData staged, with its own inline note "File
    and FormData remain staged with XMLHttpRequest in slice
@@ -582,10 +705,15 @@ as recorded. The original texts are unchanged in their files.
     cycles, top-level await and import.meta are engine
     semantics (Checks section 70). Three completion-record
     boundaries in the same file were each superseded: "async
-    not honoured" by section 250; "dynamic import resolves only
-    inside the discovered graph" by DS3 (932419e); "bulk
-    replacement" registry semantics by section 194 (f273a7d,
-    additive first-registration-wins).
+    not honoured" by section 250 -- CORRECTED by the Leg 2
+    pass: section 250 implemented DEFAULT module deferral
+    (parser-inserted modules and classic defer scripts evaluate
+    in document order); parser-inserted ASYNC module scheduling
+    remains incomplete and stands at residue 5.3, so the
+    boundary was superseded for the default/defer path only;
+    "dynamic import resolves only inside the discovered graph"
+    by DS3 (932419e); "bulk replacement" registry semantics by
+    section 194 (f273a7d, additive first-registration-wins).
 11. Priority record P6 states. Listed: "There is no
     page-visible history object at all"; custom elements and
     Shadow DOM "Neither exists anywhere in the stack". Current
@@ -635,55 +763,204 @@ as recorded. The original texts are unchanged in their files.
 
 ## UNVERIFIED -- dispositions that could not be evidenced
 
-Flagged rather than guessed, per the reconciliation method:
+Flagged rather than guessed, per the reconciliation method.
+This is the CORRECTED set after the Leg 2 pass: items the pass
+evidenced have moved (see LEG 2 CORRECTIONS); what remains here
+could still not be evidenced from the records.
 
-- tasks-12-4.txt: the shadcn/tailwind scenario-optimisation
-  question (the nearest record is (k) item 5's note of Tailwind
-  arbitrary-value escaped-class stylesheet gaps, recorded as
-  already-known, not a programme); built-in TypeScript/React
-  support; the page-construction / z-index architecture review;
-  the website-analyzer page (the front-info page is a progress
-  tracker, not evidenced as this analyzer); the browser-shell
-  separate directory; model-generated LUTs/Q-tables.
 - javascript-module-scripts.md section 2.6: bounded Activity
   tracing for module discovery/graph/link/eval/failure/cancel
-  (only an env-gated module trace is evidenced).
+  (only an env-gated module trace is evidenced). Register
+  JMS-10.
 - page-work-model.md section 7.1: the research-leads audit of
   JSC/Lexbor/CSS/NCT before new mechanisms -- no audit record.
-- responsiveness.md: Head-1, the Tom's fwn.js 15s module wait,
-  closure as written (the (k) Tom's modules are a different
-  page/module set); the cascade selector-text memoisation lever
-  (its landing and NVIDIA re-measurement are not evidenced).
 - layout-compare.md: the tools/compare suite's current status;
   the Slashdot poll containment (#poll-content 20 vs 530) and
-  body-iframe 150px-default residuals; the Phase 5 Attempt-3
-  watch-crash fixture reduction ("reduction to a fixture is
-  owed", no closing fixture cited); the Tom's fwcdn
-  advisor-queue item as recorded in that file.
+  body-iframe 150px-default residuals; the Tom's fwcdn
+  advisor-queue item as recorded in that file. (The fourth
+  Leg 1 entry from this file, the Phase 5 Attempt-3 watch
+  crash, is DONE -- Checks section 127; see LEG 2
+  CORRECTIONS.) Register LC-13, LC-19, LC-24.
 - scrolling-and-paint-performance.md: a discrete closure for
   coalescing redundant invalidations; the nct-layout-engine
   thread-safety audit verdict; the live-site programme
   (2026-12-02 evening) still-open items, individually.
-- Ledger items: the N5 remainder (Stage 6); the ProbeElement
-  probe (Stage 8, "recorded not fixed"); the section 155
-  product finding and its INCOMPLETE compare verdicts; the DS
+- Ledger items retained UNVERIFIED by the Leg 2 pass: the DS
   process-level shutdown fixture (document form fixtured,
-  process form not separately); the section 201 remainder
-  (var() to invalid display reads an empty computed value vs
-  Chrome); the dash/groove paint proportions (only the band
-  ordering is fixture-pinned; the fractions are a house model);
-  the section 245 capture-side rider (headless settle ending
-  before the loader's later module rounds); the NASA
-  WebP/process-not-exit side observation; the UA policy
-  decision (inventory: "programme decision, not yet taken");
-  the TTC/font-collection (ttcf) standing limitation; the
-  inventory's own "unverified" breadth rows (Canvas 2D breadth,
-  MSE, ARIA/semantics, video/audio playback).
+  process form not separately -- process-specific, retained
+  as flagged); the section 245 capture-side rider (headless
+  settle ending before the loader's later module rounds --
+  retained as recorded); the NASA WebP/process-not-exit side
+  observation; the section 155 INCOMPLETE compare verdicts,
+  separated as MEASUREMENT DEBT (register LED-120; the
+  section 155 mechanism itself is DONE, see LEG 2
+  CORRECTIONS); the inventory breadth rows for Canvas 2D
+  (LED-111) and ARIA/semantics (LED-113), retained unverified
+  and separated from the MSE and video/audio rows, which are
+  OPEN implementation programmes (LED-112, LED-114).
 - major-browser-feature-programmes.md 5.1: the streaming-design
-  reconciliation record (no evidence in any source surveyed).
+  reconciliation record (no evidence in any source surveyed)
+  -- verification debt, separated from the OPEN streaming
+  implementation items homed at 11.4. Register MBF-15.
+
+## DECISION OWED -- questions for the user, not records work
+
+Carried as DECISION OWED by the Leg 2 pass: records work cannot
+disposition these; each waits on a user decision.
+
+- UA policy (register LED-109): the ledger inventory records
+  the product UA policy as "programme decision, not yet
+  taken". Question: what user-agent policy does the product
+  adopt?
+- tasks-12-4.txt, six entries (register T124-04 to T124-09),
+  the file's own questions stated plainly:
+  (1) Should the browser optimise for the CSS and JS scenarios
+  represented by libraries like shadcn and Tailwind --
+  scenarios, not specific libraries?
+  (2) Should there be built-in support for TypeScript, React,
+  and similar toolchains?
+  (3) Is a page-construction software architecture review
+  needed -- are enough modules in place, and how are page
+  z-indexes / the rendering stack tracked, front-facing and
+  internally?
+  (4) The website-analyzer page (task 1): a page that breaks
+  websites down by HTML/JS/CSS file sizes, count, tree,
+  resulting DOM, DOM demands, and DOM changes by end of page
+  ready -- is it to be built? (The front-info page is a
+  progress tracker, not evidenced as this analyzer.)
+  (5) The browser-shell task (task 2): a browser shell in a
+  separate directory, linking engine features to a browser
+  application -- is it to be built as scoped?
+  (6) Model-generated LUTs and Q-tables (task 4): at locations
+  for routing, decisions, efficiency and optimisation across
+  layout, rendering and page rebuild -- are they to be
+  pursued?
+
+## LEG 2 CORRECTIONS -- what the correction pass changed
+
+Each correction below was verified against the named record
+before it was applied; the register carries the same evidence
+per row.
+
+1. Register created (checklist item 1): the companion register
+   holds every reconciled item with original file, stable
+   identifier, disposition, supporting record and residue
+   reference. Counts in this file regenerate from it.
+2. Responsiveness discrepancy resolved (item 2): Leg 1's
+   central table printed responsiveness.md as SUPERSEDED 2 /
+   UNVERIFIED 0; the file's own header (SUPERSEDED 0 /
+   UNVERIFIED 2) was correct -- the two UNVERIFIED items are
+   named in this record's UNVERIFIED section as Leg 1 wrote
+   it. The table is corrected; both items then moved to
+   PARTIAL under correction 3.
+3. Disposition corrections (item 3):
+   - N5 remainder -> DONE for the named verification
+     obligation: the ledger's reintegration stage 6 entry
+     itself records the remainder surfaces (fetch, Response
+     body, crypto, Blob promises) exercised by the managed
+     Checks, all passing in every regime. Register LED-100.
+   - Section 201 invalid display after var() -> OPEN, a
+     measured defect: the section 201 entry pins the landing
+     (an EMPTY computed value where the check expected the
+     initial "inline"). Register LED-104, homed at 4.10.
+   - TTC-flavoured WOFF2 -> OPEN/deferred: Woff2Decoder.cs
+     line 50 rejects the 'ttcf' flavor explicitly. Register
+     LED-110, homed at 7.9 (font capability backlog).
+   - Selector-text memoisation -> PARTIAL: Cascade.cs at
+     engine 7b97797 holds the matched-selector-set memo
+     (matchMemo, line 605); the NVIDIA improvement from it is
+     unverified. Register RSP-26.
+   - WHATWG selector indexing -> PARTIAL, and the wording
+     corrected at Group 6 and item 10.3: Cascade.cs already
+     buckets by RightmostIndexKey across tag/id/class
+     (lines 566-614) -- the lever is profiling and improving
+     existing indexing, not introducing it.
+   - Section 155 player-insertion mechanism -> DONE for the
+     named construction: the section 155 entry's kevlar
+     remeasurement records the player chain completing
+     (player created; ytd-player descendants 407 vs Chrome
+     ~405). Broader parity stays PARTIAL (register LED-41).
+     The INCOMPLETE compare verdicts are separated as
+     measurement debt (LED-120). Register LED-102.
+   - Streaming HTML: the section 5.1 design-reconciliation
+     record is verification debt (MBF-15, UNVERIFIED); the
+     implementation items are OPEN and homed at 11.4
+     (MBF-16, MBF-17).
+   - Phase 5 Attempt-3 watch crash -> DONE: Checks section
+     127 is its reduction ("the NaN-width reduction fixture
+     lays out without throwing (was: ArgumentException from
+     FitContent)"). Register LC-47.
+   - ProbeElement -> DONE (closure candidate CONFIRMED): the
+     exact original probe -- constructor-time
+     Object.getPrototypeOf(this) against the class prototype,
+     in the probe's own ctor-visible/ctor-not-visible terms --
+     stands as a Checks section 134 fixture asserting
+     "ctor-visible/after-proto" (Program.cs, the probe134
+     check), and passes in the current 3373/0 gate. Register
+     LED-101.
+   - Tom's fwn.js (responsiveness Head-1) -> PARTIAL: the
+     module-wait mechanism class was closed on Tom's by
+     investigation (k) and section 250; the Head-1 item as
+     written was never re-measured on its own terms.
+     Register RSP-01.
+   - Dash/groove paint proportions -> PARTIAL (section 237):
+     band geometry built and ordering fixture-pinned; the
+     proportions are the house model. Register LED-105.
+   - Retained as the advisor directed: the DS shutdown
+     fixture UNVERIFIED (process-specific); the section 245
+     settlement rider as recorded; Canvas 2D and ARIA
+     breadth UNVERIFIED, separated.
+   - UA policy -> DECISION OWED (above). MSE and video/audio
+     -> OPEN implementation programmes of Group 12.3.
+4. Form drift 10 corrected and the section 255 closure
+   narrowed (item 4): see the corrected FORM DRIFT 10 text
+   and FORM DRIFT 8 / item 1.1 -- the closure unit is the
+   childless-button intrinsic-metrics defect.
+5. Omitted residuals homed (item 5): section 201 box-kind
+   and empty-display at 4.10; section 197 document.fonts.load
+   at 4.9; section 155 link.sheet and stylesheet error
+   semantics in the Stage 3 CSSOM lane at 8.5/8.6; incremental
+   HTML parsing in page-work/lifecycle at 11.4; structured
+   clone as the shared platform prerequisite in the Group 12
+   dependency note; TTC WOFF2 in the font capability backlog
+   at 7.9.
+6. Mechanisms separated from hypotheses (item 6): Group 2
+   now carries only the usa.gov identifier list and the
+   loc.gov footer columns as established-signature
+   dependents; MDN sidebar, usa.gov cards and loc.gov tiles
+   are R1 investigations. The R8 live-57 case keeps its R8
+   classification with R6 as candidate dependency and one
+   owning investigation (item 3.6).
+7. Item kinds distinguished (item 7): the register carries a
+   kind per item; Group 1 states its exit contract
+   (acceptance blockers vs diagnosis residuals vs bounded
+   conformance gaps); Group 13 is split into permanent
+   standing obligations (13.1) and executable verification
+   work (13.2); Group 6 is a decision checkpoint, not a
+   queue position.
+8. The six tasks-12-4.txt entries are carried as DECISION
+   OWED with their questions stated plainly (item 8), in the
+   DECISION OWED section above.
+
+DISPUTES: none. Every challenge in the review that this pass
+could test against the records held -- the Cascade indexing
+and memoisation, the Woff2Decoder rejection, the section 127
+reduction, the section 134 ProbeElement fixture, the stage 6
+N5 discharge, the section 201 empty computed value, the
+section 155 player-chain completion and the section 237 house
+model are each in the records as the review stated. Where the
+review's phrasing went beyond the record (the fwn.js PARTIAL),
+the register states the basis on which the disposition rests.
 
 ## Closing state
 
 The reconciled tasks-lists stand as of browser main 7b52f0d,
 Checks 3373 / 0, ParityChecks exit 0. The open residue above is
-the programme's work queue in strategy order; Leg 2 reviews it.
+the programme's work queue in strategy order, as corrected by
+the Leg 2 pass; the register
+(tasks-lists/reconciliation-2026-12-08-register.md) is the
+item-level companion. The corrected ordering against Leg 1:
+Group 6 is a decision checkpoint rather than a queue position;
+Group 2's dependents are split into proven cases and R1
+investigations; items 4.9, 4.10, 7.9, 8.5, 8.6 and 11.4 are
+new homes for residuals that had none; no other group moved.

@@ -1,5 +1,5 @@
 RECONCILED 2026-12-08 -- tasks-lists reconciliation (Leg 1).
-DONE 1 / PARTIAL 2 / OPEN 0 / SUPERSEDED 0 / UNVERIFIED 6 (of 9 entries).
+DONE 1 / PARTIAL 2 / OPEN 0 / SUPERSEDED 0 / DECISION OWED 6 / UNVERIFIED 0 (of 9 entries).
 Basis: the capability ledger through section 255 (code 0a4c0e4,
 records 7b52f0d), proj-mgmt/investigations.md (h)-(k) including
 the Group B correction-block addendum, front-info/
@@ -10,9 +10,12 @@ this file carries a disposition in the reconciliation record
 residue, form-drift list and unverified list live there.
 Nothing below was rewritten: where a listed form no longer
 matches reality, the record says so and states the current form.
-Note: six of this file's nine items could not be evidenced
-from the programme records and are flagged UNVERIFIED in the
-reconciliation record, not guessed.
+Note: six of this file's nine items are carried as DECISION
+OWED after the Leg 2 correction pass (2026-12-08): they are
+questions for the user, stated plainly in the reconciliation
+record's DECISION OWED section, not dispositions that records
+work can make. Counts regenerate from the disposition register
+(tasks-lists/reconciliation-2026-12-08-register.md).
 
 
 questions
