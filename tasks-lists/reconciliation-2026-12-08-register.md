@@ -607,7 +607,7 @@ Entries: 119 -- DONE 41 / PARTIAL 21 / OPEN 47 / SUPERSEDED 3 / DECISION OWED 1 
 | LED-65 | Section 234 static position after trailing collapsible space +4.79 | DONE | implementation | Section 234; Recon 1.5; closed by section 259 (2026-12-08) | 1.5 |
 | LED-66 | Gutenberg long tail after section 228, no single mechanism left | OPEN | investigation | Section 228; Recon 1.6 | 1.6 |
 | LED-67 | Slashdot residue: #fhft dx -623, sponsored interior, down-page drift | PARTIAL | investigation | Section 264 (2026-12-08): #fhft dx -623 FIXED (strut-height floor for float band queries; live dx +0.2, pinned). The drift component is carried by LC-21 PARTIAL; the sponsored interior was not in the current rotation and its described shape matches the extra-line class whose poll/srandblock instances section 264 closed | 1.7 |
-| LED-68 | R1 multicolumn layout itself not implemented | OPEN | implementation | Group B R1; Recon 2.1 | 2.1 |
+| LED-68 | R1 multicolumn layout itself not implemented | DONE | implementation | Section 265 (2026-12-08): multicol implemented (strip + slice; columns shorthand, count/width resolution, balancing, both fill modes, break avoidance, margin truncation); contract fixture exact; proven dependents usa.gov identifier list and LOC footer match Chrome live; column-span:all a named remainder in the section 265 ledger entry | 2.1 |
 | LED-69 | R1 dependents: MDN sidebar, usa.gov cards, loc.gov footer unreduced | OPEN | investigation | Group B R1; Recon 2.2 | 2.2 |
 | LED-70 | loc.gov tile section did not reduce, rules not in base.css | OPEN | investigation | Group B R1(b); Recon 2.3 | 2.3 |
 | LED-71 | Radial-gradient, background-attachment fixed and background-clip text | OPEN | implementation | Sections 235-239; Recon 7.1 | 7.1 |
