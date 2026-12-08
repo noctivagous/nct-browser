@@ -121,6 +121,11 @@ public static class LayoutCompare
         foreach (var fragment in layout.Fragments)
         {
             if (fragment.SourceNodeId is not { } nodeId) continue;
+            // A list marker is not part of the item's border box:
+            // Chrome's getBoundingClientRect (the other side of this
+            // comparison) excludes it, so marker fragments stay out
+            // of the union (section 241 follow-up).
+            if (fragment.MarkerText is not null || fragment.MarkerGlyph != ListMarkerGlyph.None) continue;
             var r = fragment.BorderBox;
             Union(layoutBoxes, nodeId, r.X, r.Y, r.X + r.Width, r.Y + r.Height);
             double cl = r.X, ct = r.Y, cr = r.X + r.Width, cb = r.Y + r.Height;
