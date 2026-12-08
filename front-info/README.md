@@ -53,6 +53,22 @@ directory); nothing here runs server-side.
   a run directory without the record publishes with a plain
   warning in the publish output and the pointer's revision
   as fallback.
+- Run-directory retention -- the publish pipeline keeps the
+  last 3 full runs under the workshop's `work\` untouched and
+  strips every older full run to its record set: the
+  screenshots (`*.webp`), `results.json`, `results-nct.json`,
+  `failures.json`, `capture-build.txt`, the `nct-log-*.txt`
+  files and the run's script copies / `sites.json` stay; the
+  reproducible bulk (`nct-report-*.json`, the
+  `.chrome-profile\` tree, and the layout / compare JSONs
+  `chrome-layout-*.json`, `nct-layout-*.json`,
+  `layout-compare-*.json`) is deleted. A run counts as full
+  only when both results files cover the same number of
+  sites; a partial or in-progress run is never stripped and
+  never counts toward the 3. The pass
+  (`Invoke-RunRetention` in the pipeline's shared layer)
+  runs at the end of every capture, is idempotent, and is
+  housekeeping only: it never fails a capture or publish.
 - `measurements.json` -- the controlled layout measurements of
   record (see "Layout comparison block contract" below). Written
   by hand from a controlled measurement run's stored outputs,
