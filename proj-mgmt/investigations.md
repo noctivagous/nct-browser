@@ -2906,3 +2906,48 @@ single-side borders + outline; object-fit; mask-image; SVG
 gradients (already recorded). Script state: arXiv fit-header
 divergence (unreduced); innerWidth vs layout viewport
 inconsistency (1024 vs 1280).
+### Block A follow-up addendum: the paint layer (sections 235-239, 2026-12-07)
+
+The paint-layer backlog this investigation closed with was worked as
+leads backlog block A, fixture-first at the paint level, one Checks
+section per landing; the full record is the ledger's block A entry.
+Per-lead dispositions:
+
+- Lead 6c and the follow-on background instances (cppreference fade,
+  weather.gov strip, NPS hero, Commons furniture): CLOSED, sections
+  235 + 239. The drop was threefold -- the background shorthand
+  expansion dropped every longhand but colour and image, the painter
+  handed the image to the linear-gradient path which dropped url()
+  layers, and collection never fetched background images at all.
+  Live: the cppreference fade profile matches Chrome within one unit
+  per channel; the NPS hero band reads as photograph (distinct
+  colours 58 -> 4195 in NCT against Chrome's 5249; the hero rotates
+  per load, so the mechanism is proven, not pixel equality);
+  weather.gov's strip needed the second half of the fix -- its url
+  was stylesheet-relative and NCT resolved it against the document
+  (404), which section 239 answers by absolutizing url() targets
+  against the declaring sheet's base at parse time; the live margin
+  points now read exactly Chrome's (201,231,246) / (202,232,245).
+- Commons (a) visibility/opacity: the PAINT side is CLOSED, section
+  236 (suppression in the painter, visible descendants of hidden
+  ancestors still paint, opacity as a group blend). The live
+  dropdown zone's dark count did not move (2308 against Chrome's
+  1861) although the header's other paint changed around it: with
+  suppression proven by fixture, the live menu's hiding rule is not
+  reaching the computed style -- that is this investigation's item
+  (c), the Codex stylesheet-application gap on the JS-built menu's
+  delivery path, still unisolated, and it stands with block B. The
+  Apple flyout instances share the paint-side closure; their
+  logical-properties half also stands with block B.
+- Lead 6b borders and outline: CLOSED, section 237 (per-side
+  width/style/colour as computed; outline with offset).
+- Commons (b) mask-image: CLOSED, section 238 (url() mask planes,
+  alpha and luminance). Live: the hamburger zone's dark count goes
+  27 -> 106 (Chrome 90) -- the masked glyph paints.
+- Overflow paint clipping (the w1 rider): the symptom is covered by
+  the section 236 visibility fix, but general overflow clipping at
+  paint is still unbuilt and stands as a paint-layer remainder,
+  with radial-gradient CSS backgrounds, background-attachment:fixed
+  painted as scroll, border-radius on per-side borders, and image
+  masks in hit testing -- the ledger's block A entry carries the
+  precise list.
