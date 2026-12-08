@@ -17090,6 +17090,35 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"233: page: a trailing clearing break extends its container to the floats' bottom (c3 h {H233("c3")}, want 320)");
 }
 else Console.WriteLine("233: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// Section 234: positioned descendants of an inline-block (or a float
+// inside a run) are registered from the item's local layout; the
+// registration rides the item's placement translation into the shared
+// scope. Without it, a positioned box inside an inline-block resolved
+// at its local coordinates near the page corner (the Slashdot sr-only
+// labels inside icon anchors inside inline-block list items).
+// Chrome-pinned (simple-first geometry stage, step 9 residue S9-4
+// completion). One remainder: a static position after a trailing
+// collapsible space keeps the space's advance (4.79 here, inside the
+// foundation band); Chrome trims it.
+// ---------------------------------------------------------------------
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ib234Fetcher = new InlineBlockPos234Fetcher();
+    using var ib234View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ib234Fetcher), ib234Fetcher, networkGrant);
+    await ib234View.NavigateAsync(new Uri("http://ib234.test/"));
+    ib234View.Relayout(1280, 800);
+    double X234(string id) => double.Parse((string)ib234View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double Y234(string id) => double.Parse((string)ib234View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(X234("s1") - 20) < 0.6 && Math.Abs(Y234("s1")) < 0.6,
+        $"234: page: a positioned span after an icon inside an inline-block item sits at its in-flow point (s1 {X234("s1")},{Y234("s1")}, want 20,0)");
+    Check(Math.Abs(X234("s2") - 20) < 0.6 && Math.Abs(Y234("s2") - 20) < 0.6,
+        $"234: page: a positioned span alone inside an inline-block item sits at its in-flow point (s2 {X234("s2")},{Y234("s2")}, want 20,20)");
+    Check(Math.Abs(Y234("s3") - 5) < 0.6 && Math.Abs(X234("s3") - 49.34) < 5,
+        $"234: page: a positioned span after text inside an inline-block item sits on its line (s3 {X234("s3")},{Y234("s3")}, want ~49.34,5)");
+}
+else Console.WriteLine("234: skipped (native engines unavailable)");
+
 
 
 
@@ -22002,6 +22031,44 @@ sealed class FlexColumn226Fetcher : PageFetcher
 
 
 
+
+
+/// <summary>Serves the section 234 page: positioned spans inside
+/// anchors inside inline-block list items (icon-first, alone, and
+/// after text).</summary>
+sealed class InlineBlockPos234Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }"
+        + ".sr { position: absolute; width: 1px; height: 1px; overflow: hidden; }"
+        + "ul { list-style: none; margin: 0; padding: 0; }"
+        + "li { display: inline-block; }"
+        + ".ic { display: inline-block; width: 20px; height: 20px; background: #888; }"
+        + "</style></head><body>"
+        + "<ul id=\"u1\"><li><a id=\"a1\" href=\"#\"><i class=\"ic\"></i><span class=\"sr\" id=\"s1\">RSS</span></a></li><li><a id=\"a2\" href=\"#\"><span class=\"sr\" id=\"s2\">FB</span></a></li><li><a id=\"a3\" href=\"#\">Text <span class=\"sr\" id=\"s3\">TW</span></a></li></ul>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
 
 /// <summary>Serves the section 233 page: a clearing break with
 /// content after it, and a trailing clearing break (the sqlite.org
