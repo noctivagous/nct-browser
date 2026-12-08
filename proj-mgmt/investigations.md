@@ -3651,3 +3651,372 @@ RegionRedirectBanner evaluate, no module in the run fails. Item
 re-run's log shows the CMP bundles still fetched from literal
 /undefined/ URLs and answering 404, so the question is now
 directly observable but still unproven.
+
+
+## (l) User leads batch 2 -- visible-needs pass over the published screenshot pairs (2026-12-08)
+
+Method: the user's own pass over the live front-info screenshot
+pairs, taken as leads in the standing sense -- each reduced to a
+minimal fixture that reproduces or refutes, confirmed or refuted
+by measurement (the controlled layout-compare instrument plus
+pixel/paint evidence), never fixed on impression, no site-specific
+code. INVESTIGATION ONLY: no fixes in this pass. Instrument build:
+Debug snapshot 20261208-163132-32cd85e8 (browser d73f17d / engine
+8a182d0), Chrome for Testing 158.0.8127.88, 1280x800. Fixtures
+were served over HTTP from C:\dev\leads2\fx (the app's --file
+mode gives fixtures no base URI, so network subresources are
+refused there); fixture outputs are in C:\dev\leads2\out. The
+batch-2 append (NASA, Apple, Tom's Hardware, DuckDuckGo) is
+investigated in the same pass and recorded here alongside batch 1.
+
+### K1-K3 (kernel.org bold) -- cluster PARTIALLY PROVEN; the suspected weight-resolution failure REFUTED
+
+Fixtures: fx-bold, fx-bold2, fx-bold3 (the last loads kernel.org's
+real stylesheet and fonts; identical strings across weight arms).
+
+- The webfonts apply. On every fixture row NCT's text advances
+  match Chrome's within 1px (oxygen and oswald, plain and bold),
+  so neither family selection nor registration fails for kernel.
+- Weight applies. With the same string in oxygen, NCT's ink
+  density rises from 0.194 (plain) to 0.330 (strong / b /
+  font-weight:700 / keyword bold), the same structural step as
+  Chrome's 0.265 to 0.378. An h1 in oswald (UA weight 700) is
+  likewise heavier than the 400 arm in both engines. Weight
+  resolution and synthesis for a 400-only webfont are NOT the
+  defect.
+- K3 is a distinct, confirmed defect: <th> is not bold in NCT.
+  Width proof from fx-bold2 (cell text "Protocol"): NCT th =
+  75.4px, identical to the plain <td> at 75.4px; Chrome th =
+  83.1px against its td at 75.4px. The UA default font-weight
+  for th is missing; strong/b/h1 UA weights are present.
+- K1/K2's residual is a rasterization delta: at identical
+  advances, NCT's ink density is 0.05-0.08 lower than Chrome's
+  on EVERY row including plain text (plain oxygen 0.194 vs
+  0.265; bold oxygen 0.330 vs 0.378), and glyph ink height runs
+  about 2px shorter at 20px. Bold is present in NCT but reads
+  as regular at small sizes -- which is what the pair shows for
+  the version column (K2) and the header (K1).
+
+Queue homes: K3 -- NEW item, UA default style gaps (th
+font-weight proven), proposed Group 7. Rasterization lightness --
+NEW investigation item, text rasterization weight vs Chrome at
+identical advances, proposed Group 7 (paint/value remainders).
+
+### K4 + SD1 (border-radius) -- cluster PROVEN, one paint mechanism
+
+Fixture fx-radius, seven arms (shorthand px, em 0.5em, 50%,
+two-value 12px 24px, per-corner longhands, with border, with
+inset box-shadow -- arm e is the kernel #latest shape). Boxes are
+identical in both engines. Corner paint: measured as the white
+fraction of the 20x20 corner square, NCT scores 0.00 on every
+rounded corner of every arm; Chrome matches the design value on
+every arm (about 0.06 for 12px, 0.64 for 50%, and for the
+longhand arm the square-by-design top corners read 0.00 in
+Chrome too while its rounded bottom corners read 0.06 against
+NCT's 0.00). Border-radius has no effect on painted corners in
+NCT in any tested form -- a paint-stage defect, layout correct.
+This covers K4 (kernel #latest, #banner, #content) and SD1
+(Slashdot search input 5px + border, nav-secondary 4px) with one
+mechanism.
+
+Queue home: Group 7 -- already names border-radius on per-side
+borders; this finding widens it: radius is ignored in paint
+generally.
+
+### A1 (arXiv nav stacking) -- CONFIRMED; mechanism is classList.toggle's force argument
+
+Fixture fx-arxiv (real header markup, real design-system CSS,
+real header.js) reproduces the live geometry exactly: NCT nav at
+(0,51,1280x134) with links stacked in 44px rows and the toggle
+button present (onlyInNct); Chrome nav inline in the bar at
+(1042,11,214x29), header 52px in both.
+
+header.js folds the nav from matchMedia("(max-width: 599px)"):
+fold() calls classList.toggle("is-nav-collapsed", phone.matches)
+and setNav(false) calls classList.toggle("is-open", false).
+Fixture fx-classlist proves the host defect: toggle(token, false)
+on an element WITHOUT the class ADDS it in NCT (width arm 333 vs
+Chrome's 111); the other four arms (force=true absent, force=false
+present, bare toggle present/absent) all match Chrome. So with
+matches correctly false, NCT's fold ADDS is-nav-collapsed and
+setNav(false) ADDS is-open -- exactly the class state in NCT's
+live dump. matchMedia itself is exonerated (fx-media below).
+
+Two co-findings from fx-media2 / fx-media3: (1) page scripts,
+inline and deferred alike, execute while window.innerWidth is
+1024 -- the pre-script checkpoint viewport -- not the final 1280
+(innerWidth/4 encoded as 256 vs Chrome's 320; at script time
+(max-width: 1100px) matches and (min-width: 1200px) does not, in
+NCT only); at a stable final viewport both matchMedia and CSS
+@media evaluate correctly (fx-media: all arms match Chrome).
+(2) No MediaQueryList change event was observed after the app
+resized 1024 to 1280 (the change-listener arm never fired), so a
+page that folds once at script time stays folded. Separately,
+@container rules are skipped entirely in NCT (three logged for
+the arXiv header: 26rem / 30rem / 40rem) -- a recorded co-gap on
+the same header, not needed to explain the end state.
+
+Queue homes: Group 5 script-host -- classList.toggle force
+semantics (the A1 mechanism); MediaQueryList change dispatch and
+script-time viewport (1024 checkpoint) as named companions.
+@container non-evaluation stands as already recorded.
+
+### AP1 (apple.com nav stacking) -- CONFIRMED; the A1 cluster is REFUTED
+
+Fixture fx-apple (real globalnav markup + real globalheader.css,
+NO Apple scripts) reproduces the stacking: the menu items are
+949px wide, stacked at 44px steps in NCT, against Chrome's
+single row at y=0; the nav bar itself is 44px in both. Because
+the fixture carries no scripts, AP1's mechanism is on the CSS
+side, not the classList defect -- the A1+AP1 shared-mechanism
+candidate is REFUTED. What is established: the menu's desktop
+presentation is media-gated in the real sheet (@media
+(min-width: 834px) carries display:inherit for the flyout and
+menu-list; a flex-direction:column rule is the small-screen
+form), while the simple forms of both gates are sound in NCT --
+fx-media's @media arms (including (min-width: 834px) and
+(max-width: 833px)) all match Chrome, and fx-inherit's
+display:inherit chains (plain, media-gated, inline-style) all
+resolve to flex correctly. The exact cascade step that fails
+inside the real 170KB sheet is NOT yet isolated; that isolation
+is the item. On the live page there is a second, independent
+script-host gap: Apple's scripts throw on navigator.platform
+('A.platform.indexOf' / 'e.platform.indexOf' on an undefined) --
+fx-python arm r4 proves navigator.platform is missing/empty in
+NCT (see P1).
+
+Queue homes: AP1 -- NEW investigation item (Apple globalnav
+cascade isolation), proposed Group 3 (Group B continuation).
+navigator.platform -- Group 5 script-host (host surface
+completeness), shared with P1's family.
+
+### D1 (DuckDuckGo) -- CONFIRMED; the most severe single-site lead; TWO stages
+
+The served page is the SSR "home-minimal" shell (257,451 bytes;
+the search form is server-rendered, the H1 and cards are
+client-rendered). NCT's final DOM has 120 elements against
+Chrome's 1313: the client-side upgrade to the desktop homepage
+never happens in NCT. That is the SCRIPT stage, and it is where
+most of the page is lost. NCT's log records 29 scripts running
+and only the Turbopack runtime chunk as evaluated, with no script
+exception -- the gate that blocks the upgrade is not yet isolated
+(candidate family: the app's environment checks; note the
+script-time viewport finding under A1).
+
+The LAYOUT stage loses what the script stage left: even the SSR
+hero is displaced. NCT: heroContent at (0,-326,1280x1070) --
+height 1070.5, both hero variants' markup displayed -- inside a
+column-flex MAIN of exactly 800px (min-height:100vh treated as
+definite); Chrome's (desktop) heroContent sits at (0,86,1280x616).
+The arithmetic is exact: hero 1070.5 + pull-tab 56 = 1126.5
+against the 800 container is 326.5 of overflow, and the stack
+from the hero down is end-anchored (hero bottom and pull-tab
+flush with the container bottom at 744..800) while the header
+alone sits at 0. Reduced fixtures do NOT reproduce the placement:
+fx-flexcol (plain column overflow) and fx-flexcol2 (four variants
+-- definite height, min-height, flex-grow middle child, two-child)
+all match Chrome exactly, so the placement defect needs the live
+construction and is recorded as its own item. Also on the page:
+"display:contents approximated as inline; child promotion is not
+implemented" x4, and the capture run's Chrome layout dump for
+this site was invalid (about:blank, 1 element) -- a capture-side
+quirk, not page evidence; a fresh live run supplied both sides.
+
+Queue homes: script stage -- Group 5 (named: DuckDuckGo client
+upgrade never runs; Turbopack app gate). Layout stage -- NEW item
+(column-flex end-anchoring under overflow, live construction),
+proposed Group 3.
+
+### G1 (Gutenberg search input) -- CONFIRMED
+
+Fixture fx-gutenberg (real search form + real gutenberg-globals
+CSS): the form/input/button boxes are NCT (390,18,500x24) /
+(390,18,424x24) against Chrome's (390,11,500x38) /
+(390,11,424x38) -- the control's height ignores the author
+vertical padding (9px) and border (2px) the stylesheet sets, so
+the field is squashed and, on the live pair, the "Quick search"
+placeholder paints clipped at the field's top edge. The capsule
+outline additionally depends on radius paint (the K4 mechanism).
+
+Queue home: Group 9.1 (text inputs, control-family pilots),
+with the radius cross-reference to Group 7.
+
+### G2 (Gutenberg New Releases rail) -- CONFIRMED on the live pair; fixture partial
+
+On the live pair the book covers paint past the card's right
+edge onto the page, and the :hover-gated "Read free" overlays
+paint on every book without hover. The reduced fixture
+(fx-gutenberg rail) matches boxes and shows no paint beyond the
+rail's own box, but NCT's in-band ink is 0.079 against Chrome's
+0.041 -- consistent with the unhidden overlay paint. Mechanism
+as far as proven: paint-stage clipping of overflow-x:auto
+content is not enforced, with hover-gated overlay visibility
+attached; the exact clip step is not yet isolated.
+
+Queue home: Group 7 (overflow clipping already named there).
+
+### S1 (SQLite sponsors) -- CONFIRMED; mechanism is image-collection timing
+
+The sponsors row is built by an inline script assigning
+innerHTML into #sponsors (span.onesponsor > a > img). Fixture
+fx-innerhtml (the page's exact script) reproduces the shape:
+all inserted elements get correct boxes in NCT (10/10 compared,
+none missing), but NCT's ink is 0.0011 against Chrome's 0.0064 --
+the logos do not paint. NCT's log for the fixture states the
+cause: at the images stage it "collected 0 image(s)", because
+image collection runs once BEFORE script execution, when the
+DOM has no sponsor images yet. Images inserted by script are
+never collected or fetched, so they lay out and never paint.
+The live sqlite log shows the same pipeline (1 then 5 images
+collected; the sponsors are not among them).
+
+Queue home: NEW item (fetch/decode for script-inserted images),
+proposed Group 11 (page-work model: post-script resource
+discovery), cross-reference Group 5.
+
+### SD2 / SD3 (Slashdot header) -- CONFIRMED; wrap + float placement, not missing content
+
+Live boxes: the nav-site UL is NCT (194,12,596x80) against
+Chrome (194,12,600x40) -- NCT's inline-block items wrap to two
+rows inside a 40px bar, which is why the links do not show.
+The UL is a floated shrink-to-fit box; NCT measures it 4px
+narrower than Chrome and then wraps items inside its own
+measurement, pointing at an inconsistency between the
+max-content (shrink-to-fit) pass and the line-breaking pass --
+a whitespace/gap accounting difference of about one space width.
+SD2: the logo's box is displaced to (13,52) in NCT against
+Chrome's (13,12) -- the float drops below the bar once the row
+no longer fits; its wordmark is a background-image SVG behind
+text-indent:-9999px, and the "/." the user saw sits at the
+displaced position. The links and logo are laid out; they are
+wrapped/displaced, not absent.
+
+Queue home: NEW item (shrink-to-fit vs line-break whitespace
+accounting for floated inline-block rows), proposed Group 3;
+SD1's radius is the proven K4 mechanism (Group 7).
+
+### P1 (python.org nav) -- CONFIRMED; mechanism chain complete, host surface
+
+NCT renders python.org's own no-JS fallback (its banner says
+interactive scripts did not run; #mainnav is absent from NCT's
+dump, present in Chrome's at (56,161,1168x55)). The chain, each
+link measured: fixture fx-python's probes show window.
+getComputedStyle EXISTS in NCT and returns correct values
+(arms r1/r2 true in both engines), but document.defaultView is
+NOT === window in NCT (r3 false; Chrome true). python.org's
+modernizr build dereferences document.defaultView.
+getComputedStyle; NCT's log for the fixture reproduces the live
+throw verbatim -- "script 2 threw: TypeError: undefined is not
+an object (evaluating 'h.getComputedStyle')" -- Modernizr never
+registers (r5 false in NCT, true in Chrome), the main script
+hits "ReferenceError: Can't find variable: Modernizr", and the
+page stays in fallback. One missing host property explains the
+whole lead.
+
+Queue home: Group 5 script-host (document.defaultView), with
+navigator.platform (AP1) as the sibling surface gap.
+
+### R1 / R2 (rust-lang.org webfonts) -- CONFIRMED; late registration is never applied
+
+The faces are NOT a selection failure. Fixture fx-fonts (the
+real Alfa Slab One woff2 files) runs five arms -- plain
+@font-face, +unicode-range, +local() sources, +font-display:
+swap, and the full real declaration form: all five render in
+Alfa in NCT with ink widths identical to Chrome (125/126px).
+The unicode-range and local() hypotheses are REFUTED. The live
+mechanism is timing: in the capture log the stylesheet parses
+at 64ms and "font collection complete" closes at 1428ms, but
+the Alfa and Fira faces only REGISTER afterwards (Alfa latin at
+about 1650ms, the Fira subsets later still), and text already
+laid out in fallback is never re-set when the faces arrive.
+NCT paints the whole page in fallback sans, as the pair shows.
+
+Queue home: Group 7.9 font backlog -- NEW named item (font-load
+invalidation: faces registering after the initial collection
+must re-layout/re-paint affected text), cross-reference the
+section 197 fonts.load item homed at 4.9.
+
+### N1 (NASA hero text) -- CONFIRMED; paint-stage foreground loss; the background-image kinship REFUTED
+
+Live pair: the nebula background image paints fully in NCT;
+the entire foreground subtree (headline "New Views of the
+Cosmos", paragraph, red button, bottom nav columns) does not
+paint, while its boxes are correct -- H2 at (24,262,608x151) in
+NCT against (24,211,608x151) in Chrome, the y delta being the
+taller NCT header. Bright-text fraction in the headline band:
+Chrome 0.208, NCT 0.0008. This is NOT the Group A-era
+background-image paint gap recurring: there the image was lost;
+here the image paints and the foreground is lost -- the kinship
+is refuted, the mechanism is a sibling at most. Reduced fixtures
+do NOT reproduce: fx-nasa's three arms (background-image wrapper
+with plain, position:relative, and z-index:400 foregrounds) paint
+identically in both engines (ink fractions equal to 2 decimal
+places). Named candidate contributor, unproven: the hero is a
+jQuery-driven slick carousel and jQuery fails on this page in
+NCT (scripts 30/31 "Can't find variable: jQuery"; scripts 11/18
+also throw). The isolation is open.
+
+Queue homes: NEW item Group 7 (foreground-subtree paint loss
+over a background-image wrapper, NASA construction; isolation
+open); the jQuery load failure cross-references Group 5.
+
+### T1 (tomshardware.com top bar) -- CONFIRMED, and worse than the pair suggested; records kept distinct
+
+A fresh live instrument run (2026-12-08) shows NCT's final
+document for tomshardware.com has ONE element (an IFRAME at
+1280x800) against Chrome's 1425, and NCT's screenshot is blank
+(ink fraction 0.0). The capture run instead rendered the page
+without its top bar (red promo bar at top, hero stories
+overlapping) -- so the missing top bar is one symptom of a
+document-level instability: the page's document collapses to a
+single iframe element in NCT, at the page-construction stage
+(script-driven document/frame handling), varying by run. This
+record is kept DISTINCT from investigation (k)'s items: the
+section 246 grid family and the CMP /undefined/ base are
+downstream records, and no evidence joins them to the collapse,
+which is upstream of both.
+
+Queue home: Group 4 -- NEW named item (tomshardware.com
+document collapse to a single iframe element;
+investigation-first).
+
+### W1 (WHATWG) -- annotation only, against queue Group 6
+
+The user's framing, recorded against the Group 6 decision
+checkpoint (WHATWG is a decision checkpoint, not a queue
+position): "a very long document doesn't load, indicating it
+might need to be handled specially in a heuristic -- an
+independent investigation topic." No investigation was run
+under this lead; the objective question (bounded capture vs
+faster full-document layout vs incremental presentation) stands
+as Group 6 records it.
+
+### Cluster verdicts
+
+- Bold-weight K1-K3: PARTIALLY PROVEN. One shared contributor
+  (globally lighter text rasterization) plus one distinct
+  defect (th UA weight). The suspected weight-resolution /
+  synthesis failure is REFUTED.
+- Border-radius K4+SD1: PROVEN -- one paint mechanism (radius
+  ignored in paint, all forms).
+- Webfonts R1+R2: PROVEN one family -- late @font-face
+  registration never applied; selection itself sound.
+- Nav-stacking A1+AP1: REFUTED as shared. A1 is a script-host
+  classList.toggle(force) defect; AP1 is CSS-cascade-side in
+  the real sheet (its fixture has no scripts), isolation open.
+- Missing-content family (S1, SD2, SD3, P1, N1, T1): REFUTED
+  as one mechanism. Six leads, five distinct stages: image
+  collection timing (S1), float/wrap layout (SD3 with SD2),
+  script-host surface (P1), paint/stacking (N1), document
+  construction (T1). The shared symptom shape is the only
+  thing they have in common.
+
+### Instrument note
+
+The layout-compare stage threw "Invalid or duplicate line
+item: id=boxN..." on three runs in this tranche (fx-slashdot,
+fx-ddg, and a live rust-lang.org run) -- the same exception
+family as the recorded queue item on intermittent compare
+failures on Wikipedia; three occurrences are added to its
+evidence. Separately, one gated-stylesheet stall regime seen in
+earlier tranches did not recur here.
