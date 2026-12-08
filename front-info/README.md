@@ -103,6 +103,21 @@ directory); nothing here runs server-side.
   class is the layout / compare JSONs (~41 MB), kept for the
   parity programme and deleted with the run under the
   retention rule above.
+- Per-site load budget -- `capture_nct.py` budgets a site's
+  page loads at 120 s of wall clock in total (user ruling,
+  2026-12-08: a web page load in the capture script must not
+  exceed 2 minutes). The budget is measured from the site's
+  first attempt: each attempt's timeout is capped at 120 s,
+  and the timing-only second and third attempts start only
+  while budget remains, each with whatever budget is left.
+  This replaces the old shape -- a 150 s per-attempt timeout
+  multiplied by three unconditional attempts, 450 s for a
+  page that never finishes loading (the WHATWG HTML Standard
+  was the standing case; its known-scale timeout is recorded
+  and not rerun, as before). A first attempt stopped by the
+  budget records the timeout with the budget named in
+  `results-nct.json`, exactly as other load timeouts are
+  recorded.
 - Pipeline scripts -- standing rule (user, 2026-12-08): no
   PowerShell scripts of this pipeline are committed to the
   repo. `publish.ps1`, `daily.ps1`, `capture-only.ps1`,

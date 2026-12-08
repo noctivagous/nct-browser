@@ -35,6 +35,16 @@ present only when at least two attempts succeeded). The entry's
 loadTimeMs stays what it always was -- the wall-clock of the whole
 capture subprocess -- and is NOT the metric.
 
+A page load is budgeted per site (user ruling, 2026-12-08): all of
+a site's load attempts together get LOAD_BUDGET_SEC (120 s) of wall
+clock, measured from the first attempt's start. Each attempt's
+timeout is capped at the budget, and a later attempt starts only
+while budget remains, so a page that never finishes loading can no
+longer multiply the per-attempt timeout by the attempt count
+(the old shape was 3 x 150 s = 450 s). A first attempt stopped by
+the budget records its timeout with the budget named, exactly as
+other load timeouts are recorded.
+
 Usage: python capture_nct.py [--exe PATH] [--timeout SEC] [--redo] [--only SLUG|--limit N]
     [--screenshot-mode viewport|full-document]
 """
@@ -80,6 +90,13 @@ DEFAULT_EXE = _snapshot_exe() or (
     r'C:\Users\jprat\Documents\GitHub\nct-browser\src\Nct.Browser.App'
     r'\bin\Debug\net10.0-windows10.0.19041.0\win-x64'
     r'\Nct.Browser.App.exe')
+
+# Per-site load budget in seconds (user ruling, 2026-12-08: a web
+# page load in this capture script must not exceed 2 minutes). All
+# of a site's load attempts share this one wall-clock budget,
+# measured from the first attempt's start: each attempt's timeout
+# is capped at it, and a retry starts only while budget remains.
+LOAD_BUDGET_SEC = 120
 
 
 def slug_for(url):
@@ -392,8 +409,10 @@ def main(argv=None):
                         '--layout-compare', compare,
                         '--chrome-path', args.chrome_path,
                         '--layout-tolerance', str(args.layout_tolerance)]
+            attempt_timeout = min(args.timeout, LOAD_BUDGET_SEC)
             p = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=args.timeout)
+                cmd, capture_output=True, text=True,
+                timeout=attempt_timeout)
             entry['loadTimeMs'] = int((time.time() - t0) * 1000)
             entry['exitCode'] = p.returncode
             compared = False
@@ -442,13 +461,24 @@ def main(argv=None):
         except subprocess.TimeoutExpired:
             entry['ok'] = False
             entry['loadTimeMs'] = int((time.time() - t0) * 1000)
-            entry['error'] = f'timeout after {args.timeout}s (killed)'
+            entry['error'] = (f'timeout after {attempt_timeout}s (killed); '
+                              f'per-site load budget is '
+                              f'{LOAD_BUDGET_SEC}s')
             entry['failedRequests'] = []
         # Loads two and three are timing-only (see module docstring).
+        # They share the site's one load budget with the first load:
+        # an attempt starts only while budget remains, and its own
+        # timeout is whatever budget is left (never more than the
+        # per-attempt --timeout). An attempt the budget leaves no
+        # room for lands as None, the value a failed attempt records.
         attempts = [attempt1]
         for n in (2, 3):
+            remaining = LOAD_BUDGET_SEC - (time.time() - t0)
+            if remaining <= 0:
+                attempts.append(None)
+                continue
             attempts.append(timing_attempt(
-                args.exe, site['url'], args.timeout,
+                args.exe, site['url'], min(args.timeout, remaining),
                 os.path.join(HERE, f'nct-log-{slug}-a{n}.txt'),
                 entry.get('finalUrl')))
         entry['loadMsAttempts'] = attempts
@@ -465,7 +495,8 @@ def main(argv=None):
             run_ok += 1
         else:
             run_failed.append(entry)
-        print(plain_result_line(entry, args.timeout), flush=True)
+        print(plain_result_line(
+            entry, min(args.timeout, LOAD_BUDGET_SEC)), flush=True)
     for s in all_sites:
         sl = slug_for(s['url'])
         if sl not in run_slugs and sl in prev:
