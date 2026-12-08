@@ -18452,6 +18452,72 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"258: an intermediate box's bottom border shields the UA margin, which applies inside it (body h {m258["bodyH"]}, want 37)");
 }
 else Console.WriteLine("258: skipped (no Lexbor/JSC)");
+// 259: the S9-4 remainders (Group A closure item 1.5), measured
+// against Chrome 158. Three mechanisms. (a) text-indent: the
+// hanging and each-line keywords parse, and the indent is a
+// per-line rule at the inline-start edge -- the first-line set
+// (first line, plus after-break lines under each-line), inverted
+// under hanging -- applied by the breakers and the align pass
+// alike, from the right in an RTL paragraph; a percentage
+// resolves against the block's own content width (Chrome's
+// reading too: 25% of a 200px block inside a 400px container
+// indents 50). Lines after a forced break in an earlier run of
+// the same block keep the rule through the block loop's line
+// base. (b) A clearing <br> re-breaks the following line at the
+// cleared width inside the breaker (its space is queried below
+// the floats), instead of breaking at the float-narrowed width
+// and shifting; and a positioned registration reads its line's
+// finally-placed top (strut growth and clearance included) on
+// both registration paths -- in LayoutRun through the per-line
+// shift table, in the block loop through the raw line record,
+// and, when the preceding run ends at the break itself, through
+// the following-line continuation (the next line's start point
+// at its own top). (c) A positioned box whose line ends at its
+// marker loses the trailing collapsible space's advance (the
+// space hangs at the line end; when in-flow content follows on
+// the line the space is interior and stays), and a run of pure
+// collapsible content between two positioned siblings no longer
+// resets the block loop's continuation point.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var s259Fetcher = new S94Remainders259Fetcher();
+    Dictionary<string, double[]> m259;
+    {
+        using var view259 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s259Fetcher), s259Fetcher, networkGrant);
+        await view259.NavigateAsync(new Uri("http://s259.test/"));
+        view259.Relayout(1280, 800);
+        var json = (string)view259.Evaluate("(()=>{const ids=[\"zh\",\"zh1\",\"zh8\",\"ze\",\"ze1\",\"zb1\",\"zb6\",\"zx\",\"zx1\",\"zy1\",\"zy8\",\"zi\",\"zw1\",\"zr\",\"zq12\",\"zc\",\"zt9\",\"zp\",\"zc2\",\"zmk\",\"zc3\",\"zp2m\",\"znext\",\"zul\",\"zs3\",\"zd2\",\"zs5\",\"zs6\",\"zul2\",\"znt\"];const o={};for(const id of ids){const e=document.getElementById(id);if(!e){o[id]=null;continue;}const r=e.getBoundingClientRect();o[id]=[+r.x.toFixed(2),+r.y.toFixed(2),+r.width.toFixed(2),+r.height.toFixed(2)]}return JSON.stringify(o)})()");
+        m259 = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        foreach (var property in System.Text.Json.JsonDocument.Parse(json).RootElement.EnumerateObject())
+            m259[property.Name] = property.Value.ValueKind == System.Text.Json.JsonValueKind.Null ? [-999, -999, -999, -999] : [property.Value[0].GetDouble(), property.Value[1].GetDouble(), property.Value[2].GetDouble(), property.Value[3].GetDouble()];
+    }
+    double RX(string id, string block) => m259[id][0] - m259[block][0];
+    double RY(string id, string block) => m259[id][1] - m259[block][1];
+    Check(Math.Abs(RX("zh1", "zh")) < 0.6 && Math.Abs(RX("zh8", "zh") - 50) < 0.6,
+        $"259: text-indent hanging leaves the first line and indents the rest (line1 dx {RX("zh1", "zh")}, line2 dx {RX("zh8", "zh")}, want 0 / 50)");
+    Check(Math.Abs(RX("ze1", "ze") - 50) < 0.6 && Math.Abs(RX("zb1", "ze") - 50) < 0.6 && Math.Abs(RX("zb6", "ze")) < 0.6,
+        $"259: each-line indents the first line and the after-break line but not a wrapped line (dx {RX("ze1", "ze")} / {RX("zb1", "ze")} / {RX("zb6", "ze")}, want 50 / 50 / 0)");
+    Check(Math.Abs(RX("zx1", "zx")) < 0.6 && Math.Abs(RX("zy1", "zx")) < 0.6 && Math.Abs(RX("zy8", "zx") - 50) < 0.6,
+        $"259: hanging each-line inverts the set: first and after-break lines flush, wrapped lines indented (dx {RX("zx1", "zx")} / {RX("zy1", "zx")} / {RX("zy8", "zx")}, want 0 / 0 / 50)");
+    Check(Math.Abs(RX("zw1", "zi") - 50) < 0.6,
+        $"259: a percentage text-indent resolves against the block's own content width (dx {RX("zw1", "zi")}, want 50)");
+    Check(Math.Abs(m259["zr"][0] + m259["zr"][2] - m259["zq12"][0] - m259["zq12"][2] - 50) < 0.6,
+        $"259: an RTL hanging indent insets the non-first line from the right (inset {m259["zr"][0] + m259["zr"][2] - m259["zq12"][0] - m259["zq12"][2]}, want 50)");
+    Check(Math.Abs(RX("zt9", "zc") - 333.61) < 0.6 && Math.Abs(RY("zt9", "zc") - 321) < 0.6 && Math.Abs(m259["zp"][3] - 380) < 0.6,
+        $"259: lines after a clearing break re-break at the cleared width (word dx {RX("zt9", "zc")}, dy {RY("zt9", "zc")}, paragraph h {m259["zp"][3]}, want 333.61 / 321 / 380)");
+    Check(Math.Abs(RX("zmk", "zc2")) < 0.6 && Math.Abs(RY("zmk", "zc2") - 120) < 0.6,
+        $"259: a positioned box right after a clearing break registers at the cleared line's start (dx {RX("zmk", "zc2")}, dy {RY("zmk", "zc2")}, want 0 / 120)");
+    Check(Math.Abs(RX("zp2m", "zc3") - 32.91) < 0.6 && Math.Abs(m259["zp2m"][1] - m259["znext"][1] + 1) < 0.6,
+        $"259: a registration after a strut-grown line tops at the line box, one half-leading above its word (dx {RX("zp2m", "zc3")}, word-relative dy {m259["zp2m"][1] - m259["znext"][1]}, want 32.91 / -1)");
+    Check(Math.Abs(RX("zs3", "zul") - 29.34) < 0.6,
+        $"259: a trailing collapsible space before a positioned box is trimmed from its static x (dx {RX("zs3", "zul")}, want 29.34)");
+    Check(Math.Abs(RX("zs5", "zd2") - 29.34) < 0.6 && Math.Abs(RX("zs6", "zd2") - 29.34) < 0.6 && Math.Abs(m259["zs6"][1] - m259["zs5"][1]) < 0.6,
+        $"259: a space-only run between positioned siblings keeps the continuation (dx {RX("zs5", "zd2")} / {RX("zs6", "zd2")}, dy apart {m259["zs6"][1] - m259["zs5"][1]}, want 29.34 / 29.34 / 0)");
+    Check(Math.Abs(RX("znt", "zul2") - 33.8) < 0.6,
+        $"259: a space before a positioned box with content after it on the line is interior and stays (dx {RX("znt", "zul2")}, want 33.8)");
+}
+else Console.WriteLine("259: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -25149,3 +25215,10 @@ sealed class Quirks258Fetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
             Encoding.UTF8.GetBytes(Pages.TryGetValue(uri.AbsolutePath, out var html) ? html : "<html><body></body></html>")));
 }
+sealed class S94Remainders259Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; } .blk { width: 300px; } #zh { text-indent: 50px hanging; } #ze { text-indent: 50px each-line; } #zx { text-indent: 50px hanging each-line; } #zo { width: 400px; } #zi { width: 200px; text-indent: 25%; } #zr { direction: rtl; text-indent: 50px hanging; } #zrp { direction: rtl; text-indent: 50px; } #zrn { direction: rtl; } .fl { float: right; width: 200px; height: 300px; margin: 10px; background: #ddd; } .fl2 { float: right; width: 200px; height: 100px; margin: 10px; background: #ddd; } p { margin: 0; } .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; } ul { list-style: none; margin: 0; padding: 0; } li { display: inline-block; } .tiny { font-size: 10px; }</style></head><body><div class=\"blk\" id=\"zh\"><span id=\"zh1\">Alpha</span> <span id=\"zh2\">beta</span> <span id=\"zh3\">gamma</span> <span id=\"zh4\">delta</span> <span id=\"zh5\">epsilon</span> <span id=\"zh6\">zeta</span> <span id=\"zh7\">eta</span> <span id=\"zh8\">theta</span> <span id=\"zh9\">iota</span> <span id=\"zh10\">kappa</span> <span id=\"zh11\">lambda</span> <span id=\"zh12\">mu</span> <span id=\"zh13\">nu</span> <span id=\"zh14\">xi</span></div> <div class=\"blk\" id=\"ze\"><span id=\"ze1\">Alpha</span> <span id=\"ze2\">beta</span> <span id=\"ze3\">gamma</span> <span id=\"ze4\">delta</span> <span id=\"ze5\">epsilon</span><br><span id=\"zb1\">After</span> <span id=\"zb2\">break</span> <span id=\"zb3\">words</span> <span id=\"zb4\">follow</span> <span id=\"zb5\">here</span> <span id=\"zb6\">today</span> <span id=\"zb7\">onward</span> <span id=\"zb8\">forward</span></div> <div class=\"blk\" id=\"zx\"><span id=\"zx1\">Alpha</span> <span id=\"zx2\">beta</span> <span id=\"zx3\">gamma</span> <span id=\"zx4\">delta</span> <span id=\"zx5\">epsilon</span><br><span id=\"zy1\">After</span> <span id=\"zy2\">break</span> <span id=\"zy3\">words</span> <span id=\"zy4\">follow</span> <span id=\"zy5\">here</span> <span id=\"zy6\">today</span> <span id=\"zy7\">more</span> <span id=\"zy8\">text</span> <span id=\"zy9\">wraps</span> <span id=\"zy10\">onward</span></div> <div id=\"zo\"><div id=\"zi\"><span id=\"zw1\">Percent</span> <span id=\"zw2\">indent</span> <span id=\"zw3\">line</span> <span id=\"zw4\">wraps</span> <span id=\"zw5\">here</span> <span id=\"zw6\">today</span> <span id=\"zw7\">onward</span></div></div> <div class=\"blk\" id=\"zr\"><span id=\"zq1\">Alpha</span> <span id=\"zq2\">beta</span> <span id=\"zq3\">gamma</span> <span id=\"zq4\">delta</span> <span id=\"zq5\">epsilon</span> <span id=\"zq6\">zeta</span> <span id=\"zq7\">eta</span> <span id=\"zq8\">theta</span> <span id=\"zq9\">iota</span> <span id=\"zq10\">kappa</span> <span id=\"zq11\">lambda</span> <span id=\"zq12\">mu</span></div> <div class=\"blk\" id=\"zrp\"><span id=\"zrp1\">Alpha</span> <span id=\"zrp2\">beta</span> <span id=\"zrp3\">gamma</span></div> <div class=\"blk\" id=\"zrn\"><span id=\"zrn1\">Alpha</span> <span id=\"zrn2\">beta</span> <span id=\"zrn3\">gamma</span></div> <div id=\"zc\" style=\"width:600px\"><div class=\"fl\"></div><p id=\"zp\"><span id=\"zl1\">Lead</span> <span id=\"zl2\">in</span> <span id=\"zl3\">words</span> <span id=\"zl4\">beside</span> <span id=\"zl5\">the</span> <span id=\"zl6\">float</span> <span id=\"zl7\">come</span> <span id=\"zl8\">first</span> <span id=\"zl9\">in</span> <span id=\"zl10\">this</span> <span id=\"zl11\">paragraph</span> <br clear=\"both\"><span id=\"zt1\">First</span> <span id=\"zt2\">words</span> <span id=\"zt3\">after</span> <span id=\"zt4\">the</span> <span id=\"zt5\">clearing</span> <span id=\"zt6\">break</span> <span id=\"zt7\">keep</span> <span id=\"zt8\">going</span> <span id=\"zt9\">across</span> <span id=\"zt10\">the</span> <span id=\"zt11\">full</span> <span id=\"zt12\">width</span> <span id=\"zt13\">of</span> <span id=\"zt14\">the</span> <span id=\"zt15\">paragraph</span> <span id=\"zt16\">now</span> <span id=\"zt17\">that</span> <span id=\"zt18\">the</span> <span id=\"zt19\">float</span> <span id=\"zt20\">is</span> <span id=\"zt21\">behind</span> <span id=\"zt22\">us</span> <span id=\"zt23\">and</span> <span id=\"zt24\">every</span> <span id=\"zt25\">line</span> <span id=\"zt26\">can</span> <span id=\"zt27\">use</span> <span id=\"zt28\">all</span> <span id=\"zt29\">six</span> <span id=\"zt30\">hundred</span> <span id=\"zt31\">pixels</span> <span id=\"zt32\">without</span> <span id=\"zt33\">narrowing</span> <span id=\"zt34\">at</span> <span id=\"zt35\">all</span> <span id=\"zt36\">today</span> <span id=\"zt37\">or</span> <span id=\"zt38\">tomorrow</span></p></div> <div id=\"zc2\" style=\"width:600px\"><div class=\"fl2\"></div><p id=\"zp2\"><span id=\"zm1\">Lead</span> <span id=\"zm2\">in</span> <span id=\"zm3\">words</span> <span id=\"zm4\">beside</span> <span id=\"zm5\">the</span> <span id=\"zm6\">float</span> <span id=\"zm7\">come</span> <span id=\"zm8\">first</span> <span id=\"zm9\">in</span> <span id=\"zm10\">this</span> <span id=\"zm11\">paragraph</span> <br clear=\"both\"><span class=\"sr\" id=\"zmk\"></span><span id=\"zn1\">First</span> <span id=\"zn2\">words</span> <span id=\"zn3\">after</span> <span id=\"zn4\">the</span> <span id=\"zn5\">clearing</span> <span id=\"zn6\">break</span> <span id=\"zn7\">keep</span> <span id=\"zn8\">going</span> <span id=\"zn9\">across</span> <span id=\"zn10\">the</span> <span id=\"zn11\">full</span> <span id=\"zn12\">width</span></p></div> <div id=\"zc3\" style=\"width:400px\"><span class=\"tiny\"><span id=\"ztiny\">small words</span><br></span><span id=\"znext\">Next</span> <span class=\"sr\" id=\"zp2m\"></span></div> <ul id=\"zul\"><li><a id=\"za3\" href=\"#\">Text <span class=\"sr\" id=\"zs3\">TW</span></a></li></ul> <div id=\"zd2\">Two <span class=\"sr\" id=\"zs5\">T</span> <span class=\"sr\" id=\"zs6\">U</span></div> <ul id=\"zul2\"><li style=\"width:200px\"><a id=\"za4\" href=\"#\">Text <span class=\"sr\" id=\"znt\">T</span> more</a></li></ul></body></html>";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
