@@ -3,9 +3,23 @@
 
 For each site in sites.json runs:
   Nct.Browser.App.exe --headless --url URL --screenshot nct-shot-<slug>.webp
-    --report nct-report-<slug>.json --width 1280 --height 800
+    --diagnostics nct-diagnostics-<slug>.txt --log nct-log-<slug>.txt
+    --width 1280 --height 800
 and records wall-clock time, exit code and diagnostics into
 results-nct.json (same shape as results.json).
+
+The browser's full report (--report: every element's computed
+styles, fragments and diagnostics as one JSON) is NOT part of the
+default capture. Its elements payload was ~99% of a capture run's
+bytes and nothing downstream reads it, so it was separated out on
+2026-12-08: the two fields this script used to lift from the
+report -- the final URL and the diagnostics -- now come from the
+--log output (final_url_from_log) and the --diagnostics text
+(diagnostics_from_text), which carry the same data. The full
+report remains available on demand from the publish workshop's
+capture-report.ps1 (a local pipeline tool, not in this repo),
+which invokes --report for a named site when an investigation
+needs per-element computed styles.
 
 Each site is loaded three times: the first load is the full capture;
 loads two and three are timing-only runs (navigation + the run's
@@ -142,6 +156,83 @@ def parse_load_event_ms(log_path, final_url):
     if gen is None:
         gen = min(candidates)
     return stages[gen]['scripts']
+
+
+def final_url_from_log(log_path):
+    """The navigation's final URL, read from the capture's --log
+    output: the published URI of the most recent page context whose
+    navigation pipeline completed (a context with a 'scripts'
+    stage record). This replaces the --report JSON's url field,
+    which the default capture no longer requests. On the
+    2026-12-08 evidence (the 27 report-bearing sites of the 12:11
+    publish run) the two agree exactly -- every capture published
+    exactly one completed context. Returns None when no completed
+    context is recorded (a failed navigation publishes none)."""
+    try:
+        with open(log_path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return None
+    published = {}
+    stages = {}
+    for line in text.splitlines():
+        m = NAV_PUBLISHED.search(line)
+        if m:
+            published[int(m.group(1))] = m.group(2)
+        m = NAV_STAGE.search(line)
+        if m:
+            stages.setdefault(int(m.group(2)), {})[m.group(1)] = \
+                int(m.group(3))
+    done = [g for g, st in stages.items()
+            if 'scripts' in st and g in published]
+    if not done:
+        return None
+    return published[max(done)]
+
+
+# The browser's --diagnostics text carries the same five
+# diagnostic lists the --report JSON used to embed, under these
+# section headers (the dashes are U+2014, written as escapes so
+# this file stays ASCII). The file opens with the navigation
+# diagnostics verbatim; the trailing log-tail section has no
+# counterpart in the report's diagnostics and is excluded.
+_DIAG_SECTIONS = {
+    '\u2014 stylesheet \u2014': 'styles',
+    '\u2014 images \u2014': 'images',
+    '\u2014 scripts (last run) \u2014': 'scripts',
+    '\u2014 layout \u2014': 'layout',
+}
+_DIAG_TAIL = '\u2014 import + navigation (from the log) \u2014'
+_DIAG_ORDER = ('navigation', 'styles', 'images', 'scripts', 'layout')
+
+
+def diagnostics_from_text(diag_path):
+    """The capture's diagnostics as the flattened '[section] item'
+    list results-nct.json carries in failedRequests -- the same
+    list the --report JSON's diagnostics object used to produce,
+    read from the --diagnostics text instead. Diagnostic entries
+    are single-line, non-empty messages, so blank lines are
+    separators and are skipped. Returns [] when the file is
+    absent (a capture that died before writing it)."""
+    try:
+        with open(diag_path, encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    buckets = {k: [] for k in _DIAG_ORDER}
+    current = 'navigation'
+    for line in lines:
+        if line == _DIAG_TAIL:
+            break
+        if line in _DIAG_SECTIONS:
+            current = _DIAG_SECTIONS[line]
+            continue
+        if line:
+            buckets[current].append(line)
+    out = []
+    for k in _DIAG_ORDER:
+        out.extend(f'[{k}] {x}' for x in buckets[k])
+    return out
 
 
 def plain_result_line(entry, timeout):
@@ -282,7 +373,7 @@ def main(argv=None):
                  'engine': f'nct@{engine_rev}',
                  'screenshotMode': args.screenshot_mode}
         shot = os.path.join(HERE, f'nct-shot-{slug}.webp')
-        report = os.path.join(HERE, f'nct-report-{slug}.json')
+        diag_file = os.path.join(HERE, f'nct-diagnostics-{slug}.txt')
         layout = os.path.join(HERE, f'nct-layout-{slug}.json')
         chrome_layout = os.path.join(HERE, f'chrome-layout-{slug}.json')
         compare = os.path.join(HERE, f'layout-compare-{slug}.json')
@@ -291,7 +382,7 @@ def main(argv=None):
         t0 = time.time()
         try:
             cmd = [args.exe, '--headless', '--url', site['url'],
-                   '--screenshot', shot, '--report', report,
+                   '--screenshot', shot, '--diagnostics', diag_file,
                    '--log', log1,
                    '--width', str(capture_config.CAPTURE_WIDTH),
                    '--height', str(capture_config.CAPTURE_HEIGHT),
@@ -323,14 +414,8 @@ def main(argv=None):
                 err = (p.stderr or p.stdout or '').strip().splitlines()
                 entry['error'] = '; '.join(err[-3:])[:300]
             try:
-                rep = load_json(report, {})
-                entry['finalUrl'] = rep.get('url', site['url'])
-                diag = rep.get('diagnostics', {}) or {}
-                errs = []
-                for k, v in diag.items():
-                    if isinstance(v, list):
-                        errs.extend(f'[{k}] {x}' for x in v)
-                entry['failedRequests'] = errs
+                entry['finalUrl'] = final_url_from_log(log1) or site['url']
+                entry['failedRequests'] = diagnostics_from_text(diag_file)
                 if args.compare_layout:
                     cmp = load_json(compare, {})
                     summ = (cmp.get('summary', {}) if isinstance(
@@ -346,7 +431,7 @@ def main(argv=None):
                         if k in by_lower:
                             entry['layoutCompare'][k] = by_lower[k]
             except Exception as e:  # noqa - keep going
-                entry['failedRequests'] = [f'report unreadable: {e}']
+                entry['failedRequests'] = [f'diagnostics unreadable: {e}']
             # The full capture's own metric attempt comes from the
             # same instrument as the timing-only runs: the --log
             # stage record. A capture that did not complete its
