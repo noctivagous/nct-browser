@@ -17748,6 +17748,51 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"245: the Codex radio input takes its sheet width through the same path (width {BoxOf245("cdxi").BorderBox.Width}, want 20)");
 }
 else Console.WriteLine("245: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// 246: grid-template-areas wider than grid-template-columns
+// (the Tom's Hardware loading failure; investigation (k)).
+// The page's masthead grid names six area columns ("logo
+// locale-selector social-icons subscribe sign-in search",
+// delivered through a custom property) over a two-track
+// grid-template-columns (minmax(25%,1fr) auto) -- a spec-valid
+// construction in which the area columns past the template are
+// implicit tracks. LayoutGridChildren computed the column count
+// as max(template, areas) but resolved sizes from the template
+// list alone, so the track-offset loop indexed past the end of
+// the resolved widths and layout threw
+// IndexOutOfRangeException. The throw surfaced in the pre-script
+// layout checkpoint, so on the live page no script ever ran and
+// the headless capture died at the harness's own relayout. The
+// row axis already padded its template out to the row count;
+// the column axis now pads the same way, the padding tracks
+// being the grid-auto-columns initial value (auto). Values are
+// Chrome 158's on these shapes; the containers are sized to the
+// exact track sum so no free-space distribution is in play (the
+// separate auto-track stretch question is recorded in
+// investigation (k), not pinned here).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var grid246Fetcher = new Grid246Fetcher();
+    using var grid246View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), grid246Fetcher), grid246Fetcher, networkGrant);
+    await grid246View.NavigateAsync(new Uri("http://grid246.test/"));
+    grid246View.Relayout(1280, 800);
+    double Rect246(string id, string dim) => double.Parse((string)grid246View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect246("a", "left")) < 0.6 && Math.Abs(Rect246("a", "width") - 100) < 0.6 && Math.Abs(Rect246("b", "left") - 100) < 0.6 && Math.Abs(Rect246("b", "width") - 100) < 0.6,
+        $"246: the explicit tracks place their items (a {Rect246("a", "left")}/{Rect246("a", "width")}, b {Rect246("b", "left")}/{Rect246("b", "width")}, want 0/100, 100/100)");
+    Check(Math.Abs(Rect246("c", "left") - 200) < 0.6 && Math.Abs(Rect246("c", "width") - 50) < 0.6 && Math.Abs(Rect246("d", "left") - 250) < 0.6 && Math.Abs(Rect246("d", "width") - 50) < 0.6,
+        $"246: the first implicit columns size to their content (c {Rect246("c", "left")}/{Rect246("c", "width")}, d {Rect246("d", "left")}/{Rect246("d", "width")}, want 200/50, 250/50)");
+    Check(Math.Abs(Rect246("e", "left") - 300) < 0.6 && Math.Abs(Rect246("f", "left") - 350) < 0.6 && Math.Abs(Rect246("f", "width") - 50) < 0.6 && Math.Abs(Rect246("g1", "height") - 20) < 0.6,
+        $"246: the last implicit columns place in area order (e {Rect246("e", "left")}, f {Rect246("f", "left")}/{Rect246("f", "width")}, g1 height {Rect246("g1", "height")}, want 300, 350/50, 20)");
+    Check(Math.Abs(Rect246("y", "left") - Rect246("g2", "left") - 80) < 0.6 && Math.Abs(Rect246("y", "width") - 30) < 0.6 && Math.Abs(Rect246("z", "left") - Rect246("g2", "left") - 110) < 0.6 && Math.Abs(Rect246("z", "width") - 30) < 0.6,
+        $"246: a one-track template under three area columns pads by two (y offset {Rect246("y", "left") - Rect246("g2", "left")}/{Rect246("y", "width")}, z offset {Rect246("z", "left") - Rect246("g2", "left")}/{Rect246("z", "width")}, want 80/30, 110/30)");
+    Check(Math.Abs(Rect246("q", "left") - Rect246("g3", "left") - 100) < 0.6 && Math.Abs(Rect246("q", "width") - 100) < 0.6,
+        $"246: areas equal to the template are the untouched path (q offset {Rect246("q", "left") - Rect246("g3", "left")}/{Rect246("q", "width")}, want 100/100)");
+    Check(Math.Abs(Rect246("v", "top") - Rect246("g4", "top") - 30) < 0.6 && Math.Abs(Rect246("g4", "height") - 42) < 0.6,
+        $"246: the row axis keeps its own padding (v offset {Rect246("v", "top") - Rect246("g4", "top")}, g4 height {Rect246("g4", "height")}, want 30/42)");
+    Console.WriteLine("grid areas wider than template checks passed");
+}
+else Console.WriteLine("246: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -23888,5 +23933,67 @@ sealed class GradImg221Fetcher : PageFetcher
             "/i6.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(I6Svg)),
             _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
         });
+    }
+}
+
+
+sealed class Grid246Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0}
+#g1{display:grid;width:400px;grid-template-areas:"a b c d e f";grid-template-columns:100px 100px}
+#g2{display:grid;width:140px;grid-template-areas:"x y z";grid-template-columns:80px}
+#g3{display:grid;width:400px;grid-template-areas:"p q";grid-template-columns:100px 100px}
+#g4{display:grid;width:200px;grid-template-areas:"u" "v";grid-template-rows:30px}
+.i{height:20px}
+.kid{width:50px;height:20px}
+.kid2{width:30px;height:20px}
+.kid3{width:40px;height:20px}
+.tall{height:12px}
+</style></head><body>
+<div id="g1">
+<div class="i" id="a" style="grid-area:a"><div class="kid"></div></div>
+<div class="i" id="b" style="grid-area:b"><div class="kid"></div></div>
+<div class="i" id="c" style="grid-area:c"><div class="kid"></div></div>
+<div class="i" id="d" style="grid-area:d"><div class="kid"></div></div>
+<div class="i" id="e" style="grid-area:e"><div class="kid"></div></div>
+<div class="i" id="f" style="grid-area:f"><div class="kid"></div></div>
+</div>
+<div id="g2">
+<div class="i" id="x" style="grid-area:x"><div class="kid2"></div></div>
+<div class="i" id="y" style="grid-area:y"><div class="kid2"></div></div>
+<div class="i" id="z" style="grid-area:z"><div class="kid2"></div></div>
+</div>
+<div id="g3">
+<div class="i" id="p" style="grid-area:p"><div class="kid3"></div></div>
+<div class="i" id="q" style="grid-area:q"><div class="kid3"></div></div>
+</div>
+<div id="g4">
+<div class="tall" id="u" style="grid-area:u"></div>
+<div class="tall" id="v" style="grid-area:v"></div>
+</div>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
     }
 }
