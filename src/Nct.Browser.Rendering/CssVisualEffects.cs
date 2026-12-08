@@ -281,7 +281,21 @@ public static class CssVisualEffects
     public readonly record struct EffectOp(
         EffectKind Kind, string NodeId, int Ordinal,
         FilterFn? Filter, ClipShape? Clip, MaskSpec? Mask, SKMatrix Matrix,
-        double Opacity = 1);
+        double Opacity = 1, ImageMaskSpec? ImageMask = null);
+
+    /// <summary>A url() image mask over the element's border box:
+    /// the collected-image key, the local box, the mask mode, and
+    /// the raw size/position/repeat values (resolved against the
+    /// image's natural size at push time, when the decoded image
+    /// is in hand). The plane is pre-rendered in local box
+    /// coordinates and applied with DstIn like the gradient
+    /// mask.</summary>
+    public sealed record ImageMaskSpec(string Key, Rect Box, bool Luminance, string? Size, string? Position, string? Repeat)
+    {
+        public SKRect DeviceBox(SKMatrix matrix) =>
+            matrix.MapRect(new SKRect((float)Box.X, (float)Box.Y,
+                (float)(Box.X + Box.Width), (float)(Box.Y + Box.Height)));
+    }
 
     internal sealed record NodeChain(EffectOp[] Ops, bool Hidden)
     {
@@ -308,6 +322,7 @@ public static class CssVisualEffects
             if (!IsNone(style.Get("filter"))) return true;
             if (!IsNone(style.Get("clip-path"))) return true;
             if (!IsNone(style.Get("mask-image")) || !IsNone(style.Get("mask"))) return true;
+            if (!IsNone(style.Get("-webkit-mask-image"))) return true;
             if (GroupOpacity(style) is not null) return true;
         }
         return false;
@@ -413,7 +428,9 @@ public static class CssVisualEffects
         if (boxes.TryGetValue(node.Id, out var box) && box.Width > 0 && box.Height > 0)
         {
             double fontSize = FontSizeOf(style);
-            if (ParseMask(style, box, fontSize) is { } mask)
+            if (ParseImageMask(style, box, fontSize, node.Id) is { } imageMask)
+                ops.Add(new EffectOp(EffectKind.Mask, node.Id, 0, null, null, null, matrix, ImageMask: imageMask));
+            else if (ParseMask(style, box, fontSize) is { } mask)
                 ops.Add(new EffectOp(EffectKind.Mask, node.Id, 0, null, null, mask, matrix));
             if (ParseClip(style.Get("clip-path"), box, fontSize) is { } clip)
                 ops.Add(new EffectOp(EffectKind.Clip, node.Id, 0, null, clip, null, matrix));
@@ -439,21 +456,21 @@ public static class CssVisualEffects
     /// fragment's chain by common prefix. Called between fragments, so
     /// no per-fragment transform save is open and nesting stays
     /// balanced across pushes, pops, culls and skips.</summary>
-    public static void SyncPaint(SKCanvas canvas, List<EffectOp> open, EffectOp[] chain)
+    public static void SyncPaint(SKCanvas canvas, List<EffectOp> open, EffectOp[] chain, Dictionary<EffectOp, SKImage?>? maskPlanes = null, Func<string, SKImage?>? maskImages = null)
     {
         int common = 0;
         while (common < open.Count && common < chain.Length && open[common].Equals(chain[common])) common++;
-        for (int k = open.Count - 1; k >= common; k--) { Pop(canvas, open[k]); open.RemoveAt(k); }
-        for (int k = common; k < chain.Length; k++) { Push(canvas, chain[k]); open.Add(chain[k]); }
+        for (int k = open.Count - 1; k >= common; k--) { Pop(canvas, open[k], maskPlanes); open.RemoveAt(k); }
+        for (int k = common; k < chain.Length; k++) { Push(canvas, chain[k], maskPlanes, maskImages); open.Add(chain[k]); }
     }
 
-    public static void PopAll(SKCanvas canvas, List<EffectOp> open)
+    public static void PopAll(SKCanvas canvas, List<EffectOp> open, Dictionary<EffectOp, SKImage?>? maskPlanes = null)
     {
-        for (int k = open.Count - 1; k >= 0; k--) Pop(canvas, open[k]);
+        for (int k = open.Count - 1; k >= 0; k--) Pop(canvas, open[k], maskPlanes);
         open.Clear();
     }
 
-    private static void Push(SKCanvas canvas, EffectOp op)
+    private static void Push(SKCanvas canvas, EffectOp op, Dictionary<EffectOp, SKImage?>? maskPlanes = null, Func<string, SKImage?>? maskImages = null)
     {
         switch (op.Kind)
         {
@@ -473,14 +490,46 @@ public static class CssVisualEffects
                     canvas.ClipPath(path, SKClipOperation.Intersect, true);
                 }
                 break;
+            case EffectKind.Mask:
+                canvas.SaveLayer();
+                // A url() mask's plane is rendered now, at push
+                // time, from the decoded image the lookup serves;
+                // an image that has not arrived leaves a null
+                // plane and the mask applies as fully transparent
+                // (the element is hidden until its mask lands).
+                if (op.ImageMask is { } imageMaskSpec && maskPlanes is not null)
+                    maskPlanes[op] = maskImages?.Invoke(imageMaskSpec.Key) is { } maskImage
+                        ? RenderMaskPlane(maskImage, imageMaskSpec)
+                        : null;
+                break;
             default:
                 canvas.SaveLayer();
                 break;
         }
     }
 
-    private static void Pop(SKCanvas canvas, EffectOp op)
+    private static void Pop(SKCanvas canvas, EffectOp op, Dictionary<EffectOp, SKImage?>? maskPlanes = null)
     {
+        if (op.Kind == EffectKind.Mask && op.ImageMask is { } imageMask)
+        {
+            if (maskPlanes is not null && maskPlanes.TryGetValue(op, out var plane) && plane is not null)
+            {
+                var local = SKMatrix.Concat(op.Matrix, SKMatrix.CreateTranslation((float)imageMask.Box.X, (float)imageMask.Box.Y));
+                using (var bitmap = SKBitmap.FromImage(plane))
+                using (var shader = SKShader.CreateBitmap(bitmap, SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, local))
+                using (var paint = new SKPaint { Shader = shader, BlendMode = SKBlendMode.DstIn, IsAntialias = true })
+                    canvas.DrawRect(imageMask.DeviceBox(op.Matrix), paint);
+            }
+            else
+            {
+                // No plane (the image has not arrived): the mask
+                // is empty, so the whole group is discarded.
+                using (var paint = new SKPaint { Color = new SKColor(0, 0, 0, 0), BlendMode = SKBlendMode.DstIn })
+                    canvas.DrawRect(imageMask.DeviceBox(op.Matrix), paint);
+            }
+            canvas.Restore();
+            return;
+        }
         if (op.Kind == EffectKind.Mask)
         {
             using (var shader = op.Mask!.ToDeviceShader(op.Matrix))
@@ -1062,6 +1111,64 @@ public static class CssVisualEffects
 
     // ================= mask =================
 
+    /// <summary>Renders a url() mask's plane in local box
+    /// coordinates: the image tiled over the box per the mask's
+    /// size, position and repeat (the background layer math), at
+    /// 1x user units. In luminance mode the plane's alpha becomes
+    /// the tiles' luminance times their alpha.</summary>
+    private static SKImage RenderMaskPlane(SKImage image, ImageMaskSpec spec)
+    {
+        int w = Math.Max(1, (int)Math.Ceiling(spec.Box.Width));
+        int h = Math.Max(1, (int)Math.Ceiling(spec.Box.Height));
+        using var surface = SKSurface.Create(new SKImageInfo(w, h));
+        var canvas = surface.Canvas;
+        canvas.Clear(SKColors.Transparent);
+        var area = new SKRect(0, 0, w, h);
+        var (tileW, tileH) = BackgroundPaint.ConcreteSize(spec.Size, image, area, 16);
+        if (tileW > 0 && tileH > 0)
+        {
+            var (offX, offY) = BackgroundPaint.PositionOffset(spec.Position, area, tileW, tileH, 16);
+            BackgroundPaint.PaintTiled(canvas, image, area, tileW, tileH, offX, offY, spec.Repeat, area);
+        }
+        var plane = surface.Snapshot();
+        if (!spec.Luminance) return plane;
+        using var lumSurface = SKSurface.Create(new SKImageInfo(w, h));
+        var lumCanvas = lumSurface.Canvas;
+        using var filter = SKColorFilter.CreateColorMatrix(new float[]
+        {
+            0, 0, 0, 0, 1,
+            0, 0, 0, 0, 1,
+            0, 0, 0, 0, 1,
+            0.2126f, 0.7152f, 0.0722f, 0, 0,
+        });
+        using var paint = new SKPaint { ColorFilter = filter };
+        lumCanvas.DrawImage(plane, 0, 0, paint);
+        plane.Dispose();
+        return lumSurface.Snapshot();
+    }
+
+    /// <summary>The element's url() image mask, when its
+    /// mask-image (or -webkit-mask-image) first layer is a url():
+    /// the collected-image key for this node, the border box, the
+    /// mask mode and the raw size/position/repeat values. The
+    /// mask shorthand's url() form is not read in this slice.</summary>
+    private static ImageMaskSpec? ParseImageMask(ComputedStyle style, Rect box, double fontSize, string nodeId)
+    {
+        bool? luminance = style.Get("mask-mode")?.Trim().ToLowerInvariant() switch
+        {
+            null or "" or "alpha" or "match-source" => false,
+            "luminance" => true,
+            _ => null,
+        };
+        if (luminance is not bool lum) return null;
+        var img = style.Get("mask-image") ?? style.Get("-webkit-mask-image");
+        if (IsNone(img)) return null;
+        var layer = FirstLayer(img!);
+        if (BackgroundPaint.ExtractUrl(layer) is null) return null;
+        var size = style.Get("mask-size") ?? style.Get("-webkit-mask-size");
+        return new ImageMaskSpec(BackgroundPaint.MaskKey(nodeId), box, lum, size, style.Get("mask-position"), style.Get("mask-repeat"));
+    }
+
     private static MaskSpec? ParseMask(ComputedStyle style, Rect box, double fontSize)
     {
         bool? luminance = style.Get("mask-mode")?.Trim().ToLowerInvariant() switch
@@ -1072,7 +1179,7 @@ public static class CssVisualEffects
         };
         // An unknown mask-mode (e.g. a second layer list) voids the mask.
         if (luminance is not bool lum) return null;
-        string? img = style.Get("mask-image");
+        string? img = style.Get("mask-image") ?? style.Get("-webkit-mask-image");
         if (IsNone(img))
         {
             var shorthand = style.Get("mask");

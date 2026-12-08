@@ -1051,6 +1051,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         targets.Add((BackgroundPaint.BackgroundKey(element.Id, layerIndex), url));
             }
         }
+        // Mask layer images likewise: the first mask layer's url()
+        // is a target under the node's mask key (the painter's
+        // effect plan resolves it at push time).
+        if (context.Styles is { } maskStyles)
+        {
+            foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
+            {
+                if (!maskStyles.TryGetValue(element.Id, out var style)) continue;
+                var maskImage = style.Get("mask-image") ?? style.Get("-webkit-mask-image");
+                if (maskImage is null) continue;
+                var maskLayers = BackgroundPaint.SplitLayers(maskImage);
+                if (maskLayers.Count > 0 && BackgroundPaint.ExtractUrl(maskLayers[0]) is { Length: > 0 } maskUrl)
+                    targets.Add((BackgroundPaint.MaskKey(element.Id), maskUrl));
+            }
+        }
         return targets;
     }
 

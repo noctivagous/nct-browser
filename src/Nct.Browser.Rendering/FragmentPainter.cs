@@ -120,6 +120,7 @@ public static class FragmentPainter
         if (effects is null && document is not null && CssVisualEffects.UsesEffects(styles))
             effects = CssVisualEffects.BuildPlan(document, styles, layout, transforms);
         var effectOpen = new List<CssVisualEffects.EffectOp>();
+        var maskPlanes = new Dictionary<CssVisualEffects.EffectOp, SKImage?>();
 
         // Band-index pre-filter (Report 5, WS2): when the caller
         // supplies the committed generation's index and a cull rect,
@@ -214,7 +215,7 @@ public static class FragmentPainter
             }
             // Group effects span fragments, so they sync outside the
             // per-fragment transform save (which stays innermost).
-            if (effects is not null) CssVisualEffects.SyncPaint(canvas, effectOpen, effects.Chains[fi]);
+            if (effects is not null) CssVisualEffects.SyncPaint(canvas, effectOpen, effects.Chains[fi], maskPlanes, backgroundImages);
             if (fragment.Text is null)
             {
                 // Outer shadows paint below the element's own
@@ -328,7 +329,9 @@ public static class FragmentPainter
         }
         // Effect layers close before the popup: popups are page UI and
         // never inherit element effects.
-        if (effects is not null) CssVisualEffects.PopAll(canvas, effectOpen);
+        if (effects is not null) CssVisualEffects.PopAll(canvas, effectOpen, maskPlanes);
+        foreach (var plane in maskPlanes.Values) plane?.Dispose();
+        maskPlanes.Clear();
         // An open control popup paints last, above the page.
         if (popup is not null) PaintPopup(canvas, popup);
     }

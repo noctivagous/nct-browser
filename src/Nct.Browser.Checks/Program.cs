@@ -17345,6 +17345,65 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("237: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 238: mask-image with a url() source (leads backlog block A
+// item 4 -- the leads found mask-image not applied: Commons'
+// menu icon painted as a solid block where Chrome shows the
+// masked glyph). The effect plan already carried linear-gradient
+// masks; it now also carries an image mask: ParseImageMask reads
+// mask-image (or -webkit-mask-image) whose first layer is a
+// url(), the collection pass fetches it under the node's mask
+// key like any other image, and at push time the plane is
+// pre-rendered in local box coordinates -- the image tiled per
+// mask-size/position/repeat with the background layer math --
+// and applied with DstIn at pop, in alpha mode (the Commons
+// case: black bars on transparency; match-source resolves to
+// alpha for it) or luminance mode. An image that has not arrived
+// leaves an empty mask (the element stays hidden until its mask
+// lands). The bars image mirrors the Commons glyph: three opaque
+// bars on a transparent 20x20 field. Boundaries recorded: hit
+// testing still resolves gradient masks only (an image-masked
+// element hit-tests as unmasked), the mask shorthand's url()
+// form is not read, and the plane renders at 1x user units.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var mask238Fetcher = new Mask238Fetcher();
+    using var mask238View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mask238Fetcher), mask238Fetcher, networkGrant);
+    await mask238View.NavigateAsync(new Uri("http://mask238.test/"));
+    for (var i = 0; i < 300 && mask238View.ImageCount < 4; i++) { mask238View.PumpScriptTasks(); await Task.Delay(10); }
+    mask238View.Relayout(1280, 800);
+    var mask238Boxes = new Dictionary<string, Nct.Layout.Rect>();
+    foreach (var el in mask238View.Document!.Descendants(mask238View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") is not null))
+    {
+        var frag = mask238View.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == el.Id && f.Text is null);
+        if (frag is not null) mask238Boxes[el.GetAttribute("id")!] = frag.BorderBox;
+    }
+    using var mask238Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1280, 800));
+    mask238View.Paint(mask238Surface.Canvas, 1280);
+    mask238Surface.Canvas.Flush();
+    using var mask238Snapshot = mask238Surface.Snapshot();
+    using var mask238Bitmap = SkiaSharp.SKBitmap.FromImage(mask238Snapshot);
+    SkiaSharp.SKColor Px238(string id, int dx, int dy) => mask238Bitmap.GetPixel((int)(mask238Boxes[id].X + dx), (int)(mask238Boxes[id].Y + dy));
+    bool Is238(SkiaSharp.SKColor p, int r, int g, int b) =>
+        Math.Abs(p.Red - r) <= 6 && Math.Abs(p.Green - g) <= 6 && Math.Abs(p.Blue - b) <= 6;
+    bool Ink238(SkiaSharp.SKColor p) => Is238(p, 32, 33, 34);
+    bool White238(SkiaSharp.SKColor p) => Is238(p, 255, 255, 255);
+
+    Check(Mask238Fetcher.Requested.ContainsKey("/bars.png"),
+        "238: the collection pass fetches the mask image");
+    Check(Ink238(Px238("m1", 50, 25)) && White238(Px238("m1", 50, 10)) && Ink238(Px238("m1", 50, 50)) && White238(Px238("m1", 50, 90)),
+        $"238: a url mask at mask-size 100% 100% shows the element only through the bars (m1 bar-a {Px238("m1", 50, 25)}, gap-a {Px238("m1", 50, 10)}, bar-b {Px238("m1", 50, 50)}, gap-b {Px238("m1", 50, 90)})");
+    Check(Ink238(Px238("m2", 50, 25)) && White238(Px238("m2", 50, 10)),
+        $"238: a -webkit-mask-image alone applies the same way (m2 bar {Px238("m2", 50, 25)}, gap {Px238("m2", 50, 10)})");
+    Check(Ink238(Px238("m3", 50, 50)) && White238(Px238("m3", 50, 42)) && White238(Px238("m3", 10, 10)),
+        $"238: a natural-size mask at position center tiles once in the middle (m3 bar {Px238("m3", 50, 50)}, above-bar {Px238("m3", 50, 42)}, corner {Px238("m3", 10, 10)})");
+    Check(Px238("m4", 10, 50).Red > 200 && Px238("m4", 95, 50).Red > 240,
+        $"238: the gradient mask control still fades (m4 start {Px238("m4", 10, 50)}, end {Px238("m4", 95, 50)})");
+    Check(Ink238(Px238("m5", 50, 50)) && White238(Px238("m5", 50, 42)) && Ink238(Px238("m5", 30, 25)),
+        $"238: the default mask-repeat tiles the bars across the box (m5 a {Px238("m5", 50, 50)}, gap {Px238("m5", 50, 42)}, b {Px238("m5", 30, 25)})");
+}
+else Console.WriteLine("238: skipped (native engines unavailable)");
+
 
 
 
@@ -22904,6 +22963,70 @@ sealed class Grad221Fetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 238's fetcher: one page of mask fixtures and
+/// the bars mask image (three opaque black bars on a transparent
+/// 20x20 field, the Commons menu-glyph shape). Requested paths
+/// are recorded so the section can pin that the collection pass
+/// fetches mask images.</summary>
+sealed class Mask238Fetcher : PageFetcher
+{
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Requested = new();
+
+    private static byte[] Bars()
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(20, 20));
+        var canvas = surface.Canvas;
+        canvas.Clear(SkiaSharp.SKColors.Transparent);
+        using var black = new SkiaSharp.SKPaint { Color = SkiaSharp.SKColors.Black };
+        canvas.DrawRect(new SkiaSharp.SKRect(2, 4, 18, 6), black);
+        canvas.DrawRect(new SkiaSharp.SKRect(2, 9, 18, 11), black);
+        canvas.DrawRect(new SkiaSharp.SKRect(2, 14, 18, 16), black);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+div{width:100px;height:100px;background:rgb(32,33,34)}
+#m1{-webkit-mask-image:url(/bars.png);mask-image:url(/bars.png);mask-size:100% 100%}
+#m2{-webkit-mask-image:url(/bars.png);-webkit-mask-size:100% 100%}
+#m3{mask-image:url(/bars.png);mask-repeat:no-repeat;mask-position:center}
+#m4{background:rgb(255,0,0);mask-image:linear-gradient(to right, rgba(0,0,0,1), rgba(0,0,0,0))}
+#m5{mask-image:url(/bars.png)}
+</style></head><body>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        Requested[uri.AbsolutePath] = 0;
+        return uri.AbsolutePath switch
+        {
+            "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+            "/bars.png" => new FetchedPage(uri, 200, "image/png", null, Bars()),
+            _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+        };
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
 }
 
 /// <summary>Section 237's fetcher: one page of border and

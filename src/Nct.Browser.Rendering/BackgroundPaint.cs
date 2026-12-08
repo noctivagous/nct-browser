@@ -174,11 +174,11 @@ internal static class BackgroundPaint
     /// width/height pair resolves lengths and percentages against
     /// the area, with an auto axis following the natural ratio; a
     /// bare auto is the natural size.</summary>
-    private static (double W, double H) ConcreteSize(string raw, SKImage image, SKRect area, double fontSize)
+    internal static (double W, double H) ConcreteSize(string? raw, SKImage image, SKRect area, double fontSize)
     {
         double iw = image.Width, ih = image.Height;
         if (iw <= 0 || ih <= 0) return (0, 0);
-        var tokens = Tokens(raw);
+        var tokens = Tokens(raw ?? "");
         if (tokens.Count == 0) return (iw, ih);
         var head = tokens[0].ToLowerInvariant();
         if (head == "cover") { double s = Math.Max(area.Width / iw, area.Height / ih); return (iw * s, ih * s); }
@@ -208,10 +208,10 @@ internal static class BackgroundPaint
     /// percentage offset there is of the free space too). An axis
     /// no token names is centered in the pair forms and zero when
     /// the value is empty (the property's initial 0% 0%).</summary>
-    private static (double X, double Y) PositionOffset(string raw, SKRect area, double tileW, double tileH, double fontSize)
+    internal static (double X, double Y) PositionOffset(string? raw, SKRect area, double tileW, double tileH, double fontSize)
     {
         double freeX = area.Width - tileW, freeY = area.Height - tileH;
-        var tokens = Tokens(raw);
+        var tokens = Tokens(raw ?? "");
         if (tokens.Count == 0) return (0, 0);
         double? x = null, y = null;
         for (int i = 0; i < tokens.Count; i++)
@@ -255,7 +255,7 @@ internal static class BackgroundPaint
 
     /// <summary>Tiles the image over the clip box from the
     /// positioned first tile, per the layer's repeat value.</summary>
-    private static void PaintTiled(SKCanvas canvas, SKImage image, SKRect origin, double tileW, double tileH, double offX, double offY, string repeatRaw, SKRect clip)
+    internal static void PaintTiled(SKCanvas canvas, SKImage image, SKRect origin, double tileW, double tileH, double offX, double offY, string? repeatRaw, SKRect clip)
     {
         var (rx, ry) = RepeatModes(repeatRaw);
         var xs = AxisTiles(origin.Left, origin.Width, tileW, offX, rx, clip.Left, clip.Right);
@@ -269,9 +269,9 @@ internal static class BackgroundPaint
         canvas.Restore();
     }
 
-    private static (AxisRepeat X, AxisRepeat Y) RepeatModes(string raw)
+    private static (AxisRepeat X, AxisRepeat Y) RepeatModes(string? raw)
     {
-        var tokens = Tokens(raw);
+        var tokens = Tokens(raw ?? "");
         if (tokens.Count == 0) return (AxisRepeat.Repeat, AxisRepeat.Repeat);
         var first = tokens[0].ToLowerInvariant();
         if (first == "repeat-x") return (AxisRepeat.Repeat, AxisRepeat.NoRepeat);
