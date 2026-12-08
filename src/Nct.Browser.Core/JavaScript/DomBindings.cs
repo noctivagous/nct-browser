@@ -6413,6 +6413,17 @@ internal sealed class DomBindings : IDisposable
     /// <summary>Element.closest (S5): the selector core
     /// CallMatches uses, walked over the element and its element
     /// ancestors.</summary>
+    /// <summary>Parses a script-supplied selector; a rejection is
+    /// logged with the selector text before the exception continues
+    /// to the script (the stylesheet path has always logged its
+    /// skipped selectors; the script path was silent, which made
+    /// "Unsupported selector syntax" diagnostics unactionable).</summary>
+    private static BrowserSelector ParseSelectorLogged(string selectorText)
+    {
+        try { return BrowserSelector.Parse(selectorText); }
+        catch (FormatException ex) { BrowserDebugLog.Log("selector", $"unsupported selector '{selectorText}': {ex.Message}"); throw; }
+    }
+
     private static IntPtr CallClosest(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -6421,7 +6432,7 @@ internal sealed class DomBindings : IDisposable
         BrowserDocument.Node? found = null;
         Guard(ctx, ref exception, () =>
         {
-            var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
+            var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
             for (var node = target.Node; node is not null; node = node.Parent)
             {
                 if (node.Kind != BrowserNodeKind.Element) continue;
@@ -9093,7 +9104,7 @@ internal sealed class DomBindings : IDisposable
         var matched = false;
         Guard(ctx, ref exception, () =>
         {
-            var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
+            var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
             matched = selector.Matches(target.Bindings.document, target.Bindings.document.DocumentNode, target.Node);
         });
         return JSValueMakeBoolean(ctx, matched);
@@ -9107,7 +9118,7 @@ internal sealed class DomBindings : IDisposable
         BrowserDocument.Node? found = null;
         Guard(ctx, ref exception, () =>
         {
-            var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
+            var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
             found = selector.QueryAll(target.Bindings.document, target.Node).FirstOrDefault();
         });
         if (QsTraceEnabled)
@@ -9138,7 +9149,7 @@ internal sealed class DomBindings : IDisposable
         IReadOnlyList<BrowserDocument.Node> found = [];
         Guard(ctx, ref exception, () =>
         {
-            var selector = BrowserSelector.Parse(ToManagedString(ctx, ReadArg(arguments, 0)));
+            var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
             found = selector.QueryAll(target.Bindings.document, target.Node);
         });
         if (QsTraceEnabled)

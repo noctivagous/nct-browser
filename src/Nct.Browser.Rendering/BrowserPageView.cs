@@ -670,7 +670,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // Script failures are diagnostics, never navigation failures.
             Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
-            catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); BrowserDebugLog.Log("script", $"script failure detail: {ex}"); }
             SettleOwnership(context);
             Stage(context, "scripts");
             context.Timing.DomCompleteMs = context.Clock.ElapsedMilliseconds;
@@ -727,7 +727,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // Script failures are diagnostics, never navigation failures.
             Stage(context, "scripts-start");
             try { await RunScriptsAsync(context.Token); }
-            catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); }
+            catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); BrowserDebugLog.Log("script", $"script failure detail: {ex}"); }
             SettleOwnership(context);
             Stage(context, "scripts");
             context.Timing.DomCompleteMs = context.Clock.ElapsedMilliseconds;
