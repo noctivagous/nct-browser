@@ -2504,6 +2504,63 @@ Evidence reference.
   verdict is revised in the ledger. Raw outputs in
   C:\dev\sf9f\m1..m3 on the rig.
 
+
+### Step 9 residue addendum (sections 230-234, 2026-12-07)
+
+The four open items from the follow-ups addendum, worked in order.
+W9-2 (section 230): white-space:nowrap reached neither line
+construction nor min-content measurement; fragments under nowrap
+now carry NoBreakBefore through every grouping path (a forced
+break still wins) and nowrap/pre min-content is max-content --
+#mwLg dh +72 -> 0.0 live. Two riders stand characterized and
+unisolated (the #mp-itn link wrap, a ~3px available-width band
+where every isolated replica agrees with Chrome; the .hlist
+inline-list distribution, NCT's effective line width ~991
+against the li's 954, plus a ~2.1px trailing-separator centering
+offset), and a flex/grid-item float-containment observation
+(Chrome's item height contains an overflowing floated
+descendant; NCT's is its in-flow content) is recorded with them.
+S9-3 (section 231): out-of-flow children no longer promote an
+inline parent to a block container, and positioned elements
+nested in inline content register at a zero-size marker's placed
+position (a relative inline ancestor scopes them against its
+union box) -- #mostdiscussed dw +224 -> 0.0 live; the in-flow
+block-child split (true CSS 2.1 9.2.1.1) remains unbuilt, with
+fixture s93k as its evidence. S9-4 (sections 232 + 234):
+text-indent is implemented end to end (inherited; length and
+percentage forms; the -999999px image-replacement form reads
+exactly in both engines), and positioned descendants of
+inline-blocks and run floats now ride the item's placement
+translation (section 215's mechanism extended) -- the seven
+Slashdot sr-only labels read at their in-flow points live; a
+trailing-space static position keeps the space's advance
+(+4.79, inside the band) as the bounded remainder. S9-6
+(section 233): the real page's trigger is its trailing
+<br clear="both"> -- br[clear] now maps to the clear property,
+and the line after a clearing break is pushed below the floats
+it clears (a trailing break extends its container to the
+floats' margin-box bottom); BODY dh -128..-132 -> +0.11 in all
+three boundary runs, and the follow-ups dip (99.1 -> 92.9) is
+thereby attributed to this box plus sponsor-image capture
+swings, in that order (share now 93.8, within-band stable at
+105 while within-1px swings 96-106). Characterized alongside
+and NOT fixed: the quirks-mode root chain sourced from
+UA-sheet margins (discarded by Chrome at the root; author
+chains and mid-document UA collapsing behave standardly) --
+an absorption implementation was built, gated and withdrawn
+for breaking the author-chain case; the fix needs margin
+origin in the cascade. Boundary re-measurement (median of 3,
+gate settings, snapshot 20261208-022339-0cb94fe2) is appended
+to the front-info record as group-a-residue-2026-12-07:
+Hacker News 99.7% (control, identical), SQLite 93.8%,
+Slashdot 16.5% (median edge 20.10, from 27.60), Wikipedia
+55.9% on the day's rotated main page with the out-of-band
+mass below y=2000 (page state, not a residue mechanism;
+#mwLg exact). The stage remains open on S9-5 (standing
+control metrics), the W9-2 riders, the section 231 split
+remainder, and the quirks-mode root chain. Raw outputs in
+C:\dev\sf9r\runs on the rig.
+
 ## (i) User leads from the front-info page -- per-lead verdicts (2026-12-07)
 
 Source: the user's reading of the published front-info page, relayed
