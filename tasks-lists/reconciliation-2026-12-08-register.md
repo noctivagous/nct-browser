@@ -438,9 +438,9 @@ Entries: 68 -- DONE 39 / PARTIAL 9 / OPEN 10 / SUPERSEDED 7 / DECISION OWED 0 / 
 | LC-16 | Slashdot cause 2: line breaks at inline edges, NoBreakBefore glue, fixed | DONE | implementation | LayoutRun/InlineFormatting/LineBuilder; edge-glue.html added | - |
 | LC-17 | Slashdot cause 3: position:relative offsets ignored on inlines, fixed | DONE | implementation | DocumentLayout.cs LayoutRun; per-inline offset recorded in Collect | - |
 | LC-18 | Slashdot fixture evidence and gates: Checks 1-92 939/0, suite 25/26 | DONE | verification-debt | Reduced header 92px to 29px = Chrome; metrics-fixture only failure | - |
-| LC-19 | Slashdot residuals: poll containment 20 vs 530 and body iframe 150px vs 1px | UNVERIFIED | investigation | Reconciliation UNVERIFIED; counted as ONE entry (see report) | 1.7 |
+| LC-19 | Slashdot residuals: poll containment 20 vs 530 and body iframe 150px vs 1px | DONE | investigation | The 20 vs 530 figure does not reproduce; the poll divergence was a phantom line from the hidden-control machinery (void-line line-height floor; hidden items not transparent to collapsing) and the iframe was IDL width/height reflection plus the UA default border -- both fixed and pinned by section 264 (2026-12-08) | 1.7 |
 | LC-20 | Slashdot residual: two far off-canvas boxes | OPEN | investigation | Still open from the classification, separate residuals list | - |
-| LC-21 | Slashdot residual: remaining small-offset near misses, cumulative drift | OPEN | investigation | Still open list; down-page line-metrics drift in residue 1.7 | 1.7 |
+| LC-21 | Slashdot residual: remaining small-offset near misses, cumulative drift | PARTIAL | investigation | Section 264 (2026-12-08): the drift is step-shaped; its named steps (poll +19.5, footer) are fixed. Remainder: one stable pull-quote extra line (+19.0) that does not reproduce from the static text in isolation -- font-measurement family, see the section 264 ledger entry | 1.7 |
 | LC-22 | Slashdot residual: inline space box, nerds.xyz link 6.7px wider | OPEN | investigation | Collapsible spaces counted into union; recorded unfixed | - |
 | LC-23 | Slashdot residual: CSS parser recovery, stray brace in classic.css | OPEN | investigation | Following rule selector invalid here, Chrome recovers it | - |
 | LC-24 | Advisor queue: Tom's fwcdn module wait | UNVERIFIED | investigation | Reconciliation UNVERIFIED: Tom's fwcdn advisor-queue item | - |
@@ -606,7 +606,7 @@ Entries: 119 -- DONE 41 / PARTIAL 21 / OPEN 47 / SUPERSEDED 3 / DECISION OWED 1 
 | LED-64 | Section 233 lines after cleared line and positioned registrations | DONE | implementation | Section 233; Recon 1.5; closed by section 259 (2026-12-08) | 1.5 |
 | LED-65 | Section 234 static position after trailing collapsible space +4.79 | DONE | implementation | Section 234; Recon 1.5; closed by section 259 (2026-12-08) | 1.5 |
 | LED-66 | Gutenberg long tail after section 228, no single mechanism left | OPEN | investigation | Section 228; Recon 1.6 | 1.6 |
-| LED-67 | Slashdot residue: #fhft dx -623, sponsored interior, down-page drift | OPEN | investigation | Recon 1.7 | 1.7 |
+| LED-67 | Slashdot residue: #fhft dx -623, sponsored interior, down-page drift | PARTIAL | investigation | Section 264 (2026-12-08): #fhft dx -623 FIXED (strut-height floor for float band queries; live dx +0.2, pinned). The drift component is carried by LC-21 PARTIAL; the sponsored interior was not in the current rotation and its described shape matches the extra-line class whose poll/srandblock instances section 264 closed | 1.7 |
 | LED-68 | R1 multicolumn layout itself not implemented | OPEN | implementation | Group B R1; Recon 2.1 | 2.1 |
 | LED-69 | R1 dependents: MDN sidebar, usa.gov cards, loc.gov footer unreduced | OPEN | investigation | Group B R1; Recon 2.2 | 2.2 |
 | LED-70 | loc.gov tile section did not reduce, rules not in base.css | OPEN | investigation | Group B R1(b); Recon 2.3 | 2.3 |
