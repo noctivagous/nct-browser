@@ -4017,7 +4017,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     frameView.Relayout(800, 600);
     var frNode = frameView.Document!.Descendants(frameView.Document.DocumentNode).First(n => n.GetAttribute("id") == "fr");
     var frBox = frameView.Layout!.Fragments.First(f => f.SourceNodeId == frNode.Id && f.Text is null).BorderBox;
-    Check(Math.Abs(frBox.Width - 200) < 0.6 && Math.Abs(frBox.Height - 100) < 0.6, $"iframe: the element lays out at its attribute size (box {frBox.Width}x{frBox.Height})");
+    Check(Math.Abs(frBox.Width - 204) < 0.6 && Math.Abs(frBox.Height - 104) < 0.6, $"iframe: the element lays out at its attribute size plus the default border (box {frBox.Width}x{frBox.Height}, want 204x104 -- Chrome's measure for this construction, section 264)");
     using var frSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
     frameView.Paint(frSurface.Canvas, 800);
     frSurface.Canvas.Flush();
@@ -18794,6 +18794,65 @@ Check(SvgCoverage.ClassFor("div") is null && SvgCoverage.ClassFor("SPAN") is nul
         "263: empty unpaired sets partition to empty buckets");
 }
 Console.WriteLine("svg coverage classification checks passed");
+// ---------------------------------------------------------------------
+// 264: the Slashdot residue (Group A item 1.7, register LC-19 /
+// LC-21 / LED-67), measured against Chrome 158. Four mechanisms.
+// (a) Float avoidance uses the line box's real height floor: a line
+// whose items are all shorter than the block strut (the extreme
+// case is a zero-height inline edge item -- the footer nav whose
+// inline ul of floated items leaves only its end edge in the line)
+// still occupies a strut-tall line box, so the band and interval
+// queries now take the strut height as their minimum; before, the
+// edge-only line queried with height 0, no float intruded, and the
+// nav sat at the container's left edge (x 0 for 200, the live
+// #fhft nav at dx -623). (b) A line whose items are all hidden
+// controls makes no line box at all: the align pass already
+// withheld the strut from such a void line but still applied the
+// specified line-height floor, so two display:none inputs before a
+// form's first label left a phantom line one line-height tall
+// under an inherited line-height factor (the live poll form,
+// +19.5); the floor is void-exempt now. (c) Hidden controls are
+// transparent to white-space collapsing, like positioned markers:
+// a space whose only predecessors are hidden items is line-leading
+// and trims instead of riding a hidden item as hang and pushing
+// the first real item off the line edge (+3.2 on the arm below),
+// and a space after a hidden item collapses against the last real
+// fragment's hang. (d) iframe.width / height are DOMString
+// reflections of the content attributes: an IDL-sized iframe (the
+// live body iframe, set to 1x1 by script) stayed at the 300x150
+// default when the assignment only wrote an own property on the
+// JS wrapper; and the UA sheet now carries Chrome's default 2px
+// inset iframe border (an unstyled 10x10 iframe measures 14x14,
+// border:0 removes it exactly).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var s264Fetcher = new SlashdotResidue264Fetcher();
+    async Task<Dictionary<string, double[]>> M264(string[] ids)
+    {
+        using var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s264Fetcher), s264Fetcher, networkGrant);
+        await view.NavigateAsync(new Uri("http://s264.test/"));
+        view.Relayout(1280, 800);
+        var idList = string.Join(",", ids.Select(id => $"\"{id}\""));
+        var json = (string)view.Evaluate($"(()=>{{const ids=[{idList}];const o={{}};for(const id of ids){{const e=document.getElementById(id);if(!e){{o[id]=null;continue;}}const r=e.getBoundingClientRect();o[id]=[+r.x.toFixed(2),+r.y.toFixed(2),+r.width.toFixed(2),+r.height.toFixed(2)]}}const f=document.getElementById('idl');o['idlprop']=[f&&f.width==='1'&&f.getAttribute('width')==='1'&&f.height==='1'?1:0,0,0,0];return JSON.stringify(o)}})()");
+        var result = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        foreach (var property in System.Text.Json.JsonDocument.Parse(json).RootElement.EnumerateObject())
+            result[property.Name] = property.Value.ValueKind == System.Text.Json.JsonValueKind.Null ? [-999, -999, -999, -999] : [property.Value[0].GetDouble(), property.Value[1].GetDouble(), property.Value[2].GetDouble(), property.Value[3].GetDouble()];
+        return result;
+    }
+    var m264 = await M264(["fnav", "pf", "pl1", "pl2", "w50", "ib50", "iat", "ib0", "idl", "idlprop"]);
+    Check(Math.Abs(m264["fnav"][0] - 200) < 0.6 && Math.Abs(m264["fnav"][2] - 16) < 0.6,
+        $"264: the edge-only inline nav avoids the float by its strut-tall line box (nav x {m264["fnav"][0]}, w {m264["fnav"][2]}, want 200 / 16)");
+    Check(Math.Abs(m264["pf"][3] - 74.9) < 0.6 && Math.Abs(m264["pl1"][1] - m264["pf"][1] - 10.5) < 0.6 && Math.Abs(m264["pl2"][1] - m264["pf"][1] - 42.7) < 0.6,
+        $"264: no phantom line from the hidden inputs under an inherited line-height factor (form h {m264["pf"][3]}, label offsets {m264["pl1"][1] - m264["pf"][1]} / {m264["pl2"][1] - m264["pf"][1]}, want 74.9 / 10.5 / 42.7)");
+    Check(Math.Abs(m264["ib50"][0] - m264["w50"][0]) < 0.6,
+        $"264: a space after a hidden input is line-leading and trims (span dx {m264["ib50"][0] - m264["w50"][0]}, want 0)");
+    Check(Math.Abs(m264["iat"][2] - 14) < 0.6 && Math.Abs(m264["iat"][3] - 14) < 0.6 && Math.Abs(m264["ib0"][2] - 1) < 0.6 && Math.Abs(m264["ib0"][3] - 1) < 0.6,
+        $"264: an unstyled iframe carries the default 2px inset border and border:0 removes it (iat {m264["iat"][2]} x {m264["iat"][3]}, ib0 {m264["ib0"][2]} x {m264["ib0"][3]}, want 14 x 14 / 1 x 1)");
+    Check(Math.Abs(m264["idl"][2] - 5) < 0.6 && Math.Abs(m264["idl"][3] - 5) < 0.6 && m264["idlprop"][0] == 1,
+        $"264: iframe.width / height IDL assignment reflects into the content attribute and sizes the box (idl {m264["idl"][2]} x {m264["idl"][3]}, reflection read-back {m264["idlprop"][0]}, want 5 x 5 / 1)");
+}
+else Console.WriteLine("264: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -25511,6 +25570,12 @@ sealed class ControlMetrics261Fetcher : PageFetcher
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
             Encoding.UTF8.GetBytes(uri.AbsolutePath == "/quirks" ? Quirks : Std)));
+}
+sealed class SlashdotResidue264Fetcher : PageFetcher
+{
+    private const string Html = "<!doctype html><html><head><style>body { margin: 0; font-family: Arial; font-size: 13px; line-height: 1.5; } #fw { width: 400px; } #fl { float: left; width: 100px; height: 30px; background: #ccc; } #fnav, #fnav ul, #fnav li { display: inline; } #fnav ul { margin: 0 16px 0 0; padding: 0; } #fnav li { float: left; width: 50px; height: 20px; background: #ddd; } #pf { width: 252px; } #pf label { display: inline-block; width: 100%; padding: 4px 28px; line-height: 19.2px; margin-bottom: 5px; box-sizing: border-box; background: #eee; } #w50 { width: 252px; } #ib50 { display: inline-block; width: 50%; }</style></head><body><div id=\"fw\"><div id=\"fl\"></div><nav id=\"fnav\"><ul id=\"ful\"><li>1</li><li>2</li></ul></nav></div><form id=\"pf\">\n<input type=\"hidden\" name=\"a\" value=\"1\">\n<input type=\"hidden\" name=\"b\" value=\"2\">\n<label id=\"pl1\">First option</label>\n<label id=\"pl2\">Second option that wraps</label>\n</form><div id=\"w50\">\n<input type=\"hidden\" name=\"c\" value=\"3\">\n<span id=\"ib50\">half</span>\n</div><iframe id=\"iat\" width=\"10\" height=\"10\"></iframe><iframe id=\"ib0\" width=\"1\" height=\"1\" style=\"border:0\"></iframe><script>var f = document.createElement('iframe'); f.width = 1; f.height = 1; f.id = 'idl'; document.body.appendChild(f);</script></body></html>";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 sealed class Svg262Fetcher : PageFetcher
 {

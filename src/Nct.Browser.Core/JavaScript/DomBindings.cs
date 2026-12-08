@@ -5540,6 +5540,42 @@ internal sealed class DomBindings : IDisposable
             ? JSValueMakeNull(ctx) : JSValueMakeUndefined(ctx);
     }
 
+    // iframe.width / height: DOMString reflections of the content
+    // attributes (HTML Standard, HTMLIFrameElement). Without them an
+    // assignment created an own property on the JS wrapper and the
+    // layout never saw the size -- a script-sized tracking iframe
+    // (the Slashdot body iframe, register LC-19) stayed at the
+    // 300x150 default instead of 1x1 (section 264).
+    private static IntPtr GetIframeWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Node.GetAttribute("width") ?? "");
+    }
+
+    private static bool SetIframeWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "width", ToManagedString(ctx, value)));
+    }
+
+    private static IntPtr GetIframeHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Node.GetAttribute("height") ?? "");
+    }
+
+    private static bool SetIframeHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "height", ToManagedString(ctx, value)));
+    }
+
     private static IntPtr GetId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -12552,6 +12588,8 @@ internal sealed class DomBindings : IDisposable
             ("rel", GetRel, SetRel));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLIFrameElement"], ReceiverBrand.HtmlIFrameElement,
             ("src", GetSrc, SetSrc),
+            ("width", GetIframeWidth, SetIframeWidth),
+            ("height", GetIframeHeight, SetIframeHeight),
             ("contentDocument", GetIframeRealm, null),
             ("contentWindow", GetIframeRealm, null));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLAnchorElement"], ReceiverBrand.HtmlAnchorElement,
