@@ -1,0 +1,293 @@
+{
+  "notes": {
+    "apple-com": {
+      "description": "Apple's home page is a served document with a flyout navigation and large product panels. NCT receives the same page. The hero image, which once sat off-centre because a logical property (inset-inline-start) was not resolved, now centres as Chrome's does. What remains is the navigation above: with the closed panels laid out in flow, the page runs long and displaced, and only a small share of paired boxes fell within the 8 px band at the census. The screenshots show the home page in the two browsers.",
+      "featureGaps": [
+        "The flyout panels' bounding and positioning rule: which rule bounds or positions them in Chrome, and why it does not reach NCT's layout, is the recorded per-input fixture question. (The paint side of the same symptom, hidden panels painting, was fixed as a general paint rule.)"
+      ],
+      "issues": [
+        "The global navigation's closed flyout panels take successive in-flow positions about 44 px apart down the nav in NCT, where Chrome holds them all at the top (y=0); their inner content lays out about 950 px wide against Chrome's 46, and the four largest submenu clusters own about 220 out-of-band boxes.",
+        "The hero picture's units read 692 px against Chrome's 580 (two recorded fixture questions: the picture source selection, and the hero unit's height)."
+      ]
+    },
+    "archive-org": {
+      "description": "The Internet Archive's home page is no longer a served document: the server sends every client a 2,224-byte application shell (an app-root element, a stylesheet and a module bundle, and a noscript line), verified byte-identical for Chrome and NCT at admission. Chrome executes the application and shows the full front page. NCT receives the same shell, but the application fails as above, so the reader is looking at a blank frame on the NCT side and the built front page on the Chrome side. The site has not been measured in a controlled layout comparison.",
+      "featureGaps": [
+        "Constructable stylesheets: the CSSStyleSheet constructor and adoptedStyleSheets are not implemented (the standing adoptedStyleSheets gap family)."
+      ],
+      "issues": [
+        "The application's main module fails in NCT with 'Can't find variable: CSSStyleSheet', so the application never builds: the document's content height is 0 and NCT's screenshot is blank."
+      ]
+    },
+    "archives-gov": {
+      "description": "The National Archives home page entered the corpus in December 2026 in place of gnu.org, which had become unreachable from the capture machine (an availability removal, not a rendering verdict). It was measured unadapted, with no engine change aimed at its structure first, and read 5.3% of paired boxes within the 8 px band. The two mechanisms that measurement exposed (a border-box padding floor in the header logo's construction, and percentage columns in a CSS table) were fixed as general rules, and the page now reads at the band. The screenshots show the home page in the two browsers.",
+      "featureGaps": [
+        "No standing feature gap is recorded for this site: the two mechanisms its first measurement exposed were fixed as general rules."
+      ],
+      "issues": [
+        "The remaining out-of-band boxes (2 of 247 at the latest measurement) are not itemised in the programme's records."
+      ]
+    },
+    "arxiv-org": {
+      "description": "arXiv's home page is a served document with a script-enhanced header. NCT receives the same page, and its geometry is at the band. What differs is the header's state: the page's scripts collapse or open the navigation from measurements taken at run time, and under NCT they settle in the collapsed state, so the header in the NCT screenshot is the closed variant of the one Chrome shows.",
+      "featureGaps": [
+        "JavaScript host behaviour around the page's fit-measured header state: the bundle path that sets the header state was not reduced, so no single capability is isolated for the header divergence.",
+        "The host window's innerWidth reporting under display scaling (physical pixels against the layout viewport)."
+      ],
+      "issues": [
+        "The site header's navigation cluster renders in a state the served markup does not carry: NCT's live DOM holds the header's collapsed-state classes (is-nav-collapsed on the header, is-open on the nav) that the page's own scripts set from measured state, so the header and its search toggle diverge from Chrome's (17 boxes at the acceptance measurement). The divergence is in script-measured state, not in the stylesheet or the layout.",
+        "NCT reports window.innerWidth as 1024 at a 1,280 px window under 125% display scaling, while its layout and media queries evaluate at 1,280: a page branching on innerWidth sees a different width from one branching on media queries."
+      ]
+    },
+    "commons-wikimedia-org": {
+      "description": "Wikimedia Commons' front page is a served document under the Vector skin, whose menus and language list are managed by the skin's scripts. NCT receives the same page, but the menu system fails as described above, so the language list and menu render expanded in the page flow and the document runs far taller than Chrome's. The paint-side items a reader spotted here (the mask-image menu glyph, hidden content painting) were fixed as general paint rules; what remains is the script-state and geometry above. The screenshots show the front page in the two browsers.",
+      "featureGaps": [
+        "The Vector menu system never builds under NCT's JavaScript host: the skins.vector.js module sits in its loader's error state with its dependencies ready and no exposed exception, upstream of both menu construction and style delivery. Identifying the throwing statement inside it is recorded as a JavaScript-host programme item.",
+        "Table column distribution for this header table's input mix (the recorded fixture question)."
+      ],
+      "issues": [
+        "The Vector language list is laid out in flow at 10,305 px tall in NCT against 268 in Chrome: about 341 list items have no Chrome counterpart, because the collapsed menu content is laid out as if open (the main menu reads 10,833 px against Chrome's 837).",
+        "The header table's two cells read 588/384 px in NCT against Chrome's 546/426, and the list inside rides about 42 px higher (table column distribution).",
+        "The #mf-content-links blocks (about 88 boxes) exist in Chrome's document and not in NCT's."
+      ]
+    },
+    "debian-org": {
+      "description": "Debian's home page is a served document with a two-column section and an article strip. NCT receives the same page; at the Group B census only a minority of paired boxes fell within the 8 px band, with the flex distribution above owning most of the divergence. An earlier published capture showed the header logo missing; the records refute a mechanism for that (the logo paints in both engines, and that capture's absence is consistent with a one-off load failure), so the reader should not read the logo as a standing issue.",
+      "featureGaps": [
+        "Flex row distribution for content-rich columns: which input NCT mis-states (basis, shrink, or the min-content floor) is the recorded fixture question and is not yet isolated.",
+        "The article figure's aspect rule against the image's natural ratio (a fixture adjacent to the replaced-element work)."
+      ],
+      "issues": [
+        "The two-column section distributes by content instead of by the container: the columns read 942 and 1,066 px in NCT against 640 and 640 in Chrome, and the pair overflows the 1,280 px container.",
+        "The article strip follows the same distribution: articles read about 900 px wide against Chrome's 598, and their images sit at a different ratio (855x420 against 568x371)."
+      ]
+    },
+    "developer-mozilla-org": {
+      "description": "MDN's home page is a served document with a sidebar layout. NCT receives the same page. The defect a reader spotted here earlier (the navigation stacking vertically because range-syntax media queries were never evaluated) is fixed, and the page's fold now engages; the census residue is the sidebar grid, the popup's script state and the width basis above. The screenshots show the page in the two browsers.",
+      "featureGaps": [
+        "The sidebar grid construction's dropped input (template value form, span form, or a min-width gate) is the recorded per-construction fixture question.",
+        "The layout width basis: when Chrome lays out at 1,265 px on a 1,280 px viewport (a classic-scrollbar basis is the recorded hypothesis), and whether NCT's layout width should follow the same rule, is open."
+      ],
+      "issues": [
+        "The content sits at the left edge at full width in NCT, where Chrome places a 248 px sidebar and a 768 px content column: the sidebar grid construction does not engage.",
+        "Chrome lays this page out on a 1,265 px basis against the stated 1,280 px viewport, and NCT on 1,280, so most full-width boxes carry a 15 px width difference under everything else.",
+        "The navigation popup's two halves split across the engines: NCT boxes the popup navigation, Chrome the search button and user menu (a script-state divergence).",
+        "The comparison's NCT-side dump does not emit boxes for SVG internals (text spans and paths) that Chrome's dump emits, so part of this page's only-in-Chrome count is an instrument difference, not a rendering one."
+      ]
+    },
+    "duckduckgo-com": {
+      "description": "DuckDuckGo's search home page. NCT receives and captures the page in every round (the load line above carries both engines' medians for the latest round), but the page has not been measured in a controlled layout comparison and has not been studied beyond capture and admission, so no issues are recorded for it here. The screenshots show the page as the two browsers render it.",
+      "featureGaps": [
+        "No feature gap is recorded for this site: it has not been studied beyond capture and admission."
+      ],
+      "issues": []
+    },
+    "en-cppreference-com": {
+      "description": "cppreference's front page is a served reference document. NCT receives the same page. The visible defects a reader spotted on this page earlier (the header floats sharing their line, the single-side borders of the reference boxes, the header's background fade) were each isolated and fixed as general rules. What remains is the slow height drift in the main table described above. The screenshots show the front page in the two browsers.",
+      "featureGaps": [
+        "Text measurement and line construction in dense table cells (family D): whether the per-line delta sits in the line-height, the text advance, or the wrap choice is the recorded fixture question."
+      ],
+      "issues": [
+        "The main content table loses a few px of height per row inside its dense link-list cells, accumulating to about 54 px of vertical drift by the third row, with a 15 px step at the content head: a per-line loss in text measurement or line breaking inside table cells."
+      ]
+    },
+    "en-wikipedia-org": {
+      "description": "Wikipedia's main page is a served document of links, panels and lists. NCT receives the same page and lays it out close to Chrome: at the last full measurement before the latest run, 71.9% of paired boxes fell within the 8 px band, and every mechanism found on the page in that work (the sister-project columns, the dropdown widths, the language panel) was fixed as a general rule. The lower share in the latest measurement line above is the day's rotated main page: the out-of-band mass sits below 2,000 px in content that had changed between the two loads, while the top of the page reads at the earlier level. The screenshots show the main page in the two browsers.",
+      "featureGaps": [
+        "No feature gap is isolated for these items in the programme's records: both are recorded as characterised-but-unisolated layout remainders, not as missing capabilities."
+      ],
+      "issues": [
+        "The #mp-itn link wrap: one link in the main page's top row wraps in NCT where it does not in Chrome, inside a roughly 3 px available-width band; every isolated replica of the construction agrees with Chrome, so the trigger is characterised but not isolated.",
+        "The .hlist inline lists distribute over a wider effective line width than the list items' own width in Chrome, with a roughly 2 px trailing-separator centring offset; characterised, not isolated."
+      ]
+    },
+    "github-com": {
+      "description": "GitHub's home page is the entry point to a web application. NCT receives the page; it has not been measured in a controlled layout comparison and has not been studied beyond capture, apart from the recorded capture failure above. The screenshots show the page as the two browsers render it in the latest round.",
+      "featureGaps": [
+        "No standing feature gap is recorded for this site: the recorded failure was the grid defect fixed as a general rule (Checks section 246), and the page has not been measured in a controlled layout comparison."
+      ],
+      "issues": [
+        "In the 8 December capture round, NCT's capture of this page failed with a layout exception (an index outside the bounds of the array) before a screenshot was taken. The same exception was isolated the same day, on Tom's Hardware, to the grid code (template areas naming more columns than the template lists) and fixed as a general rule; this page's own trigger was not separately isolated."
+      ]
+    },
+    "gov-uk": {
+      "description": "GOV.UK's home page is a served document. NCT receives the same page, but the two header items above displace everything below them, and at the census only a small share of paired boxes fell within the 8 px band. The screenshots show the page with its header step in NCT and without it in Chrome.",
+      "featureGaps": [
+        "The visually-hidden utility pattern (absolute positioning with a 1 px size and clipping): which declaration NCT drops is the recorded fixture question.",
+        "Form-control metrics calibration (the cookie-banner buttons)."
+      ],
+      "issues": [
+        "The skip link, a 1x1 px visually-hidden element in Chrome, is laid out as a full-width in-flow bar (1280x40) in NCT, contributing 40 px of the header's 59 px downward step.",
+        "The cookie banner's buttons read 57 px tall in NCT against Chrome's 38, contributing the other 19 px of the header step."
+      ]
+    },
+    "gutenberg-org": {
+      "description": "Project Gutenberg's home page is a served document of category lists, a search form and book covers. NCT receives the same page. This page was the correction sequence's clearest transformation: at the generalisation gate only 4.5% of its paired boxes fell within the 8 px band; after the general fixes it exposed (the slogan's clamp() font size, line-clamp in the new-releases rail, and the category columns' flex distribution) it now reads at the level the measurement line above states. The screenshots show the home page in the two browsers.",
+      "featureGaps": [
+        "No standing feature gap is recorded for this site: the mechanisms this page exposed (calc() evaluation, line-clamp, the flex automatic minimum and flex item formation) were fixed as general rules."
+      ],
+      "issues": [
+        "The remaining out-of-band boxes (47 of 334 at the latest measurement) are not itemised in the programme's records."
+      ]
+    },
+    "html-spec-whatwg-org": {
+      "description": "The HTML Standard is served as one single page of specification text, hundreds of thousands of elements. Chrome loads it, slowly. NCT receives the same document, but a load does not complete: the NCT frame therefore shows the allotted-time message rather than a screenshot, and the load line carries Chrome's figure only.",
+      "featureGaps": [
+        "Long-document throughput: repeated full-price layout passes per load and per-pass retained growth. The recorded options (a settle rule that completes after one pass, cascade selector indexing, streaming the capture's report) are unbuilt; the structural options (incremental layout, viewport-windowed layout) are programme-level choices, not patches."
+      ],
+      "issues": [
+        "A load of this document does not complete in NCT: one full layout pass over its roughly 342,000 elements costs about 130 seconds, the capture path runs repeated full passes while retaining memory (private bytes reached about 9 GB in the census attempt), and the run ends with no outputs."
+      ]
+    },
+    "kernel-org": {
+      "description": "The kernel.org home page is a served document whose centrepiece is the releases table. NCT receives the same page. The table's columns were this page's whole measured residual: Chrome distributes a table's excess width in proportion to the columns' max-content, and once NCT's distribution followed the same rule the page came to the band, at the level the measurement line above states. The screenshots show the home page in the two browsers.",
+      "featureGaps": [
+        "No feature gap is isolated for the banner displacement in the programme's records."
+      ],
+      "issues": [
+        "The banner's h1 link sits about 9 px higher in NCT than in Chrome (dy -9.2); the displacement is recorded but not reduced to a mechanism."
+      ]
+    },
+    "loc-gov": {
+      "description": "The Library of Congress home page is a served document with card grids and a rotating banner. NCT receives the same page; at the census only a small share of paired boxes fell within the 8 px band, with the card grid owning most of the divergence. The screenshots show the home page in the two browsers.",
+      "featureGaps": [
+        "The card grid's column construction: which input NCT drops is the recorded per-construction fixture question.",
+        "Script-built subtrees (the banner clones and the campaign modal) under NCT's JavaScript host.",
+        "Form-control metrics calibration."
+      ],
+      "issues": [
+        "The section-4 card grid's list reads 12,888 px tall in NCT against 915 in Chrome (a growth of about 11,973 px): the card grid's columns do not engage.",
+        "The rotating banner's cloned slides and the campaign modal exist only in Chrome's document; NCT boxes a different banner subtree (script-state divergence).",
+        "The header reads 45 px tall in NCT against 135 in Chrome: a navigation row is missing, and the main content starts about 95 px higher.",
+        "The header toggle reads 48 px tall against Chrome's 38 (form-control metrics)."
+      ]
+    },
+    "mozilla-org": {
+      "description": "Mozilla.org's home page is built largely by its scripts from the served document. Both browsers receive the served page, but they build different documents from it, so the comparison pairs only at the wrapper. The screenshots show two different structures of the same address: Chrome's built page, and the structure NCT's script host built.",
+      "featureGaps": [
+        "JavaScript host behaviour: which script round builds the divergent subtree in the engine that has it is the recorded fixture question; this is a script-state divergence, not a layout mechanism."
+      ],
+      "issues": [
+        "The two engines end up with different pages: only 20 boxes pair. Chrome's main is about 6,098 px tall, built of section elements and a gallery (441 boxes); NCT's main is about 1,224 px tall, built around a single section subtree (281 boxes)."
+      ]
+    },
+    "nasa-gov": {
+      "description": "NASA's home page is a served document built on WordPress block columns. NCT receives the same page, but with the columns stacked the page runs tens of thousands of pixels taller than Chrome's, and only a small share of paired boxes fell within the 8 px band at the census. The screenshots show the top of the two versions.",
+      "featureGaps": [
+        "The WordPress block-columns construction: which input NCT drops is the recorded per-construction fixture question.",
+        "The layout width basis (the 1,265 px question, shared with MDN)."
+      ],
+      "issues": [
+        "The WordPress block columns do not engage: the hero's two 608 px columns become one 1,232 px column in NCT, and the article region grows by about 23,844 px down the page.",
+        "Chrome lays this page out on a 1,265 px basis against the stated 1,280 px viewport, NCT on 1,280, adding a 15 px width difference under the column failure.",
+        "A mobile navigation trigger exists only in NCT's document and a second header only in Chrome's (script-state divergence at the header)."
+      ]
+    },
+    "news-ycombinator-com": {
+      "description": "Hacker News is a simple served page of story links and a search form. NCT receives the same document and lays it out essentially as Chrome does, at the level the measurement line above states. The screenshots show the front page in the two browsers, effectively identical at the top.",
+      "featureGaps": [
+        "Form-control metrics: the sizes NCT gives form controls are not yet calibrated to Chrome's, and this page's search form is the standing example (the S9-5 item)."
+      ],
+      "issues": [
+        "The search form at the foot of the page and its input sit about 9 px lower in NCT than in Chrome; they are the page's only out-of-band boxes."
+      ]
+    },
+    "nps-gov": {
+      "description": "The National Park Service home page is a served document with a card grid and a photograph hero. NCT receives the same page; the hero photograph, once missing because background images did not paint, now paints. The geometry is the grid above: at the census the stacked page ran so much taller that no paired box fell within the 8 px band. The screenshots show the home page in the two browsers.",
+      "featureGaps": [
+        "The CommonSpot gridRow/gridCol column construction: which input NCT drops is the recorded per-construction fixture question.",
+        "Form-control metrics calibration."
+      ],
+      "issues": [
+        "The card grid stacks into a single full-width column in NCT: cards read 1,136 px wide against Chrome's 379 px columns, and the main region grows by about 5,376 px.",
+        "The USWDS banner at the page head steps everything below it by about 112 px (its collapsed content is laid out in flow).",
+        "The navigation toggle reads 60 px tall against Chrome's 42 (form-control metrics)."
+      ]
+    },
+    "openstreetmap-org": {
+      "description": "OpenStreetMap's home page centres on a map the page's scripts build. NCT receives and captures the page each round; it has not been measured in a controlled layout comparison. The one divergence studied from this page, the title link's icon and text stacking vertically inside their inline-flex anchor instead of forming a row (the anchor read about 63 px tall against Chrome's 35), was fixed as a general rule in the engine's box generation. The screenshots show the page as the two browsers render it.",
+      "featureGaps": [
+        "No standing feature gap is recorded for this site: the one divergence studied from it was fixed as a general rule."
+      ],
+      "issues": []
+    },
+    "python-org": {
+      "description": "Python.org's home page is a served document with a script-driven slideshow. NCT receives the same page, but at the Group B census no paired box fell within the 8 px band: the items above, each modest alone, displace the whole page. The screenshots show the home page as the two browsers lay it out.",
+      "featureGaps": [
+        "The hidden-banner construction's bounding rule (which rule keeps the banner out of Chrome's flow and why it does not reach NCT's layout) is the recorded fixture question for the first item.",
+        "Flex distribution in the header navigation; form-control metrics calibration."
+      ],
+      "issues": [
+        "The page head carries the site's #nojs banner as a laid-out box, stepping everything below it down by about 48 px.",
+        "The navigation wraps its sixth item to a second row, and the header search region reads 155 px tall against Chrome's 101.",
+        "The slideshow's code block reads 442x120 px in NCT against 422x240 in Chrome.",
+        "The search field reads 18 px tall against Chrome's 37 (form-control metrics)."
+      ]
+    },
+    "rust-lang-org": {
+      "description": "The Rust home page is a served document, and the closest of the rich group to Chrome's layout. NCT receives the same page; the remaining differences are the text-measurement items above, so the screenshots show a page that reads as the same layout with slightly different line breaks.",
+      "featureGaps": [
+        "Shrink-to-fit text measurement: the intrinsic widths NCT computes for heading text run narrower than Chrome's."
+      ],
+      "issues": [
+        "Heading blocks measure 12 to 34 px narrower in NCT than in Chrome, and one paragraph wraps one line fewer (about 27 px shorter): shrink-to-fit text widths run about 8% narrow."
+      ]
+    },
+    "slashdot-org": {
+      "description": "Slashdot's front page is 150 KB of served story and discussion HTML, and NCT receives the same document (its admission capture loaded the real page in both engines). The page has been a productive test case: the article self-collapse, the sidebar's block-in-inline widening, the hidden labels' text-indent positioning and the byline's static position were all found here and fixed as general rules. Its measured share within the 8 px band is still low, with the remaining mass in the items above and in content that rotates between loads. The screenshots show the front page in the two browsers.",
+      "featureGaps": [
+        "Form-control metrics calibration (the search input's height).",
+        "In-flow block-in-inline splitting (CSS 2.1 section 9.2.1.1) is not built.",
+        "document.write is not implemented; Slashdot's own capture diagnostics record it among the gaps on this page."
+      ],
+      "issues": [
+        "The search input's height differs from Chrome's by about 17 px (the standing form-control metrics item, S9-5).",
+        "Inside the sponsored article, a constant vertical displacement of about 27 px appears after the third article: the sponsored variant's interior line metrics and the byline's flow participation in that variant, recorded at the follow-ups and not reduced.",
+        "The footer navigation (#fhft) sits about 623 px left of Chrome's position: one box, recorded, not yet reduced.",
+        "An inline element holding an in-flow block-level child is still split by the older promotion path: the full CSS 2.1 splitting of block boxes inside inline elements is not built (the out-of-flow cases this page exposed were fixed)."
+      ]
+    },
+    "sqlite-org": {
+      "description": "SQLite's home page is a small served document with a floated sidebar and a nested link list. NCT receives the same page. Its early divergences were all in the document's own constructions and were fixed generally: the nested lists' margins (a user-agent stylesheet rule Chrome carries and NCT lacked), the banner's SVG gradient, and the body height set by the page's trailing clearing break. It now reads at the band, and the reader is looking at a page whose remaining differences are at the level of sponsor-image capture state and the banner's rasterisation.",
+      "featureGaps": [
+        "The SVG-as-image rasterisation model: rasterise-at-intrinsic-size then stretch, against Chrome's render-at-size."
+      ],
+      "issues": [
+        "The sponsor images' heights vary between capture rounds, so this page's within-1px count swings from round to round (96 to 106 of 112) while its within-band count is stable: a capture-state effect on the sponsor images, recorded as such, not a layout mechanism.",
+        "The banner's SVG image is rasterised at its intrinsic size and then stretched into its box, where Chrome renders it at the box: a roughly 5 px content-band offset and resampling difference in the painted banner, a property of the SVG image rasteriser, not of the gradient (which now paints)."
+      ]
+    },
+    "tomshardware-com": {
+      "description": "Tom's Hardware is a 1.79 MB served document on a script-driven publishing platform. The server serves NCT the identical document it serves Chrome, byte for byte (1,789,924 bytes, verified by hash in the diagnosis). NCT's capture of this page crashed deterministically in December 2026; the diagnosis found the crash was NCT's own grid code (template areas naming more columns than the template lists), introduced by an earlier grid change and fixed as a general rule, and the capture now completes with the scripts running. The diagnosis also found that NCT evaluated module scripts when their element was reached instead of deferring them until after parsing, so two of the page's modules threw on a global a later classic script defines; that re-scheduling has since been made (modules now evaluate after parsing, in document order, before DOMContentLoaded), and on the re-run the page's script diagnostics are empty. With JavaScript disabled, the server-rendered editorial content renders fully in both browsers. What the reader sees in the NCT screenshot is the state above: the consent interstitial, not the editorial page.",
+      "featureGaps": [
+        "The consent bundle's base resolution under NCT (unproven; no capability is yet isolated for it)."
+      ],
+      "issues": [
+        "With JavaScript enabled, the laid-out page in NCT is the consent framework's full-viewport interstitial alone: the editorial content produces no boxes. The consent bundles are fetched from URLs containing a literal 'undefined' path segment and return 404; why the bundle base resolves to 'undefined' under NCT is unproven and is the next investigation's opening question.",
+        "NCT's selector parser throws on the page's own malformed selector (an unterminated attribute string) where Chrome closes it at end of input and returns no match: a recorded divergence in the script-facing parse, deliberately left unfixed."
+      ]
+    },
+    "usa-gov": {
+      "description": "USA.gov entered the corpus in December 2026 in place of microsoft.com, whose server persistently refused NCT (an access limitation, recorded as such, not engineered around). USA.gov itself is served to NCT without any wall: NCT receives the same document Chrome does. Its layout diverges as above, and only a small share of paired boxes fell within the 8 px band at the census. The screenshots show the home page in the two browsers.",
+      "featureGaps": [
+        "The USWDS grid classes and the banner's hidden region: on both USWDS sites in the corpus the banner and the grid fail together, and the recorded hypothesis to test is the stylesheet's delivery form against a minimal banner-plus-grid page."
+      ],
+      "issues": [
+        "The USWDS banner reads 148 px tall in NCT against Chrome's 52: its collapsed content is laid out in flow, stepping the whole page by about 96 px, and its #gov-banner-default subtree (19 boxes) exists only in NCT's document.",
+        "The icon-link row stacks: its items read 1,024 px wide in NCT against 256 px across in Chrome, and the footer navigation follows the same pattern.",
+        "The hero reads 812 px tall in NCT against Chrome's 334 (recorded as a script-state candidate, not yet reduced)."
+      ]
+    },
+    "weather-gov": {
+      "description": "Weather.gov's home page is a served document. NCT receives the same page; its page background strip, which once painted nothing, now paints exactly as Chrome's after the background-image fixes. At the census a minority of paired boxes fell within the 8 px band, with the remaining mass in the wrap choices above. The screenshots show the home page in the two browsers.",
+      "featureGaps": [
+        "Text measurement and line breaking in narrow columns (family D): the wrap choices above are this page's share of that class."
+      ],
+      "issues": [
+        "The footer legal text takes two more lines in NCT than in Chrome (about 32 px), the top navigation's ninth item wraps to a second row, and a forecast link wraps at 69 px against Chrome's 110.",
+        "One extra body-level div early in NCT's document (60 px tall at the top, where Chrome's corresponding sliver is 10 px) shifts the pairing of everything after it; the div difference is real and is recorded with this page's text items."
+      ]
+    }
+  },
+  "version": 1
+}

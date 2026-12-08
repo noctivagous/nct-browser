@@ -431,6 +431,44 @@
         color: var(--ink-soft);
       }
 
+      /* ---------- Site notes ----------
+         Emitted by the assembler into each entry, under the load
+         line: a collapsed details accordion with Issues, Feature
+         Gaps and Description sections, assembled from generated
+         lines and the curated site-notes.json (see README).
+         Native details/summary: it works with no script. */
+      .site-notes {
+        grid-column: 1 / -1;
+        margin: 20px 0 0;
+        border-top: 1px solid var(--hairline);
+      }
+      .site-notes summary {
+        cursor: pointer;
+        padding: 10px 0 2px;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+      }
+      .site-notes summary:hover { color: var(--red); }
+      .notes-sec { margin-top: 14px; }
+      .notes-sec h4 {
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        margin: 0 0 6px;
+      }
+      .notes-sec ul { margin: 0; padding-left: 18px; }
+      .notes-sec li,
+      .notes-sec p {
+        font-size: 14px;
+        line-height: 1.55;
+        color: var(--ink-soft);
+        margin: 0 0 4px;
+      }
+      .notes-sec p { max-width: 75ch; }
+
       /* ---------- Layout comparison ----------
          The block itself is emitted by the assembler at the
          layout-comparison placeholder, built from

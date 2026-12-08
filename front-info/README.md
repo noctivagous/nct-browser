@@ -31,6 +31,10 @@ directory); nothing here runs server-side.
   by hand from a controlled measurement run's stored outputs,
   never by the capture scripts; the page's Layout comparison
   block is assembled from its latest run.
+- `site-notes.json` -- the curated layer of each entry's
+  site-notes accordion (issues, feature gaps, description; see
+  "Site notes contract" below). Written by hand from the
+  programme's records, never by the capture scripts.
 
 Both capture scripts load each site three times: the first load is
 the full capture, loads two and three are timing-only. The load
@@ -211,6 +215,34 @@ plain ASCII.)
   of the successful attempts (or `null` when fewer than two
   succeeded). A malformed metric aborts the publish.
 
+After the load line, the assembler emits the entry's site-notes
+accordion, inside the article (see "Site notes contract" below):
+
+```html
+  <div class="grid"><details class="site-notes">
+    <summary>Issues, feature gaps and description</summary>
+    <div class="notes-sec">
+      <h4>Issues</h4>
+      <ul>
+        <li>...</li>
+      </ul>
+    </div>
+    <div class="notes-sec">
+      <h4>Feature Gaps</h4>
+      <ul>
+        <li>...</li>
+      </ul>
+    </div>
+    <div class="notes-sec">
+      <h4>Description</h4>
+      <p>...</p>
+    </div>
+  </details></div>
+```
+
+The accordion is collapsed by default and needs no script
+(native `details`/`summary`).
+
 ### Layout comparison block contract for `{{LAYOUT_COMPARISON}}`
 
 The block is a `<section class="grid layout-comparison">` after the
@@ -251,3 +283,49 @@ one row per site in `sites.json` order.
   one entry per corpus site, counts in range, and each stored
   share consistent with its counts. A malformed record aborts
   the publish.
+
+### Site notes contract
+
+Each entry's accordion is assembled from two layers:
+
+- GENERATED lines, composed by the assembler at publish time from
+  data it already holds, so they can never go stale. The Issues
+  section opens with the site's controlled-measurement line from
+  `measurements.json`: the figures in force for the site, taken
+  from the latest run whose entry for the site is measured and
+  differs from the previous measured entry (a later run may carry
+  a measurement forward unchanged, or not cover the site's group
+  at all; the line names the producing run's date and the band in
+  force). A site no run has measured gets the not-yet-measured
+  line instead. When the round's NCT capture of the site did not
+  succeed, a second generated line states the outcome kind
+  (timeout, crash, or controlled failure), classified on the same
+  signals as the entry's failure line.
+- CURATED prose, stored in `site-notes.json` and published
+  verbatim: the mechanism attributions in Issues, the whole
+  Feature Gaps section, and the Description paragraph -- anything
+  that says why a site behaves as it does. Curated text changes
+  only by a deliberate edit of `site-notes.json`, authored from
+  the programme's records (`proj-mgmt/investigations.md`, the
+  capability ledger, the measurements record); a mechanism is
+  attributed to a site only where the records support it for that
+  site. Where a site has not been studied beyond capture and
+  admission, the curated entry says so plainly; that honest form
+  is a valid shape.
+
+`site-notes.json` is `{ "version": 1, "notes": { <slug>:
+{ "issues": [...], "featureGaps": [...], "description": "..." } } }`
+with exactly one entry per corpus site, keyed by the slug the
+assembler derives from the site URL. The assembler validates it
+before assembling: the file must exist at the template head, the
+version must be 1, the entry set must equal the corpus, every
+description must be a non-empty string, `issues` and
+`featureGaps` must be arrays of non-empty strings, and
+`featureGaps` must be non-empty for every site (a site with no
+recorded gap carries an explicit line saying so). A missing or
+malformed entry aborts the publish. Validation then pins the
+assembled page: one accordion per entry, each of the three
+headings once per entry, the counts of generated measurement
+lines and not-yet-measured lines equal to the counts the
+measurements record implies, and every site's curated
+description present in the page.
