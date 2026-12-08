@@ -597,9 +597,9 @@ Entries: 119 -- DONE 41 / PARTIAL 21 / OPEN 47 / SUPERSEDED 3 / DECISION OWED 1 
 | LED-55 | Section 221 SVG gradients done, wider SVG paint boundary remains | PARTIAL | implementation | Checks section 221; Recon 7.4 | 7.4 |
 | LED-56 | Group A stage acceptance criterion still open, step-9 residue | OPEN | standing-obligation | Step-9 residue; Recon Group 1 | 1 |
 | LED-57 | S9-5 general control-metrics calibration tranche owed | OPEN | implementation | Section 230ff; Recon 1.1 | 1.1 |
-| LED-58 | W9-2 #mp-itn single-link wrap characterized not isolated | OPEN | investigation | Section 230; Recon 1.2 | 1.2 |
-| LED-59 | W9-2 .hlist distribution and trailing-separator centring offset | OPEN | implementation | Section 230; Recon 1.2 | 1.2 |
-| LED-60 | Flex/grid-item height vs overflowing floated descendant, BFC containment | OPEN | investigation | Section 230; Recon 1.2 | 1.2 |
+| LED-58 | W9-2 #mp-itn single-link wrap characterized not isolated | DONE | investigation | Section 230; Recon 1.2; closed by section 257 (2026-12-08) | 1.2 |
+| LED-59 | W9-2 .hlist distribution and trailing-separator centring offset | DONE | implementation | Section 230; Recon 1.2; closed by section 257 (2026-12-08) | 1.2 |
+| LED-60 | Flex/grid-item height vs overflowing floated descendant, BFC containment | DONE | investigation | Section 230; Recon 1.2; closed by section 257 (2026-12-08) | 1.2 |
 | LED-61 | Section 231 true in-flow block-in-inline splitting not built | OPEN | implementation | Section 231, fixture s93k; Recon 1.3 | 1.3 |
 | LED-62 | Quirks-mode UA-margin root chain characterized, proper fix owed | OPEN | implementation | Recon 1.4 | 1.4 |
 | LED-63 | Section 232 text-indent hanging/each-line, RTL and percentage basis | OPEN | implementation | Section 232; Recon 1.5 | 1.5 |
