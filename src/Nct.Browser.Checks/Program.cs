@@ -12658,8 +12658,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "162: text that wraps inside a fixed-width button grows the button past its one-line metrics height");
     Check(B162($"(function(){{ var b = {R162("bt162e")}; var d = {R162("dv162e")}; return (d[1] - b[1] === 10 && b[3] === 30) ? 'yes' : 'no'; }})()"),
         "162: a child margin applies inside a button, never collapsing through it (10px margin + 20px child = the button's 30px)");
-    Check(B162($"(function(){{ var b = {R162("bt162f")}; return (b[2] === 24 && b[3] > 0) ? 'yes' : 'no'; }})()"),
-        "162: a childless button keeps its host-metrics size (the 24px floor)");
+    Check(B162($"(function(){{ var b = {R162("bt162f")}; return (b[2] === 16 && b[3] === 6) ? 'yes' : 'no'; }})()"),
+        "162: a childless button keeps its host-metrics size (no content line: the UA padding and border alone, 16x6)");
     Check(B162($"(function(){{ var b = {R162("bt162g")}; var d = {R162("dv162g")}; return (b[3] === 56 && d[1] - b[1] === 10) ? 'yes' : 'no'; }})()"),
         "162: a button stretched by its flex row centres its content in the stretched height (row 56, child 36: (50 - 36) / 2 + 3 = 10)");
     Check(B162($"(function(){{ var a = {R162("sa162h")}; var c = {R162("sb162h")}; return (Math.abs(c[0] - a[0] - a[2]) < 0.75 && Math.abs(a[1] - c[1]) < 1) ? 'yes' : 'no'; }})()"),
@@ -18204,6 +18204,47 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("scrollbar gutter checks passed");
 }
 else Console.WriteLine("254: skipped (no Lexbor/JSC)");
+
+// ---------------------------------------------------------------------
+// 255: button control metrics (R8 calibration). The host derives a
+// button's border-box height as content + UA padding (1px 6px) +
+// border (2px): one text line at the element's font when the button
+// carries a label, no content line when it is childless (Chrome
+// sizes a childless <button> at its padding and border alone, while
+// an empty <input> button keeps one text line). The zero intrinsic
+// for the childless button lets layout's padding floor and
+// button-grow rebuild the total from the computed padding and
+// border, so author padding applies (a styled empty button stands
+// at its padding+border total; a zeroed one collapses to 0x0).
+// Specified heights keep the box-sizing interaction: border-box
+// holds the total, content-box adds padding and border on top.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var btn255Fetcher = new Btn255Fetcher();
+    using var btn255View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), btn255Fetcher), btn255Fetcher, networkGrant);
+    await btn255View.NavigateAsync(new Uri("http://btn255.test/"));
+    btn255View.Relayout(1280, 800);
+    double BW255(string id) => double.Parse((string)btn255View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double BH255(string id) => double.Parse((string)btn255View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(BH255("u1") - 21) < 0.6,
+        $"255: unstyled button height derivation -- one text line plus UA padding and border (u1 h {BH255("u1")}, want 21)");
+    Check(Math.Abs(BH255("u2") - 21) < 0.6,
+        $"255: unstyled input submit keeps the same line (u2 h {BH255("u2")}, want 21)");
+    Check(Math.Abs(BH255("g1") - 38) < 0.6,
+        $"255: styled padding case -- 19px/1 line plus 8+7 padding and 2px border (g1 h {BH255("g1")}, want 38)");
+    Check(Math.Abs(BH255("e1") - 6) < 0.6 && Math.Abs(BW255("e1") - 16) < 0.6,
+        $"255: childless button has no content line -- padding and border alone (e1 {BW255("e1")}x{BH255("e1")}, want 16x6)");
+    Check(Math.Abs(BH255("e2") - 19) < 0.6 && Math.Abs(BW255("e2") - 24) < 0.6,
+        $"255: styled empty button totals its author padding and border (e2 {BW255("e2")}x{BH255("e2")}, want 24x19)");
+    Check(Math.Abs(BH255("e3")) < 0.6 && Math.Abs(BW255("e3")) < 0.6,
+        $"255: zeroed empty button collapses (e3 {BW255("e3")}x{BH255("e3")}, want 0x0)");
+    Check(Math.Abs(BH255("h1") - 56) < 0.6 && Math.Abs(BW255("h1") - 116) < 0.6,
+        $"255: box-sizing content-box adds padding and border onto the specified height (h1 {BW255("h1")}x{BH255("h1")}, want 116x56)");
+    Check(Math.Abs(BH255("h2") - 50) < 0.6 && Math.Abs(BW255("h2") - 100) < 0.6,
+        $"255: box-sizing border-box holds the specified height (h2 {BW255("h2")}x{BH255("h2")}, want 100x50)");
+    Console.WriteLine("button metrics checks passed");
+}
+else Console.WriteLine("255: skipped (no Lexbor/JSC)");
 
 
 
@@ -24429,6 +24470,28 @@ body { margin: 0; }
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
             Encoding.UTF8.GetBytes(uri.AbsoluteUri.EndsWith("/plain") ? Plain : Gutter)));
+}
+
+sealed class Btn255Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; }
+.gov { font-family: Arial; font-size: 19px; line-height: 1; padding: 8px 10px 7px; border: 2px solid transparent; box-sizing: border-box; }
+.fix { font-size: 16px; width: 100px; height: 50px; }
+</style></head><body>
+<div><button id="u1">Save</button></div>
+<div><input type="submit" id="u2" value="Submit"></div>
+<div><button id="g1" class="gov">Accept additional cookies</button></div>
+<div><button id="e1"></button></div>
+<div><button id="e2" class="gov"></button></div>
+<div><button id="e3" style="padding: 0; border: 0;"></button></div>
+<div><button id="h1" class="fix" style="box-sizing: content-box;">S</button></div>
+<div><button id="h2" class="fix">S</button></div>
+</body></html>
+""";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
 sealed class Flow251Fetcher : PageFetcher

@@ -1716,6 +1716,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 // Buttons (border-box): the label plus the UA padding
                 // (1px 6px) and border (2px) the sheet carries.
                 double labelWidth = state.Label.Length > 0 ? measurer.Measure(state.Label, fontSize, face).Size.Width : 0;
+                if (state.Label.Length == 0 && string.Equals(node.Name, "button", StringComparison.OrdinalIgnoreCase))
+                {
+                    // A childless <button> has no content line: Chrome
+                    // sizes it at its padding and border alone. The
+                    // zero intrinsic lets layout's padding floor and
+                    // button-grow rebuild that total from the computed
+                    // (author-aware) padding and border instead of the
+                    // UA +6 below, which only fits the UA sheet. An
+                    // empty <input> button keeps one text line in
+                    // Chrome, so it stays on the line-height path.
+                    // No text, no baseline: the bottom-edge fallback.
+                    return new ControlMetrics(0, 0);
+                }
                 double bh = textHeight + 6;
                 return new ControlMetrics(Math.Max(24, labelWidth + 16), bh, CenteredBaseline(textHeight));
         }
