@@ -17982,6 +17982,74 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("249: skipped (no Lexbor/JSC)");
 
+// ---------------------------------------------------------------------
+// 250: module scripts are DEFERRED (the Tom's Hardware diagnosis,
+// investigation (k) item 4 -- the sentinel's two module failures).
+// Chrome 158, measured on probe pages against a delay-controlled
+// local server: a module element that precedes the inline classic
+// script defining window.__lateGlobal still reads the global as
+// defined, and evaluates at readyState "interactive" -- HTML
+// defers module evaluation until parsing completes, where the
+// deferred set (module scripts and classic defer scripts) runs
+// in document order among themselves, after every parser-blocking
+// classic (which ran at "loading"), before DOMContentLoaded. A
+// module's dependencies evaluate before the module itself; a
+// throwing module does not stop the deferred set, and
+// DOMContentLoaded still fires. NCT's pass executed each module
+// when its element was reached in document order -- on Tom's, the
+// LocaleSelector (position 18) and RegionRedirectBanner (23)
+// modules read window.reliableDOMContentLoaded at top level
+// before the inline classic at position 35 defined it, and threw.
+// The pass now queues module elements and classic defer scripts
+// into one deferred queue as the walk reaches them (a module's
+// graph discovery -- its fetches -- begins at reach, chained in
+// document order so registration order is unchanged), executes
+// the parser-blocking classics in the walk as before, and
+// evaluates the deferred queue in document order once the walk
+// completes, at readyState "interactive", ahead of the
+// DOMContentLoaded firing; the pass's async drain moves after
+// the deferred queue (section 54's pin is untouched: its gated
+// slow async still lands after the defer script). One measured
+// divergence stays with the standing async model, not this
+// section: Chrome fires DOMContentLoaded ahead of a slow async
+// script (probe (e): classicE, ME, DCL, ASYNC, LOAD), while the
+// pass's end-of-pass async drain has always preceded the firing
+// point here -- the async script's own execution point relative
+// to the classic and the module is what this section pins.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var fetcher250 = new Mod250Fetcher();
+    using var view250 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher250), fetcher250, networkGrant);
+    string S250(string expr) => view250.Evaluate(expr)?.ToString() ?? "";
+    async Task<string> Log250(string path)
+    {
+        await view250.NavigateAsync(new Uri("https://mod250.test" + path));
+        await view250.RunScriptsAsync();
+        for (int i = 0; i < 100; i++) { view250.PumpScriptTasks(); await Task.Delay(10); }
+        return S250("window.__log ? window.__log.join(',') : '<none>'");
+    }
+    var logA250 = await Log250("/a");
+    Check(logA250 == "classic:loading,modA:object:interactive,dcl:interactive,load:complete",
+        $"250a: a module ahead of the classic that defines its global still reads it defined, at readyState interactive (the Tom's shape; got {logA250})");
+    var logB250 = await Log250("/b");
+    Check(logB250 == "B:loading,E:loading,M1:interactive,D:interactive,M2:interactive,dcl:interactive,load:complete",
+        $"250b: the deferred set (module, defer classic, module) evaluates in document order among themselves, after the parser-blocking classics, at readyState interactive (got {logB250})");
+    var logC250 = await Log250("/c");
+    Check(logC250 == "classicC:loading,dep:interactive,importer:interactive,dcl:interactive,load:complete",
+        $"250c: a module's dependency evaluates before the module in the deferred phase, both after the classic that follows the module element (got {logC250})");
+    var logD250 = await Log250("/d");
+    Check(logD250 == "T1:interactive,T2:interactive,D2:interactive,dcl:interactive,load:complete",
+        $"250d: a throwing module does not stop the deferred set, and DOMContentLoaded still fires (got {logD250})");
+    Check(view250.ScriptDiagnostics.Any(d => d.Contains("boom-d")),
+        $"250d: the throwing module's error reaches the diagnostics (got {string.Join(" | ", view250.ScriptDiagnostics)})");
+    var logE250 = await Log250("/e");
+    Check(logE250 == "classicE:loading,ME:interactive,ASYNC:interactive,dcl:interactive,load:complete",
+        $"250e: a slow async classic keeps its end-of-pass execution point -- after the deferred module, its fetch still outstanding when the module evaluated (got {logE250})");
+    Console.WriteLine("module deferral checks passed");
+}
+else Console.WriteLine("250: skipped (no Lexbor/JSC)");
+
+
 
 
 
@@ -24304,5 +24372,128 @@ body{margin:0}
     {
         check(uri);
         return Task.FromResult(Serve(uri));
+    }
+}
+
+
+/// <summary>Serves the section-250 fixtures (module deferral):
+/// five pages over one recorder prelude -- (a) the Tom's shape,
+/// an inline module ahead of the inline classic that defines the
+/// global it reads; (b) the interleaved deferred set (external
+/// module, defer classic, inline module) ahead of two
+/// parser-blocking classics; (c) a module graph whose dependency
+/// fetch is delayed 400ms; (d) a throwing module ahead of a good
+/// module and a defer classic; (e) a slow async classic (600ms)
+/// beside an inline module and an inline classic. Classic
+/// externals are served on the checked transport and the legacy
+/// script entry alike (the DS164 stub pattern); module fetches
+/// travel the legacy entry.</summary>
+sealed class Mod250Fetcher : PageFetcher
+{
+    private const string Prelude = """
+        <script>
+        window.__log = [];
+        window.__push = function(s){ window.__log.push(s); };
+        document.addEventListener('DOMContentLoaded', function(){ window.__push('dcl:' + document.readyState); });
+        window.addEventListener('load', function(){ window.__push('load:' + document.readyState); });
+        </script>
+        """;
+
+    private const string PageA = """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        """ + Prelude + """
+        <script type="module">
+        window.__push('modA:' + (typeof window.__lateGlobal) + ':' + document.readyState);
+        </script>
+        <script>
+        window.__lateGlobal = {};
+        window.__push('classic:' + document.readyState);
+        </script>
+        </head><body></body></html>
+        """;
+
+    private const string PageB = """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        """ + Prelude + """
+        <script type="module" src="/m1.js"></script>
+        <script defer src="/d.js"></script>
+        <script type="module">window.__push('M2:' + document.readyState);</script>
+        <script src="/b.js"></script>
+        <script>window.__push('E:' + document.readyState);</script>
+        </head><body></body></html>
+        """;
+
+    private const string PageC = """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        """ + Prelude + """
+        <script type="module" src="/imp.js"></script>
+        <script>window.__push('classicC:' + document.readyState);</script>
+        </head><body></body></html>
+        """;
+
+    private const string PageD = """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        """ + Prelude + """
+        <script type="module">window.__push('T1:' + document.readyState); throw new Error('boom-d');</script>
+        <script type="module">window.__push('T2:' + document.readyState);</script>
+        <script defer src="/d2.js"></script>
+        </head><body></body></html>
+        """;
+
+    private const string PageE = """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        """ + Prelude + """
+        <script async src="/async-slow.js"></script>
+        <script type="module">window.__push('ME:' + document.readyState);</script>
+        <script>window.__push('classicE:' + document.readyState);</script>
+        </head><body></body></html>
+        """;
+
+    private static FetchedPage Html(Uri uri, string body) =>
+        new(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(body));
+
+    private static FetchedPage Js(Uri uri, string body) =>
+        new(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes(body));
+
+    private static async Task<FetchedPage> ServeScript(Uri uri, CancellationToken cancellationToken)
+    {
+        switch (uri.AbsolutePath)
+        {
+            case "/m1.js": return Js(uri, "window.__push('M1:' + document.readyState);");
+            case "/d.js": return Js(uri, "window.__push('D:' + document.readyState);");
+            case "/b.js": return Js(uri, "window.__push('B:' + document.readyState);");
+            case "/d2.js": return Js(uri, "window.__push('D2:' + document.readyState);");
+            case "/imp.js": return Js(uri, "import './dep.js'; window.__push('importer:' + document.readyState);");
+            case "/dep.js":
+                await Task.Delay(400, cancellationToken);
+                return Js(uri, "window.__push('dep:' + document.readyState);");
+            case "/async-slow.js":
+                await Task.Delay(600, cancellationToken);
+                return Js(uri, "window.__push('ASYNC:' + document.readyState);");
+            default: return new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes(""));
+        }
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(uri.AbsolutePath switch
+        {
+            "/a" => Html(uri, PageA),
+            "/b" => Html(uri, PageB),
+            "/c" => Html(uri, PageC),
+            "/d" => Html(uri, PageD),
+            "/e" => Html(uri, PageE),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return await ServeScript(uri, cancellationToken);
+    }
+
+    public override async Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return await ServeScript(uri, cancellationToken);
     }
 }

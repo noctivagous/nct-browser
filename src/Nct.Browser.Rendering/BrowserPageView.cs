@@ -3375,15 +3375,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// module shim): their graph is discovered by scanning static
     /// specifiers, fetched in CORS mode through the checked
     /// transport, registered with the engine, and each entry runs
-    /// once at its document position with the engine's own module
-    /// semantics (cycles, live bindings, top-level await). Ordering in this
-    /// architecture: everything runs after parsing; in-order scripts
-    /// (classic and defer alike, which is exactly defer's contract)
-    /// execute in document order, while async scripts execute as
+    /// once with the engine's own module semantics (cycles, live
+    /// bindings, top-level await). Ordering in this architecture:
+    /// everything runs after parsing. Parser-blocking classic
+    /// scripts execute in document order during the pass; module
+    /// scripts and classic defer scripts form one deferred queue,
+    /// evaluated in document order among themselves once the
+    /// in-order pass completes -- HTML's deferral (Checks section
+    /// 250) -- at readyState "interactive", ahead of the
+    /// DOMContentLoaded firing; a module's graph discovery begins
+    /// when its element is reached, chained in document order so
+    /// the registration order is unchanged, and only its
+    /// evaluation waits. Async scripts execute as
     /// soon as their fetch completes — ahead of later in-order
     /// scripts when already available, the rest in completion order
-    /// at the end of the pass. (True parser-blocking timing for
-    /// classic scripts is an architecture limit, unchanged.) A
+    /// at the end of the pass, behind the deferred queue. (True
+    /// parser-blocking timing for classic scripts is an
+    /// architecture limit, unchanged.) A
     /// failing script is diagnosed and the rest still run. The run
     /// belongs to the context that was current when it started:
     /// if a newer navigation publishes meanwhile, the run's remaining work
@@ -3568,35 +3576,47 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return true;
         }
 
-        async Task<bool> ExecuteModuleElementAsync(BrowserDocument.Node script, int idx)
+        // A module element's preparation, computed when the walk
+        // reaches the element: its registry key, its base and its
+        // inline source or fetch target. Null when the element
+        // cannot be prepared -- the diagnostic is recorded here,
+        // exactly where the fused path recorded it, and the
+        // element never joins the deferred queue.
+        (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri)? PrepareModuleElement(BrowserDocument.Node script, int idx)
         {
-            string key;
-            Uri baseUri;
-            string? inlineSource = null;
-            Uri? fetchUri = null;
             if (script.GetAttribute("src") is { Length: > 0 } src)
             {
-                if (context.Uri is null) { diagnostics.Add($"script {idx}: module src not fetched (no base URI): {src}"); return true; }
-                fetchUri = new Uri(context.Uri, src);
-                key = fetchUri.AbsoluteUri;
-                baseUri = fetchUri;
+                if (context.Uri is null) { diagnostics.Add($"script {idx}: module src not fetched (no base URI): {src}"); return null; }
+                var fetchUri = new Uri(context.Uri, src);
+                return (fetchUri.AbsoluteUri, fetchUri, null, fetchUri);
             }
-            else
-            {
-                if (context.Uri is null) { diagnostics.Add($"script {idx}: inline module has no base URI"); return true; }
-                key = context.Uri.AbsoluteUri + "#module-" + idx;
-                baseUri = context.Uri;
-                inlineSource = TextOf(script);
-            }
-            if (!await DiscoverModuleAsync(key, baseUri, inlineSource, fetchUri)) return false;
+            if (context.Uri is null) { diagnostics.Add($"script {idx}: inline module has no base URI"); return null; }
+            return (context.Uri.AbsoluteUri + "#module-" + idx, context.Uri, TextOf(script), null);
+        }
+
+        // A queued module's evaluation, in the deferred phase:
+        // await the element's chained discovery (false only when
+        // the page was replaced mid-discovery -- the pass stops,
+        // as the fused path stopped), then the fused path's own
+        // remainder, unchanged.
+        async Task<bool> EvaluateModuleElementAsync(BrowserDocument.Node script, int idx, (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri) prep, Task<bool> discovery, TaskCompletionSource<bool> registered)
+        {
+            var key = prep.Key;
+            if (!await discovery) return false;
             if (!ReferenceEquals(current, context)) return false;
             if (moduleFailures.TryGetValue(key, out var failure))
             {
                 diagnostics.Add($"module {key}: {failure}");
+                registered.TrySetResult(true);
                 return true;
             }
             engine.SetModuleSources(moduleSources);
             engine.SetModuleAliases(moduleAliases);
+            // The shared dictionaries are with the engine; the
+            // next module's discovery may start now (it can still
+            // overlap this evaluation's settle loop, which touches
+            // only engine state and locals).
+            registered.TrySetResult(true);
             var moduleTrace = context.Trace.Start($"Module {key}", context.TraceRoot);
             string? error;
             using var moduleTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -3719,6 +3739,41 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return ExecuteSource(script, idx, source, script.GetAttribute("src") ?? "inline", sourceUrl);
         }
 
+        // The deferred queue (Checks section 250): module scripts
+        // and classic defer scripts, in document order, evaluated
+        // after the in-order walk -- HTML's list of scripts that
+        // execute when the document has finished parsing. Each
+        // entry is a closure over its element and its document
+        // index (and, for a module, its preparation and its
+        // discovery task).
+        var deferred = new List<Func<Task<bool>>>();
+        // Module discoveries chain in document order: a module's
+        // graph fetch begins when its element is reached, but
+        // behind the previous module's discovery, so the shared
+        // registry dictionaries are written by one discovery at a
+        // time and first-registration order stays document order.
+        var discoveryChain = Task.FromResult(true);
+        // The registration barrier: the next discovery waits not
+        // only for the previous discovery but for the previous
+        // module's evaluation to hand the shared dictionaries to
+        // the engine (the two Set calls in
+        // EvaluateModuleElementAsync). A discovery's completion
+        // releases its evaluation and the next discovery together,
+        // so without the barrier the next discovery could add to
+        // moduleSources while the engine enumerates it for the
+        // previous module's registration -- the fused path could
+        // not race, being sequential; the deferred path must
+        // re-impose the order. (Checks section 194A caught exactly
+        // this: an enumeration-modified exception at the first
+        // discovery boundary.)
+        var registrationBarrier = Task.FromResult(true);
+        async Task<bool> DiscoverAfter(Task<bool> previous, Task registration, (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri) prep)
+        {
+            if (!await previous) return false;
+            await registration;
+            return await DiscoverModuleAsync(prep.Key, prep.BaseUri, prep.InlineSource, prep.FetchUri);
+        }
+
         int index = 0;
         foreach (var script in scripts)
         {
@@ -3728,13 +3783,41 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 if (isModule)
                 {
-                    // Modules are deferred in HTML; in this
-                    // architecture everything runs post-parse in
-                    // document order, so the module's graph executes
-                    // when its element is reached, after any async
-                    // scripts that have already arrived.
+                    // Modules are deferred in HTML (Checks section
+                    // 250): the element joins the deferred queue
+                    // and is evaluated in the deferred phase, in
+                    // document order among the queue's entries.
+                    // Its graph discovery starts now -- the fetch
+                    // is not deferred, only the evaluation is --
+                    // chained behind the previous module's.
                     if (!await DrainAsync(waitForAll: false)) return diagnostics;
-                    if (!await ExecuteModuleElementAsync(script, index)) return diagnostics;
+                    if (PrepareModuleElement(script, index) is { } modulePrep)
+                    {
+                        var moduleRegistered = new TaskCompletionSource<bool>();
+                        var moduleDiscovery = DiscoverAfter(discoveryChain, registrationBarrier, modulePrep);
+                        discoveryChain = moduleDiscovery;
+                        registrationBarrier = moduleRegistered.Task;
+                        var moduleIndex = index;
+                        deferred.Add(async () =>
+                        {
+                            ReportProgress(context, "Running scripts", $"script {moduleIndex} of {scripts.Length}");
+                            try
+                            {
+                                return await EvaluateModuleElementAsync(script, moduleIndex, modulePrep, moduleDiscovery, moduleRegistered);
+                            }
+                            finally
+                            {
+                                // The abort exits (a failed
+                                // discovery, a replaced page, an
+                                // evaluation that never settled)
+                                // release the next discovery too:
+                                // the pass is ending anyway, and a
+                                // barrier left unreleased would
+                                // strand it.
+                                moduleRegistered.TrySetResult(true);
+                            }
+                        });
+                    }
                     continue;
                 }
                 // Non-JavaScript script elements (templates, JSON,
@@ -3752,8 +3835,47 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 pendingAsync.Add(FetchAsyncScript(script, index, asyncSrc));
                 continue;
             }
+            if (script.GetAttribute("src") is { Length: > 0 } && script.GetAttribute("defer") is not null)
+            {
+                // A classic defer script joins the deferred queue
+                // with the modules (Checks section 250): HTML's
+                // list of scripts that execute when the document
+                // has finished parsing is one list, ordered by
+                // document position across both kinds. (Defer is
+                // defined for external scripts only -- an inline
+                // defer script has no defer effect and falls
+                // through to the in-order path.)
+                if (!await DrainAsync(waitForAll: false)) return diagnostics;
+                var deferIndex = index;
+                deferred.Add(async () =>
+                {
+                    ReportProgress(context, "Running scripts", $"script {deferIndex} of {scripts.Length}");
+                    return await FetchAndExecuteInOrder(script, deferIndex);
+                });
+                continue;
+            }
             if (!await DrainAsync(waitForAll: false)) return diagnostics;
             if (!await FetchAndExecuteInOrder(script, index)) return diagnostics;
+        }
+        if (!ReferenceEquals(current, context))
+        {
+            diagnostics.Add("page was replaced while scripts ran; results discarded");
+            return diagnostics;
+        }
+        // The deferred phase (Checks section 250): the in-order
+        // walk is complete, so the document's readiness moves to
+        // interactive -- the state Chrome's deferred scripts
+        // observe -- and the queue evaluates in document order,
+        // ahead of the DOMContentLoaded firing below. An entry
+        // that returns false stops the pass, as an in-order
+        // failure stopped it in the walk. The async drain moves
+        // behind the queue: an async script still outstanding at
+        // the walk's end executes after the deferred entries
+        // (section 54's pin), in completion order as before.
+        engine.SetDocumentReadyState("interactive");
+        foreach (var deferredEntry in deferred)
+        {
+            if (!await deferredEntry()) return diagnostics;
         }
         if (!await DrainAsync(waitForAll: true)) return diagnostics;
         if (!ReferenceEquals(current, context))
@@ -3780,7 +3902,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // version moves and the next paint relayouts as usual.
         try
         {
-            engine.SetDocumentReadyState("interactive");
             engine.DispatchEvent(document.DocumentNode, "DOMContentLoaded");
             engine.DispatchWindowEvent("DOMContentLoaded");
             // DS4: the load-delay consultation, at this single
