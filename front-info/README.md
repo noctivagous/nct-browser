@@ -1,11 +1,11 @@
 # front-info
 
-Headless captures of the top 27 websites, for the info page. Served statically (e.g. Cloudflare Pages from this
+Headless captures of the top 28 websites, for the info page. Served statically (e.g. Cloudflare Pages from this
 directory); nothing here runs server-side.
 
 ## Files
 
-- `sites.json` -- the 27 sites (`name` + `url` + `group`, one of
+- `sites.json` -- the 28 sites (`name` + `url` + `group`, one of
   `document` / `rich` / `application`). The array order is the page
   order, and it is also group order: every `document` entry precedes
   every `rich` entry, which precedes every `application` entry. Edit
@@ -54,7 +54,7 @@ of the attempts; `null` when fewer than two attempts succeeded).
 ## Capture a fresh round
 
 ```powershell
-python capture.py                  # all 27 (skips ones already done)
+python capture.py                  # all 28 (skips ones already done)
 python capture.py --redo           # refresh everything
 python capture.py --limit 3        # smoke-test the first 3
 ```
@@ -74,7 +74,7 @@ them; a page with any `{{...}}` left in it must not be published.
 | `{{NCT_REVISION}}` | `<browser short sha> / <engine short sha>`, e.g. `bfd8e84 / c5d8f62` |
 | `{{CHROME_VERSION}}` | `Chrome for Testing <version>`, e.g. `Chrome for Testing 158.0.8127.88` |
 | `{{VIEWPORT}}` | `1280 × 800` |
-| `{{SITE_ROWS}}` | The 27 entry articles in `sites.json` order, with a group heading before the first article of each group (contract below) |
+| `{{SITE_ROWS}}` | The 28 entry articles in `sites.json` order, with a group heading before the first article of each group (contract below) |
 | `{{LAYOUT_COMPARISON}}` | The Layout comparison block, built from `measurements.json` (contract below) |
 
 The published directory is: the assembled `index.html` at its root,
@@ -146,7 +146,7 @@ each immediately before its group's first article. The template
 carries the `.group-heading` CSS; the heading elements themselves
 exist only in the assembled page.
 
-One `<article class="entry">` per site, numbered `01`-`27` in
+One `<article class="entry">` per site, numbered `01`-`28` in
 `sites.json` order (`id="site-NN"`, NN zero-padded). Display names are
 the ones in the template's index list; the domain text is the site
 URL's host; both links point at the site URL.

@@ -13,6 +13,9 @@
                 "apple-com": {
                     "status": "not-measured"
                 },
+                "archive-org": {
+                    "status": "not-measured"
+                },
                 "archives-gov": {
                     "status": "not-measured"
                 },
@@ -128,6 +131,9 @@
             "id": "group-a-acceptance-2026-12-07",
             "sites": {
                 "apple-com": {
+                    "status": "not-measured"
+                },
+                "archive-org": {
                     "status": "not-measured"
                 },
                 "archives-gov": {
@@ -255,6 +261,9 @@
                 "apple-com": {
                     "status": "not-measured"
                 },
+                "archive-org": {
+                    "status": "not-measured"
+                },
                 "archives-gov": {
                     "medianEdgePx": 0.4,
                     "paired": 247,
@@ -380,6 +389,9 @@
                 "apple-com": {
                     "status": "not-measured"
                 },
+                "archive-org": {
+                    "status": "not-measured"
+                },
                 "archives-gov": {
                     "status": "not-measured"
                 },
@@ -492,6 +504,9 @@
                     "status": "measured",
                     "withinBand": 43,
                     "withinBandShare": 3.4
+                },
+                "archive-org": {
+                    "status": "not-measured"
                 },
                 "archives-gov": {
                     "status": "not-measured"
