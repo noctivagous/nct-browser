@@ -2951,3 +2951,73 @@ Per-lead dispositions:
   painted as scroll, border-radius on per-side borders, and image
   masks in hit testing -- the ledger's block A entry carries the
   precise list.
+
+### Block B addendum: UA sheet, value layer, and the cascade gap (sections 240-245, 2026-12-07)
+
+The block A addendum left four leads standing with block B, plus item
+(c) itself. All five were worked fixture-first; the full record is the
+ledger's block B entry. Per-lead dispositions:
+
+- Lead 2b (arXiv bare links black, no underline): CLOSED, section 240.
+  Two defects: the UA sheet had no anchor rule, and :-webkit-any-link
+  could never match (the parser bucketed the '-'-prefixed name as a
+  pseudo-element). The UA sheet now carries Chrome's link rules
+  (rgb(0,0,238) + underline; :active rgb(255,0,0)) and the u/ins and
+  s/strike/del decoration rules; the text-decoration shorthand expands
+  and the painter draws decorations resolved through the fragment's
+  ancestry. :visited stays never-match by design: NCT keeps no
+  history, so Chrome-with-empty-history is the matched behaviour.
+  Remainder: non-solid decoration styles paint as solid.
+- Lead 1 (HN/Wikipedia/Slashdot lists without markers): CLOSED,
+  section 241 -- the block's one new capability. UA defaults (li
+  display:list-item; ul disc, nested circle then square; ol decimal;
+  menu/dir disc), the list-style shorthand, the ol/ul type attribute
+  as a presentational hint, ordered counters with start/reversed/
+  value (value reseeds the run), alpha/roman/leading-zero formats,
+  and marker layout + paint with geometry measured from Chrome for
+  Testing (disc ink ~0.3em, left edge at the item's border-box left
+  minus 0.6em minus 6.5px; outside counter box = text advance + one
+  space, right edge at the border edge; inside markers shift the
+  first line). The fixture also caught list-style-position and
+  list-style-image missing from the inherited set; both inherit now.
+  Remainders: list-style-image url() unpainted (type marker stands
+  in); counters scoped to DOM-parent sibling groups.
+- Lead 2a (MDN fold; range-syntax media queries): CLOSED, section
+  243. A range term has no colon, so the whole condition parsed to
+  null and the @media block dropped at every width; matchMedia
+  shared the path. The condition record gains range terms (feature,
+  operator, value); feature-first, value-first and chained forms
+  parse; width/height evaluate; both consumers ride the one path.
+  The fixture pins the fold shape at 1280 and 800 with matchMedia
+  agreeing.
+- Apple flyouts / hero (logical properties): CLOSED, section 244.
+  The logical shorthands expand, and a translation pass in
+  ResolveStyle maps the logical longhands onto physical properties
+  under horizontal-tb (direction from the element's own or inherited
+  value), competing with physical winners by cascade position --
+  shorthand products carry their shorthand's key. The Apple shape
+  (inset-inline-start:50%) and its rtl variant are fixture-exact.
+  Out of scope, recorded: vertical writing modes.
+- Item (c) (Commons Codex menu): RE-DIAGNOSED, section 245. The
+  supposed stylesheet-application gap is not in the stylesheet path
+  at all. The Codex rules live in the codex-styles loader module;
+  MediaWiki's loader flushes buffered module CSS on
+  requestAnimationFrame as a plain <style> element, and a fixture
+  reproducing that shape exactly -- including the real
+  .cdx-radio__input rule -- applies correctly through NCT's
+  mutation collection, reconcile and cascade. On the live page,
+  driven with frames and tasks pumped, the flush occurs (a style
+  element carrying cdx-radio rules is present) and
+  skins.vector.clientPreferences reaches "ready", but the menu is
+  never built: skins.vector.js sits in the loader's "error" state
+  with all five dependencies "ready" and no tracked
+  resourceloader.exception -- its script body fails under NCT's
+  JavaScript host, recorded by the loader only as the bare state,
+  and @wikimedia/codex / codex-styles never advance past
+  "registered". The failing step is a script execution, upstream of
+  menu construction and of style delivery both; it is not a cascade
+  defect and not adoptedStyleSheets (no evidence points there).
+  Precise remainder: identify the throwing statement inside
+  skins.vector.js by instrumenting its execution (the loader does
+  not expose the exception through its public state) -- owned by
+  the JavaScript-host programme, not by a stylesheet block.
