@@ -22,6 +22,22 @@ forms. No original task-list text was rewritten in this pass
 either; the per-file reconciliation headers were updated only
 where the register's counts changed.
 
+## Adoption (2026-12-08)
+
+The user ruled on 2026-12-08 that the corrected reconciliation
+package at commit f5c7381 -- this record plus the 541-row item
+register in tasks-lists/reconciliation-2026-12-08-register.md --
+is ADOPTED as the AUTHORITATIVE WORK QUEUE for NCT Browser. The
+queue's corrected ordering governs dispatch from here: Group 1
+under its stated exit contract; WHATWG (Group 6) as a decision
+checkpoint, not a queue position; Group 2's proven multicolumn
+dependents only; structured clone as Group 12's shared
+prerequisite; the Stage 3 CSSOM lane in its ladder position.
+The seven DECISION OWED items (the six tasks-12-4 questions and
+the product UA policy question) remain the user's, undecided:
+they are not adopted as work and not dropped, and stay carried
+as decisions owed until the user takes them up.
+
 ## Basis
 
 - tasks-lists/youtube-capability-programme.md (the capability
