@@ -167,6 +167,119 @@
       }
       .last-updated p { margin: 0; }
 
+      /* ---------- Tagline ----------
+         The masthead's plain statement of what this page is:
+         a progress tracker, not a product page. */
+      .tagline {
+        grid-column: 1 / 10;
+        font-size: clamp(20px, 2.2vw, 27px);
+        line-height: 1.35;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        margin: 28px 0 0;
+      }
+
+      /* ---------- Features, by state ----------
+         Static template content: the status account's feature
+         matrix. Rows are feature areas; the three state columns
+         carry the area's detail text in the cell of its state
+         and an em dash in the other two. */
+      .features { margin-top: 88px; }
+      .features-head {
+        grid-column: 1 / -1;
+        border-top: 4px solid var(--ink);
+        padding-top: 14px;
+      }
+      .features-head h2 {
+        font-size: clamp(24px, 2.6vw, 34px);
+        line-height: 1.1;
+        font-weight: 700;
+        letter-spacing: -0.015em;
+        margin: 0;
+      }
+      .fm-headrow, .fm-row {
+        grid-column: 1 / -1;
+        display: grid;
+        grid-template-columns: repeat(12, 1fr);
+        column-gap: var(--gutter);
+        align-items: start;
+      }
+      .fm-headrow {
+        margin-top: 40px;
+        border-top: 2px solid var(--ink);
+        padding-top: 8px;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+      }
+      .fm-row {
+        border-top: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
+        padding: 12px 0 14px;
+      }
+      .fm-hname, .fm-name { grid-column: 1 / 4; }
+      .fm-name { font-size: 15px; font-weight: 700; line-height: 1.4; }
+      .fm-cell { font-size: 15px; line-height: 1.55; color: var(--ink-soft); }
+      .fm-built { grid-column: 4 / 7; }
+      .fm-partial { grid-column: 7 / 10; }
+      .fm-notbuilt { grid-column: 10 / 13; }
+      .fm-none { color: var(--ink-soft); }
+
+      /* ---------- How far from usable ----------
+         Static template content: the status account's four
+         use cases, lead-in plus account, on the entry measure. */
+      .usable { margin-top: 88px; }
+      .usable-head {
+        grid-column: 1 / -1;
+        border-top: 4px solid var(--ink);
+        padding-top: 14px;
+      }
+      .usable-head h2 {
+        font-size: clamp(24px, 2.6vw, 34px);
+        line-height: 1.1;
+        font-weight: 700;
+        letter-spacing: -0.015em;
+        margin: 0;
+      }
+      .usable-head + .use-row { margin-top: 40px; }
+      .use-row {
+        grid-column: 1 / -1;
+        display: grid;
+        grid-template-columns: repeat(12, 1fr);
+        column-gap: var(--gutter);
+        align-items: start;
+        border-top: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
+        padding: 12px 0 14px;
+      }
+      .use-lead {
+        grid-column: 1 / 5;
+        font-size: 15px;
+        font-weight: 600;
+        line-height: 1.45;
+        margin: 0;
+      }
+      .use-text {
+        grid-column: 5 / 13;
+        font-size: 15px;
+        line-height: 1.55;
+        color: var(--ink-soft);
+        margin: 0;
+      }
+
+      /* ---------- Closing ----------
+         Static template content: the status account's closing
+         paragraph, red-ruled like the framing block. */
+      .closing-block { margin-top: 56px; }
+      .closing {
+        grid-column: 4 / 13;
+        border-top: 3px solid var(--red);
+        padding-top: 16px;
+        font-size: 17px;
+        font-weight: 600;
+        line-height: 1.5;
+        margin: 0;
+      }
+
       /* ---------- Index ---------- */
       .index-block { margin-top: 56px; }
       .index-head {
@@ -477,6 +590,8 @@
         .intro-state { grid-column: 9 / 13; }
         .framing { grid-column: 1 / -1; }
         .last-updated { grid-column: 1 / -1; }
+        .tagline { grid-column: 1 / -1; }
+        .closing { grid-column: 1 / -1; }
         .lc-conditions { grid-column: 1 / -1; }
         .index-list { grid-template-columns: repeat(3, 1fr); }
         .entry-num { grid-column: 1 / 3; }
@@ -499,6 +614,27 @@
         .intro-state { grid-column: 1 / -1; margin-top: 20px; }
         .framing { grid-column: 1 / -1; margin-top: 36px; }
         .last-updated { grid-column: 1 / -1; margin-top: 36px; }
+        .tagline { grid-column: 1 / -1; margin-top: 20px; }
+        .features, .usable { margin-top: 64px; }
+        .fm-headrow { display: none; }
+        .fm-row { display: block; padding: 14px 0 16px; }
+        .fm-name { margin-bottom: 6px; }
+        .fm-cell { display: none; }
+        .fm-cell.fm-filled { display: block; }
+        .fm-cell.fm-filled::before {
+          content: attr(data-state);
+          display: block;
+          font-size: 11px;
+          font-weight: 700;
+          letter-spacing: 0.16em;
+          text-transform: uppercase;
+          color: var(--ink);
+          margin-bottom: 4px;
+        }
+        .use-row { display: block; padding: 14px 0 16px; }
+        .use-lead { margin-bottom: 4px; }
+        .closing { grid-column: 1 / -1; }
+        .closing-block { margin-top: 40px; }
         .index-list { grid-template-columns: repeat(2, 1fr); }
         .group-heading { padding: 0 16px; margin-top: 64px; }
         .group-heading:first-child { margin-top: 40px; }
@@ -533,12 +669,179 @@
       </div>
       <h1 class="title">NCT<br />Browser</h1>
       <p class="title-sub">A web browser in development. This page shows how it currently renders a selection of public websites, set beside the same pages in Google Chrome.</p>
+      <p class="tagline">This page tracks NCT Browser's progress.</p>
     </header>
 
     <section class="grid intro-block" aria-label="Introduction">
-      <p class="intro-lead">NCT Browser is a web browser in development, built around its own layout engine and using JavaScriptCore to run JavaScript.</p>
-      <p class="intro-state"><strong>Current state.</strong> The browser can now display many public websites. Some pages render differently from established browsers, while others remain incomplete or fail to load. Work continues on rendering accuracy, stability and web compatibility.</p>
+      <p class="intro-lead">NCT Browser is a real browser now &mdash; its own layout engine, its own JavaScriptCore build, a working fetch &rarr; parse &rarr; style &rarr; layout &rarr; paint pipeline &mdash; and it can load and display many public websites.</p>
+      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (3,342 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
     </section>
+
+    <section class="grid features" aria-label="Features, by state">
+      <div class="features-head"><h2>Features, by state</h2></div>
+      <div class="fm-headrow" aria-hidden="true">
+        <div class="fm-hname">Feature</div>
+        <div class="fm-built">Built and working</div>
+        <div class="fm-partial">Partial or pilot only</div>
+        <div class="fm-notbuilt">Not built</div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Core pipeline</div>
+        <div class="fm-cell fm-built fm-filled" data-state="Built and working">Lexbor HTML/CSS parsing, cascade, block/inline/flex/grid/table layout, floats, positioning, text shaping with script-aware fallback, bidi, SVG, images, progressive presentation (first paint before images finish); quirks mode is represented end to end (document.compatMode), and stylesheet @import loads in order through the checked transport</div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">CSS</div>
+        <div class="fm-cell fm-built fm-filled" data-state="Built and working">colour (incl. Color 4/5), var(), calc() including min()/max()/clamp(), modern selectors (top-level selector lists included), @media (range-syntax queries included), @supports, transforms, fonts + Font Loading API, visual effects &mdash; filters/clips/masks reach the painter; line-clamp, text-indent, and the pre/pre-line/nowrap white-space values are honoured in line construction</div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Painting</div>
+        <div class="fm-cell fm-built fm-filled" data-state="Built and working">background images are fetched and painted (full shorthand, tiling, cover/contain), SVG gradients (linear and radial) paint, per-side borders and outlines paint, visibility/opacity are honoured, image masks apply, list markers render (counters, alphabetic and roman formats), and links take their standard blue/underline defaults</div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">JavaScript</div>
+        <div class="fm-cell fm-built fm-filled" data-state="Built and working">custom JavaScriptCore with real ES modules, dynamic scripts (the module registry is now additive &mdash; a failed refetch can no longer destroy an evaluated module), custom elements, events incl. UI event constructors, requestAnimationFrame, matchMedia, MessageChannel, TreeWalker, performance; the DOM's interface form now matches Chrome's (35 of 35 measured expectations &mdash; prototypes, brands and ancestry in the right places)</div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Form controls</div>
+        <div class="fm-cell fm-built fm-filled" data-state="Built and working">the whole programme is closed &mdash; every input type, textarea, select with real popups, date/time/week pickers, submission, validation, selection, IME host; progress and meter are real elements, details/summary works, datalist offers suggestions, and page-level text selection is implemented</div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Networking/policy</div>
+        <div class="fm-cell fm-built fm-filled" data-state="Built and working">page network on by default, checked transport, same-origin fetch subset + a CORS slice, private-network gate, session cookies, debug server opt-in with per-launch token</div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Layout accuracy</div>
+        <div class="fm-cell fm-built fm-filled" data-state="Built and working">Measured on document-centred sites: after the simple-first correction sequence, the document group sits at 73% of boxes within the 8px foundation band against Chrome (five of eight sites at or near the band; an unadapted government site reached 99% after general fixes, which is the generalisation evidence)</div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Shadow DOM</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">roots and scoped cascade built; slot distribution was still a design-consultation item, not a landed feature</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">CSS animations</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">the animations slice is in, but Element.animate / WAAPI is absent</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Canvas 2D</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: basic rects, paths and styles behind getContext('2d'); not the full API breadth</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Iframes</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: same-origin only, child scripts don't run, contentDocument/contentWindow read as null</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Fetch/CORS</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">cross-origin fetch() redirects are not implemented; per-hop preflights unbuilt</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Dialog</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">renders when open, with show()/showModal()/close(); modality is not implemented (no top layer, inert background, backdrop, or Esc-to-cancel)</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Module evaluation timing</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">modules currently evaluate when their element is reached instead of being deferred until after parsing, as HTML requires; proven live on a major publication site, and the re-scheduling tranche is running</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Form-control metrics</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">controls work, but their sizes are not yet calibrated to Chrome's (a standing item; a search input's height is the known example)</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">SVG paint boundary</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">gradients paint, but patterns, markers, filters, masks and clip paths inside SVG do not yet; CSS radial-gradient backgrounds and general overflow clipping are likewise unbuilt</div>
+        <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Media</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">no codec pipeline at all; video/audio were audited only. GStreamer/MSE is the preferred candidate on paper in the component-sourcing records. So YouTube renders with parity &mdash; nothing plays</div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Workers</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">dedicated workers are designed, pilot not built; service workers, no record of implementation</div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">IndexedDB</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">not built; SQLite was chosen as its foundation, again as a record, not code</div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Process isolation</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">page scripts and native parsing still run in the trusted shell process</div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Smaller standing items</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">backdrop-filter, shadow-DOM slots / :host / adoptedStyleSheets, cookie persistence, CSP/HSTS</div>
+      </div>
+      <div class="fm-row">
+        <div class="fm-name">Very long documents</div>
+        <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+        <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">a specification-scale page (tens of thousands of elements, ~1M fragments) still does not complete: the cost is characterised (roughly 130 seconds per full pass, several passes per load, memory climbing past 8 GB), options are recorded, and the fix is a programme-level choice, not a patch</div>
+      </div>
+    </section>
+
+    <section class="grid usable" aria-label="How far from usable">
+      <div class="usable-head"><h2>How far from usable &mdash; by what you'd use it for</h2></div>
+      <div class="use-row">
+        <p class="use-lead">Reading ordinary public sites (documentation, reference, news, blogs)</p>
+        <p class="use-text">the closest, and measurably closer than a week ago &mdash; document-centred sites mostly sit near Chrome's layout now. Rich, magazine-style sites are the weak population (12% of boxes within the same band on first census); the two biggest mechanisms (multi-column rows collapsing, hidden content taking real height) are named and backlogged</p>
+      </div>
+      <div class="use-row">
+        <p class="use-lead">Forms and simple interactive sites</p>
+        <p class="use-text">surprisingly far along &mdash; the controls programme plus submission/validation means the Google-style search staircase works end to end in testing; control sizes still differ from Chrome's</p>
+      </div>
+      <div class="use-row">
+        <p class="use-lead">App-class sites (anything needing workers, IndexedDB, cross-origin embedded frames, or media)</p>
+        <p class="use-text">mostly not usable, and each of those is a subsystem, not a fix</p>
+      </div>
+      <div class="use-row">
+        <p class="use-lead">Anything with an account that matters</p>
+        <p class="use-text">no. Cookies don't persist, there's no process isolation or CSP &mdash; it shouldn't hold sensitive logins even where a login page happens to work</p>
+      </div>
+    </section>
+
+    <div class="grid closing-block">
+      <p class="closing">So the honest distance: the architecture and the hard foundations are done and gated; what remains is stability and throughput on very large pages, layout accuracy on the rich half of the web, and then media, workers/IndexedDB, and isolation &mdash; each a programme of its own. That's a months-scale body of tranches at the current pace, not weeks of cleanup.</p>
+    </div>
 
     <div class="grid">
       <div class="last-updated">

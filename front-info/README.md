@@ -105,6 +105,23 @@ entries beyond the capture provenance:
   With JavaScript disabled, a `<noscript>` fallback prints the
   address in spaced, at-substituted form for a human to transcribe.
 
+### Status sections (static template content)
+
+The masthead tagline and the three status sections between the
+introduction and the capture provenance line -- the "Features, by
+state" matrix, "How far from usable" and the closing paragraph --
+are static template content: the user's status account, carried
+verbatim. In the template source the account's em dashes and its
+pipeline arrow are written as the `&mdash;` / `&rarr;` entities,
+so the template's lines stay plain ASCII; they render as the
+characters themselves. The matrix's rows are feature areas and
+its columns the three states (Built and working / Partial or
+pilot only / Not built); an area's detail text sits in the cell
+of its state, an em dash in the other two (on narrow screens the
+empty cells are hidden and the filled cell is labelled with its
+state). Update this text only from a superseding status account,
+never by editing the claims piecemeal.
+
 ### Row contract for `{{SITE_ROWS}}`
 
 Before the first article of each group, the assembler emits one
