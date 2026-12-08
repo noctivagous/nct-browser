@@ -1195,6 +1195,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// context of the content box (a frame's viewport is its own
     /// box), then its layout is computed at that size. Called from
     /// Relayout with the parent's fresh layout in place.</summary>
+    /// <summary>The source node id of a document's body element,
+    /// for layout's quirks-mode root-chain margin rule (section
+    /// 258): the first body element in document order, or null
+    /// when the document has none (the rule then stays inert).</summary>
+    private static string? BodySourceNodeId(BrowserDocument document) =>
+        document.Descendants(document.DocumentNode).FirstOrDefault(n =>
+            n.Kind == BrowserNodeKind.Element
+            && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase))?.Id;
+
     private void LayoutChildFrames(PageContext context, LayoutResult parentLayout)
     {
         List<KeyValuePair<string, ChildFrame>> frames;
@@ -1213,7 +1222,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var styles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
                 foreach (var (key, value) in pseudoStyles) styles[key] = value;
                 var boxes = BoxGeneration.Generate(frame.Document, elementStyles, null, null, pseudoStyles);
-                var childLayout = DocumentLayout.Layout(boxes, styles, rect.Width, rect.Height, measurer, bidiResolver);
+                var childLayout = DocumentLayout.Layout(boxes, styles, rect.Width, rect.Height, measurer, bidiResolver,
+                    frame.Document.CompatMode == HtmlCompatMode.Quirks, BodySourceNodeId(frame.Document));
                 // The child's state publishes as a pair (Report 7,
                 // WS1): styles and layout swap together, only once
                 // both have computed.
@@ -5307,7 +5317,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (!styles.TryGetValue(nodeId, out var baseStyle)) continue;
             var merged = new Dictionary<string, string>(baseStyle.Values, StringComparer.Ordinal);
             foreach (var (property, value) in animated) merged[property] = value;
-            styles[nodeId] = new ComputedStyle(merged);
+            styles[nodeId] = new ComputedStyle(merged, baseStyle.MarginTopFromUserAgent, baseStyle.MarginBottomFromUserAgent);
         }
         if (context.Animations.HasRunning) context.AnimationRevision++;
         // Shadow DOM (slice 109): each shadow root cascades its own
@@ -5337,7 +5347,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
         var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
-        var layout = DocumentLayout.Layout(boxes, styles, viewportWidth, viewportHeight, measurer, bidiResolver);
+        var layout = DocumentLayout.Layout(boxes, styles, viewportWidth, viewportHeight, measurer, bidiResolver,
+            document.CompatMode == HtmlCompatMode.Quirks, BodySourceNodeId(document));
         context.Trace.End(geometryTrace, detail: $"{layout.Fragments.Count} fragments; {layout.Diagnostics.Count} diagnostics");
         var geometryMs = layoutWatch.ElapsedMilliseconds - cascadeMs - boxesMs;
         if (layoutWatch.ElapsedMilliseconds >= 100)

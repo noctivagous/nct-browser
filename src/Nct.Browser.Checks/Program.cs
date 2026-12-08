@@ -18347,6 +18347,112 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("257: skipped (no Lexbor/JSC)");
 
+// 258: the quirks-mode UA-margin root chain (Group A closure
+// item 1.4). Chrome 158's measured rule (a 38-case CDP matrix):
+// in a quirks document, a user-agent-origin margin in the body
+// element's first-child top collapse chain contributes ZERO --
+// the chain is discarded, the body sits at the collapsed
+// author part of the chain alone, and the UA margins do not
+// reappear as inside gaps when the body's own border or
+// padding stops the collapse short of the body. Author-origin
+// chains (author sheet, inline style) position the body
+// normally -- the section 106a shape -- and UA margins
+// collapse normally everywhere else: mid-document chains,
+// sibling gaps, non-first children, and chains an intermediate
+// box's border or padding shields from the body. The bottom
+// chain is asymmetric (also measured): a UA margin there
+// counts when it collapses through the body, and is zeroed
+// only when the body's own bottom border or padding keeps it
+// inside. The cascade tracks each used margin's origin
+// (ComputedStyle MarginTop/BottomFromUserAgent, replayed from
+// the winning declarations) and the layout chain arithmetic
+// consumes it only along the body's chains. The root-keyed
+// absorption built in the step-9 residue work was withdrawn
+// because it could not tell the two origins apart and broke
+// the author chain pinned at section 106a.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var q258Fetcher = new Quirks258Fetcher();
+    async Task<Dictionary<string, double>> M258(string path)
+    {
+        using var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), q258Fetcher), q258Fetcher, networkGrant);
+        await view.NavigateAsync(new Uri("http://quirks258.test" + path));
+        view.Relayout(1280, 800);
+        var json = (string)view.Evaluate("(()=>{const R=s=>{const e=document.querySelector(s);if(!e)return [-1,-1];const r=e.getBoundingClientRect();return [+r.y.toFixed(2),+r.height.toFixed(2)]};const b=R('body'),t=R('#t'),w=R('#w');const he=document.documentElement.getBoundingClientRect();return JSON.stringify({bodyY:b[0],bodyH:b[1],tY:t[0],tH:t[1],wY:w[0],wH:w[1],htmlH:+he.height.toFixed(2)})})()");
+        var values = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var property in System.Text.Json.JsonDocument.Parse(json).RootElement.EnumerateObject())
+            values[property.Name] = property.Value.GetDouble();
+        return values;
+    }
+    var m258 = await M258("/ua-p");
+    Check(Math.Abs(m258["bodyY"] - 8) < 0.6 && Math.Abs(m258["tY"] - 8) < 0.6 && Math.Abs(m258["htmlH"] - 44) < 0.6,
+        $"258: a quirks body's first-child UA chain is discarded (body y {m258["bodyY"]}, p y {m258["tY"]}, html h {m258["htmlH"]}, want 8 / 8 / 44)");
+    m258 = await M258("/ua-h1");
+    Check(Math.Abs(m258["bodyY"] - 8) < 0.6 && Math.Abs(m258["tY"] - 8) < 0.6,
+        $"258: the h1 UA margin is discarded the same way (body y {m258["bodyY"]}, h1 y {m258["tY"]}, want 8 / 8)");
+    m258 = await M258("/ua-deep");
+    Check(Math.Abs(m258["bodyY"] - 8) < 0.6 && Math.Abs(m258["wY"] - 8) < 0.6 && Math.Abs(m258["tY"] - 8) < 0.6,
+        $"258: a deep UA chain through plain divs is discarded whole (body y {m258["bodyY"]}, div y {m258["wY"]}, p y {m258["tY"]}, want 8 / 8 / 8)");
+    m258 = await M258("/ua-body0");
+    Check(Math.Abs(m258["bodyY"]) < 0.6 && Math.Abs(m258["tY"]) < 0.6,
+        $"258: with the body's own margin zeroed the UA chain leaves no inside gap either (body y {m258["bodyY"]}, p y {m258["tY"]}, want 0 / 0)");
+    m258 = await M258("/ua-mixed");
+    Check(Math.Abs(m258["bodyY"] - 10) < 0.6 && Math.Abs(m258["wY"] - 10) < 0.6 && Math.Abs(m258["tY"] - 10) < 0.6,
+        $"258: a mixed chain collapses on its author part alone (body y {m258["bodyY"]}, div y {m258["wY"]}, p y {m258["tY"]}, want 10 / 10 / 10)");
+    m258 = await M258("/ua-html30");
+    Check(Math.Abs(m258["bodyY"] - 38) < 0.6 && Math.Abs(m258["tY"] - 38) < 0.6,
+        $"258: the discard holds under an author html margin (body y {m258["bodyY"]}, p y {m258["tY"]}, want 38 / 38)");
+    m258 = await M258("/ua-pad");
+    Check(Math.Abs(m258["bodyY"] - 8) < 0.6 && Math.Abs(m258["tY"] - 9) < 0.6,
+        $"258: body padding does not revive the UA margin as an inside gap (body y {m258["bodyY"]}, p y {m258["tY"]}, want 8 / 9)");
+    m258 = await M258("/ua-border");
+    Check(Math.Abs(m258["bodyY"] - 8) < 0.6 && Math.Abs(m258["tY"] - 9) < 0.6,
+        $"258: a body border does not revive it either (body y {m258["bodyY"]}, p y {m258["tY"]}, want 8 / 9)");
+    m258 = await M258("/ua-padchain");
+    Check(Math.Abs(m258["wY"] - 19) < 0.6 && Math.Abs(m258["tY"] - 19) < 0.6,
+        $"258: under body padding the first child's chain still loses its UA member (div y {m258["wY"]}, p y {m258["tY"]}, want 19 / 19)");
+    m258 = await M258("/auth-inline");
+    Check(Math.Abs(m258["bodyY"] - 50) < 0.6 && Math.Abs(m258["tY"] - 50) < 0.6,
+        $"258: an inline author chain positions the body normally (body y {m258["bodyY"]}, div y {m258["tY"]}, want 50 / 50)");
+    m258 = await M258("/auth-sheet");
+    Check(Math.Abs(m258["bodyY"] - 40) < 0.6 && Math.Abs(m258["tY"] - 40) < 0.6,
+        $"258: an author-sheet chain positions the body normally (body y {m258["bodyY"]}, p y {m258["tY"]}, want 40 / 40)");
+    m258 = await M258("/auth-link");
+    Check(Math.Abs(m258["bodyY"] - 300) < 0.6 && Math.Abs(m258["tY"] - 300) < 0.6,
+        $"258: the section 106a shape statically: a 300px inline margin on the first child moves the body (body y {m258["bodyY"]}, a y {m258["tY"]}, want 300 / 300)");
+    m258 = await M258("/auth-mixed");
+    Check(Math.Abs(m258["bodyY"] - 40) < 0.6 && Math.Abs(m258["wY"] - 40) < 0.6 && Math.Abs(m258["tY"] - 40) < 0.6,
+        $"258: an author winner over a UA member collapses at the author value (body y {m258["bodyY"]}, div y {m258["wY"]}, p y {m258["tY"]}, want 40 / 40 / 40)");
+    m258 = await M258("/std-p");
+    Check(Math.Abs(m258["bodyY"] - 16) < 0.6 && Math.Abs(m258["tY"] - 16) < 0.6,
+        $"258: standards mode keeps the ordinary chain (body y {m258["bodyY"]}, p y {m258["tY"]}, want 16 / 16)");
+    m258 = await M258("/mid-ua");
+    Check(Math.Abs(m258["wY"] - 34) < 0.6 && Math.Abs(m258["tY"] - 34) < 0.6,
+        $"258: a mid-document UA chain collapses normally (div y {m258["wY"]}, p y {m258["tY"]}, want 34 / 34)");
+    m258 = await M258("/mid-shield");
+    Check(Math.Abs(m258["tY"] - 25) < 0.6,
+        $"258: an intermediate box's padding shields the UA margin, which applies inside it (p y {m258["tY"]}, want 25)");
+    m258 = await M258("/second");
+    Check(Math.Abs(m258["tY"] - 34) < 0.6,
+        $"258: a UA margin on a non-first child applies normally (p y {m258["tY"]}, want 34)");
+    m258 = await M258("/siblings");
+    Check(Math.Abs(m258["bodyY"] - 8) < 0.6 && Math.Abs(m258["tY"] - 8) < 0.6 && Math.Abs(m258["wY"] - 44) < 0.6,
+        $"258: sibling UA margins still collapse between themselves (body y {m258["bodyY"]}, p1 y {m258["tY"]}, p2 y {m258["wY"]}, want 8 / 8 / 44)");
+    m258 = await M258("/bottom");
+    Check(Math.Abs(m258["htmlH"] - 44) < 0.6,
+        $"258: the bottom UA chain counts when it collapses through the body (html h {m258["htmlH"]}, want 44)");
+    m258 = await M258("/bottom-mb0");
+    Check(Math.Abs(m258["htmlH"] - 44) < 0.6,
+        $"258: it counts against a zeroed body bottom margin too (html h {m258["htmlH"]}, want 44)");
+    m258 = await M258("/bottom-blocked");
+    Check(Math.Abs(m258["bodyH"] - 21) < 0.6 && Math.Abs(m258["htmlH"] - 37) < 0.6,
+        $"258: a body bottom border keeps the UA margin out entirely (body h {m258["bodyH"]}, html h {m258["htmlH"]}, want 21 / 37)");
+    m258 = await M258("/bottom-shield");
+    Check(Math.Abs(m258["bodyH"] - 37) < 0.6,
+        $"258: an intermediate box's bottom border shields the UA margin, which applies inside it (body h {m258["bodyH"]}, want 37)");
+}
+else Console.WriteLine("258: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -25006,4 +25112,40 @@ sealed class Mod250Fetcher : PageFetcher
         check(uri);
         return await ServeScript(uri, cancellationToken);
     }
+}
+
+sealed class Quirks258Fetcher : PageFetcher
+{
+    private const string Base = "body{font-family:Arial;font-size:16px;line-height:20px}";
+    private static string Page(string style, string frag, bool doctype = false, string bodyAttr = "") =>
+        (doctype ? "<!DOCTYPE html>" : "")
+        + $"<html><head><style>{Base}{style}</style></head><body{bodyAttr}>{frag}</body></html>";
+    private static readonly Dictionary<string, string> Pages = new(StringComparer.Ordinal)
+    {
+        ["/ua-p"] = Page("", "<p id=\"t\">x</p>"),
+        ["/ua-h1"] = Page("h1{line-height:40px}", "<h1 id=\"t\">x</h1>"),
+        ["/ua-deep"] = Page("", "<div id=\"w\"><div><p id=\"t\">x</p></div></div>"),
+        ["/ua-body0"] = Page("body{margin:0}", "<p id=\"t\">x</p>"),
+        ["/ua-mixed"] = Page("", "<div id=\"w\" style=\"margin-top:10px\"><p id=\"t\">x</p></div>"),
+        ["/ua-html30"] = Page("html{margin-top:30px}", "<p id=\"t\">x</p>"),
+        ["/ua-pad"] = Page("body{padding-top:1px}", "<p id=\"t\">x</p>"),
+        ["/ua-border"] = Page("body{border-top:1px solid #000}", "<p id=\"t\">x</p>"),
+        ["/ua-padchain"] = Page("body{padding-top:1px}", "<div id=\"w\" style=\"margin-top:10px\"><p id=\"t\">x</p></div>"),
+        ["/auth-inline"] = Page("", "<div id=\"t\" style=\"margin-top:50px\">x</div>"),
+        ["/auth-sheet"] = Page("p{margin-top:40px}", "<p id=\"t\">x</p>"),
+        ["/auth-link"] = Page("", "<a id=\"t\" href=\"#\" style=\"display:block;margin-top:300px;height:120px\">go</a>"),
+        ["/auth-mixed"] = Page("", "<div id=\"w\" style=\"margin-top:40px\"><p id=\"t\">x</p></div>"),
+        ["/std-p"] = Page("", "<p id=\"t\">x</p>", doctype: true),
+        ["/mid-ua"] = Page("", "<div style=\"height:10px\"></div><div id=\"w\"><p id=\"t\">x</p></div>"),
+        ["/mid-shield"] = Page("", "<div id=\"w\" style=\"padding-top:1px\"><p id=\"t\">x</p></div>"),
+        ["/second"] = Page("", "<div style=\"height:10px\"></div><p id=\"t\">x</p>"),
+        ["/siblings"] = Page("", "<p id=\"t\">x</p><p id=\"w\">y</p>"),
+        ["/bottom"] = Page("", "<p id=\"t\">x</p>"),
+        ["/bottom-mb0"] = Page("body{margin-bottom:0}", "<p id=\"t\">x</p>"),
+        ["/bottom-blocked"] = Page("body{border-bottom:1px solid #000}", "<p id=\"t\">x</p>"),
+        ["/bottom-shield"] = Page("", "<div id=\"w\" style=\"border-bottom:1px solid #000\"><p id=\"t\">x</p></div>"),
+    };
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes(Pages.TryGetValue(uri.AbsolutePath, out var html) ? html : "<html><body></body></html>")));
 }
