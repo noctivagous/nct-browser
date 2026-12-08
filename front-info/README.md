@@ -69,12 +69,13 @@ fresh target and cleared cache. Per-site failures are recorded in
 
 ## Template + assembly contract
 
-`index.html` carries six placeholders. Assembly replaces every one of
+`index.html` carries seven placeholders. Assembly replaces every one of
 them; a page with any `{{...}}` left in it must not be published.
 
 | Placeholder | Filled with |
 | --- | --- |
-| `{{LAST_UPDATED}}` | Capture date in words, e.g. `6 December 2026` (the capture date, not the publish date) |
+| `{{LAST_UPDATED}}` | Capture date and time in words with the timezone, e.g. `8 December 2026, 09:45 CST` (the capture time, not the publish time) |
+| `{{PUBLISHED_AT}}` | Publish (assembly) date and time in words with the timezone, e.g. `8 December 2026, 10:42 CST` |
 | `{{NCT_REVISION}}` | `<browser short sha> / <engine short sha>`, e.g. `bfd8e84 / c5d8f62` |
 | `{{CHROME_VERSION}}` | `Chrome for Testing <version>`, e.g. `Chrome for Testing 158.0.8127.88` |
 | `{{VIEWPORT}}` | `1280 × 800` |
