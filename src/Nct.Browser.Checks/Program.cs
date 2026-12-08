@@ -17404,6 +17404,53 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("238: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 239: stylesheet-relative url() resolution (the completion of
+// section 235's live evidence: weather.gov's body strip --
+// url(images/bg.png) in /css/weatherstyle.css -- was fetched
+// against the document base, 404'd, and never painted, while the
+// fixture urls were all absolute or document-relative). url()
+// targets in a stylesheet now resolve against the stylesheet's
+// own base URI at parse time (an imported sheet's rules against
+// the imported sheet, a style element's against the document);
+// inline style attributes keep resolving against the document at
+// use. The page sits in /dir/, its linked sheet in /css/ with a
+// sheet-relative image, its style element with a
+// document-relative image, and an inline style with an absolute
+// path: the fetch log and the pixels pin all three bases.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var bg239Fetcher = new Bg239Fetcher();
+    using var bg239View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), bg239Fetcher), bg239Fetcher, networkGrant);
+    await bg239View.NavigateAsync(new Uri("http://bg239.test/dir/page.html"));
+    for (var i = 0; i < 300 && bg239View.ImageCount < 3; i++) { bg239View.PumpScriptTasks(); await Task.Delay(10); }
+    bg239View.Relayout(1280, 800);
+    var bg239Boxes = new Dictionary<string, Nct.Layout.Rect>();
+    foreach (var el in bg239View.Document!.Descendants(bg239View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") is not null))
+    {
+        var frag = bg239View.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == el.Id && f.Text is null);
+        if (frag is not null) bg239Boxes[el.GetAttribute("id")!] = frag.BorderBox;
+    }
+    using var bg239Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1280, 800));
+    bg239View.Paint(bg239Surface.Canvas, 1280);
+    bg239Surface.Canvas.Flush();
+    using var bg239Snapshot = bg239Surface.Snapshot();
+    using var bg239Bitmap = SkiaSharp.SKBitmap.FromImage(bg239Snapshot);
+    SkiaSharp.SKColor Px239(string id, int dx, int dy) => bg239Bitmap.GetPixel((int)(bg239Boxes[id].X + dx), (int)(bg239Boxes[id].Y + dy));
+    bool Is239(SkiaSharp.SKColor p, int r, int g, int b) =>
+        Math.Abs(p.Red - r) <= 6 && Math.Abs(p.Green - g) <= 6 && Math.Abs(p.Blue - b) <= 6;
+
+    Check(Bg239Fetcher.Requested.ContainsKey("/css/images/tile.png") && !Bg239Fetcher.Requested.ContainsKey("/dir/images/tile.png"),
+        "239: a stylesheet-relative background url fetches against the stylesheet's base, not the document's");
+    Check(Is239(Px239("a", 10, 20), 255, 0, 0) && Is239(Px239("a", 30, 20), 0, 0, 255),
+        $"239: the sheet-relative background paints (a left {Px239("a", 10, 20)}, right {Px239("a", 30, 20)})");
+    Check(Bg239Fetcher.Requested.ContainsKey("/dir/images2/tile.png") && Is239(Px239("b", 10, 20), 255, 0, 0),
+        $"239: a style element's url resolves against the document (b {Px239("b", 10, 20)})");
+    Check(Bg239Fetcher.Requested.ContainsKey("/abs/tile.png") && Is239(Px239("c", 10, 20), 255, 0, 0),
+        $"239: an inline style's absolute-path url paints (c {Px239("c", 10, 20)})");
+}
+else Console.WriteLine("239: skipped (native engines unavailable)");
+
 
 
 
@@ -22963,6 +23010,76 @@ sealed class Grad221Fetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 239's fetcher: a page in /dir/ whose linked
+/// stylesheet lives in /css/ and references its tile relative to
+/// the sheet, a style element referencing its tile relative to
+/// the document, and the same generated 40x40 tile served at each
+/// base's resolution (and deliberately NOT at the wrong one).
+/// Requested paths are recorded.</summary>
+sealed class Bg239Fetcher : PageFetcher
+{
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Requested = new();
+
+    private static byte[] Tile()
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(40, 40));
+        var canvas = surface.Canvas;
+        using var red = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(255, 0, 0) };
+        using var blue = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0, 0, 255) };
+        canvas.DrawRect(new SkiaSharp.SKRect(0, 0, 20, 40), red);
+        canvas.DrawRect(new SkiaSharp.SKRect(20, 0, 40, 40), blue);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="/css/s.css">
+<style>
+body{margin:0;background:#101010}
+#b{width:200px;height:100px;background-image:url(images2/tile.png);background-repeat:no-repeat}
+</style></head><body>
+<div id="a"></div>
+<div id="b"></div>
+<div id="c" style="width:200px;height:100px;background-image:url(/abs/tile.png);background-repeat:no-repeat"></div>
+</body></html>
+""";
+
+    private const string Sheet = """
+#a{width:200px;height:100px;background-image:url(images/tile.png);background-repeat:no-repeat}
+""";
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        Requested[uri.AbsolutePath] = 0;
+        return uri.AbsolutePath switch
+        {
+            "/dir/page.html" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+            "/css/s.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes(Sheet)),
+            "/css/images/tile.png" => new FetchedPage(uri, 200, "image/png", null, Tile()),
+            "/dir/images2/tile.png" => new FetchedPage(uri, 200, "image/png", null, Tile()),
+            "/abs/tile.png" => new FetchedPage(uri, 200, "image/png", null, Tile()),
+            _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+        };
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
 }
 
 /// <summary>Section 238's fetcher: one page of mask fixtures and
