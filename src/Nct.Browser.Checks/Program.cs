@@ -16950,6 +16950,48 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"229: page: a positioned first child keeps the content origin (b3 {X229("b3")} / {Y229("b3")}, want 20 / 77.41)");
 }
 else Console.WriteLine("229: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// 230: white-space: nowrap reaches line construction and
+// min-content measurement (simple-first geometry stage,
+// step 9 residue W9-2 -- the Wikipedia language panel).
+// Collect stamped no break suppression for nowrap text, so
+// line construction wrapped it wherever the box was narrower
+// than the text; and InlineMinWidth read the longest word
+// regardless of white-space, so a flex item's automatic
+// minimum let the Wikipedia count (.wikipedia-languages-
+// count, nowrap, between two width:100% bars) shrink to
+// 112.52 and wrap, where Chrome freezes it at its unwrapped
+// 167.66 and the bars split what remains. Fragments emitted
+// under nowrap now carry NoBreakBefore (words, merged
+// segments, atomic items, element edges, gap items, the
+// <br> item itself); a forced break still ends the line in
+// every grouping path; min-content of nowrap/pre text is
+// its max-content. Fixture-pinned against Chrome 158
+// through the controlled instrument: the count and bars
+// read exactly, the plain-block pair isolates the wrap, and
+// the <br> case pins the forced break under nowrap.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var nw230Fetcher = new NoWrap230Fetcher();
+    using var nw230View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), nw230Fetcher), nw230Fetcher, networkGrant);
+    await nw230View.NavigateAsync(new Uri("http://nw230.test/"));
+    nw230View.Relayout(1280, 800);
+    double W230(string id) => double.Parse((string)nw230View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H230(string id) => double.Parse((string)nw230View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    double Y230(string id) => double.Parse((string)nw230View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(W230("n1") - 167.66) < 0.6 && Math.Abs(H230("n1") - 20) < 0.6,
+        $"230: page: the nowrap flex item keeps its unwrapped width and one line (n1 {W230("n1")} / {H230("n1")}, want 167.66 / 20)");
+    Check(Math.Abs(W230("b1") - 345.47) < 0.6 && Math.Abs(W230("b2") - 345.47) < 0.6,
+        $"230: page: the width:100% bars split the remaining space (b1 {W230("b1")}, b2 {W230("b2")}, want 345.47)");
+    Check(Math.Abs(H230("a") - 20) < 0.6,
+        $"230: page: a nowrap block narrower than its text stays one line (a {H230("a")}, want 20)");
+    Check(Math.Abs(H230("b") - 40) < 0.6,
+        $"230: page: the same block without nowrap wraps to two lines (b {H230("b")}, want 40)");
+    Check(Math.Abs(H230("nbr") - 40) < 0.6 && Math.Abs(Y230("nb2") - Y230("nbr") - 21) < 0.6,
+        $"230: page: a forced break still breaks under nowrap (nbr {H230("nbr")}, nb2 dy {Y230("nb2") - Y230("nbr")}, want 40 / 21)");
+}
+else Console.WriteLine("230: skipped (native engines unavailable)");
+
 
 
 
@@ -21831,6 +21873,51 @@ sealed class FlexColumn226Fetcher : PageFetcher
         + "<div class=\"radio\" id=\"r3\"><span class=\"icon\"></span><span class=\"ib\" id=\"l3\">Inline-block child</span></div>"
         + "<div class=\"radio\" id=\"r4\"><span class=\"icon\"></span><label class=\"lab\" id=\"l4\" style=\"align-self: flex-start\">No-stretch label</label></div>"
         + "</div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
+
+/// <summary>Serves the section 230 page: the Wikipedia
+/// language panel's count row (two width:100% bars around a
+/// nowrap count), a plain nowrap block narrower than its
+/// text with its wrapping control, and a nowrap block whose
+/// forced break must still break.</summary>
+sealed class NoWrap230Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }"
+        + ".cont { width: 858.59px; display: flex; justify-content: center; padding-top: 16px; margin: 0 auto; }"
+        + ".bar { width: 100%; height: 1px; margin: 8px 0; flex-shrink: 1; align-self: center; }"
+        + ".count { padding: 0 16px; white-space: nowrap; }"
+        + ".a { width: 112px; white-space: nowrap; }"
+        + ".b { width: 112px; }"
+        + ".nbr { width: 112px; white-space: nowrap; }"
+        + "</style></head><body>"
+        + "<div class=\"cont\" id=\"c1\"><div class=\"bar\" id=\"b1\"></div><div class=\"count\" id=\"n1\">1,000,000+ articles</div><div class=\"bar\" id=\"b2\"></div></div>"
+        + "<div class=\"a\" id=\"a\">1,000,000+ articles</div>"
+        + "<div class=\"b\" id=\"b\">1,000,000+ articles</div>"
+        + "<div class=\"nbr\" id=\"nbr\">alpha beta<br><span id=\"nb2\">gamma delta</span></div>"
         + "</body></html>";
 
     private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
