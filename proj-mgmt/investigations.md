@@ -3564,3 +3564,32 @@ sentinel's three selector exceptions were never named until now.
    investigation.
 5. Auto-track free-space stretch in grid track sizing (endpoint
    remainder).
+
+### Disposition of the recorded remainders (2026-12-08)
+
+The remainders tranche (ledger sections 247-249) closed items 2, 3
+and 5 of the "Not attempted here" list: item 2 (top-level selector
+lists) at section 247 (engine 70eff03, browser c34a815), item 3
+(post-script stylesheet refetch) at section 248 (browser ec526ff),
+item 5 (auto-track free-space stretch) at section 249 (engine
+291bdec, browser 2879f99). Gates at the tranche boundary: Checks
+3342 / 0, ParityChecks exit 0, kevlar 1315 / 0; the Tom's capture
+re-run on the boundary snapshot shows the stylesheet fetches at
+1x, no list-selector rejections, and exactly the two module
+failures remaining. Item 1 (module deferral) stands as the next
+tranche; item 4 (the consent-wall /undefined/ base) stands as
+recorded.
+
+One correction to this investigation's item 5 record: the
+champagne selector is NOT rejected by Chrome. Chrome 158
+(measured 2026-12-08) auto-closes the unterminated attribute
+string and bracket at end of input; the ']' lands inside the
+string value, so the selector matches nothing and querySelector
+returns null without throwing. NCT's parser throws
+"Unterminated attribute value", which on the re-run capture also
+surfaces as one dynamic script's thrown exception. The
+divergence is NCT's; it was deliberately left unfixed by section
+247 (end-of-input recovery in the shared Parse would change
+stylesheet parsing, where an unterminated string must drop the
+rule) and stands as its own remainder, owned by the script-facing
+parse.
