@@ -601,7 +601,7 @@ Entries: 119 -- DONE 41 / PARTIAL 21 / OPEN 47 / SUPERSEDED 3 / DECISION OWED 1 
 | LED-59 | W9-2 .hlist distribution and trailing-separator centring offset | DONE | implementation | Section 230; Recon 1.2; closed by section 257 (2026-12-08) | 1.2 |
 | LED-60 | Flex/grid-item height vs overflowing floated descendant, BFC containment | DONE | investigation | Section 230; Recon 1.2; closed by section 257 (2026-12-08) | 1.2 |
 | LED-61 | Section 231 true in-flow block-in-inline splitting not built | OPEN | implementation | Section 231, fixture s93k; Recon 1.3 | 1.3 |
-| LED-62 | Quirks-mode UA-margin root chain characterized, proper fix owed | OPEN | implementation | Recon 1.4 | 1.4 |
+| LED-62 | Quirks-mode UA-margin root chain characterized, proper fix owed | DONE | implementation | Recon 1.4; closed by section 258 (2026-12-08) | 1.4 |
 | LED-63 | Section 232 text-indent hanging/each-line, RTL and percentage basis | OPEN | implementation | Section 232; Recon 1.5 | 1.5 |
 | LED-64 | Section 233 lines after cleared line and positioned registrations | OPEN | implementation | Section 233; Recon 1.5 | 1.5 |
 | LED-65 | Section 234 static position after trailing collapsible space +4.79 | OPEN | implementation | Section 234; Recon 1.5 | 1.5 |
