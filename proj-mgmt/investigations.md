@@ -3291,6 +3291,42 @@ ledger's block B entry. Per-lead dispositions:
   a Group A question; Group B's correction block works the
   R-order above.
 
+Correction-block addendum (2026-12-08). The backlog above was worked in census order. Landings: sections 251-252 (browser bd6fb26 / engine 0cc0326) and 253-254 (browser 32ae864 / engine 7b97797); Checks 3365 / 0, ParityChecks exit 0, kevlar 1315 / 0 at the boundary. R3 was re-measured first on the post-250 tree: Commons onlyN 1025 -> 2 (section 250 closed the census's Commons R2 mass), mozilla / loc / MDN unchanged.
+
+Per-item disposition:
+R1 -- two mechanisms landed. flex-flow shorthand expansion (section 251) and escape-aware selector identifiers (section 252) close the USWDS constructions: nps median 5376.64 -> 115.64, nasa 8188.64 -> 100.58 (single-run spot checks), and the boundary table below carries the medians of three. Remaining: (a) multi-column layout is entirely unbuilt -- fixture contract measured (recorded in the ledger's Group B correction block, under What remains): usa.gov identifier list and loc.gov footer columns carry its signature; (b) loc.gov's tile section (ul 12,888 NCT vs 915 Chrome) did not reduce -- its rules are not in base.css under the trending-items name; (c) MDN's sidebar grid and usa.gov's card list (dh +2126) stand unreduced; the live USWDS sheet and the exact footer chain both probe exact, so usa.gov's remainder is not a stylesheet-parse failure.
+R2 -- mostly script state wearing a layout costume. The [hidden] UA rule, the plain visually-hidden forms and collapse handling all verify by fixture. usa.gov's banner content (+96) has no hidden attribute in the served markup; Chrome's collapsed state is script-produced (USWDS accordion init, which does not complete in NCT) -- moved to R3. Commons' share dissolved under section 250. Apple flyouts (44px steps) and python #nojs (+48) unfixtured, census statements stand.
+R3 -- post-250 state: mozilla.org unchanged and extreme (20 paired / onlyC 421 / onlyN 261 / median 4984.74). The two captures are substantially different documents: NCT's DOM holds 281 elements, navigation- and footer-dominated (114 anchors, 110 list items; the m24 navigation and colophon), against Chrome's 441 with the homepage's main sections (home / gallery / media / newsletter) present. NCT's script diagnostics show the page's early scripts throwing (a TypeError on t.indexOf; window.Mozilla.gpcEnabled and window.Mozilla.Cookies.enabled read as undefined), consistent with the page's initialization failing before content population; whether the server also varies the document by client was not separated in this block. Mechanism unclassified beyond that evidence. usa.gov's USWDS script initialization joins this item (banner). loc.gov carousel clones + campaign modal, MDN popup halves, Commons #mf-content-links: census statements stand.
+R4 -- not reduced in this block. Census statements stand (cppreference dy accumulation, weather footer +32, rust heading widths, python PRE 240 vs 120).
+R5 -- SETTLED and landed (section 254): scrollbar-gutter: stable on the root element; the product reserves the 15px gutter at the root layout call; vw and media queries keep the full viewport. Not a harness artefact.
+R6 -- not reduced; one datum added: flex items at flex: 0 0 25% with 1px borders read dw -2 (basis applied to the border box; Chrome sizes the content box) -- parked at section 251.
+R7 -- accounted: 197 of 1041 onlyC are SVG internals (TSPAN 103, TEXT 5, USE 14, PATH 30, RECT 24, POLYGON 13, G 6, CIRCLE 1, LINE 1) vs 5 onlyN. Recommendation: the compare instrument should report SVG-internal elements as a coverage class (text / use-shadow / shape) instead of layout divergence. No instrument change landed in this block.
+R8 -- not reduced; census statement stands (the control-metrics calibration tranche is still owed, now also carrying the nps toggle 42 -> 60 and loc toggle 38 -> 48 readings).
+R9 -- not reduced; census statement stands (Commons tagline td 546/426 vs 588/384), adjacent to sections 219/223 as recorded.
+R10 -- CLOSED by section 252, pinned by section 253 (the :not(.\:focus) form in the live rule).
+
+Revised per-site table (median-of-3, snapshot 20261208-092921-f1e5a70d, band 8px; step-10 census figures beside):
+| site | census paired / within band / median | boundary paired / within band / median |
+|---|---|---|
+| rust-lang.org | 176 / 126 / 3.67 | 176 / 126 / 3.67 |
+| weather.gov | 192 / 77 / 8.75 | 192 / 77 / 8.75 |
+| commons.wikimedia.org | 1327 / 396 / 25.59 | 1328 / 435 / 22.00 |
+| debian.org | 196 / 27 / 301.64 | 196 / 27 / 301.64 |
+| loc.gov | 247 / 16 / 156.47 | 247 / 16 / 156.47 |
+| cppreference.com | 709 / 44 / 26.60 | 709 / 44 / 26.60 |
+| developer.mozilla.org | 227 / 10 / 355.36 | 227 / 14 / 355.36 |
+| apple.com | 1261 / 43 / 315.18 | 1262 / 43 / 315.18 |
+| gov.uk | 436 / 8 / 131.35 | 436 / 9 / 91.35 |
+| nasa.gov | 663 / 11 / 8188.64 | 712 / 14 / 82.00 |
+| usa.gov | 296 / 5 / 849.00 | 284 / 12 / 849.00 |
+| python.org | 437 / 0 / 265.07 | 437 / 0 / 265.04 |
+| nps.gov | 236 / 0 / 5376.64 | 236 / 0 / 115.64 |
+| mozilla.org | 20 / 0 / 4984.74 | 20 / 0 / 4984.74 |
+| html.spec.whatwg.org | not measured | not measured (capture does not complete) |
+| tomshardware.com | not measured | not measured (consent-wall state: NCT capture holds 1 element against Chrome's 1496) |
+
+Aggregate over the fourteen measured sites: 6423 paired / 763 within band (11.9%) at the census; 6462 paired / 817 within band (12.6%) at the boundary. Commons' boundary figures are the median of the two runs whose compares were produced (both agree with the R3 spot re-measurement). usa.gov's paired count fell 296 -> 284 on live-content rotation; its median is unchanged. WHATWG's boundary capture was operator-stopped at 324 s in run 1 (the standing long-document behaviour) and the site was excluded from runs 2-3 rather than stall the boundary; it stands not-measured, as at the census.
+
 ## (k) Tom's Hardware targeted loading diagnosis (2026-12-08)
 
 Commissioned at the corpus admission of Tom's Hardware (ledger, 2026-12-07):

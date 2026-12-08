@@ -657,6 +657,158 @@
             },
             "snapshot": "20261208-053719-4196a66b",
             "viewport": "1280x800"
+        },
+        {
+            "bandPx": 8,
+            "browserRevision": "32ae864",
+            "chromeVersion": "158.0.8127.88",
+            "date": "2026-12-08",
+            "engineRevision": "7b97797",
+            "id": "group-b-corrections-2026-12-08",
+            "sites": {
+                "apple-com": {
+                    "medianEdgePx": 315.18,
+                    "paired": 1262,
+                    "status": "measured",
+                    "withinBand": 43,
+                    "withinBandShare": 3.4
+                },
+                "archive-org": {
+                    "status": "not-measured"
+                },
+                "archives-gov": {
+                    "status": "not-measured"
+                },
+                "arxiv-org": {
+                    "status": "not-measured"
+                },
+                "commons-wikimedia-org": {
+                    "medianEdgePx": 22.0,
+                    "paired": 1328,
+                    "status": "measured",
+                    "withinBand": 435,
+                    "withinBandShare": 32.8
+                },
+                "debian-org": {
+                    "medianEdgePx": 301.64,
+                    "paired": 196,
+                    "status": "measured",
+                    "withinBand": 27,
+                    "withinBandShare": 13.8
+                },
+                "developer-mozilla-org": {
+                    "medianEdgePx": 355.36,
+                    "paired": 227,
+                    "status": "measured",
+                    "withinBand": 14,
+                    "withinBandShare": 6.2
+                },
+                "duckduckgo-com": {
+                    "status": "not-measured"
+                },
+                "en-cppreference-com": {
+                    "medianEdgePx": 26.6,
+                    "paired": 709,
+                    "status": "measured",
+                    "withinBand": 44,
+                    "withinBandShare": 6.2
+                },
+                "en-wikipedia-org": {
+                    "status": "not-measured"
+                },
+                "github-com": {
+                    "status": "not-measured"
+                },
+                "gov-uk": {
+                    "medianEdgePx": 91.35,
+                    "paired": 436,
+                    "status": "measured",
+                    "withinBand": 9,
+                    "withinBandShare": 2.1
+                },
+                "gutenberg-org": {
+                    "status": "not-measured"
+                },
+                "html-spec-whatwg-org": {
+                    "status": "not-measured"
+                },
+                "kernel-org": {
+                    "status": "not-measured"
+                },
+                "loc-gov": {
+                    "medianEdgePx": 156.47,
+                    "paired": 247,
+                    "status": "measured",
+                    "withinBand": 16,
+                    "withinBandShare": 6.5
+                },
+                "mozilla-org": {
+                    "medianEdgePx": 4984.74,
+                    "paired": 20,
+                    "status": "measured",
+                    "withinBand": 0,
+                    "withinBandShare": 0.0
+                },
+                "nasa-gov": {
+                    "medianEdgePx": 82.0,
+                    "paired": 712,
+                    "status": "measured",
+                    "withinBand": 14,
+                    "withinBandShare": 2.0
+                },
+                "news-ycombinator-com": {
+                    "status": "not-measured"
+                },
+                "nps-gov": {
+                    "medianEdgePx": 115.64,
+                    "paired": 236,
+                    "status": "measured",
+                    "withinBand": 0,
+                    "withinBandShare": 0.0
+                },
+                "openstreetmap-org": {
+                    "status": "not-measured"
+                },
+                "python-org": {
+                    "medianEdgePx": 265.04,
+                    "paired": 437,
+                    "status": "measured",
+                    "withinBand": 0,
+                    "withinBandShare": 0.0
+                },
+                "rust-lang-org": {
+                    "medianEdgePx": 3.67,
+                    "paired": 176,
+                    "status": "measured",
+                    "withinBand": 126,
+                    "withinBandShare": 71.6
+                },
+                "slashdot-org": {
+                    "status": "not-measured"
+                },
+                "sqlite-org": {
+                    "status": "not-measured"
+                },
+                "tomshardware-com": {
+                    "status": "not-measured"
+                },
+                "usa-gov": {
+                    "medianEdgePx": 849.0,
+                    "paired": 284,
+                    "status": "measured",
+                    "withinBand": 12,
+                    "withinBandShare": 4.2
+                },
+                "weather-gov": {
+                    "medianEdgePx": 8.75,
+                    "paired": 192,
+                    "status": "measured",
+                    "withinBand": 77,
+                    "withinBandShare": 40.1
+                }
+            },
+            "snapshot": "20261208-092921-f1e5a70d",
+            "viewport": "1280x800"
         }
     ],
     "version": 1
