@@ -17036,6 +17036,38 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"231: page: the badge resolves against its relative inline ancestor (sl2 rel {X231("sl2") - X231("sp2")} / {Y231("sl2") - Y231("sp2")}, want 11 / 14)");
 }
 else Console.WriteLine("231: skipped (native engines unavailable)");
+// ---------------------------------------------------------------------
+// Section 232: text-indent applies to a block container's first line
+// (length, percentage of the containing width, and the negative
+// image-replacement form), and a positioned box nested inside an
+// inline element takes its static position at its in-flow point (the
+// visually-hidden label shape). Chrome-pinned (simple-first geometry
+// stage, step 9 residue S9-4).
+// ---------------------------------------------------------------------
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var ti232Fetcher = new TextIndent232Fetcher();
+    using var ti232View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), ti232Fetcher), ti232Fetcher, networkGrant);
+    await ti232View.NavigateAsync(new Uri("http://ti232.test/"));
+    ti232View.Relayout(1280, 800);
+    double X232(string id) => double.Parse((string)ti232View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double Y232(string id) => double.Parse((string)ti232View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    double W232(string id) => double.Parse((string)ti232View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(X232("w1") - X232("t1") - 50) < 0.6,
+        $"232: page: the first line is indented by text-indent (w1 dx {X232("w1") - X232("t1")}, want 50)");
+    Check(Math.Abs(X232("w6") - X232("t1")) < 0.6,
+        $"232: page: the second line is not indented (w6 dx {X232("w6") - X232("t1")}, want 0)");
+    Check(Math.Abs(X232("lg") + 999999) < 1,
+        $"232: page: a negative text-indent shifts the first line off-screen (lg x {X232("lg")}, want -999999)");
+    Check(Math.Abs(X232("p1") - X232("outer") - 100) < 0.6,
+        $"232: page: a percentage text-indent resolves against the containing width (p1 dx {X232("p1") - X232("outer")}, want 100)");
+    Check(Math.Abs(X232("h1") - X232("nav") - 47.12) < 0.75 && Math.Abs(Y232("h1") - Y232("nav")) < 0.6,
+        $"232: page: a positioned span inside an anchor sits at its in-flow point (h1 at {X232("h1") - X232("nav")},{Y232("h1") - Y232("nav")}, want 47.12,0)");
+    Check(Math.Abs(W232("h1") - 1) < 0.6,
+        $"232: page: the hidden label keeps its size (h1 w {W232("h1")}, want 1)");
+}
+else Console.WriteLine("232: skipped (native engines unavailable)");
+
 
 
 
@@ -21944,6 +21976,48 @@ sealed class FlexColumn226Fetcher : PageFetcher
 }
 
 
+
+
+/// <summary>Serves the section 232 page: text-indent in its length,
+/// percentage and negative forms, plus a positioned span nested inside
+/// an anchor (the visually-hidden label shape).</summary>
+sealed class TextIndent232Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }"
+        + "#t1 { width: 300px; text-indent: 50px; }"
+        + "#t2 { width: 300px; text-indent: -999999px; }"
+        + "#outer { width: 400px; }"
+        + "#t3 { text-indent: 25%; }"
+        + ".vh { position: absolute; width: 1px; height: 1px; overflow: hidden; }"
+        + "</style></head><body>"
+        + "<div id=\"t1\"><span id=\"w1\">Alpha</span> <span id=\"w2\">beta</span> <span id=\"w3\">gamma</span> <span id=\"w4\">delta</span> <span id=\"w5\">epsilon</span> <span id=\"w6\">zeta</span> <span id=\"w7\">eta</span> <span id=\"w8\">theta</span> <span id=\"w9\">iota</span> <span id=\"w10\">kappa</span> <span id=\"w11\">lambda</span> <span id=\"w12\">mu</span></div>"
+        + "<div id=\"t2\"><span id=\"lg\">Slashdot</span></div>"
+        + "<div id=\"outer\"><div id=\"t3\"><span id=\"p1\">Percent</span> <span id=\"p2\">indent</span> <span id=\"p3\">line</span> <span id=\"p4\">wraps</span> <span id=\"p5\">here</span> <span id=\"p6\">today</span></div></div>"
+        + "<div id=\"nav\"><a id=\"na\" href=\"#\">Home <span class=\"vh\" id=\"h1\"></span> section</a></div>"
+        + "</body></html>";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
 
 /// <summary>Serves the section 231 page: an inline span
 /// holding text and an absolutely positioned display:block
