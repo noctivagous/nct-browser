@@ -1,3 +1,19 @@
+> RECONCILED 2026-12-08 -- tasks-lists reconciliation (Leg 1).
+> DONE 38 / PARTIAL 17 / OPEN 41 / SUPERSEDED 3 / UNVERIFIED 9 (of 108 open-marked entries and major arcs).
+> Basis: the capability ledger through section 255 (code 0a4c0e4,
+> records 7b52f0d), proj-mgmt/investigations.md (h)-(k) including
+> the Group B correction-block addendum, front-info/
+> measurements.json through the group-b-corrections-2026-12-08
+> run, and the git history of main through 7b52f0d. Every item in
+> this file carries a disposition in the reconciliation record
+> (tasks-lists/reconciliation-2026-12-08.md); the ordered open
+> residue, form-drift list and unverified list live there.
+> Nothing below was rewritten: where a listed form no longer
+> matches reality, the record says so and states the current form.
+> This ledger remains the capability record of record; the
+> reconciliation dispositioned only its open/remainder/standing
+> items and major arcs, not items it closed at their own entry.
+
 # YouTube capability programme -- capability ledger
 
 The capability record for the YouTube rendering-parity programme.

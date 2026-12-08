@@ -1,3 +1,16 @@
+> RECONCILED 2026-12-08 -- tasks-lists reconciliation (Leg 1).
+> DONE 9 / PARTIAL 18 / OPEN 6 / SUPERSEDED 0 / UNVERIFIED 1 (of 34 entries).
+> Basis: the capability ledger through section 255 (code 0a4c0e4,
+> records 7b52f0d), proj-mgmt/investigations.md (h)-(k) including
+> the Group B correction-block addendum, front-info/
+> measurements.json through the group-b-corrections-2026-12-08
+> run, and the git history of main through 7b52f0d. Every item in
+> this file carries a disposition in the reconciliation record
+> (tasks-lists/reconciliation-2026-12-08.md); the ordered open
+> residue, form-drift list and unverified list live there.
+> Nothing below was rewritten: where a listed form no longer
+> matches reality, the record says so and states the current form.
+
 # Major browser feature programmes
 
 This list collects major browser capabilities beyond the separately scoped [JavaScript module-scripts programme](javascript-module-scripts.md). It is a set of work programmes and verification targets, not a claim that every item is absent. Check the current source, pinned engine, rig results and concurrent work before starting. The broader order, code placement and architecture decisions are in [browser-priority-backlog.md](browser-priority-backlog.md).

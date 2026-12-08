@@ -1,3 +1,16 @@
+> RECONCILED 2026-12-08 -- tasks-lists reconciliation (Leg 1).
+> DONE 3 / PARTIAL 8 / OPEN 17 / SUPERSEDED 0 / UNVERIFIED 1 (of 29 entries).
+> Basis: the capability ledger through section 255 (code 0a4c0e4,
+> records 7b52f0d), proj-mgmt/investigations.md (h)-(k) including
+> the Group B correction-block addendum, front-info/
+> measurements.json through the group-b-corrections-2026-12-08
+> run, and the git history of main through 7b52f0d. Every item in
+> this file carries a disposition in the reconciliation record
+> (tasks-lists/reconciliation-2026-12-08.md); the ordered open
+> residue, form-drift list and unverified list live there.
+> Nothing below was rewritten: where a listed form no longer
+> matches reality, the record says so and states the current form.
+
 # Page work model: implementation tasks
 
 Implement the model in [plans/page-work-model.md](../plans/page-work-model.md). Also read [page profiling and scheduling](../plans/page-profiling-and-scheduling.md), [progressive presentation and ownership](../plans/progressive-presentation-and-ownership.md), and [layout scaffolding and caching](../plans/layout-scaffolding-and-caching.md).

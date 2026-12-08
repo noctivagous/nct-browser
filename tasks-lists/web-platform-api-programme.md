@@ -1,3 +1,16 @@
+> RECONCILED 2026-12-08 -- tasks-lists reconciliation (Leg 1).
+> DONE 29 / PARTIAL 24 / OPEN 2 / SUPERSEDED 0 / UNVERIFIED 0 (of 55 entries).
+> Basis: the capability ledger through section 255 (code 0a4c0e4,
+> records 7b52f0d), proj-mgmt/investigations.md (h)-(k) including
+> the Group B correction-block addendum, front-info/
+> measurements.json through the group-b-corrections-2026-12-08
+> run, and the git history of main through 7b52f0d. Every item in
+> this file carries a disposition in the reconciliation record
+> (tasks-lists/reconciliation-2026-12-08.md); the ordered open
+> residue, form-drift list and unverified list live there.
+> Nothing below was rewritten: where a listed form no longer
+> matches reality, the record says so and states the current form.
+
 # Web platform API compatibility programme
 
 This is the inventory and implementation queue for browser APIs used by websites. It complements the [priority backlog](browser-priority-backlog.md), which sets the order across safety, responsiveness, rendering and platform work. Detailed module, scheduling and responsiveness work stays in [module scripts](javascript-module-scripts.md), [page work scheduler](page-work-scheduler.md) and [responsiveness](responsiveness.md). Unchecked tasks are not claims that a feature is absent.

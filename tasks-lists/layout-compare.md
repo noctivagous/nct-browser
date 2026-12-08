@@ -1,4 +1,20 @@
-﻿# Headless layout comparison (built 2026-12-02)
+﻿> RECONCILED 2026-12-08 -- tasks-lists reconciliation (Leg 1).
+> DONE 38 / PARTIAL 9 / OPEN 10 / SUPERSEDED 7 / UNVERIFIED 4 (of 68 entries).
+> Basis: the capability ledger through section 255 (code 0a4c0e4,
+> records 7b52f0d), proj-mgmt/investigations.md (h)-(k) including
+> the Group B correction-block addendum, front-info/
+> measurements.json through the group-b-corrections-2026-12-08
+> run, and the git history of main through 7b52f0d. Every item in
+> this file carries a disposition in the reconciliation record
+> (tasks-lists/reconciliation-2026-12-08.md); the ordered open
+> residue, form-drift list and unverified list live there.
+> Nothing below was rewritten: where a listed form no longer
+> matches reality, the record says so and states the current form.
+> Note: fixture tolerance stays 1px; page-level acceptance is
+> the staged foundation band, 8px (see the reconciliation
+> record, FORM DRIFT 6).
+
+# Headless layout comparison (built 2026-12-02)
 
 The headless binary compares its layout against headless Chrome
 for Testing directly — no live app, no debug server, no

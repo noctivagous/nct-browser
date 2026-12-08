@@ -1,3 +1,20 @@
+> RECONCILED 2026-12-08 -- tasks-lists reconciliation (Leg 1).
+> DONE 23 / PARTIAL 7 / OPEN 4 / SUPERSEDED 1 / UNVERIFIED 3 (of 38 entries).
+> Basis: the capability ledger through section 255 (code 0a4c0e4,
+> records 7b52f0d), proj-mgmt/investigations.md (h)-(k) including
+> the Group B correction-block addendum, front-info/
+> measurements.json through the group-b-corrections-2026-12-08
+> run, and the git history of main through 7b52f0d. Every item in
+> this file carries a disposition in the reconciliation record
+> (tasks-lists/reconciliation-2026-12-08.md); the ordered open
+> residue, form-drift list and unverified list live there.
+> Nothing below was rewritten: where a listed form no longer
+> matches reality, the record says so and states the current form.
+> Note: the scrolling workstream itself closed 2026-12-04
+> (combined activation e717167, record 3feca17); this file's
+> remaining open items belong to the wider responsiveness
+> programme (reconciliation record, Group 10).
+
 # Scrolling and paint performance
 
 The user reported a delay while scrolling Slashdot in both directions after the page loaded, with an impression that content appeared only as it entered the viewport. The cause has not been measured. The current shell places a document-height Skia canvas in a native scroll view; layout covers the document, painting walks the fragment list, and the UI thread pumps script tasks. These are investigation leads, not proof of the cause.
