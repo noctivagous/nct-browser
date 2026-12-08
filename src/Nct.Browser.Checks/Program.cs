@@ -18246,6 +18246,61 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("255: skipped (no Lexbor/JSC)");
 
+// ---------------------------------------------------------------------
+// 256: in-flow block-in-inline splitting (CSS 2.1 section 9.2.1.1;
+// Group A closure item 1.3, the section 231 remainder). Section 231
+// stopped an inline element from being promoted to a block container
+// by OUT-OF-FLOW children; an IN-FLOW block-level child still took
+// the promotion path, stacking the span as its own block (the s93k
+// fixture read five lines against Chrome's three). Box generation
+// now splits the inline around its in-flow block-level descendants:
+// one inline piece box per segment, the block children hoisted as
+// siblings in the parent container, each hoisted block carrying its
+// split ancestors so its fragment folds into the ancestors' reported
+// unions (a browser's rect for the broken inline spans its pieces
+// AND the block between them). Horizontal edges apply only at the
+// true start and end pieces (box-decoration-break: slice); a
+// relative split inline shifts its pieces and its hoisted block
+// alike, and the inline union's vertical extent rides the same
+// offset (a gap that also affected unsplit relative inlines).
+// Fixture-pinned against Chrome 158 through the controlled
+// instrument: the s93k case, multiple blocks, nested split inlines,
+// the border/padding case, empty before/after parts, the relative
+// case and the shrink-to-fit (inline-block) case all read exact.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var si256Fetcher = new SplitInline256Fetcher();
+    using var si256View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), si256Fetcher), si256Fetcher, networkGrant);
+    await si256View.NavigateAsync(new Uri("http://split256.test/"));
+    si256View.Relayout(1280, 800);
+    double X256(string id) => double.Parse((string)si256View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double Y256(string id) => double.Parse((string)si256View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    double W256(string id) => double.Parse((string)si256View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H256(string id) => double.Parse((string)si256View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(H256("kw") - 60) < 0.6 && Math.Abs(W256("ksp") - 300) < 0.6 && Math.Abs(H256("ksp") - 57) < 0.6 && Math.Abs(Y256("ksp") - Y256("kw") - 1) < 0.6,
+        $"256: the s93k inline splits around its block: three lines, the span's union spans the block (kw h {H256("kw")}, ksp {W256("ksp")}x{H256("ksp")} dy {Y256("ksp") - Y256("kw")}, want 60 / 300x57 / 1)");
+    Check(Math.Abs(Y256("kbl") - Y256("kw") - 20) < 0.6 && Math.Abs(X256("klk") - 20.45) < 0.6 && Math.Abs(Y256("klk") - Y256("kw") - 41) < 0.6,
+        $"256: the block sits on its own line and the trailing text joins the last piece's line (kbl dy {Y256("kbl") - Y256("kw")}, klk {X256("klk")} / dy {Y256("klk") - Y256("kw")}, want 20 / 20.45 / 41)");
+    Check(Math.Abs(H256("msp") - 97) < 0.6 && Math.Abs(Y256("mb1") - Y256("mw") - 20) < 0.6 && Math.Abs(Y256("mb2") - Y256("mw") - 60) < 0.6,
+        $"256: multiple blocks split the inline into three pieces (msp h {H256("msp")}, mb1 dy {Y256("mb1") - Y256("mw")}, mb2 dy {Y256("mb2") - Y256("mw")}, want 97 / 20 / 60)");
+    Check(Math.Abs(H256("nout") - 57) < 0.6 && Math.Abs(H256("nin") - 57) < 0.6 && Math.Abs(Y256("nbl") - Y256("nw") - 20) < 0.6,
+        $"256: nested split inlines both report the union over the shared block (nout h {H256("nout")}, nin h {H256("nin")}, nbl dy {Y256("nbl") - Y256("nw")}, want 57 / 57 / 20)");
+    Check(Math.Abs(Y256("psp") - Y256("pw") + 2) < 0.6 && Math.Abs(H256("psp") - 63) < 0.6 && Math.Abs(W256("psp") - 300) < 0.6 && Math.Abs(Y256("pbl") - Y256("pw") - 20) < 0.6,
+        $"256: a bordered, padded inline splits with its edges at the true start and end only (psp dy {Y256("psp") - Y256("pw")} h {H256("psp")} w {W256("psp")}, pbl dy {Y256("pbl") - Y256("pw")}, want -2 / 63 / 300 / 20)");
+    Check(Math.Abs(H256("es1") - 38) < 0.6 && Math.Abs(Y256("eb1") - Y256("ew1")) < 0.6,
+        $"256: an inline starting with its block has no first piece; the union starts at the block (es1 h {H256("es1")}, eb1 dy {Y256("eb1") - Y256("ew1")}, want 38 / 0)");
+    Check(Math.Abs(Y256("es2") - Y256("ew2") - 1) < 0.6 && Math.Abs(H256("es2") - 39) < 0.6,
+        $"256: an inline ending with its block has no last piece (es2 dy {Y256("es2") - Y256("ew2")} h {H256("es2")}, want 1 / 39)");
+    Check(Math.Abs(H256("es3") - 20) < 0.6 && Math.Abs(Y256("es3") - Y256("eb3")) < 0.6 && Math.Abs(H256("eb3") - 20) < 0.6,
+        $"256: an inline holding only a block reports the block's box (es3 h {H256("es3")}, eb3 h {H256("eb3")}, want 20 / 20)");
+    Check(Math.Abs(X256("rsp") - X256("rw") - 7) < 0.6 && Math.Abs(Y256("rsp") - Y256("rw") - 5) < 0.6 && Math.Abs(H256("rsp") - 57) < 0.6
+        && Math.Abs(X256("rbl") - X256("rw") - 7) < 0.6 && Math.Abs(Y256("rbl") - Y256("rw") - 24) < 0.6,
+        $"256: a relative split inline shifts its pieces and its hoisted block alike (rsp d {X256("rsp") - X256("rw")},{Y256("rsp") - Y256("rw")} h {H256("rsp")}, rbl d {X256("rbl") - X256("rw")},{Y256("rbl") - Y256("rw")}, want 7,5 / 57 / 7,24)");
+    Check(Math.Abs(W256("sib") - 120) < 0.6 && Math.Abs(H256("sib") - 60) < 0.6 && Math.Abs(H256("ssp") - 57) < 0.6 && Math.Abs(W256("sbl") - 120) < 0.6,
+        $"256: inside a shrink-to-fit parent the block sizes the parent, not the pieces (sib {W256("sib")}x{H256("sib")}, ssp h {H256("ssp")}, sbl w {W256("sbl")}, want 120x60 / 57 / 120)");
+}
+else Console.WriteLine("256: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -24470,6 +24525,38 @@ body { margin: 0; }
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
             Encoding.UTF8.GetBytes(uri.AbsoluteUri.EndsWith("/plain") ? Plain : Gutter)));
+}
+
+/// <summary>Serves the section 256 page: the block-in-inline
+/// splitting cases (CSS 2.1 section 9.2.1.1) -- the s93k shape,
+/// multiple blocks in one inline, nested split inlines, a bordered
+/// and padded split inline, empty before/after parts, a relative
+/// split inline, and a split inside a shrink-to-fit parent.</summary>
+sealed class SplitInline256Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }
+.w300 { width: 300px; }
+.blk { display: block; background: #fc9; }
+#psp { padding: 0 10px; border: 3px solid #333; margin: 0 5px; background: #def; }
+#rsp { position: relative; left: 7px; top: 4px; background: #def; }
+#sib { display: inline-block; background: #eee; }
+#sbl { width: 120px; }
+</style></head><body>
+<div class="w300" id="kw"><span id="kpre">before</span> <span id="ksp">aa <span class="blk" id="kbl">BLOCK</span> cc</span> <a id="klk" href="#">after</a></div>
+<div class="w300" id="mw"><span id="msp">aa <span class="blk" id="mb1">ONE</span> bb <span class="blk" id="mb2">TWO</span> cc</span></div>
+<div class="w300" id="nw"><span id="nout">xx <span id="nin">aa <span class="blk" id="nbl">BLOCK</span> cc</span> yy</span></div>
+<div class="w300" id="pw">pre <span id="psp">aa <span class="blk" id="pbl">BLOCK</span> cc</span> post</div>
+<div class="w300" id="ew1"><span id="es1"><span class="blk" id="eb1">FIRST</span> tail</span></div>
+<div class="w300" id="ew2"><span id="es2">head <span class="blk" id="eb2">LAST</span></span></div>
+<div class="w300" id="ew3"><span id="es3"><span class="blk" id="eb3">ONLY</span></span></div>
+<div class="w300" id="rw"><span id="rsp">aa <span class="blk" id="rbl">BLOCK</span> cc</span></div>
+<div id="sw"><span id="sib"><span id="ssp">aa <span class="blk" id="sbl">BLOCK</span> cc</span></span></div>
+</body></html>
+""";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
 sealed class Btn255Fetcher : PageFetcher

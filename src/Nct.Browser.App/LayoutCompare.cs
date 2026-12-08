@@ -135,6 +135,25 @@ public static class LayoutCompare
                 cl = mapped.Left; ct = mapped.Top; cr = mapped.Right; cb = mapped.Bottom;
             }
             Union(clientBoxes, nodeId, cl, ct, cr, cb);
+            // A block hoisted out of a split inline (CSS 2.1
+            // 9.2.1.1) counts into each split ancestor's reported
+            // box: Chrome's getBoundingClientRect for the broken
+            // inline spans its pieces AND the block between them.
+            if (fragment.SplitUnionFor is { } splitTargets)
+            {
+                foreach (var target in splitTargets)
+                {
+                    if (target == nodeId) continue;
+                    Union(layoutBoxes, target, r.X, r.Y, r.X + r.Width, r.Y + r.Height);
+                    double tl = r.X, tt = r.Y, tr = r.X + r.Width, tb = r.Y + r.Height;
+                    if (transforms is not null && transforms.TryGetValue(target, out var targetMatrix))
+                    {
+                        var mapped = targetMatrix.MapRect(new SKRect((float)r.X, (float)r.Y, (float)(r.X + r.Width), (float)(r.Y + r.Height)));
+                        tl = mapped.Left; tt = mapped.Top; tr = mapped.Right; tb = mapped.Bottom;
+                    }
+                    Union(clientBoxes, target, tl, tt, tr, tb);
+                }
+            }
         }
 
         var descendants = document.Descendants(document.DocumentNode);

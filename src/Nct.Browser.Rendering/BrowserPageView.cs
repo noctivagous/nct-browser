@@ -5021,12 +5021,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
             foreach (var fragment in layout.Fragments)
             {
-                if (fragment.SourceNodeId != nodeId) continue;
+                // A block hoisted out of a split inline (CSS 2.1
+                // 9.2.1.1) also counts into each split ancestor's
+                // rect: the broken inline's reported box spans its
+                // pieces and the block between them.
+                bool counts = fragment.SourceNodeId == nodeId
+                    || (fragment.SplitUnionFor is { } splitTargets && ContainsId(splitTargets, nodeId));
+                if (!counts) continue;
                 var box = fragment.BorderBox;
                 left = Math.Min(left, box.X); top = Math.Min(top, box.Y);
                 right = Math.Max(right, box.X + box.Width); bottom = Math.Max(bottom, box.Y + box.Height);
             }
             return double.IsFinite(left) ? (left, top, right - left, bottom - top) : null;
+        }
+
+        private static bool ContainsId(IReadOnlyList<string> ids, string nodeId)
+        {
+            for (int i = 0; i < ids.Count; i++) if (ids[i] == nodeId) return true;
+            return false;
         }
 
         public (double X, double Y, double Width, double Height) GetViewportRect()
