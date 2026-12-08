@@ -1031,6 +1031,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 : ImageSelection.SelectImageUrl(element, new CssMediaContext(viewportWidth, viewportHeight));
             if (src is { Length: > 0 }) targets.Add((element.Id, src));
         }
+        // Background layer images are collection targets too, keyed
+        // by layer (BackgroundPaint.BackgroundKey): this same pass
+        // fetches and decodes them into the same store, and the
+        // painter looks them up by key. The styles are the context's
+        // current computed set -- publication has run by the time a
+        // collection pass starts, and the post-script passes
+        // re-snapshot against the refreshed set.
+        if (context.Styles is { } styles)
+        {
+            foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
+            {
+                if (!styles.TryGetValue(element.Id, out var style)) continue;
+                var backgroundImage = style.Get("background-image");
+                if (backgroundImage is null) continue;
+                var layers = BackgroundPaint.SplitLayers(backgroundImage);
+                for (int layerIndex = 0; layerIndex < layers.Count; layerIndex++)
+                    if (BackgroundPaint.ExtractUrl(layers[layerIndex]) is { Length: > 0 } url)
+                        targets.Add((BackgroundPaint.BackgroundKey(element.Id, layerIndex), url));
+            }
+        }
         return targets;
     }
 
@@ -6149,7 +6169,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var selectionRects = snapshot is null && context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
                     ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
-                FragmentPainter.Paint(canvas, laidOut, styles, images: ImageLookupFor(context), background: snapshot?.Background ?? PageBackground(), svgRoots: snapshot is null ? context.SvgRoots : null, document: snapshot is null ? context.Document : null, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, snapshot), popup: snapshot is null ? PopupPaintOf(context) : null,
+                FragmentPainter.Paint(canvas, laidOut, styles, images: ImageLookupFor(context), backgroundImages: ImageLookupFor(context), background: snapshot?.Background ?? PageBackground(), svgRoots: snapshot is null ? context.SvgRoots : null, document: snapshot is null ? context.Document : null, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, snapshot), popup: snapshot is null ? PopupPaintOf(context) : null,
                     selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
                     cullRect: visibleRect, shadowNodes: snapshot is null ? ShadowNodesFor(context, laidOut) : null,
                     composedTransforms: snapshot?.Transforms ?? context.Committed?.Transforms, legendGaps: snapshot?.LegendGaps,
@@ -6181,7 +6201,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         var currentLayout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
-        return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: ImageLookupFor(context),
+        return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: ImageLookupFor(context), backgroundImages: ImageLookupFor(context),
             background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
     }
 
@@ -6193,7 +6213,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var height = Math.Max(1, Math.Ceiling(Math.Max(layout.ContentHeight, LastViewportHeight)));
         using var recorder = new SKPictureRecorder();
         var canvas = recorder.BeginRecording(new SKRect(0, 0, (float)viewportWidth, (float)height));
-        FragmentPainter.Paint(canvas, layout, context.Styles!, images: ImageLookupFor(context),
+        FragmentPainter.Paint(canvas, layout, context.Styles!, images: ImageLookupFor(context), backgroundImages: ImageLookupFor(context),
             background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document,
             controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
         PaintChildFrames(canvas, context);

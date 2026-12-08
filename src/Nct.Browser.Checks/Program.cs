@@ -17119,6 +17119,93 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("234: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 235: background-image painting (leads backlog block A item 1 --
+// the user-leads investigation found background-image paints
+// NOTHING in NCT: cppreference's fade strip, weather.gov's tiling
+// strip, the NPS hero and Commons' sprites all rendered flat).
+// Two drops compounded: the images were never FETCHED (the
+// collection pass enumerated only img and image-input elements),
+// and the painter handed the computed value to the gradient
+// painter, which paints only linear gradients. Background layer
+// images are now collection targets keyed by node and layer; the
+// background shorthand expands to all eight longhands in the
+// cascade (its per-layer position/size/repeat/origin/clip were
+// previously dropped); and BackgroundPaint paints each layer --
+// url() tiles at their concrete size and position offset, tiled
+// per the repeat mode over the layer's origin box and clipped to
+// its clip box, gradients through the existing seam -- in reverse
+// order over the background color (itself clipped by the bottom
+// layer's clip). The tile is a 40x40 red/blue split with a white
+// dot at its origin corner; the stripes image is 90x30 in three
+// vertical bands. Expectations are the CSS Backgrounds contract
+// on these fixtures; the live pages are before/after sampled in
+// the tranche record.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var bg235Fetcher = new Bg235Fetcher();
+    using var bg235View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), bg235Fetcher), bg235Fetcher, networkGrant);
+    await bg235View.NavigateAsync(new Uri("http://bg235.test/"));
+    for (var i = 0; i < 300 && bg235View.ImageCount < 16; i++) { bg235View.PumpScriptTasks(); await Task.Delay(10); }
+    bg235View.Relayout(1280, 2048);
+    var bg235Boxes = new Dictionary<string, Nct.Layout.Rect>();
+    foreach (var el in bg235View.Document!.Descendants(bg235View.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") is not null))
+    {
+        var frag = bg235View.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == el.Id && f.Text is null);
+        if (frag is not null) bg235Boxes[el.GetAttribute("id")!] = frag.BorderBox;
+    }
+    using var bg235Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1280, 2048));
+    bg235View.Paint(bg235Surface.Canvas, 1280);
+    bg235Surface.Canvas.Flush();
+    using var bg235Snapshot = bg235Surface.Snapshot();
+    using var bg235Bitmap = SkiaSharp.SKBitmap.FromImage(bg235Snapshot);
+    SkiaSharp.SKColor Px235(string id, int dx, int dy) => bg235Bitmap.GetPixel((int)(bg235Boxes[id].X + dx), (int)(bg235Boxes[id].Y + dy));
+    bool Is235(SkiaSharp.SKColor p, int r, int g, int b) =>
+        Math.Abs(p.Red - r) <= 6 && Math.Abs(p.Green - g) <= 6 && Math.Abs(p.Blue - b) <= 6;
+    bool Red235(SkiaSharp.SKColor p) => Is235(p, 255, 0, 0);
+    bool Blue235(SkiaSharp.SKColor p) => Is235(p, 0, 0, 255);
+    bool Body235(SkiaSharp.SKColor p) => Is235(p, 16, 16, 16);
+    bool White235(SkiaSharp.SKColor p) => Is235(p, 255, 255, 255);
+
+    Check(Bg235Fetcher.Requested.ContainsKey("/tile.png") && Bg235Fetcher.Requested.ContainsKey("/stripes.png"),
+        "235: the collection pass fetches background layer images (the pre-fix pass enumerated only img/input elements)");
+    Check(White235(Px235("g1", 1, 1)) && Red235(Px235("g1", 10, 20)) && Blue235(Px235("g1", 30, 20)) && Body235(Px235("g1", 45, 20)) && Body235(Px235("g1", 10, 50)),
+        $"235: a no-repeat background paints one tile at the origin (g1 dot {Px235("g1", 1, 1)}, left {Px235("g1", 10, 20)}, right {Px235("g1", 30, 20)}, past-x {Px235("g1", 45, 20)}, past-y {Px235("g1", 10, 50)})");
+    Check(Red235(Px235("g2", 45, 20)) && Red235(Px235("g2", 10, 50)) && Blue235(Px235("g2", 190, 90)),
+        $"235: the default repeat tiles both axes (g2 x {Px235("g2", 45, 20)}, y {Px235("g2", 10, 50)}, far {Px235("g2", 190, 90)})");
+    Check(Red235(Px235("g3", 45, 20)) && Body235(Px235("g3", 10, 50)),
+        $"235: repeat-x tiles only horizontally (g3 x {Px235("g3", 45, 20)}, y {Px235("g3", 10, 50)})");
+    Check(Red235(Px235("g4", 10, 50)) && Body235(Px235("g4", 45, 20)),
+        $"235: repeat-y tiles only vertically (g4 y {Px235("g4", 10, 50)}, x {Px235("g4", 45, 20)})");
+    Check(Is235(Px235("g5", 50, 50), 0, 200, 0) && Is235(Px235("g5", 50, 5), 0, 200, 0) && Is235(Px235("g5", 5, 50), 0, 200, 0),
+        $"235: background-size cover crops to the middle stripe at position 50% (g5 mid {Px235("g5", 50, 50)}, top {Px235("g5", 50, 5)}, left {Px235("g5", 5, 50)})");
+    Check(Is235(Px235("g6", 50, 50), 0, 200, 0) && Red235(Px235("g6", 10, 50)) && Blue235(Px235("g6", 90, 50)) && Body235(Px235("g6", 50, 5)) && Body235(Px235("g6", 50, 95)),
+        $"235: background-size contain letterboxes the whole image (g6 mid {Px235("g6", 50, 50)}, left {Px235("g6", 10, 50)}, right {Px235("g6", 90, 50)}, above {Px235("g6", 50, 5)}, below {Px235("g6", 50, 95)})");
+    Check(Red235(Px235("g7", 25, 50)) && Blue235(Px235("g7", 75, 50)) && Body235(Px235("g7", 150, 50)),
+        $"235: background-size 50% 100% stretches the tile to the percentage box (g7 left {Px235("g7", 25, 50)}, right {Px235("g7", 75, 50)}, past {Px235("g7", 150, 50)})");
+    Check(Blue235(Px235("g8", 195, 95)) && Red235(Px235("g8", 165, 65)) && Body235(Px235("g8", 100, 50)),
+        $"235: position right bottom anchors the tile to the far corner (g8 far {Px235("g8", 195, 95)}, near {Px235("g8", 165, 65)}, mid {Px235("g8", 100, 50)})");
+    Check(Red235(Px235("g9", 90, 50)) && Blue235(Px235("g9", 110, 50)) && Body235(Px235("g9", 50, 50)),
+        $"235: position 50% 50% centers by the free-space formula (g9 left {Px235("g9", 90, 50)}, right {Px235("g9", 110, 50)}, off {Px235("g9", 50, 50)})");
+    Check(Red235(Px235("g10", 90, 10)) && Red235(Px235("g10", 90, 50)) && Is235(Px235("g10", 10, 50), 32, 33, 36) && Is235(Px235("g10", 150, 50), 32, 33, 36),
+        $"235: the inline shorthand carries color, image, repeat-y and center (the weather.gov shape) (g10 col-a {Px235("g10", 90, 10)}, col-b {Px235("g10", 90, 50)}, side-a {Px235("g10", 10, 50)}, side-b {Px235("g10", 150, 50)})");
+    Check(White235(Px235("g11", 10, 20)),
+        $"235: the first layer paints on top (an opaque gradient hides the image below it) (g11 {Px235("g11", 10, 20)})");
+    Check(Red235(Px235("g11b", 10, 20)) && White235(Px235("g11b", 100, 20)),
+        $"235: with the order swapped the image paints and the gradient shows past it (g11b tile {Px235("g11b", 10, 20)}, past {Px235("g11b", 100, 20)})");
+    Check(Body235(Px235("g12", 15, 15)) && Blue235(Px235("g12", 35, 35)),
+        $"235: background-clip content-box keeps the image out of the padding ring (g12 ring {Px235("g12", 15, 15)}, content {Px235("g12", 35, 35)})");
+    Check(White235(Px235("g13", 31, 31)) && Body235(Px235("g13", 15, 15)) && Body235(Px235("g13", 35, 75)),
+        $"235: background-origin content-box starts the tile at the content corner (g13 dot {Px235("g13", 31, 31)}, ring {Px235("g13", 15, 15)}, below {Px235("g13", 35, 75)})");
+    Check(Body235(Px235("g14", 41, 20)) && Red235(Px235("g14", 45, 20)),
+        $"235: repeat space distributes the slack as gaps (g14 gap {Px235("g14", 41, 20)}, tile {Px235("g14", 45, 20)})");
+    Check(Blue235(Px235("g15", 41, 20)) && Red235(Px235("g15", 43, 20)),
+        $"235: repeat round rescales the tile to a whole count (g15 first {Px235("g15", 41, 20)}, second {Px235("g15", 43, 20)})");
+    Check(Px235("g16", 10, 50).Red > 200 && Px235("g16", 10, 50).Blue < 70 && Px235("g16", 190, 50).Blue > 200 && Px235("g16", 190, 50).Red < 70,
+        $"235: a shorthand-carried linear gradient still paints (g16 start {Px235("g16", 10, 50)}, end {Px235("g16", 190, 50)})");
+}
+else Console.WriteLine("235: skipped (native engines unavailable)");
+
 
 
 
@@ -22678,6 +22765,105 @@ sealed class Grad221Fetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Section 235's fetcher: one page of background-image
+/// fixtures over two generated PNGs -- a 40x40 tile (red left
+/// half, blue right half, white dot at the origin corner) and a
+/// 90x30 three-stripe image. Requested paths are recorded so the
+/// section can pin that the collection pass FETCHES background
+/// layer images (the pre-fix pass enumerated only img/input
+/// elements).</summary>
+sealed class Bg235Fetcher : PageFetcher
+{
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Requested = new();
+
+    private static byte[] Tile()
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(40, 40));
+        var canvas = surface.Canvas;
+        using var red = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(255, 0, 0) };
+        using var blue = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0, 0, 255) };
+        using var white = new SkiaSharp.SKPaint { Color = SkiaSharp.SKColors.White };
+        canvas.DrawRect(new SkiaSharp.SKRect(0, 0, 20, 40), red);
+        canvas.DrawRect(new SkiaSharp.SKRect(20, 0, 40, 40), blue);
+        canvas.DrawRect(new SkiaSharp.SKRect(0, 0, 4, 4), white);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private static byte[] Stripes()
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(90, 30));
+        var canvas = surface.Canvas;
+        using var red = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(255, 0, 0) };
+        using var green = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0, 200, 0) };
+        using var blue = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0, 0, 255) };
+        canvas.DrawRect(new SkiaSharp.SKRect(0, 0, 30, 30), red);
+        canvas.DrawRect(new SkiaSharp.SKRect(30, 0, 60, 30), green);
+        canvas.DrawRect(new SkiaSharp.SKRect(60, 0, 90, 30), blue);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#101010}
+div{width:200px;height:100px}
+#g1{background-image:url(/tile.png);background-repeat:no-repeat}
+#g2{background-image:url(/tile.png)}
+#g3{background-image:url(/tile.png);background-repeat:repeat-x}
+#g4{background-image:url(/tile.png);background-repeat:repeat-y}
+#g5{width:100px;height:100px;background-image:url(/stripes.png);background-size:cover;background-position:50% 50%;background-repeat:no-repeat}
+#g6{width:100px;height:100px;background-image:url(/stripes.png);background-size:contain;background-position:50% 50%;background-repeat:no-repeat}
+#g7{background-image:url(/tile.png);background-size:50% 100%;background-repeat:no-repeat}
+#g8{background-image:url(/tile.png);background-repeat:no-repeat;background-position:right bottom}
+#g9{background-image:url(/tile.png);background-repeat:no-repeat;background-position:50% 50%}
+#g11{background-image:linear-gradient(rgb(255,255,255), rgb(255,255,255)), url(/tile.png);background-repeat:no-repeat}
+#g11b{background-image:url(/tile.png), linear-gradient(rgb(255,255,255), rgb(255,255,255));background-repeat:no-repeat}
+#g12{padding:20px;border:10px solid #000000;background-image:url(/tile.png);background-clip:content-box}
+#g13{padding:20px;border:10px solid #000000;background-image:url(/tile.png);background-repeat:no-repeat;background-origin:content-box}
+#g14{width:210px;height:40px;background-image:url(/tile.png);background-repeat:space}
+#g15{width:210px;height:40px;background-image:url(/tile.png);background-repeat:round}
+#g16{background:linear-gradient(to right, rgb(255,0,0), rgb(0,0,255))}
+</style></head><body>
+<div id="g1"></div><div id="g2"></div><div id="g3"></div><div id="g4"></div>
+<div id="g5"></div><div id="g6"></div><div id="g7"></div><div id="g8"></div>
+<div id="g9"></div>
+<div id="g10" style="width:200px;height:100px;background:#202124 url(/tile.png) repeat-y center"></div>
+<div id="g11"></div><div id="g11b"></div><div id="g12"></div><div id="g13"></div>
+<div id="g14"></div><div id="g15"></div><div id="g16"></div>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        Requested[uri.AbsolutePath] = 0;
+        return uri.AbsolutePath switch
+        {
+            "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+            "/tile.png" => new FetchedPage(uri, 200, "image/png", null, Tile()),
+            "/stripes.png" => new FetchedPage(uri, 200, "image/png", null, Stripes()),
+            _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+        };
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
 }
 
 /// <summary>Section 221's image fetcher: six SVG files whose

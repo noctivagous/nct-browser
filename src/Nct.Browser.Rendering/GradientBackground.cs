@@ -27,6 +27,16 @@ internal static class GradientBackground
     {
         if (backgroundImage is null || rect.Width <= 0 || rect.Height <= 0) return false;
         var layer = FirstLayer(backgroundImage.Trim());
+        return TryPaintLayer(canvas, rect, layer);
+    }
+
+    /// <summary>Paints one background layer's linear gradient over
+    /// the given rect (the layer's positioning area); the caller
+    /// clips to the layer's clip box. Non-gradient layers paint
+    /// nothing.</summary>
+    public static bool TryPaintLayer(SKCanvas canvas, SKRect rect, string layer)
+    {
+        if (rect.Width <= 0 || rect.Height <= 0) return false;
         bool repeating = layer.StartsWith("repeating-linear-gradient(", StringComparison.OrdinalIgnoreCase);
         if (!repeating && !layer.StartsWith("linear-gradient(", StringComparison.OrdinalIgnoreCase)) return false;
         int open = layer.IndexOf('(');

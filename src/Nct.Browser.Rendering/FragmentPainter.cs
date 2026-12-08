@@ -30,7 +30,7 @@ public static class PaintTrace
 
 public static class FragmentPainter
 {
-    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, double minHeight = 0, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null)
+    public static byte[] RenderPng(LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, double width, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, double minHeight = 0, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<string, SKImage?>? backgroundImages = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(styles);
@@ -39,7 +39,7 @@ public static class FragmentPainter
         using var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
         canvas.Clear(background ?? SKColors.White);
-        Paint(canvas, layout, styles, fontFamily, images, null, svgRoots, document, controls, popup);
+        Paint(canvas, layout, styles, fontFamily, images, null, svgRoots, document, controls, popup, backgroundImages: backgroundImages);
         using var image = SKImage.FromBitmap(bitmap);
         using var data = image.Encode(SKEncodedImageFormat.Png, 100);
         return data.ToArray();
@@ -78,7 +78,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -201,12 +201,14 @@ public static class FragmentPainter
                 if (ParseColor(style?.Get("background-color")) is { } bg && bg.Alpha > 0)
                 {
                     fill.Color = bg;
-                    canvas.DrawRect(skRect, fill);
+                    canvas.DrawRect(BackgroundPaint.ColorClipRect(fragment, skRect, style), fill);
                 }
-                // The background image paints above the color, below
-                // the border and content (CSS 2.1 painting order);
-                // only linear gradients are supported in this slice.
-                GradientBackground.TryPaint(canvas, skRect, style?.Get("background-image"));
+                // The background layers paint above the color,
+                // below the border and content (CSS 2.1 painting
+                // order): url() images from the collected resources
+                // and linear gradients, each layer with its own
+                // size, position, repeat, origin and clip.
+                BackgroundPaint.Paint(canvas, fragment, skRect, style, backgroundImages);
                 BoxShadow.PaintInset(canvas, skRect, style);
                 double borderWidth = BorderWidth(style);
                 if (fragment.SourceNodeId is { } imageNodeId && images?.Invoke(imageNodeId) is { } image)
