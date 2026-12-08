@@ -3593,3 +3593,25 @@ divergence is NCT's; it was deliberately left unfixed by section
 stylesheet parsing, where an unterminated string must drop the
 rule) and stands as its own remainder, owned by the script-facing
 parse.
+
+
+### Item 1 closed (2026-12-08)
+
+The module-deferral tranche (ledger section 250) closed item 1 of
+the "Not attempted here" list: parser-inserted module evaluation
+is re-scheduled to HTML semantics (browser ccd32f1, no engine
+change; gates Checks 3348 / 0, ParityChecks exit 0, kevlar
+1315 / 0). The reduction above is the fixture (Checks 250a): the
+pre-fix run reproduced it exactly (the module read its global
+undefined at readyState "loading"); post-fix the module reads it
+defined at "interactive", the deferred set (modules and classic
+defer scripts in one document-ordered queue) evaluates after the
+in-order classic pass and before DOMContentLoaded, and graph
+order within a module (dependencies before importers) is
+unchanged. The Tom's capture re-run on the tranche's boundary
+snapshot shows empty script diagnostics: LocaleSelector and
+RegionRedirectBanner evaluate, no module in the run fails. Item
+4 (the consent-wall /undefined/ base) stands as recorded -- the
+re-run's log shows the CMP bundles still fetched from literal
+/undefined/ URLs and answering 404, so the question is now
+directly observable but still unproven.
