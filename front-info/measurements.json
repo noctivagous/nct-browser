@@ -477,6 +477,171 @@
             },
             "snapshot": "20261208-022339-0cb94fe2",
             "viewport": "1280x800"
+        },
+        {
+            "bandPx": 8,
+            "browserRevision": "8668eff",
+            "chromeVersion": "158.0.8127.88",
+            "date": "2026-12-08",
+            "engineRevision": "74f3878",
+            "id": "group-b-census-2026-12-08",
+            "sites": {
+                "apple-com": {
+                    "medianEdgePx": 315.18,
+                    "paired": 1261,
+                    "status": "measured",
+                    "withinBand": 43,
+                    "withinBandShare": 3.4
+                },
+                "archives-gov": {
+                    "status": "not-measured"
+                },
+                "arxiv-org": {
+                    "status": "not-measured"
+                },
+                "commons-wikimedia-org": {
+                    "medianEdgePx": 25.59,
+                    "paired": 1327,
+                    "status": "measured",
+                    "withinBand": 396,
+                    "withinBandShare": 29.8
+                },
+                "debian-org": {
+                    "medianEdgePx": 301.64,
+                    "paired": 196,
+                    "status": "measured",
+                    "withinBand": 27,
+                    "withinBandShare": 13.8
+                },
+                "developer-mozilla-org": {
+                    "medianEdgePx": 355.36,
+                    "paired": 227,
+                    "status": "measured",
+                    "withinBand": 10,
+                    "withinBandShare": 4.4
+                },
+                "duckduckgo-com": {
+                    "status": "not-measured"
+                },
+                "en-cppreference-com": {
+                    "medianEdgePx": 26.6,
+                    "paired": 709,
+                    "status": "measured",
+                    "withinBand": 44,
+                    "withinBandShare": 6.2
+                },
+                "en-wikipedia-org": {
+                    "medianEdgePx": 5.24,
+                    "paired": 1083,
+                    "status": "measured",
+                    "withinBand": 605,
+                    "withinBandShare": 55.9
+                },
+                "github-com": {
+                    "status": "not-measured"
+                },
+                "gov-uk": {
+                    "medianEdgePx": 131.35,
+                    "paired": 436,
+                    "status": "measured",
+                    "withinBand": 8,
+                    "withinBandShare": 1.8
+                },
+                "gutenberg-org": {
+                    "status": "not-measured"
+                },
+                "html-spec-whatwg-org": {
+                    "status": "not-measured"
+                },
+                "kernel-org": {
+                    "status": "not-measured"
+                },
+                "loc-gov": {
+                    "medianEdgePx": 156.47,
+                    "paired": 247,
+                    "status": "measured",
+                    "withinBand": 16,
+                    "withinBandShare": 6.5
+                },
+                "mozilla-org": {
+                    "medianEdgePx": 4984.74,
+                    "paired": 20,
+                    "status": "measured",
+                    "withinBand": 0,
+                    "withinBandShare": 0.0
+                },
+                "nasa-gov": {
+                    "medianEdgePx": 8188.64,
+                    "paired": 663,
+                    "status": "measured",
+                    "withinBand": 11,
+                    "withinBandShare": 1.7
+                },
+                "news-ycombinator-com": {
+                    "medianEdgePx": 0.4,
+                    "paired": 729,
+                    "status": "measured",
+                    "withinBand": 727,
+                    "withinBandShare": 99.7
+                },
+                "nps-gov": {
+                    "medianEdgePx": 5376.64,
+                    "paired": 236,
+                    "status": "measured",
+                    "withinBand": 0,
+                    "withinBandShare": 0.0
+                },
+                "openstreetmap-org": {
+                    "status": "not-measured"
+                },
+                "python-org": {
+                    "medianEdgePx": 265.07,
+                    "paired": 437,
+                    "status": "measured",
+                    "withinBand": 0,
+                    "withinBandShare": 0.0
+                },
+                "rust-lang-org": {
+                    "medianEdgePx": 3.67,
+                    "paired": 176,
+                    "status": "measured",
+                    "withinBand": 126,
+                    "withinBandShare": 71.6
+                },
+                "slashdot-org": {
+                    "medianEdgePx": 20.1,
+                    "paired": 789,
+                    "status": "measured",
+                    "withinBand": 130,
+                    "withinBandShare": 16.5
+                },
+                "sqlite-org": {
+                    "medianEdgePx": 0.38,
+                    "paired": 112,
+                    "status": "measured",
+                    "withinBand": 105,
+                    "withinBandShare": 93.8
+                },
+                "tomshardware-com": {
+                    "status": "not-measured"
+                },
+                "usa-gov": {
+                    "medianEdgePx": 849.0,
+                    "paired": 296,
+                    "status": "measured",
+                    "withinBand": 5,
+                    "withinBandShare": 1.7
+                },
+                "weather-gov": {
+                    "medianEdgePx": 8.75,
+                    "paired": 192,
+                    "status": "measured",
+                    "withinBand": 77,
+                    "withinBandShare": 40.1
+                }
+            },
+            "snapshot": "20261208-053719-4196a66b",
+            "viewport": "1280x800"
         }
     ],
     "version": 1

@@ -10158,3 +10158,44 @@ Investigation (i) left five items standing after block A: bare links painting bl
 Boundary. Kevlar anchor holds: bb-replay rebuilt against this tree, pass done, 0 diagnostics, settled at 1315 elements -- identical. Refresh-shortcuts from the worktree: verified snapshot 20261208-053719-4196a66b (browser 8668eff / engine 74f3878, dirty=false). Live before/after evidence (before: snapshot 20261208-034336-95b9c258, the pre-block build; after: the final snapshot; captures in C:\dev\blkb on the rig): arXiv: pixels in the UA link blue (0,0,238) go 0 -> 527 in the sampled capture -- the bare links paint Chrome's colour, with the underline the decoration paint now draws. Lists, on a controlled page through the app itself (ul, ol start=3, an inside list): marker-zone ink goes 0 -> 69 dark pixels, and after the section 241 follow-up the reported li rects are bit-identical to the pre-block build (x 40, width 760) -- markers paint, item boxes do not move. On the live pages the li sets are unchanged in count (Wikipedia 213 matched, Slashdot 66); the boxes that moved there (Wikipedia 27 of 213, max 16.1px; Slashdot 4 of 66, max 14.3px) moved under the logical-property and range-query corrections in those pages' sheets, not under the marker mechanism, which the fixture and the control page pin as box-neutral. MDN: the range-gated rules were dropped at EVERY width before, and the captures show it -- at 800px, 55 of 306 matched elements move more than 40px from a collapsed stack (boxes at x 0, full width) to the structured layout; at 1280, 281 of 592 move, the (width > 1044px) side of the fold landing as well; the fixture pins the fold widths exactly (500px at 1280, 200px at 800). Apple: the first hero image shifts +640px (x -290 -> 350) -- the inset-inline-start:50% resolving against the 1280 viewport; the second section's images shift +317. Commons: unchanged, as section 245's disposition predicts -- the after capture's DOM still contains no cdx-radio content; the menu is unbuilt because skins.vector.js sits in the loader's error state, not because a sheet fails to apply.
 
 What remains, precisely. Item 5's remainder as recorded in its bullet (the skins.vector.js throwing statement, owned by the JavaScript-host programme). Text-decoration: non-solid styles paint as solid; skip-ink and underline-offset unmodelled. Lists: list-style-image url() unpainted (the type marker stands in); ordered counters are scoped to DOM-parent sibling groups, an approximation when items are scattered through wrappers. Logical properties: vertical writing modes untranslated. getComputedStyle returns declared values verbatim rather than canonicalized (a standing trait, fixture-visible). Final heads: browser main 8668eff (the block code at 8f5f9cc, the section 241 follow-up at 8668eff); engine main 74f3878.
+
+## Block step 10: Group B (rich) census (2026-12-08)
+
+Measurement and classification only; no product change. All
+sixteen rich sites under the controlled instrument (snapshot
+20261208-053719-4196a66b, browser 8668eff / engine 74f3878;
+median of 3; foundation band 8 px). Fourteen measured: 6423
+paired, 763 within band (11.9%), 1041 only-in-Chrome, 1531
+only-in-NCT. rust-lang.org is the best rich site (176 paired,
+71.6% within band); weather.gov 40.1%, Commons 29.8%. Two
+failure states, recorded not engineered around: WHATWG's NCT
+capture does not complete (two bounded attempts, peak 9.4 GB
+private, no dumps -- the lead-7 item with fresh numbers), and
+Tom's Hardware's capture fails deterministically in ~7 s with
+the script-stage exception "Index was outside the bounds of
+the array" (3 of 3 runs; the commissioned diagnosis now has a
+seconds-fast reproduction). The out-of-band mass clusters as
+R1 multi-column rows stacking to one column (nps/nasa/loc/
+usa.gov/MDN, ~1300+ boxes), R2 collapsed or hidden content
+laid out in flow (Commons' language list, Apple's nav
+flyouts, the USWDS banner on two .gov sites, python's #nojs,
+~1500 boxes plus page-wide steps), R3 script-state DOM
+divergence (mozilla.org pairs at only 20 boxes -- the two
+engines build different structures of the page; loc.gov's
+carousel clones and modal only-in-Chrome; Commons'
+#mf-content-links), R4 family-D text/line construction
+(cppreference's main table row accumulation -- which REFUTES
+the step-6 preview's "header-tools cluster" attribution;
+weather/rust/python), R5 a 1265 px layout basis on MDN and
+nasa.gov only (dw +15 on every full-width box), R6 flex rows
+distributing by content (debian/gov.uk/python), R7 SVG
+internals present in Chrome's dump only (instrument class),
+R8 control metrics (four live shapes added to S9-5's item),
+R9 table column distribution (Commons tagline), R10 gov.uk's
+visually-hidden skip link (+40 step). The R-order is the fix
+order for the next correction block. Full census:
+investigations (j); the run is appended to
+front-info/measurements.json as group-b-census-2026-12-08.
+Gates on the measured tree: Checks defaults 3309 / 0
+(attempt 1 the known AbortSignal flake at ok=212, attempt 2
+green; both on record), ParityChecks exit 0, kevlar 1315 / 0.

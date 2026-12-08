@@ -3021,3 +3021,272 @@ ledger's block B entry. Per-lead dispositions:
   skins.vector.js by instrumenting its execution (the loader does
   not expose the exception through its public state) -- owned by
   the JavaScript-host programme, not by a stylesheet block.
+
+## (j) Group B (rich) geometry census -- the sixteen rich sites
+
+- **Status:** Census complete (block step 10 of the simple-first
+  programme, 2026-12-08). Measurement and classification only; no
+  product change in this step. The backlog below (R1-R10, ordered
+  by share) is the fix order for the next correction block.
+- **Method (controlled instrument):** snapshot
+  `20261208-053719-4196a66b` (browser 8668eff / engine 74f3878,
+  dirty=false) vs Chrome for Testing 158.0.8127.88; UA pinned
+  identically on both engines (desktop Chrome 158 UA); 1280x800,
+  DSF 1; `--settle stable`, 60 s settle timeout; tolerance 1 px;
+  metrics are the layout category; the foundation band in force
+  is 8 px on every edge. Three runs per site; the recorded
+  figures are the median run's (by median edge error). The three
+  runs agree almost exactly per site (most are identical to the
+  box; commons' within-band count varies 396/402/396 and usa.gov's
+  paired count 283/296/296 on rotating content). Outputs in
+  `C:\dev\sf10` on the rig. Gates on the measured tree: Checks
+  defaults 3309 / 0 (attempt 1 died at the known AbortSignal
+  wall-clock flake at ok=212, exit 0xE0434352; attempt 2 green --
+  both attempts on record), ParityChecks exit 0, kevlar bb-replay
+  1315 elements / 0 diagnostics, JSC hash the sanctioned value.
+- **Headline metrics** (paired / within 1 px / within band /
+  band share / median edge error / height-exact / only-in-Chrome /
+  only-in-NCT):
+  - rust-lang.org: 176 / 24 / 126 / 71.6% / 3.67 / 55 / 0 / 0.
+  - weather.gov: 192 / 6 / 77 / 40.1% / 8.75 / 62 / 42 / 42.
+  - commons.wikimedia.org: 1327 / 117 / 396 / 29.8% / 25.59 /
+    1132 / 91 / 1025.
+  - debian.org: 196 / 18 / 27 / 13.8% / 301.64 / 73 / 2 / 0.
+  - loc.gov: 247 / 14 / 16 / 6.5% / 156.47 / 136 / 114 / 67.
+  - en.cppreference.com: 709 / 42 / 44 / 6.2% / 26.60 / 463 /
+    0 / 0.
+  - developer.mozilla.org: 227 / 9 / 10 / 4.4% / 355.36 / 135 /
+    133 / 24.
+  - apple.com: 1261 / 11 / 43 / 3.4% / 315.18 / 1073 / 51 / 9.
+  - gov.uk: 436 / 8 / 8 / 1.8% / 131.35 / 323 / 1 / 0.
+  - nasa.gov: 663 / 10 / 11 / 1.7% / 8188.64 / 206 / 59 / 18.
+  - usa.gov: 296 / 4 / 5 / 1.7% / 849.00 / 86 / 3 / 19.
+  - python.org: 437 / 0 / 0 / 0.0% / 265.07 / 119 / 32 / 12.
+  - nps.gov: 236 / 0 / 0 / 0.0% / 5376.64 / 30 / 92 / 54.
+  - mozilla.org: 20 / 0 / 0 / 0.0% / 4984.74 / 9 / 421 / 261.
+  - Aggregate over the fourteen measured sites: 6423 paired,
+    263 within 1 px, 763 within band (11.9%), 1041
+    only-in-Chrome, 1531 only-in-NCT. Two sites produced no
+    measurement at all (failure states below). For scale: Group A
+    closed its acceptance at 73.4% aggregate within band; the
+    rich group's 11.9% is a different population (script-heavy
+    marketing and application pages), not a regression -- no
+    Group A site moved.
+- **Failure states (no measurement exists):**
+  - **WHATWG (html.spec.whatwg.org): the NCT capture does not
+    complete.** Two attempts this census: the first ran 7.5
+    minutes to 9.0 GB private memory and was terminated by the
+    operator to protect the rig; the second, bounded at 240 s
+    by a watchdog, was killed at 240.8 s at 9,366 MB peak
+    private memory. Neither produced a dump. This is the lead-7
+    item with fresh numbers: a single layout pass over the
+    342k-element document costs ~130 s and the capture runs
+    repeated full passes while retaining memory. Recorded, not
+    engineered around; the options stand in investigation (i)
+    lead 7 ((1)+(4) harness-sized, (3) selector indexing
+    bounded, (2)/(5) programme-level).
+  - **Tom's Hardware: the NCT capture fails deterministically.**
+    All three runs exit 1 in ~7 s with stderr "NCT Browser:
+    Index was outside the bounds of the array." and no dumps --
+    the script-stage exception the corpus admission check found
+    (2026-12-07), now firing earlier than the admission
+    attempts (15.4 s / 6.7 s) and identically every run. The
+    December 4 sentinel had NCT loading this page in 52.5 s.
+    Owned by the commissioned Tom's Hardware diagnosis, which
+    now has a deterministic, seconds-fast reproduction.
+- **Clusters** (cause / sites / scale / signature / confidence).
+  The rich group's mass is NOT one mechanism: it is two
+  structural classes (column rows and collapsed content), one
+  DOM class (script state), and a tail of text, width-basis,
+  control and instrument items.
+  - R1 **Multi-column rows stack to a single full-width
+    column.** nps.gov, nasa.gov, loc.gov, usa.gov, MDN. The
+    largest geometry class: nps.gov's card grid is 379 px
+    columns in Chrome, 1136 px stacked in NCT (#main dh
+    +5376 of the page's +5748); nasa.gov's article blocks
+    repeat the shape down the page (#primary dh +23844; the
+    hero's two 608 px columns become one 1232 px column);
+    loc.gov's section-4 grid (ul 915 tall in Chrome, 12888 in
+    NCT, dh +11973); usa.gov's icon-link row (li 256 px across
+    in Chrome, 1024 px stacked in NCT) and its footer nav;
+    MDN's content sits at x=0 full width where Chrome has a
+    248 px sidebar offset and a 768 px column. The
+    constructions differ per site -- USWDS grid classes
+    (usa.gov), CommonSpot gridRow/gridCol (nps.gov), WordPress
+    block columns (nasa.gov), MDN's sidebar grid, loc.gov's
+    card grid -- so the fixture question is per construction:
+    a minimal page in that construction at 1280; does the
+    column mechanism (grid template/span, flex basis, float)
+    engage in NCT, and if not, which input (the template
+    value form, the span form, a min-width gate) is dropped?
+    Pattern PROVEN by the rects on five sites; the per-site
+    input is the fixture's job. ~1300+ out-of-band boxes.
+  - R2 **Collapsed or hidden content is laid out in flow.**
+    commons.wikimedia.org, apple.com, usa.gov, nps.gov,
+    python.org. The Vector language list on Commons: the ul
+    is 268 tall in Chrome, 10305 in NCT; ~341 items (1023
+    li/a/span boxes) have no Chrome counterpart, and
+    #vector-main-menu is 837 tall in Chrome, 10833 in NCT.
+    Apple's globalnav flyouts: the submenu panels all sit at
+    y=0 in Chrome; in NCT they take successive in-flow
+    positions 44 px apart down the nav, their inner content
+    lays out ~950 px wide where Chrome's is ~46 px, and the
+    four largest submenu clusters alone own 220 out-of-band
+    boxes (the search submenu's height differs by -160). The USWDS banner on usa.gov is
+    52 tall in Chrome, 148 in NCT (its collapsed content in
+    flow, +96 step over the whole page), and its
+    #gov-banner-default subtree (19 boxes) exists only in
+    NCT; nps.gov carries the same banner (+112 step at the
+    page head). python.org boxes its #nojs banner (the page
+    head sits +48). The hiding inputs differ (a JS-managed
+    collapse -- the Commons menu system is the section 245
+    errored skins.vector.js module's territory; a USWDS
+    hidden region; Apple's flyout positioning) -- fixture
+    per input: the served markup and sheet for the region;
+    which rule bounds or positions it in Chrome, and why
+    that rule does not reach NCT's layout. PROVEN as a class
+    by the rects; per-input cause is the fixture's job.
+    ~1500 boxes plus three page-wide steps.
+  - R3 **Script-state DOM divergence** (content one engine's
+    DOM has and the other's does not, beyond R2's in-flow
+    cases). mozilla.org is the extreme: 20 paired, against
+    441 Chrome boxes and 281 NCT boxes --
+    Chrome's main is 6098 tall built of div sections and a
+    #gallery (73 boxes only-in-Chrome); NCT's main is 1224
+    tall built around a single section subtree (162 boxes
+    only-in-NCT); the trees are two structures of the same
+    page and pair only at the wrapper. loc.gov: the rotating
+    banner's cloned slides exist only in Chrome, its
+    campaign modal only in Chrome (114 only-in-Chrome total),
+    while NCT boxes a different banner subtree (26).
+    Commons: the #mf-content-links blocks (~88 boxes) exist
+    only in Chrome. MDN: the navigation popup's two halves
+    split across the engines (NCT boxes the popup nav,
+    Chrome the search button and user menu). nasa.gov: a
+    mobile navigation trigger exists only in NCT, a second
+    header only in Chrome. Fixture question (shared with the
+    Tom's diagnosis's item 1): for each site, is the served
+    HTML equivalent, and which script round builds the
+    divergent subtree in the engine that has it? PROVEN as
+    a class; per-site reduction is the diagnosis-shaped work,
+    not a layout fix.
+  - R4 **Text measurement and line breaking (family D).**
+    en.cppreference.com, weather.gov, rust-lang.org,
+    python.org. cppreference's mass is its main content
+    table: a -15 step at #bodyContent's head, then row
+    heights lose a few px per row (tr dh -10 on a 590 px
+    row) accumulating to dy -54 by the third row and a
+    -28 total content height -- per-line loss inside table
+    cells full of link lists. weather.gov: the footer legal
+    text takes two more lines in NCT (+32), the topnav's
+    ninth item wraps to a second row, a forecast link wraps
+    at 69 px against Chrome's 110. rust-lang.org (the best
+    rich site at 71.6%): heading blocks measure 12-34 px
+    narrower in NCT and one paragraph wraps one line fewer
+    (dh -27) -- shrink-to-fit text widths. python.org's
+    slideshow code block: the pre is 442 wide / 120 tall in
+    NCT against 422 / 240 in Chrome. Fixture: multi-line
+    link-list table cells, a narrow legal column, and
+    heading text in the sites' fonts; is the per-line delta
+    in the line-height, the text advance, or the wrap
+    choice? ~700 boxes.
+  - R5 **A 1265 px layout basis on MDN and nasa.gov.** On
+    exactly these two sites Chrome's body is 1265 wide
+    against the stated 1280 viewport and every full-width
+    box carries dw +15 (NCT uses 1280); on the other twelve
+    measured sites both engines lay out at 1280. MDN: 227
+    paired, most carrying the +15. nasa.gov: the same +15
+    under its R1 mass. Fixture: a minimal long page under
+    this instrument -- when does Chrome lay out at 1265
+    (a classic-scrollbar basis the page itself triggers?),
+    and should NCT's layout width follow the same rule?
+    PROVEN as an observation; cause open.
+  - R6 **Flex rows distribute by content instead of the
+    container.** debian.org, gov.uk, python.org. debian's
+    two-column section is 640/640 in Chrome and 942/1066 in
+    NCT (the pair overflows the 1280 container); its
+    article strip follows (articles 900 against 598, their
+    images at a different ratio, 855x420 against 568x371).
+    gov.uk's header search form is 960 wide in NCT against
+    630 (its button wrapper takes the full row and pushes
+    the button to the next line). python.org's nav wraps
+    its sixth item to a second row and its header search
+    region is 155 tall against 101. Fixture: a flex row of
+    content-rich columns and a search form row; which of
+    basis, shrink, or the min-content floor NCT mis-states.
+    (debian's image ratio is a second fixture: the article
+    figure's aspect rule against the img's natural ratio.)
+  - R7 **SVG internals in the layout dumps (instrument
+    class).** Chrome's dump boxes SVG child elements that
+    NCT's dump does not emit: MDN 103 TSPAN (+ TEXT /
+    TEXTPATH), nps.gov 19 PATH + 15 SVG + 10 USE, nasa.gov
+    G elements. These inflate only-in-Chrome and depress
+    pairing without any geometry being wrong. Fixture: an
+    inline SVG with text and paths; which child boxes does
+    each dump emit? Owned by the dump, not the engine's
+    layout. ~150 boxes.
+  - R8 **Control metrics (the S9-5 standing item, now with
+    census shares).** gov.uk's cookie-banner buttons are
+    57 tall in NCT against 38 (+19 of its page-head step);
+    python.org's search field is 18 against 37; nps.gov's
+    nav toggle 60 against 42; loc.gov's header toggle 48
+    against 38. Small box counts, but each sits at a page
+    head and its delta becomes a page-wide dy step. The
+    calibration fixture set already exists as S9-5's
+    question; the census adds four live shapes.
+  - R9 **Table column distribution (commons tagline).**
+    The Commons header table's two cells are 546/426 in
+    Chrome, 588/384 in NCT (dw -/+42, and the inner list
+    rides 42 higher). Sections 219/223 closed the unsized
+    and specified forms this resembles; this instance's
+    input mix is the fixture question. ~50 boxes, one site.
+  - R10 **The gov.uk skip link (visually-hidden utility).**
+    body > a is 1x1 in Chrome and a 1280x40 in-flow bar in
+    NCT: +40 of gov.uk's +59 header step (the cookie
+    banner's controls own the other +19, R8). One element,
+    one site, page-wide downstream. Fixture: the
+    govuk-skip-link class shape (absolute positioning +
+    1 px size + clipping); which declaration NCT drops.
+- **Instrument notes.** (i) weather.gov's 42/42 unpaired
+  boxes are a pairing offset, not missing content: one extra
+  body-level div early in NCT shifts every sibling's
+  nth-of-type index (the tag histograms of the two unpaired
+  sets are identical: DIV 25 / A 9 / IMG 7 / SPAN 1); the
+  underlying div difference is real (NCT's div is 60 tall at
+  y=0, Chrome's corresponding sliver 10 at y=60) and is
+  recorded with weather's R4/R2 shares. nasa.gov's header
+  pairing offset (header:nth-of-type(2) in Chrome against
+  nth-of-type(1) in NCT) is the same class. (ii) The batch's
+  first, aborted attempt produced one Chrome-side capture
+  failure (debian.org's Chrome dump was an about:blank page)
+  -- transient; the three recorded runs are clean and agree.
+  (iii) apple.com's delta-carrying element count (1317)
+  exceeds its paired count (1261); the headline figures use
+  the summary's compared count, as every prior record does.
+- **Movement against prior partial measurements.**
+  cppreference: the step-6 preview read 709 paired / 20
+  within / median 26.78 / height-exact 462 and attributed
+  the residue to a "header-tools cluster". The census reads
+  709 / 42 / 26.60 / 463 -- within-1px doubled across the
+  blocks A/B era, median and height-exact unchanged -- and
+  the drill REFUTES the preview's attribution: the mass is
+  the main content table's row accumulation (R4), not the
+  header tools. The leads' observations all reproduce:
+  Apple's flyouts (R2), the Commons menu state (R2/R3,
+  section 245's module), MDN's fold (its layout engages --
+  MDN's residue is the sidebar grid and the popup, R1/R3,
+  not the range-query fold section 243 fixed), weather.gov
+  and nps.gov's background strips paint (their residue is
+  geometry, R1/R4). mozilla.org is the census's surprise:
+  no prior record suggested the page would pair at only 20
+  boxes.
+- **What the census does not show.** Paint is not measured
+  here (the block A/B paint items stand on their own pixel
+  evidence). Script-state clusters (R3, and R2's JS-managed
+  inputs) are classified, not reduced: reducing them is the
+  JavaScript-host programme's work, and the Tom's Hardware
+  diagnosis is its first commissioned instance. The band
+  verdict for Group B is not a stage gate: no rich site is
+  at the foundation band, and the stage's acceptance remains
+  a Group A question; Group B's correction block works the
+  R-order above.
