@@ -6413,14 +6413,18 @@ internal sealed class DomBindings : IDisposable
     /// <summary>Element.closest (S5): the selector core
     /// CallMatches uses, walked over the element and its element
     /// ancestors.</summary>
-    /// <summary>Parses a script-supplied selector; a rejection is
+    /// <summary>Parses a script-supplied selector LIST (section
+    /// 247): querySelector, querySelectorAll, matches and closest
+    /// all take a list, so the parse is BrowserSelector.ParseList
+    /// -- a single complex selector is a one-member list, and any
+    /// invalid member fails the whole list. A rejection is
     /// logged with the selector text before the exception continues
     /// to the script (the stylesheet path has always logged its
     /// skipped selectors; the script path was silent, which made
     /// "Unsupported selector syntax" diagnostics unactionable).</summary>
-    private static BrowserSelector ParseSelectorLogged(string selectorText)
+    private static BrowserSelectorList ParseSelectorLogged(string selectorText)
     {
-        try { return BrowserSelector.Parse(selectorText); }
+        try { return BrowserSelector.ParseList(selectorText); }
         catch (FormatException ex) { BrowserDebugLog.Log("selector", $"unsupported selector '{selectorText}': {ex.Message}"); throw; }
     }
 
@@ -9132,7 +9136,7 @@ internal sealed class DomBindings : IDisposable
                 var shadowInfo = "shadow=n/a";
                 if (shadow is not null)
                 {
-                    var inShadow = BrowserSelector.Parse(sel).QueryAll(doc, shadow).FirstOrDefault();
+                    var inShadow = BrowserSelector.ParseList(sel).QueryAll(doc, shadow).FirstOrDefault();
                     shadowInfo = $"shadowChildren={shadow.Children.Count} inShadow={(inShadow is null ? "null" : inShadow.Name + "#" + inShadow.Id)}";
                 }
                 BrowserDebugLog.Log("qstrace", $"QS sel={(sel.Length > 40 ? sel.Substring(0, 40) : sel)} recv kind={node.Kind} name={node.Name ?? "<null>"} id={node.Id} isShadow={(doc.HostOf(node) is not null)} isFrag={target.Bindings.fragmentIds.Contains(node.Id)} hasShadow={(shadow is not null)} {shadowInfo} found={(found is null ? "null" : found.Name + "#" + found.Id)}");
