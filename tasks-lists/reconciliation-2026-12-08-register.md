@@ -596,7 +596,7 @@ Entries: 119 -- DONE 41 / PARTIAL 21 / OPEN 47 / SUPERSEDED 3 / DECISION OWED 1 
 | LED-54 | Section 205 monospace residual recorded class, untouched | PARTIAL | investigation | Checks section 205; Recon 7.8 | 7.8 |
 | LED-55 | Section 221 SVG gradients done, wider SVG paint boundary remains | PARTIAL | implementation | Checks section 221; Recon 7.4 | 7.4 |
 | LED-56 | Group A stage acceptance criterion still open, step-9 residue | OPEN | standing-obligation | Step-9 residue; Recon Group 1 | 1 |
-| LED-57 | S9-5 general control-metrics calibration tranche owed | OPEN | implementation | Section 230ff; Recon 1.1 | 1.1 |
+| LED-57 | S9-5 general control-metrics calibration tranche owed | DONE | implementation | Section 230ff; Recon 1.1; closed by sections 260-261 (2026-12-08) | 1.1 |
 | LED-58 | W9-2 #mp-itn single-link wrap characterized not isolated | DONE | investigation | Section 230; Recon 1.2; closed by section 257 (2026-12-08) | 1.2 |
 | LED-59 | W9-2 .hlist distribution and trailing-separator centring offset | DONE | implementation | Section 230; Recon 1.2; closed by section 257 (2026-12-08) | 1.2 |
 | LED-60 | Flex/grid-item height vs overflowing floated descendant, BFC containment | DONE | investigation | Section 230; Recon 1.2; closed by section 257 (2026-12-08) | 1.2 |
