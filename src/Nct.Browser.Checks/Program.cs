@@ -18048,6 +18048,97 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("module deferral checks passed");
 }
 else Console.WriteLine("250: skipped (no Lexbor/JSC)");
+// ---------------------------------------------------------------------
+// 251: the flex-flow shorthand expands (Group B correction block,
+// census item R1 -- the USWDS constructions). Chrome 158, measured
+// on a probe page: a flex container whose base rule sets
+// flex-direction: column and whose only row switch is
+// "flex-flow: row wrap" inside @media (min-width: 480px) lays its
+// items in a row at 1280 -- USWDS's how-button list is exactly this
+// shape (with flex: 1 1 50% at 480px and flex: 1 1 0% plus
+// flex-wrap: nowrap at 1024px, the four buttons read 316 wide in
+// one row). flex-flow alone also wraps ("flex-flow: wrap" on a
+// 500px row of 200px items puts the third item on a second line)
+// and alone stacks ("flex-flow: column"); the two keywords commute
+// ("wrap row" is row + wrap); a var() carrying the shorthand
+// expands after substitution. NCT's cascade offered no flex-flow
+// expansion on any path -- the declaration set the shorthand
+// property itself, which no consumer reads -- so the direction
+// switch never happened and every such row stacked full-width
+// (usa.gov's how-button list and footer rows, the census's R1
+// USWDS share). The fix expands flex-flow at offer time and in
+// the var() resolution pass, each omitted group resetting to its
+// initial value as a shorthand does.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var flow251Fetcher = new Flow251Fetcher();
+    using var flow251View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), flow251Fetcher), flow251Fetcher, networkGrant);
+    await flow251View.NavigateAsync(new Uri("http://flow251.test/"));
+    flow251View.Relayout(1280, 800);
+    double FX251(string id) => double.Parse((string)flow251View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double FY251(string id) => double.Parse((string)flow251View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    double FW251(string id) => double.Parse((string)flow251View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double FH251(string id) => double.Parse((string)flow251View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(FW251("h1") - 316) < 0.6 && Math.Abs(FX251("h2") - FX251("h1") - 316) < 0.6
+        && Math.Abs(FX251("h4") - FX251("h1") - 948) < 0.6 && Math.Abs(FY251("h4") - FY251("h1")) < 0.6 && Math.Abs(FH251("hl") - 50) < 0.6,
+        $"251: the how-button shape rows up through flex-flow alone (h1 w {FW251("h1")}, h2 step {FX251("h2") - FX251("h1")}, h4 step {FX251("h4") - FX251("h1")}, hl h {FH251("hl")}, want 316/316/948/50)");
+    Check(Math.Abs(FX251("w3") - FX251("w1")) < 0.6 && Math.Abs(FY251("w3") - FY251("w1") - 30) < 0.6 && Math.Abs(FH251("wo") - 60) < 0.6,
+        $"251: flex-flow: wrap alone wraps (w3 x-step {FX251("w3") - FX251("w1")}, y-step {FY251("w3") - FY251("w1")}, wo h {FH251("wo")}, want 0/30/60)");
+    Check(Math.Abs(FX251("d2") - FX251("d1")) < 0.6 && Math.Abs(FY251("d2") - FY251("d1") - 30) < 0.6,
+        $"251: flex-flow: column alone stacks (d2 x-step {FX251("d2") - FX251("d1")}, y-step {FY251("d2") - FY251("d1")}, want 0/30)");
+    Check(Math.Abs(FX251("r3") - FX251("r1")) < 0.6 && Math.Abs(FY251("r3") - FY251("r1") - 30) < 0.6,
+        $"251: the two keywords commute -- flex-flow: wrap row wraps like row wrap (r3 x-step {FX251("r3") - FX251("r1")}, y-step {FY251("r3") - FY251("r1")}, want 0/30)");
+    Check(Math.Abs(FX251("v3") - FX251("v1")) < 0.6 && Math.Abs(FY251("v3") - FY251("v1") - 30) < 0.6,
+        $"251: a var() carrying flex-flow expands after substitution (v3 x-step {FX251("v3") - FX251("v1")}, y-step {FY251("v3") - FY251("v1")}, want 0/30)");
+    Console.WriteLine("flex-flow checks passed");
+}
+else Console.WriteLine("251: skipped (no Lexbor/JSC)");
+
+// ---------------------------------------------------------------------
+// 252: CSS escapes in selector identifiers (Group B correction
+// block, census item R1 -- the USWDS grid system). USWDS names its
+// responsive grid classes with colons -- desktop:grid-col-3,
+// mobile-lg:grid-col-6, tablet:grid-col-12 -- which a stylesheet
+// can only write escaped: .desktop\:grid-col-3. Chrome 158,
+// measured on a probe page: the escaped class matches (a flex row
+// of four desktop:grid-col-3 items reads 316 wide each at 1280
+// under @media all and (min-width: 64em)); a plain escaped class
+// (.a\:b) sets its width; the hex form (.x\3A y for class "x:y")
+// matches too; an escaped id (#i\:d) matches; a different class
+// (desktop:grid-col-4) does not match the -3 rule. NCT's selector
+// parser read identifiers as a plain run of identifier characters
+// -- attribute values honoured escapes, identifiers did not -- so
+// the identifier stopped at the backslash, the compound fell out
+// of the parse, and every USWDS breakpoint grid rule failed to
+// describe its elements: usa.gov's footer columns and grid rows
+// stacked (the R1 USWDS share beside section 251's flex-flow).
+// Ident() now honours escapes anywhere in the identifier, which
+// covers the stylesheet parse and the script-facing parse alike
+// (one parser, section 247).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var esc252Fetcher = new Esc252Fetcher();
+    using var esc252View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), esc252Fetcher), esc252Fetcher, networkGrant);
+    await esc252View.NavigateAsync(new Uri("http://esc252.test/"));
+    esc252View.Relayout(1280, 800);
+    double EX252(string id) => double.Parse((string)esc252View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double EW252(string id) => double.Parse((string)esc252View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(EW252("g1") - 316) < 0.6 && Math.Abs(EX252("g2") - EX252("g1") - 316) < 0.6 && Math.Abs(EX252("g4") - EX252("g1") - 948) < 0.6,
+        $"252: the USWDS shape -- .desktop\\:grid-col-3 matches under its media gate (g1 w {EW252("g1")}, g2 step {EX252("g2") - EX252("g1")}, g4 step {EX252("g4") - EX252("g1")}, want 316/316/948)");
+    Check(Math.Abs(EW252("ab") - 123) < 0.6,
+        $"252: a plain escaped class matches (.a\\:b width {EW252("ab")}, want 123)");
+    Check(Math.Abs(EW252("xy") - 135) < 0.6,
+        $"252: the hex escape form matches (.x\\3A y width {EW252("xy")}, want 135)");
+    Check(Math.Abs(EW252("i:d") - 111) < 0.6,
+        $"252: an escaped id matches (#i\\:d width {EW252("i:d")}, want 111)");
+    Check(Math.Abs(EW252("ctl") - 1264) < 0.6,
+        $"252: a different colon class does not match (desktop:grid-col-4 width {EW252("ctl")}, want the full 1264)");
+    Check((string)esc252View.Evaluate("document.querySelector('.desktop\\\\:grid-col-3').id") == "g1",
+        $"252: the script-facing parse honours the same escape (querySelector read {(string)esc252View.Evaluate("document.querySelector('.desktop\\\\:grid-col-3').id")}, want g1)");
+    Console.WriteLine("selector escape checks passed");
+}
+else Console.WriteLine("252: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -24223,6 +24314,66 @@ sealed class Grid249Fetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
+
+sealed class Flow251Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+.howlist { display: flex; flex-direction: column; align-items: stretch; }
+.how { height: 50px; }
+@media (min-width: 480px) {
+  .howlist { flex-flow: row wrap; }
+  .how { flex: 1 1 50%; }
+}
+@media (min-width: 1024px) {
+  .how { flex: 1 1 0%; }
+  .howlist { flex-wrap: nowrap; }
+}
+.wraponly { display: flex; flex-flow: wrap; width: 500px; }
+.wraponly .it { width: 200px; height: 30px; }
+.dironly { display: flex; flex-flow: column; width: 500px; }
+.dironly .it { width: 200px; height: 30px; }
+.revorder { display: flex; flex-flow: wrap row; width: 500px; }
+.revorder .it { width: 200px; height: 30px; }
+.varflow { display: flex; flex-flow: var(--ff); width: 500px; --ff: row wrap; }
+.varflow .it { width: 200px; height: 30px; }
+</style></head><body>
+<div class="howlist" id="hl"><div class="how" id="h1">1</div><div class="how" id="h2">2</div><div class="how" id="h3">3</div><div class="how" id="h4">4</div></div>
+<div class="wraponly" id="wo"><div class="it" id="w1">1</div><div class="it" id="w2">2</div><div class="it" id="w3">3</div></div>
+<div class="dironly" id="do"><div class="it" id="d1">1</div><div class="it" id="d2">2</div><div class="it" id="d3">3</div></div>
+<div class="revorder" id="ro"><div class="it" id="r1">1</div><div class="it" id="r2">2</div><div class="it" id="r3">3</div></div>
+<div class="varflow" id="vf"><div class="it" id="v1">1</div><div class="it" id="v2">2</div><div class="it" id="v3">3</div></div>
+</body></html>
+""";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class Esc252Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+.gridrow { display: flex; flex-wrap: wrap; }
+.gcol { height: 30px; }
+@media all and (min-width: 64em) {
+  .desktop\:grid-col-3 { flex: 0 0 25%; max-width: 25%; }
+}
+.a\:b { width: 123px; height: 20px; }
+.x\3A y { width: 135px; height: 20px; }
+#i\:d { width: 111px; height: 20px; }
+</style></head><body>
+<div class="gridrow" id="gr"><div class="gcol desktop:grid-col-3" id="g1">1</div><div class="gcol desktop:grid-col-3" id="g2">2</div><div class="gcol desktop:grid-col-3" id="g3">3</div><div class="gcol desktop:grid-col-3" id="g4">4</div></div>
+<div class="a:b" id="ab">x</div>
+<div class="x:y" id="xy">x</div>
+<div id="i:d">x</div>
+<div class="desktop:grid-col-4" id="ctl">x</div>
+</body></html>
+""";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
 
 sealed class Sheet248Fetcher : PageFetcher
 {
