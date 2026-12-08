@@ -1602,7 +1602,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// contract. Also CREATES the control's state on first sight (value
     /// from the attribute, label from the element) — states live in the
     /// page context, so a relayout reuses them and navigation drops them.</summary>
-    public ControlMetrics? GetControlMetrics(string sourceNodeId, ControlKind kind, double fontSize, FontFace face)
+    public ControlMetrics? GetControlMetrics(string sourceNodeId, ControlKind kind, double fontSize, FontFace face, double? lineHeightPx)
     {
         var context = current;
         if (context?.Document is not { } document) return null;
@@ -1619,6 +1619,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // content-box kinds return their content size and border-box
         // kinds (button, select, color, checkbox, radio) their total.
         double textHeight = agMeasure.Size.Height;
+        // The control's used line height: where the control's own
+        // line-height is a definite value, the text-entry kinds size
+        // their line from it, not from the natural height (Chrome:
+        // a text field with line-height:1.5 stands 1.5em tall in its
+        // content box; buttons and selects do not follow it -- their
+        // heights are theme sizes). lineHeightPx is null when the
+        // computed value is normal.
+        double lineHeight = lineHeightPx ?? textHeight;
         double lhRaw;
         {
             var primary = FontResolver.Resolve(face);
@@ -1637,11 +1645,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             double w = measurer.Measure("0", fontSize, face).Size.Width;
             return w > 0 ? w : fontSize * 0.6;
         }
-        // Chrome sizes a text field at size × round(advance of "x")
+        // Chrome sizes a text field at size x ceil(advance of "x")
         // plus an allowance of ceil(fontSize + the raw line height)
-        // for proportional fonts (an "x" advance for monospace) —
+        // for proportional fonts (an "x" advance for monospace) --
         // fitted across Arial, Times New Roman, Consolas and Courier
-        // New at 12–24px; see the metrics probes of 2026-12-01.
+        // New at 12-24px; see the metrics probes of 2026-12-01. The
+        // per-unit rounding is a ceiling, not a round: at 13px the
+        // "x" advance is 6.5 and Chrome's unit is 7 (the size sweep
+        // 5/20/40 differs by exactly 7 per unit, section 261). The
+        // allowance itself reads 1px lower than the ceiling model
+        // at a few sizes (11, 14, 15px) -- Chrome's platform font
+        // metrics are integers there; that residue stands.
         double XWidth() => measurer.Measure("x", fontSize, face).Size.Width;
         bool Monospace() => Math.Abs(measurer.Measure("i", fontSize, face).Size.Width
             - measurer.Measure("m", fontSize, face).Size.Width) < 0.01;
@@ -1651,13 +1665,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             case ControlKind.Checkbox:
             case ControlKind.Radio:
-                return new ControlMetrics(13, 13);
+                return new ControlMetrics(13, 13, BorderBox: true);
             case ControlKind.Hidden:
                 return new ControlMetrics(0, 0);
             case ControlKind.Range:
                 // Chrome's range track box is a fixed UA size,
                 // independent of the control font.
-                return new ControlMetrics(129, 16);
+                return new ControlMetrics(129, 16, BorderBox: true);
             case ControlKind.Progress:
                 // Chrome: a 10em × 1em replaced box, purely
                 // font-relative (measured at 16px and 32px).
@@ -1671,15 +1685,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 // the UA padding+border of 4), as for buttons — a
                 // bottom-edge baseline would grow the line by the
                 // strut's descent, which Chrome's does not.
-                return new ControlMetrics(50, 27, CenteredBaseline(23));
+                return new ControlMetrics(50, 27, CenteredBaseline(23), BorderBox: true);
             case ControlKind.File:
             {
                 // A standard button ("Choose File", label + 16) plus
                 // the filename text plus a wide allowance Chrome
                 // leaves after it (~6.1em, fitted at two font sizes).
+                // The +6 is the inner button's own chrome, inside
+                // the content box; a definite line-height on the
+                // control replaces the whole line (one probe point:
+                // line-height:2 measures the line height exactly).
                 double buttonWidth = measurer.Measure("Choose File", fontSize, face).Size.Width + 16;
                 string shown = state.FileName.Length > 0 ? state.FileName : "No file chosen";
-                double h = textHeight + 6;
+                double h = lineHeightPx ?? (textHeight + 6);
                 return new ControlMetrics(buttonWidth + measurer.Measure(shown, fontSize, face).Size.Width + Math.Round(6.1 * fontSize), h, CenteredBaseline(h));
             }
             case ControlKind.ImageButton:
@@ -1697,30 +1715,50 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 // editor for them yet — this is intrinsic size only.
                 switch ((node.GetAttribute("type") ?? "").ToLowerInvariant())
                 {
-                    case "date": return new ControlMetrics(7.6 * fontSize + 7.0, textHeight, CenteredBaseline(textHeight));
-                    case "time": return new ControlMetrics(5.4 * fontSize + 18.0, textHeight + 3, CenteredBaseline(textHeight + 3));
-                    case "week": return new ControlMetrics(128.33 * fontSize / 13.3333, textHeight, CenteredBaseline(textHeight));
-                    case "month": return new ControlMetrics(136.33 * fontSize / 13.3333, textHeight, CenteredBaseline(textHeight));
-                    case "datetime-local": return new ControlMetrics(180.33 * fontSize / 13.3333, textHeight, CenteredBaseline(textHeight));
+                    case "date": return new ControlMetrics(7.6 * fontSize + 7.0, lineHeight, CenteredBaseline(lineHeight));
+                    case "time": return new ControlMetrics(5.4 * fontSize + 18.0, lineHeight + 3, CenteredBaseline(lineHeight + 3));
+                    case "week": return new ControlMetrics(128.33 * fontSize / 13.3333, lineHeight, CenteredBaseline(lineHeight));
+                    case "month": return new ControlMetrics(136.33 * fontSize / 13.3333, lineHeight, CenteredBaseline(lineHeight));
+                    case "datetime-local": return new ControlMetrics(180.33 * fontSize / 13.3333, lineHeight, CenteredBaseline(lineHeight));
                 }
-                double h = textHeight;
-                double allowance = Monospace() ? Math.Round(XWidth()) : Math.Ceiling(fontSize + lhRaw);
-                return new ControlMetrics(AttrInt("size", 20) * Math.Round(XWidth()) + allowance, h, CenteredBaseline(h));
+                double h = lineHeight;
+                // The per-character unit (section 261): a
+                // proportional face's unit is the ceiling of the x
+                // advance (at 13px the 6.5 advance sizes as 7, as
+                // Chrome's sweep shows); a monospace face's unit is
+                // the exact advance (20 x 7.15 + 7 = 150 at 13px --
+                // a ceiling there overshoots by the size count).
+                bool mono = Monospace();
+                double allowance = mono ? Math.Round(XWidth()) : Math.Ceiling(fontSize + lhRaw);
+                return new ControlMetrics(AttrInt("size", 20) * (mono ? XWidth() : Math.Ceiling(XWidth())) + allowance, h, CenteredBaseline(h));
             }
             case ControlKind.TextArea:
-                // cols × the character advance plus one line height
-                // (the scroll gutter Chrome reserves), ceiled the way
-                // Chrome's totals land; rows lines tall. No baseline:
-                // Chrome aligns a textarea on its bottom edge, so the
-                // line grows by the strut's descent below it.
-                return new ControlMetrics(Math.Ceiling(AttrInt("cols", 20) * CharWidth() + textHeight), AttrInt("rows", 2) * textHeight);
+                // Width: cols advances plus a constant 15px scroll
+                // reserve -- Chrome's addend measures 21 in total
+                // (15 reserve + 6 UA edges) at every size swept
+                // (10-24px, cols 10/20/40); it is not a line height,
+                // which the old textHeight term mimicked only near
+                // the default size. A monospace face's advance is
+                // quantized the way Chrome's platform metrics return
+                // it: lifted to the next integer when its fraction
+                // exceeds a half (the hinted-advance class; 28 of 28
+                // swept sizes). A proportional face keeps the raw
+                // advance -- Chrome's average-width term there is a
+                // separate residual. Rows lines tall, a line being
+                // the used line height. No baseline: Chrome aligns a
+                // textarea on its bottom edge, so the line grows by
+                // the strut's descent below it.
+                double advance = CharWidth();
+                if (Monospace() && advance - Math.Floor(advance) > 0.5)
+                    advance = Math.Ceiling(advance);
+                return new ControlMetrics(Math.Ceiling(AttrInt("cols", 20) * advance + 15), AttrInt("rows", 2) * lineHeight);
             case ControlKind.Select:
             {
                 double widest = 0;
                 foreach (var option in SelectOptions(document, node))
                     widest = Math.Max(widest, measurer.Measure(option.Label, fontSize, face).Size.Width);
                 double h = textHeight + 4;
-                return new ControlMetrics(Math.Max(24, widest + 23), h, CenteredBaseline(textHeight + 2));
+                return new ControlMetrics(Math.Max(24, widest + 23), h, CenteredBaseline(textHeight + 2), BorderBox: true);
             }
             default:
                 // Buttons (border-box): the label plus the UA padding
@@ -1737,10 +1775,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     // empty <input> button keeps one text line in
                     // Chrome, so it stays on the line-height path.
                     // No text, no baseline: the bottom-edge fallback.
-                    return new ControlMetrics(0, 0);
+                    return new ControlMetrics(0, 0, BorderBox: true);
                 }
                 double bh = textHeight + 6;
-                return new ControlMetrics(Math.Max(24, labelWidth + 16), bh, CenteredBaseline(textHeight));
+                return new ControlMetrics(Math.Max(24, labelWidth + 16), bh, CenteredBaseline(textHeight), BorderBox: true);
         }
     }
 

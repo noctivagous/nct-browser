@@ -18517,6 +18517,125 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"259: a space before a positioned box with content after it on the line is interior and stays (dx {RX("znt", "zul2")}, want 33.8)");
 }
 else Console.WriteLine("259: skipped (no Lexbor/JSC)");
+// 260: the block-level run-split family (isolated by the section
+// 259 tranche as its observation (1); Group A closure item 1.1's
+// companion). A positioned child of a block container joins the
+// run it sits in, whatever its own display kind: the block loop
+// breaks the run for it only when nothing has been gathered yet
+// (the section 229 path seats those). Inside the run the marker
+// item carries the static position, and the line's trailing-space
+// rule treats a following break item as no content (the space
+// before a marker whose line ends at a <br> still trims), while
+// white-space collapsing looks past the marker (a space on each
+// side of it collapses to one). Before: the text after the marker
+// started a new line (block 40 tall where Chrome measures 20),
+// the mirror marker sat at 29.34 where Chrome measures 33.80,
+// and the two-space case kept both advances (49.81 for 45.38).
+// All values measured against Chrome 158.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var s260Fetcher = new RunSplit260Fetcher();
+    Dictionary<string, double[]> m260;
+    {
+        using var view260 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s260Fetcher), s260Fetcher, networkGrant);
+        await view260.NavigateAsync(new Uri("http://s260.test/"));
+        view260.Relayout(1280, 800);
+        var json = (string)view260.Evaluate("(()=>{const ids=[\"ra\",\"ram\",\"ra2\",\"rb\",\"rbm\",\"rb2\",\"rc\",\"rcm\",\"rd\",\"rdm\",\"re\",\"rem\",\"rf\",\"rfm\",\"rg\",\"rgm\",\"rh\",\"rh2\",\"rj\",\"rj3\",\"rk\",\"rk2\"];const o={};for(const id of ids){const e=document.getElementById(id);if(!e){o[id]=null;continue;}const r=e.getBoundingClientRect();o[id]=[+r.x.toFixed(2),+r.y.toFixed(2),+r.width.toFixed(2),+r.height.toFixed(2)]}return JSON.stringify(o)})()");
+        m260 = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        foreach (var property in System.Text.Json.JsonDocument.Parse(json).RootElement.EnumerateObject())
+            m260[property.Name] = property.Value.ValueKind == System.Text.Json.JsonValueKind.Null ? [-999, -999, -999, -999] : [property.Value[0].GetDouble(), property.Value[1].GetDouble(), property.Value[2].GetDouble(), property.Value[3].GetDouble()];
+    }
+    double RX260(string id, string block) => m260[id][0] - m260[block][0];
+    double RY260(string id, string block) => m260[id][1] - m260[block][1];
+    Check(Math.Abs(m260["ra"][3] - 20) < 0.6 && Math.Abs(RX260("ram", "ra") - 45.38) < 0.6 && Math.Abs(RX260("ra2", "ra") - 45.38) < 0.6,
+        $"260: text after a positioned child continues on its line (block h {m260["ra"][3]}, marker dx {RX260("ram", "ra")}, text dx {RX260("ra2", "ra")}, want 20 / 45.38 / 45.38)");
+    Check(Math.Abs(m260["rb"][3] - 40) < 0.6 && Math.Abs(RX260("rbm", "rb") - 40.92) < 0.6 && Math.Abs(RY260("rb2", "rb") - 21) < 0.6,
+        $"260: a break after the marker adds no phantom line and the space before the marker still trims (block h {m260["rb"][3]}, marker dx {RX260("rbm", "rb")}, line-2 dy {RY260("rb2", "rb")}, want 40 / 40.92 / 21)");
+    Check(Math.Abs(m260["rc"][3] - 20) < 0.6 && Math.Abs(RX260("rcm", "rc") - 33.8) < 0.6,
+        $"260: a space before a marker whose following text is in the same run is interior and stays (block h {m260["rc"][3]}, marker dx {RX260("rcm", "rc")}, want 20 / 33.8)");
+    Check(Math.Abs(m260["rd"][3] - 20) < 0.6 && Math.Abs(RX260("rdm", "rd") - 45.38) < 0.6,
+        $"260: a display:block positioned child routes through the run too (block h {m260["rd"][3]}, marker dx {RX260("rdm", "rd")}, want 20 / 45.38)");
+    Check(Math.Abs(RX260("rh2", "rh") - 45.38) < 0.6 && Math.Abs(RX260("rj3", "rj") - 45.38) < 0.6,
+        $"260: a space on each side of a marker (or two) collapses to one advance (dx {RX260("rh2", "rh")} / {RX260("rj3", "rj")}, want 45.38 / 45.38)");
+    Check(Math.Abs(RX260("rk2", "rk")) < 0.6 && Math.Abs(RX260("rem", "re")) < 0.6 && Math.Abs(RX260("rfm", "rf") - 85.39) < 0.6 && Math.Abs(RX260("rgm", "rg") - 40.92) < 0.6,
+        $"260: leading and trailing markers keep their static places (dx {RX260("rk2", "rk")} / {RX260("rem", "re")} / {RX260("rfm", "rf")} / {RX260("rgm", "rg")}, want 0 / 0 / 85.39 / 40.92)");
+}
+else Console.WriteLine("260: skipped (no Lexbor/JSC)");
+// 261: the S9-5 general control-metrics calibration (Group A
+// closure item 1.1, register LED-57), measured against Chrome
+// 158. Four mechanisms. (a) The text-input width unit is the
+// ceiling of the x advance for a proportional face and the exact
+// advance for a monospace face; the old round-to-even unit lost
+// 7px per size step at 13px. (b) A control's used line-height is
+// its own: the UA sheet carries line-height: normal on controls
+// (an ancestor's line-height never reaches in), and the engine
+// passes a definite line-height on the control itself to the
+// host metrics, which use it for the text input, date/time and
+// file heights and the textarea row height; buttons size from
+// their content line and selects ignore it, as Chrome does.
+// Submit inputs do not follow it either. (c) The metrics carry
+// their own terms (a BorderBox flag): totals for the button,
+// select, color, checkbox, radio and range kinds, content sizes
+// for the rest; layout converts between the metrics' terms and
+// the element's box-sizing, so an author border-box reset no
+// longer collapses an auto-sized input to its content size (the
+// Slashdot search field: 16 tall where Chrome measures 33; the
+// reduced construction is cz below). A button with content sizes
+// from that content, never from the metrics floor. In quirks
+// mode an input or textarea with no author box-sizing computes
+// to border-box, so specified sizes read as totals there and as
+// content sizes in standards mode. (d) The textarea width is
+// cols advances plus a constant 15px scroll reserve (not a line
+// height), with a monospace advance lifted to the next integer
+// when its fraction exceeds a half (the hinted-advance class).
+// Recorded residuals, pinned as-is where exact: Chrome's input
+// allowance reads 1px under the ceiling model at 11/14/15px and
+// the select height reads 1px under textHeight + 4 at 16px and
+// up (the integer platform-metrics class); a proportional-face
+// textarea's width follows Chrome's average-width term, not the
+// 0 advance.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var s261Fetcher = new ControlMetrics261Fetcher();
+    async Task<Dictionary<string, double[]>> M261(string path, string[] ids)
+    {
+        using var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s261Fetcher), s261Fetcher, networkGrant);
+        await view.NavigateAsync(new Uri("http://s261.test" + path));
+        view.Relayout(1280, 800);
+        var idList = string.Join(",", ids.Select(id => $"\"{id}\""));
+        var json = (string)view.Evaluate($"(()=>{{const ids=[{idList}];const o={{}};for(const id of ids){{const e=document.getElementById(id);if(!e){{o[id]=null;continue;}}const r=e.getBoundingClientRect();o[id]=[+r.x.toFixed(2),+r.y.toFixed(2),+r.width.toFixed(2),+r.height.toFixed(2)]}}return JSON.stringify(o)}})()");
+        var result = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        foreach (var property in System.Text.Json.JsonDocument.Parse(json).RootElement.EnumerateObject())
+            result[property.Name] = property.Value.ValueKind == System.Text.Json.JsonValueKind.Null ? [-999, -999, -999, -999] : [property.Value[0].GetDouble(), property.Value[1].GetDouble(), property.Value[2].GetDouble(), property.Value[3].GetDouble()];
+        return result;
+    }
+    var m261 = await M261("/std", ["ca", "cb", "cc", "cd", "ce", "cf", "cg", "ch", "ci", "cj", "ck", "cl", "cm", "cn", "co", "cp", "cq", "cr", "cs", "ct", "cu", "cv", "cw", "cx", "cy", "cz"]);
+    Check(Math.Abs(m261["ca"][2] - 177) < 0.6 && Math.Abs(m261["ca"][3] - 21) < 0.6 && Math.Abs(m261["cb"][2] - 176) < 0.6,
+        $"261: default text inputs measure 177 x 21 and the 13px unit is the ceiling of the x advance (ca {m261["ca"][2]} x {m261["ca"][3]}, cb w {m261["cb"][2]}, want 177 x 21 / 176)");
+    Check(Math.Abs(m261["cc"][2] - 316) < 0.6 && Math.Abs(m261["cd"][2] - 158) < 0.6,
+        $"261: the size attribute scales by the unit, and a monospace unit is the exact advance (size=40 w {m261["cc"][2]}, mono w {m261["cd"][2]}, want 316 / 158)");
+    Check(Math.Abs(m261["ce"][3] - 36) < 0.6 && Math.Abs(m261["cf"][2] - 108) < 0.6 && Math.Abs(m261["cg"][3] - 46) < 0.6,
+        $"261: in standards mode a specified size on a text input is a content size (h30 {m261["ce"][3]}, w100 {m261["cf"][2]}, h24 with 9px padding {m261["cg"][3]}, want 36 / 108 / 46)");
+    Check(Math.Abs(m261["ch"][3] - 36) < 0.6 && Math.Abs(m261["ci"][3] - 21) < 0.6 && Math.Abs(m261["cj"][3] - 21) < 0.6 && Math.Abs(m261["ck"][3] - 25.98) < 0.6,
+        $"261: a control's line-height is its own -- set on the control it sizes by it, an ancestor's never reaches in (input lh30 {m261["ch"][3]}, input under lh2 {m261["ci"][3]}, button under lh2 {m261["cj"][3]}, button lh1.5 {m261["ck"][3]}, want 36 / 21 / 21 / 25.98)");
+    Check(Math.Abs(m261["cl"][3] - 59.31) < 0.6 && Math.Abs(m261["cm"][3] - 26.66) < 0.6 && Math.Abs(m261["cn"][3] - 32.66) < 0.6,
+        $"261: the textarea row height, the file height and the date height follow the control's line-height (textarea {m261["cl"][3]}, file {m261["cm"][3]}, date {m261["cn"][3]}, want 59.31 / 26.66 / 32.66)");
+    Check(Math.Abs(m261["co"][2] - 16) < 0.6 && Math.Abs(m261["co"][3] - 6) < 0.6 && Math.Abs(m261["cp"][3] - 21) < 0.6 && Math.Abs(m261["cq"][3] - 19) < 0.6 && Math.Abs(m261["cr"][3] - 19) < 0.6,
+        $"261: a childless button is its UA edges alone, and submit inputs and selects do not follow line-height (button {m261["co"][2]} x {m261["co"][3]}, submit lh2 {m261["cp"][3]}, select {m261["cq"][3]} / lh2 {m261["cr"][3]}, want 16 x 6 / 21 / 19 / 19)");
+    Check(Math.Abs(m261["cs"][2] - 161) < 0.6 && Math.Abs(m261["ct"][2] - 181) < 0.6 && Math.Abs(m261["cu"][2] - 221) < 0.6 && Math.Abs(m261["cv"][2] - 101) < 0.6 && Math.Abs(m261["cw"][2] - 341) < 0.6,
+        $"261: textarea widths are cols advances plus the constant scroll reserve, the monospace advance quantized (12px {m261["cs"][2]}, 14px {m261["ct"][2]}, 18px {m261["cu"][2]}, cols10 {m261["cv"][2]}, cols40 {m261["cw"][2]}, want 161 / 181 / 221 / 101 / 341)");
+    Check(Math.Abs(m261["cx"][3] - 19) < 0.6 && Math.Abs(m261["cy"][3] - 17) < 0.6,
+        $"261: a button with content sizes from its content and the author edges, not the metrics floor (padding 0 h {m261["cx"][3]}, border 0 h {m261["cy"][3]}, want 19 / 17)");
+    Check(Math.Abs(m261["cz"][3] - 33) < 0.6 && Math.Abs(m261["cz"][2] - 120) < 0.6,
+        $"261: under an author border-box reset an auto-sized input keeps its edges and line (the Slashdot construction: {m261["cz"][2]} x {m261["cz"][3]}, want 120 x 33)");
+    var q261 = await M261("/quirks", ["qa", "qb", "qc", "qd", "qe", "qf"]);
+    Check(Math.Abs(q261["qa"][2] - 150) < 0.6 && Math.Abs(q261["qb"][3] - 30) < 0.6 && Math.Abs(q261["qc"][3] - 60) < 0.6,
+        $"261: in quirks mode specified sizes on text entries read as border-box totals (w150 {q261["qa"][2]}, h30 {q261["qb"][3]}, textarea h60 {q261["qc"][3]}, want 150 / 30 / 60)");
+    Check(Math.Abs(q261["qd"][2] - 158) < 0.6 && Math.Abs(q261["qe"][2] - 150) < 0.6 && Math.Abs(q261["qf"][2] - 177) < 0.6 && Math.Abs(q261["qf"][3] - 21) < 0.6,
+        $"261: an author box-sizing wins in quirks mode too, and auto sizes are unchanged (content-box w {q261["qd"][2]}, border-box w {q261["qe"][2]}, default {q261["qf"][2]} x {q261["qf"][3]}, want 158 / 150 / 177 x 21)");
+}
+else Console.WriteLine("261: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -25222,3 +25341,17 @@ sealed class S94Remainders259Fetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
+sealed class RunSplit260Fetcher : PageFetcher
+{
+    private const string Html = "<html><head><style>body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; } .blk { width: 300px; } .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; } .srb { position: absolute; width: 10px; height: 10px; } p { margin: 0; }</style></head><body><div class=\"blk\" id=\"ra\">Alpha <span class=\"sr\" id=\"ram\"></span><span id=\"ra2\">bravo</span> <span id=\"ra3\">charlie</span> <span id=\"ra4\">delta</span></div><div class=\"blk\" id=\"rb\">Alpha <span class=\"sr\" id=\"rbm\"></span><br><span id=\"rb2\">bravo</span> charlie</div><div class=\"blk\" id=\"rc\"><span id=\"rc1\">Text</span> <span class=\"sr\" id=\"rcm\"></span><span id=\"rc2\">more</span> words here</div><div class=\"blk\" id=\"rd\">Alpha <span class=\"srb\" id=\"rdm\"></span><span id=\"rd2\">bravo</span> charlie delta</div><div class=\"blk\" id=\"re\"><span class=\"sr\" id=\"rem\"></span><span id=\"re2\">Alpha</span> bravo charlie</div><div class=\"blk\" id=\"rf\"><span id=\"rf1\">Alpha</span> bravo <span class=\"sr\" id=\"rfm\"></span></div><div class=\"blk\" id=\"rg\"><span id=\"rg1\">Alpha</span> <span class=\"sr\" id=\"rgm\"></span></div><div class=\"blk\" id=\"rh\">Alpha <span class=\"sr\" id=\"rhm\"></span> <span id=\"rh2\">bravo</span> charlie</div><div class=\"blk\" id=\"rk\"><span class=\"sr\" id=\"rkm\"></span> <span id=\"rk2\">bravo</span> charlie</div><div class=\"blk\" id=\"rj\">Alpha <span class=\"sr\" id=\"rj1\"></span><span class=\"sr\" id=\"rj2\"></span> <span id=\"rj3\">bravo</span> charlie</div></body></html>";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+sealed class ControlMetrics261Fetcher : PageFetcher
+{
+    private const string Std = "<!doctype html><html><head><style>body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; } textarea { font-family: monospace; } .sd * { box-sizing: border-box; } .sd input { font-size: 14px; line-height: 1.5; padding: 5px; border-width: 1px; border-style: solid; width: 120px; }</style></head><body><div><input type=\"text\" id=\"ca\"></div><div><input type=\"text\" id=\"cb\" style=\"font-size:13px\"></div><div><input type=\"text\" id=\"cc\" style=\"font-size:13px\" size=\"40\"></div><div><input type=\"text\" id=\"cd\" style=\"font-size:13px; font-family:monospace\"></div><div><input type=\"text\" id=\"ce\" style=\"height:30px\"></div><div><input type=\"text\" id=\"cf\" style=\"width:100px\"></div><div><input type=\"text\" id=\"cg\" style=\"height:24px; padding:9px\"></div><div><input type=\"text\" id=\"ch\" style=\"line-height:30px\"></div><div style=\"line-height:2\"><input type=\"text\" id=\"ci\"></div><div style=\"line-height:2\"><button id=\"cj\">Go</button></div><div><button id=\"ck\" style=\"line-height:1.5\">Go</button></div><div><textarea id=\"cl\" rows=\"2\" style=\"line-height:2\"></textarea></div><div><input type=\"file\" id=\"cm\" style=\"line-height:2\"></div><div><input type=\"date\" id=\"cn\" style=\"line-height:2\"></div><div><button id=\"co\"></button></div><div><input type=\"submit\" id=\"cp\" style=\"line-height:2\" value=\"Send\"></div><div><select id=\"cq\"><option>One</option></select></div><div><select id=\"cr\" style=\"line-height:2\"><option>One</option></select></div><div><textarea id=\"cs\" style=\"font-size:12px\"></textarea></div><div><textarea id=\"ct\" style=\"font-size:14px\"></textarea></div><div><textarea id=\"cu\" style=\"font-size:18px\"></textarea></div><div><textarea id=\"cv\" style=\"font-size:14px\" cols=\"10\"></textarea></div><div><textarea id=\"cw\" style=\"font-size:14px\" cols=\"40\"></textarea></div><div><button id=\"cx\" style=\"padding:0\">Go</button></div><div><button id=\"cy\" style=\"border-width:0px\">Go</button></div><div class=\"sd\"><form><input type=\"text\" id=\"cz\"></form></div></body></html>";
+    private const string Quirks = "<html><head><style>body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; }</style></head><body><div><input type=\"text\" id=\"qa\" style=\"width:150px\"></div><div><input type=\"text\" id=\"qb\" style=\"height:30px\"></div><div><textarea id=\"qc\" style=\"height:60px\"></textarea></div><div><input type=\"text\" id=\"qd\" style=\"width:150px; box-sizing:content-box\"></div><div><input type=\"text\" id=\"qe\" style=\"width:150px; box-sizing:border-box\"></div><div><input type=\"text\" id=\"qf\"></div></body></html>";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes(uri.AbsolutePath == "/quirks" ? Quirks : Std)));
+}
