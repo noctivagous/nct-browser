@@ -17928,6 +17928,60 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("248: skipped (no Lexbor/JSC)");
 
+// ---------------------------------------------------------------------
+// 249: grid auto tracks stretch with the free space (the Tom's
+// Hardware diagnosis remainders; investigation (k)'s closing
+// item). Chrome 158, measured on a probe page: a 600px grid with
+// grid-template-columns: 100px auto auto and 50px items sizes
+// the auto tracks 250/250 -- the track sizing algorithm's
+// stretch-auto-tracks step distributes the free space the
+// maximize and fraction steps leave equally among the tracks
+// whose growth limit is automatic (a plain auto track, or a
+// minmax() whose max end is auto). NCT set an auto track's
+// growth limit to its max-content measure, so the maximize step
+// could never grow one and the stretch step did not exist: the
+// same template read 100/50/50. The stretch is alignment-gated
+// in Chrome: justify-content: start or space-between leaves the
+// tracks at content size (the free space goes to alignment),
+// normal stretches; a max-content track does not stretch; a
+// fraction track consumes the free space first (1fr auto reads
+// 550/50); gaps come out of the free space before the shares
+// (gap 20 reads 100/230/230); the row axis behaves the same
+// under a definite height (auto auto rows of 20px items in
+// 400px read 200/200, the items keeping their definite height
+// at the row start). NCT does not implement content-distribution
+// alignment of tracks at all, so under a non-normal value the
+// tracks pack at the start at content size -- the pins below
+// assert track SIZES, which is this section's scope.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var grid249Fetcher = new Grid249Fetcher();
+    using var grid249View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), grid249Fetcher), grid249Fetcher, networkGrant);
+    await grid249View.NavigateAsync(new Uri("http://grid249.test/"));
+    grid249View.Relayout(1280, 800);
+    double GX249(string id) => double.Parse((string)grid249View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double GY249(string id) => double.Parse((string)grid249View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    double GH249(string id) => double.Parse((string)grid249View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(GX249("a2") - GX249("c1") - 100) < 0.6 && Math.Abs(GX249("a3") - GX249("a2") - 250) < 0.6,
+        $"249: auto tracks stretch equally into the free space (fixed {GX249("a2") - GX249("c1")}, auto {GX249("a3") - GX249("a2")}, want 100/250)");
+    Check(Math.Abs(GX249("b3") - GX249("b2") - 50) < 0.6,
+        $"249: justify-content:start leaves auto tracks at content size (auto {GX249("b3") - GX249("b2")}, want 50)");
+    Check(Math.Abs(GX249("d3") - GX249("d2") - 50) < 0.6,
+        $"249: justify-content:space-between leaves auto tracks at content size (auto {GX249("d3") - GX249("d2")}, want 50)");
+    Check(Math.Abs(GX249("e2") - GX249("c4") - 300) < 0.6,
+        $"249: a minmax with an auto max stretches too (first track {GX249("e2") - GX249("c4")}, want 300)");
+    Check(Math.Abs(GX249("f2") - GX249("c5") - 50) < 0.6,
+        $"249: a max-content track does not stretch (first track {GX249("f2") - GX249("c5")}, want 50)");
+    Check(Math.Abs(GX249("g2") - GX249("c6") - 550) < 0.6,
+        $"249: a fraction track consumes the free space first (fr track {GX249("g2") - GX249("c6")}, want 550)");
+    Check(Math.Abs(GX249("h3") - GX249("h2") - 250) < 0.6,
+        $"249: gaps come out of the free space before the shares (auto track plus gap {GX249("h3") - GX249("h2")}, want 250)");
+    Check(Math.Abs(GY249("r2") - GY249("c7") - 200) < 0.6 && Math.Abs(GH249("r1") - 20) < 0.6,
+        $"249: row-axis stretch under a definite height (row 2 starts {GY249("r2") - GY249("c7")}, item height {GH249("r1")}, want 200/20)");
+    Console.WriteLine("grid auto-track stretch checks passed");
+}
+else Console.WriteLine("249: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -24069,6 +24123,36 @@ sealed class GradImg221Fetcher : PageFetcher
             _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
         });
     }
+}
+
+
+sealed class Grid249Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+#c1{display:grid;grid-template-columns:100px auto auto;width:600px}
+#c2{display:grid;grid-template-columns:100px auto auto;width:600px;justify-content:start}
+#c3{display:grid;grid-template-columns:100px auto auto;width:600px;justify-content:space-between}
+#c4{display:grid;grid-template-columns:minmax(50px,auto) auto;width:600px}
+#c5{display:grid;grid-template-columns:max-content auto;width:600px}
+#c6{display:grid;grid-template-columns:1fr auto;width:600px}
+#c7{display:grid;grid-template-columns:100px;grid-template-rows:auto auto;height:400px}
+#c8{display:grid;grid-template-columns:100px auto auto;width:600px;column-gap:20px}
+.i{width:50px;height:20px}
+</style></head><body>
+<div id="c1"><div class="i" id="a1"></div><div class="i" id="a2"></div><div class="i" id="a3"></div></div>
+<div id="c2"><div class="i" id="b1"></div><div class="i" id="b2"></div><div class="i" id="b3"></div></div>
+<div id="c3"><div class="i" id="d1"></div><div class="i" id="d2"></div><div class="i" id="d3"></div></div>
+<div id="c4"><div class="i" id="e1"></div><div class="i" id="e2"></div></div>
+<div id="c5"><div class="i" id="f1"></div><div class="i" id="f2"></div></div>
+<div id="c6"><div class="i" id="g1"></div><div class="i" id="g2"></div></div>
+<div id="c7"><div class="i" id="r1"></div><div class="i" id="r2"></div></div>
+<div id="c8"><div class="i" id="h1"></div><div class="i" id="h2"></div><div class="i" id="h3"></div></div>
+</body></html>
+""";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
 
