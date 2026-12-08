@@ -18139,6 +18139,72 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("252: skipped (no Lexbor/JSC)");
 
+// ---------------------------------------------------------------------
+// 253: the gov.uk skip link (Group B correction block, census item
+// R10). GOV.UK Frontend hides its skip link until focus with
+// .govuk-skip-link:not(:active):not(:focus):not(.\:focus) -- the
+// third :not() argument is a class selector whose name contains an
+// escaped colon. Before section 252 the stylesheet parse failed on
+// that selector, the whole visually-hidden rule dropped, and the
+// link boxed at 1280x40 in flow where Chrome reads 1x1 (the census
+// R10 box). The construction is pinned here in its exact live form
+// (all declarations !important, clip + clip-path) beside the plain
+// visually-hidden forms: the link reads 1x1 at the origin and the
+// following block starts at y 0.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var skip253Fetcher = new Skip253Fetcher();
+    using var skip253View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), skip253Fetcher), skip253Fetcher, networkGrant);
+    await skip253View.NavigateAsync(new Uri("http://skip253.test/"));
+    skip253View.Relayout(1280, 800);
+    double SX253(string id) => double.Parse((string)skip253View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().x)"), CultureInfo.InvariantCulture);
+    double SY253(string id) => double.Parse((string)skip253View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().y)"), CultureInfo.InvariantCulture);
+    double SW253(string id) => double.Parse((string)skip253View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double SH253(string id) => double.Parse((string)skip253View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(SW253("skip") - 1) < 0.6 && Math.Abs(SH253("skip") - 1) < 0.6,
+        $"253: the gov.uk skip-link shape -- :not(.\\:focus) keeps the hidden rule alive (skip {SW253("skip")}x{SH253("skip")}, want 1x1)");
+    Check(Math.Abs(SY253("after")) < 0.6 && Math.Abs(SX253("after")) < 0.6,
+        $"253: the hidden link takes no flow room (after y {SY253("after")}, want 0)");
+    Console.WriteLine("skip link checks passed");
+}
+else Console.WriteLine("253: skipped (no Lexbor/JSC)");
+
+// ---------------------------------------------------------------------
+// 254: scrollbar-gutter (Group B correction block, census item R5).
+// The census found Chrome laying MDN and NASA out at 1265 inside a
+// 1280 viewport both dumps reported as 1280. Fixtures settled the
+// model: plain overflow reserves nothing in the reference Chrome
+// and overflow-y:scroll reserves nothing, but
+// html { scrollbar-gutter: stable } reserves the classic
+// scrollbar's 15px inside the initial containing block -- a
+// width:100% block reads 1265, while 100vw still reads 1280 and
+// media queries still evaluate at 1280 (a (min-width:1270px) rule
+// applies). DocumentLayout now narrows only the root's layout
+// call when the root's computed scrollbar-gutter is stable
+// (both-edges reserves both sides); the engine's viewport for
+// unit resolution and the cascade's media context are untouched.
+// A page without the property is the control: full width.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var gut254Fetcher = new Gut254Fetcher();
+    using var gut254View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gut254Fetcher), gut254Fetcher, networkGrant);
+    await gut254View.NavigateAsync(new Uri("http://gut254.test/"));
+    gut254View.Relayout(1280, 800);
+    double GW254(string id) => double.Parse((string)gut254View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(GW254("full") - 1265) < 0.6,
+        $"254: scrollbar-gutter: stable narrows the layout basis (full {GW254("full")}, want 1265)");
+    Check(Math.Abs(GW254("vw") - 1280) < 0.6,
+        $"254: vw units keep the full viewport (vw {GW254("vw")}, want 1280)");
+    Check(Math.Abs(GW254("mq") - 111) < 0.6,
+        $"254: media queries keep the full viewport (mq {GW254("mq")}, want 111)");
+    await gut254View.NavigateAsync(new Uri("http://gut254.test/plain"));
+    gut254View.Relayout(1280, 800);
+    Check(Math.Abs(GW254("full") - 1280) < 0.6,
+        $"254: without the property nothing is reserved (control full {GW254("full")}, want 1280)");
+    Console.WriteLine("scrollbar gutter checks passed");
+}
+else Console.WriteLine("254: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -24314,6 +24380,56 @@ sealed class Grid249Fetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
+
+sealed class Skip253Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; }
+.sk { display: block; padding: 10px 15px; font-size: 16px; }
+.sk:not(:active):not(:focus):not(.\:focus) { position: absolute !important; width: 1px !important; height: 1px !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; clip: rect(0 0 0 0) !important; clip-path: inset(50%) !important; border: 0 !important; white-space: nowrap !important; }
+#after { height: 50px; }
+</style></head><body>
+<a class="sk" id="skip" href="#main">Skip to main content</a>
+<div id="after">After</div>
+</body></html>
+""";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+sealed class Gut254Fetcher : PageFetcher
+{
+    private const string Gutter = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html { scrollbar-gutter: stable; }
+body { margin: 0; }
+#full { width: 100%; height: 20px; }
+#vw { width: 100vw; height: 20px; }
+#mq { width: 10px; height: 20px; }
+@media (min-width: 1270px) { #mq { width: 111px; } }
+#tall { height: 2000px; width: 50px; }
+</style></head><body>
+<div id="full"></div>
+<div id="vw"></div>
+<div id="mq"></div>
+<div id="tall"></div>
+</body></html>
+""";
+    private const string Plain = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; }
+#full { width: 100%; height: 20px; }
+#tall { height: 2000px; width: 50px; }
+</style></head><body>
+<div id="full"></div>
+<div id="tall"></div>
+</body></html>
+""";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8",
+            Encoding.UTF8.GetBytes(uri.AbsoluteUri.EndsWith("/plain") ? Plain : Gutter)));
+}
 
 sealed class Flow251Fetcher : PageFetcher
 {
