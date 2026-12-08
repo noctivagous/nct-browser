@@ -183,6 +183,35 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     internal Dictionary<string, DynamicSheetState> DynamicSheets { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>One stylesheet element's fetched-and-parsed product
+    /// (section 248), shared by the collection passes and the
+    /// dynamic-stylesheet path: the sheet, its texts and import
+    /// segments, and the response facts a consumer's own policy
+    /// needs (the collection applies any completed response; the
+    /// dynamic path treats a non-2xx as an error). Parsed is false
+    /// only for a resource the dynamic path fetched and did not
+    /// parse (a non-2xx body): the collection parses OwnText into
+    /// the resource on demand. SheetKey is the element occurrence
+    /// the parse is keyed under (sections 197/198).</summary>
+    internal sealed class SheetResource
+    {
+        public CssStylesheet? Sheet;
+        public string? TransportError;
+        public int StatusCode;
+        public Uri? FinalUri;
+        public string OwnText = "";
+        public string? FullText;
+        public List<(string Text, CssImportRule? Context)> ImportedSegments = [];
+        public bool Parsed;
+        public string SheetKey = "";
+    }
+
+    /// <summary>Sheet resources by collection key (section 248): the element
+    /// occurrence, the resolved target and the collection base. The value
+    /// is the fetch task itself, so consumers racing one sheet share the
+    /// flight. Lives and dies with the context (one navigation).</summary>
+    internal Dictionary<string, Task<SheetResource>> SheetResources { get; } = new(StringComparer.Ordinal);
+
     private int pendingDynamicStylesheets;
 
     /// <summary>Dynamic stylesheet fetches currently in flight

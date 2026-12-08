@@ -17875,6 +17875,59 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("247: skipped (no Lexbor/JSC)");
 
+// ---------------------------------------------------------------------
+// 248: stylesheet collection fetches each sheet once (the Tom's
+// Hardware diagnosis remainders; investigation (k) item 6). The
+// post-script recollection re-ran the whole collection over the
+// mutated document, and the collection had no memory: every
+// linked sheet was fetched and re-parsed on every pass -- on
+// Tom's, both external sheets were fetched exactly 2x (23 sheets
+// / 5682 rules, then 28 / 5940) -- and a sheet a script added was
+// fetched by the dynamic-stylesheet path at mutation time and
+// AGAIN by the recollection. The collection and the dynamic
+// path now share one per-navigation resource cache (section
+// 248): keyed by the element occurrence, the resolved target
+// and the collection base, holding the fetch task itself, so
+// the pre-publish collection, the post-script recollection and
+// the dynamic path all draw on the one fetch and the one parse.
+// A new element, a changed href or a changed style text is a
+// different key and fetches afresh -- which is what keeps
+// script-added sheets working. The key carries the element id,
+// so two elements pointing at one URL never merge: their sheets
+// keep distinct cascade origins and distinct section 197/198
+// parse contexts (a sheet's effective base is its own final
+// response URI, section 199, and is part of the cached parse).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var sheet248Fetcher = new Sheet248Fetcher();
+    using var sheet248View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), sheet248Fetcher), sheet248Fetcher, networkGrant);
+    await sheet248View.NavigateAsync(new Uri("http://sheet248.test/"));
+    async Task Settle248() { for (int i = 0; i < 60; i++) { sheet248View.PumpScriptTasks(); await Task.Delay(10); } }
+    await Settle248();
+    sheet248View.Relayout(1280, 800);
+    double W248(string id) => double.Parse((string)sheet248View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    int C248(string path) => sheet248Fetcher.Counts.TryGetValue(path, out var n) ? n : 0;
+    Check(C248("/a.css") == 1 && C248("/b.css") == 1,
+        $"248: pre-existing sheets are fetched once across both collections (a {C248("/a.css")}, b {C248("/b.css")}, want 1/1)");
+    Check(C248("/c.css") == 1,
+        $"248: the script-added sheet is fetched once, not once per path (c {C248("/c.css")}, want 1)");
+    Check(Math.Abs(W248("ta") - 101) < 0.6 && Math.Abs(W248("tb") - 102) < 0.6 && Math.Abs(W248("tc") - 103) < 0.6 && Math.Abs(W248("styled") - 111) < 0.6,
+        $"248: every sheet applies, the script-added one included (ta {W248("ta")}, tb {W248("tb")}, tc {W248("tc")}, styled {W248("styled")}, want 101/102/103/111)");
+    sheet248View.Evaluate("document.querySelector(\"link[href='/b.css']\").setAttribute('href','/d.css')");
+    await Settle248();
+    sheet248View.Relayout(1280, 800);
+    Check(C248("/d.css") == 1 && C248("/b.css") == 1 && Math.Abs(W248("tb") - 104) < 0.6,
+        $"248: an href change is a new key and fetches the new sheet once (d {C248("/d.css")}, b {C248("/b.css")}, tb {W248("tb")}, want 1/1/104)");
+    await sheet248View.RunScriptsAsync();
+    await Settle248();
+    sheet248View.Relayout(1280, 800);
+    Check(C248("/a.css") == 1 && C248("/b.css") == 1 && C248("/c.css") == 1 && C248("/d.css") == 1
+        && Math.Abs(W248("ta") - 101) < 0.6 && Math.Abs(W248("tb") - 104) < 0.6 && Math.Abs(W248("tc") - 103) < 0.6,
+        $"248: a further recollection over the mutated document fetches nothing (a {C248("/a.css")}, b {C248("/b.css")}, c {C248("/c.css")}, d {C248("/d.css")}; ta {W248("ta")}, tb {W248("tb")}, tc {W248("tc")}, want 1/1/1/1 and 101/104/103)");
+    Console.WriteLine("stylesheet fetch-once checks passed");
+}
+else Console.WriteLine("248: skipped (no Lexbor/JSC)");
+
 
 
 
@@ -24015,6 +24068,59 @@ sealed class GradImg221Fetcher : PageFetcher
             "/i6.svg" => new FetchedPage(uri, 200, "image/svg+xml", "utf-8", Encoding.UTF8.GetBytes(I6Svg)),
             _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
         });
+    }
+}
+
+
+sealed class Sheet248Fetcher : PageFetcher
+{
+    public readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> Counts = new(StringComparer.Ordinal);
+
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="/a.css">
+<link rel="stylesheet" href="/b.css">
+<style>#styled{width:111px}</style>
+</head><body>
+<div id="ta">x</div><div id="tb">y</div><div id="tc">z</div><div id="styled">w</div>
+<script>
+if (!document.querySelector("link[href='/c.css']")) {
+    var l = document.createElement('link');
+    l.setAttribute('rel', 'stylesheet');
+    l.setAttribute('href', '/c.css');
+    document.head.appendChild(l);
+}
+</script>
+</body></html>
+""";
+
+    private FetchedPage Serve(Uri uri)
+    {
+        Counts.AddOrUpdate(uri.AbsolutePath, 1, (_, n) => n + 1);
+        return uri.AbsolutePath switch
+        {
+            "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+            "/a.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#ta{width:101px}")),
+            "/b.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#tb{width:102px}")),
+            "/c.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#tc{width:103px}")),
+            "/d.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#tb{width:104px}")),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        };
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
     }
 }
 

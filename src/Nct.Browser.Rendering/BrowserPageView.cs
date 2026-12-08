@@ -2626,7 +2626,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var slotOrigins = new List<string>();
         var outstanding = new List<WorkHandle<FetchedPage>>();
 
-        async Task<(CssStylesheet?, string?, string?, string?, List<(string Text, CssImportRule? Context)>)> FetchSheetLegacyAsync(Uri target, string href, string sheetKey)
+        async Task<PageContext.SheetResource> FetchSheetResourceLegacyAsync(Uri target, string sheetKey)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -2637,28 +2637,40 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
                     var fetchMs = watch.ElapsedMilliseconds;
-                    var cssText = Decode(fetched);
-                    var importedSegments = new List<(string Text, CssImportRule? Context)>();
-                    // Section 199: the sheet's base is its FINAL
-                    // response URI (after redirects), not the
-                    // request URI -- imports and url()s resolve
-                    // against where the sheet actually came from
-                    // (Chrome: a 302'd sheet's relative import
-                    // reads 222 from the target directory where
-                    // the request directory's file reads 111).
-                    var sheet = await ParseSheetExpandingImportsAsync(context, cssText, fetched.FinalUri, baseUri, null,
-                        new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedSegments, sheetKey, cancellationToken);
-                    BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
-                    context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
-                    return (sheet, null, cssText, importedSegments.Count == 0 ? null
-                        : string.Join("\n", importedSegments.Select(s => s.Text)) + "\n" + cssText, importedSegments);
+                    var resource = await BuildSheetResourceAsync(context, fetched, target, baseUri, sheetKey, cancellationToken);
+                    BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={resource.Sheet?.Rules.Count ?? 0}");
+                    context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {resource.Sheet?.Diagnostics.Count ?? 0} diagnostics");
+                    return resource;
                 }
                 finally { fetchGate.Release(); }
             }
-            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null, null, []); }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return new PageContext.SheetResource { TransportError = ex.Message, SheetKey = sheetKey }; }
         }
 
-        async Task<(CssStylesheet?, string?, string?, string?, List<(string Text, CssImportRule? Context)>)> FetchSheetScheduledAsync(Uri target, string href, string sheetKey)
+        async Task<(CssStylesheet?, string?, string?, string?, List<(string Text, CssImportRule? Context)>)> SlotFromResourceAsync(Task<PageContext.SheetResource> resourceTask, string href, Uri? target)
+        {
+            var resource = await resourceTask;
+            if (resource.TransportError is { } transportError) return (null, $"stylesheet fetch failed ({href}): {transportError}", null, null, []);
+            if (!resource.Parsed)
+            {
+                // The dynamic path fetched this sheet first and,
+                // the answer being a non-2xx, never parsed the
+                // body (its measured rule). The collection parses
+                // any completed response, so the parse happens
+                // here, once, into the shared resource.
+                var importedSegments = new List<(string Text, CssImportRule? Context)>();
+                resource.Sheet = await ParseSheetExpandingImportsAsync(context, resource.OwnText, resource.FinalUri, baseUri, null,
+                    target is null ? new HashSet<string>(StringComparer.Ordinal) : new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri },
+                    importedSegments, resource.SheetKey, cancellationToken);
+                resource.ImportedSegments = importedSegments;
+                resource.FullText = importedSegments.Count == 0 ? null
+                    : string.Join("\n", importedSegments.Select(s => s.Text)) + "\n" + resource.OwnText;
+                resource.Parsed = true;
+            }
+            return (resource.Sheet, null, resource.OwnText, resource.FullText, resource.ImportedSegments);
+        }
+
+        async Task<PageContext.SheetResource> FetchSheetResourceScheduledAsync(Uri target, string sheetKey)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -2676,19 +2688,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var fetched = await handle.Result;
                 var fetchMs = watch.ElapsedMilliseconds;
-                var cssText = Decode(fetched);
-                var importedSegments = new List<(string Text, CssImportRule? Context)>();
-                var sheet = await ParseSheetExpandingImportsAsync(context, cssText, fetched.FinalUri, baseUri, null,
-                    new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedSegments, sheetKey, cancellationToken);
-                BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={sheet.Rules.Count}");
-                context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {sheet.Diagnostics.Count} diagnostics");
-                return (sheet, null, cssText, importedSegments.Count == 0 ? null
-                    : string.Join("\n", importedSegments.Select(s => s.Text)) + "\n" + cssText, importedSegments);
+                var resource = await BuildSheetResourceAsync(context, fetched, target, baseUri, sheetKey, cancellationToken);
+                BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={resource.Sheet?.Rules.Count ?? 0}");
+                context.Trace.End(trace, detail: $"HTTP {fetched.StatusCode}; {resource.Sheet?.Diagnostics.Count ?? 0} diagnostics");
+                return resource;
             }
-            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null, null, []); }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return new PageContext.SheetResource { TransportError = ex.Message, SheetKey = sheetKey }; }
         }
 
-        async Task<(CssStylesheet?, string?, string?, string?, List<(string Text, CssImportRule? Context)>)> ParseStyleSlotAsync(string text, string sheetKey)
+        async Task<PageContext.SheetResource> BuildStyleResourceAsync(string text, string sheetKey)
         {
             // An inline sheet's imports resolve against the
             // document (the collection's baseUri): the sheet
@@ -2696,8 +2704,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var importedSegments = new List<(string Text, CssImportRule? Context)>();
             var sheet = await ParseSheetExpandingImportsAsync(context, text, null, baseUri, null,
                 new HashSet<string>(StringComparer.Ordinal), importedSegments, sheetKey, cancellationToken);
-            return (sheet, null, text, importedSegments.Count == 0 ? null
-                : string.Join("\n", importedSegments.Select(s => s.Text)) + "\n" + text, importedSegments);
+            return new PageContext.SheetResource
+            {
+                Sheet = sheet,
+                StatusCode = 200,
+                OwnText = text,
+                FullText = importedSegments.Count == 0 ? null
+                    : string.Join("\n", importedSegments.Select(s => s.Text)) + "\n" + text,
+                ImportedSegments = importedSegments,
+                Parsed = true,
+                SheetKey = sheetKey,
+            };
         }
 
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
@@ -2705,7 +2722,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (string.Equals(element.Name, "style", StringComparison.OrdinalIgnoreCase))
             {
                 var cssText = TextOf(element);
-                slots.Add(ParseStyleSlotAsync(cssText, element.Id));
+                slots.Add(SlotFromResourceAsync(
+                    GetSheetResourceAsync(context, SheetResourceKey(element.Id, null, baseUri, cssText), () => BuildStyleResourceAsync(cssText, element.Id)),
+                    cssText, null));
                 slotLinks.Add(null);
                 slotOrigins.Add(element.Id);
             }
@@ -2715,18 +2734,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 if (baseUri is null) { context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
                 var target = new Uri(baseUri, href);
-                if (!WorkSchedulerEnabled) { slots.Add(FetchSheetLegacyAsync(target, href, element.Id)); slotLinks.Add((element, href)); slotOrigins.Add(element.Id); continue; }
-                // Incremental admission, as in the image pass: a
-                // page with more sheets than the queue bound is
-                // still collected in full.
-                while (!context.Token.IsCancellationRequested)
+                if (!WorkSchedulerEnabled) { slots.Add(SlotFromResourceAsync(GetSheetResourceAsync(context, SheetResourceKey(element.Id, target, baseUri, null), () => FetchSheetResourceLegacyAsync(target, element.Id)), href, target)); slotLinks.Add((element, href)); slotOrigins.Add(element.Id); continue; }
+                var resourceKey = SheetResourceKey(element.Id, target, baseUri, null);
+                bool resourceCached;
+                lock (context.SheetResources) resourceCached = context.SheetResources.ContainsKey(resourceKey);
+                if (!resourceCached)
                 {
-                    outstanding.RemoveAll(h => h.Completion.IsCompleted);
-                    if (outstanding.Count < AdmissionWindow) break;
-                    await Task.WhenAny(outstanding.Select(h => h.Completion));
+                    // Incremental admission, as in the image pass: a
+                    // page with more sheets than the queue bound is
+                    // still collected in full. A cached resource
+                    // starts no fetch, so it needs no admission.
+                    while (!context.Token.IsCancellationRequested)
+                    {
+                        outstanding.RemoveAll(h => h.Completion.IsCompleted);
+                        if (outstanding.Count < AdmissionWindow) break;
+                        await Task.WhenAny(outstanding.Select(h => h.Completion));
+                    }
+                    if (context.Token.IsCancellationRequested) return;
                 }
-                if (context.Token.IsCancellationRequested) return;
-                slots.Add(FetchSheetScheduledAsync(target, href, element.Id));
+                slots.Add(SlotFromResourceAsync(GetSheetResourceAsync(context, resourceKey, () => FetchSheetResourceScheduledAsync(target, element.Id)), href, target));
                 slotLinks.Add((element, href));
                 slotOrigins.Add(element.Id);
             }
@@ -2825,6 +2851,90 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>Reconciles one stylesheet-bearing element
     /// against the document's current state (the network
     /// bridge's entry point for the bindings' candidates).</summary>
+    /// <summary>Builds the shared sheet resource (section 248) from one fetched
+    /// response: decode, then parse with imports expanded. Section 199: the
+    /// sheet's base is its FINAL response URI (after redirects), not the
+    /// request URI -- imports and url()s resolve against where the sheet
+    /// actually came from (Chrome: a 302'd sheet's relative import reads 222
+    /// from the target directory where the request directory's file reads
+    /// 111). documentBase is the fallback base for a sheet with no final URI
+    /// of its own.</summary>
+    private async Task<PageContext.SheetResource> BuildSheetResourceAsync(PageContext context, FetchedPage fetched, Uri target, Uri? documentBase, string sheetKey, CancellationToken cancellationToken)
+    {
+        var cssText = Decode(fetched);
+        var importedSegments = new List<(string Text, CssImportRule? Context)>();
+        var sheet = await ParseSheetExpandingImportsAsync(context, cssText, fetched.FinalUri, documentBase, null,
+            new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedSegments, sheetKey, cancellationToken);
+        return new PageContext.SheetResource
+        {
+            Sheet = sheet,
+            StatusCode = fetched.StatusCode,
+            FinalUri = fetched.FinalUri,
+            OwnText = cssText,
+            FullText = importedSegments.Count == 0 ? null
+                : string.Join("\n", importedSegments.Select(s => s.Text)) + "\n" + cssText,
+            ImportedSegments = importedSegments,
+            Parsed = true,
+            SheetKey = sheetKey,
+        };
+    }
+
+    /// <summary>The dynamic path's sheet fetch (section 248): fetches through
+    /// the checked transport and, the answer being a 2xx, parses it into the
+    /// shared resource. A non-2xx body is stored unparsed: the dynamic path's
+    /// measured rule is that such a sheet is an error and applies nothing,
+    /// while the collection parses any completed response -- it parses the
+    /// stored text on demand if it reaches this resource first-hand.</summary>
+    private async Task<PageContext.SheetResource> FetchSheetResourceDirectAsync(PageContext context, Uri target, string sheetKey, CancellationToken cancellationToken)
+    {
+        var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
+        if (fetched.StatusCode is < 200 or >= 300)
+            return new PageContext.SheetResource { StatusCode = fetched.StatusCode, FinalUri = fetched.FinalUri, OwnText = Decode(fetched), SheetKey = sheetKey };
+        return await BuildSheetResourceAsync(context, fetched, target, null, sheetKey, cancellationToken);
+    }
+
+    /// <summary>The one fetch-and-parse a stylesheet element gets per
+    /// navigation (section 248): the first consumer to need the element's
+    /// sheet starts it; every later consumer -- the post-script
+    /// recollection, the dynamic-stylesheet path -- awaits the same task.
+    /// The stored value is the task itself, so consumers racing one sheet
+    /// share the one flight.</summary>
+    private static Task<PageContext.SheetResource> GetSheetResourceAsync(PageContext context, string key, Func<Task<PageContext.SheetResource>> factory)
+    {
+        lock (context.SheetResources)
+        {
+            if (context.SheetResources.TryGetValue(key, out var existing)) return existing;
+            var created = factory();
+            context.SheetResources[key] = created;
+            return created;
+        }
+    }
+
+    /// <summary>Drops an element's shared sheet resources (section 248):
+    /// called when the dynamic path retracts the element's sheet, which
+    /// ends its fetch cycle.</summary>
+    private static void EvictSheetResources(PageContext context, string elementId)
+    {
+        lock (context.SheetResources)
+        {
+            var prefix = elementId + "\n";
+            foreach (var key in context.SheetResources.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+                context.SheetResources.Remove(key);
+        }
+    }
+
+    /// <summary>The sheet-resource key (section 248): the element occurrence,
+    /// what it points at and the base it was resolved against. The element
+    /// id keeps two elements pointing at one URL distinct -- their sheets
+    /// hold separate cascade slots and separate section 197/198 parse
+    /// contexts -- and a changed href or changed style text is a different
+    /// key, so a script's edit fetches afresh while an unchanged sheet
+    /// never does.</summary>
+    private static string SheetResourceKey(string elementId, Uri? target, Uri? baseUri, string? styleText) =>
+        styleText is not null
+            ? elementId + "\n<style>\n" + (baseUri?.AbsoluteUri ?? "") + "\n" + styleText
+            : elementId + "\n" + (target?.AbsoluteUri ?? "") + "\n" + (baseUri?.AbsoluteUri ?? "");
+
     private void ReconcileStylesheetElement(PageContext context, string nodeId)
     {
         if (context.IsDisposed || context.Token.IsCancellationRequested) return;
@@ -2918,21 +3028,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             List<(string Text, CssImportRule? Context)>? segments = null;
             try
             {
-                var fetched = await FetchCheckedForContextAsync(context, target, context.Token);
-                // The dynamic path is new, so it takes the
-                // measured behaviour rather than inheriting the
-                // collection's recorded asymmetry (which settles
-                // any completed response as load): Chrome fires
-                // error for a non-2xx stylesheet, applies nothing.
-                if (fetched.StatusCode is < 200 or >= 300) error = $"HTTP {fetched.StatusCode}";
+                // Section 248: the fetch and parse are the
+                // navigation's shared sheet resource for this
+                // element -- a sheet the collection already
+                // fetched is not fetched again here, and one
+                // fetched here is not fetched again by the
+                // post-script recollection.
+                var resource = await GetSheetResourceAsync(context, SheetResourceKey(node.Id, target, context.Uri, null),
+                    () => FetchSheetResourceDirectAsync(context, target, node.Id, context.Token));
+                if (resource.TransportError is { } transportError) error = transportError;
+                else if (resource.StatusCode is < 200 or >= 300) error = $"HTTP {resource.StatusCode}";
                 else
                 {
-                    var ownText = Decode(fetched);
-                    var importedSegments = new List<(string Text, CssImportRule? Context)>();
-                    sheet = await ParseSheetExpandingImportsAsync(context, ownText, fetched.FinalUri, null, null,
-                        new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, importedSegments, node.Id, context.Token);
-                    cssText = importedSegments.Count == 0 ? ownText : string.Join("\n", importedSegments.Select(s => s.Text)) + "\n" + ownText;
-                    segments = new List<(string Text, CssImportRule? Context)>(importedSegments) { (ownText, null) };
+                    sheet = resource.Sheet;
+                    cssText = resource.FullText ?? resource.OwnText;
+                    segments = new List<(string Text, CssImportRule? Context)>(resource.ImportedSegments) { (resource.OwnText, null) };
                 }
             }
             catch (Exception ex) { error = ex.Message; }
@@ -3032,6 +3142,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.AuthorSheetOrigins.RemoveAt(at);
         context.AuthorSheetTexts.RemoveAt(at);
         context.AuthorSheetKeyframeSegments.RemoveAt(at);
+        // Section 248: the retraction ends the element's fetch
+        // cycle -- if the element becomes a stylesheet again it
+        // fetches afresh (section 155's measured rel-toggle
+        // behaviour), so its shared sheet resources go with the
+        // retracted sheet.
+        EvictSheetResources(context, nodeId);
         RefreshSheetDerived(context, null);
     }
 
