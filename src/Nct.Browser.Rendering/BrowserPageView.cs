@@ -292,6 +292,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return current is not null && current.Animations.SetScriptKeyframes(id, keyframes, out error);
     }
 
+    internal bool SetScriptPageEffect(string id, ScriptEffectData effect, out string? error)
+    {
+        error = null;
+        return current is not null && current.Animations.SetScriptEffect(id, effect, out error);
+    }
+
     internal IReadOnlyList<ScriptKeyframeSnapshot> GetScriptPageKeyframes(string id) =>
         current is not null ? current.Animations.GetScriptKeyframes(id) : [];
 
@@ -355,6 +361,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal IReadOnlyList<ScriptKeyframeSnapshot> ResolvePageKeyframes(List<ScriptKeyframeData> keyframes) =>
         current is not null ? current.Animations.ResolveKeyframes(keyframes) : [];
 
+    internal double GetGroupPageAutoMs(ScriptEffectData effect) =>
+        current is not null ? current.Animations.GroupAutoDurationMs(effect) : 0;
+
     internal bool ReverseScriptPageAnimation(string id) =>
         current is not null && current.Animations.ReverseScriptAnimation(id, AnimationNow);
 
@@ -364,6 +373,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal bool CommitScriptPageAnimationStyles(string id)
     {
         if (current?.Document is not { } document) return false;
+        var tree = current.Animations.SampleScriptTreeNow(id, AnimationNow);
+        if (tree is not null)
+        {
+            bool merged = false;
+            foreach (var (node, nodeValues) in tree) merged |= MergePageStyle(document, node, nodeValues);
+            return merged;
+        }
         var values = current.Animations.SampleScriptNow(id, AnimationNow);
         if (values is null) return false;
         var target = current.Animations.ScriptTargetNode(id);
@@ -5442,6 +5458,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public bool SetScriptKeyframes(string animationId, List<ScriptKeyframeData> keyframes, out string? error) =>
             view.SetScriptPageKeyframes(animationId, keyframes, out error);
 
+        public bool SetScriptEffect(string animationId, ScriptEffectData effect, out string? error) =>
+            view.SetScriptPageEffect(animationId, effect, out error);
+
         public IReadOnlyList<ScriptKeyframeSnapshot> GetScriptKeyframes(string animationId) =>
             view.GetScriptPageKeyframes(animationId);
 
@@ -5492,6 +5511,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public IReadOnlyList<ScriptKeyframeSnapshot> ResolveKeyframes(List<ScriptKeyframeData> keyframes) =>
             view.ResolvePageKeyframes(keyframes);
+
+        public double GetGroupAutoDurationMs(ScriptEffectData effect) =>
+            view.GetGroupPageAutoMs(effect);
 
         public bool ReverseScriptAnimation(string animationId) => view.ReverseScriptPageAnimation(animationId);
 

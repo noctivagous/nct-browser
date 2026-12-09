@@ -266,13 +266,7 @@ internal sealed class PageAnimationState
         record.FillText = timing.Fill;
         record.IterationStart = timing.IterationStart;
         record.Iterations = timing.InfiniteIterations ? double.PositiveInfinity : Math.Max(0, timing.Iterations);
-        record.Direction = timing.Direction switch
-        {
-            "reverse" => AnimationDirection.Reverse,
-            "alternate" => AnimationDirection.Alternate,
-            "alternate-reverse" => AnimationDirection.AlternateReverse,
-            _ => AnimationDirection.Normal,
-        };
+        record.Direction = ParseDirection(timing.Direction);
         record.TimingText = timing.Easing;
         record.Timing = TimingFunction.TryParseEasing(timing.Easing, out var fn, out _) ? fn : TimingFunction.Identity;
         record.Composite = timing.Composite;
@@ -281,6 +275,22 @@ internal sealed class PageAnimationState
 
     private bool WithScript(string id, Func<ActiveScriptAnimation, bool> op) =>
         scripts.TryGetValue(id, out var record) && op(record);
+
+    private static AnimationDirection ParseDirection(string direction) => direction switch
+    {
+        "reverse" => AnimationDirection.Reverse,
+        "alternate" => AnimationDirection.Alternate,
+        "alternate-reverse" => AnimationDirection.AlternateReverse,
+        _ => AnimationDirection.Normal,
+    };
+
+    private static AnimationFillMode ParseFill(string fill) => fill switch
+    {
+        "forwards" => AnimationFillMode.Forwards,
+        "backwards" => AnimationFillMode.Backwards,
+        "both" => AnimationFillMode.Both,
+        _ => AnimationFillMode.None,
+    };
 
     public bool UpdateScriptTiming(string id, ScriptTimingData timing, out string? error)
     {
@@ -295,6 +305,35 @@ internal sealed class PageAnimationState
         {
             record.Keyframes = ScriptKeyframeSampling.Resolve(keyframes.Select(k =>
                 new UnresolvedScriptKeyframe(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList());
+            return true;
+        });
+    }
+
+    /// <summary>Replaces a script record's whole effect (group /
+    /// sequence assignment and effect-property writes on trees).
+    /// A leaf clears any child tree and behaves like
+    /// setKeyframes plus updateTiming; a group or sequence
+    /// installs the child tree and its timing becomes the
+    /// record (group) timing.</summary>
+    public bool SetScriptEffect(string id, ScriptEffectData effect, out string? error)
+    {
+        error = null;
+        return WithScript(id, record =>
+        {
+            record.GroupChildren.Clear();
+            record.GroupIsSequence = false;
+            if (effect.Kind is "group" or "sequence")
+            {
+                record.Keyframes = [];
+                record.GroupChildren = effect.Children.Select(ScriptEffectNode.FromData).ToList();
+                record.GroupIsSequence = effect.Kind == "sequence";
+            }
+            else
+            {
+                record.Keyframes = ScriptKeyframeSampling.Resolve(effect.Keyframes.Select(k =>
+                    new UnresolvedScriptKeyframe(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList());
+            }
+            ApplyScriptTiming(record, effect.Timing);
             return true;
         });
     }
@@ -341,7 +380,7 @@ internal sealed class PageAnimationState
             // The current iteration and directed progress behind the
             // eased sample (Chrome 158: iterationStart 0.5 at local
             // 250 of 1000 reads iteration 0, progress 0.75).
-            double duration = record.Duration.TotalSeconds;
+            double duration = record.EffectiveDurationMs() / 1000;
             double shifted = duration > 0
                 ? (local / 1000 - record.Delay.TotalSeconds) / duration + record.IterationStart
                 : record.IterationStart;
@@ -400,7 +439,7 @@ internal sealed class PageAnimationState
     {
         error = null;
         if (!scripts.TryGetValue(id, out var record)) return false;
-        double active = record.Duration.TotalSeconds * record.Iterations;
+        double active = record.EffectiveDurationMs() / 1000 * record.Iterations;
         if (double.IsNaN(active)) active = 0;
         if (double.IsPositiveInfinity(active) || double.IsPositiveInfinity(record.Rate)
             || double.IsNegativeInfinity(record.Rate))
@@ -595,6 +634,15 @@ internal sealed class PageAnimationState
             new Dictionary<string, string>(k.Declarations, StringComparer.Ordinal),
             k.EasingText, k.Composite)).ToList();
 
+    /// <summary>Resolves an "auto" group/sequence duration from
+    /// a bridge child tree (max child end for groups, their sum
+    /// for sequences).</summary>
+    public double GroupAutoDurationMs(ScriptEffectData effect)
+    {
+        var nodes = effect.Children.Select(ScriptEffectNode.FromData).ToList();
+        return ScriptEffectNode.CompositeDurationMs(effect.Kind == "sequence", nodes);
+    }
+
     public bool ReverseScriptAnimation(string id, TimeSpan now) =>
         WithScript(id, record => record.Reverse(now));
 
@@ -615,6 +663,27 @@ internal sealed class PageAnimationState
             PrevBaseValue(record.NodeId, property) ?? InitialUnderlying(property);
         return ScriptKeyframeSampling.Sample(record.Keyframes, sample.Progress,
             record.Composite, Underlying);
+    }
+
+    /// <summary>Samples a group/sequence record now for
+    /// commitStyles, per leaf target (the view merges each
+    /// node's values into its own inline style). Underlying
+    /// values read the last base style, as the leaf commit path
+    /// does. Null for keyframe records.</summary>
+    public Dictionary<string, Dictionary<string, string>>? SampleScriptTreeNow(string id, TimeSpan now)
+    {
+        if (!scripts.TryGetValue(id, out var record) || !record.HasEffect) return null;
+        if (record.GroupChildren.Count == 0) return null;
+        double tl = (now - record.TimelineOrigin).TotalMilliseconds;
+        double localMs = record.LocalMs(tl);
+        var sample = AnimationClock.Sample(record.TimingSnapshot(), TimeSpan.FromMilliseconds(localMs));
+        if (sample.Phase is AnimationPhase.None) return null;
+        if (sample.Phase == AnimationPhase.After && record.FillBehavior() == AnimationFillMode.None) return null;
+        var next = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        string? BaseUnderlying(string target, string property) =>
+            PrevBaseValue(target, property) ?? InitialUnderlying(property);
+        SampleEffectTree(record.GroupChildren, record.GroupIsSequence, localMs, record.NodeId, next, BaseUnderlying);
+        return next;
     }
 
     /// <summary>Restarts a script-cancelled CSS animation from its
@@ -870,6 +939,20 @@ internal sealed class PageAnimationState
             var sample = AnimationClock.Sample(spec, local);
             if (sample.Phase == AnimationPhase.None) continue;
             if (sample.Phase == AnimationPhase.After && record.FillBehavior() == AnimationFillMode.None) continue;
+            if (record.GroupChildren.Count > 0)
+            {
+                // A group/sequence samples each child at its own
+                // local time (sequence children offset by the
+                // summed ends of earlier siblings); document order
+                // wins ties, later leaves overwriting earlier ones.
+                string? RunningUnderlying(string target, string property) =>
+                    next.TryGetValue(target, out var rp) && rp.TryGetValue(property, out var running) ? running
+                    : BaseValue(baseStyles, target, property)
+                    ?? InitialUnderlying(property);
+                SampleEffectTree(record.GroupChildren, record.GroupIsSequence,
+                    record.LocalMs(tlNow), record.NodeId, next, RunningUnderlying);
+                continue;
+            }
             if (!next.TryGetValue(record.NodeId, out var props)) next[record.NodeId] = props = new(StringComparer.OrdinalIgnoreCase);
             // The replace stack: a script effect wins its properties
             // over CSS animations and transitions (composite order:
@@ -883,6 +966,43 @@ internal sealed class PageAnimationState
                 ?? InitialUnderlying(property);
             foreach (var (property, value) in ScriptKeyframeSampling.Sample(
                 record.Keyframes, sample.Progress, record.Composite, Underlying))
+                props[property] = value;
+        }
+    }
+
+    /// <summary>Samples one level of a group/sequence tree.
+    /// Sequence children start at the summed ends of earlier
+    /// siblings; group children all start at the group's local
+    /// time. Each composite node gates its own subtree on its
+    /// phase (None skips; the raw, possibly out-of-range local
+    /// flows to the children so their own fills decide -- spec
+    /// text); leaves sample and write their target's props.</summary>
+    private void SampleEffectTree(List<ScriptEffectNode> children, bool isSequence, double localMs,
+        string fallbackNode, Dictionary<string, Dictionary<string, string>> next,
+        Func<string, string, string?> underlying)
+    {
+        double start = 0;
+        foreach (var child in children)
+        {
+            double childLocal = isSequence ? localMs - start : localMs;
+            if (isSequence) start += child.EndMs();
+            if (child.IsComposite)
+            {
+                var gate = AnimationClock.Sample(child.Spec(), TimeSpan.FromMilliseconds(childLocal));
+                if (gate.Phase is AnimationPhase.None) continue;
+                if (gate.Phase == AnimationPhase.After && ParseFill(child.Timing.Fill) == AnimationFillMode.None) continue;
+                SampleEffectTree(child.Children, child.IsSequence, childLocal,
+                    child.TargetNodeId ?? fallbackNode, next, underlying);
+                continue;
+            }
+            var sample = AnimationClock.Sample(child.Spec(), TimeSpan.FromMilliseconds(childLocal));
+            if (sample.Phase is AnimationPhase.None) continue;
+            if (sample.Phase == AnimationPhase.After && ParseFill(child.Timing.Fill) == AnimationFillMode.None) continue;
+            var target = child.TargetNodeId ?? fallbackNode;
+            if (!next.TryGetValue(target, out var props)) next[target] = props = new(StringComparer.OrdinalIgnoreCase);
+            string? Underlying(string property) => underlying(target, property);
+            foreach (var (property, value) in ScriptKeyframeSampling.Sample(
+                child.Keyframes, sample.Progress, child.Timing.Composite, Underlying))
                 props[property] = value;
         }
     }
@@ -969,6 +1089,90 @@ internal sealed class PageAnimationState
     /// itself. New Animation() objects that were never played have
     /// no record; effect null reads finished with current time 0
     /// and a null timeline holds its position (Chrome 158).</summary>
+    /// <summary>One node of a group/sequence effect tree: a
+    /// keyframe leaf (own target, keyframes, timing) or a nested
+    /// group/sequence (own timing plus children). Durations
+    /// follow the spec text: an "auto" group duration is the max
+    /// child end, an "auto" sequence duration their sum (each end
+    /// is delay plus active plus end delay).</summary>
+    internal sealed class ScriptEffectNode
+    {
+        public string Kind = "keyframe";
+        public string? TargetNodeId;
+        public List<ResolvedScriptKeyframe> Keyframes = [];
+        public ScriptTimingData Timing = new(false, 0, 0, 0, "auto", 0, 1, false, "normal", "linear", "replace", "replace");
+        public TimingFunction EasingFn = TimingFunction.Identity;
+        public List<ScriptEffectNode> Children = [];
+        public bool IsComposite => Kind is "group" or "sequence";
+        public bool IsSequence => Kind == "sequence";
+
+        public static ScriptEffectNode FromData(ScriptEffectData data)
+        {
+            var node = new ScriptEffectNode { Kind = data.Kind, TargetNodeId = data.NodeId, Timing = data.Timing };
+            node.EasingFn = TimingFunction.TryParseEasing(data.Timing.Easing, out var fn, out _) ? fn : TimingFunction.Identity;
+            node.Keyframes = ScriptKeyframeSampling.Resolve(data.Keyframes.Select(k =>
+                new UnresolvedScriptKeyframe(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList());
+            foreach (var child in data.Children) node.Children.Add(FromData(child));
+            return node;
+        }
+
+        private double Iters() =>
+            Timing.InfiniteIterations ? double.PositiveInfinity : Math.Max(0, Timing.Iterations);
+
+        /// <summary>The resolved duration: explicit, or "auto"
+        /// from the children (max for groups, sum for sequences;
+        /// zero for leaves and empty trees).</summary>
+        public double ResolvedDurationMs()
+        {
+            if (!Timing.DurationIsAuto) return Math.Max(0, Timing.DurationMs);
+            if (!IsComposite) return 0;
+            return CompositeDurationMs(IsSequence, Children);
+        }
+
+        public static double CompositeDurationMs(bool isSequence, List<ScriptEffectNode> children)
+        {
+            if (children.Count == 0) return 0;
+            return isSequence ? children.Sum(c => c.EndMs()) : children.Max(c => c.EndMs());
+        }
+
+        public double ActiveMs()
+        {
+            double duration = IsComposite && Timing.DurationIsAuto
+                ? CompositeDurationMs(IsSequence, Children)
+                : Timing.DurationIsAuto ? 0 : Math.Max(0, Timing.DurationMs);
+            double active = duration * Iters();
+            return double.IsNaN(active) ? 0 : active;
+        }
+
+        public double EndMs()
+        {
+            double active = ActiveMs();
+            double endDelay = double.IsPositiveInfinity(active) ? 0 : Math.Max(0, Timing.EndDelayMs);
+            return Math.Max(0, Timing.DelayMs) + active + endDelay;
+        }
+
+        /// <summary>The child's own sampling spec (the group
+        /// timing function paces the group, not the children:
+        /// children share the group's raw local time -- spec
+        /// text -- so the child's easing paces each child).</summary>
+        public AnimationSpec Spec()
+        {
+            double durMs = ResolvedDurationMs();
+            if (double.IsNaN(durMs)) durMs = 0;
+            return new("",
+                double.IsPositiveInfinity(durMs) ? TimeSpan.MaxValue : TimeSpan.FromMilliseconds(durMs),
+                TimeSpan.FromMilliseconds(Math.Max(0, Timing.DelayMs)),
+                Iters(),
+                ParseDirection(Timing.Direction),
+                ParseFill(Timing.Fill),
+                EasingFn,
+                false,
+                TimeSpan.FromMilliseconds(double.IsPositiveInfinity(ActiveMs()) ? 0 : Math.Max(0, Timing.EndDelayMs)),
+                Timing.IterationStart,
+                Timing.Easing);
+        }
+    }
+
     private sealed class ActiveScriptAnimation(
         string id, string nodeId, long generation, TimeSpan timelineOrigin) : IAnimatable
     {
@@ -981,6 +1185,11 @@ internal sealed class PageAnimationState
         public string ScriptId { get; set; } = "";
         public bool Persisted { get; set; }
         public List<ResolvedScriptKeyframe> Keyframes { get; set; } = [];
+        /// <summary>The group/sequence child tree (empty for
+        /// keyframe effects); the record's own timing is the
+        /// group timing (explicit or "auto" from the children).</summary>
+        public List<ScriptEffectNode> GroupChildren { get; set; } = [];
+        public bool GroupIsSequence { get; set; }
         public TimeSpan Duration { get; set; }
         public bool DurationIsAuto { get; set; }
         public TimeSpan Delay { get; set; }
@@ -1017,25 +1226,39 @@ internal sealed class PageAnimationState
             return AnchorTlMs - PositionMs / Rate;
         }
 
+        /// <summary>The effective duration in milliseconds:
+        /// the specified one, or -- for a group/sequence with
+        /// "auto" duration -- resolved from the children (max for
+        /// groups, sum for sequences).</summary>
+        public double EffectiveDurationMs()
+        {
+            if (GroupChildren.Count == 0 || !DurationIsAuto)
+                return Duration.TotalMilliseconds;
+            return ScriptEffectNode.CompositeDurationMs(GroupIsSequence, GroupChildren);
+        }
+
         public double EndMs()
         {
-            double active = Duration.TotalSeconds * Iterations;
+            double active = EffectiveDurationMs() / 1000 * Iterations;
             if (double.IsNaN(active)) active = 0;
             double endDelay = EndDelay.TotalSeconds;
-            if (endDelay < 0) endDelay = 0;
+            if (endDelay < 0 || double.IsPositiveInfinity(active)) endDelay = 0;
             return (Delay.TotalSeconds + active + endDelay) * 1000;
         }
 
-        public AnimationFillMode FillBehavior() => FillText switch
-        {
-            "forwards" => AnimationFillMode.Forwards,
-            "backwards" => AnimationFillMode.Backwards,
-            "both" => AnimationFillMode.Both,
-            _ => AnimationFillMode.None,
-        };
+        public AnimationFillMode FillBehavior() => ParseFill(FillText);
 
-        public AnimationSpec TimingSnapshot() => new("", Duration, Delay, Iterations, Direction,
-            FillBehavior(), Timing, false, EndDelay, IterationStart, TimingText);
+        public AnimationSpec TimingSnapshot()
+        {
+            // An infinite "auto" group duration has no TimeSpan:
+            // MaxValue keeps the sampler in the active phase with
+            // ~zero progress, matching duration infinity.
+            double ms = EffectiveDurationMs();
+            if (double.IsNaN(ms)) ms = 0;
+            return new("", double.IsPositiveInfinity(ms) ? TimeSpan.MaxValue : TimeSpan.FromMilliseconds(Math.Max(0, ms)),
+                Delay, Iterations, Direction,
+                FillBehavior(), Timing, false, EndDelay, IterationStart, TimingText);
+        }
 
         public string PlayState(double tlNowMs)
         {

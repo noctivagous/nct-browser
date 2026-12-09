@@ -7698,7 +7698,7 @@ internal sealed class DomBindings : IDisposable
             {
                 if (!JSValueIsObject(ctx, value) || JsEffectHolderOf(value) is not { } holder)
                 {
-                    exception = target.Bindings.MakeNamedError("TypeError", "Animation effect must be a KeyframeEffect or null.");
+                    exception = target.Bindings.MakeNamedError("TypeError", "Animation effect must be an AnimationEffect or null.");
                     return true;
                 }
                 effect = holder.State;
@@ -7710,10 +7710,15 @@ internal sealed class DomBindings : IDisposable
                 target.Bindings.TrackEffectUser(effect, js);
                 if (js.BridgeId is not null)
                 {
-                    target.Bindings.animations?.SetScriptKeyframes(js.BridgeId,
-                        effect.Keyframes.Select(k => new ScriptKeyframeData(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList(), out _);
-                    target.Bindings.animations?.UpdateScriptTiming(js.BridgeId, effect.Timing, out _);
-                    target.Bindings.animations?.SetScriptTarget(js.BridgeId, effect.TargetNodeId, true);
+                    if (effect.Kind == "keyframe")
+                    {
+                        target.Bindings.animations?.SetScriptKeyframes(js.BridgeId,
+                            effect.Keyframes.Select(k => new ScriptKeyframeData(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList(), out _);
+                        target.Bindings.animations?.UpdateScriptTiming(js.BridgeId, effect.Timing, out _);
+                        target.Bindings.animations?.SetScriptTarget(js.BridgeId, effect.TargetNodeId, true);
+                    }
+                    else
+                        target.Bindings.animations?.SetScriptEffect(js.BridgeId, ToEffectData(effect), out _);
                 }
             }
             else if (js.BridgeId is not null)
@@ -7733,7 +7738,15 @@ internal sealed class DomBindings : IDisposable
             {
                 if (!JSValueIsObject(ctx, value) || JsEffectHolderOf(value) is not { } holder)
                 {
-                    exception = target.Bindings.MakeNamedError("TypeError", "Animation effect must be a KeyframeEffect or null.");
+                    exception = target.Bindings.MakeNamedError("TypeError", "Animation effect must be an AnimationEffect or null.");
+                    return true;
+                }
+                // CSS animations always synthesise a KeyframeEffect;
+                // group/sequence trees cannot land on a record (named
+                // gap -- the CSS model has no children).
+                if (holder.State.Kind != "keyframe")
+                {
+                    exception = target.Bindings.MakeNamedError("TypeError", "CSS animations require a KeyframeEffect.");
                     return true;
                 }
                 target.Bindings.AssignCssEffect(snap, holder.State);
@@ -8138,6 +8151,31 @@ internal sealed class DomBindings : IDisposable
         return true;
     }
 
+    private static IntPtr GetGroupChildren(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        if (state is null) return JSValueMakeUndefined(ctx);
+        if (state.Kind == "keyframe") return JSValueMakeUndefined(ctx);
+        return state.Bindings.MakeArray(state.Children.Select(c => c.Wrapper).ToArray());
+    }
+
+    private static IntPtr GetGroupFirstChild(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        if (state is null) return JSValueMakeUndefined(ctx);
+        return state.Kind != "keyframe" && state.Children.Count > 0 ? state.Children[0].Wrapper : JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetGroupLastChild(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        if (state is null) return JSValueMakeUndefined(ctx);
+        return state.Kind != "keyframe" && state.Children.Count > 0 ? state.Children[^1].Wrapper : JSValueMakeNull(ctx);
+    }
+
     private static IntPtr CallEffectGetKeyframes(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -8199,7 +8237,20 @@ internal sealed class DomBindings : IDisposable
                 if (computed is not null) break;
             }
         }
-        computed ??= LocalComputedTiming(state.Timing);
+        if (computed is null)
+        {
+            // A never-played group's "auto" duration still
+            // resolves from the children (max for groups, sum
+            // for sequences -- spec text), so endTime reads live.
+            var timing = state.Timing;
+            if (state.Kind != "keyframe" && timing.DurationIsAuto && state.Bindings.animations is { } bridge3)
+                timing = timing with
+                {
+                    DurationIsAuto = false,
+                    DurationMs = bridge3.GetGroupAutoDurationMs(ToEffectData(state)),
+                };
+            computed = LocalComputedTiming(timing);
+        }
         return state.Bindings.MakeComputedTimingObject(computed);
     }
 
@@ -8330,6 +8381,10 @@ internal sealed class DomBindings : IDisposable
             effect.Keyframes.Select(k => new ScriptKeyframeData(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList(),
             effect.Timing, js.Rate, js.NullTimeline ? 0 : js.TimelineOriginMs, js.ScriptId);
         js.BridgeId = animations.CreateScriptAnimation(data);
+        // A group/sequence effect installs its tree on the fresh
+        // record (keyframes stay empty; the tree owns them).
+        if (effect.Kind != "keyframe")
+            animations.SetScriptEffect(js.BridgeId, ToEffectData(effect), out _);
         RegisterBridgeJs(js);
         if (js.NullTimeline) animations.SetScriptTimeline(js.BridgeId, 0, nullTimeline: true);
         if (js.PendingStartMs is { } pending) animations.SetScriptStartTime(js.BridgeId, pending);
@@ -8371,6 +8426,10 @@ internal sealed class DomBindings : IDisposable
     // (Chrome 158); cancel()/finish() clear it. The pending
     // getter never flushes, or true would be unobservable.
 
+    private IntPtr groupEffectClass;
+    private IntPtr groupEffectCtorObject;
+    private IntPtr sequenceEffectClass;
+    private IntPtr sequenceEffectCtorObject;
     private IntPtr animationCtorObject;
     private IntPtr keyframeEffectCtorObject;
     private IntPtr documentTimelineCtorObject;
@@ -8407,6 +8466,11 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callEffectGetTiming = CallEffectGetTiming;
     private static readonly CallAsFunctionCallback callEffectGetComputedTiming = CallEffectGetComputedTiming;
     private static readonly CallAsFunctionCallback callEffectUpdateTiming = CallEffectUpdateTiming;
+    private static readonly CallAsConstructorCallback constructGroupEffect = ConstructGroupEffect;
+    private static readonly CallAsConstructorCallback constructSequenceEffect = ConstructSequenceEffect;
+    private static readonly GetPropertyCallback getGroupChildren = GetGroupChildren;
+    private static readonly GetPropertyCallback getGroupFirstChild = GetGroupFirstChild;
+    private static readonly GetPropertyCallback getGroupLastChild = GetGroupLastChild;
 
     /// <summary>One parsed script keyframe: unresolved offset,
     /// kebab-case declarations, validated serialised easing and
@@ -8419,8 +8483,13 @@ internal sealed class DomBindings : IDisposable
     private sealed class JsEffectState(DomBindings bindings)
     {
         public DomBindings Bindings = bindings;
+        /// <summary>"keyframe", "group" or "sequence" (fixed at
+        /// construction; Chrome 158 ships neither group class,
+        /// so the tree math follows the spec text).</summary>
+        public string Kind = "keyframe";
         public string? TargetNodeId;
         public List<InputKeyframe> Keyframes = [];
+        public List<JsEffectState> Children = [];
         public ScriptTimingData Timing = DefaultScriptTiming();
         public IntPtr Wrapper;
         /// <summary>The CSS record this state was synthesised for
@@ -8508,6 +8577,42 @@ internal sealed class DomBindings : IDisposable
         interfaceNames[keyframeEffectCtorObject] = "KeyframeEffect";
         SetGlobal("KeyframeEffect", keyframeEffectCtorObject);
         InstallHasInstance("KeyframeEffect");
+        // Group/sequence effects (spec text; Chrome 158 ships
+        // neither): constructors, children/firstChild/lastChild,
+        // and the shared timing surface. Keyframe-only members
+        // (target, keyframes, composite) stay on KeyframeEffect.
+        groupEffectClass = CreateConstructibleClass("NctGroupEffect",
+        [
+            ("children", getGroupChildren, null, 0),
+            ("firstChild", getGroupFirstChild, null, 0),
+            ("lastChild", getGroupLastChild, null, 0),
+        ],
+        [
+            ("getTiming", callEffectGetTiming, 0),
+            ("getComputedTiming", callEffectGetComputedTiming, 0),
+            ("updateTiming", callEffectUpdateTiming, 1),
+        ], constructGroupEffect, throwWithoutNew);
+        groupEffectCtorObject = JSObjectMakeConstructor(context, groupEffectClass, constructGroupEffect);
+        constructorBindings[groupEffectCtorObject] = this;
+        interfaceNames[groupEffectCtorObject] = "GroupEffect";
+        SetGlobal("GroupEffect", groupEffectCtorObject);
+        InstallHasInstance("GroupEffect");
+        sequenceEffectClass = CreateConstructibleClass("NctSequenceEffect",
+        [
+            ("children", getGroupChildren, null, 0),
+            ("firstChild", getGroupFirstChild, null, 0),
+            ("lastChild", getGroupLastChild, null, 0),
+        ],
+        [
+            ("getTiming", callEffectGetTiming, 0),
+            ("getComputedTiming", callEffectGetComputedTiming, 0),
+            ("updateTiming", callEffectUpdateTiming, 1),
+        ], constructSequenceEffect, throwWithoutNew);
+        sequenceEffectCtorObject = JSObjectMakeConstructor(context, sequenceEffectClass, constructSequenceEffect);
+        constructorBindings[sequenceEffectCtorObject] = this;
+        interfaceNames[sequenceEffectCtorObject] = "SequenceEffect";
+        SetGlobal("SequenceEffect", sequenceEffectCtorObject);
+        InstallHasInstance("SequenceEffect");
         animationCtorObject = JSObjectMakeConstructor(context, animationClass, constructAnimation);
         constructorBindings[animationCtorObject] = this;
         interfaceNames[animationCtorObject] = "Animation";
@@ -8676,14 +8781,20 @@ internal sealed class DomBindings : IDisposable
     {
         var keyframes = effect.Keyframes.Select(k => new ScriptKeyframeData(
             k.Offset, k.Declarations, k.Easing, k.Composite)).ToList();
+        var tree = effect.Kind == "keyframe" ? null : ToEffectData(effect);
         if (effectUsers.TryGetValue(effect, out var list))
         {
             foreach (var js in list.ToArray())
             {
                 if (js.BridgeId is null || js.Bindings.animations is null) continue;
-                js.Bindings.animations.SetScriptKeyframes(js.BridgeId, keyframes, out _);
-                js.Bindings.animations.UpdateScriptTiming(js.BridgeId, effect.Timing, out _);
-                js.Bindings.animations.SetScriptTarget(js.BridgeId, effect.TargetNodeId, true);
+                if (tree is not null)
+                    js.Bindings.animations.SetScriptEffect(js.BridgeId, tree, out _);
+                else
+                {
+                    js.Bindings.animations.SetScriptKeyframes(js.BridgeId, keyframes, out _);
+                    js.Bindings.animations.UpdateScriptTiming(js.BridgeId, effect.Timing, out _);
+                    js.Bindings.animations.SetScriptTarget(js.BridgeId, effect.TargetNodeId, true);
+                }
             }
         }
         // A shared effect pushes to every CSS record using it; a
@@ -9194,6 +9305,70 @@ internal sealed class DomBindings : IDisposable
         return true;
     }
 
+    private static IntPtr ConstructGroupEffect(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception) =>
+        ConstructGroupChildren(ctx, constructor, count, arguments, isSequence: false, out exception);
+
+    private static IntPtr ConstructSequenceEffect(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception) =>
+        ConstructGroupChildren(ctx, constructor, count, arguments, isSequence: true, out exception);
+
+    /// <summary>Group/SequenceEffect construction (spec text):
+    /// an optional children array of effects plus optional
+    /// timing. The default duration is "auto" (max child end
+    /// for groups, their sum for sequences); children keep
+    /// their own objects (no copies, no clones).</summary>
+    private static IntPtr ConstructGroupChildren(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, bool isSequence, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var what = isSequence ? "SequenceEffect" : "GroupEffect";
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
+            return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        var effect = new JsEffectState(bindings) { Kind = isSequence ? "sequence" : "group" };
+        if (count >= 1 && !JSValueIsNull(ctx, args[0]) && !JSValueIsUndefined(ctx, args[0]))
+        {
+            if (!JSValueIsArray(ctx, args[0]))
+            {
+                exception = bindings.MakeNamedError("TypeError", $"{what} children must be an array of effects.");
+                return JSValueMakeUndefined(ctx);
+            }
+            var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, args[0], "length"), out _);
+            for (uint i = 0; i < (uint)Math.Max(0, length); i++)
+            {
+                var item = JSObjectGetPropertyAtIndex(ctx, args[0], i, out _);
+                if (!JSValueIsObject(ctx, item) || JsEffectHolderOf(item) is not { } holder)
+                {
+                    exception = bindings.MakeNamedError("TypeError", $"{what} children must be AnimationEffects.");
+                    return JSValueMakeUndefined(ctx);
+                }
+                effect.Children.Add(holder.State);
+            }
+        }
+        // Groups default to "auto" duration (resolved from the
+        // children); an explicit duration clips the group's own
+        // phase, not the children.
+        var timing = DefaultScriptTiming() with { DurationIsAuto = true };
+        if (count >= 2 && !JSValueIsNull(ctx, args[1]) && !JSValueIsUndefined(ctx, args[1]))
+        {
+            if (!ReadScriptTiming(ctx, args[1], full: true, timing, out timing, out _, out exception))
+                return JSValueMakeUndefined(ctx);
+        }
+        effect.Timing = timing;
+        var handle = GCHandle.Alloc(new JsEffectHolder(effect));
+        effect.Wrapper = JSObjectMake(ctx, isSequence ? bindings.sequenceEffectClass : bindings.groupEffectClass,
+            GCHandle.ToIntPtr(handle));
+        JSValueProtect(ctx, effect.Wrapper);
+        return effect.Wrapper;
+    }
+
+    /// <summary>Converts a bridge effect state (leaf or tree)
+    /// to the record-side shape the animation sampler owns.</summary>
+    private static ScriptEffectData ToEffectData(JsEffectState state) => new(
+        state.Kind,
+        state.TargetNodeId,
+        state.Keyframes.Select(k => new ScriptKeyframeData(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList(),
+        state.Timing,
+        state.Children.Select(ToEffectData).ToList());
+
     private static IntPtr ConstructKeyframeEffect(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -9202,13 +9377,19 @@ internal sealed class DomBindings : IDisposable
         var args = ReadArgs(arguments, (int)count);
         JsEffectState effect = new(bindings);
         if (count >= 1 && JSValueIsObject(ctx, args[0]) && JsEffectHolderOf(args[0]) is { } source
+            && source.State.Kind != "keyframe")
+        {
+            exception = bindings.MakeNamedError("TypeError", "KeyframeEffect source must be a KeyframeEffect.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (count >= 1 && JSValueIsObject(ctx, args[0]) && JsEffectHolderOf(args[0]) is { } source2
             && (count < 2 || JSValueIsNull(ctx, args[1]) || JSValueIsUndefined(ctx, args[1])))
         {
             // Copy constructor: KeyframeEffect(source).
-            effect.TargetNodeId = source.State.TargetNodeId;
-            effect.Keyframes = source.State.Keyframes
+            effect.TargetNodeId = source2.State.TargetNodeId;
+            effect.Keyframes = source2.State.Keyframes
                 .Select(k => new InputKeyframe(k.Offset, new Dictionary<string, string>(k.Declarations, StringComparer.Ordinal), k.Easing, k.Composite)).ToList();
-            effect.Timing = source.State.Timing;
+            effect.Timing = source2.State.Timing;
         }
         else
         {
@@ -9260,7 +9441,7 @@ internal sealed class DomBindings : IDisposable
         {
             if (!JSValueIsObject(ctx, args[0]) || JsEffectHolderOf(args[0]) is not { } holder)
             {
-                exception = bindings.MakeNamedError("TypeError", "Animation effect must be a KeyframeEffect or null.");
+                exception = bindings.MakeNamedError("TypeError", "Animation effect must be an AnimationEffect or null.");
                 return JSValueMakeUndefined(ctx);
             }
             effect = holder.State;

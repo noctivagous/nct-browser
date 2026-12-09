@@ -61,8 +61,8 @@ census members.
 Still absent: the `AnimationTimeline` base interface, the
 `AnimationPlaybackEvent` interface + init dict, non-document
 timelines (item 4 named-returns the scroll timeline -- the
-scroller contract owns it), group/sequence effects (item 4
-finds them carry-able in-slice; next structural build).
+scroller contract owns it). Group/sequence effects are
+BUILT (item 4, spec text -- Chrome 158 ships neither).
 Still partial:
 transition `pause()` and CSS `reverse()` (standing named
 gaps, outside the remainders).
@@ -305,7 +305,9 @@ virtual-time waits. Pre-tick/virtual-time artefacts are marked.
 ## Boundary candidates (named, not built)
 
 - Scroll timelines and any non-document timeline type: OUT.
-- Group and sequence effects: absent-by-scope, not built.
+- Group and sequence effects: BUILT (item 4 -- bridge
+  classes, record trees, recursive sampling, hierarchical
+  timing; spec text, Chrome 158 ships neither).
 - Replace / additive compositing: BUILT in the remainders
   item 3 (endpoint-composite-then-interpolate; generation
   order; transition-start suppression both kinds).
@@ -421,22 +423,30 @@ scroll timelines. Evidence for this verdict is the note
 itself (this paragraph); a future build starts at the
 scroller contract, not here.
 
-Group/sequence effects: CARRY-ABLE, not built this turn.
-The chain is flat end to end and self-contained in this
-slice: `JsEffectState` is target plus one keyframe list plus
-one timing; `ActiveScriptAnimation` is one resolved stop
-list plus one timing/composite; both samplers take a flat
-stop list and a single progress; computed timing is single;
-the bridge exposes only `KeyframeEffect`. Carrying trees
-needs, all in-slice: `GroupEffect`/`SequenceEffect` bridge
-classes with child lists; a record-side effect tree
-(children with own timings plus sequence offsets);
-recursive sampling (group shares progress across children
-and composites them; sequence offsets each child by summed
-active durations); hierarchical getKeyframes/getTiming/
-getComputedTiming; retarget across children; Chrome probes
-for the group timing math; §283 pins. That is the next
-structural build; nothing of it is claimed here.
+Group/sequence effects: CARRY-ABLE -- and BUILT this turn
+on the plan above. `GroupEffect`/`SequenceEffect` bridge
+classes (constructors with children array + timing;
+`children`/`firstChild`/`lastChild`; shared getTiming/
+getComputedTiming/updateTiming; keyframe-only members stay
+on `KeyframeEffect`); record-side `ScriptEffectNode` trees
+(`SetScriptEffect` installs them; the record timing is the
+group timing); recursive sampling (sequence children offset
+by summed sibling ends; each composite node gates its own
+subtree; leaves write their own targets); hierarchical
+timing (group getTiming echoes specified timing with
+`"auto"`; computed endTime resolves max/sum even unplayed;
+per-child getKeyframes through `children`); retarget via
+leaf targets. Chrome 158 ships neither class
+(`wa-group.html` probe: both `undefined`), so the tree math
+follows the spec text -- recorded decision, same standing
+as `reverse()`/`updatePlaybackRate`. `waprove6` executes
+the tree logic (22 checks); §283 pins the surface
+(compiled -- no working realm binary on this machine).
+Named gaps: no `append`/`prepend`/`clone`; assigning a
+group to a CSS animation throws `TypeError` (the CSS model
+has no children); a group with an infinite-"auto" duration
+samples at `TimeSpan.MaxValue` progress ~0 (no TimeSpan
+holds infinity).
 
 PARTIAL (works, named gap): `reverse()` on CSS (no-op);
 `timeline` assignment on CSS (no-op); `persist()` on CSS
@@ -473,6 +483,13 @@ on the CSS path (no CSS syntax exists for it).
   iterations, same-phase sampling) read flat. The build
   follows Chrome: iterations sample identically.
   (Remainders item 3.)
+- Group/sequence timing follows the spec text with no Chrome
+  measurement: Chrome 158 has neither `GroupEffect` nor
+  `SequenceEffect` (`wa-group.html` probe, both `undefined`),
+  so max/sum auto durations, sequence offsets, subtree
+  gating and raw-local-time fan-out are implemented from
+  the spec. Same standing as the `reverse()` /
+  `updatePlaybackRate` readings. (Item 4.)
 - Every further divergence the build takes from the spec
   text will be entered here with its reason before the
   report (standing rule).

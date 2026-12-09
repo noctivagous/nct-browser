@@ -20899,6 +20899,41 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     waView.Relayout(400, 300);
     Check(WB("waCtl.getAnimations().some(a => a.transitionProperty === 'width')") == "true",
         "283: control -- with no animation the transition starts");
+    Check(WB("typeof GroupEffect") == "function" && WB("typeof SequenceEffect") == "function",
+        "283: GroupEffect and SequenceEffect constructors exist (spec text; Chrome 158 ships neither)");
+    Check(WB("var gEmpty = new GroupEffect(); gEmpty instanceof GroupEffect") == "true"
+        && WNum("gEmpty.children.length") == 0 && WB("gEmpty.firstChild === null") == "true",
+        "283: empty groups construct with no children");
+    Check(WNum("var gk1 = new KeyframeEffect(waEl, [{opacity: 0}, {opacity: 1}], {duration: 1000}); var gk2 = new KeyframeEffect(waEl, [{opacity: 1}, {opacity: 0}], {duration: 2000}); var gg = new GroupEffect([gk1, gk2]); gg.children.length") == 2
+        && WB("gg.firstChild === gk1") == "true" && WB("gg.lastChild === gk2") == "true"
+        && WEv("String(gg.getTiming().duration)") == "auto",
+        "283: group children round-trip with identity; duration defaults to auto");
+    Check(WNum("gg.getComputedTiming().endTime") == 2000 && WNum("gg.getComputedTiming().activeDuration") == 2000
+        && WNum("new SequenceEffect([gk1, gk2]).getComputedTiming().endTime") == 3000,
+        "283: unplayed group/sequence endTime resolves from the children (max/sum, spec text)");
+    Check(WEv("var gBad = '?'; try { new GroupEffect([{}]); } catch (e) { gBad = e.constructor.name; } gBad") == "TypeError"
+        && WEv("var gCopy = '?'; try { new KeyframeEffect(gg); } catch (e) { gCopy = e.constructor.name; } gCopy") == "TypeError",
+        "283: group children must be effects; KeyframeEffect cannot copy a group");
+    Check(WNum("var gUpd = new GroupEffect([gk1]); gUpd.updateTiming({duration: 4000}); gUpd.getComputedTiming().endTime") == 4000,
+        "283: updateTiming replaces the group duration");
+    Check(WEv("var waGrp = document.createElement('div'); document.body.appendChild(waGrp); 'staged'") == "staged",
+        "283: group playback fixture stages");
+    waView.Relayout(400, 300);
+    Check(WEv("var gk3 = new KeyframeEffect(waGrp, [{opacity: '0'}, {opacity: '1'}], {duration: 1000, fill: 'both'}); var gk4 = new KeyframeEffect(waGrp, [{opacity: '1'}, {opacity: '0'}], {duration: 2000, fill: 'both'}); var gA = new Animation(new GroupEffect([gk3, gk4]), document.timeline); gA.play(); gA.playState") == "running"
+        && WNum("waGrp.getAnimations().length") == 1, "283: playing a group animation runs and lists");
+    Check(WEv("gA.pause(); gA.currentTime = 500; 'staged'") == "staged", "283: group seek stages");
+    waView.Relayout(400, 300);
+    Check(WNum("getComputedStyle(waGrp).opacity") == 0.75, "283: group samples children in parallel, later wins");
+    Check(WB("gA.commitStyles(); String(waGrp.getAttribute('style')).includes('opacity: 0.75')") == "true",
+        "283: commitStyles writes the group's sampled value");
+    Check(WEv("var gk5 = new KeyframeEffect(waGrp, [{opacity: '0'}, {opacity: '1'}], {duration: 1000}); var gk6 = new KeyframeEffect(waGrp, [{opacity: '1'}, {opacity: '0'}], {duration: 2000}); var sA = new Animation(new SequenceEffect([gk5, gk6]), document.timeline); sA.pause(); sA.currentTime = 2500; 'staged'") == "staged",
+        "283: sequence seek stages");
+    waView.Relayout(400, 300);
+    Check(WNum("getComputedStyle(waGrp).opacity") == 0.25, "283: sequence offsets children by summed ends");
+    Check(WEv("var gCss = '?'; try { cssA.effect = gg; } catch (e) { gCss = e.constructor.name; } gCss") == "TypeError",
+        "283: CSS animations require a KeyframeEffect (named gap)");
+    Check(WB("var gA2 = new Animation(gk1); gA2.effect = gg; gA2.effect === gg") == "true",
+        "283: effect assignment takes a group");
     Console.WriteLine("Browser web-animations authoring checks passed");
 }
 else Console.WriteLine("283: skipped (no Lexbor/JSC - web-animations checks not run)");

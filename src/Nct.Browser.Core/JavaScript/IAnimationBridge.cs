@@ -52,6 +52,15 @@ public interface IAnimationBridge
     /// (setKeyframes / effect assignment).</summary>
     bool SetScriptKeyframes(string animationId, List<ScriptKeyframeData> keyframes, out string? error);
 
+    /// <summary>Replaces a script record's whole effect: a leaf
+    /// behaves like setKeyframes plus updateTiming, a group or
+    /// sequence installs the child tree (each child carries its
+    /// own target, keyframes and timing; "auto" durations resolve
+    /// against the children -- max for groups, sum for
+    /// sequences, per the spec text: Chrome 158 ships no
+    /// GroupEffect/SequenceEffect to measure against).</summary>
+    bool SetScriptEffect(string animationId, ScriptEffectData effect, out string? error);
+
     IReadOnlyList<ScriptKeyframeSnapshot> GetScriptKeyframes(string animationId);
     ScriptTimingSnapshot? GetScriptTiming(string animationId);
     ComputedTimingSnapshot? GetComputedScriptTiming(string animationId);
@@ -124,6 +133,12 @@ public interface IAnimationBridge
     /// never-played effect's getKeyframes).</summary>
     IReadOnlyList<ScriptKeyframeSnapshot> ResolveKeyframes(List<ScriptKeyframeData> keyframes);
 
+    /// <summary>Resolves an "auto" group/sequence duration from
+    /// the child tree (max child end for groups, their sum for
+    /// sequences), in milliseconds -- the unplayed computed
+    /// timing path, which has no record to ask.</summary>
+    double GetGroupAutoDurationMs(ScriptEffectData effect);
+
     bool ReverseScriptAnimation(string animationId);
 
     /// <summary>Writes the script record's currently sampled
@@ -194,6 +209,17 @@ public sealed record ScriptAnimationData(
     double PlaybackRate,
     double TimelineOriginMs,
     string ScriptId);
+
+/// <summary>One script effect for group/sequence trees:
+/// "keyframe" leaves carry a target, keyframes and timing;
+/// "group" and "sequence" nodes carry children (targets live
+/// on the leaves; a null leaf target reads the animation's).</summary>
+public sealed record ScriptEffectData(
+    string Kind,
+    string? NodeId,
+    List<ScriptKeyframeData> Keyframes,
+    ScriptTimingData Timing,
+    List<ScriptEffectData> Children);
 
 /// <summary>One resolved script keyframe for getKeyframes():
 /// the specified offset (null when the author gave none), the
