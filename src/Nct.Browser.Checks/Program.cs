@@ -3967,10 +3967,13 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - session-storage checks not run");
 
-// ---- 77. Canvas 2D pilot (P7): a canvas element's backing store
-// is created at getContext('2d'), drawn through the host, and
-// painted through the replaced-element image path; toDataURL
-// reads it back as PNG.
+// ---- 77. Canvas 2D (P7 pilot, then the full bridge): a canvas
+// element's backing store is created at getContext('2d'), drawn
+// through the host, and painted through the replaced-element
+// image path; toDataURL reads it back as PNG. `cv` pins the
+// pilot behavior unchanged; `cv2` pins the full surface
+// (presence, defaults, state, transforms, styles, paths, pixels,
+// errors) and `cv3` absorbs the no-crash-only sweep.
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
     using var canvasView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new CanvasFetcher()), pageCapabilities: networkGrant);
@@ -3996,6 +3999,72 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     var rightPx = cvBitmap.GetPixel((int)(cvBox.X + 75), (int)(cvBox.Y + 25));
     Check(leftPx.Red > 200 && leftPx.Blue < 60, $"canvas: the red fillRect paints (pixel {leftPx})");
     Check(rightPx.Blue > 200 && rightPx.Red < 60, $"canvas: the blue path fill paints (pixel {rightPx})");
+    var canvasMethods = new[] { "fillRect", "strokeRect", "clearRect", "beginPath", "moveTo", "lineTo",
+        "quadraticCurveTo", "bezierCurveTo", "arc", "arcTo", "ellipse", "rect", "roundRect", "closePath",
+        "save", "restore", "fill", "stroke", "clip", "reset", "isPointInPath", "isPointInStroke",
+        "setTransform", "resetTransform", "getTransform", "translate", "scale", "rotate", "transform",
+        "setLineDash", "getLineDash", "createLinearGradient", "createRadialGradient", "createConicGradient",
+        "createPattern", "createImageData", "getImageData", "putImageData", "getContextAttributes",
+        "drawImage", "fillText", "strokeText", "measureText" };
+    foreach (var method in canvasMethods)
+        Check((bool?)canvasView.Evaluate($"typeof document.getElementById('cv2').getContext('2d').{method} === 'function'") == true,
+            $"canvas: the context exposes {method}");
+    var canvasProps = new[] { "canvas", "fillStyle", "strokeStyle", "lineWidth", "lineCap", "lineJoin",
+        "miterLimit", "lineDashOffset", "globalAlpha", "globalCompositeOperation", "shadowColor",
+        "shadowBlur", "shadowOffsetX", "shadowOffsetY", "font", "textAlign", "textBaseline",
+        "direction", "imageSmoothingEnabled", "imageSmoothingQuality", "filter" };
+    foreach (var prop in canvasProps)
+        Check((bool?)canvasView.Evaluate($"'{prop}' in document.getElementById('cv2').getContext('2d')") == true,
+            $"canvas: the context exposes {prop}");
+    Check((bool?)canvasView.Evaluate("typeof Path2D === 'function' && typeof ImageData === 'function' && typeof createImageBitmap === 'function'") == true,
+        "canvas: Path2D, ImageData and createImageBitmap globals exist");
+    Check((bool?)canvasView.Evaluate("typeof document.getElementById('cv2').getContext('2d').createImageBitmap === 'undefined'") == true,
+        "canvas: createImageBitmap lives on window, not the context");
+    Check((string?)canvasView.Evaluate("window.__defaults") == "1|butt|miter|10|0|1|source-over|rgba(0, 0, 0, 0)|0|0|0|10px sans-serif|start|alphabetic|inherit|true|low|none",
+        "canvas: spec-shaped defaults");
+    Check((string?)canvasView.Evaluate("window.__invalidKept") == "1|1|butt|10px sans-serif|source-over",
+        "canvas: invalid assignments keep the previous value");
+    Check((bool?)canvasView.Evaluate("window.__savedOk === true") == true, "canvas: save/restore covers the drawing state");
+    Check((bool?)canvasView.Evaluate("window.__transformOk === true && window.__setOk === true") == true, "canvas: transforms apply and report");
+    Check((bool?)canvasView.Evaluate("window.__hitIn === true && window.__hitOut === false") == true, "canvas: isPointInPath hits the Path2D");
+    Check((bool?)canvasView.Evaluate("window.__dashOk === true && window.__pixelsOk === true") == true, "canvas: dash and ImageData round-trips");
+    Check(((double?)canvasView.Evaluate("window.__measureW") > 0) == true, "canvas: measureText reports a positive width");
+    Check((bool?)canvasView.Evaluate("window.__compositeOk === true && window.__filterOk === true && window.__attrsOk === true") == true,
+        "canvas: composite, filter and context attributes round-trip");
+    Check((bool?)canvasView.Evaluate("window.__bitmapIsPromise === true") == true, "canvas: createImageBitmap returns a Promise");
+    Check((string?)canvasView.Evaluate("[window.__arcErr, window.__ellipseErr, window.__dashErr, window.__stopErr, window.__imageDataErr, window.__imageDataErr2].join('|')")
+        == "IndexSizeError|IndexSizeError|SyntaxError|SyntaxError|IndexSizeError|IndexSizeError",
+        "canvas: spec error names for bad arcs, dashes, stops and ImageData");
+    Check((bool?)canvasView.Evaluate("window.__noCrashOk === true && window.__errors.length === 0") == true,
+        $"canvas: the no-crash sweep paints clean (errors: {canvasView.Evaluate("window.__errors.join(';')")})");
+    var cv2Node = canvasView.Document!.Descendants(canvasView.Document.DocumentNode).First(n => n.GetAttribute("id") == "cv2");
+    var cv2Box = canvasView.Layout!.Fragments.First(f => f.SourceNodeId == cv2Node.Id && f.Text is null).BorderBox;
+    Check(Math.Abs(cv2Box.Width - 120) < 0.6 && Math.Abs(cv2Box.Height - 80) < 0.6, $"canvas: cv2 lays out at its attribute size (box {cv2Box.Width}x{cv2Box.Height})");
+    SkiaSharp.SKColor C2(int x, int y) => cvBitmap.GetPixel((int)(cv2Box.X + x), (int)(cv2Box.Y + y));
+    var pxGreen = C2(70, 10);
+    Check(pxGreen.Green > 200 && pxGreen.Red < 60, $"canvas: translated fillRect paints (pixel {pxGreen})");
+    var pxPink = C2(100, 10);
+    Check(pxPink.Red > 200 && pxPink.Green is >= 100 and <= 170 && pxPink.Blue is >= 100 and <= 170, $"canvas: globalAlpha blends (pixel {pxPink})");
+    var pxArc = C2(10, 50);
+    Check(pxArc.Red > 200 && pxArc.Blue < 60, $"canvas: arc fill paints (pixel {pxArc})");
+    var pxP2 = C2(40, 40);
+    Check(pxP2.Blue > 200 && pxP2.Red < 60, $"canvas: Path2D fill paints (pixel {pxP2})");
+    var pxP3 = C2(95, 35);
+    Check(pxP3.Green > 200 && pxP3.Red < 60, $"canvas: Path2D string form fills (pixel {pxP3})");
+    var pxGradHi = C2(61, 40);
+    Check(pxGradHi.Red > 200, $"canvas: gradient starts light (pixel {pxGradHi})");
+    var pxGradLo = C2(79, 40);
+    Check(pxGradLo.Red < 60, $"canvas: gradient ends dark (pixel {pxGradLo})");
+    var pxEllipse = C2(100, 40);
+    Check(pxEllipse.Blue > 200 && pxEllipse.Red < 60, $"canvas: ellipse fill paints (pixel {pxEllipse})");
+    var pxDrawn = C2(70, 60);
+    Check(pxDrawn.Red > 200 && pxDrawn.Blue < 60, $"canvas: drawImage paints the source (pixel {pxDrawn})");
+    var pxPurple = C2(10, 70);
+    Check(pxPurple.Red > 90 && pxPurple.Blue > 90 && pxPurple.Green < 90, $"canvas: clip bounds the fill (pixel {pxPurple})");
+    var pxKeptWhite = C2(100, 70);
+    Check(pxKeptWhite.Red > 240 && pxKeptWhite.Green > 240 && pxKeptWhite.Blue > 240, $"canvas: restore drops the clip (pixel {pxKeptWhite})");
+    var pxDot = C2(115, 75);
+    Check(pxDot.Red > 200 && pxDot.Green < 80 && pxDot.Blue < 80, $"canvas: putImageData writes live pixels (pixel {pxDot})");
     Console.WriteLine("Browser canvas checks passed");
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - canvas checks not run");
@@ -21784,14 +21853,17 @@ sealed class FrameFetcher : PageFetcher
     }
 }
 
-/// <summary>Section 77's fetcher: a canvas whose script fills
-/// the left half with a fillRect and the right half with a path
-/// fill, recording its fillStyle for the round-trip check.</summary>
+/// <summary>Section 77's fetcher: `cv` is the pilot canvas
+/// (untouched pins); `cv2` exercises the full bridge surface and
+/// records probe values on window; `cv3` absorbs no-crash-only
+/// paints so they cannot disturb the asserted pixels.</summary>
 sealed class CanvasFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
             "<html><body><canvas id=\"cv\" width=\"100\" height=\"50\"></canvas>"
+            + "<canvas id=\"cv2\" width=\"120\" height=\"80\"></canvas>"
+            + "<canvas id=\"cv3\" width=\"30\" height=\"30\"></canvas>"
             + "<script>"
             + "var ctx = document.getElementById('cv').getContext('2d');"
             + "ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 50, 50);"
@@ -21799,6 +21871,79 @@ sealed class CanvasFetcher : PageFetcher
             + "ctx.beginPath(); ctx.moveTo(50, 0); ctx.lineTo(100, 0); ctx.lineTo(100, 50); ctx.lineTo(50, 50); ctx.closePath();"
             + "ctx.fillStyle = 'rgb(0, 0, 255)'; ctx.fill();"
             + "window.__drawn = true;"
+            + "var c2 = document.getElementById('cv2').getContext('2d');"
+            + "window.__errors = [];"
+            + "function __ok(name, fn) { try { fn(); } catch (e) { window.__errors.push(name + ':' + (e && e.name || e)); } }"
+            + "window.__defaults = [c2.lineWidth, c2.lineCap, c2.lineJoin, c2.miterLimit, c2.lineDashOffset, c2.globalAlpha,"
+            + " c2.globalCompositeOperation, c2.shadowColor, c2.shadowBlur, c2.shadowOffsetX, c2.shadowOffsetY,"
+            + " c2.font, c2.textAlign, c2.textBaseline, c2.direction, c2.imageSmoothingEnabled, c2.imageSmoothingQuality, c2.filter].join('|');"
+            + "c2.lineWidth = 0; c2.lineWidth = -2; c2.globalAlpha = 2; c2.globalAlpha = -1;"
+            + " c2.lineCap = 'bogus'; c2.font = 'bogus'; c2.globalCompositeOperation = 'bogus';"
+            + "window.__invalidKept = [c2.lineWidth, c2.globalAlpha, c2.lineCap, c2.font, c2.globalCompositeOperation].join('|');"
+            + "c2.save(); c2.translate(60, 0);"
+            + "window.__transformOk = c2.getTransform().e === 60 && c2.getTransform().a === 1;"
+            + "c2.restore();"
+            + "c2.setTransform(2, 0, 0, 2, 5, 5);"
+            + "window.__setOk = c2.getTransform().a === 2 && c2.getTransform().e === 5;"
+            + "c2.resetTransform();"
+            + "var __hp = new Path2D(); __hp.rect(0, 0, 10, 10);"
+            + "window.__hitIn = c2.isPointInPath(__hp, 5, 5);"
+            + "window.__hitOut = c2.isPointInPath(__hp, 50, 50);"
+            + "c2.fillStyle = '#ff0000'; c2.lineWidth = 5; c2.globalAlpha = 0.5; c2.save();"
+            + "c2.fillStyle = '#00ff00'; c2.lineWidth = 9; c2.globalAlpha = 0.25;"
+            + "c2.restore();"
+            + "window.__savedOk = c2.fillStyle === '#ff0000' && c2.lineWidth === 5 && c2.globalAlpha === 0.5;"
+            + "c2.save(); c2.beginPath(); c2.rect(0, 60, 30, 20); c2.clip();"
+            + "c2.fillStyle = '#800080'; c2.globalAlpha = 1; c2.fillRect(0, 0, 120, 80); c2.restore();"
+            + "c2.save(); c2.translate(60, 0); c2.fillStyle = '#00ff00'; c2.fillRect(0, 0, 20, 20); c2.restore();"
+            + "c2.globalAlpha = 0.5; c2.fillStyle = '#ff0000'; c2.fillRect(90, 0, 20, 20); c2.globalAlpha = 1;"
+            + "c2.beginPath(); c2.arc(10, 50, 8, 0, Math.PI * 2); c2.fillStyle = '#ff0000'; c2.fill();"
+            + "var __p2 = new Path2D(); __p2.rect(30, 30, 20, 20); c2.fillStyle = '#0000ff'; c2.fill(__p2);"
+            + "var __p3 = new Path2D('M90 30h10v10h-10Z'); c2.fillStyle = '#00ff00'; c2.fill(__p3);"
+            + "var __g = c2.createLinearGradient(60, 0, 80, 0); __g.addColorStop(0, '#ffffff'); __g.addColorStop(1, '#000000');"
+            + "c2.fillStyle = __g; c2.fillRect(60, 30, 20, 20);"
+            + "c2.beginPath(); c2.ellipse(100, 40, 8, 4, 0, 0, Math.PI * 2); c2.fillStyle = '#0000ff'; c2.fill();"
+            + "c2.drawImage(document.getElementById('cv'), 0, 0, 50, 25, 60, 55, 20, 10);"
+            + "c2.setLineDash([4, 4]); c2.strokeStyle = '#000000'; c2.lineWidth = 2;"
+            + "c2.beginPath(); c2.moveTo(60, 75); c2.lineTo(110, 75); c2.stroke();"
+            + "window.__dashOk = c2.getLineDash().join(',') === '4,4';"
+            + "c2.font = '10px sans-serif'; c2.fillStyle = '#000000'; c2.fillText('Hi', 30, 68);"
+            + "c2.fillText('Hi', 30, 68, 5);"
+            + "window.__measureW = c2.measureText('Hi').width;"
+            + "var __d = c2.getImageData(60, 30, 1, 1);"
+            + "window.__pixelsOk = __d.width === 1 && __d.height === 1 && __d.data.length === 4;"
+            + "var __dot = c2.createImageData(1, 1); __dot.data[0] = 255; __dot.data[3] = 255; c2.putImageData(__dot, 115, 75);"
+            + "c2.globalCompositeOperation = 'lighter';"
+            + "window.__compositeOk = c2.globalCompositeOperation === 'lighter';"
+            + "c2.globalCompositeOperation = 'source-over';"
+            + "c2.filter = 'blur(5px)';"
+            + "window.__filterOk = c2.filter === 'blur(5px)';"
+            + "window.__attrsOk = c2.getContextAttributes().colorSpace === 'srgb';"
+            + "try { c2.arc(0, 0, -1, 0, 1); } catch (e) { window.__arcErr = e.name; }"
+            + "try { c2.ellipse(0, 0, -1, 2, 0, 0, 1); } catch (e) { window.__ellipseErr = e.name; }"
+            + "try { c2.setLineDash([-1]); } catch (e) { window.__dashErr = e.name; }"
+            + "try { __g.addColorStop(2, 'red'); } catch (e) { window.__stopErr = e.name; }"
+            + "try { c2.createImageData(0, 5); } catch (e) { window.__imageDataErr = e.name; }"
+            + "try { c2.createImageData(new Uint8ClampedArray(3), 2, 2); } catch (e) { window.__imageDataErr2 = e.name; }"
+            + "window.__bitmapIsPromise = createImageBitmap(document.getElementById('cv')) instanceof Promise;"
+            + "var c3 = document.getElementById('cv3').getContext('2d');"
+            + "__ok('radial', function() { var rg = c3.createRadialGradient(15, 15, 2, 15, 15, 12); rg.addColorStop(0, 'red'); rg.addColorStop(1, 'blue'); c3.fillStyle = rg; c3.fillRect(0, 0, 30, 30); });"
+            + "__ok('conic', function() { var cg = c3.createConicGradient(0.5, 15, 15); cg.addColorStop(0, 'red'); cg.addColorStop(1, 'blue'); c3.fillStyle = cg; c3.fillRect(0, 0, 30, 30); });"
+            + "__ok('pattern', function() { var pat = c3.createPattern(document.getElementById('cv'), 'repeat'); c3.fillStyle = pat; c3.fillRect(0, 0, 30, 30); });"
+            + "__ok('patternImageData', function() { var pid = c3.createImageData(2, 2); var pat2 = c3.createPattern(pid, 'repeat-x'); c3.fillStyle = pat2; c3.fillRect(0, 0, 30, 30); });"
+            + "__ok('shadow', function() { c3.shadowColor = 'red'; c3.shadowBlur = 4; c3.fillStyle = 'black'; c3.fillRect(5, 5, 10, 10); c3.shadowBlur = 0; });"
+            + "__ok('composite', function() { c3.globalCompositeOperation = 'multiply'; c3.fillStyle = 'red'; c3.fillRect(0, 0, 5, 5); c3.globalCompositeOperation = 'source-over'; });"
+            + "__ok('roundRect', function() { c3.beginPath(); c3.roundRect(2, 2, 20, 12, 4); c3.strokeStyle = 'black'; c3.lineWidth = 1; c3.stroke(); });"
+            + "__ok('arcTo', function() { c3.beginPath(); c3.moveTo(2, 26); c3.arcTo(15, 26, 15, 10, 6); c3.stroke(); });"
+            + "__ok('ellipse', function() { c3.beginPath(); c3.ellipse(22, 22, 5, 3, 0.4, 0, Math.PI * 2); c3.stroke(); });"
+            + "__ok('dash', function() { c3.setLineDash([2, 2]); c3.beginPath(); c3.moveTo(0, 15); c3.lineTo(30, 15); c3.stroke(); c3.setLineDash([]); });"
+            + "__ok('strokeText', function() { c3.font = '8px sans-serif'; c3.strokeText('A', 2, 28); });"
+            + "__ok('drawImage', function() { var cv = document.getElementById('cv'); c3.drawImage(cv, 0, 0); c3.drawImage(cv, 0, 0, 10, 10); c3.drawImage(cv, 0, 0, 50, 25, 0, 0, 10, 5); });"
+            + "__ok('pixels', function() { var dd = c3.getImageData(0, 0, 5, 5); c3.putImageData(dd, 20, 20); });"
+            + "__ok('clipPath', function() { var cp = new Path2D(); cp.rect(0, 0, 10, 10); c3.save(); c3.clip(cp); c3.fillStyle = 'red'; c3.fillRect(0, 0, 30, 30); c3.restore(); });"
+            + "__ok('p2dAddPath', function() { var pa = new Path2D(); pa.rect(1, 1, 4, 4); var pb = new Path2D(); pb.addPath(pa); c3.stroke(pb); });"
+            + "__ok('reset', function() { c3.reset(); });"
+            + "window.__noCrashOk = true;"
             + "</script></body></html>")));
 }
 
