@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>workers pilot smoke</title></head><body>
+<p id="status">starting</p>
+<script>
+window.__smoke = 'pending';
+try {
+  var w = new Worker('/echo-worker.js');
+  w.onmessage = function (e) {
+    document.getElementById('status').textContent = e.data;
+    window.__smoke = e.data + '|' + e.type;
+    w.terminate();
+  };
+  w.onerror = function (e) {
+    document.getElementById('status').textContent = 'error: ' + e.message;
+    window.__smoke = 'error:' + e.message;
+  };
+  w.postMessage('smoke-hi');
+} catch (e) {
+  document.getElementById('status').textContent = 'ctor-throw: ' + e.name;
+  window.__smoke = 'ctor-throw:' + e.name;
+}
+</script>
+</body></html>

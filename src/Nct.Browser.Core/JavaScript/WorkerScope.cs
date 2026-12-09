@@ -1,0 +1,933 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Nct.Browser.Core.JavaScript;
+
+/// <summary>
+/// A dedicated Web Worker script realm (workers pilot): one JavaScriptCore
+/// engine — its own context group — on its own thread, with its own task
+/// queue. The host (the page view) starts it, feeds it the fetched script
+/// source, posts messages into its cross-thread inbox, and tears it down
+/// with <see cref="Terminate"/> (page lifetime) or worker-side
+/// <c>close()</c>.
+///
+/// The global surface is a deliberate subset, and every boundary fails
+/// closed. Common: timers, queueMicrotask, structuredClone (the JSON-subset
+/// semantics, over values with no host identity), addEventListener /
+/// removeEventListener, navigator.userAgent, performance.now, location
+/// (the worker script's URL). Dedicated adds: self, postMessage, close,
+/// onmessage/onerror.
+/// Message payloads cross realms as JSON: JSON-serializable values round
+/// trip; functions, symbols, BigInt, cycles and host objects are a
+/// DataCloneError at the sending postMessage.
+///
+/// Not implemented: importScripts (synchronous script fetch cannot ride the
+/// asynchronous checked transport; the global throws an explicit Error),
+/// worker-initiated fetch/Request/Response/Headers (needs a thread-safe
+/// bridge design of its own), MessagePort transfer (a non-empty transfer
+/// list is a DataCloneError), SharedArrayBuffer, and worker-to-worker
+/// nesting.
+/// </summary>
+public sealed class WorkerScope : IDisposable
+{
+    private const string Lib = "JavaScriptCore";
+
+    private JavaScriptCoreEngine? engine;
+    private readonly JsTaskScheduler scheduler = new();
+    private IntPtr ctx;
+    private readonly string scriptUrl;
+    private readonly string pageOrigin;
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    private volatile bool closed;
+    private volatile bool disposed;
+
+    private readonly record struct ListenerEntry(IntPtr Function, bool Once);
+    private readonly Dictionary<string, List<ListenerEntry>> listeners = new(StringComparer.Ordinal);
+    private IntPtr onmessage = IntPtr.Zero;
+    private IntPtr onerror = IntPtr.Zero;
+
+    private sealed class HostFunction(WorkerScope scope, string name)
+    {
+        public WorkerScope Scope = scope;
+        public object? State;
+        public string Name = name;
+    }
+
+    /// <summary>A worker-to-host message: the JSON-serialized payload
+    /// (null carries an undefined value) and the page origin.</summary>
+    public event Action<string?, string>? MessageToHost;
+
+    /// <summary>An uncaught worker error (listener, timer or microtask):
+    /// the exception's string form. The host routes it to the page's
+    /// Worker object as an error event.</summary>
+    public event Action<string>? ErrorToHost;
+
+    /// <summary>Errors thrown by worker tasks and timer callbacks, in order
+    /// (diagnostics; the page-visible path is <see cref="ErrorToHost"/>).</summary>
+    public List<string> Errors { get; } = [];
+
+    public bool IsClosed => closed || disposed;
+    public string ScriptUrl => scriptUrl;
+
+    // ---- own thread ------------------------------------------------------
+
+    private readonly Thread workerThread;
+    private readonly AutoResetEvent wakeup = new(false);
+    private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool teardownDone;
+
+    public WorkerScope(string scriptUrl, string pageOrigin)
+    {
+        this.scriptUrl = scriptUrl;
+        this.pageOrigin = pageOrigin;
+        workerThread = new Thread(ThreadProc) { IsBackground = true, Name = "NctWorker:" + scriptUrl };
+        workerThread.Start();
+        // Engine creation happens on the worker thread; surface a broken
+        // realm synchronously so the host reports it as an error event.
+        ready.Task.GetAwaiter().GetResult();
+        if (engine is null || ctx == IntPtr.Zero)
+            throw new InvalidOperationException("The worker's script context could not be created.");
+    }
+
+    private void ThreadProc()
+    {
+        JavaScriptCoreEngine created;
+        try
+        {
+            created = new JavaScriptCoreEngine();
+        }
+        catch (Exception ex)
+        {
+            ready.TrySetException(ex);
+            return;
+        }
+        IntPtr createdCtx;
+        try
+        {
+            createdCtx = created.ContextHandle;
+            if (createdCtx == IntPtr.Zero) throw new InvalidOperationException("The worker's script context could not be created.");
+        }
+        catch (Exception ex)
+        {
+            try { created.Dispose(); } catch { /* best-effort */ }
+            ready.TrySetException(ex);
+            return;
+        }
+        engine = created;
+        ctx = createdCtx;
+        try
+        {
+            hostFunctionClass = CreateHostFunctionClass();
+            if (functionPrototype == IntPtr.Zero) functionPrototype = EvaluateFunction("(Function.prototype)");
+            InstallGlobals();
+        }
+        catch (Exception ex)
+        {
+            // The realm never became usable: fail construction on the
+            // calling thread instead of dying on this one (an unhandled
+            // worker-thread exception would take the host down with it).
+            try { created.Dispose(); } catch { /* best-effort */ }
+            engine = null;
+            ctx = IntPtr.Zero;
+            ready.TrySetException(ex);
+            return;
+        }
+        ready.TrySetResult();
+        try
+        {
+            PumpLoop(created);
+        }
+        finally
+        {
+            Teardown(created, createdCtx);
+        }
+    }
+
+    private void PumpLoop(JavaScriptCoreEngine created)
+    {
+        while (true)
+        {
+            TimeSpan wait = Timeout.InfiniteTimeSpan;
+            lock (created.SyncRoot)
+            {
+                if (closed || disposed) return;
+                while (inbox.TryDequeue(out var pending)) scheduler.Post(pending);
+                try { scheduler.RunDue(64, static () => { }); }
+                catch { /* scheduler records its own errors; the loop survives */ }
+                if (closed || disposed) return;
+                wait = scheduler.NextDueIn ?? Timeout.InfiniteTimeSpan;
+            }
+            if (wait == Timeout.InfiniteTimeSpan) wakeup.WaitOne();
+            else if (wait > TimeSpan.Zero) wakeup.WaitOne(wait);
+        }
+    }
+
+    private void Signal() { try { wakeup.Set(); } catch { /* shutdown race */ } }
+
+    // ---- host API (any thread) --------------------------------------------
+
+    /// <summary>Evaluates the worker's script source, in order with every
+    /// other queued worker task. Parse or evaluation failures route to
+    /// <see cref="ErrorToHost"/>; nothing throws here once constructed.</summary>
+    public void EvaluateScript(string source)
+    {
+        ObjectDisposedException.ThrowIf(closed || disposed, this);
+        var captured = source;
+        inbox.Enqueue(() =>
+        {
+            try { engine!.Evaluate(captured); }
+            catch (JavaScriptException ex) { ReportError(ex.Message); }
+            catch (Exception ex) { ReportError("Error: Worker evaluation failed: " + ex.Message); }
+        });
+        Signal();
+    }
+
+    /// <summary>Queues a page-to-worker message for the worker's task queue.
+    /// Dropped when the worker is closed.</summary>
+    public void PostMessageToWorker(string? dataJson)
+    {
+        if (closed || disposed) return;
+        var captured = dataJson;
+        inbox.Enqueue(() => DispatchMessageEvent(captured));
+        Signal();
+    }
+
+    /// <summary>Whether the realm has a listener (or on-handler) for the type.</summary>
+    public bool HasListener(string type)
+    {
+        var created = engine;
+        if (created is null || ctx == IntPtr.Zero) return false;
+        lock (created.SyncRoot)
+        {
+            if (listeners.TryGetValue(type, out var list) && list.Count > 0) return true;
+            return type switch
+            {
+                "message" => onmessage != IntPtr.Zero,
+                "error" => onerror != IntPtr.Zero,
+                _ => false,
+            };
+        }
+    }
+
+    /// <summary>Terminates the worker: pending tasks and timers are dropped,
+    /// the thread stops, and no further message or error event fires. The
+    /// engine itself is released by <see cref="Dispose"/> on the worker
+    /// thread; safe to call from any thread, including the worker's own
+    /// (via <c>close()</c>).</summary>
+    public void Close()
+    {
+        var created = engine;
+        if (created is null) { closed = true; Signal(); return; }
+        lock (created.SyncRoot)
+        {
+            if (closed || disposed) return;
+            closed = true;
+            scheduler.Clear();
+        }
+        while (inbox.TryDequeue(out _)) { /* close() discards queued tasks */ }
+        Signal();
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        Close();
+        if (Thread.CurrentThread != workerThread)
+        {
+            try { if (!workerThread.Join(TimeSpan.FromSeconds(5))) closed = true; }
+            catch { /* teardown stays best-effort */ }
+        }
+        var created = engine;
+        if (!teardownDone && created is not null && ctx != IntPtr.Zero)
+        {
+            // The worker thread is gone without running teardown (it never
+            // started its loop): release on this thread instead.
+            try
+            {
+                lock (created.SyncRoot) ReleaseRealm(created);
+            }
+            catch { /* teardown stays best-effort */ }
+            try { created.Dispose(); } catch { /* best-effort */ }
+            teardownDone = true;
+        }
+        try { wakeup.Dispose(); } catch { /* best-effort */ }
+        disposed = true;
+    }
+
+    private void Teardown(JavaScriptCoreEngine created, IntPtr createdCtx)
+    {
+        try
+        {
+            lock (created.SyncRoot) ReleaseRealm(created);
+        }
+        catch { /* teardown stays best-effort */ }
+        try { created.Dispose(); } catch { /* best-effort */ }
+        teardownDone = true;
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>Cross-thread inbox: host posts land here lock-free from any
+    /// thread and are moved onto the task queue under the engine gate by the
+    /// worker thread's pump loop. One lock order everywhere: the worker gate
+    /// only — host reporting (MessageToHost/ErrorToHost) never takes the
+    /// page gate, the host re-posts to the page queue itself.</summary>
+    private readonly ConcurrentQueue<Action> inbox = new();
+
+    private void DispatchMessageEvent(string? dataJson)
+    {
+        if (closed || disposed) return;
+        var evt = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(evt, "type", MakeString("message"));
+        SetProp(evt, "data", dataJson is null ? JSValueMakeUndefined(ctx) : JsonParse(dataJson));
+        SetProp(evt, "origin", MakeString(pageOrigin));
+        SetProp(evt, "source", JSValueMakeNull(ctx));
+        SetProp(evt, "ports", JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _));
+        Deliver("message", evt);
+    }
+
+    private void Deliver(string type, IntPtr evt)
+    {
+        List<ListenerEntry> snapshot = listeners.TryGetValue(type, out var list) ? [.. list] : [];
+        var handler = type switch
+        {
+            "message" => onmessage,
+            "error" => onerror,
+            _ => IntPtr.Zero,
+        };
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, evt);
+            var global = JSContextGetGlobalObject(ctx);
+            foreach (var entry in snapshot)
+            {
+                if (entry.Once) RemoveListener(type, entry.Function);
+                JSObjectCallAsFunction(ctx, entry.Function, global, 1, args, out var ex);
+                if (ex != IntPtr.Zero) ReportError(ToManagedString(ex));
+            }
+            if (handler != IntPtr.Zero)
+            {
+                JSObjectCallAsFunction(ctx, handler, global, 1, args, out var ex);
+                if (ex != IntPtr.Zero) ReportError(ToManagedString(ex));
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private void ReportError(string message)
+    {
+        if (closed || disposed) return;
+        Errors.Add(message);
+        try { ErrorToHost?.Invoke(message); }
+        catch { /* a host reporting failure must not break the pump */ }
+    }
+
+    private void AddListener(string type, IntPtr function, bool once)
+    {
+        if (!listeners.TryGetValue(type, out var list)) listeners[type] = list = [];
+        if (list.Any(e => e.Function == function)) return;
+        JSValueProtect(ctx, function);
+        list.Add(new ListenerEntry(function, once));
+    }
+
+    private void RemoveListener(string type, IntPtr function)
+    {
+        if (!listeners.TryGetValue(type, out var list)) return;
+        var index = list.FindIndex(e => e.Function == function);
+        if (index < 0) return;
+        list.RemoveAt(index);
+        JSValueUnprotect(ctx, function);
+    }
+
+    // ---- globals --------------------------------------------------------------
+
+    private IntPtr hostFunctionClass;
+    private IntPtr functionPrototype;
+    private readonly List<IntPtr> hostFunctionObjects = [];
+    private readonly List<IntPtr> allocations = [];
+
+    private void InstallGlobals()
+    {
+        var global = JSContextGetGlobalObject(ctx);
+        SetGlobal("self", global);
+        SetGlobal("setTimeout", MakeHostFunction("setTimeout"));
+        SetGlobal("clearTimeout", MakeHostFunction("clearTimeout"));
+        SetGlobal("setInterval", MakeHostFunction("setInterval"));
+        SetGlobal("clearInterval", MakeHostFunction("clearInterval"));
+        SetGlobal("queueMicrotask", MakeHostFunction("queueMicrotask"));
+        SetGlobal("addEventListener", MakeHostFunction("addEventListener"));
+        SetGlobal("removeEventListener", MakeHostFunction("removeEventListener"));
+        SetGlobal("structuredClone", EvaluateFunction(StructuredCloneSource));
+        SetGlobal("__nctHostClone", MakeHostFunction("cloneHostValue"));
+        SetGlobal("postMessage", MakeHostFunction("postMessage"));
+        SetGlobal("close", MakeHostFunction("close"));
+        SetGlobal("importScripts", MakeHostFunction("importScripts"));
+        DefineAccessor("onmessage", "onmessage");
+        DefineAccessor("onerror", "onerror");
+        var navigator = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(navigator, "userAgent", MakeString("Mozilla/5.0 (Windows NT 10.0; Win64; x64) NCTBrowser/1.0"));
+        SetProp(navigator, "platform", MakeString("Win32"));
+        SetProp(navigator, "onLine", JSValueMakeBoolean(ctx, true));
+        SetProp(navigator, "hardwareConcurrency", JSValueMakeNumber(ctx, 4));
+        SetGlobal("navigator", navigator);
+        var performance = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(performance, "now", MakeHostFunction("performanceNow"));
+        SetProp(performance, "timeOrigin", JSValueMakeNumber(ctx, 0));
+        SetGlobal("performance", performance);
+        var location = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        Uri? uri = Uri.TryCreate(scriptUrl, UriKind.Absolute, out var parsed) ? parsed : null;
+        SetProp(location, "href", MakeString(scriptUrl));
+        SetProp(location, "origin", MakeString(uri is not null && uri.Scheme is "http" or "https" ? $"{uri.Scheme}://{uri.Authority}" : "null"));
+        SetProp(location, "protocol", MakeString(uri is null ? "" : uri.Scheme + ":"));
+        SetProp(location, "host", MakeString(uri?.Authority ?? ""));
+        SetProp(location, "pathname", MakeString(uri?.AbsolutePath ?? ""));
+        SetProp(location, "search", MakeString(uri?.Query ?? ""));
+        SetProp(location, "hash", MakeString(uri?.Fragment ?? ""));
+        SetGlobal("location", location);
+    }
+
+    private void DefineAccessor(string name, string kind)
+    {
+        var descriptor = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "get", MakeHostFunction("onHandlerGet", kind));
+        SetProp(descriptor, "set", MakeHostFunction("onHandlerSet", kind));
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(ctx, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(ctx, true));
+        var objectCtor = GetGlobalProp("Object");
+        var defineProperty = GetProp(objectCtor, "defineProperty");
+        var global = JSContextGetGlobalObject(ctx);
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(args, 0, global);
+            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(name));
+            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+            JSObjectCallAsFunction(ctx, defineProperty, objectCtor, 3, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private void ReleaseRealm(JavaScriptCoreEngine created)
+    {
+        foreach (var list in listeners.Values) foreach (var entry in list) JSValueUnprotect(ctx, entry.Function);
+        listeners.Clear();
+        if (onmessage != IntPtr.Zero) JSValueUnprotect(ctx, onmessage);
+        if (onerror != IntPtr.Zero) JSValueUnprotect(ctx, onerror);
+        onmessage = onerror = IntPtr.Zero;
+        foreach (var obj in hostFunctionObjects) JSValueUnprotect(ctx, obj);
+        hostFunctionObjects.Clear();
+        foreach (var state in timerCallbacks.Keys.ToArray()) ReleaseTimerCallback(state);
+        if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
+        hostFunctionClass = IntPtr.Zero;
+        foreach (var ptr in allocations) Marshal.FreeHGlobal(ptr);
+        allocations.Clear();
+        _ = created;
+    }
+
+    private void SetGlobal(string name, IntPtr value)
+    {
+        var global = JSContextGetGlobalObject(ctx);
+        var jsName = JSStringCreateWithUTF8CString(name);
+        JSObjectSetProperty(ctx, global, jsName, value, 0, out _);
+        JSStringRelease(jsName);
+    }
+
+    private void SetProp(IntPtr obj, string name, IntPtr value)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        JSObjectSetProperty(ctx, obj, jsName, value, 0, out _);
+        JSStringRelease(jsName);
+    }
+
+    private IntPtr GetGlobalProp(string name)
+    {
+        var global = JSContextGetGlobalObject(ctx);
+        var jsName = JSStringCreateWithUTF8CString(name);
+        var value = JSObjectGetProperty(ctx, global, jsName, out _);
+        JSStringRelease(jsName);
+        return value;
+    }
+
+    private IntPtr GetProp(IntPtr obj, string name)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        var value = JSObjectGetProperty(ctx, obj, jsName, out _);
+        JSStringRelease(jsName);
+        return value;
+    }
+
+    private int TransferLength(IntPtr transfer)
+    {
+        var lengthProp = GetProp(transfer, "length");
+        if (lengthProp == IntPtr.Zero || JSValueIsUndefined(ctx, lengthProp)) return 0;
+        var length = JSValueToNumber(ctx, lengthProp, out _);
+        return double.IsNaN(length) || length <= 0 ? 0 : (int)length;
+    }
+
+    private IntPtr MakeHostFunction(string name, object? state = null)
+    {
+        var handle = GCHandle.Alloc(new HostFunction(this, name) { State = state });
+        var obj = JSObjectMake(ctx, hostFunctionClass, GCHandle.ToIntPtr(handle));
+        if (functionPrototype != IntPtr.Zero) JSObjectSetPrototype(ctx, obj, functionPrototype);
+        JSValueProtect(ctx, obj);
+        hostFunctionObjects.Add(obj);
+        return obj;
+    }
+
+    private IntPtr CreateHostFunctionClass()
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8("NctWorkerHostFunction"),
+            callAsFunction = Marshal.GetFunctionPointerForDelegate(callHostFunction),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private static IntPtr AllocUtf8(string text)
+    {
+        var bytes = Encoding.UTF8.GetBytes(text + "\0");
+        var ptr = Marshal.AllocHGlobal(bytes.Length);
+        Marshal.Copy(bytes, 0, ptr, bytes.Length);
+        return ptr;
+    }
+
+    // ---- host functions --------------------------------------------------------
+
+    private static readonly CallAsFunctionCallback callHostFunction = CallHostFunction;
+    private static readonly FinalizeCallback finalizeCallback = OnFinalize;
+
+    private static void OnFinalize(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        if (priv == IntPtr.Zero) return;
+        var handle = GCHandle.FromIntPtr(priv);
+        if (handle.IsAllocated) handle.Free();
+    }
+
+    private static IntPtr CallHostFunction(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var priv = JSObjectGetPrivate(function);
+        if (priv == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        var host = (HostFunction)GCHandle.FromIntPtr(priv).Target!;
+        var scope = host.Scope;
+        if (scope.disposed || scope.closed) return JSValueMakeUndefined(ctx);
+        var args = new IntPtr[count];
+        for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
+        var result = host.Name switch
+        {
+            "setTimeout" => scope.StartTimer(args, interval: false, out exception),
+            "setInterval" => scope.StartTimer(args, interval: true, out exception),
+            "clearTimeout" or "clearInterval" => scope.StopTimer(args),
+            "queueMicrotask" => scope.EnqueueMicrotask(args, out exception),
+            "addEventListener" => scope.AddEventListenerFn(args),
+            "removeEventListener" => scope.RemoveEventListenerFn(args),
+            "postMessage" => scope.WorkerPostMessage(args, out exception),
+            "close" => scope.WorkerClose(),
+            "importScripts" => scope.ImportScripts(out exception),
+            "performanceNow" => JSValueMakeNumber(ctx, scope.clock.Elapsed.TotalMilliseconds),
+            "onHandlerGet" => scope.OnHandlerGet(host.State as string ?? ""),
+            "onHandlerSet" => scope.OnHandlerSet(host.State as string ?? "", args),
+            "cloneHostValue" => scope.CloneHostValue(args),
+            _ => JSValueMakeUndefined(ctx),
+        };
+        if (scope.pendingHostException != IntPtr.Zero)
+        {
+            exception = scope.pendingHostException;
+            scope.pendingHostException = IntPtr.Zero;
+            return JSValueMakeUndefined(ctx);
+        }
+        return result;
+    }
+
+    private IntPtr pendingHostException = IntPtr.Zero;
+
+    private IntPtr AddEventListenerFn(IntPtr[] args)
+    {
+        if (args.Length >= 2 && JSObjectIsFunction(ctx, args[1]))
+        {
+            var once = args.Length >= 3 && JSValueIsObject(ctx, args[2]) && JSValueToBoolean(ctx, GetProp(args[2], "once"));
+            AddListener(ToManagedString(args[0]), args[1], once);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr RemoveEventListenerFn(IntPtr[] args)
+    {
+        if (args.Length >= 2) RemoveListener(ToManagedString(args[0]), args[1]);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr OnHandlerGet(string kind)
+    {
+        var handler = kind switch
+        {
+            "onmessage" => onmessage,
+            "onerror" => onerror,
+            _ => IntPtr.Zero,
+        };
+        return handler == IntPtr.Zero ? JSValueMakeUndefined(ctx) : handler;
+    }
+
+    private IntPtr OnHandlerSet(string kind, IntPtr[] args)
+    {
+        if (kind is not ("onmessage" or "onerror"))
+            return JSValueMakeUndefined(ctx);
+        var value = args.Length >= 1 && JSObjectIsFunction(ctx, args[0]) ? args[0] : IntPtr.Zero;
+        if (kind == "onmessage") SwapHandler(ref onmessage, value);
+        else SwapHandler(ref onerror, value);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void SwapHandler(ref IntPtr slot, IntPtr value)
+    {
+        if (slot != IntPtr.Zero) JSValueUnprotect(ctx, slot);
+        slot = value;
+        if (slot != IntPtr.Zero) JSValueProtect(ctx, slot);
+    }
+
+    private IntPtr WorkerPostMessage(IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var dataJson = JsonStringify(args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), out var serError);
+        if (serError != IntPtr.Zero) { exception = serError; return JSValueMakeUndefined(ctx); }
+        if (args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1]))
+        {
+            var transfer = JSValueIsObject(ctx, args[1]) ? GetProp(args[1], "transfer") : IntPtr.Zero;
+            if (transfer != IntPtr.Zero && !JSValueIsUndefined(ctx, transfer) && !JSValueIsNull(ctx, transfer)
+                && JSValueIsObject(ctx, transfer) && TransferLength(transfer) > 0)
+            {
+                exception = MakeNamedError("DataCloneError", "transfer is not supported in this slice.");
+                return JSValueMakeUndefined(ctx);
+            }
+        }
+        try { MessageToHost?.Invoke(dataJson, pageOrigin); }
+        catch { /* host reporting failures stay local */ }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr WorkerClose()
+    {
+        Close();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr ImportScripts(out IntPtr exception)
+    {
+        exception = MakeNamedError("Error", "importScripts is not supported in this slice: worker scripts must be self-contained.");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr EnqueueMicrotask(IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0]))
+        {
+            exception = MakeNamedError("TypeError", "queueMicrotask requires a function argument.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var function = args[0];
+        JSValueProtect(ctx, function);
+        scheduler.Post(() =>
+        {
+            try { JSObjectCallAsFunction(ctx, function, JSContextGetGlobalObject(ctx), 0, IntPtr.Zero, out var ex); if (ex != IntPtr.Zero) ReportError(ToManagedString(ex)); }
+            finally { JSValueUnprotect(ctx, function); }
+        });
+        Signal();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CloneHostValue(IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSValueIsObject(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var priv = JSObjectGetPrivate(args[0]);
+        if (priv == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        object? target;
+        try { target = GCHandle.FromIntPtr(priv).Target; }
+        catch (Exception) { return JSValueMakeUndefined(ctx); }
+        if (target is ICloneReject) return MakeNamedError("DataCloneError", "The value cannot be cloned in this slice.");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private interface ICloneReject;
+
+    // ---- timers -----------------------------------------------------------------
+
+    private readonly Dictionary<int, IntPtr> timerCallbacks = new();
+    private readonly Dictionary<int, IntPtr[]> timerExtraArgs = new();
+
+    private IntPtr StartTimer(IntPtr[] args, bool interval, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeNumber(ctx, 0);
+        var function = args[0];
+        var ms = TimerDelayMs(args);
+        var extra = new IntPtr[Math.Max(0, args.Length - 2)];
+        for (var i = 0; i < extra.Length; i++) { extra[i] = args[i + 2]; JSValueProtect(ctx, extra[i]); }
+        JSValueProtect(ctx, function);
+        var id = 0;
+        var action = () =>
+        {
+            try
+            {
+                var argv = timerExtraArgs.TryGetValue(id, out var captured) ? captured : [];
+                var buffer = Marshal.AllocHGlobal(IntPtr.Size * Math.Max(1, argv.Length));
+                try
+                {
+                    for (var i = 0; i < argv.Length; i++) Marshal.WriteIntPtr(buffer, i * IntPtr.Size, argv[i]);
+                    JSObjectCallAsFunction(ctx, function, JSContextGetGlobalObject(ctx), (nuint)argv.Length, argv.Length == 0 ? IntPtr.Zero : buffer, out var ex);
+                    if (ex != IntPtr.Zero) { var text = ToManagedString(ex); Errors.Add($"timer {id}: {text}"); ReportError(text); }
+                }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+            finally
+            {
+                if (!interval) ReleaseTimerCallback(id);
+            }
+        };
+        var created = engine;
+        if (created is null) { ReleaseTimerCallback(id); return JSValueMakeNumber(ctx, 0); }
+        lock (created.SyncRoot)
+        {
+            if (closed || disposed) { ReleaseTimerCallback(id); return JSValueMakeNumber(ctx, 0); }
+            id = scheduler.Schedule(action, TimeSpan.FromMilliseconds(ms), interval ? TimeSpan.FromMilliseconds(ms) : null);
+            timerCallbacks[id] = function;
+            timerExtraArgs[id] = extra;
+        }
+        Signal();
+        return JSValueMakeNumber(ctx, id);
+    }
+
+    private IntPtr StopTimer(IntPtr[] args)
+    {
+        if (args.Length >= 1)
+        {
+            var id = (int)JSValueToNumber(ctx, args[0], out _);
+            var created = engine;
+            if (created is not null)
+            {
+                lock (created.SyncRoot)
+                {
+                    scheduler.Cancel(id);
+                    ReleaseTimerCallback(id);
+                }
+            }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void ReleaseTimerCallback(int id)
+    {
+        if (timerCallbacks.Remove(id, out var function)) JSValueUnprotect(ctx, function);
+        if (timerExtraArgs.Remove(id, out var extra)) foreach (var value in extra) JSValueUnprotect(ctx, value);
+    }
+
+    private int TimerDelayMs(IntPtr[] args)
+    {
+        if (args.Length < 2 || JSValueIsUndefined(ctx, args[1])) return 0;
+        return ToInt32(JSValueToNumber(ctx, args[1], out _));
+    }
+
+    private static int ToInt32(double value)
+    {
+        if (double.IsNaN(value) || double.IsInfinity(value) || value == 0) return 0;
+        var truncated = Math.Truncate(value) % 4294967296.0;
+        if (truncated < 0) truncated += 4294967296.0;
+        if (truncated >= 2147483648.0) truncated -= 4294967296.0;
+        return (int)truncated;
+    }
+
+    private string ToManagedString(IntPtr value)
+    {
+        var copy = JSValueToStringCopy(ctx, value, out _);
+        if (copy == IntPtr.Zero) return "";
+        try { return Utf8FromJsString(copy); }
+        finally { JSStringRelease(copy); }
+    }
+
+    private static string Utf8FromJsString(IntPtr jsString)
+    {
+        var size = JSStringGetMaximumUTF8CStringSize(jsString);
+        if (size == 0) return "";
+        var buffer = new byte[size];
+        var length = JSStringGetUTF8CString(jsString, buffer, (nuint)buffer.Length);
+        return length == 0 ? "" : Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
+    }
+
+    private IntPtr MakeString(string value)
+    {
+        var jsString = JSStringCreateWithUTF8CString(value);
+        var result = JSValueMakeString(ctx, jsString);
+        JSStringRelease(jsString);
+        return result;
+    }
+
+    private IntPtr MakeNamedError(string name, string message)
+    {
+        var source = JSStringCreateWithUTF8CString("new Error('" + message.Replace("'", "") + "')");
+        try
+        {
+            var error = JSEvaluateScript(ctx, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
+            if (ex != IntPtr.Zero || error == IntPtr.Zero) return MakeString(name + ": " + message);
+            SetProp(error, "name", MakeString(name));
+            return error;
+        }
+        finally { JSStringRelease(source); }
+    }
+
+    private IntPtr EvaluateFunction(string sourceText)
+    {
+        var source = JSStringCreateWithUTF8CString(sourceText);
+        try
+        {
+            var result = JSEvaluateScript(ctx, source, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
+            return ex != IntPtr.Zero || result == IntPtr.Zero ? IntPtr.Zero : result;
+        }
+        finally { JSStringRelease(source); }
+    }
+
+    private string? JsonStringify(IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var json = GetGlobalProp("JSON");
+        var stringify = GetProp(json, "stringify");
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, value);
+            var result = JSObjectCallAsFunction(ctx, stringify, json, 1, args, out var ex);
+            if (ex != IntPtr.Zero) { exception = MakeNamedError("DataCloneError", "The value cannot be serialized for posting."); return null; }
+            return JSValueIsUndefined(ctx, result) ? null : ToManagedString(result);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private IntPtr JsonParse(string json)
+    {
+        var jsonObject = GetGlobalProp("JSON");
+        var parse = GetProp(jsonObject, "parse");
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, MakeString(json));
+            var result = JSObjectCallAsFunction(ctx, parse, jsonObject, 1, args, out var ex);
+            return ex != IntPtr.Zero || result == IntPtr.Zero ? JSValueMakeNull(ctx) : result;
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private const string StructuredCloneSource = @"(function structuredClone(value) {
+  function dataCloneError(message) {
+    var e = new Error(message);
+    e.name = 'DataCloneError';
+    return e;
+  }
+  var options = arguments.length > 1 ? arguments[1] : undefined;
+  if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('structuredClone options must be an object.');
+  var transfer = (options === undefined || options === null) ? undefined : options.transfer;
+  if (transfer !== undefined && transfer !== null) {
+    if (typeof transfer === 'string' || ((typeof transfer !== 'object' && typeof transfer !== 'function') || typeof transfer.length !== 'number')) throw new TypeError('structuredClone transfer must be a sequence.');
+    if (transfer.length > 0) throw dataCloneError('transfer is not supported in this slice.');
+  }
+  var seen = new Map();
+  function copyOwn(from, to) {
+    var keys = Object.keys(from);
+    for (var i = 0; i < keys.length; i++) to[keys[i]] = clone(from[keys[i]]);
+  }
+  function clone(v) {
+    if (v === null || v === undefined) return v;
+    var t = typeof v;
+    if (t === 'boolean' || t === 'number' || t === 'string' || t === 'bigint') return v;
+    if (t === 'function' || t === 'symbol') throw dataCloneError('The value cannot be cloned.');
+    var hosted = __nctHostClone(v);
+    if (hosted !== undefined) {
+      if (hosted instanceof Error) throw hosted;
+      return hosted;
+    }
+    if (seen.has(v)) return seen.get(v);
+    var out;
+    if (v instanceof Date) { out = new Date(v.getTime()); seen.set(v, out); return out; }
+    if (v instanceof RegExp) { out = new RegExp(v.source, v.flags); seen.set(v, out); return out; }
+    if (v instanceof ArrayBuffer) {
+      if (v.resizable || v.growable) throw dataCloneError('A resizable ArrayBuffer cannot be cloned in this slice.');
+      out = v.slice(0); seen.set(v, out); return out;
+    }
+    if (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer) throw dataCloneError('A SharedArrayBuffer cannot be cloned in this slice.');
+    if (Array.isArray(v)) { out = new Array(v.length); seen.set(v, out); copyOwn(v, out); return out; }
+    if (t === 'object') {
+      var proto = Object.getPrototypeOf(v);
+      if (proto === Object.prototype || proto === null) {
+        out = (proto === null) ? Object.create(null) : {};
+        seen.set(v, out); copyOwn(v, out); return out;
+      }
+      if (v instanceof Error) {
+        var message = ('message' in v) ? v.message : '';
+        try { out = new v.constructor(message); }
+        catch (ignored) { out = new Error(message); }
+        seen.set(v, out); return out;
+      }
+      out = {}; seen.set(v, out); copyOwn(v, out); return out;
+    }
+    throw dataCloneError('The value cannot be cloned in this slice.');
+  }
+  return clone(value);
+})";
+
+    // ---- native -------------------------------------------------------------------
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JSStaticValue { public IntPtr name; public IntPtr getProperty; public IntPtr setProperty; public uint attributes; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JSStaticFunction { public IntPtr name; public IntPtr callAsFunction; public uint attributes; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JSClassDefinition
+    {
+        public int version; public uint attributes; public IntPtr className; public IntPtr parentClass;
+        public IntPtr staticValues; public IntPtr staticFunctions;
+        public IntPtr initialize; public IntPtr finalize; public IntPtr hasProperty; public IntPtr getProperty;
+        public IntPtr setProperty; public IntPtr deleteProperty; public IntPtr getPropertyNames;
+        public IntPtr callAsFunction; public IntPtr callAsConstructor; public IntPtr hasInstance; public IntPtr convertToType;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr CallAsFunctionCallback(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void FinalizeCallback(IntPtr obj);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSClassCreate(ref JSClassDefinition definition);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSClassRelease(IntPtr jsClass);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMake(IntPtr ctx, IntPtr jsClass, IntPtr data);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetPrototype(IntPtr ctx, IntPtr obj, IntPtr prototype);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPrivate(IntPtr obj);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSContextGetGlobalObject(IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSObjectSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, uint attributes, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPropertyAtIndex(IntPtr ctx, IntPtr obj, uint index, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsFunction(IntPtr ctx, IntPtr obj, IntPtr thisObject, nuint argumentCount, IntPtr arguments, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeArray(IntPtr ctx, nuint argumentCount, IntPtr arguments, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringCreateWithUTF8CString([MarshalAs(UnmanagedType.LPUTF8Str)] string str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSStringRelease(IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetMaximumUTF8CStringSize(IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueToStringCopy(IntPtr ctx, IntPtr value, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeString(IntPtr ctx, IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeBoolean(IntPtr ctx, [MarshalAs(UnmanagedType.I1)] bool value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueToBoolean(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNull(IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeUndefined(IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueProtect(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSValueUnprotect(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsUndefined(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsNull(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsObject(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern bool JSObjectIsFunction(IntPtr ctx, IntPtr obj);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSEvaluateScript(IntPtr ctx, IntPtr script, IntPtr thisObject, IntPtr sourceURL, int startingLineNumber, out IntPtr exception);
+}
