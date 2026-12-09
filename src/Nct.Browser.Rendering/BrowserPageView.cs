@@ -2204,8 +2204,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             if (state.Kind == ControlKind.Progress && node is not null)
             {
-                var (pValue, _, _) = GaugeValues.Progress(node);
-                value = pValue is { } pv ? pv.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
+                // The snapshot reports the progress POSITION (value / max),
+                // matching the pinned §40 semantics and the paint path's
+                // barFraction below -- not the raw clamped value. The
+                // IDL reflection sweep's ReflectPositive no-op for
+                // progress max leaves max="100" in place (spec-correct),
+                // so the clamped value here would read 100 while the
+                // position stays 1.
+                var (_, _, position) = GaugeValues.Progress(node);
+                value = position is { } pos ? pos.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
             }
             if (state.Kind == ControlKind.Meter && node is not null)
             {
