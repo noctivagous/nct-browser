@@ -20938,7 +20938,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks not run");
 // Section 285: named colours + legacy colour parsing (surface 2).
 // The shared parser (engine CssColor) carries the full CSS Color 4
-// §6.1 table (148 keywords) and the HTML legacy colour rules; the
+// section 6.1 table (148 keywords) and the HTML legacy colour rules; the
 // exhaustive pins live in the engine ParityChecks. This section pins
 // the browser-visible representatives: a named colour through
 // cascade to paint, canvas agreement for the motivating defect's
