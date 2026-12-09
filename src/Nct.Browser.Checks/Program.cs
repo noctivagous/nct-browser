@@ -20883,6 +20883,142 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("285: skipped (no Lexbor/JSC)");
 
+// ---- 286. Service workers pilot: registration, install/activate with
+// waitUntil gating, controller assignment, navigation and page-fetch
+// interception with synthesised responses, byte-compare update, and
+// unregister. Adapted from the prior-art section 97 template; lifecycle
+// order and waitUntil gating are now awaited (the prior art fired and
+// forgot), and navigation interception is a new point the prior art never
+// had. Cache Storage is not pinned (named remainder).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var vV2 = false;
+    const string v1Script = "var v = 1; addEventListener('install', function (e) { }); addEventListener('activate', function (e) { }); onfetch = function (e) { if (e.request.url.indexOf('/v/data') >= 0) e.respondWith(new Response('v:' + v)); };";
+    const string v2Script = "var v = 2; addEventListener('install', function (e) { }); addEventListener('activate', function (e) { }); onfetch = function (e) { if (e.request.url.indexOf('/v/data') >= 0) e.respondWith(new Response('v:' + v)); };";
+    using var sw = new MiniHttpServer(path =>
+    {
+        if (path == "/v-flip") { vV2 = true; return (200, "Content-Type: text/plain", "flipped"); }
+        if (path == "/v-sw.js") return (200, "Content-Type: application/javascript", vV2 ? v2Script : v1Script);
+        return path switch
+        {
+            "/a-sw.js" => (200, "Content-Type: application/javascript",
+                "var events = []; addEventListener('install', function (e) { events.push('install'); }); addEventListener('activate', function (e) { events.push('activate'); }); onfetch = function (e) { if (e.request.url.indexOf('/a/') >= 0) e.respondWith(new Response(events.join(','))); };"),
+            "/nav-sw.js" => (200, "Content-Type: application/javascript",
+                "onfetch = function (e) { if (e.request.url.indexOf('/nav/synth') >= 0) e.respondWith(new Response('<title>sw-nav</title><p>synth</p>', { headers: { 'content-type': 'text/html' } })); };"),
+            "/wait-sw.js" => (200, "Content-Type: application/javascript",
+                "addEventListener('install', function (e) { e.waitUntil(new Promise(function (res) { setTimeout(res, 300); })); }); onfetch = function (e) { if (e.request.url.indexOf('/wait/data') >= 0) e.respondWith(new Response('wait-ok')); };"),
+            "/reject-sw.js" => (200, "Content-Type: application/javascript",
+                "addEventListener('install', function (e) { e.waitUntil(Promise.reject(new Error('nope'))); });"),
+            "/async-sw.js" => (200, "Content-Type: application/javascript",
+                "onfetch = function (e) { if (e.request.url.indexOf('/async-') >= 0) e.respondWith(fetch('/upstream.txt').then(function (r) { return r.text().then(function (t) { return new Response('async:' + t); }); })); };"),
+            "/notfound-sw.js" => (200, "Content-Type: application/javascript",
+                "onfetch = function (e) { if (e.request.url.indexOf('/nf-') >= 0) e.respondWith(fetch('/missing-404')); };"),
+            "/plain-sw.js" => (200, "Content-Type: text/plain", "onfetch = function (e) {};"),
+            "/broken-sw.js" => (200, "Content-Type: application/javascript", "this is ((not valid javascript;"),
+            "/a/sync" => (200, "Content-Type: text/plain", "network-a-sync"),
+            "/fallthrough.txt" => (200, "Content-Type: text/plain", "network-fallthrough"),
+            "/upstream.txt" => (200, "Content-Type: text/plain", "upstream-body"),
+            "/a/post" => (200, "Content-Type: text/plain", "post:POST"),
+            "/v/data" => (200, "Content-Type: text/plain", "network-v-data"),
+            "/nav/synth" => (200, "Content-Type: text/html", "<title>real-navsynth</title><p>real</p>"),
+            "/nav/real" => (200, "Content-Type: text/html", "<title>real-nav</title><p>real</p>"),
+            _ => (200, "Content-Type: text/html", "<title>sw286</title><p>sw286</p>"),
+        };
+    });
+    var swFetcher = new PageFetcher();
+    using var swView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), swFetcher), swFetcher, networkGrant);
+    await swView.NavigateAsync(new Uri($"http://127.0.0.1:{sw.Port}/"));
+    string Base() => $"http://127.0.0.1:{sw.Port}";
+    async Task<string?> SW286(string script, int budgetMs = 12000)
+    {
+        swView.Evaluate("window.__sw286 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            swView.PumpScriptTasks();
+            if (swView.Evaluate("window.__sw286") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+
+    Check(await SW286("var c = navigator.serviceWorker ? 'ns-ok' : 'ns-missing'; window.__sw286 = (typeof navigator.serviceWorker.register === 'function' && typeof navigator.serviceWorker.getRegistration === 'function' && typeof navigator.serviceWorker.getRegistrations === 'function') ? c : 'shape-bad';") == "ns-ok",
+        "286: navigator.serviceWorker exposes register/getRegistration(s) (saw: " + (swView.Evaluate("window.__sw286") as string ?? "none") + ")");
+    var swReg = await SW286("window.__cc = 'none'; navigator.serviceWorker.oncontrollerchange = function () { window.__cc = 'fired'; }; navigator.serviceWorker.register('/a-sw.js', { scope: '/a/' }).then(function (r) { window.__sw286 = r.scope + '|' + r.active.state + '|' + window.__cc; });");
+    Check(swReg is not null && swReg.StartsWith(Base() + "/a/|activated|", StringComparison.Ordinal),
+        "286: register resolves scope + active state and fires controllerchange (saw: " + (swReg ?? "none") + ")");
+    Check(swView.ActiveServiceWorkerCount == 1, "286: one service realm is tracked after registration");
+    Check(await SW286("navigator.serviceWorker.getRegistration('/a/page').then(function (r) { window.__sw286 = r ? r.scope : 'none'; });") == Base() + "/a/",
+        "286: getRegistration resolves the client URL to its registration");
+    Check(await SW286("navigator.serviceWorker.getRegistration('/elsewhere').then(function (r) { window.__sw286 = r ? 'found' : 'none'; });") == "none",
+        "286: getRegistration resolves unknown scopes to undefined");
+    Check(await SW286("navigator.serviceWorker.getRegistrations().then(function (rs) { window.__sw286 = rs.length + ':' + rs[0].scope; });") == "1:" + Base() + "/a/",
+        "286: getRegistrations lists every registration");
+    Check(await SW286("navigator.serviceWorker.ready.then(function (r) { window.__sw286 = r.scope; }, function () { window.__sw286 = 'rejected'; });") == Base() + "/a/",
+        "286: ready resolves the controlling registration");
+    Check(await SW286("var c = navigator.serviceWorker.controller; window.__sw286 = c ? c.scriptURL + '|' + c.state : 'none';") == Base() + "/a-sw.js|activated",
+        "286: controller exposes the active handle with script URL and state");
+    Check(await SW286("navigator.serviceWorker.register('/a-sw.js').then(function (r) { window.__sw286 = (r.installing === undefined ? 'inst-none' : 'inst-some') + '|' + (r.waiting === null ? 'wait-null' : 'wait-some') + '|' + (r.active ? r.active.state : 'no-active'); });") == "inst-none|wait-null|activated",
+        "286: transitional handles settle: installing empty after activation, waiting always null, active set");
+    Check(await SW286("fetch('/a/sync').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "install,activate",
+        "286: lifecycle order: install runs before activate before the first fetch (saw: " + (swView.Evaluate("window.__sw286") as string ?? "none") + ")");
+    Check(await SW286("fetch('/fallthrough.txt').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "network-fallthrough",
+        "286: an unhandled URL falls through to the network unchanged");
+    Check(await SW286("fetch('/a/post', { method: 'POST' }).then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "post:POST",
+        "286: POST is never intercepted");
+    var swWait = await SW286("window.__t0 = Date.now(); navigator.serviceWorker.register('/wait-sw.js', { scope: '/wait/' }).then(function (r) { window.__sw286 = (Date.now() - window.__t0) + ':' + r.scope; });");
+    Check(swWait is not null && swWait.EndsWith(":" + Base() + "/wait/", StringComparison.Ordinal)
+        && int.TryParse(swWait.Split(':')[0], out var swElapsed) && swElapsed >= 250,
+        "286: install waitUntil gates activation: registration with a 300ms install wait settles late (saw: " + (swWait ?? "none") + ")");
+    Check(swView.ActiveServiceWorkerCount == 2, "286: the gated registration tracks a second realm");
+    Check(await SW286("navigator.serviceWorker.register('/reject-sw.js', { scope: '/reject/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name; });") == "TypeError",
+        "286: a rejected install waitUntil fails the version (register rejects)");
+    Check(swView.ActiveServiceWorkerCount == 2, "286: the failed version leaves no realm behind");
+    Check(await SW286("navigator.serviceWorker.register('/async-sw.js', { scope: '/async/' }).then(function () { return fetch('/async/1').then(function (r) { return r.text(); }); }).then(function (t) { window.__sw286 = t; });") == "async:upstream-body",
+        "286: async respondWith settles through the worker's own fetch, which rides the checked transport unintercepted");
+    Check(await SW286("navigator.serviceWorker.register('/notfound-sw.js', { scope: '/nf/' }).then(function () { return fetch('/nf/1'); }).then(function (r) { window.__sw286 = r.status + ':' + r.ok; }, function (e) { window.__sw286 = 'threw:' + e.name; });") == "404:False",
+        "286: a worker fetch the transport refuses (404) propagates the refusal to the page (saw: " + (swView.Evaluate("window.__sw286") as string ?? "none") + ")");
+    Check(await SW286("navigator.serviceWorker.register('/nav-sw.js', { scope: '/nav/' }).then(function () { window.__sw286 = 'nav-reg-ok'; });") == "nav-reg-ok",
+        "286: a navigation-scope registration installs");
+    await swView.NavigateAsync(new Uri(Base() + "/nav/synth"));
+    Check(swView.Evaluate("document.title") as string == "sw-nav",
+        "286: navigation interception with a synthesised response (title: " + (swView.Evaluate("document.title") as string ?? "none") + ")");
+    await swView.NavigateAsync(new Uri(Base() + "/nav/real"));
+    Check(swView.Evaluate("document.title") as string == "real-nav",
+        "286: navigation fall-through: the unhandled navigation renders the network page (title: " + (swView.Evaluate("document.title") as string ?? "none") + ")");
+    await swView.NavigateAsync(new Uri(Base() + "/"));
+    Check(await SW286("navigator.serviceWorker.register('http://example.test/sw.js', { scope: 'http://example.test/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name; });") == "SecurityError",
+        "286: a cross-origin registration rejects with SecurityError before any fetch");
+    Check(await SW286("navigator.serviceWorker.register('/broken-sw.js', { scope: '/broken/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name; });") == "TypeError",
+        "286: a broken worker script rejects registration");
+    var swPlain = await SW286("navigator.serviceWorker.register('/plain-sw.js', { scope: '/plain/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name + ':' + e.message; });");
+    Check(swPlain is not null && swPlain.StartsWith("TypeError:", StringComparison.Ordinal) && swPlain.Contains("MIME"),
+        "286: a worker script refused by the MIME gate rejects registration and never executes (saw: " + (swPlain ?? "none") + ")");
+    Check(await SW286("navigator.serviceWorker.register('/a-sw.js', { scope: '/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name; });") == "SecurityError",
+        "286: a scope wider than the script directory rejects without a Service-Worker-Allowed header");
+    Check(await SW286("var r; navigator.serviceWorker.register('/v-sw.js', { scope: '/v/' }).then(function (reg) { r = reg; r.onupdatefound = function () { window.__uf = 'fired'; }; return r.update().then(function (u) { window.__sw286 = u.scope; }); });") == Base() + "/v/",
+        "286: update with identical bytes resolves the same registration");
+    Check((swView.Evaluate("window.__uf") as string ?? "none") == "none",
+        "286: identical bytes install no new version (no updatefound)");
+    Check(await SW286("fetch('/v/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "v:1",
+        "286: the first version intercepts with its own state");
+    Check(await SW286("fetch('/v-flip').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "flipped",
+        "286: the stub script changes bytes (flip control)");
+    Check(await SW286("var r; navigator.serviceWorker.getRegistration('/v/').then(function (reg) { r = reg; r.onupdatefound = function () { window.__uf2 = 'fired'; }; return r.update().then(function (u) { window.__sw286 = u.scope; }); });") == Base() + "/v/",
+        "286: update with changed bytes reinstalls and resolves");
+    Check((swView.Evaluate("window.__uf2") as string ?? "none") == "fired",
+        "286: the new version fires updatefound on the registration");
+    Check(await SW286("fetch('/v/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "v:2",
+        "286: the new version intercepts (old realm disposed)");
+    Check(await SW286("var r; navigator.serviceWorker.getRegistration('/v/').then(function (reg) { r = reg; return r.unregister().then(function (first) { return r.unregister().then(function (second) { window.__sw286 = first + ':' + second; }); }); });") == "True:False",
+        "286: unregister answers true once, then false");
+    Check(await SW286("fetch('/v/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "network-v-data",
+        "286: unregister stops interception (fall-through equality with the no-worker path)");
+    Check(swView.ActiveServiceWorkerCount == 5,
+        "286: five realms tracked (/a, /wait, /async, /nf, /nav; failed and replaced versions leave none) — count: " + swView.ActiveServiceWorkerCount);
+    Console.WriteLine("Browser service-worker pilot checks passed");
+}
+else Console.WriteLine("286: skipped (no Lexbor/JSC)");
+
 
 
 

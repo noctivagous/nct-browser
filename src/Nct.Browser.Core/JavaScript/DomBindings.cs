@@ -331,6 +331,13 @@ internal sealed class DomBindings : IDisposable
     private IntPtr workerCtorObject;
     private readonly Dictionary<string, WorkerInstanceState> workerStates = new(StringComparer.Ordinal);
     private readonly List<IntPtr> workerWrappers = [];
+    private readonly IServiceWorkerBridge? serviceWorkerBridge;
+    private IntPtr swContainerClass;
+    private IntPtr swContainerObject;
+    private IntPtr swRegistrationClass;
+    private IntPtr swWorkerClass;
+    private readonly List<IntPtr> swRegistrationWrappers = [];
+    private string? lastControllerScope;
 
     // Native microtask support (Workstream A): the custom JSC build
     // exports NCTJSCEnqueueMicrotask, and callbacks ride the VM's own
@@ -1562,7 +1569,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IWorkerBridge? workers = null)
+    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IWorkerBridge? workers = null, IServiceWorkerBridge? serviceWorkers = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -1583,6 +1590,7 @@ internal sealed class DomBindings : IDisposable
         this.sessionStorage = sessionStorage;
         this.canvas = canvas;
         this.workerBridge = workers;
+        this.serviceWorkerBridge = serviceWorkers;
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         TraceRej("bindings constructed and registered");
         TraceMt("registered");
@@ -1673,7 +1681,8 @@ internal sealed class DomBindings : IDisposable
             ("cookieEnabled", getNavigatorCookieEnabled, null, 2),
             ("userAgent", getNavigatorUserAgent, null, 2),
             ("appVersion", getNavigatorUserAgent, null, 2),
-            ("platform", getNavigatorPlatform, null, 2)
+            ("platform", getNavigatorPlatform, null, 2),
+            ("serviceWorker", getNavigatorServiceWorker, null, 2)
         ], []);
         var navigatorObject = JSObjectMake(context, navigatorClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
         var navName = JSStringCreateWithUTF8CString("navigator");
@@ -1899,6 +1908,9 @@ internal sealed class DomBindings : IDisposable
             "windowPostMessage" => bindings.PostMessage(ctx, args, out exception),
             "workerOnPropGet" => bindings.WorkerOnPropGet(host, args),
             "workerOnPropSet" => bindings.WorkerOnPropSet(host, args),
+            "swOnPropGet" => bindings.SwOnPropGet(host, args),
+            "swOnPropSet" => bindings.SwOnPropSet(host, args),
+            "swPromiseExecutor" => CallSwPromiseExecutor(ctx, function, thisObject, count, arguments, out exception),
             "requestAnimationFrame" => bindings.RequestAnimationFrame(ctx, args),
             "cancelAnimationFrame" => bindings.CancelAnimationFrame(ctx, args),
             "postHostTask" => bindings.PostHostTask(ctx, args),
@@ -22397,6 +22409,661 @@ internal sealed class DomBindings : IDisposable
         workerCtorObject = JSObjectMakeConstructor(context, workerInstanceClass, ConstructWorker);
         constructorBindings[workerCtorObject] = this;
         SetGlobal("Worker", workerCtorObject);
+        InstallServiceWorkers();
+    }
+
+    // ---- Service workers (service-workers pilot) --------------------------------
+    //
+    // navigator.serviceWorker is the page's handle on the view's
+    // registration set: register/getRegistration(s)/ready/controller plus
+    // controllerchange, and per-registration update/unregister/updatefound.
+    // Every async completion settles on the page's queue; nothing from a
+    // disposed page runs. Registrations are view-wide and in-memory (they
+    // die with the browser process).
+
+    private sealed class SwContainerState(DomBindings bindings)
+    {
+        public DomBindings Bindings = bindings;
+        public IntPtr Wrapper;
+        public IntPtr OnControllerChange;
+    }
+
+    private sealed class SwRegistrationState(DomBindings bindings, string scope)
+    {
+        public DomBindings Bindings = bindings;
+        public string Scope = scope;
+        public IntPtr Wrapper;
+        public IntPtr OnUpdateFound;
+    }
+
+    private sealed record SwPropKey(object Target, string Kind);
+
+    private static SwContainerState? SwContainerOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as SwContainerState;
+    }
+
+    private static SwRegistrationState? SwRegistrationOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as SwRegistrationState;
+    }
+
+    private void InstallServiceWorkers()
+    {
+        if (serviceWorkerBridge is null) return;
+        swContainerClass = CreateClass("NctServiceWorkerContainer",
+            [("controller", getSwContainerController, null, 2), ("ready", getSwContainerReady, null, 2)],
+            [("register", callSwRegister, 0),
+             ("getRegistration", callSwGetRegistration, 0),
+             ("getRegistrations", callSwGetRegistrations, 0),
+             ("addEventListener", callSwContainerAddListener, 0),
+             ("removeEventListener", callSwContainerRemoveListener, 0)]);
+        var state = new SwContainerState(this);
+        swContainerObject = JSObjectMake(context, swContainerClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(context, swContainerObject);
+        state.Wrapper = swContainerObject;
+        DefineSwProp(swContainerObject, state, "oncontrollerchange");
+        swRegistrationClass = CreateClass("NctServiceWorkerRegistration",
+            [("scope", getSwRegistrationScope, null, 2),
+             ("installing", getSwRegistrationInstalling, null, 2),
+             ("waiting", getSwRegistrationWaiting, null, 2),
+             ("active", getSwRegistrationActive, null, 2)],
+            [("update", callSwRegistrationUpdate, 0),
+             ("unregister", callSwRegistrationUnregister, 0),
+             ("addEventListener", callSwRegistrationAddListener, 0),
+             ("removeEventListener", callSwRegistrationRemoveListener, 0)]);
+        swWorkerClass = CreateClass("NctServiceWorker",
+            [("scriptURL", getSwHandleScriptUrl, null, 2), ("state", getSwHandleState, null, 2)], []);
+        lastControllerScope = CurrentControllerScope();
+    }
+
+    private string? CurrentControllerScope()
+    {
+        var pageUrl = navigation?.CurrentUrl;
+        if (pageUrl is null || serviceWorkerBridge is null) return null;
+        try { return serviceWorkerBridge.ControllerFor(pageUrl)?.Scope; }
+        catch { return null; }
+    }
+
+    /// <summary>Recomputes the page's controller after a registration
+    /// settles; when it changed since the last observation, the
+    /// controllerchange event is queued as a task (spec ordering).</summary>
+    private void NoteControllerChanged()
+    {
+        if (disposed || serviceWorkerBridge is null || swContainerObject == IntPtr.Zero) return;
+        string? scope;
+        try { scope = CurrentControllerScope(); }
+        catch { return; }
+        if (string.Equals(scope, lastControllerScope, StringComparison.Ordinal)) return;
+        lastControllerScope = scope;
+        scheduler.Post(() =>
+        {
+            if (disposed || swContainerObject == IntPtr.Zero) return;
+            var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(evt, "type", MakeString(context, "controllerchange"));
+            DeliverSwContainerEvent("controllerchange", evt);
+        });
+    }
+
+    private void DeliverSwContainerEvent(string type, IntPtr evt)
+    {
+        List<ListenerEntry> snapshot = listeners.TryGetValue("sw:container", out var byType) && byType.TryGetValue(type, out var list) ? [.. list] : [];
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, evt);
+            foreach (var entry in snapshot)
+            {
+                if (entry.Once) RemoveListener("sw:container", type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, swContainerObject, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (disposed) return;
+            }
+            if (SwContainerOf(swContainerObject) is { } state && state.OnControllerChange != IntPtr.Zero && type == "controllerchange")
+            {
+                JSObjectCallAsFunction(context, state.OnControllerChange, swContainerObject, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private void FireUpdateFound(string scope)
+    {
+        foreach (var wrapper in swRegistrationWrappers.ToArray())
+        {
+            if (SwRegistrationOf(wrapper) is not { } state || !string.Equals(state.Scope, scope, StringComparison.Ordinal)) continue;
+            var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(evt, "type", MakeString(context, "updatefound"));
+            SetProp(evt, "target", wrapper);
+            List<ListenerEntry> snapshot = listeners.TryGetValue("swreg:" + scope, out var byType) && byType.TryGetValue("updatefound", out var list) ? [.. list] : [];
+            var argv = Marshal.AllocHGlobal(IntPtr.Size);
+            try
+            {
+                Marshal.WriteIntPtr(argv, evt);
+                foreach (var entry in snapshot)
+                {
+                    if (entry.Once) RemoveListener("swreg:" + scope, "updatefound", entry.Function, entry.Capture);
+                    JSObjectCallAsFunction(context, entry.Function, wrapper, 1, argv, out var ex);
+                    if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                    if (disposed) return;
+                }
+                if (state.OnUpdateFound != IntPtr.Zero)
+                {
+                    JSObjectCallAsFunction(context, state.OnUpdateFound, wrapper, 1, argv, out var ex);
+                    if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                }
+            }
+            finally { Marshal.FreeHGlobal(argv); }
+        }
+    }
+
+    private void DefineSwProp(IntPtr wrapper, object target, string name)
+    {
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "get", MakeHostFunction("swOnPropGet", new SwPropKey(target, name)));
+        SetProp(descriptor, "set", MakeHostFunction("swOnPropSet", new SwPropKey(target, name)));
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
+        var objectCtor = GetGlobalProp("Object");
+        var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(args, 0, wrapper);
+            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, name));
+            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+            JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private IntPtr SwOnPropGet(HostFunction host, IntPtr[] args)
+    {
+        if (!disposed && host.State is SwPropKey key)
+        {
+            var slot = key switch
+            {
+                { Target: SwContainerState c, Kind: "oncontrollerchange" } => c.OnControllerChange,
+                { Target: SwRegistrationState r, Kind: "onupdatefound" } => r.OnUpdateFound,
+                _ => IntPtr.Zero,
+            };
+            return slot == IntPtr.Zero ? JSValueMakeUndefined(context) : slot;
+        }
+        return JSValueMakeUndefined(context);
+    }
+
+    private IntPtr SwOnPropSet(HostFunction host, IntPtr[] args)
+    {
+        if (!disposed && host.State is SwPropKey key && args.Length >= 1)
+        {
+            var value = JSObjectIsFunction(context, args[0]) ? args[0] : IntPtr.Zero;
+            switch (key)
+            {
+                case { Target: SwContainerState c, Kind: "oncontrollerchange" }: SetSwHandler(ref c.OnControllerChange, value); break;
+                case { Target: SwRegistrationState r, Kind: "onupdatefound" }: SetSwHandler(ref r.OnUpdateFound, value); break;
+            }
+        }
+        return JSValueMakeUndefined(context);
+    }
+
+    private void SetSwHandler(ref IntPtr slot, IntPtr value)
+    {
+        if (slot != IntPtr.Zero) JSValueUnprotect(context, slot);
+        slot = value;
+        if (slot != IntPtr.Zero) JSValueProtect(context, slot);
+    }
+
+    private static readonly GetPropertyCallback getNavigatorServiceWorker = GetNavigatorServiceWorkerImpl;
+    private static IntPtr GetNavigatorServiceWorkerImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfObject(obj) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        // The bindings own no service-worker object without the host
+        // bridge: the worker pilot's engine still exposes its own
+        // dedicated Worker, but the namespace stays absent.
+        if (bindings.serviceWorkerBridge is null || bindings.swContainerObject == IntPtr.Zero)
+            return JSValueMakeUndefined(ctx);
+        return bindings.swContainerObject;
+    }
+
+    private static readonly CallAsFunctionCallback callSwRegister = CallSwRegister;
+    private static readonly CallAsFunctionCallback callSwGetRegistration = CallSwGetRegistration;
+    private static readonly CallAsFunctionCallback callSwGetRegistrations = CallSwGetRegistrations;
+    private static readonly CallAsFunctionCallback callSwContainerAddListener = CallSwContainerAddListener;
+    private static readonly CallAsFunctionCallback callSwContainerRemoveListener = CallSwContainerRemoveListener;
+    private static readonly CallAsFunctionCallback callSwRegistrationUpdate = CallSwRegistrationUpdate;
+    private static readonly CallAsFunctionCallback callSwRegistrationUnregister = CallSwRegistrationUnregister;
+    private static readonly CallAsFunctionCallback callSwRegistrationAddListener = CallSwRegistrationAddListener;
+    private static readonly CallAsFunctionCallback callSwRegistrationRemoveListener = CallSwRegistrationRemoveListener;
+
+    private static readonly GetPropertyCallback getSwContainerController = GetSwContainerControllerImpl;
+    private static IntPtr GetSwContainerControllerImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwContainerOf(obj) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        var pageUrl = state.Bindings.navigation?.CurrentUrl;
+        if (pageUrl is null || state.Bindings.serviceWorkerBridge is null) return JSValueMakeUndefined(ctx);
+        WorkerRegistrationInfo? controller;
+        try { controller = state.Bindings.serviceWorkerBridge.ControllerFor(pageUrl); }
+        catch { return JSValueMakeUndefined(ctx); }
+        if (controller is null) return JSValueMakeUndefined(ctx);
+        state.Bindings.NoteControllerChanged();
+        return state.Bindings.NewSwHandle(controller, "activated");
+    }
+
+    private static readonly GetPropertyCallback getSwContainerReady = GetSwContainerReadyImpl;
+    private static IntPtr GetSwContainerReadyImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwContainerOf(obj) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        // Ready resolves with the registration controlling the page when it
+        // settles; without a controller it rejects. No host round trip is
+        // needed (the bridge answers synchronously), but the task keeps the
+        // spec's async ordering.
+        var bindings = state.Bindings;
+        var promise = bindings.NewPromise(out var calls);
+        if (promise == IntPtr.Zero || calls is null) { exception = bindings.MakeNamedError("TypeError", "The ready promise could not be created."); return JSValueMakeUndefined(ctx); }
+        bindings.scheduler.Post(() =>
+        {
+            try
+            {
+                if (bindings.disposed) { bindings.RejectPromise(calls, "AbortError", "The page is gone."); return; }
+                var pageUrl = bindings.navigation?.CurrentUrl;
+                WorkerRegistrationInfo? controller = null;
+                try { controller = pageUrl is not null ? bindings.serviceWorkerBridge?.ControllerFor(pageUrl) : null; }
+                catch { /* a host reporting failure rejects below */ }
+                if (controller is not null) bindings.ResolvePromise(calls, bindings.NewRegistrationWrapper(controller));
+                else bindings.RejectPromise(calls, "InvalidStateError", "No service worker controls the page.");
+            }
+            catch (Exception ex) { bindings.RejectPromise(calls, "TypeError", ex.Message); }
+        });
+        return promise;
+    }
+
+    private static IntPtr CallSwRegister(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwContainerOf(thisObject) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        var bindings = state.Bindings;
+        if (bindings.serviceWorkerBridge is null) return bindings.RejectedPromise("InvalidStateError", "Service workers are unavailable in this context.");
+        var args = count == 0 ? [] : ReadArgs(arguments, (int)count);
+        var baseUrl = bindings.navigation?.CurrentUrl;
+        if (args.Length == 0 || JSValueIsUndefined(ctx, args[0]) || JSValueIsNull(ctx, args[0]) || baseUrl is null
+            || !Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri))
+            return bindings.RejectedPromise("TypeError", "register requires a script URL and a page URL.");
+        var url = ToManagedString(ctx, args[0]);
+        if (!Uri.TryCreate(baseUri, url, out var target) || target.Scheme is not ("http" or "https"))
+            return bindings.RejectedPromise("TypeError", "Service worker script URL does not resolve to an http(s) URL.");
+        var scope = target.AbsoluteUri[..(target.AbsoluteUri.LastIndexOf('/') + 1)];
+        if (args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1]))
+        {
+            if (!JSValueIsObject(ctx, args[1])) return bindings.RejectedPromise("TypeError", "Service worker options must be an object.");
+            var scopeValue = GetNamedProp(ctx, args[0 + 1], "scope");
+            if (scopeValue != IntPtr.Zero && !JSValueIsUndefined(ctx, scopeValue) && !JSValueIsNull(ctx, scopeValue))
+            {
+                var scopeText = ToManagedString(ctx, scopeValue);
+                if (!Uri.TryCreate(baseUri, scopeText, out var scopeUri) || scopeUri.Scheme is not ("http" or "https"))
+                    return bindings.RejectedPromise("TypeError", "Service worker scope does not resolve to an http(s) URL.");
+                scope = scopeUri.AbsoluteUri;
+            }
+        }
+        var promise = bindings.NewPromise(out var calls);
+        if (promise == IntPtr.Zero || calls is null) { exception = bindings.MakeNamedError("TypeError", "The register promise could not be created."); return JSValueMakeUndefined(ctx); }
+        var bridge = bindings.serviceWorkerBridge;
+        try
+        {
+            bridge.Register(target.AbsoluteUri, scope, (info, failure) =>
+            {
+                if (bindings.disposed) { bindings.RejectPromise(calls, "AbortError", "The page is gone."); return; }
+                if (failure is not null || info is null) bindings.RejectPromise(calls, failure?.Name ?? "TypeError", failure?.Message ?? "Registration failed.");
+                else
+                {
+                    bindings.NoteControllerChanged();
+                    bindings.ResolvePromise(calls, bindings.NewRegistrationWrapper(info));
+                }
+            });
+        }
+        catch (Exception ex) { bindings.RejectPromise(calls, "TypeError", ex.Message); }
+        return promise;
+    }
+
+    private static IntPtr CallSwGetRegistration(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwContainerOf(thisObject) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        var bindings = state.Bindings;
+        if (bindings.serviceWorkerBridge is null) return bindings.RejectedPromise("InvalidStateError", "Service workers are unavailable in this context.");
+        var args = count == 0 ? [] : ReadArgs(arguments, (int)count);
+        string? key = null;
+        if (args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) && !JSValueIsNull(ctx, args[0]))
+        {
+            var text = ToManagedString(ctx, args[0]);
+            var baseUrl = bindings.navigation?.CurrentUrl;
+            if (baseUrl is not null && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) && Uri.TryCreate(baseUri, text, out var resolved)) key = resolved.AbsoluteUri;
+        }
+        key ??= bindings.CurrentControllerScope();
+        WorkerRegistrationInfo? info = null;
+        try
+        {
+            if (key is not null)
+            {
+                info = bindings.serviceWorkerBridge.LookupRegistration(key);
+                if (info is null)
+                {
+                    // A client URL resolves to its longest covering
+                    // registration, not only to an exact scope.
+                    foreach (var candidate in bindings.serviceWorkerBridge.ListRegistrations())
+                    {
+                        if (!ScopeCoversUrl(candidate.Scope, key)) continue;
+                        if (info is null || candidate.Scope.Length > info.Scope.Length) info = candidate;
+                    }
+                }
+            }
+        }
+        catch { /* a host reporting failure resolves undefined below */ }
+        var promise = bindings.NewPromise(out var calls);
+        if (promise == IntPtr.Zero || calls is null) { exception = bindings.MakeNamedError("TypeError", "The getRegistration promise could not be created."); return JSValueMakeUndefined(ctx); }
+        if (info is not null) bindings.ResolvePromise(calls, bindings.NewRegistrationWrapper(info));
+        else bindings.ResolvePromise(calls, JSValueMakeUndefined(ctx));
+        return promise;
+    }
+
+    private static IntPtr CallSwGetRegistrations(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwContainerOf(thisObject) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        var bindings = state.Bindings;
+        if (bindings.serviceWorkerBridge is null) return bindings.RejectedPromise("InvalidStateError", "Service workers are unavailable in this context.");
+        List<IntPtr> wrappers = [];
+        try
+        {
+            foreach (var info in bindings.serviceWorkerBridge.ListRegistrations())
+                wrappers.Add(bindings.NewRegistrationWrapper(info));
+        }
+        catch { /* a host reporting failure resolves an empty list below */ }
+        var promise = bindings.NewPromise(out var calls);
+        if (promise == IntPtr.Zero || calls is null) { exception = bindings.MakeNamedError("TypeError", "The getRegistrations promise could not be created."); return JSValueMakeUndefined(ctx); }
+        bindings.ResolvePromise(calls, bindings.MakeArray(wrappers.ToArray()));
+        return promise;
+    }
+
+    private static IntPtr CallSwContainerAddListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwContainerOf(thisObject) is { } state && count >= 2)
+        {
+            var (capture, once) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            state.Bindings.AddListener("sw:container", ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture, once);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallSwContainerRemoveListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwContainerOf(thisObject) is { } state && count >= 2)
+        {
+            var (capture, _) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            state.Bindings.RemoveListener("sw:container", ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Creates a pending promise and captures its resolve/reject
+    /// through the synchronous executor call. The calls object rides on
+    /// the executor host function's state (freed with the function), so no
+    /// separate handle outlives the promise.</summary>
+    private IntPtr NewPromise(out SwPromiseCalls? calls)
+    {
+        calls = null;
+        var pending = new SwPromiseCalls(this);
+        var executor = MakeHostFunction("swPromiseExecutor", pending);
+        if (executor == IntPtr.Zero) return IntPtr.Zero;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, executor);
+            var promise = JSObjectCallAsConstructor(context, GetGlobalProp("Promise"), 1, buffer, out var ex);
+            if (ex != IntPtr.Zero || promise == IntPtr.Zero || !pending.Captured) return IntPtr.Zero;
+            pending.Promise = promise;
+            calls = pending;
+            return promise;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private sealed class SwPromiseCalls(DomBindings bindings)
+    {
+        public readonly DomBindings Bindings = bindings;
+        public IntPtr Promise;
+        public IntPtr Resolve;
+        public IntPtr Reject;
+        public bool Captured;
+        public bool Settled;
+    }
+
+    private static IntPtr CallSwPromiseExecutor(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var priv = JSObjectGetPrivate(function);
+        if (priv != IntPtr.Zero && GCHandle.FromIntPtr(priv).Target is HostFunction host
+            && host.State is SwPromiseCalls calls && count >= 2)
+        {
+            calls.Resolve = ReadArg(arguments, 0);
+            calls.Reject = ReadArg(arguments, 1);
+            calls.Captured = true;
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void ResolvePromise(SwPromiseCalls? calls, IntPtr value)
+    {
+        if (calls is null || calls.Settled || disposed || calls.Resolve == IntPtr.Zero) return;
+        calls.Settled = true;
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, value);
+            JSObjectCallAsFunction(context, calls.Resolve, JSContextGetGlobalObject(context), 1, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private void RejectPromise(SwPromiseCalls? calls, string name, string message)
+    {
+        if (calls is null || calls.Settled || disposed || calls.Reject == IntPtr.Zero) return;
+        calls.Settled = true;
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, MakeNamedError(name, message));
+            JSObjectCallAsFunction(context, calls.Reject, JSContextGetGlobalObject(context), 1, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private IntPtr RejectedPromise(string name, string message)
+    {
+        var promise = NewPromise(out var calls);
+        if (promise == IntPtr.Zero || calls is null) return JSValueMakeUndefined(context);
+        RejectPromise(calls, name, message);
+        return promise;
+    }
+
+    private IntPtr NewRegistrationWrapper(WorkerRegistrationInfo info)
+    {
+        var state = new SwRegistrationState(this, info.Scope);
+        var wrapper = JSObjectMake(context, swRegistrationClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(context, wrapper);
+        state.Wrapper = wrapper;
+        DefineSwProp(wrapper, state, "onupdatefound");
+        swRegistrationWrappers.Add(wrapper);
+        return wrapper;
+    }
+
+    private static readonly GetPropertyCallback getSwRegistrationScope = GetSwRegistrationScopeImpl;
+    private static IntPtr GetSwRegistrationScopeImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwRegistrationOf(obj) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, state.Scope);
+    }
+
+    private static readonly GetPropertyCallback getSwRegistrationInstalling = GetSwRegistrationInstallingImpl;
+    private static IntPtr GetSwRegistrationInstallingImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwRegistrationOf(obj) is not { } state || state.Bindings.disposed || state.Bindings.serviceWorkerBridge is null) return JSValueMakeUndefined(ctx);
+        string? registrationState;
+        try { registrationState = state.Bindings.serviceWorkerBridge.RegistrationState(state.Scope); }
+        catch { return JSValueMakeUndefined(ctx); }
+        return registrationState == "installing" ? state.Bindings.NewSwHandle(new WorkerRegistrationInfo(state.Scope, "", "installing"), "installing") : JSValueMakeUndefined(ctx);
+    }
+
+    private static readonly GetPropertyCallback getSwRegistrationWaiting = GetSwRegistrationWaitingImpl;
+    private static IntPtr GetSwRegistrationWaitingImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // No waiting phase in this pilot: updates swap immediately, so
+        // waiting is always null (named subset rule).
+        exception = IntPtr.Zero;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static readonly GetPropertyCallback getSwRegistrationActive = GetSwRegistrationActiveImpl;
+    private static IntPtr GetSwRegistrationActiveImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwRegistrationOf(obj) is not { } state || state.Bindings.disposed || state.Bindings.serviceWorkerBridge is null) return JSValueMakeUndefined(ctx);
+        try
+        {
+            // Active means activated: a version still installing exposes no
+            // active handle (it is visible through installing instead).
+            if (state.Bindings.serviceWorkerBridge.RegistrationState(state.Scope) != "activated") return JSValueMakeUndefined(ctx);
+            var info = state.Bindings.serviceWorkerBridge.LookupRegistration(state.Scope);
+            return info is not null ? state.Bindings.NewSwHandle(info, "activated") : JSValueMakeUndefined(ctx);
+        }
+        catch { return JSValueMakeUndefined(ctx); }
+    }
+
+    private static IntPtr CallSwRegistrationUpdate(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwRegistrationOf(thisObject) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        var bindings = state.Bindings;
+        if (bindings.serviceWorkerBridge is null) return bindings.RejectedPromise("InvalidStateError", "Service workers are unavailable in this context.");
+        var promise = bindings.NewPromise(out var calls);
+        if (promise == IntPtr.Zero || calls is null) { exception = bindings.MakeNamedError("TypeError", "The update promise could not be created."); return JSValueMakeUndefined(ctx); }
+        var scope = state.Scope;
+        try
+        {
+            bindings.serviceWorkerBridge.Update(scope, (info, failure, changed) =>
+            {
+                if (bindings.disposed) { bindings.RejectPromise(calls, "AbortError", "The page is gone."); return; }
+                if (failure is not null || info is null) bindings.RejectPromise(calls, failure?.Name ?? "TypeError", failure?.Message ?? "Update failed.");
+                else
+                {
+                    if (changed) bindings.FireUpdateFound(scope);
+                    bindings.NoteControllerChanged();
+                    bindings.ResolvePromise(calls, bindings.NewRegistrationWrapper(info));
+                }
+            });
+        }
+        catch (Exception ex) { bindings.RejectPromise(calls, "TypeError", ex.Message); }
+        return promise;
+    }
+
+    private static IntPtr CallSwRegistrationUnregister(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwRegistrationOf(thisObject) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
+        var bindings = state.Bindings;
+        if (bindings.serviceWorkerBridge is null) return bindings.RejectedPromise("InvalidStateError", "Service workers are unavailable in this context.");
+        var promise = bindings.NewPromise(out var calls);
+        if (promise == IntPtr.Zero || calls is null) { exception = bindings.MakeNamedError("TypeError", "The unregister promise could not be created."); return JSValueMakeUndefined(ctx); }
+        var scope = state.Scope;
+        try
+        {
+            bindings.serviceWorkerBridge.Unregister(scope, (removed, failure) =>
+            {
+                if (bindings.disposed) { bindings.RejectPromise(calls, "AbortError", "The page is gone."); return; }
+                if (failure is not null) bindings.RejectPromise(calls, failure.Name, failure.Message);
+                else
+                {
+                    bindings.NoteControllerChanged();
+                    bindings.ResolvePromise(calls, JSValueMakeBoolean(ctx, removed));
+                }
+            });
+        }
+        catch (Exception ex) { bindings.RejectPromise(calls, "TypeError", ex.Message); }
+        return promise;
+    }
+
+    private static IntPtr CallSwRegistrationAddListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwRegistrationOf(thisObject) is { } state && count >= 2)
+        {
+            var (capture, once) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            state.Bindings.AddListener("swreg:" + state.Scope, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture, once);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallSwRegistrationRemoveListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (SwRegistrationOf(thisObject) is { } state && count >= 2)
+        {
+            var (capture, _) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            state.Bindings.RemoveListener("swreg:" + state.Scope, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private sealed class SwHandleState(string scriptUrl, string state)
+    {
+        public string ScriptUrl = scriptUrl;
+        public string State = state;
+    }
+
+    /// <summary>Whether the registration scope covers the URL: the scope
+    /// itself or a path beneath its directory. Mirrors the host's
+    /// scope rule so client-URL lookups agree with interception.</summary>
+    private static bool ScopeCoversUrl(string scope, string url)
+    {
+        if (url == scope) return true;
+        var dir = scope.EndsWith('/') ? scope : scope + "/";
+        return url.StartsWith(dir, StringComparison.Ordinal);
+    }
+
+    private IntPtr NewSwHandle(WorkerRegistrationInfo info, string state)
+    {
+        var obj = JSObjectMake(context, swWorkerClass, GCHandle.ToIntPtr(GCHandle.Alloc(new SwHandleState(info.ScriptUrl, state))));
+        JSValueProtect(context, obj);
+        return obj;
+    }
+
+    private static SwHandleState? SwHandleOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as SwHandleState;
+    }
+
+    private static readonly GetPropertyCallback getSwHandleScriptUrl = GetSwHandleScriptUrlImpl;
+    private static IntPtr GetSwHandleScriptUrlImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return SwHandleOf(obj) is { } state ? MakeString(ctx, state.ScriptUrl) : JSValueMakeUndefined(ctx);
+    }
+
+    private static readonly GetPropertyCallback getSwHandleState = GetSwHandleStateImpl;
+    private static IntPtr GetSwHandleStateImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return SwHandleOf(obj) is { } state ? MakeString(ctx, state.State) : JSValueMakeUndefined(ctx);
     }
 
     private static readonly CallAsFunctionCallback callWorkerPostMessage = CallWorkerPostMessage;

@@ -38,6 +38,8 @@ public sealed class WorkerScope : IDisposable
     private IntPtr ctx;
     private readonly string scriptUrl;
     private readonly string pageOrigin;
+    private readonly bool serviceWorker;
+    private readonly IPageNetworkBridge? network;
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
     private volatile bool closed;
     private volatile bool disposed;
@@ -46,6 +48,9 @@ public sealed class WorkerScope : IDisposable
     private readonly Dictionary<string, List<ListenerEntry>> listeners = new(StringComparer.Ordinal);
     private IntPtr onmessage = IntPtr.Zero;
     private IntPtr onerror = IntPtr.Zero;
+    private IntPtr onfetch = IntPtr.Zero;
+    private IntPtr oninstall = IntPtr.Zero;
+    private IntPtr onactivate = IntPtr.Zero;
 
     private sealed class HostFunction(WorkerScope scope, string name)
     {
@@ -78,10 +83,29 @@ public sealed class WorkerScope : IDisposable
     private bool teardownDone;
 
     public WorkerScope(string scriptUrl, string pageOrigin)
+        : this(scriptUrl, pageOrigin, serviceWorker: false, network: null)
+    {
+    }
+
+    /// <summary>Creates a service-worker realm: same own-thread machinery,
+    /// but the service-worker global (install/activate/fetch lifecycle,
+    /// Request/Response/Headers, unintercepted fetch) instead of the
+    /// dedicated surface. The network bridge must bypass service-worker
+    /// interception (a worker's own fetch reaches the checked transport
+    /// directly, never re-entering the registration it belongs to).</summary>
+    public static WorkerScope CreateServiceWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network)
+    {
+        ArgumentNullException.ThrowIfNull(network);
+        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: true, network: network);
+    }
+
+    private WorkerScope(string scriptUrl, string pageOrigin, bool serviceWorker, IPageNetworkBridge? network)
     {
         this.scriptUrl = scriptUrl;
         this.pageOrigin = pageOrigin;
-        workerThread = new Thread(ThreadProc) { IsBackground = true, Name = "NctWorker:" + scriptUrl };
+        this.serviceWorker = serviceWorker;
+        this.network = network;
+        workerThread = new Thread(ThreadProc) { IsBackground = true, Name = (serviceWorker ? "NctServiceWorker:" : "NctWorker:") + scriptUrl };
         workerThread.Start();
         // Engine creation happens on the worker thread; surface a broken
         // realm synchronously so the host reports it as an error event.
@@ -116,6 +140,10 @@ public sealed class WorkerScope : IDisposable
         }
         engine = created;
         ctx = createdCtx;
+        if (serviceWorker)
+        {
+            lock (scopeGate) scopeContexts[ctx] = new WeakReference<WorkerScope>(this);
+        }
         try
         {
             hostFunctionClass = CreateHostFunctionClass();
@@ -205,6 +233,9 @@ public sealed class WorkerScope : IDisposable
             {
                 "message" => onmessage != IntPtr.Zero,
                 "error" => onerror != IntPtr.Zero,
+                "fetch" => onfetch != IntPtr.Zero,
+                "install" => oninstall != IntPtr.Zero,
+                "activate" => onactivate != IntPtr.Zero,
                 _ => false,
             };
         }
@@ -293,6 +324,9 @@ public sealed class WorkerScope : IDisposable
         {
             "message" => onmessage,
             "error" => onerror,
+            "fetch" => onfetch,
+            "install" => oninstall,
+            "activate" => onactivate,
             _ => IntPtr.Zero,
         };
         var args = Marshal.AllocHGlobal(IntPtr.Size);
@@ -360,11 +394,24 @@ public sealed class WorkerScope : IDisposable
         SetGlobal("removeEventListener", MakeHostFunction("removeEventListener"));
         SetGlobal("structuredClone", EvaluateFunction(StructuredCloneSource));
         SetGlobal("__nctHostClone", MakeHostFunction("cloneHostValue"));
-        SetGlobal("postMessage", MakeHostFunction("postMessage"));
-        SetGlobal("close", MakeHostFunction("close"));
+        if (!serviceWorker)
+        {
+            SetGlobal("postMessage", MakeHostFunction("postMessage"));
+            SetGlobal("close", MakeHostFunction("close"));
+            DefineAccessor("onmessage", "onmessage");
+            DefineAccessor("onerror", "onerror");
+        }
+        else
+        {
+            SetGlobal("skipWaiting", MakeHostFunction("skipWaiting"));
+            var clients = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+            SetProp(clients, "claim", MakeHostFunction("clientsClaim"));
+            SetGlobal("clients", clients);
+            DefineAccessor("onfetch", "onfetch");
+            DefineAccessor("oninstall", "oninstall");
+            DefineAccessor("onactivate", "onactivate");
+        }
         SetGlobal("importScripts", MakeHostFunction("importScripts"));
-        DefineAccessor("onmessage", "onmessage");
-        DefineAccessor("onerror", "onerror");
         var navigator = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
         SetProp(navigator, "userAgent", MakeString("Mozilla/5.0 (Windows NT 10.0; Win64; x64) NCTBrowser/1.0"));
         SetProp(navigator, "platform", MakeString("Win32"));
@@ -385,6 +432,452 @@ public sealed class WorkerScope : IDisposable
         SetProp(location, "search", MakeString(uri?.Query ?? ""));
         SetProp(location, "hash", MakeString(uri?.Fragment ?? ""));
         SetGlobal("location", location);
+        if (!serviceWorker) return;
+        responseClass = CreateClass("NctWorkerResponse",
+            [("status", GetResponseStatus, null, 2), ("statusText", GetResponseStatusText, null, 2),
+             ("ok", GetResponseOk, null, 2), ("url", GetResponseUrl, null, 2),
+             ("type", GetResponseType, null, 2), ("redirected", GetResponseRedirected, null, 2),
+             ("headers", GetResponseHeaders, null, 2), ("bodyUsed", GetResponseBodyUsed, null, 2)],
+            [("text", CallResponseText, 0), ("json", CallResponseJson, 0)]);
+        requestClass = CreateClass("NctWorkerRequest",
+            [("url", GetRequestUrl, null, 2), ("method", GetRequestMethod, null, 2),
+             ("headers", GetRequestHeaders, null, 2), ("mode", GetRequestMode, null, 2)],
+            []);
+        headersClass = CreateClass("NctWorkerHeaders", [],
+            [("get", CallHeadersGet, 0), ("has", CallHeadersHas, 0),
+             ("set", CallHeadersSet, 0), ("append", CallHeadersAppend, 0)]);
+        var responseCtor = JSObjectMakeConstructor(ctx, responseClass, ConstructResponse);
+        TrackConstructor(responseCtor);
+        SetGlobal("Response", responseCtor);
+        var requestCtor = JSObjectMakeConstructor(ctx, requestClass, ConstructRequest);
+        TrackConstructor(requestCtor);
+        SetGlobal("Request", requestCtor);
+        var headersCtor = JSObjectMakeConstructor(ctx, headersClass, ConstructHeaders);
+        TrackConstructor(headersCtor);
+        SetGlobal("Headers", headersCtor);
+        SetGlobal("fetch", MakeHostFunction("fetch"));
+
+        void TrackConstructor(IntPtr ctor)
+        {
+            constructorObjects.Add(ctor);
+            lock (constructorGate) constructorScopes[ctor] = this;
+        }
+    }
+
+    private IntPtr responseClass;
+    private IntPtr requestClass;
+    private IntPtr headersClass;
+
+    private static readonly Dictionary<IntPtr, WorkerScope> constructorScopes = new();
+    private static readonly object constructorGate = new();
+
+    private static readonly Dictionary<IntPtr, WeakReference<WorkerScope>> scopeContexts = new();
+    private static readonly object scopeGate = new();
+
+    private static WorkerScope WorkerScopeFor(IntPtr ctx)
+    {
+        lock (scopeGate)
+        {
+            if (scopeContexts.TryGetValue(ctx, out var weak) && weak.TryGetTarget(out var scope)) return scope;
+            throw new InvalidOperationException("No service worker scope owns this context.");
+        }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr GetPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate bool SetPropertyCallback(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception);
+    private delegate IntPtr CallAsConstructorCallback(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
+
+    private IntPtr CreateClass(string name, (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] values, (string, CallAsFunctionCallback, uint)[] functions)
+    {
+        var definition = new JSClassDefinition
+        {
+            version = 0,
+            className = AllocUtf8(name),
+            staticValues = BuildStaticValues(values),
+            staticFunctions = BuildStaticFunctions(functions),
+            finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
+        };
+        return JSClassCreate(ref definition);
+    }
+
+    private IntPtr BuildStaticValues((string, GetPropertyCallback?, SetPropertyCallback?, uint)[] values)
+    {
+        if (values.Length == 0) return IntPtr.Zero;
+        var size = Marshal.SizeOf<JSStaticValue>();
+        var block = Marshal.AllocHGlobal(size * (values.Length + 1));
+        allocations.Add(block);
+        for (var i = 0; i < values.Length; i++)
+        {
+            var entry = new JSStaticValue
+            {
+                name = AllocUtf8(values[i].Item1),
+                getProperty = values[i].Item2 is { } get ? Marshal.GetFunctionPointerForDelegate(get) : IntPtr.Zero,
+                setProperty = values[i].Item3 is { } set ? Marshal.GetFunctionPointerForDelegate(set) : IntPtr.Zero,
+                attributes = values[i].Item4,
+            };
+            Marshal.StructureToPtr(entry, block + i * size, false);
+        }
+        Marshal.StructureToPtr(new JSStaticValue(), block + values.Length * size, false);
+        return block;
+    }
+
+    private IntPtr BuildStaticFunctions((string, CallAsFunctionCallback, uint)[] functions)
+    {
+        if (functions.Length == 0) return IntPtr.Zero;
+        var size = Marshal.SizeOf<JSStaticFunction>();
+        var block = Marshal.AllocHGlobal(size * (functions.Length + 1));
+        allocations.Add(block);
+        for (var i = 0; i < functions.Length; i++)
+        {
+            var entry = new JSStaticFunction
+            {
+                name = AllocUtf8(functions[i].Item1),
+                callAsFunction = Marshal.GetFunctionPointerForDelegate(functions[i].Item2),
+                attributes = functions[i].Item3,
+            };
+            Marshal.StructureToPtr(entry, block + i * size, false);
+        }
+        Marshal.StructureToPtr(new JSStaticFunction(), block + functions.Length * size, false);
+        return block;
+    }
+
+    // ---- service-worker fetch value types ---------------------------------------
+
+    private sealed class ScopeHeadersState(WorkerScope scope) : ICloneReject
+    {
+        public WorkerScope Scope = scope;
+        public readonly List<KeyValuePair<string, string>> Entries = [];
+    }
+
+    private sealed class ScopeResponseState(WorkerScope scope) : ICloneReject
+    {
+        public WorkerScope Scope = scope;
+        public int Status = 200;
+        public string StatusText = "";
+        public ScopeHeadersState Headers = new(scope);
+        public IntPtr HeadersWrapper;
+        public byte[] Body = [];
+        public string Url = "";
+        public bool BodyUsed;
+    }
+
+    /// <summary>A service worker response, shaped for the host: the
+    /// interception result carries this instead of the realm's private
+    /// response state.</summary>
+    public sealed record WorkerResponseSnapshot(int Status, string StatusText, string Url, byte[] Body, IReadOnlyList<KeyValuePair<string, string>> Headers);
+
+    /// <summary>The outcome of one intercepted fetch: the service worker's
+    /// response snapshot (null when it rejected or resolved to a
+    /// non-Response), whether respondWith was called at all (false falls
+    /// through to the network), and the failure text when a response was
+    /// promised but bad.</summary>
+    public sealed record WorkerFetchInterception(WorkerResponseSnapshot? Response, bool Responded, string? Failure);
+
+    private sealed class ScopeRequestState(WorkerScope scope) : ICloneReject
+    {
+        public WorkerScope Scope = scope;
+        public string Url = "";
+        public string Method = "GET";
+        public ScopeHeadersState Headers = new(scope);
+        public IntPtr HeadersWrapper;
+        public byte[]? Body;
+    }
+
+    private sealed class ScopeFetchCall(WorkerScope scope)
+    {
+        public WorkerScope Scope = scope;
+        public IntPtr Resolve;
+        public IntPtr Reject;
+        public bool Settled;
+    }
+
+    private static ScopeHeadersState? HeadersOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as ScopeHeadersState;
+    }
+
+    private static ScopeResponseState? ResponseOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as ScopeResponseState;
+    }
+
+    private static ScopeRequestState? RequestOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as ScopeRequestState;
+    }
+
+    private static WorkerScope? ScopeOfConstructor(IntPtr constructor)
+    {
+        lock (constructorGate)
+            return constructorScopes.TryGetValue(constructor, out var scope) ? scope : null;
+    }
+
+    private static IntPtr ConstructHeaders(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ScopeOfConstructor(constructor) is not { } scope || scope.disposed || scope.closed) return JSValueMakeUndefined(ctx);
+        return scope.NewHeaders(args: count == 0 ? [] : ReadArgs(arguments, (int)count));
+    }
+
+    private static IntPtr ConstructRequest(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ScopeOfConstructor(constructor) is not { } scope || scope.disposed || scope.closed) return JSValueMakeUndefined(ctx);
+        return scope.NewRequest(count == 0 ? [] : ReadArgs(arguments, (int)count), out exception);
+    }
+
+    private static IntPtr ConstructResponse(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ScopeOfConstructor(constructor) is not { } scope || scope.disposed || scope.closed) return JSValueMakeUndefined(ctx);
+        return scope.NewResponse(count == 0 ? [] : ReadArgs(arguments, (int)count), out exception);
+    }
+
+    private static IntPtr[] ReadArgs(IntPtr arguments, int count)
+    {
+        var args = new IntPtr[count];
+        for (var i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, i * IntPtr.Size);
+        return args;
+    }
+
+    private IntPtr WrapHeaders(ScopeHeadersState state)
+    {
+        var obj = JSObjectMake(ctx, headersClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        hostObjects.Add(obj);
+        return obj;
+    }
+
+    private IntPtr NewHeaders(IntPtr[] args)
+    {
+        var state = new ScopeHeadersState(this);
+        if (args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) && !JSValueIsNull(ctx, args[0]))
+            ApplyHeadersInit(state, args[0]);
+        return WrapHeaders(state);
+    }
+
+    private void ApplyHeadersInit(ScopeHeadersState state, IntPtr init)
+    {
+        if (HeadersOf(init) is { } other) { state.Entries.AddRange(other.Entries); return; }
+        if (!JSValueIsObject(ctx, init)) return;
+        string[]? keys = ObjectKeys(init);
+        if (keys is null) return;
+        foreach (var key in keys)
+        {
+            if (!IsValidHeaderName(key)) continue;
+            state.Entries.Add(new KeyValuePair<string, string>(key.ToLowerInvariant(), ToManagedString(GetProp(init, key))));
+        }
+    }
+
+    private static bool IsValidHeaderName(string name) =>
+        name.Length > 0 && name.All(c => c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '-' or '_' or '.' or '*' or '#' or '$' or '&' or '^' or '`' or '|' or '~' or '!' or '%' or '\'' or '+' or '^');
+
+    private IntPtr NewRequest(IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        string url;
+        string method = "GET";
+        ScopeHeadersState? headers = null;
+        byte[]? body = null;
+        if (RequestOf(args[0]) is { } source)
+        {
+            url = source.Url; method = source.Method; headers = source.Headers; body = source.Body;
+        }
+        else url = ToManagedString(args[0]);
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            var init = args[1];
+            var m = GetProp(init, "method");
+            if (!JSValueIsUndefined(ctx, m)) method = ToManagedString(m).ToUpperInvariant() is { } upper && upper.Length > 0 ? upper : "GET";
+            var h = GetProp(init, "headers");
+            if (!JSValueIsUndefined(ctx, h) && !JSValueIsNull(ctx, h)) { headers = new ScopeHeadersState(this); ApplyHeadersInit(headers, h); }
+            var b = GetProp(init, "body");
+            if (!JSValueIsUndefined(ctx, b) && !JSValueIsNull(ctx, b)) body = Encoding.UTF8.GetBytes(ToManagedString(b));
+        }
+        if (!Uri.TryCreate(scriptUrl, UriKind.Absolute, out var baseUri) || !Uri.TryCreate(baseUri, url, out _))
+        { exception = MakeNamedError("TypeError", "Request URL does not resolve."); return JSValueMakeUndefined(ctx); }
+        var state = new ScopeRequestState(this) { Url = url, Method = method, Body = body };
+        if (headers is not null) state.Headers = headers;
+        state.HeadersWrapper = WrapHeaders(state.Headers);
+        var obj = JSObjectMake(ctx, requestClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        hostObjects.Add(obj);
+        return obj;
+    }
+
+    private IntPtr NewResponse(IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        byte[] body = [];
+        var state = new ScopeResponseState(this) { Url = scriptUrl };
+        if (args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) && !JSValueIsNull(ctx, args[0]))
+        {
+            if (ResponseOf(args[0]) is { } source) { body = source.Body; }
+            else if (JSValueIsString(ctx, args[0])) body = Encoding.UTF8.GetBytes(ToManagedString(args[0]));
+            else { exception = MakeNamedError("TypeError", "Response bodies in this subset are strings."); return JSValueMakeUndefined(ctx); }
+        }
+        state.Body = body;
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            var init = args[1];
+            var status = GetProp(init, "status");
+            if (!JSValueIsUndefined(ctx, status)) state.Status = (int)JSValueToNumber(ctx, status, out _);
+            if (state.Status is < 200 or > 599)
+            { exception = MakeNamedError("RangeError", "Response status must be in the range 200 to 599 in this subset."); return JSValueMakeUndefined(ctx); }
+            var statusText = GetProp(init, "statusText");
+            if (!JSValueIsUndefined(ctx, statusText)) state.StatusText = ToManagedString(statusText);
+            var headers = GetProp(init, "headers");
+            if (!JSValueIsUndefined(ctx, headers) && !JSValueIsNull(ctx, headers)) ApplyHeadersInit(state.Headers, headers);
+        }
+        state.HeadersWrapper = WrapHeaders(state.Headers);
+        var obj = JSObjectMake(ctx, responseClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        hostObjects.Add(obj);
+        return obj;
+    }
+
+    private static readonly GetPropertyCallback GetResponseStatus = GetResponseStatusImpl;
+    private static IntPtr GetResponseStatusImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, ResponseOf(obj)?.Status ?? 0); }
+
+    private static readonly GetPropertyCallback GetResponseStatusText = GetResponseStatusTextImpl;
+    private static IntPtr GetResponseStatusTextImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return ResponseOf(obj) is { } s ? WorkerScopeFor(ctx).MakeString(s.StatusText) : JSValueMakeUndefined(ctx); }
+
+    private static readonly GetPropertyCallback GetResponseOk = GetResponseOkImpl;
+    private static IntPtr GetResponseOkImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, ResponseOf(obj) is { } s && s.Status is >= 200 and <= 299); }
+
+    private static readonly GetPropertyCallback GetResponseUrl = GetResponseUrlImpl;
+    private static IntPtr GetResponseUrlImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return ResponseOf(obj) is { } s ? WorkerScopeFor(ctx).MakeString(s.Url) : JSValueMakeUndefined(ctx); }
+
+    private static readonly GetPropertyCallback GetResponseType = GetResponseTypeImpl;
+    private static IntPtr GetResponseTypeImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return WorkerScopeFor(ctx).MakeString("basic"); }
+
+    private static readonly GetPropertyCallback GetResponseRedirected = GetResponseRedirectedImpl;
+    private static IntPtr GetResponseRedirectedImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, false); }
+
+    private static readonly GetPropertyCallback GetResponseHeaders = GetResponseHeadersImpl;
+    private static IntPtr GetResponseHeadersImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return ResponseOf(obj) is { } s && s.HeadersWrapper != IntPtr.Zero ? s.HeadersWrapper : JSValueMakeUndefined(ctx); }
+
+    private static readonly GetPropertyCallback GetResponseBodyUsed = GetResponseBodyUsedImpl;
+    private static IntPtr GetResponseBodyUsedImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, ResponseOf(obj)?.BodyUsed ?? false); }
+
+    private static readonly CallAsFunctionCallback CallResponseText = CallResponseTextImpl;
+    private static IntPtr CallResponseTextImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ResponseOf(thisObject) is not { } state) return JSValueMakeUndefined(ctx);
+        if (state.BodyUsed) { exception = scope.MakeNamedError("TypeError", "The body has already been consumed."); return JSValueMakeUndefined(ctx); }
+        state.BodyUsed = true;
+        return scope.MakeString(Encoding.UTF8.GetString(state.Body));
+    }
+
+    private static readonly CallAsFunctionCallback CallResponseJson = CallResponseJsonImpl;
+    private static IntPtr CallResponseJsonImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ResponseOf(thisObject) is not { } state) return JSValueMakeUndefined(ctx);
+        if (state.BodyUsed) { exception = scope.MakeNamedError("TypeError", "The body has already been consumed."); return JSValueMakeUndefined(ctx); }
+        state.BodyUsed = true;
+        var parsed = scope.JsonParse(Encoding.UTF8.GetString(state.Body));
+        if (parsed == IntPtr.Zero) { exception = scope.MakeNamedError("SyntaxError", "The response body is not valid JSON."); return JSValueMakeUndefined(ctx); }
+        return parsed;
+    }
+
+    private static readonly GetPropertyCallback GetRequestUrl = GetRequestUrlImpl;
+    private static IntPtr GetRequestUrlImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return RequestOf(obj) is { } s ? WorkerScopeFor(ctx).MakeString(s.Url) : JSValueMakeUndefined(ctx); }
+
+    private static readonly GetPropertyCallback GetRequestMethod = GetRequestMethodImpl;
+    private static IntPtr GetRequestMethodImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return RequestOf(obj) is { } s ? WorkerScopeFor(ctx).MakeString(s.Method) : JSValueMakeUndefined(ctx); }
+
+    private static readonly GetPropertyCallback GetRequestHeaders = GetRequestHeadersImpl;
+    private static IntPtr GetRequestHeadersImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return RequestOf(obj) is { } s && s.HeadersWrapper != IntPtr.Zero ? s.HeadersWrapper : JSValueMakeUndefined(ctx); }
+
+    private static readonly GetPropertyCallback GetRequestMode = GetRequestModeImpl;
+    private static IntPtr GetRequestModeImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return WorkerScopeFor(ctx).MakeString("same-origin"); }
+
+    private static readonly CallAsFunctionCallback CallHeadersGet = CallHeadersGetImpl;
+    private static IntPtr CallHeadersGetImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (HeadersOf(thisObject) is not { } state || count < 1) return JSValueMakeNull(ctx);
+        var name = WorkerScopeFor(ctx).ToManagedString(ReadArg(arguments, 0)).ToLowerInvariant();
+        var match = state.Entries.Where(e => e.Key == name).Select(e => e.Value).ToArray();
+        return match.Length == 0 ? JSValueMakeNull(ctx) : WorkerScopeFor(ctx).MakeString(string.Join(", ", match));
+    }
+
+    private static readonly CallAsFunctionCallback CallHeadersHas = CallHeadersHasImpl;
+    private static IntPtr CallHeadersHasImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (HeadersOf(thisObject) is not { } state || count < 1) return JSValueMakeBoolean(ctx, false);
+        var name = WorkerScopeFor(ctx).ToManagedString(ReadArg(arguments, 0)).ToLowerInvariant();
+        return JSValueMakeBoolean(ctx, state.Entries.Any(e => e.Key == name));
+    }
+
+    private static readonly CallAsFunctionCallback CallHeadersSet = CallHeadersSetImpl;
+    private static IntPtr CallHeadersSetImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (HeadersOf(thisObject) is not { } state || count < 2) return JSValueMakeUndefined(ctx);
+        var name = scope.ToManagedString(ReadArg(arguments, 0));
+        var value = scope.ToManagedString(ReadArg(arguments, 1));
+        if (!IsValidHeaderName(name)) { exception = scope.MakeNamedError("TypeError", "The header name is invalid."); return JSValueMakeUndefined(ctx); }
+        state.Entries.RemoveAll(e => e.Key == name.ToLowerInvariant());
+        state.Entries.Add(new KeyValuePair<string, string>(name.ToLowerInvariant(), value));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static readonly CallAsFunctionCallback CallHeadersAppend = CallHeadersAppendImpl;
+    private static IntPtr CallHeadersAppendImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (HeadersOf(thisObject) is not { } state || count < 2) return JSValueMakeUndefined(ctx);
+        var name = scope.ToManagedString(ReadArg(arguments, 0));
+        var value = scope.ToManagedString(ReadArg(arguments, 1));
+        if (!IsValidHeaderName(name)) { exception = scope.MakeNamedError("TypeError", "The header name is invalid."); return JSValueMakeUndefined(ctx); }
+        state.Entries.Add(new KeyValuePair<string, string>(name.ToLowerInvariant(), value));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr ReadArg(IntPtr arguments, int index) => Marshal.ReadIntPtr(arguments, index * IntPtr.Size);
+
+    private string[]? ObjectKeys(IntPtr obj)
+    {
+        var names = new List<string>();
+        var objectCtor = GetGlobalProp("Object");
+        var keysFn = GetProp(objectCtor, "keys");
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, obj);
+            var result = JSObjectCallAsFunction(ctx, keysFn, objectCtor, 1, buffer, out var ex);
+            if (ex != IntPtr.Zero || result == IntPtr.Zero) return null;
+            var length = (int)JSValueToNumber(ctx, GetProp(result, "length"), out _);
+            for (uint i = 0; i < length; i++)
+                names.Add(ToManagedString(JSObjectGetPropertyAtIndex(ctx, result, i, out _)));
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+        return [.. names];
     }
 
     private void DefineAccessor(string name, string kind)
@@ -414,16 +907,39 @@ public sealed class WorkerScope : IDisposable
         listeners.Clear();
         if (onmessage != IntPtr.Zero) JSValueUnprotect(ctx, onmessage);
         if (onerror != IntPtr.Zero) JSValueUnprotect(ctx, onerror);
-        onmessage = onerror = IntPtr.Zero;
-        foreach (var obj in hostFunctionObjects) JSValueUnprotect(ctx, obj);
+        if (onfetch != IntPtr.Zero) JSValueUnprotect(ctx, onfetch);
+        if (oninstall != IntPtr.Zero) JSValueUnprotect(ctx, oninstall);
+        if (onactivate != IntPtr.Zero) JSValueUnprotect(ctx, onactivate);
+        onmessage = onerror = onfetch = oninstall = onactivate = IntPtr.Zero;
+        foreach (var call in fetchCalls)
+        {
+            if (call.Resolve != IntPtr.Zero) JSValueUnprotect(ctx, call.Resolve);
+            if (call.Reject != IntPtr.Zero) JSValueUnprotect(ctx, call.Reject);
+        }
+        fetchCalls.Clear();
+        foreach (var obj in hostObjects) JSValueUnprotect(ctx, obj);
+        hostObjects.Clear();
         hostFunctionObjects.Clear();
         foreach (var state in timerCallbacks.Keys.ToArray()) ReleaseTimerCallback(state);
         if (hostFunctionClass != IntPtr.Zero) JSClassRelease(hostFunctionClass);
         hostFunctionClass = IntPtr.Zero;
         foreach (var ptr in allocations) Marshal.FreeHGlobal(ptr);
         allocations.Clear();
+        if (serviceWorker)
+        {
+            lock (constructorGate) foreach (var ctor in constructorObjects) constructorScopes.Remove(ctor);
+            constructorObjects.Clear();
+            lock (scopeGate) scopeContexts.Remove(ctx);
+            if (responseClass != IntPtr.Zero) JSClassRelease(responseClass);
+            if (requestClass != IntPtr.Zero) JSClassRelease(requestClass);
+            if (headersClass != IntPtr.Zero) JSClassRelease(headersClass);
+            responseClass = requestClass = headersClass = IntPtr.Zero;
+        }
         _ = created;
     }
+
+    private readonly List<IntPtr> hostObjects = [];
+    private readonly List<IntPtr> constructorObjects = [];
 
     private void SetGlobal(string name, IntPtr value)
     {
@@ -529,6 +1045,16 @@ public sealed class WorkerScope : IDisposable
             "postMessage" => scope.WorkerPostMessage(args, out exception),
             "close" => scope.WorkerClose(),
             "importScripts" => scope.ImportScripts(out exception),
+            "skipWaiting" => JSValueMakeUndefined(ctx),
+            "clientsClaim" => JSValueMakeUndefined(ctx),
+            "fetch" => scope.StartFetch(args),
+            "fetchExecutor" => scope.FetchExecutor(host, args),
+            "fetchRespondWith" => scope.FetchRespondWith(host, args),
+            "fetchFulfill" => scope.FetchFulfill(host, args),
+            "fetchReject" => scope.FetchReject(host, args),
+            "lifecycleWaitUntil" => scope.LifecycleWaitUntil(host, args),
+            "lifecycleFulfill" => scope.LifecycleFulfill(host),
+            "lifecycleReject" => scope.LifecycleReject(host, args),
             "performanceNow" => JSValueMakeNumber(ctx, scope.clock.Elapsed.TotalMilliseconds),
             "onHandlerGet" => scope.OnHandlerGet(host.State as string ?? ""),
             "onHandlerSet" => scope.OnHandlerSet(host.State as string ?? "", args),
@@ -568,6 +1094,9 @@ public sealed class WorkerScope : IDisposable
         {
             "onmessage" => onmessage,
             "onerror" => onerror,
+            "onfetch" => onfetch,
+            "oninstall" => oninstall,
+            "onactivate" => onactivate,
             _ => IntPtr.Zero,
         };
         return handler == IntPtr.Zero ? JSValueMakeUndefined(ctx) : handler;
@@ -575,11 +1104,17 @@ public sealed class WorkerScope : IDisposable
 
     private IntPtr OnHandlerSet(string kind, IntPtr[] args)
     {
-        if (kind is not ("onmessage" or "onerror"))
+        if (kind is not ("onmessage" or "onerror" or "onfetch" or "oninstall" or "onactivate"))
             return JSValueMakeUndefined(ctx);
         var value = args.Length >= 1 && JSObjectIsFunction(ctx, args[0]) ? args[0] : IntPtr.Zero;
-        if (kind == "onmessage") SwapHandler(ref onmessage, value);
-        else SwapHandler(ref onerror, value);
+        switch (kind)
+        {
+            case "onmessage": SwapHandler(ref onmessage, value); break;
+            case "onerror": SwapHandler(ref onerror, value); break;
+            case "onfetch": SwapHandler(ref onfetch, value); break;
+            case "oninstall": SwapHandler(ref oninstall, value); break;
+            case "onactivate": SwapHandler(ref onactivate, value); break;
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -820,6 +1355,416 @@ public sealed class WorkerScope : IDisposable
         finally { Marshal.FreeHGlobal(args); }
     }
 
+    // ---- scope fetch ------------------------------------------------------------
+
+    private readonly List<ScopeFetchCall> fetchCalls = [];
+
+    private IntPtr StartFetch(IntPtr[] args)
+    {
+        if (network is null) return RejectedFetchPromise("fetch is unavailable: the realm has no network bridge.");
+        string url;
+        string method = "GET";
+        List<KeyValuePair<string, string>> headers = [];
+        byte[]? body = null;
+        string? contentType = null;
+        if (args.Length == 0) { pendingHostException = MakeNamedError("TypeError", "fetch requires a URL."); return JSValueMakeUndefined(ctx); }
+        if (RequestOf(args[0]) is { } source)
+        {
+            url = source.Url; method = source.Method;
+            headers.AddRange(source.Headers.Entries); body = source.Body;
+        }
+        else url = ToManagedString(args[0]);
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        {
+            var init = args[1];
+            var m = GetProp(init, "method");
+            if (!JSValueIsUndefined(ctx, m)) method = ToManagedString(m).ToUpperInvariant() is { } upper && upper.Length > 0 ? upper : "GET";
+            var h = GetProp(init, "headers");
+            if (!JSValueIsUndefined(ctx, h) && !JSValueIsNull(ctx, h))
+            {
+                var hs = new ScopeHeadersState(this);
+                ApplyHeadersInit(hs, h);
+                headers.AddRange(hs.Entries);
+            }
+            var b = GetProp(init, "body");
+            if (!JSValueIsUndefined(ctx, b) && !JSValueIsNull(ctx, b))
+            {
+                if (!JSValueIsString(ctx, b)) { pendingHostException = MakeNamedError("TypeError", "fetch bodies in this subset are strings."); return JSValueMakeUndefined(ctx); }
+                body = Encoding.UTF8.GetBytes(ToManagedString(b));
+                contentType = "text/plain;charset=UTF-8";
+            }
+        }
+        if (!Uri.TryCreate(scriptUrl, UriKind.Absolute, out var baseUri) || !Uri.TryCreate(baseUri, url, out _))
+        { pendingHostException = MakeNamedError("TypeError", "fetch URL does not resolve."); return JSValueMakeUndefined(ctx); }
+        var call = new ScopeFetchCall(this);
+        fetchCalls.Add(call);
+        var executor = MakeHostFunction("fetchExecutor", call);
+        var promise = NewPromise(executor);
+        if (promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
+        network.Fetch(new PageFetchRequest(url, method, headers, body, contentType, "same-origin", "cors"),
+            (result, failure) =>
+            {
+                // The bridge invokes this on the page engine's queue: enqueue
+                // lock-free and let the worker thread move it onto the task
+                // queue under the worker gate (worker-then-page lock order).
+                if (closed || disposed) return;
+                inbox.Enqueue(() => CompleteFetch(call, result, failure));
+                Signal();
+            });
+        return promise;
+    }
+
+    private IntPtr RejectedFetchPromise(string message)
+    {
+        var call = new ScopeFetchCall(this);
+        fetchCalls.Add(call);
+        var executor = MakeHostFunction("fetchExecutor", call);
+        var promise = NewPromise(executor);
+        if (promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
+        scheduler.Post(() => CompleteFetch(call, null, new PageFetchFailure(message)));
+        Signal();
+        return promise;
+    }
+
+    private IntPtr NewPromise(IntPtr executor)
+    {
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, executor);
+            var promise = JSObjectCallAsConstructor(ctx, GetGlobalProp("Promise"), 1, buffer, out var ex);
+            return ex != IntPtr.Zero || promise == IntPtr.Zero ? IntPtr.Zero : promise;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private IntPtr FetchExecutor(HostFunction host, IntPtr[] args)
+    {
+        if (host.State is ScopeFetchCall call && args.Length >= 2)
+        {
+            call.Resolve = args[0];
+            call.Reject = args[1];
+            JSValueProtect(ctx, call.Resolve);
+            JSValueProtect(ctx, call.Reject);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void CompleteFetch(ScopeFetchCall call, PageFetchResult? result, PageFetchFailure? failure)
+    {
+        if (call.Settled || closed || disposed) return;
+        call.Settled = true;
+        fetchCalls.Remove(call);
+        if (result is null)
+            CallWithOneArg(call.Reject, MakeNamedError("TypeError", "fetch failed: " + (failure?.Message ?? "network error")));
+        else
+        {
+            var state = new ScopeResponseState(this)
+            {
+                Status = result.Status,
+                StatusText = result.StatusText,
+                Body = result.Bytes,
+                Url = result.FinalUrl,
+            };
+            if (result.Headers is { } hs) state.Headers.Entries.AddRange(hs.Select(h => new KeyValuePair<string, string>(h.Key.ToLowerInvariant(), h.Value)));
+            state.HeadersWrapper = WrapHeaders(state.Headers);
+            var obj = JSObjectMake(ctx, responseClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+            JSValueProtect(ctx, obj);
+            hostObjects.Add(obj);
+            CallWithOneArg(call.Resolve, obj);
+        }
+        if (call.Resolve != IntPtr.Zero) JSValueUnprotect(ctx, call.Resolve);
+        if (call.Reject != IntPtr.Zero) JSValueUnprotect(ctx, call.Reject);
+    }
+
+    private void CallWithOneArg(IntPtr function, IntPtr arg)
+    {
+        if (function == IntPtr.Zero) return;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, arg);
+            JSObjectCallAsFunction(ctx, function, JSContextGetGlobalObject(ctx), 1, buffer, out var ex);
+            if (ex != IntPtr.Zero) ReportError(ToManagedString(ex));
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static WorkerResponseSnapshot SnapshotOf(ScopeResponseState state) =>
+        new(state.Status, state.StatusText, state.Url, state.Body, state.Headers.Entries.ToArray());
+
+    private IntPtr FetchRespondWith(HostFunction host, IntPtr[] args)
+    {
+        if (host.State is FetchEventRecord record && args.Length >= 1 && !record.Responded)
+        {
+            record.Responded = true;
+            if (ResponseOf(args[0]) is { } state && ReferenceEquals(state.Scope, this))
+            {
+                record.Completion.TrySetResult(state);
+            }
+            else if (JSValueIsObject(ctx, args[0]) && GetProp(args[0], "then") is { } then && JSObjectIsFunction(ctx, then))
+            {
+                // The promise is protected across the synchronous hookup
+                // window; fulfill/reject release it on settle.
+                record.Promise = args[0];
+                JSValueProtect(ctx, record.Promise);
+                var fulfill = MakeHostFunction("fetchFulfill", record);
+                var reject = MakeHostFunction("fetchReject", record);
+                var callArgs = Marshal.AllocHGlobal(IntPtr.Size * 2);
+                try
+                {
+                    Marshal.WriteIntPtr(callArgs, 0, fulfill);
+                    Marshal.WriteIntPtr(callArgs, IntPtr.Size, reject);
+                    JSObjectCallAsFunction(ctx, then, args[0], 2, callArgs, out var ex);
+                    if (ex != IntPtr.Zero)
+                    {
+                        record.Failure = ToManagedString(ex);
+                        record.Completion.TrySetResult(null);
+                        ReleaseFetchPromise(record);
+                    }
+                }
+                finally { Marshal.FreeHGlobal(callArgs); }
+            }
+            else
+            {
+                record.Failure = "respondWith requires a Response or a Promise resolving to one.";
+                record.Completion.TrySetResult(null);
+            }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void ReleaseFetchPromise(FetchEventRecord record)
+    {
+        if (record.Promise != IntPtr.Zero) JSValueUnprotect(ctx, record.Promise);
+        record.Promise = IntPtr.Zero;
+    }
+
+    private IntPtr FetchFulfill(HostFunction host, IntPtr[] args)
+    {
+        if (host.State is FetchEventRecord record && args.Length >= 1)
+        {
+            try
+            {
+                if (ResponseOf(args[0]) is { } state && ReferenceEquals(state.Scope, this))
+                    record.Completion.TrySetResult(state);
+                else
+                {
+                    record.Failure = "The service worker's response promise resolved to a non-Response value.";
+                    record.Completion.TrySetResult(null);
+                }
+            }
+            finally { ReleaseFetchPromise(record); }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr FetchReject(HostFunction host, IntPtr[] args)
+    {
+        if (host.State is FetchEventRecord record)
+        {
+            try
+            {
+                record.Failure = args.Length >= 1 ? ToManagedString(args[0]) : "The service worker's response promise rejected.";
+                record.Completion.TrySetResult(null);
+            }
+            finally { ReleaseFetchPromise(record); }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr LifecycleWaitUntil(HostFunction host, IntPtr[] args)
+    {
+        if (host.State is LifecycleGate gate && args.Length >= 1)
+        {
+            if (gate.Promise != IntPtr.Zero) JSValueUnprotect(ctx, gate.Promise);
+            gate.Promise = args[0];
+            JSValueProtect(ctx, gate.Promise);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void ReleaseGatePromise(LifecycleGate gate)
+    {
+        if (gate.Promise != IntPtr.Zero) JSValueUnprotect(ctx, gate.Promise);
+        gate.Promise = IntPtr.Zero;
+    }
+
+    private IntPtr LifecycleFulfill(HostFunction host)
+    {
+        if (host.State is LifecycleGate gate) gate.Completion.TrySetResult(true);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr LifecycleReject(HostFunction host, IntPtr[] args)
+    {
+        if (host.State is LifecycleGate gate) gate.Completion.TrySetResult(false);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    // ---- service-worker lifecycle and fetch interception --------------------------
+
+    private sealed class FetchEventRecord
+    {
+        public TaskCompletionSource<ScopeResponseState?> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Responded;
+        public string? Failure;
+        /// <summary>The respondWith promise while it is pending: protected
+        /// across the synchronous dispatch window, released on settle.</summary>
+        public IntPtr Promise = IntPtr.Zero;
+    }
+
+    /// <summary>One lifecycle step's waitUntil tracking: the captured
+    /// promise (protected only across the synchronous dispatch window,
+    /// released once the step's .then hookup is in place) and the step's
+    /// completion.</summary>
+    private sealed class LifecycleGate(WorkerScope scope)
+    {
+        public WorkerScope Scope = scope;
+        public TaskCompletionSource<bool> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public IntPtr Promise = IntPtr.Zero;
+    }
+
+    /// <summary>Evaluates the worker's script source, in order with every
+    /// other queued worker task. Completes with null on success or the
+    /// error text on parse/evaluation failure (also routed to
+    /// <see cref="ErrorToHost"/>). Throws on timeout.</summary>
+    public Task<string?> EvaluateScriptAsync(string source, TimeSpan budget, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(closed || disposed, this);
+        var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var captured = source;
+        inbox.Enqueue(() =>
+        {
+            try { engine!.Evaluate(captured); tcs.TrySetResult(null); }
+            catch (JavaScriptException ex) { ReportError(ex.Message); tcs.TrySetResult(ex.Message); }
+            catch (Exception ex)
+            {
+                var message = "Error: Worker evaluation failed: " + ex.Message;
+                ReportError(message);
+                tcs.TrySetResult(message);
+            }
+        });
+        Signal();
+        return tcs.Task.WaitAsync(budget, cancellationToken);
+    }
+
+    /// <summary>Dispatches an install or activate lifecycle event on the
+    /// worker thread and awaits its waitUntil promise (bounded): only a
+    /// dispatch-time waitUntil call gates. No waitUntil call settles
+    /// immediately. Returns whether the step settled successfully.</summary>
+    public async Task<bool> RunLifecycleEventAsync(string type, TimeSpan budget, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(closed || disposed, this);
+        var gate = new LifecycleGate(this);
+        inbox.Enqueue(() =>
+        {
+            try
+            {
+                var evt = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+                SetProp(evt, "type", MakeString(type));
+                SetProp(evt, "waitUntil", MakeHostFunction("lifecycleWaitUntil", gate));
+                Deliver(type, evt);
+                // The waitUntil promise was protected across the dispatch
+                // window; the .then hookup below keeps it alive from here,
+                // so release it now (or settle at once when no hookup).
+                var captured = gate.Promise;
+                gate.Promise = IntPtr.Zero;
+                try
+                {
+                    if (captured == IntPtr.Zero)
+                    {
+                        gate.Completion.TrySetResult(true);
+                    }
+                    else if (JSValueIsObject(ctx, captured) && GetProp(captured, "then") is { } then && JSObjectIsFunction(ctx, then))
+                    {
+                        var fulfill = MakeHostFunction("lifecycleFulfill", gate);
+                        var reject = MakeHostFunction("lifecycleReject", gate);
+                        var callArgs = Marshal.AllocHGlobal(IntPtr.Size * 2);
+                        try
+                        {
+                            Marshal.WriteIntPtr(callArgs, 0, fulfill);
+                            Marshal.WriteIntPtr(callArgs, IntPtr.Size, reject);
+                            JSObjectCallAsFunction(ctx, then, captured, 2, callArgs, out var ex);
+                            if (ex != IntPtr.Zero) gate.Completion.TrySetResult(false);
+                        }
+                        finally { Marshal.FreeHGlobal(callArgs); }
+                    }
+                    else gate.Completion.TrySetResult(true);
+                }
+                finally
+                {
+                    if (captured != IntPtr.Zero) JSValueUnprotect(ctx, captured);
+                }
+            }
+            catch (Exception) { gate.Completion.TrySetResult(false); }
+        });
+        Signal();
+        using var timeout = new CancellationTokenSource(budget);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+        try
+        {
+            return await gate.Completion.Task.WaitAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Runs the fetch event for an intercepted request on the
+    /// worker thread. Bounded: a handler that never responds (or a timeout)
+    /// reports Responded=false and the host falls through to the network; a
+    /// rejection or non-Response fulfillment reports Responded=true with a
+    /// null response and the host fails the page fetch.</summary>
+    public async Task<WorkerFetchInterception> InterceptFetchAsync(string url, string method, IReadOnlyList<KeyValuePair<string, string>> headers, CancellationToken cancellationToken = default)
+    {
+        FetchEventRecord record;
+        var created = engine;
+        if (created is null) return new WorkerFetchInterception(null, false, null);
+        lock (created.SyncRoot)
+        {
+            if (closed || disposed || !HasListener("fetch")) return new WorkerFetchInterception(null, false, null);
+            record = new FetchEventRecord();
+            inbox.Enqueue(() => DispatchFetchEvent(record, url, method, headers));
+        }
+        Signal();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+        try
+        {
+            var settled = await record.Completion.Task.WaitAsync(linked.Token).ConfigureAwait(false);
+            return new WorkerFetchInterception(settled is { } state ? SnapshotOf(state) : null, true, record.Failure);
+        }
+        catch (OperationCanceledException)
+        {
+            if (cancellationToken.IsCancellationRequested) throw;
+            return new WorkerFetchInterception(null, record.Responded, record.Responded ? "The service worker did not respond within the interception budget." : null);
+        }
+    }
+
+    private void DispatchFetchEvent(FetchEventRecord record, string url, string method, IReadOnlyList<KeyValuePair<string, string>> headers)
+    {
+        if (closed || disposed) return;
+        var request = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(request, "url", MakeString(url));
+        SetProp(request, "method", MakeString(method));
+        SetProp(request, "mode", MakeString("same-origin"));
+        var headersObj = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        foreach (var header in headers) SetProp(headersObj, header.Key, MakeString(header.Value));
+        SetProp(request, "headers", headersObj);
+        var evt = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(evt, "type", MakeString("fetch"));
+        SetProp(evt, "request", request);
+        SetProp(evt, "respondWith", MakeHostFunction("fetchRespondWith", record));
+        // Fetch waitUntil extends the event lifetime only; this pilot never
+        // awaits it, so capture for shape and release after dispatch.
+        var fetchWaitUntil = new LifecycleGate(this);
+        SetProp(evt, "waitUntil", MakeHostFunction("lifecycleWaitUntil", fetchWaitUntil));
+        Deliver("fetch", evt);
+        ReleaseGatePromise(fetchWaitUntil);
+    }
+
     private const string StructuredCloneSource = @"(function structuredClone(value) {
   function dataCloneError(message) {
     var e = new Error(message);
@@ -930,4 +1875,7 @@ public sealed class WorkerScope : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsObject(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern bool JSObjectIsFunction(IntPtr ctx, IntPtr obj);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSEvaluateScript(IntPtr ctx, IntPtr script, IntPtr thisObject, IntPtr sourceURL, int startingLineNumber, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectCallAsConstructor(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeConstructor(IntPtr ctx, IntPtr jsClass, CallAsConstructorCallback constructor);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsString(IntPtr ctx, IntPtr value);
 }
