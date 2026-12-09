@@ -19987,6 +19987,226 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - spacing checks not run");
 
+// Section 277: box-generation remainders (LED-125, LED-127,
+// LED-124). Three mechanisms, each fixture-pinned against Chrome
+// 158 before the fix (the fx pages below are the rig fixtures the
+// Chrome measures were taken on, script tags dropped):
+// (1) display:contents promotion (LED-125): the element generates
+// no box; its children and ::before/::after splice into the
+// parent's child list and are consumed by the parent's own fixups.
+// Before: contents mapped to an inline box (apple.com's nav items
+// stacked, d1 height 48 against Chrome's 24). Chrome: d1 items at
+// x 0/80/160 in one 24px row, the contents elements boxless, the
+// display:inherit chain (d3) promoting three items to x 0/80/160
+// beside the direct one at 240, d4w 32.016 wide from the promoted
+// ::before/::after text, the contents tbody's cells in the table.
+// (2) The unified table fixup (LED-127, CSS 2.1 17.2.1): proper
+// cells and misplaced content share one anonymous row, and
+// table-internal boxes inside a block container wrap in an
+// anonymous table in place. Before: the gov.uk search shape
+// stacked its submit cell under the input's block (form 630x143
+// against Chrome's 630x90 family; here form 630x94 with the cells
+// side by side 177 + 50), and bare cells in a block stacked
+// full-width. Chrome: form2's cells 580 + 50 in one row, the bare
+// cells at 120 + 180 in one 22px row, the row at 90 + 110, the
+// solo cell 140 wide between the text lines.
+// (3) Collapsing-border conflict resolution and shared-border
+// geometry (LED-124, CSS 2.1 17.6.2): a grid line resolves to 0
+// when any adjoining border is hidden, else to the widest
+// adjoining non-none border; each cell's border box carries half
+// of each adjoining line and the table's border box ends at the
+// outer lines' halves. Before: cells took their full borders on
+// both sides (c1 cells 82x42, table 164x48 family). Chrome: c1
+// table 158x42, cells [3,3,76,36] and [79,3,76,36]; the 10px side
+// of c2 wins its line (cells 78, second at x 81); c3's hidden side
+// zeroes its line (cells 73); c4's none side yields to the 8px
+// side (cells 77); c5's table border 12 wins the outer line
+// (cells [6,-,79,42], table 170x54); the specified-width s1 table
+// is exactly 300 wide with 144 cells; s3's cell border 10 beats
+// the table's 2 at the outer line (cells [5,-,80,40]).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    bool Near277(double actual, double expected) => Math.Abs(actual - expected) <= 0.75;
+    async Task<BrowserPageView> Load277(string page)
+    {
+        var fetch = new StorageFetcher();
+        var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetch), fetch, networkGrant);
+        await view.LoadBytesAsync(Encoding.UTF8.GetBytes(page));
+        view.Relayout(1280, 800);
+        return view;
+    }
+    (double X, double Y, double W, double H) Box277(BrowserPageView view, string id)
+    {
+        var node = view.Document!.Descendants(view.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = view.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return (box.X, box.Y, box.Width, box.Height);
+    }
+    bool Boxless277(BrowserPageView view, string id)
+    {
+        var node = view.Document!.Descendants(view.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        return !view.Layout!.Fragments.Any(f => f.SourceNodeId == node.Id && f.Text is null);
+    }
+
+    var contentsPage = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; font-family: Arial; font-size: 16px; }
+        .it { width: 80px; height: 24px; }
+        </style></head><body>
+        <ul id="d1" style="display:flex;margin:0;padding:0;list-style:none">
+          <div id="d1c" style="display:contents">
+            <li class="it" id="d1a"></li>
+            <li class="it" id="d1b"></li>
+          </div>
+          <li class="it" id="d1z"></li>
+        </ul>
+        <div id="d2" style="width:300px;margin-top:20px"><span id="d2c" style="display:contents">aa<div id="d2blk" style="height:30px"></div>bb</span></div>
+        <ul id="d3" style="display:flex;margin:20px 0 0 0;padding:0;list-style:none">
+          <li id="d3m" style="display:contents"><div id="d3f" style="display:inherit"><ul id="d3l" style="display:inherit;margin:0;padding:0;list-style:none">
+            <li class="it" id="d3a"></li>
+            <li class="it" id="d3b"></li>
+            <li class="it" id="d3c2"></li>
+          </ul></div></li>
+          <li class="it" id="d3z"></li>
+        </ul>
+        <div id="d4" style="margin-top:20px"><span id="d4w" style="display:inline-block"><span id="d4c" style="display:contents">X</span></span></div>
+        <style>#d4c::before { content: "B"; } #d4c::after { content: "A"; }</style>
+        <table id="d5" style="margin-top:20px;border-collapse:collapse"><tbody id="d5b" style="display:contents">
+        <tr><td id="d5a" style="border:2px solid black"><div style="width:70px;height:15px"></div></td>
+        <td id="d5c" style="border:2px solid black"><div style="width:90px;height:15px"></div></td></tr>
+        </tbody></table>
+        <div id="d6" style="display:grid;grid-template-columns:100px 100px 100px;margin-top:20px">
+          <div id="d6c" style="display:contents">
+            <div id="d6a" style="height:25px"></div>
+            <div id="d6b" style="height:25px"></div>
+          </div>
+          <div id="d6z" style="height:25px"></div>
+        </div>
+        </body></html>
+        """;
+    using var contentsView = await Load277(contentsPage);
+    Check(Boxless277(contentsView, "d1c"), "277: a display:contents element generates no box (flex container)");
+    Check(Boxless277(contentsView, "d3m"), "277: a display:contents element generates no box (the inherit chain)");
+    Check(Boxless277(contentsView, "d4c"), "277: a display:contents element generates no box (inline context)");
+    Check(Near277(Box277(contentsView, "d1a").X - Box277(contentsView, "d1").X, 0) && Near277(Box277(contentsView, "d1b").X - Box277(contentsView, "d1").X, 80) && Near277(Box277(contentsView, "d1z").X - Box277(contentsView, "d1").X, 160), "277: promoted flex items join the row at Chrome's x 0/80/160");
+    Check(Near277(Box277(contentsView, "d1").H, 24), "277: the flex row is one item tall (24) with promotion, not two stacked rows");
+    Check(Near277(Box277(contentsView, "d2").H, 66) && Near277(Box277(contentsView, "d2blk").Y - Box277(contentsView, "d2").Y, 18), "277: promoted inline content splits around the promoted block (container 66, block at +18)");
+    Check(Near277(Box277(contentsView, "d3a").X - Box277(contentsView, "d3").X, 0) && Near277(Box277(contentsView, "d3b").X - Box277(contentsView, "d3").X, 80) && Near277(Box277(contentsView, "d3c2").X - Box277(contentsView, "d3").X, 160) && Near277(Box277(contentsView, "d3z").X - Box277(contentsView, "d3").X, 240), "277: the display:inherit chain promotes the nested list's items into the outer flex row");
+    Check(Near277(Box277(contentsView, "d4w").W, 32.016), "277: a contents element's ::before/::after text promotes with it (wrapper 32.016)");
+    Check(Near277(Box277(contentsView, "d5").W, 170) && Near277(Box277(contentsView, "d5").H, 21) && Near277(Box277(contentsView, "d5a").X - Box277(contentsView, "d5").X, 1) && Near277(Box277(contentsView, "d5a").W, 74) && Near277(Box277(contentsView, "d5c").X - Box277(contentsView, "d5").X, 75) && Near277(Box277(contentsView, "d5c").W, 94), "277: a contents tbody's row joins the table (170x21, cells at +1/+75, 74/94 wide)");
+    Check(Near277(Box277(contentsView, "d6a").X - Box277(contentsView, "d6").X, 0) && Near277(Box277(contentsView, "d6b").X - Box277(contentsView, "d6").X, 100) && Near277(Box277(contentsView, "d6z").X - Box277(contentsView, "d6").X, 200) && Near277(Box277(contentsView, "d6").H, 25), "277: promoted grid items take consecutive tracks");
+
+    var tablefixPage = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; font-family: Arial; font-size: 16px; }
+        </style></head><body>
+        <div id="form" style="width:630px">
+          <div id="wrap" style="display:table">
+            <div id="ga"><div id="gb"><input id="inp" style="display:table-cell;height:88px"></div></div>
+            <div id="sub" style="display:table-cell"><div style="width:50px;height:30px"></div></div>
+          </div>
+        </div>
+        <div id="form2" style="width:630px;margin-top:20px">
+          <div id="wrap2" style="display:table;width:100%">
+            <div id="g2a"><div id="g2b"><input id="inp2" style="display:table-cell;height:88px;width:100%;box-sizing:border-box"></div></div>
+            <div id="sub2" style="display:table-cell;width:50px"><div style="width:50px;height:30px"></div></div>
+          </div>
+        </div>
+        <div id="plain" style="width:400px;margin-top:20px">
+          <div id="p1" style="display:table-cell;width:120px;height:22px"></div>
+          <div id="p2" style="display:table-cell;width:180px;height:22px"></div>
+        </div>
+        <div id="plain2" style="width:400px;margin-top:20px">
+          <div id="prow" style="display:table-row">
+            <div id="q1" style="display:table-cell;width:90px;height:18px"></div>
+            <div id="q2" style="display:table-cell;width:110px;height:18px"></div>
+          </div>
+        </div>
+        <div id="plain3" style="width:400px;margin-top:20px">
+          text before
+          <div id="solo" style="display:table-cell;width:140px;height:26px"></div>
+          text after
+        </div>
+        </body></html>
+        """;
+    using var tablefixView = await Load277(tablefixPage);
+    Check(Near277(Box277(tablefixView, "form").W, 630) && Near277(Box277(tablefixView, "form").H, 94), "277: the misparented-cell form is one row tall (630x94), not stacked rows");
+    Check(Near277(Box277(tablefixView, "wrap").W, 227) && Near277(Box277(tablefixView, "inp").W, 177) && Near277(Box277(tablefixView, "sub").X - Box277(tablefixView, "form").X, 177) && Near277(Box277(tablefixView, "sub").W, 50) && Near277(Box277(tablefixView, "sub").H, 94), "277: the nested cell and the proper cell share one anonymous row (177 + 50)");
+    Check(Near277(Box277(tablefixView, "form2").H, 88) && Near277(Box277(tablefixView, "inp2").W, 580) && Near277(Box277(tablefixView, "sub2").X - Box277(tablefixView, "form2").X, 580) && Near277(Box277(tablefixView, "sub2").W, 50), "277: the full-width wrapper's cells share one row at 580 + 50 (the gov.uk shape)");
+    Check(Near277(Box277(tablefixView, "plain").H, 22) && Near277(Box277(tablefixView, "p1").W, 120) && Near277(Box277(tablefixView, "p2").X - Box277(tablefixView, "plain").X, 120) && Near277(Box277(tablefixView, "p2").W, 180), "277: bare cells in a block wrap in an anonymous table and sit side by side (120 + 180)");
+    Check(Near277(Box277(tablefixView, "prow").W, 200) && Near277(Box277(tablefixView, "q2").X - Box277(tablefixView, "plain2").X, 90) && Near277(Box277(tablefixView, "q2").W, 110), "277: a bare row in a block wraps the same way (90 + 110)");
+    Check(Near277(Box277(tablefixView, "plain3").H, 62) && Near277(Box277(tablefixView, "solo").W, 140) && Near277(Box277(tablefixView, "solo").Y - Box277(tablefixView, "plain3").Y, 18), "277: a solo cell between text lines takes its own anonymous table at its specified width");
+
+    var collapsePage = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; font-family: Arial; font-size: 16px; }
+        table { border-collapse: collapse; }
+        td { border: 6px solid black; padding: 5px; }
+        .fill { width: 60px; height: 20px; }
+        </style></head><body>
+        <table id="c1"><tbody><tr>
+        <td id="c1a"><div class="fill"></div></td>
+        <td id="c1b"><div class="fill"></div></td>
+        </tr></tbody></table>
+        <table id="c2" style="margin-top:20px"><tbody><tr>
+        <td id="c2a" style="border-right-width:10px"><div class="fill"></div></td>
+        <td id="c2b" style="border-left-width:4px"><div class="fill"></div></td>
+        </tr></tbody></table>
+        <table id="c3" style="margin-top:20px"><tbody><tr>
+        <td id="c3a" style="border-right-style:hidden"><div class="fill"></div></td>
+        <td id="c3b" style="border-left-width:8px"><div class="fill"></div></td>
+        </tr></tbody></table>
+        <table id="c4" style="margin-top:20px"><tbody><tr>
+        <td id="c4a" style="border-right-style:none;border-right-width:9px"><div class="fill"></div></td>
+        <td id="c4b" style="border-left-width:8px"><div class="fill"></div></td>
+        </tr></tbody></table>
+        <table id="c5" style="margin-top:20px;border:12px solid black"><tbody>
+        <tr id="c5r" style="border-top:10px solid black;border-bottom:10px solid black">
+        <td id="c5a"><div class="fill"></div></td>
+        <td id="c5b"><div class="fill"></div></td>
+        </tr></tbody></table>
+        <table id="c6" style="margin-top:20px"><tbody>
+        <tr><td id="c6a" colspan="2"><div class="fill" style="width:150px"></div></td></tr>
+        <tr><td id="c6b"><div class="fill"></div></td><td id="c6c"><div class="fill"></div></td></tr>
+        </tbody></table>
+        </body></html>
+        """;
+    using var collapseView = await Load277(collapsePage);
+    Check(Near277(Box277(collapseView, "c1").W, 158) && Near277(Box277(collapseView, "c1").H, 42), "277: a collapsed table is its grid size (158x42), not the full-border sum");
+    Check(Near277(Box277(collapseView, "c1a").X - Box277(collapseView, "c1").X, 3) && Near277(Box277(collapseView, "c1a").Y - Box277(collapseView, "c1").Y, 3) && Near277(Box277(collapseView, "c1a").W, 76) && Near277(Box277(collapseView, "c1a").H, 36) && Near277(Box277(collapseView, "c1b").X - Box277(collapseView, "c1").X, 79), "277: cells carry half of each adjoining line (76x36 at +3, second at +79)");
+    Check(Near277(Box277(collapseView, "c2").W, 162) && Near277(Box277(collapseView, "c2a").W, 78) && Near277(Box277(collapseView, "c2b").X - Box277(collapseView, "c2").X, 81), "277: the wider adjoining border wins the shared line (10 over 4: cells 78, second at +81)");
+    Check(Near277(Box277(collapseView, "c3").W, 152) && Near277(Box277(collapseView, "c3a").W, 73) && Near277(Box277(collapseView, "c3b").X - Box277(collapseView, "c3").X, 76), "277: a hidden border suppresses the whole line (cells 73)");
+    Check(Near277(Box277(collapseView, "c4").W, 160) && Near277(Box277(collapseView, "c4a").W, 77) && Near277(Box277(collapseView, "c4b").X - Box277(collapseView, "c4").X, 80), "277: a none border does not compete (the 8px side takes the line: cells 77)");
+    Check(Near277(Box277(collapseView, "c5").W, 170) && Near277(Box277(collapseView, "c5").H, 54) && Near277(Box277(collapseView, "c5a").X - Box277(collapseView, "c5").X, 6) && Near277(Box277(collapseView, "c5a").W, 79) && Near277(Box277(collapseView, "c5a").H, 42) && Near277(Box277(collapseView, "c5b").X - Box277(collapseView, "c5").X, 85), "277: the table's own border competes at the outer line (12 wins: cells at +6, 79 wide, table 170x54)");
+    Check(Near277(Box277(collapseView, "c6").W, 172) && Near277(Box277(collapseView, "c6").H, 78) && Near277(Box277(collapseView, "c6a").W, 166) && Near277(Box277(collapseView, "c6b").W, 83) && Near277(Box277(collapseView, "c6c").X - Box277(collapseView, "c6").X, 86), "277: a spanning cell takes the spanned tracks plus the interior line (166; cells below 83)");
+
+    var collapse6Page = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; font-family: Arial; font-size: 16px; }
+        table { border-collapse: collapse; }
+        td { border: 6px solid black; padding: 5px; }
+        .fill { width: 60px; height: 20px; }
+        </style></head><body>
+        <table id="s1" style="width:300px;border:12px solid black"><tbody><tr>
+        <td id="s1a"><div class="fill"></div></td>
+        <td id="s1b"><div class="fill"></div></td>
+        </tr></tbody></table>
+        <table id="s2" style="margin-top:20px"><tbody>
+        <tr id="s2r1"><td id="s2a"><div class="fill"></div></td><td id="s2b"><div class="fill"></div></td></tr>
+        <tr id="s2r2"><td id="s2c"><div class="fill"></div></td><td id="s2d"><div class="fill"></div></td></tr>
+        </tbody></table>
+        <table id="s3" style="margin-top:20px;border:2px solid black"><tbody><tr>
+        <td id="s3a" style="border-width:10px"><div class="fill"></div></td>
+        <td id="s3b" style="border-width:10px"><div class="fill"></div></td>
+        </tr></tbody></table>
+        </body></html>
+        """;
+    using var collapse6View = await Load277(collapse6Page);
+    Check(Near277(Box277(collapse6View, "s1").W, 300) && Near277(Box277(collapse6View, "s1").H, 54) && Near277(Box277(collapse6View, "s1a").X - Box277(collapse6View, "s1").X, 6) && Near277(Box277(collapse6View, "s1a").W, 144) && Near277(Box277(collapse6View, "s1b").X - Box277(collapse6View, "s1").X, 150), "277: a specified width states the grid width directly (table exactly 300, cells 144)");
+    Check(Near277(Box277(collapse6View, "s2").W, 158) && Near277(Box277(collapse6View, "s2").H, 78) && Near277(Box277(collapse6View, "s2r1").X - Box277(collapse6View, "s2").X, 3) && Near277(Box277(collapse6View, "s2r1").Y - Box277(collapse6View, "s2").Y, 3) && Near277(Box277(collapse6View, "s2r1").W, 152) && Near277(Box277(collapse6View, "s2r1").H, 36) && Near277(Box277(collapse6View, "s2r2").Y - Box277(collapse6View, "s2").Y, 39), "277: row boxes sit inside the edge allowances (at +3, 152 wide, second row at +39)");
+    Check(Near277(Box277(collapse6View, "s3").W, 170) && Near277(Box277(collapse6View, "s3").H, 50) && Near277(Box277(collapse6View, "s3a").X - Box277(collapse6View, "s3").X, 5) && Near277(Box277(collapse6View, "s3a").W, 80) && Near277(Box277(collapse6View, "s3a").H, 40) && Near277(Box277(collapse6View, "s3b").X - Box277(collapse6View, "s3").X, 85), "277: a cell border beats the table's smaller border at the outer line (10 over 2: cells at +5, 80 wide)");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - box-generation checks not run");
+
 
 
 
