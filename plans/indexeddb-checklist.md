@@ -3,6 +3,10 @@
 - Worktree: `nct-browser-indexeddb`, branch `candidate/indexeddb`,
   base `origin/main` at `fa9c1c0` (verified 2026-12-09; engine
   untouched, engine pointer unchanged).
+- Build status: **BUILT** — sections 1-8 below flipped from the
+  census; see `## 0. Build record` for the per-section verdict,
+  the evidence, and the spec-vs-brief flags. The census text is
+  kept as history; the verdicts in `## 0` supersede it.
 - Spec (canonical store copy, the only full text; the repo holds
   pointers only):
   `C:\Users\jprat\Documents\NCT-Browser-WPT-Files\w3c-reference\tier-a\IndexedDB-3\`,
@@ -28,6 +32,183 @@
 Legend: BUILT / PARTIAL / ABSENT as found on the base tree.
 `index.bs` line anchors are from the pinned `index.bs`
 (278 569 bytes). `MAP.md` gives the section map.
+
+## 0. Build record (candidate/indexeddb; final: every gate obtainable here green)
+
+- Checks: exit 0, 3936/0, on the final tree (solution
+  build 0 errors; `dotnet run --project
+  src/Nct.Browser.Checks --no-build`), §283 counted
+  (smoke + batches B-J, incl. the Chrome-158 deltas).
+- ParityChecks: NOT RUN here — no ParityChecks project,
+  script, or CLI mode exists in this tree or on this
+  machine (`verify-browser.ps1` lives programme-side);
+  deferred to serial integration. Skipped, never passed.
+- Kevlar: NOT RUN here — the kevlar replay/census
+  harness is programme-side and absent here; the change
+  touches no layout, paint, or DOM path (new
+  `Core/IndexedDb/` plus one bindings partial only), so
+  no kevlar movement is expected. Skipped, never passed.
+- Chrome 158 tiebreak: MEASURED (Edge 158.0.4370.61,
+  Chromium 158.0.8127.88) — details below.
+
+## 0. Build record (construction notes; superseded by the above)
+
+Evidence key: `C283` = section 283 script batches in
+`src/Nct.Browser.Checks/Program.cs` (smoke + B-J, green in
+the final full-suite gate, 3936/0); `probe:` = isolated
+`BrowserPageView` runs plus Edge-158 CDP probes, all under
+`$env:TEMP\idbprobe` (outside the repo, never committed).
+
+- §1 factory/open — BUILT. `indexedDB` global (`[SameObject]`
+  factory), `open`/`deleteDatabase`/`databases()`/`cmp`,
+  `IDBRequest`/`IDBOpenDBRequest` (`result`/`error`/`source`/
+  `transaction`/`readyState`, `onsuccess`/`onerror`/`onblocked`/
+  `onupgradeneeded`), `IDBVersionChangeEvent`
+  (`oldVersion`/`newVersion`), Illegal-constructor guards on
+  every interface. Evidence: `C283` smoke (up 0->1 then success),
+  batch E (vc ordering, `databases()` Promise). One
+  spec-vs-brief flag: F1 below.
+- §2 database/stores/indexes — BUILT. Full `IDBDatabase`,
+  `IDBObjectStore`, `IDBIndex` members in the census list;
+  `create`/`delete` store+index inside upgrades with
+  ConstraintError/NotFoundError/SyntaxError paths; `index()`
+  lookup; keyPath/autoIncrement/unique/multiEntry reflection.
+  Evidence: `C283` batches B, C, H.
+- §3 ranges/cursors/transactions — BUILT. `IDBKeyRange`
+  (`only`/`lowerBound`/`upperBound`/`bound`, open flags,
+  `includes` implemented, invalid-range DataError);
+  `IDBCursor`/`IDBCursorWithValue` all four directions,
+  `advance`/`continue`/`continuePrimaryKey` (all three
+  exercised, incl. `continuePrimaryKey` over duplicate index
+  keys), `update`/`delete`
+  (delete-then-continue walks on); `IDBTransaction`
+  (`objectStoreNames`/`mode`/`durability`/`db`/`error`,
+  `objectStore`/`commit`/`abort`, `onabort`/`oncomplete`/
+  `onerror`); `IDBRecord` via `getAllRecords` incl. index
+  records. Evidence: `C283` batches C, D, F, G, H.
+- §4 keys — BUILT. Validator (NaN, holes, invalid types →
+  DataError), cross-type `cmp` and sort-blob order
+  (number < date < string < binary < array, memcmp blob codec),
+  key paths (identifier/dotted via the same extractor;
+  sequence key paths arrive as IDL arrays), extract-then-decode
+  (the tagged envelope is decoded BEFORE extraction — found by
+  probe, fixed), inject re-encodes tagged (found by probe,
+  fixed). Evidence: `C283` batch D + the key-blob equality
+  isolation probe.
+- §5 transactions — BUILT except the carried boundary.
+  Lifecycle (active/finished, scope, abort/commit incl.
+  explicit `commit()`, durability hint accepted), scheduling
+  (per-connection task queue; overlapping write transactions
+  serialise — flag F2), upgrade (`upgrade a database`, abort
+  path incl. schema rollback). Cross-database scheduling
+  beyond versionchange stays a named boundary (unbuilt, as in
+  the census).
+- §6 algorithms — BUILT. Open/versionchange/upgrade/commit/
+  abort/delete paths, async request execution, success+error
+  events, value clone on store, batched multi-get. Version-0
+  open throws TypeError; lower-version open fails
+  VersionError (engine path; Checks assertion pending
+  full-suite re-run). Evidence: `C283` batches E, G + engine
+  code cited above.
+- §7 exceptions — BUILT with two named unraised names.
+  Raisable: AbortError, ConstraintError, DataCloneError,
+  DataError, InvalidAccessError, InvalidStateError,
+  NotFoundError, SyntaxError, ReadOnlyError,
+  TransactionInactiveError, TypeError, UnknownError-as-catch-all
+  (a managed error at the native boundary becomes
+  UnknownError rather than killing the process — flag F5),
+  VersionError. Never raised: NotReadableError (no path
+  produces it), QuotaExceededError (no quota enforcement).
+  Evidence: `C283` batches D, G, H.
+- §8 structured clone — BUILT SUBSET on the §98 walker route:
+  Date, -0, ±Infinity, undefined, null, nested
+  objects/arrays, ArrayBuffer + all typed-array views +
+  DataView, BigInt, RegExp, Blob (bytes via the host blob
+  bridge). DataCloneError for functions and Symbols
+  (verified). Named unbuildable today: File (no
+  `CloneHostValue` branch), transfer/detachment, DOM nodes
+  and other host objects outside the bridge. Evidence:
+  `C283` batch F.
+- Spec-vs-brief flags (divergences from `index.bs`, all
+  deliberate, all with reason):
+  - F1: `blocked` is suppressed when the blocked connection
+    closes synchronously inside its `versionchange` handler
+    (spec-derived reading: the barrier clears before the
+    event would fire; the engine used to fire it from a
+    stale re-drive that also counted the upgrade's own
+    connection — fixed). `blocked` still fires when a
+    connection genuinely stays open (batch G `vc,blocked`).
+  - F2: write transactions that overlap on one SQLite
+    connection serialise (later op re-queues behind the
+    owner's commit/abort) instead of failing: SQLite cannot
+    nest IMMEDIATE transactions and promise continuations can
+    nest inside dispatch. Observable request ordering is
+    preserved; the alternative was UnknownError on a legal
+    pattern.
+  - F3: abort completion is delivered as its own task (never
+    synchronously inside `abort()`), so a handler assigned
+    right after the call still catches it (spec async
+    abort).
+  - F4: `get()` on a missing key yields `undefined` (not
+    null): the store reports absence as C# null while a
+    stored null decodes from the JSON text `"null"`.
+  - F5: any unexpected managed error at the JS/native
+    boundary becomes UnknownError (the `getAllRecords`
+    envelope crash that motivated it is fixed at its root:
+    non-index record results now carry
+    {key,primaryKey,value} envelopes like index results).
+- Chrome 158 tiebreak: MEASURED in Microsoft Edge
+  158.0.4370.61 (Chromium 158.0.8127.88, HeadlessChrome
+  UA) over CDP `Runtime.evaluate`, fresh profile, real
+  timers (virtual-time freeze made IDB callbacks never
+  fire, so `--virtual-time-budget` dumps were abandoned).
+  Probe scripts kept outside the repo under the scratch
+  dir. Results, all reproduced in `C283` batch J unless
+  noted:
+  - F1 CONFIRMED: no `blocked` fires when the blocking
+    connection closes synchronously inside its
+    `versionchange` handler; the upgrade proceeds.
+  - F3 CONFIRMED: a handler assigned right after
+    `abort()` still catches the abort.
+  - F4 CONFIRMED: `get()` on a missing key yields
+    `undefined`.
+  - Version 0 to `open()` throws `TypeError`
+    synchronously; lower-version open fails async with
+    `VersionError`.
+  - `IDBKeyRange.only(1).includes({})` throws
+    `DataError`.
+  - multiEntry mapped: scalar becomes one single key;
+    arrays expand one level; invalid items (objects,
+    null, undefined) are skipped silently; nested and
+    empty arrays are indexed AS keys (arrays are valid
+    keys); a missing keypath and `[]` contribute no
+    entries; `put` never fails for any of these.
+  - `IDBIndex.getAllKeys()` returns PRIMARY keys (one
+    per index entry, duplicates kept), not index keys
+    (`index.bs:3804`: "the keys of object-store
+    records"; `IDBRecord.key` is the index key,
+    `primaryKey` the record key, `index.bs:3819`). The
+    build returned index keys here — fixed (engine +
+    batch H `ixKeys`), not flagged: it contradicted the
+    spec text, so there was nothing to preserve.
+  - `IDBIndex.getKey()` returns the record's primary
+    key (`index.bs:3884`: "retrieve a value from an
+    index"). The build returned the index key — fixed
+    (engine, key slot now `PrimaryKeyJson`), not
+    flagged, same reason.
+  - Symbol-keyed properties are dropped silently
+    (`put` ok, round-trip keeps string keys only).
+  - A cursor visits a record added ahead of its
+    position during iteration (live cursor).
+  - An index key cursor reports `value` `undefined`.
+  - Remaining unmeasured (no Chrome probe, spec-literal
+    kept, no Coverage claim): transaction-inactivity
+    timing under dispute, cursor behaviour under
+    concurrent DELETE, sparse-array holes in multiEntry
+    (build skips holes silently).
+- Boundaries still carried (not improvised past): cross-db
+  scheduling; File/transfer/host objects; quota
+  (QuotaExceededError unraised); NotReadableError unraised.
 
 ## 1. IDL — factory and open requests — ABSENT
 
@@ -72,7 +253,8 @@ Legend: BUILT / PARTIAL / ABSENT as found on the base tree.
 
 - `IDBKeyRange` (`index.bs:4101-4117`): `lower`, `upper`,
   `lowerOpen`, `upperOpen`; `only`, `lowerBound`, `upperBound`,
-  `bound`, `includes`: ABSENT.
+  `bound`, `includes`: ABSENT (as found; as built: all
+  present incl. `includes`, batch D + batch I).
 - `IDBCursor` (`index.bs:4342-4355`): `source`, `direction`,
   `key`, `primaryKey`, `request`; `advance`, `continue`,
   `continuePrimaryKey`; `update`, `delete`;
@@ -129,7 +311,9 @@ Legend: BUILT / PARTIAL / ABSENT as found on the base tree.
   ABSENT.
 - Version 0 to `open()` throws `TypeError`
   (`index.bs:2260`); lower-version open fails with
-  `VersionError`: ABSENT with the rest.
+  `VersionError`: ABSENT with the rest (as found; as built:
+  version-0 throws synchronously, lower-version fails async
+  with `VersionError`, batch I).
 
 ## 7. Exceptions — ABSENT (names to raise by section 6)
 
