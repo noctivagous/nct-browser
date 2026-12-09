@@ -14,7 +14,7 @@ namespace Nct.Browser.Rendering;
 /// store exists and the context is null. Stores die with their
 /// page context.
 /// </summary>
-public sealed class CanvasStore : IDisposable
+public sealed class CanvasStore : ICanvasBridge, IDisposable
 {
     private sealed class Entry
     {
@@ -74,6 +74,9 @@ public sealed class CanvasStore : IDisposable
             {
                 case 'M': path.MoveTo((float)op.X, (float)op.Y); break;
                 case 'L': path.LineTo((float)op.X, (float)op.Y); break;
+                case 'Q': path.QuadTo((float)op.X, (float)op.Y, (float)op.X2, (float)op.Y2); break;
+                case 'C': path.CubicTo((float)op.X, (float)op.Y, (float)op.X2, (float)op.Y2, (float)op.X3, (float)op.Y3); break;
+                case 'R': path.AddRect(SKRect.Create((float)op.X, (float)op.Y, (float)op.X2, (float)op.Y2)); break;
                 case 'Z': path.Close(); break;
             }
         }
@@ -122,16 +125,4 @@ public sealed class CanvasStore : IDisposable
         }
         entries.Clear();
     }
-}
-
-/// <summary>The bindings' path to the context's canvas stores.</summary>
-internal sealed class CanvasBridge(PageContext context) : ICanvasBridge
-{
-    public bool EnsureStore(string nodeId, int width, int height) => context.CanvasStore.EnsureStore(nodeId, width, height);
-    public void FillRect(string nodeId, double x, double y, double width, double height, CanvasColor color) => context.CanvasStore.FillRect(nodeId, x, y, width, height, color);
-    public void StrokeRect(string nodeId, double x, double y, double width, double height, CanvasColor color, double lineWidth) => context.CanvasStore.StrokeRect(nodeId, x, y, width, height, color, lineWidth);
-    public void ClearRect(string nodeId, double x, double y, double width, double height) => context.CanvasStore.ClearRect(nodeId, x, y, width, height);
-    public void FillPath(string nodeId, IReadOnlyList<CanvasPathOp> path, CanvasColor color) => context.CanvasStore.FillPath(nodeId, path, color);
-    public void StrokePath(string nodeId, IReadOnlyList<CanvasPathOp> path, CanvasColor color, double lineWidth) => context.CanvasStore.StrokePath(nodeId, path, color, lineWidth);
-    public byte[]? ToPng(string nodeId) => context.CanvasStore.ToPng(nodeId);
 }

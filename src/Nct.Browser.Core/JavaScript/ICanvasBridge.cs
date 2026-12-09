@@ -1,7 +1,7 @@
 namespace Nct.Browser.Core.JavaScript;
 
 /// <summary>One canvas path operation: M (move), L (line), Z (close).</summary>
-public readonly record struct CanvasPathOp(char Kind, double X, double Y);
+public readonly record struct CanvasPathOp(char Kind, double X, double Y, double X2 = 0, double Y2 = 0, double X3 = 0, double Y3 = 0);
 
 /// <summary>An RGBA color for canvas drawing, parsed by the
 /// bindings from the CSS color text.</summary>

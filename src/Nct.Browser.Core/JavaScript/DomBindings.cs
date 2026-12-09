@@ -1922,7 +1922,12 @@ internal sealed class DomBindings : IDisposable
             "canvasBeginPath" => bindings.CanvasBeginPath(ctx, host),
             "canvasMoveTo" => bindings.CanvasPathTo(ctx, host, args, move: true),
             "canvasLineTo" => bindings.CanvasPathTo(ctx, host, args, move: false),
+            "canvasQuadraticCurveTo" => bindings.CanvasCurve(ctx, host, args, 'Q'),
+            "canvasBezierCurveTo" => bindings.CanvasCurve(ctx, host, args, 'C'),
+            "canvasRect" => bindings.CanvasCurve(ctx, host, args, 'R'),
             "canvasClosePath" => bindings.CanvasClosePath(ctx, host),
+            "canvasSave" => bindings.CanvasSaveRestore(ctx, host, true),
+            "canvasRestore" => bindings.CanvasSaveRestore(ctx, host, false),
             "canvasFill" => bindings.CanvasPathPaint(ctx, host, stroke: false),
             "canvasStroke" => bindings.CanvasPathPaint(ctx, host, stroke: true),
             "canvasStyleGet" => bindings.CanvasStyleGet(ctx, host),
@@ -10775,6 +10780,9 @@ internal sealed class DomBindings : IDisposable
         public string FillStyleText = "#000000";
         public string StrokeStyleText = "#000000";
         public double LineWidth = 1;
+        public double GlobalAlpha = 1;
+        public string LineCap = "butt";
+        public Stack<(CanvasColor Fill, CanvasColor Stroke, string FillText, string StrokeText, double Width, double Alpha, string Cap)> Saved = new();
         public IntPtr ContextObject;
     }
 
@@ -10833,12 +10841,19 @@ internal sealed class DomBindings : IDisposable
         SetProp(obj, "beginPath", MakeHostFunction("canvasBeginPath", state));
         SetProp(obj, "moveTo", MakeHostFunction("canvasMoveTo", state));
         SetProp(obj, "lineTo", MakeHostFunction("canvasLineTo", state));
+        SetProp(obj, "quadraticCurveTo", MakeHostFunction("canvasQuadraticCurveTo", state));
+        SetProp(obj, "bezierCurveTo", MakeHostFunction("canvasBezierCurveTo", state));
+        SetProp(obj, "rect", MakeHostFunction("canvasRect", state));
         SetProp(obj, "closePath", MakeHostFunction("canvasClosePath", state));
+        SetProp(obj, "save", MakeHostFunction("canvasSave", state));
+        SetProp(obj, "restore", MakeHostFunction("canvasRestore", state));
         SetProp(obj, "fill", MakeHostFunction("canvasFill", state));
         SetProp(obj, "stroke", MakeHostFunction("canvasStroke", state));
         InstallCanvasStyleAccessor(obj, state, "fillStyle");
         InstallCanvasStyleAccessor(obj, state, "strokeStyle");
         InstallCanvasStyleAccessor(obj, state, "lineWidth");
+        InstallCanvasStyleAccessor(obj, state, "globalAlpha");
+        InstallCanvasStyleAccessor(obj, state, "lineCap");
         return obj;
     }
 
@@ -10865,13 +10880,16 @@ internal sealed class DomBindings : IDisposable
     private static double CanvasNum(IntPtr ctx, IntPtr[] args, int index) =>
         args.Length > index ? JSValueToNumber(ctx, args[index], out _) : 0;
 
+    private static CanvasColor CanvasApplyAlpha(CanvasColor color, double alpha) =>
+        color with { A = (byte)Math.Clamp(Math.Round(color.A * alpha), 0, 255) };
+
     private IntPtr CanvasRect(IntPtr ctx, HostFunction host, IntPtr[] args, bool stroke)
     {
         if (host.State is not CanvasState s || canvas is null) return JSValueMakeUndefined(ctx);
         var x = CanvasNum(ctx, args, 0); var y = CanvasNum(ctx, args, 1);
         var w = CanvasNum(ctx, args, 2); var h = CanvasNum(ctx, args, 3);
-        if (stroke) canvas.StrokeRect(s.Node.Id, x, y, w, h, s.StrokeColor, s.LineWidth);
-        else canvas.FillRect(s.Node.Id, x, y, w, h, s.FillColor);
+        if (stroke) canvas.StrokeRect(s.Node.Id, x, y, w, h, CanvasApplyAlpha(s.StrokeColor, s.GlobalAlpha), s.LineWidth);
+        else canvas.FillRect(s.Node.Id, x, y, w, h, CanvasApplyAlpha(s.FillColor, s.GlobalAlpha));
         return JSValueMakeUndefined(ctx);
     }
 
@@ -10901,11 +10919,37 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    private IntPtr CanvasSaveRestore(IntPtr ctx, HostFunction host, bool save)
+    {
+        if (host.State is CanvasState s)
+        {
+            if (save) s.Saved.Push((s.FillColor, s.StrokeColor, s.FillStyleText, s.StrokeStyleText, s.LineWidth, s.GlobalAlpha, s.LineCap));
+            else if (s.Saved.TryPop(out var prior))
+                (s.FillColor, s.StrokeColor, s.FillStyleText, s.StrokeStyleText, s.LineWidth, s.GlobalAlpha, s.LineCap) = prior;
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr CanvasCurve(IntPtr ctx, HostFunction host, IntPtr[] args, char kind)
+    {
+        if (host.State is CanvasState s)
+        {
+            int count = kind == 'C' ? 6 : 4;
+            if (args.Length >= count)
+            {
+                var values = Enumerable.Range(0, count).Select(i => CanvasNum(ctx, args, i)).ToArray();
+                if (values.All(double.IsFinite))
+                    s.PathOps.Add(new(kind, values[0], values[1], values[2], values[3], count == 6 ? values[4] : 0, count == 6 ? values[5] : 0));
+            }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
     private IntPtr CanvasPathPaint(IntPtr ctx, HostFunction host, bool stroke)
     {
         if (host.State is not CanvasState s || canvas is null) return JSValueMakeUndefined(ctx);
-        if (stroke) canvas.StrokePath(s.Node.Id, s.PathOps, s.StrokeColor, s.LineWidth);
-        else canvas.FillPath(s.Node.Id, s.PathOps, s.FillColor);
+        if (stroke) canvas.StrokePath(s.Node.Id, s.PathOps, CanvasApplyAlpha(s.StrokeColor, s.GlobalAlpha), s.LineWidth);
+        else canvas.FillPath(s.Node.Id, s.PathOps, CanvasApplyAlpha(s.FillColor, s.GlobalAlpha));
         return JSValueMakeUndefined(ctx);
     }
 
@@ -10915,6 +10959,8 @@ internal sealed class DomBindings : IDisposable
         return hook.Property switch
         {
             "lineWidth" => JSValueMakeNumber(ctx, hook.State.LineWidth),
+            "globalAlpha" => JSValueMakeNumber(ctx, hook.State.GlobalAlpha),
+            "lineCap" => MakeString(ctx, hook.State.LineCap),
             "strokeStyle" => MakeString(ctx, hook.State.StrokeStyleText),
             _ => MakeString(ctx, hook.State.FillStyleText),
         };
@@ -10925,6 +10971,14 @@ internal sealed class DomBindings : IDisposable
         if (host.State is not CanvasStyleHook hook || args.Length == 0) return JSValueMakeUndefined(ctx);
         switch (hook.Property)
         {
+            case "lineCap":
+                var cap = ToManagedString(ctx, args[0]);
+                if (cap is "butt" or "round" or "square") hook.State.LineCap = cap;
+                break;
+            case "globalAlpha":
+                var alpha = JSValueToNumber(ctx, args[0], out _);
+                if (double.IsFinite(alpha) && alpha >= 0 && alpha <= 1) hook.State.GlobalAlpha = alpha;
+                break;
             case "lineWidth":
                 var w = JSValueToNumber(ctx, args[0], out _);
                 if (w > 0 && double.IsFinite(w)) hook.State.LineWidth = w;
