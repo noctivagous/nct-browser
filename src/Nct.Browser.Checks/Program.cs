@@ -19058,6 +19058,89 @@ if (JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("266: skipped (no JSC)");
 
+// ---------------------------------------------------------------------
+// 267: the Gutenberg long-tail mechanisms (Group A item 1.6, register
+// LED-66). Five engine mechanisms, each reduced from the live page to a
+// fixture and measured against Chrome for Testing 158 through the
+// layout-compare instrument before the fix (the tranche record names
+// the fixture files): (1) a text run laid out as a flex or grid item
+// was sized at the font's natural line height -- the flex/grid child
+// layout never received the container's effective line-height, so the
+// used line-height never reached the run (Chrome: the line box is the
+// used line-height, in flex and block flow alike); (2) flex-basis was
+// taken as a border-box size under both box-sizing values (Chrome: a
+// content-box basis names the content box); (3) a hidden control
+// (input type=hidden, kept as a zero box for form enumeration) acted
+// as a content boundary in intrinsic measurement, un-trimming the
+// collapsible spaces around it (Chrome: it is display:none content
+// and contributes nothing); (4) an absolutely positioned box's
+// shrink-to-fit available width ignored its own offsets (Chrome:
+// CSS 2.1 10.3.7's available width is the containing block minus the
+// offsets, so a large negative left gives the box its full preferred
+// width); (5) a flex container reported no baseline, so an
+// inline-block wrapping one aligned on its bottom margin edge and
+// the line box grew by the strut's below-baseline extent (Chrome:
+// the baseline is the last flex item's last line box baseline).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var s267Fetcher = new G267Fetcher();
+    async Task<Dictionary<string, double[]>> M267(string[] ids)
+    {
+        using var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s267Fetcher), s267Fetcher, networkGrant);
+        await view.NavigateAsync(new Uri("http://g267.test/"));
+        view.Relayout(1280, 1600);
+        var idList = string.Join(",", ids.Select(id => $"\"{id}\""));
+        var json = (string)view.Evaluate($"(()=>{{const ids=[{idList}];const o={{}};for(const id of ids){{const e=document.getElementById(id);if(!e){{o[id]=null;continue;}}const r=e.getBoundingClientRect();o[id]=[+r.x.toFixed(2),+r.y.toFixed(2),+r.width.toFixed(2),+r.height.toFixed(2)]}}return JSON.stringify(o)}})()");
+        var result = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        foreach (var property in System.Text.Json.JsonDocument.Parse(json).RootElement.EnumerateObject())
+            result[property.Name] = property.Value.ValueKind == System.Text.Json.JsonValueKind.Null ? [-999, -999, -999, -999] : [property.Value[0].GetDouble(), property.Value[1].GetDouble(), property.Value[2].GetDouble(), property.Value[3].GetDouble()];
+        return result;
+    }
+    var m267 = await M267(["f1a", "f1b", "f1c", "f1d", "f1e", "f1f", "f1g", "f1h", "f3a", "f3b", "f3c", "f3d", "f4a", "f4b", "f4c", "f5a", "f5a2", "f5b", "f5b2", "f5c", "f6a", "f6b", "f6c", "f7a", "f7a2", "f7b", "f7b2", "f7c", "f7c2"]);
+    bool Near267(double v, double want) => Math.Abs(v - want) < 0.6;
+    Check(Near267(m267["f1a"][3], 74),
+        $"267: a flex container's text run sizes its line by the used line-height (f1a h {m267["f1a"][3]}, want 74 = 20px at line-height 1.6 plus 42 of padding and border; before the fix the run stood at the font's natural height)");
+    Check(Near267(m267["f1b"][3], 62) && Near267(m267["f1c"][3], 82),
+        $"267: the flex run's height tracks line-height 1.0 and 2.0 exactly (f1b h {m267["f1b"][3]} want 62, f1c h {m267["f1c"][3]} want 82)");
+    Check(Near267(m267["f1d"][3], 74),
+        $"267: the block-flow control reads the same 74 -- the fix threads the value flex and grid were missing, block flow is untouched (f1d h {m267["f1d"][3]})");
+    Check(Near267(m267["f1e"][3], 74),
+        $"267: a line-height inherited from an ancestor reaches a flex container's run (f1e h {m267["f1e"][3]}, want 74)");
+    Check(Near267(m267["f1f"][3], 32),
+        $"267: a grid container's run item sizes by the used line-height too (f1f h {m267["f1f"][3]}, want 32)");
+    Check(Near267(m267["f1g"][3], 64),
+        $"267: a column flex container measures its run item by the used line-height (f1g h {m267["f1g"][3]}, want 64 = two 32px lines)");
+    Check(Near267(m267["f1h"][3], 74),
+        $"267: a flex line takes the taller of the replaced item and the text line at its used line-height (f1h h {m267["f1h"][3]}, want 74)");
+    Check(Near267(m267["f3a"][2], 322) && Near267(m267["f3b"][2], 280),
+        $"267: flex-basis names the content box under content-box sizing and the border box under border-box (f3a w {m267["f3a"][2]} want 322, f3b w {m267["f3b"][2]} want 280)");
+    Check(Near267(m267["f3c"][3], 122) && Near267(m267["f3d"][3], 100),
+        $"267: the same basis rule on the column axis (f3c h {m267["f3c"][3]} want 122, f3d h {m267["f3d"][3]} want 100)");
+    Check(Near267(m267["f4a"][2], 74),
+        $"267: hidden controls contribute nothing to intrinsic sizing and do not un-trim the whitespace around them (f4a w {m267["f4a"][2]}, want 74; before the fix the form measured two phantom spaces wide at 82.9)");
+    Check(Near267(m267["f4b"][2], 74) && Near267(m267["f4c"][2], 40),
+        $"267: the no-whitespace control and the shrink-to-fit control agree (f4b w {m267["f4b"][2]} want 74, f4c w {m267["f4c"][2]} want 40)");
+    Check(Near267(m267["f5a"][2], 204.67) && Near267(m267["f5a2"][3], 36),
+        $"267: a positioned box parked at left:-9999px shrink-wraps to its preferred width -- the offsets enter the available width (f5a w {m267["f5a"][2]} want 204.67, its long link on one line at h {m267["f5a2"][3]} want 36; before the fix the panel clamped to its 200px min-width and the link wrapped)");
+    Check(Near267(m267["f5b"][2], 200) && Near267(m267["f5b2"][3], 52),
+        $"267: the left:0 control keeps the clamped width and the wrap -- the available width there really is the narrow containing block (f5b w {m267["f5b"][2]} want 200, link h {m267["f5b2"][3]} want 52)");
+    Check(Near267(m267["f5c"][2], 204.67),
+        $"267: the wide-containing-block control reads the preferred width in both engines (f5c w {m267["f5c"][2]} want 204.67)");
+    Check(Near267(m267["f6a"][3], 100),
+        $"267: an inline-block wrapping a flex container aligns on the flex items' last line box baseline, so its line box is the box's own height (f6a h {m267["f6a"][3]}, want 100; before the fix it read 107.8, one strut descent taller)");
+    Check(Near267(m267["f6b"][3], 100),
+        $"267: the same through a flex item holding only text (f6b h {m267["f6b"][3]}, want 100)");
+    Check(Near267(m267["f6c"][3], 105.6),
+        $"267: the plain-block control is unmoved -- an inline-block over block content keeps its measured line box (f6c h {m267["f6c"][3]}, want 105.6)");
+    Check(Near267(m267["f7a"][2], 100) && Near267(m267["f7a"][3], 100) && Near267(m267["f7a2"][1] - m267["f7a"][1], 0),
+        $"267: in the collapsing border model the table's own padding is not part of the table box -- the grid starts at the border edge and the box is the grid (f7a {m267["f7a"][2]}x{m267["f7a"][3]} want 100x100, tbody offset {m267["f7a2"][1] - m267["f7a"][1]} want 0; before the fix the box measured 144 with the grid inset 22)");
+    Check(Near267(m267["f7b"][2], 144) && Near267(m267["f7b"][3], 144) && Near267(m267["f7b2"][1] - m267["f7b"][1], 22),
+        $"267: the separated-model control keeps the padding and the edge spacing (f7b {m267["f7b"][2]}x{m267["f7b"][3]} want 144x144, tbody inset {m267["f7b2"][1] - m267["f7b"][1]} want 22)");
+    Check(Near267(m267["f7c"][3], 100) && Near267(m267["f7c2"][1] - m267["f7c"][1], 50),
+        $"267: the collapsing model has no border-spacing between rows either (f7c h {m267["f7c"][3]} want 100, second row at {m267["f7c2"][1] - m267["f7c"][1]} want 50; before the fix the rows stood 2px apart inside a 146px box)");
+}
+else Console.WriteLine("267: skipped (no Lexbor/JSC)");
+
 
 // ---------------------------------------------------------------------
 // 268: a zero-height atomic inline with vertical-align: middle no
@@ -25946,6 +26029,47 @@ sealed class SlashdotResidue264Fetcher : PageFetcher
 sealed class Multicol265Fetcher : PageFetcher
 {
     private const string Html = "<!doctype html><html><head><style>body { margin: 0; font-family: Arial; font-size: 16px; line-height: 20px; } #a { width: 1124px; column-count: 4; column-gap: 32px; } #b { width: 1000px; column-width: 200px; column-gap: 16px; } #d { width: 1000px; column-width: 200px; column-count: 3; column-gap: 16px; } #e { width: 960px; columns: 3; column-gap: 0; } #f { width: 1000px; columns: 200px; column-gap: 16px; } #g { width: 500px; columns: auto; column-gap: 16px; } #h { width: 400px; column-count: 2; column-gap: 0; } #i { width: 400px; column-count: 2; column-gap: 0; } #j { width: 400px; column-count: 2; column-gap: 0; } #k { width: 400px; height: 50px; column-count: 2; column-gap: 0; } #l { width: 600px; height: 100px; column-count: 3; column-gap: 0; column-fill: auto; } #m { width: 600px; column-count: 3; column-gap: 0; column-fill: auto; } #n { width: 300px; column-count: 3; column-gap: 0; } #o { width: 800px; column-count: 2; column-gap: 10%; } #p { width: 400px; column-count: 2; column-gap: 0; } #q { width: 400px; column-count: 2; column-gap: 0; } #r { width: 300px; column-count: 5; column-gap: 0; } #s { width: 900px; column-width: 25%; column-gap: 0; }</style></head><body><div id=\"a\"></div><div id=\"b\"></div><div id=\"d\"></div><div id=\"e\"></div><div id=\"f\"></div><div id=\"g\"></div><div id=\"h\"></div><div id=\"i\"></div><div id=\"j\"><div id=\"ja\" style=\"height:50px\"></div><div id=\"jb\" style=\"height:50px;break-inside:avoid\"></div><div id=\"jd\" style=\"height:50px\"></div></div><div id=\"k\"></div><div id=\"l\"></div><div id=\"m\"></div><div id=\"n\"></div><div id=\"o\"></div><div id=\"p\"><div id=\"p0\" style=\"height:50px\"></div><div id=\"p1\" style=\"height:30px\"></div><div id=\"p2\" style=\"height:30px\"></div><div id=\"p3\" style=\"height:50px\"></div><div id=\"p4\" style=\"height:30px\"></div></div><div id=\"q\"><div id=\"q0\" style=\"height:100px\"></div><div id=\"q1\" style=\"height:20px\"></div><div id=\"q2\" style=\"height:20px\"></div></div><div id=\"r\"><div id=\"r0\" style=\"height:20px\"></div><div id=\"r1\" style=\"height:20px\"></div></div><div id=\"s\"></div><script>function fill(id, n, h, extra) { var c = document.getElementById(id); for (var i = 0; i < n; i++) { var d = document.createElement('div'); d.id = id + i; d.style.height = h + 'px'; if (extra) d.style.margin = extra; c.appendChild(d); } } fill('a', 20, 20); fill('b', 8, 10); fill('d', 6, 10); fill('e', 6, 10); fill('f', 8, 10); fill('g', 3, 10); fill('h', 4, 20, '10px 0'); fill('i', 4, 25, '10px 0'); fill('k', 8, 30); fill('l', 9, 30); fill('m', 9, 30); fill('o', 4, 10); fill('s', 8, 10); var t = document.getElementById('n'); for (var i = 0; i < 30; i++) { var sp = document.createElement('span'); sp.id = 'n' + i; sp.textContent = 'word' + i; t.appendChild(sp); t.appendChild(document.createTextNode(' ')); }</script></body></html>";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+sealed class G267Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; font-size: 16px; }
+.panel267 { position: absolute; top: 40px; min-width: 200px; background: white; overflow: hidden; }
+.panel267 a { color: black; padding: 10px 16px; display: block; font-weight: bold; font-size: 14px; text-decoration: none; }
+</style></head><body>
+<div id="f1a" style="display:flex;align-items:center;padding:20px;border:1px solid #000;width:400px;font-size:20px;line-height:1.6">History</div>
+<div id="f1b" style="display:flex;align-items:center;padding:20px;border:1px solid #000;width:400px;font-size:20px;line-height:1.0">History</div>
+<div id="f1c" style="display:flex;align-items:center;padding:20px;border:1px solid #000;width:400px;font-size:20px;line-height:2.0">History</div>
+<div id="f1d" style="padding:20px;border:1px solid #000;width:400px;font-size:20px;line-height:1.6">History</div>
+<div style="line-height:1.6"><div id="f1e" style="display:flex;align-items:center;padding:20px;border:1px solid #000;width:400px;font-size:20px">History</div></div>
+<div id="f1f" style="display:grid;width:400px;font-size:20px;line-height:1.6">History</div>
+<div id="f1g" style="display:flex;flex-direction:column;width:400px;font-size:20px;line-height:1.6">History<div>More</div></div>
+<div id="f1h" style="display:flex;align-items:center;padding:20px;border:1px solid #000;width:400px;font-size:20px;line-height:1.6"><svg width="26" height="26" viewBox="0 0 24 24"><path d="M3 22h18"/></svg>History</div>
+<div style="display:flex;width:600px"><div id="f3a" style="flex:0 0 280px;padding:20px;border:1px solid #000">x</div></div>
+<div style="display:flex;width:600px"><div id="f3b" style="flex:0 0 280px;padding:20px;border:1px solid #000;box-sizing:border-box">x</div></div>
+<div style="display:flex;flex-direction:column;height:400px"><div id="f3c" style="flex:0 0 100px;padding:10px;border:1px solid #000">x</div></div>
+<div style="display:flex;flex-direction:column;height:400px"><div id="f3d" style="flex:0 0 100px;padding:10px;border:1px solid #000;box-sizing:border-box">x</div></div>
+<div style="display:flex"><form id="f4a" style="margin:0">
+<input type="hidden" name="a" value="1">
+<input type="hidden" name="b" value="2">
+<span style="display:inline-block;width:74px;height:21px"></span>
+</form></div>
+<div style="display:flex"><form id="f4b" style="margin:0"><input type="hidden" name="a" value="1"><input type="hidden" name="b" value="2"><span style="display:inline-block;width:74px;height:21px"></span></form></div>
+<div id="f4c" style="display:inline-block"><input type="hidden" name="a" value="1"> <span style="display:inline-block;width:40px;height:10px"></span></div>
+<div style="position:relative;width:90px;height:40px"><div class="panel267" id="f5a" style="left:-9999px"><a href="#">About Project Gutenberg</a><a href="#" id="f5a2">Reading Options &amp; Kindle</a><a href="#">Search and browse</a><a href="#">FAQ</a></div></div>
+<div style="position:relative;width:90px;height:40px"><div class="panel267" id="f5b" style="left:0"><a href="#">About Project Gutenberg</a><a href="#" id="f5b2">Reading Options &amp; Kindle</a><a href="#">Search and browse</a><a href="#">FAQ</a></div></div>
+<div style="position:relative;width:500px;height:40px"><div class="panel267" id="f5c" style="left:-9999px"><a href="#">About Project Gutenberg</a><a href="#">Reading Options &amp; Kindle</a><a href="#">Search and browse</a><a href="#">FAQ</a></div></div>
+<div id="f6a" style="width:500px;line-height:1.6"><div style="display:inline-block;width:200px"><div style="display:flex;height:100px"><div style="flex:1 0 100px"><div style="height:70px"></div>item text</div></div></div></div>
+<div id="f6b" style="width:500px;line-height:1.6"><div style="display:inline-block;width:200px"><div style="display:flex;height:100px"><div style="flex:1 0 100px">only text</div></div></div></div>
+<div id="f6c" style="width:500px;line-height:1.6"><div style="display:inline-block;width:200px"><div style="height:80px"></div>base text</div></div>
+<table id="f7a" style="border-collapse:collapse;padding:20px;margin:0"><tbody id="f7a2"><tr><td style="padding:0"><div style="width:100px;height:100px"></div></td></tr></tbody></table>
+<table id="f7b" style="border-collapse:separate;padding:20px;margin:0"><tbody id="f7b2"><tr><td style="padding:0"><div style="width:100px;height:100px"></div></td></tr></tbody></table>
+<table id="f7c" style="border-collapse:collapse;padding:20px;margin:0"><tbody><tr><td style="padding:0"><div style="width:100px;height:50px"></div></td></tr><tr id="f7c2"><td style="padding:0"><div style="width:100px;height:50px"></div></td></tr></tbody></table>
+</body></html>
+""";
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
