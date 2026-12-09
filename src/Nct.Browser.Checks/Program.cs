@@ -20910,14 +20910,14 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
             "/reject-sw.js" => (200, "Content-Type: application/javascript",
                 "addEventListener('install', function (e) { e.waitUntil(Promise.reject(new Error('nope'))); });"),
             "/async-sw.js" => (200, "Content-Type: application/javascript",
-                "onfetch = function (e) { if (e.request.url.indexOf('/async-') >= 0) e.respondWith(fetch('/upstream.txt').then(function (r) { return r.text().then(function (t) { return new Response('async:' + t); }); })); };"),
+                "onfetch = function (e) { if (e.request.url.indexOf('/async/1') >= 0) e.respondWith(fetch('/async/upstream.txt').then(function (r) { return r.text().then(function (t) { return new Response('async:' + t); }); })); else if (e.request.url.indexOf('/async/upstream.txt') >= 0) e.respondWith(new Response('unexpected-interception')); };"),
             "/notfound-sw.js" => (200, "Content-Type: application/javascript",
                 "onfetch = function (e) { if (e.request.url.indexOf('/nf-') >= 0) e.respondWith(fetch('/missing-404')); };"),
             "/plain-sw.js" => (200, "Content-Type: text/plain", "onfetch = function (e) {};"),
             "/broken-sw.js" => (200, "Content-Type: application/javascript", "this is ((not valid javascript;"),
             "/a/sync" => (200, "Content-Type: text/plain", "network-a-sync"),
             "/fallthrough.txt" => (200, "Content-Type: text/plain", "network-fallthrough"),
-            "/upstream.txt" => (200, "Content-Type: text/plain", "upstream-body"),
+            "/async/upstream.txt" => (200, "Content-Type: text/plain", "upstream-body"),
             "/a/post" => (200, "Content-Type: text/plain", "post:POST"),
             "/v/data" => (200, "Content-Type: text/plain", "network-v-data"),
             "/nav/synth" => (200, "Content-Type: text/html", "<title>real-navsynth</title><p>real</p>"),
@@ -20981,8 +20981,9 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(await SW286("navigator.serviceWorker.register('/reject-sw.js', { scope: '/reject/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name; });") == "TypeError",
         "286: a rejected install waitUntil fails the version (register rejects)");
     Check(swView.ActiveServiceWorkerCount == 2, "286: the failed version leaves no realm behind");
-    Check(await SW286("navigator.serviceWorker.register('/async-sw.js', { scope: '/async/' }).then(function () { return fetch('/async/1').then(function (r) { return r.text(); }); }).then(function (t) { window.__sw286 = t; });") == "async:upstream-body",
-        "286: async respondWith settles through the worker's own fetch, which rides the checked transport unintercepted");
+    var swAsync = await SW286("navigator.serviceWorker.register('/async-sw.js', { scope: '/async/' }).then(function () { return fetch('/async/1').then(function (r) { return r.text(); }); }).then(function (t) { window.__sw286 = 'resolved:' + t; }, function (e) { window.__sw286 = 'rejected:' + (e && e.name) + ':' + (e && e.message); });");
+    Check(swAsync == "resolved:async:upstream-body",
+        "286: async respondWith settles through the worker's own fetch, which rides the checked transport unintercepted (saw: " + (swAsync ?? "pending") + ")");
     Check(await SW286("navigator.serviceWorker.register('/notfound-sw.js', { scope: '/nf/' }).then(function () { return fetch('/nf/1'); }).then(function (r) { window.__sw286 = r.status + ':' + r.ok; }, function (e) { window.__sw286 = 'threw:' + e.name; });") == "404:False",
         "286: a worker fetch the transport refuses (404) propagates the refusal to the page (saw: " + (swView.Evaluate("window.__sw286") as string ?? "none") + ")");
     Check(await SW286("navigator.serviceWorker.register('/nav-sw.js', { scope: '/nav/' }).then(function () { window.__sw286 = 'nav-reg-ok'; });") == "nav-reg-ok",
