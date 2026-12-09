@@ -488,6 +488,7 @@ Entries: 68 -- DONE 39 / PARTIAL 9 / OPEN 10 / SUPERSEDED 7 / DECISION OWED 0 / 
 | LC-66 | Comparison completeness tranche: duplicate pairing and layoutRect fixes | PARTIAL | implementation | Parts 1-2 fixed in tooling; Part 3 generation gap recorded not built | - |
 | LC-67 | Construction-state residuals: document.all, CSS-wide keywords, margin chain | DONE | implementation | Sections 159-161; dy -56 to 0, within tolerance 73 of 101 | - |
 | LC-68 | Box generation: SVG descendants and button internals built, section 162 | PARTIAL | implementation | fx-svg 54/54, fx-button 46/46; SVG text measured not built | - |
+| LC-69 | Layout-compare intermittent exception class: ungated dump walk racing the script thread (signatures 1-2) and the vertical-align:middle zero-height atomic (signature 3) | PARTIAL | investigation | Exception investigation 2026-12-08 (two mechanisms, abort-only blast radius); signature 3 fixed and pinned by section 268 (engine 6bc3b58); signatures 1-2 stay OPEN under the investigation's proposed fix (SyncRoot around BuildNctDump's walk in the App capture loop; the family's raw exceptions made retryable alongside IncoherentCaptureException, bounded by the existing three attempts) | - |
 
 ## scrolling-and-paint-performance.md
 
