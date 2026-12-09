@@ -164,6 +164,7 @@ nesting) while keeping fragments' real node ids?
 | D3 | `slotchange` never fires | honest: no distribution change can occur; listeners still register |
 | D4 | closed shadow content renders identically to open | spec-visible rendering is identical; mode gates script visibility only |
 | D5 | light children of a shadow host produce no boxes even when a matching slot exists | spec divergence WITHOUT distribution; recorded, resolved by the design in section 9 |
+| D6 | `adoptNode` of a shadow root throws a plain string, not a `HierarchyRequestError` | the shared `Guard` maps `InvalidOperationException` to a string exception; renaming the mapping is out of this sweep, so §283 pins only that it throws |
 
 ## Sources
 
