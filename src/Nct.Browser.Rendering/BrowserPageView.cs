@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
@@ -160,9 +160,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private readonly WorkBudget schedulerBudget;
 
+    private readonly object viewportGate = new();
+    private (double Width, double Height) requestedViewport;
+    private readonly TaskCompletionSource<bool> viewportReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Reports the host's actual layout viewport before navigation or paint.</summary>
+    public void SetViewport(double width, double height = 768)
+    {
+        if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width));
+        lock (viewportGate) requestedViewport = (width, height);
+        viewportReady.TrySetResult(true);
+    }
+
+    private (double Width, double Height) RequestedViewport()
+    {
+        lock (viewportGate) return requestedViewport;
+    }
+
+
     public BrowserPageView(BrowserSession session, Nct.Browser.Core.Resources.IResourceFetcher? fetcher = null, PageCapabilities? pageCapabilities = null, WorkBudgetCoordinator? workCoordinator = null, WorkBudget? workBudget = null)
     {
         this.session = session;
+        if (AppContext.GetData("Nct.Browser.InitialViewport") is ValueTuple<double, double> initialViewport)
+            SetViewport(initialViewport.Item1, initialViewport.Item2);
         this.fetcher = fetcher ?? session.ResourceFetcher;
         this.pageCapabilities = pageCapabilities ?? PageCapabilities.None;
         // The scheduler's TOTAL limits are process-wide: the
@@ -1460,7 +1481,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.ImageDiagnostics) BrowserDebugLog.Log("image", diagnostic);
-        context.ImageRevision++;
         Stage(context, "images");
     }
 
@@ -1530,7 +1550,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.ImageDiagnostics) BrowserDebugLog.Log("image", diagnostic);
-        context.ImageRevision++;
         Stage(context, "images");
     }
 
@@ -2698,6 +2717,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private async Task CollectAuthorStylesAsync(PageContext context, Uri? baseUri, CancellationToken cancellationToken, bool includeFonts = true)
     {
+        var previousSheets = SheetCollectionIdentity(context);
         context.AuthorSheets.Clear();
         context.AuthorSheetOrigins.Clear();
         context.AuthorSheetTexts.Clear();
@@ -2910,8 +2930,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (includeFonts) await CollectFontFacesAsync(context, cancellationToken);
         BrowserDebugLog.Log("style", $"collected {context.AuthorSheets.Count} author sheet(s), {context.AuthorSheets.Sum(sh => sh.Rules.Count)} rule(s), {context.StyleDiagnostics.Count} diagnostic(s)");
         foreach (var diagnostic in context.StyleDiagnostics) BrowserDebugLog.Log("style", diagnostic);
-        context.StyleRevision++;
+        if (!previousSheets.SequenceEqual(SheetCollectionIdentity(context)))
+            context.StyleRevision++;
     }
+
+    // Include ordered origins, text, base URLs and import contexts: identical
+    // source text under a different base or import condition is not identical CSS.
+    private static string[] SheetCollectionIdentity(PageContext context) =>
+        context.AuthorSheets.Select((sheet, i) => string.Join("\u001f",
+            context.AuthorSheetOrigins[i], context.AuthorSheetTexts[i], sheet.BaseUri?.ToString() ?? "",
+            string.Join("\u001e", context.AuthorSheetKeyframeSegments[i].Select(segment =>
+                segment.Text + "\u001d" + segment.Context)))).ToArray();
 
     // ---- Post-pass dynamic stylesheets -------------------------
     //
@@ -3374,7 +3403,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         LastViewportWidth > 0 ? LastViewportWidth : 1024,
         LastViewportHeight > 0 ? LastViewportHeight : 768);
 
-    private async Task CollectFontFacesAsync(PageContext context, CancellationToken cancellationToken)
+    private async Task<bool> CollectFontFacesAsync(PageContext context, CancellationToken cancellationToken)
     {
         if (context.Uri is null)
         {
@@ -3382,7 +3411,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // so seeded entries fail instead of pending forever
             // (ready would never settle). Silent — no new diagnostic.
             context.Fonts.MarkAllLoadingAsError("the page has no base URL to resolve the font source against");
-            return;
+            return false;
         }
         // Faces are gathered in declaration order, fetched
         // CONCURRENTLY (bounded, like stylesheets — the serial
@@ -3435,7 +3464,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 && string.Equals(f.Entry.Style, face.Style, StringComparison.OrdinalIgnoreCase));
             if (!shared) context.Fonts.MarkUnloaded(context.Fonts.GetOrAddRule(face));
         }
-        if (faces.Count == 0) return;
+        if (faces.Count == 0) return false;
         var gate = new SemaphoreSlim(4);
         var done = 0;
         async Task<(CssFontFaceRule Face, PageFontFace Entry, SKTypeface? Typeface, string? UsedUrl, string? Error, long Ms)> FetchFaceAsync((CssStylesheet Sheet, CssFontFaceRule Face, PageFontFace Entry) item)
@@ -3486,10 +3515,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
         }
         var results = await Task.WhenAll(faces.Select(FetchFaceAsync));
+        bool registered = false;
         foreach (var (face, entry, typeface, usedUrl, error, ms) in results)
         {
             if (typeface is not null)
             {
+                registered = true;
                 FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface, face.UnicodeRange);
                 context.Fonts.MarkLoaded(entry, typeface);
                 BrowserDebugLog.Log("font", $"registered @font-face '{face.Family}' ({face.Style} {face.WeightMin}-{face.WeightMax}) from {usedUrl} in {ms}ms");
@@ -3505,6 +3536,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // has wrapped it) resolves on the engine task queue.
             context.JsEngine?.NotifyFontFaceSettled(entry);
         }
+        return registered;
     }
 
     /// <summary>Starts font collection for a published context in
@@ -3522,11 +3554,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             try
             {
-                await CollectFontFacesAsync(context, context.Token);
+                var registered = await CollectFontFacesAsync(context, context.Token);
                 if (context.IsDisposed || context.Token.IsCancellationRequested) return;
-                context.StyleRevision++;
+                if (registered) context.StyleRevision++;
                 BrowserDebugLog.Log("font", $"font collection complete for gen={context.Generation} at {context.Clock.ElapsedMilliseconds}ms");
-                if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+                if (registered && ReferenceEquals(current, context)) ContentChanged?.Invoke();
             }
             catch (Exception ex) { BrowserDebugLog.Log("font", $"font collection failed: {ex.Message}"); }
         });
@@ -3591,7 +3623,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // of the script machinery (and of the JSC-availability
         // branch: a scriptless page on a JSC-less build deserves
         // its layout too).
-        if (context.Layout is null && ReferenceEquals(current, context))
+        if (ReferenceEquals(current, context))
         {
             // The pre-script layout checkpoint, timed separately
             // from script execution (responsiveness §2): on heavy
@@ -3600,7 +3632,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // alone cannot tell the two apart.
             var checkpointWatch = System.Diagnostics.Stopwatch.StartNew();
             ReportProgress(context, "Laying out", "before scripts");
-            Relayout(LastViewportWidth > 0 ? LastViewportWidth : 1024);
+            await viewportReady.Task.WaitAsync(context.Token);
+            // Select the viewport *inside* the layout gate: a paint may
+            // have requested a newer size while this checkpoint waited.
+            void CheckpointUnderLayoutGate(bool engineGateHeld)
+            {
+                lock (context.LayoutGate)
+                {
+                    while (true)
+                    {
+                        context.Token.ThrowIfCancellationRequested();
+                        var viewport = RequestedViewport();
+                        RelayoutCore(context, viewport.Width, viewport.Height, ungated: !engineGateHeld);
+                        if (RequestedViewport() == viewport) break;
+                    }
+                }
+            }
+            if (context.JsEngine?.SyncRoot is { } sync)
+            {
+                lock (sync) CheckpointUnderLayoutGate(true);
+            }
+            else CheckpointUnderLayoutGate(false);
             BrowserDebugLog.Log("script", $"pre-script layout checkpoint: {checkpointWatch.ElapsedMilliseconds}ms (gen={context.Generation})");
         }
         if (!JavaScriptCoreEngine.IsAvailable)
@@ -5340,6 +5392,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
     {
+        SetViewport(viewportWidth, viewportHeight);
         // Layout ownership (scrolling programme, Report 7, WS1).
         // Two serializers, two distinct jobs, always taken in this
         // order:
@@ -5422,6 +5475,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
         if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && context.LaidOutAnimationRevision == context.AnimationRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) { WheelTrace.Log("relayout cache-hit"); return context.Layout; }
+        if (WheelTrace.Enabled)
+        {
+            var reasons = new List<string>();
+            if (context.Layout is null) reasons.Add("no-layout");
+            if (context.LaidOutVersion != document.Version) reasons.Add("document-version");
+            if (context.LaidOutStyleRevision != context.StyleRevision) reasons.Add("style-revision");
+            if (context.LaidOutImageRevision != context.ImageRevision) reasons.Add("image-revision");
+            if (context.LaidOutFrameRevision != context.FrameRevision) reasons.Add("frame-revision");
+            if (context.LaidOutAnimationRevision != context.AnimationRevision) reasons.Add("animation-revision");
+            if (Math.Abs(context.LaidOutWidth - viewportWidth) >= 0.5) reasons.Add("viewport-width");
+            if (Math.Abs(context.LaidOutHeight - viewportHeight) >= 0.5) reasons.Add("viewport-height");
+            if (context.LaidOutInteraction != interaction) reasons.Add("interaction");
+            WheelTrace.Log($"relayout cache-miss gen={context.Generation} width={viewportWidth:F0} reasons={string.Join(",", reasons)}");
+        }
         // (The Report-1 latest-wins stale-width path was removed in
         // Report 2: it never engaged — the size signal and the paints
         // share the same UI thread — and the snapshot design
@@ -6501,6 +6568,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
+        SetViewport(viewportWidth);
         // Painting walks the document (transform composition, child
         // frames) as well as the layout snapshot: the same gate as
         // Relayout, held across the whole paint.

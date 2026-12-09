@@ -15,6 +15,9 @@ using Nct.Browser.Core.Scheduling;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
 
+// Checks are an explicit headless host with a 1024 x 768 viewport.
+AppContext.SetData("Nct.Browser.InitialViewport", (1024d, 768d));
+
 // Deterministic overlapping-navigation checks for the PageContext boundary.
 // A fake fetcher with TaskCompletionSource gates holds individual stages
 // (document fetch, stylesheet fetch, image fetch) open while a newer
@@ -1114,12 +1117,9 @@ else Console.WriteLine("skip: lexbor unavailable - late-stylesheet check not run
 {
     using var pView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()));
     await pView.NavigateAsync(new Uri("https://f.test/"));
-    // Image collection completes on a background pass now; wait for
-    // its revision bump before reading the snapshot's input identity.
-    for (int i = 0; i < 100 && (pView.GetSnapshot()?.ImageRevision ?? 0) < 1; i++) await Task.Delay(20);
     pView.Relayout(400, 300);
     var snap = pView.GetSnapshot();
-    Check(snap is not null && snap.Uri!.Contains("f.test") && snap.ViewportWidth == 400 && snap.FragmentCount == pView.Layout!.Fragments.Count && Math.Abs(snap.ContentHeight - pView.Layout.ContentHeight) < 0.01 && snap.DocumentVersion == pView.Document!.Version && snap.StyleRevision >= 1 && snap.ImageRevision >= 1, "snapshot: the typed snapshot describes the published layout and its inputs");
+    Check(snap is not null && snap.Uri!.Contains("f.test") && snap.ViewportWidth == 400 && snap.FragmentCount == pView.Layout!.Fragments.Count && Math.Abs(snap.ContentHeight - pView.Layout.ContentHeight) < 0.01 && snap.DocumentVersion == pView.Document!.Version && snap.StyleRevision == 0 && snap.ImageRevision == 0, "snapshot: empty style and image collections leave revisions unchanged");
     var nodeIds = new HashSet<string>(pView.Document.Descendants(pView.Document.DocumentNode).Select(n => n.Id));
     Check(pView.Layout.Fragments.All(f => f.SourceNodeId is null || nodeIds.Contains(f.SourceNodeId)), "snapshot: every fragment with a source maps to a node of the current document");
     Check(pView.Layout.Fragments.Where(f => f.Text is not null).All(f => f.SourceNodeId is not null && nodeIds.Contains(f.SourceNodeId)), "snapshot: every text fragment carries its text node's id");
@@ -7140,6 +7140,9 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable && File.Exi
     f110View.Evaluate("window.__seen = ''; document.fonts.forEach(function(f){ window.__seen += f.family + ':' + f.status + ';'; });");
     Check(await PStr("window.__seen") == "TestFace110:loaded;",
         "119: the @font-face entry reaches status loaded");
+    for (int i = 0; i < 100 && (f110View.GetSnapshot()?.StyleRevision ?? 0) < 2; i++) await Task.Delay(20);
+    Check(f110View.GetSnapshot()!.StyleRevision >= 2,
+        "relayout waste: a newly registered font advances the style revision");
     Check((bool?)f110View.Evaluate("document.fonts.check('16px TestFace110')") == true,
         "119: check() is true for the loaded @font-face family");
     // add/delete/has/size on a script-constructed face.
@@ -8989,6 +8992,59 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Console.WriteLine("Horizontal extended checks passed");
 }
 else Console.WriteLine("112: skipped (no Lexbor/JSC)");
+
+// Relayout-waste regression: a held first layout must be reused by the
+// script checkpoint at the actual host viewport, and script geometry must
+// describe that viewport, not the historic 1024px fallback.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var reuseView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    reuseView.SetViewport(1084, 768);
+    using var entered = new ManualResetEventSlim();
+    using var release = new ManualResetEventSlim();
+    int layoutCalls = 0;
+    var oldHook = BrowserPageView.RelayoutEnteredHook;
+    BrowserPageView.RelayoutEnteredHook = _ =>
+    {
+        if (Interlocked.Increment(ref layoutCalls) == 1) { entered.Set(); release.Wait(TimeSpan.FromSeconds(30)); }
+    };
+    Task? layoutTask = null;
+    reuseView.PagePublished += () =>
+    {
+        layoutTask = Task.Run(() => reuseView.Relayout(1084, 768));
+        if (!entered.Wait(TimeSpan.FromSeconds(30))) throw new Exception("first layout did not enter");
+    };
+    try
+    {
+        var load = Task.Run(() => reuseView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<style>body{margin:0} #target{width:50vw}</style><div id='target'>x</div><script>window.__checkpointWidth=document.getElementById('target').offsetWidth</script>")));
+        Check(entered.Wait(TimeSpan.FromSeconds(30)), "relayout waste: first real-viewport layout entered");
+        await Task.Delay(100);
+        release.Set();
+        await load.WaitAsync(TimeSpan.FromSeconds(30));
+        await layoutTask!;
+        Check(layoutCalls == 1, $"relayout waste: checkpoint reused one in-flight layout (passes={layoutCalls})");
+        Check(Convert.ToDouble(reuseView.Evaluate("window.__checkpointWidth")) == 542,
+            "relayout waste: script geometry uses the 1084px viewport");
+        var beforeRecollection = reuseView.GetSnapshot()!;
+        Check(beforeRecollection.StyleRevision == 1 && beforeRecollection.ImageRevision == 0,
+            "relayout waste: identical styles and empty fonts/images do not advance revisions");
+        var collect = typeof(BrowserPageView).GetMethod("CollectAuthorStylesAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        async Task CollectAgain() => await (Task)collect.Invoke(reuseView, new object?[] { reuseView.CurrentContext!, null, CancellationToken.None, false })!;
+        await CollectAgain();
+        Check(reuseView.GetSnapshot()!.StyleRevision == beforeRecollection.StyleRevision,
+            "relayout waste: unchanged stylesheet recollection preserves revision");
+        var doc = reuseView.Document!;
+        var extra = doc.CreateElement("style");
+        doc.Insert(extra, doc.CreateText("#target { color: red }"));
+        doc.Insert(doc.DocumentNode.Children[0], extra);
+        await CollectAgain();
+        Check(reuseView.GetSnapshot()!.StyleRevision == beforeRecollection.StyleRevision + 1,
+            "relayout waste: changed stylesheet recollection advances revision");
+
+    }
+    finally { release.Set(); BrowserPageView.RelayoutEnteredHook = oldHook; }
+}
 
 // ---- 113. Layout ownership (scrolling programme, Report 7, WS1):
 // the deterministic regression for the Report 6 lifecycle defect -
