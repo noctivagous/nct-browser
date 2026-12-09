@@ -98,6 +98,8 @@ internal sealed class PageAnimationState
                     animations[key] = record;
                 }
                 record.Resync(spec, rule, now);
+                if (record.NodeId is null) continue;
+                if (record.KeyframesRule is not { } effectiveRule) continue;
                 var local = record.Current(now);
                 var sample = AnimationClock.Sample(record.TimingSnapshot(), local);
                 if (sample.Phase == AnimationPhase.None) continue;
@@ -108,9 +110,10 @@ internal sealed class PageAnimationState
                     animations.Remove(key);
                     continue;
                 }
-                foreach (var (property, value) in SampleKeyframes(rule, sample.Progress))
+                foreach (var (property, value) in SampleKeyframes(effectiveRule, sample.Progress, record.TimingSnapshot().Timing))
                 {
-                    if (!next.TryGetValue(nodeId, out var props)) next[nodeId] = props = new(StringComparer.OrdinalIgnoreCase);
+                    var target = record.NodeId;
+                    if (!next.TryGetValue(target, out var props)) next[target] = props = new(StringComparer.OrdinalIgnoreCase);
                     props[property] = value;
                 }
             }
@@ -160,7 +163,7 @@ internal sealed class PageAnimationState
     public List<AnimationSnapshot> GetAnimations(string? nodeId, TimeSpan now, bool subtree, Func<string, IEnumerable<string>>? descendants = null)
     {
         var result = new List<AnimationSnapshot>();
-        bool Own(string id) => nodeId is null || (subtree
+        bool Own(string? id) => nodeId is null || (subtree
             ? id == nodeId || descendants?.Invoke(nodeId)?.Contains(id) == true
             : id == nodeId);
         foreach (var record in transitions.Values.Where(t => Own(t.NodeId)).OrderBy(t => t.Sequence))
@@ -409,11 +412,14 @@ internal sealed class PageAnimationState
         return true;
     }
 
-    /// <summary>Jumps a CSS animation to its end. Transitions
-    /// expose no seek, so finish() on one reads back false.</summary>
+    /// <summary>Jumps a CSS animation to its end. A transition
+    /// finishes by completing now (it drops from the listing like
+    /// a naturally ended one, per the §116 contract).</summary>
     public bool FinishCssAnimation(string id, TimeSpan now, out string? error)
     {
         error = null;
+        foreach (var key in transitions.Keys.ToArray())
+            if (transitions[key].Id == id) { transitions.Remove(key); return true; }
         var record = animations.Values.FirstOrDefault(a => a.Id == id);
         if (record is null) return false;
         double active = record.TimingSnapshot().Duration.TotalSeconds * record.TimingSnapshot().Iterations;
@@ -428,17 +434,148 @@ internal sealed class PageAnimationState
         return record.Seek(TimeSpan.FromSeconds(spec.Delay.TotalSeconds + active), now);
     }
 
+    /// <summary>Samples one transition now for commitStyles.</summary>
+    public Dictionary<string, string>? SampleTransitionNow(string id, TimeSpan now)
+    {
+        var record = transitions.Values.FirstOrDefault(t => t.Id == id);
+        if (record is null) return null;
+        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [record.Property] = SampleTransitionValue(record, now),
+        };
+    }
+
+    public string? TransitionNode(string id) =>
+        transitions.Values.FirstOrDefault(t => t.Id == id)?.NodeId;
+
+    /// <summary>Replaces a CSS record's effect (the CSS-side write
+    /// path): keyframes resolve like script ones, timing maps onto
+    /// an AnimationSpec. The record stays in its stylesheet slot
+    /// under its stable id; the name and style-driven pause stay
+    /// with the stylesheet.</summary>
+    public bool SetCssEffect(string id, List<ScriptKeyframeData> keyframes, ScriptTimingData timing, out string? error)
+    {
+        error = null;
+        var record = animations.Values.FirstOrDefault(a => a.Id == id);
+        if (record is null) return false;
+        record.RuleOverride = new CssKeyframesRule(record.Name, ScriptKeyframeSampling.Resolve(keyframes.Select(k =>
+            new UnresolvedScriptKeyframe(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList())
+            .Select(k => new CssKeyframeStop(k.Offset,
+                new Dictionary<string, string>(k.Declarations, StringComparer.Ordinal),
+                k.EasingText, k.Composite)).ToList());
+        record.TimingOverride = CssSpecFrom(timing, record.Name);
+        record.ApplyEffectiveTiming(record.TimingOverride);
+        return true;
+    }
+
+    /// <summary>Clears a CSS record's effect overrides (setting
+    /// effect null returns the record to the stylesheet).</summary>
+    public bool ClearCssEffect(string id)
+    {
+        var record = animations.Values.FirstOrDefault(a => a.Id == id);
+        if (record is null) return false;
+        record.RuleOverride = null;
+        record.TimingOverride = null;
+        return true;
+    }
+
+    /// <summary>Retargets a CSS record (effect-target assignment).
+    /// Null detaches: the record keeps its slot and timing but
+    /// samples nowhere until retargeted.</summary>
+    public bool SetCssEffectTarget(string id, string? nodeId)
+    {
+        var record = animations.Values.FirstOrDefault(a => a.Id == id);
+        if (record is null) return false;
+        record.NodeId = nodeId;
+        return true;
+    }
+
+    public ComputedTimingSnapshot? GetComputedCssTiming(string id, TimeSpan now)
+    {
+        var record = animations.Values.FirstOrDefault(a => a.Id == id);
+        return record?.ComputedTiming(now);
+    }
+
+    /// <summary>Reads a CSS record's synthesis data for the
+    /// script-visible effect object (Chrome 158 shapes: the
+    /// effect timing easing reads "linear"; the animation-level
+    /// easing is distributed onto keyframes that declare none;
+    /// per-keyframe composite has no CSS syntax and reads
+    /// "auto"; the timing-function declaration itself is not a
+    /// property and is stripped from the frames).</summary>
+    public IAnimationBridge.CssEffectSnapshot? GetCssEffect(string id)
+    {
+        var record = animations.Values.FirstOrDefault(a => a.Id == id);
+        if (record is null || record.KeyframesRule is null) return null;
+        var spec = record.TimingSnapshot();
+        return new(record.NodeId, record.KeyframesRule.Stops.Select(s =>
+        {
+            var decls = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (property, value) in s.Declarations)
+                if (!string.Equals(property, "animation-timing-function", StringComparison.Ordinal))
+                    decls[property] = value;
+            return new ScriptKeyframeData(s.Offset, decls, s.Easing ?? spec.EasingText, s.Composite);
+        }).ToList(), new ScriptTimingData(false,
+            spec.Duration.TotalMilliseconds, spec.Delay.TotalMilliseconds, 0,
+            FillText(spec.Fill), 0, spec.Iterations, double.IsPositiveInfinity(spec.Iterations),
+            DirectionText(spec.Direction), "linear", "replace", "replace"));
+    }
+
+    private static string FillText(AnimationFillMode fill) => fill switch
+    {
+        AnimationFillMode.Forwards => "forwards",
+        AnimationFillMode.Backwards => "backwards",
+        AnimationFillMode.Both => "both",
+        _ => "none",
+    };
+
+    private static string DirectionText(AnimationDirection direction) => direction switch
+    {
+        AnimationDirection.Reverse => "reverse",
+        AnimationDirection.Alternate => "alternate",
+        AnimationDirection.AlternateReverse => "alternate-reverse",
+        _ => "normal",
+    };
+
+    private static AnimationSpec CssSpecFrom(ScriptTimingData timing, string name)
+    {
+        if (!TimingFunction.TryParseEasing(timing.Easing, out var fn, out var easingText))
+        {
+            fn = TimingFunction.Identity;
+            easingText = "linear";
+        }
+        var direction = timing.Direction switch
+        {
+            "reverse" => AnimationDirection.Reverse,
+            "alternate" => AnimationDirection.Alternate,
+            "alternate-reverse" => AnimationDirection.AlternateReverse,
+            _ => AnimationDirection.Normal,
+        };
+        var fill = timing.Fill switch
+        {
+            "forwards" => AnimationFillMode.Forwards,
+            "backwards" => AnimationFillMode.Backwards,
+            "both" => AnimationFillMode.Both,
+            _ => AnimationFillMode.None,
+        };
+        return new(name,
+            TimeSpan.FromMilliseconds(timing.DurationIsAuto ? 0 : Math.Max(0, timing.DurationMs)),
+            TimeSpan.FromMilliseconds(timing.DelayMs),
+            timing.InfiniteIterations ? double.PositiveInfinity : Math.Max(0, timing.Iterations),
+            direction, fill, fn, false, TimeSpan.Zero, 0, easingText);
+    }
+
     /// <summary>Samples one CSS animation now for commitStyles
     /// (the rule the record synced against is retained).</summary>
     public Dictionary<string, string>? SampleCssNow(string id, TimeSpan now)
     {
         var record = animations.Values.FirstOrDefault(a => a.Id == id);
-        if (record is null || record.KeyframesRule is null) return null;
+        if (record is null || record.KeyframesRule is null || record.NodeId is null) return null;
         var spec = record.TimingSnapshot();
         var sample = AnimationClock.Sample(spec, record.Current(now));
         if (sample.Phase is AnimationPhase.None) return null;
         if (sample.Phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None) return null;
-        return SampleKeyframes(record.KeyframesRule, sample.Progress);
+        return SampleKeyframes(record.KeyframesRule, sample.Progress, spec.Timing);
     }
 
     /// <summary>Resolves script keyframes without a record (a
@@ -499,7 +636,8 @@ internal sealed class PageAnimationState
 
     // ---- keyframe sampling -------------------------------------------
 
-    private static Dictionary<string, string> SampleKeyframes(CssKeyframesRule rule, double progress)
+    private static Dictionary<string, string> SampleKeyframes(
+        CssKeyframesRule rule, double progress, TimingFunction fallbackEasing)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (rule.Stops.Count == 0) return result;
@@ -516,7 +654,10 @@ internal sealed class PageAnimationState
             // Nearest stops defining the property on each side (a stop
             // that omits the property holds its neighbor's value, a
             // standard simplification of the underlying-value rule).
-            (double Offset, string Raw)? lower = null, upper = null;
+            // The lower stop's own easing paces the segment (CSS: the
+            // timing function in a keyframe applies from that
+            // keyframe on); stops without one use the animation level.
+            (string? Ease, double Offset, string Raw)? lower = null, upper = null;
             foreach (var stop in rule.Stops)
             {
                 string? raw = stop.Declarations.TryGetValue(property, out var direct) ? direct : null;
@@ -529,8 +670,8 @@ internal sealed class PageAnimationState
                         raw = expanded.Value;
                 }
                 if (raw is null) continue;
-                if (stop.Offset <= progress) lower = (stop.Offset, raw);
-                if (stop.Offset >= progress && upper is null) upper = (stop.Offset, raw);
+                if (stop.Offset <= progress) lower = (stop.Easing, stop.Offset, raw);
+                if (stop.Offset >= progress && upper is null) upper = (stop.Easing, stop.Offset, raw);
             }
             string? value = (lower, upper) switch
             {
@@ -539,11 +680,19 @@ internal sealed class PageAnimationState
                 (null, { } hi) => hi.Raw,
                 ({ } lo, { } hi) when lo.Offset == hi.Offset => hi.Raw,
                 ({ } lo, { } hi) => ValueInterpolator.Interpolate(property, lo.Raw, hi.Raw,
-                    (progress - lo.Offset) / (hi.Offset - lo.Offset)),
+                    EaseSegment((progress - lo.Offset) / (hi.Offset - lo.Offset), lo.Ease, fallbackEasing)),
             };
             if (value is not null) result[property] = value;
         }
         return result;
+    }
+
+    private static double EaseSegment(double fraction, string? stopEasing, TimingFunction fallback)
+    {
+        if (stopEasing is not null
+            && TimingFunction.TryParseEasing(stopEasing, out var fn, out _))
+            return fn.Evaluate(fraction);
+        return fallback.Evaluate(fraction);
     }
 
     // ---- transitions ---------------------------------------------------
@@ -763,7 +912,7 @@ internal sealed class PageAnimationState
         };
 
         public AnimationSpec TimingSnapshot() => new("", Duration, Delay, Iterations, Direction,
-            FillBehavior(), Timing, false, EndDelay, IterationStart);
+            FillBehavior(), Timing, false, EndDelay, IterationStart, TimingText);
 
         public string PlayState(double tlNowMs)
         {
@@ -859,9 +1008,14 @@ internal sealed class PageAnimationState
     private sealed class ActiveCssAnimation(
         string nodeId, int index, string name, TimeSpan start) : IAnimatable
     {
-        public string Id => $"css:{NodeId}:{Index}";
+        /// <summary>Stable across effect-target retargets (the
+        /// record keeps its stylesheet slot -- the key stays).</summary>
+        public string Id { get; } = $"css:{nodeId}:{index}";
         public long Generation { get; set; }
-        public string NodeId { get; } = nodeId;
+        /// <summary>Retargetable by effect-target assignment (the
+        /// record keeps its stylesheet slot -- the key stays).
+        /// Null detaches: the slot reconciles but nothing samples.</summary>
+        public string? NodeId { get; set; } = nodeId;
         public int Index { get; } = index;
         public string Name { get; private set; } = name;
         public TimeSpan Start { get; private set; } = start;
@@ -871,6 +1025,7 @@ internal sealed class PageAnimationState
         private AnimationDirection direction;
         private AnimationFillMode fill;
         private TimingFunction timing = TimingFunction.Identity;
+        private string easingText = "linear";
         private bool scriptPaused;
         private bool stylePaused;
         private bool frozen;
@@ -881,18 +1036,35 @@ internal sealed class PageAnimationState
         /// records).</summary>
         public bool PendingTask { get; set; }
 
-        public CssKeyframesRule? KeyframesRule => keyframes;
+        /// <summary>Effect-assignment overrides (the CSS-side write
+        /// path): when set, the stylesheet no longer resyncs that
+        /// member -- the record is effect-driven. The name and the
+        /// style-driven pause always stay with the stylesheet.</summary>
+        public CssKeyframesRule? RuleOverride { get; set; }
+        public AnimationSpec? TimingOverride { get; set; }
+
+        public CssKeyframesRule? KeyframesRule => RuleOverride ?? keyframes;
+
+        /// <summary>Copies the effective timing onto the sampling
+        /// fields (called from Resync and from the effect write
+        /// path, so overrides apply without waiting for the next
+        /// stylesheet pass).</summary>
+        public void ApplyEffectiveTiming(AnimationSpec effective)
+        {
+            duration = effective.Duration;
+            delay = effective.Delay;
+            iterations = effective.Iterations;
+            direction = effective.Direction;
+            fill = effective.Fill;
+            timing = effective.Timing;
+            easingText = effective.EasingText;
+        }
 
         public void Resync(AnimationSpec spec, CssKeyframesRule rule, TimeSpan now)
         {
             Name = spec.Name;
-            keyframes = rule;
-            duration = spec.Duration;
-            delay = spec.Delay;
-            iterations = spec.Iterations;
-            direction = spec.Direction;
-            fill = spec.Fill;
-            timing = spec.Timing;
+            if (RuleOverride is null) keyframes = rule;
+            ApplyEffectiveTiming(TimingOverride ?? spec);
             stylePaused = spec.Paused;
             bool wantFrozen = stylePaused || scriptPaused;
             if (wantFrozen && !frozen) hold = Current(now);
@@ -902,11 +1074,49 @@ internal sealed class PageAnimationState
 
         public AnimationSpec TimingSnapshot() =>
             new(Name, duration, delay, iterations, direction, fill, timing, stylePaused || scriptPaused,
-                TimeSpan.Zero, 0);
+                TimeSpan.Zero, 0, easingText);
 
         public AnimationFillMode FillSnapshot() => fill;
 
         public TimeSpan Current(TimeSpan now) => frozen ? hold : now - Start;
+
+        /// <summary>Live computed timing (the effect.getComputedTiming
+        /// read): end/active from the effective timing, the local
+        /// time with its directed eased progress and iteration when
+        /// the record samples in the active phase (mirrors the
+        /// script computed read; CSS has no endDelay or
+        /// iterationStart).</summary>
+        public ComputedTimingSnapshot ComputedTiming(TimeSpan now)
+        {
+            double local = Current(now).TotalMilliseconds;
+            double dur = duration.TotalSeconds;
+            double active = double.IsNaN(dur * iterations) ? 0 : dur * iterations;
+            double end = (delay.TotalSeconds + active) * 1000;
+            double? progress = null;
+            double? iteration = null;
+            var sample = AnimationClock.Sample(TimingSnapshot(), Current(now));
+            if (sample.Phase == AnimationPhase.Active)
+            {
+                double shifted = dur > 0 ? (local / 1000 - delay.TotalSeconds) / dur : 0;
+                iteration = Math.Floor(shifted);
+                double directed = Math.Clamp(shifted - iteration.Value, 0, 1);
+                bool reversed = direction switch
+                {
+                    AnimationDirection.Reverse => true,
+                    AnimationDirection.Alternate => ((long)iteration.Value % 2) == 1,
+                    AnimationDirection.AlternateReverse => ((long)iteration.Value % 2) == 0,
+                    _ => false,
+                };
+                if (reversed) directed = 1 - directed;
+                progress = timing.Evaluate(directed);
+            }
+            return new(end, double.IsPositiveInfinity(end) ? double.PositiveInfinity : end - delay.TotalMilliseconds,
+                local, progress, iteration, new ScriptTimingSnapshot(
+                    false, duration.TotalMilliseconds, delay.TotalMilliseconds, 0,
+                    FillText(fill), 0, double.IsPositiveInfinity(iterations) ? 0 : iterations,
+                    double.IsPositiveInfinity(iterations), DirectionText(direction),
+                    easingText, "replace", "replace"));
+        }
 
         public string ScriptPlayState(TimeSpan now)
         {

@@ -24,8 +24,11 @@ namespace Nct.Browser.Rendering;
 
 /// <summary>One keyframe stop: an offset in [0,1] with its declarations
 /// (property names normalized exactly like the cascade: ASCII-lowercased,
-/// custom properties case-sensitive).</summary>
-internal sealed record CssKeyframeStop(double Offset, Dictionary<string, string> Declarations);
+/// custom properties case-sensitive). Easing is the stop's own
+/// `animation-timing-function` (null when the block declares none --
+/// synthesis falls back to the animation-level easing); composite
+/// has no CSS syntax and always reads "auto".</summary>
+internal sealed record CssKeyframeStop(double Offset, Dictionary<string, string> Declarations, string? Easing, string Composite);
 
 /// <summary>A parsed @keyframes rule: name plus stops sorted by offset.
 /// Stops sharing an offset are merged (later declarations win per
@@ -180,7 +183,10 @@ internal static class KeyframesParser
                 foreach (var (property, value) in declarations) merged[property] = value;
             }
         }
-        return byOffset.Select(kv => new CssKeyframeStop(kv.Key, kv.Value)).ToList();
+        return byOffset.Select(kv => new CssKeyframeStop(kv.Key, kv.Value,
+            kv.Value.TryGetValue("animation-timing-function", out var easing)
+                && TimingFunction.TryParseEasing(easing, out _, out var normalized) ? normalized : null,
+            "auto")).ToList();
     }
 
     private static List<double> ParseSelectors(string selector)
@@ -217,6 +223,14 @@ internal static class KeyframesParser
         }
         return result;
     }
+
+    /// <summary>Comma-splits a shorthand/longhand list without
+    /// breaking parenthesised functions (cubic-bezier, steps,
+    /// linear all contain commas).</summary>
+    internal static List<string> SplitCommaTopLevel(string? source) =>
+        string.IsNullOrWhiteSpace(source)
+            ? []
+            : SplitTopLevel(source, ',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
 
     private static IEnumerable<string> SplitTopLevel(string text, char separator)
     {
@@ -604,11 +618,12 @@ internal sealed record AnimationSpec(
     TimingFunction Timing,
     bool Paused,
     TimeSpan EndDelay,
-    double IterationStart)
+    double IterationStart,
+    string EasingText)
 {
     public static readonly AnimationSpec Default = new("none", TimeSpan.Zero, TimeSpan.Zero,
         1, AnimationDirection.Normal, AnimationFillMode.None, TimingFunction.Identity, false,
-        TimeSpan.Zero, 0);
+        TimeSpan.Zero, 0, "linear");
 }
 
 /// <summary>Parses the animation shorthand and longhands out of a
@@ -626,7 +641,7 @@ internal static class AnimationSpecParser
         if (names.Count > 0)
             items = names.Select(name => AnimationSpec.Default with { Name = name.Trim() }).ToList();
         else if (style.TryGetValue("animation", out var shorthand))
-            items = shorthand.Split(',').Select(ParseShorthandItem).ToList();
+            items = KeyframesParser.SplitCommaTopLevel(shorthand).Select(ParseShorthandItem).ToList();
         else
             return [];
         if (items.Count == 0) return [];
@@ -652,8 +667,9 @@ internal static class AnimationSpecParser
                 "both" => AnimationFillMode.Both,
                 _ => AnimationFillMode.None,
             });
-        var timings = SplitList(style.TryGetValue("animation-timing-function", out var tf) ? tf : null)
-            .Select(TimingFunction.Parse).ToList();
+        var timingTexts = SplitList(style.TryGetValue("animation-timing-function", out var tf) ? tf : null);
+        var timings = timingTexts.Select(TimingFunction.Parse).ToList();
+        var timingNames = timingTexts.Select(NormalizeEasingText).ToList();
         var pausedFlags = ParseKeywords(style, "animation-play-state", t => t == "paused");
         return items.Select((item, index) => item with
         {
@@ -663,6 +679,7 @@ internal static class AnimationSpecParser
             Direction = directions.Count == 0 ? item.Direction : Cycle(directions, index, AnimationDirection.Normal),
             Fill = fills.Count == 0 ? item.Fill : Cycle(fills, index, AnimationFillMode.None),
             Timing = timings.Count == 0 ? item.Timing : Cycle(timings, index, TimingFunction.Identity),
+            EasingText = timingNames.Count == 0 ? item.EasingText : Cycle(timingNames, index, "linear"),
             Paused = pausedFlags.Count == 0 ? item.Paused : Cycle(pausedFlags, index, false),
         }).ToList();
     }
@@ -718,9 +735,16 @@ internal static class AnimationSpecParser
             Direction = direction,
             Fill = fill,
             Timing = timing is null ? TimingFunction.Identity : TimingFunction.Parse(timing),
+            EasingText = timing is null ? "linear" : NormalizeEasingText(timing),
             Paused = paused,
         };
     }
+
+    /// <summary>Canonical serialised easing text (keywords
+    /// lowercased, functions canonicalised); unparsable text
+    /// fails open to "linear", matching TimingFunction.Parse.</summary>
+    internal static string NormalizeEasingText(string? source) =>
+        TimingFunction.TryParseEasing(source, out _, out var normalized) ? normalized : "linear";
 
     private static List<string> Tokenize(string text)
     {
@@ -758,10 +782,7 @@ internal static class AnimationSpecParser
             or "step-start" or "step-end"
             || lower.StartsWith("cubic-bezier(") || lower.StartsWith("steps(") || lower.StartsWith("linear(");
 
-    private static List<string> SplitList(string? source) =>
-        string.IsNullOrWhiteSpace(source)
-            ? []
-            : source.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
+    private static List<string> SplitList(string? source) => KeyframesParser.SplitCommaTopLevel(source);
 
     private static List<TimeSpan> ParseTimes(IReadOnlyDictionary<string, string> style, string property, TimeSpan fallback)
     {
@@ -817,7 +838,7 @@ internal static class TransitionSpecParser
         if (properties.Count > 0)
             items = properties.Select(property => new TransitionSpec(property.Trim(), TimeSpan.Zero, TimeSpan.Zero, TimingFunction.Identity)).ToList();
         else if (style.TryGetValue("transition", out var shorthand))
-            items = shorthand.Split(',').Select(ParseShorthandItem).ToList();
+            items = KeyframesParser.SplitCommaTopLevel(shorthand).Select(ParseShorthandItem).ToList();
         else
             return [];
         if (items.Count == 0) return [];
@@ -860,10 +881,7 @@ internal static class TransitionSpecParser
             or "step-start" or "step-end"
             || lower.StartsWith("cubic-bezier(") || lower.StartsWith("steps(") || lower.StartsWith("linear(");
 
-    private static List<string> SplitList(string? source) =>
-        string.IsNullOrWhiteSpace(source)
-            ? []
-            : source.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
+    private static List<string> SplitList(string? source) => KeyframesParser.SplitCommaTopLevel(source);
 
     private static List<TimeSpan> ParseTimes(IReadOnlyDictionary<string, string> style, string property)
     {

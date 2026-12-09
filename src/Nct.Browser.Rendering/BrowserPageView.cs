@@ -334,6 +334,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return current is not null && current.Animations.FinishCssAnimation(id, AnimationNow, out error);
     }
 
+    internal IAnimationBridge.CssEffectSnapshot? GetCssPageEffect(string id) =>
+        current?.Animations.GetCssEffect(id);
+
+    internal bool SetCssPageEffect(string id, List<ScriptKeyframeData> keyframes, ScriptTimingData timing, out string? error)
+    {
+        error = null;
+        return current is not null && current.Animations.SetCssEffect(id, keyframes, timing, out error);
+    }
+
+    internal bool ClearCssPageEffect(string id) =>
+        current is not null && current.Animations.ClearCssEffect(id);
+
+    internal bool SetCssPageEffectTarget(string id, string? nodeId) =>
+        current is not null && current.Animations.SetCssEffectTarget(id, nodeId);
+
+    internal ComputedTimingSnapshot? GetComputedCssPageTiming(string id) =>
+        current is not null ? current.Animations.GetComputedCssTiming(id, AnimationNow) : null;
+
     internal IReadOnlyList<ScriptKeyframeSnapshot> ResolvePageKeyframes(List<ScriptKeyframeData> keyframes) =>
         current is not null ? current.Animations.ResolveKeyframes(keyframes) : [];
 
@@ -357,10 +375,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         if (current?.Document is not { } document) return false;
         var values = current.Animations.SampleCssNow(id, AnimationNow);
-        if (values is null) return false;
-        // The CSS record ids carry their node and index.
-        var nodeId = FindCssAnimationNode(id);
-        if (nodeId is null) return false;
+        string? nodeId = values is null ? null : FindCssAnimationNode(id);
+        if (values is null)
+        {
+            // Transitions commit their running value the same way.
+            values = current.Animations.SampleTransitionNow(id, AnimationNow);
+            nodeId = values is null ? null : current.Animations.TransitionNode(id);
+        }
+        if (values is null || nodeId is null) return false;
         return MergePageStyle(document, nodeId, values);
     }
 
@@ -5453,6 +5475,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public bool CommitCssAnimationStyles(string animationId) =>
             view.CommitCssPageAnimationStyles(animationId);
+
+        public IAnimationBridge.CssEffectSnapshot? GetCssEffect(string animationId) =>
+            view.GetCssPageEffect(animationId);
+
+        public bool SetCssEffect(string animationId, List<ScriptKeyframeData> keyframes, ScriptTimingData timing, out string? error) =>
+            view.SetCssPageEffect(animationId, keyframes, timing, out error);
+
+        public bool ClearCssEffect(string animationId) => view.ClearCssPageEffect(animationId);
+
+        public bool SetCssEffectTarget(string animationId, string? nodeId) =>
+            view.SetCssPageEffectTarget(animationId, nodeId);
+
+        public ComputedTimingSnapshot? GetComputedCssTiming(string animationId) =>
+            view.GetComputedCssPageTiming(animationId);
 
         public IReadOnlyList<ScriptKeyframeSnapshot> ResolveKeyframes(List<ScriptKeyframeData> keyframes) =>
             view.ResolvePageKeyframes(keyframes);

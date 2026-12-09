@@ -7649,11 +7649,41 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
-        // CSS effects are not synthesised (named gap: the easing
-        // text the timing serialisation needs is dropped by the CSS
-        // parser); script effects return their live object.
+        // Script effects return their live object. A CSS record's
+        // effect is synthesised from its rule and effective timing
+        // (Chrome 158 shapes) and cached per record generation, so
+        // repeated reads keep object identity until the record
+        // renames or cancels.
         if (target.Js?.Effect is { } effect && effect.Wrapper != IntPtr.Zero) return effect.Wrapper;
+        if (target.Js is null)
+        {
+            var snap = target.Bindings.LookupAnimation(target);
+            if (snap is { Kind: "CSSAnimation" }) return target.Bindings.CssEffectWrapper(snap);
+        }
         return JSValueMakeNull(ctx);
+    }
+
+    private IntPtr CssEffectWrapper(AnimationSnapshot snap)
+    {
+        var key = $"cssfx:{snap.Id}#{snap.Generation}";
+        if (cssEffectByRecord.TryGetValue(key, out var cached) && cached.Wrapper != IntPtr.Zero) return cached.Wrapper;
+        var data = animations?.GetCssEffect(snap.Id);
+        if (data is null) return JSValueMakeNull(context);
+        var state = new JsEffectState(this)
+        {
+            TargetNodeId = data.NodeId,
+            Keyframes = data.Keyframes.Select(k => new InputKeyframe(
+                k.Offset, k.Declarations, k.Easing, k.Composite)).ToList(),
+            Timing = data.Timing,
+            CssRecordId = snap.Id,
+            CssGeneration = snap.Generation,
+        };
+        TrackCssEffectUser(state, snap.Id, snap.Generation);
+        var handle = GCHandle.Alloc(new JsEffectHolder(state));
+        state.Wrapper = JSObjectMake(context, keyframeEffectClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, state.Wrapper);
+        cssEffectByRecord[key] = state;
+        return state.Wrapper;
     }
 
     private static bool SetAnimationEffect(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -7689,10 +7719,52 @@ internal sealed class DomBindings : IDisposable
             else if (js.BridgeId is not null)
                 target.Bindings.animations?.SetScriptTarget(js.BridgeId, null, hasEffect: false);
             target.Bindings.SettleAllScriptAnimations();
+            return true;
         }
-        // Assigning a CSS animation's effect needs rule mutation
-        // (named gap); the assignment is a no-op there.
+        // A CSS animation adopts the assigned effect onto its own
+        // record (same objects, same clock): the effect's frames
+        // and timing become that record's overrides, and later
+        // mutations of a shared effect push to every record using
+        // it. Null returns the record to the stylesheet.
+        var snap = target.Bindings.LookupAnimation(target);
+        if (snap is { Kind: "CSSAnimation" })
+        {
+            if (!JSValueIsNull(ctx, value) && !JSValueIsUndefined(ctx, value))
+            {
+                if (!JSValueIsObject(ctx, value) || JsEffectHolderOf(value) is not { } holder)
+                {
+                    exception = target.Bindings.MakeNamedError("TypeError", "Animation effect must be a KeyframeEffect or null.");
+                    return true;
+                }
+                target.Bindings.AssignCssEffect(snap, holder.State);
+            }
+            else target.Bindings.ClearCssEffectAssignment(snap);
+            target.Bindings.SettleAllScriptAnimations();
+        }
         return true;
+    }
+
+    private void AssignCssEffect(AnimationSnapshot snap, JsEffectState effect)
+    {
+        var key = $"cssfx:{snap.Id}#{snap.Generation}";
+        if (cssEffectByRecord.TryGetValue(key, out var old) && !ReferenceEquals(old, effect))
+            UntrackCssEffectUser(old, snap.Id);
+        cssEffectByRecord[key] = effect;
+        effect.CssRecordId = snap.Id;
+        effect.CssGeneration = snap.Generation;
+        TrackCssEffectUser(effect, snap.Id, snap.Generation);
+        PushEffectToUsers(effect);
+    }
+
+    private void ClearCssEffectAssignment(AnimationSnapshot snap)
+    {
+        var key = $"cssfx:{snap.Id}#{snap.Generation}";
+        if (cssEffectByRecord.TryGetValue(key, out var old))
+        {
+            UntrackCssEffectUser(old, snap.Id);
+            cssEffectByRecord.Remove(key);
+        }
+        animations?.ClearCssEffect(snap.Id);
     }
 
     private static IntPtr GetAnimationTimeline(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -8111,6 +8183,19 @@ internal sealed class DomBindings : IDisposable
             owner = state.Bindings.animationObservers.Values.FirstOrDefault(s => s.Js?.Effect == state && s.Js?.BridgeId is not null);
             if (owner?.Js?.BridgeId is { } bridgeId) computed = bridge.GetComputedScriptTiming(bridgeId);
         }
+        // A CSS record's effect reports the record's live computed
+        // timing (the first live use wins, the script precedent);
+        // a renamed or cancelled record reads detached.
+        if (computed is null && state.Bindings.animations is { } bridge2)
+        {
+            var live = bridge2.GetAnimations(null, false);
+            foreach (var (recordId, generation) in state.Bindings.CssRecordsFor(state))
+            {
+                if (live.All(s => s.Id != recordId || s.Generation != generation || s.Kind != "CSSAnimation")) continue;
+                computed = bridge2.GetComputedCssTiming(recordId);
+                if (computed is not null) break;
+            }
+        }
         computed ??= LocalComputedTiming(state.Timing);
         return state.Bindings.MakeComputedTimingObject(computed);
     }
@@ -8335,6 +8420,12 @@ internal sealed class DomBindings : IDisposable
         public List<InputKeyframe> Keyframes = [];
         public ScriptTimingData Timing = DefaultScriptTiming();
         public IntPtr Wrapper;
+        /// <summary>The CSS record this state was synthesised for
+        /// (or assigned to), with its generation: pushes validate
+        /// the record is still that generation, or the state reads
+        /// detached.</summary>
+        public string? CssRecordId;
+        public long CssGeneration = -1;
     }
 
     private sealed record JsEffectHolder(JsEffectState State);
@@ -8556,17 +8647,54 @@ internal sealed class DomBindings : IDisposable
         if (!list.Contains(js)) list.Add(js);
     }
 
+    private readonly Dictionary<string, JsEffectState> cssEffectByRecord = new(StringComparer.Ordinal);
+    private readonly Dictionary<JsEffectState, List<(string RecordId, long Generation)>> cssEffectUsers =
+        new(ReferenceEqualityComparer.Instance);
+
+    private void TrackCssEffectUser(JsEffectState effect, string recordId, long generation)
+    {
+        if (!cssEffectUsers.TryGetValue(effect, out var list)) cssEffectUsers[effect] = list = [];
+        if (!list.Any(e => e.RecordId == recordId)) list.Add((recordId, generation));
+    }
+
+    private void UntrackCssEffectUser(JsEffectState effect, string recordId)
+    {
+        if (!cssEffectUsers.TryGetValue(effect, out var list)) return;
+        list.RemoveAll(e => e.RecordId == recordId);
+        if (list.Count == 0) cssEffectUsers.Remove(effect);
+    }
+
+    /// <summary>The CSS records currently using an effect (at the
+    /// generation the use was recorded).</summary>
+    private List<(string RecordId, long Generation)> CssRecordsFor(JsEffectState effect) =>
+        cssEffectUsers.TryGetValue(effect, out var list) ? list : [];
+
     private void PushEffectToUsers(JsEffectState effect)
     {
-        if (!effectUsers.TryGetValue(effect, out var list)) return;
         var keyframes = effect.Keyframes.Select(k => new ScriptKeyframeData(
             k.Offset, k.Declarations, k.Easing, k.Composite)).ToList();
-        foreach (var js in list.ToArray())
+        if (effectUsers.TryGetValue(effect, out var list))
         {
-            if (js.BridgeId is null || js.Bindings.animations is null) continue;
-            js.Bindings.animations.SetScriptKeyframes(js.BridgeId, keyframes, out _);
-            js.Bindings.animations.UpdateScriptTiming(js.BridgeId, effect.Timing, out _);
-            js.Bindings.animations.SetScriptTarget(js.BridgeId, effect.TargetNodeId, true);
+            foreach (var js in list.ToArray())
+            {
+                if (js.BridgeId is null || js.Bindings.animations is null) continue;
+                js.Bindings.animations.SetScriptKeyframes(js.BridgeId, keyframes, out _);
+                js.Bindings.animations.UpdateScriptTiming(js.BridgeId, effect.Timing, out _);
+                js.Bindings.animations.SetScriptTarget(js.BridgeId, effect.TargetNodeId, true);
+            }
+        }
+        // A shared effect pushes to every CSS record using it; a
+        // record that renamed or cancelled since the use was
+        // recorded reads detached and is skipped.
+        if (animations is not null && cssEffectUsers.TryGetValue(effect, out var cssList))
+        {
+            var live = animations.GetAnimations(null, false);
+            foreach (var (recordId, generation) in cssList.ToArray())
+            {
+                if (live.All(s => s.Id != recordId || s.Generation != generation || s.Kind != "CSSAnimation")) continue;
+                animations.SetCssEffect(recordId, keyframes, effect.Timing, out _);
+                animations.SetCssEffectTarget(recordId, effect.TargetNodeId);
+            }
         }
     }
 

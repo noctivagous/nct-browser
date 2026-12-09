@@ -6087,7 +6087,7 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     // Timing math: delay/fill, direction, zero-duration, easing.
     var fillBoth = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5), 1,
         AnimationDirection.Normal, AnimationFillMode.Both, TimingFunction.Identity, false,
-        TimeSpan.Zero, 0);
+        TimeSpan.Zero, 0, "linear");
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(2)) is { Phase: AnimationPhase.Before, Progress: 0 },
         "116: before the delay with backwards fill the animation holds its start");
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0 },
@@ -6100,7 +6100,7 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
         "116: fill none has no effect outside the active phase");
     var alternate = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.Zero, 2,
         AnimationDirection.Alternate, AnimationFillMode.None, TimingFunction.Identity, false,
-        TimeSpan.Zero, 0);
+        TimeSpan.Zero, 0, "linear");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
         "116: the first alternate iteration runs forwards");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
@@ -6109,7 +6109,7 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
         "116: after the last iteration a non-filling animation has no effect");
     var zeroDur = new AnimationSpec("s", TimeSpan.Zero, TimeSpan.Zero, 1,
         AnimationDirection.Normal, AnimationFillMode.Forwards, TimingFunction.Identity, false,
-        TimeSpan.Zero, 0);
+        TimeSpan.Zero, 0, "linear");
     Check(AnimationClock.Sample(zeroDur, TimeSpan.Zero) is { Phase: AnimationPhase.After, Progress: 1 },
         "116: a zero-duration forwards animation applies its end value immediately");
     var easeIn = TimingFunction.Parse("ease-in");
@@ -20650,7 +20650,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     var waClock = new ManualClock();
     waView.SetAnimationClock(waClock);
     await waView.LoadBytesAsync(Encoding.UTF8.GetBytes(
-        "<html><head><style>@keyframes waCss { from { opacity: 0; } to { opacity: 1; } } #c { animation: waCss 2s linear; }</style></head><body><div id=\"b\">hi</div><div id=\"c\">css</div></body></html>"));
+        "<html><head><style>@keyframes waCss { from { opacity: 0; } to { opacity: 1; } } #c { animation: waCss 2s linear; } @keyframes waKf2 { from { opacity: 0; } 50% { opacity: 0.5; animation-timing-function: ease-in; } to { opacity: 1; } }</style></head><body><div id=\"b\">hi</div><div id=\"c\">css</div><div id=\"d\">kf</div></body></html>"));
     await waView.RunScriptsAsync();
     waView.Relayout(400, 300);
     string WEv(string script) => waView.Evaluate(script) as string ?? "";
@@ -20815,6 +20815,61 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     waClock.Advance(TimeSpan.FromMilliseconds(250));
     waView.Relayout(400, 300);
     Check(WNum("waRt.currentTime") == 500, "283: playbackRate scales the clock (2x advances 500ms in 250ms)");
+    Check(WEv("waEl.style.transition = 'width 2s linear'; waEl.style.width = '100px'; 'staged'") == "staged",
+        "283: transition fixture stages");
+    waView.Relayout(400, 300);
+    Check(WEv("waEl.style.width = '200px'; 'staged'") == "staged", "283: transition retarget stages");
+    waView.Relayout(400, 300);
+    Check(WB("waEl.getAnimations().some(a => a.transitionProperty === 'width')") == "true"
+        && WEv("waEl.getAnimations().filter(a => a.transitionProperty === 'width')[0].playState") == "running",
+        "283: the width transition lists running");
+    Check(WB("var waTr = waEl.getAnimations().filter(a => a.transitionProperty === 'width')[0]; waTr.finish(); waTr.playState") == "idle"
+        && WB("waEl.getAnimations().some(a => a.transitionProperty === 'width')") == "false",
+        "283: finish() completes a transition (drops like a natural end)");
+    Check(WEv("waEl.style.width = '100px'; 'staged'") == "staged", "283: second transition stages");
+    waView.Relayout(400, 300);
+    waClock.Advance(TimeSpan.FromMilliseconds(1000));
+    waView.Relayout(400, 300);
+    Check(WB("var waTr2 = waEl.getAnimations().filter(a => a.transitionProperty === 'width')[0]; waTr2.commitStyles(); String(waEl.getAttribute('style')).includes('width: 150px')") == "true",
+        "283: commitStyles() writes the running transition value inline");
+    Check(WEv("document.getElementById('d').setAttribute('style', 'animation: waKf2 4s linear'); 'staged'") == "staged",
+        "283: keyframe-easing fixture stages");
+    waView.Relayout(400, 300);
+    Check(WEv("var kfEff = document.getElementById('d').getAnimations()[0].effect; kfEff.getKeyframes()[1].easing") == "ease-in"
+        && WEv("kfEff.getKeyframes()[1].opacity") == "0.5" && WNum("kfEff.getKeyframes()[1].offset") == 0.5,
+        "283: per-keyframe animation-timing-function synthesises onto its stop (Chrome 158)");
+    Check(WB("var cssEff = cssA.effect; cssEff instanceof KeyframeEffect") == "true",
+        "283: a CSS animation synthesises a KeyframeEffect");
+    Check(WNum("cssEff.getTiming().duration") == 2000 && WEv("cssEff.getTiming().easing") == "linear"
+        && WEv("cssEff.getTiming().fill") == "none" && WEv("cssEff.getTiming().direction") == "normal"
+        && WNum("cssEff.getTiming().delay") == 0 && WNum("cssEff.getTiming().iterations") == 1
+        && WNum("cssEff.getTiming().iterationStart") == 0,
+        "283: the synthesised timing echoes the CSS timing (effect easing linear per Chrome 158)");
+    Check(WNum("cssEff.getKeyframes().length") == 2 && WNum("cssEff.getKeyframes()[0].offset") == 0
+        && WNum("cssEff.getKeyframes()[0].computedOffset") == 0 && WEv("cssEff.getKeyframes()[0].easing") == "linear"
+        && WEv("cssEff.getKeyframes()[0].composite") == "auto" && WEv("cssEff.getKeyframes()[0].opacity") == "0"
+        && WEv("cssEff.getKeyframes()[1].opacity") == "1",
+        "283: the synthesised keyframes carry offsets, the animation-level easing and values (Chrome 158)");
+    Check(WB("cssA.effect === cssA.effect") == "true"
+        && WB("cssA.effect.target === document.getElementById('c')") == "true",
+        "283: the synthesised effect keeps identity and targets the element");
+    Check(WNum("var cssCt = cssA.effect.getComputedTiming(); cssCt.endTime") == 2000
+        && WNum("cssCt.localTime") > 0 && WB("String(cssCt.progress) !== 'null'") == "true",
+        "283: getComputedTiming reports the live CSS timing");
+    Check(WEv("cssEff.updateTiming({duration: 500}); cssA.effect.getTiming().duration") == "500",
+        "283: updateTiming writes through to the CSS record");
+    Check(WEv("cssEff.setKeyframes([{opacity: '0.1'}, {opacity: '0.9'}]); cssA.effect.getKeyframes()[1].opacity") == "0.9"
+        && WNum("cssA.effect.getKeyframes().length") == 2, "283: setKeyframes replaces the CSS record's frames");
+    Check(WB("var cssDonor = waEl.animate([{opacity: 0.3}, {opacity: 0.7}], {duration: 300}); cssA.effect = cssDonor.effect; cssA.effect === cssDonor.effect") == "true"
+        && WEv("cssA.effect.getKeyframes()[0].opacity") == "0.3",
+        "283: effect assignment adopts the frames onto the CSS record");
+    Check(WEv("cssA.effect = null; cssA.effect.getKeyframes()[1].opacity") == "1",
+        "283: effect null returns the CSS record to the stylesheet");
+    waClock.Advance(TimeSpan.FromMilliseconds(3000));
+    waView.Relayout(400, 300);
+    Check(WNum("getComputedStyle(document.getElementById('d')).opacity") > 0.657
+        && WNum("getComputedStyle(document.getElementById('d')).opacity") < 0.659,
+        "283: the stop-level easing paces its segment (0.75 reads ~0.658, not linear 0.75)");
     Console.WriteLine("Browser web-animations authoring checks passed");
 }
 else Console.WriteLine("283: skipped (no Lexbor/JSC - web-animations checks not run)");

@@ -81,13 +81,44 @@ public interface IAnimationBridge
 
     /// <summary>Jumps a CSS animation to its end (seek to
     /// delay plus active duration). Infinite animations cannot
-    /// finish; transitions expose no seek and read back false
-    /// with no error (named gap).</summary>
+    /// finish. A transition finishes by completing now (it drops
+    /// from the listing like a naturally ended one).</summary>
     bool FinishCssAnimation(string animationId, out string? error);
 
     /// <summary>Writes a CSS animation's currently sampled
     /// values into its target's inline style (commitStyles).</summary>
     bool CommitCssAnimationStyles(string animationId);
+
+    /// <summary>One CSS record's synthesised effect: the target
+    /// node (null when detached), resolved keyframes (offsets
+    /// always specified for CSS) and the effective timing (the
+    /// serialised easing is "linear" -- Chrome 158 distributes
+    /// the animation-level easing onto the keyframes).</summary>
+    public sealed record CssEffectSnapshot(
+        string? NodeId,
+        List<ScriptKeyframeData> Keyframes,
+        ScriptTimingData Timing);
+
+    /// <summary>Reads a CSS record's synthesis data (null when the
+    /// record is gone).</summary>
+    CssEffectSnapshot? GetCssEffect(string animationId);
+
+    /// <summary>Replaces a CSS record's effect (effect assignment
+    /// and effect-property writes): resolved keyframes plus the
+    /// mapped timing become that record's overrides.</summary>
+    bool SetCssEffect(string animationId, List<ScriptKeyframeData> keyframes, ScriptTimingData timing, out string? error);
+
+    /// <summary>Clears a CSS record's effect overrides (effect
+    /// null returns the record to the stylesheet).</summary>
+    bool ClearCssEffect(string animationId);
+
+    /// <summary>Retargets a CSS record (effect-target assignment);
+    /// null detaches it.</summary>
+    bool SetCssEffectTarget(string animationId, string? nodeId);
+
+    /// <summary>A CSS record's live computed timing (null when the
+    /// record is gone).</summary>
+    ComputedTimingSnapshot? GetComputedCssTiming(string animationId);
 
     /// <summary>Resolves script keyframes without a record (a
     /// never-played effect's getKeyframes).</summary>

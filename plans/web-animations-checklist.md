@@ -21,7 +21,7 @@ Status words: BUILT (works, pinned), PARTIAL (present but with a
 named gap), ABSENT (not present). Evidence cites the file that
 carries or should carry the member.
 
-## Totals (census as found)
+## Totals (census as found: 9 built, 6 partial, 50 absent)
 
 | block | built | partial | absent |
 |---|---|---|---|
@@ -35,105 +35,142 @@ carries or should carry the member.
 | AnimationPlaybackEvent | 0 | 0 | 2 |
 | Timing model beyond the sampler | 0 | 0 | 4 |
 
-## AnimationTimeline / DocumentTimeline — all ABSENT
+## Totals now standing (remainders item 2: 57 built, 4 partial, 4 absent)
 
-- `AnimationTimeline` interface: ABSENT (no timeline object;
-  the page clock lives in `BrowserPageView.AnimationNow`).
-- `AnimationTimeline.currentTime`: ABSENT.
-- `DocumentTimeline` + `DocumentTimelineOptions`: ABSENT.
-- `Document.timeline`: ABSENT (no `timeline` member on the
-  document; verified by grep over `DomBindings.cs`).
+Member counting rule (reproduces the 65 exactly): one census
+member per row, except the Animation constructor (2 forms),
+the KeyframeEffect constructor (2 forms), the target trio
+(3), get/setKeyframes (2), and the ComputedEffectTiming row
+(5 top-level readings); the handler family, dict shapes,
+enum families and options families count 1 each. The
+sampler-core context row and the CSS L1 gap census are not
+census members.
 
-## Animation — 3 BUILT, 4 PARTIAL, rest ABSENT
+| block | built | partial | absent |
+|---|---|---|---|
+| AnimationTimeline / DocumentTimeline | 3 | 0 | 1 |
+| Animation | 19 | 3 | 0 |
+| AnimationEffect | 3 | 0 | 0 |
+| EffectTiming members | 8 | 1 | 0 |
+| ComputedEffectTiming | 5 | 0 | 0 |
+| KeyframeEffect + keyframe dicts | 12 | 0 | 0 |
+| Animatable / Document | 4 | 0 | 0 |
+| AnimationPlaybackEvent | 0 | 0 | 2 |
+| Timing model beyond the sampler | 3 | 0 | 1 |
 
-- `new Animation()` constructor: ABSENT.
-- `id`: PARTIAL — getter BUILT (`AnimationSnapshot.Id`,
-  `GetAnimationId`); no setter.
-- `effect`: ABSENT.
-- `timeline`: ABSENT.
-- `startTime`: PARTIAL — getter BUILT (`GetAnimationStartTime`);
-  no setter.
-- `currentTime`: PARTIAL — live getter and setter BUILT
-  (`GetAnimationCurrentTime` / `SetAnimationCurrentTime` through
-  the bridge); null when the record is gone, matching the
-  cancelled/idle shape.
-- `playbackRate`: ABSENT.
+Still absent: the `AnimationTimeline` base interface, the
+`AnimationPlaybackEvent` interface + init dict, non-document
+timelines (item 4 owns the scroll timeline). Still partial:
+`replaceState` and composite (item 3 owns both), transition
+`pause()` and CSS `reverse()` (standing named gaps, outside
+the remainders).
+
+## AnimationTimeline / DocumentTimeline — 3 BUILT, 1 ABSENT
+
+- `AnimationTimeline` interface: ABSENT (no separate base
+  interface; `DocumentTimeline` stands alone).
+- `AnimationTimeline.currentTime`: BUILT (the document
+  timeline reads the page clock).
+- `DocumentTimeline` + `DocumentTimelineOptions`: BUILT
+  (constructible with `originTime`).
+- `Document.timeline`: BUILT (stable singleton identity).
+
+## Animation — 19 BUILT, 3 PARTIAL, 0 ABSENT
+
+- `new Animation()` constructor (both forms): BUILT.
+- `id`: BUILT (getter + setter, round-trips into listings).
+- `effect`: BUILT (script: the live object; CSS: synthesised
+  per record generation with identity, assignable, null
+  returns the record to the stylesheet — remainders item 2).
+- `timeline`: BUILT (document-timeline default, null holds).
+- `startTime`: BUILT (getter + setter, Chrome 200 → -200).
+- `currentTime`: BUILT (live getter and setter; null when the
+  record is gone, matching the cancelled/idle shape).
+- `playbackRate`: BUILT (setter, scales the clock; NaN
+  TypeErrors).
 - `playState`: BUILT (`running` / `paused` / `finished`;
   `idle` when the wrapper's record is gone).
-- `replaceState`: ABSENT (no composite ordering to report).
-- `pending`: ABSENT.
-- `ready`: ABSENT.
-- `finished`: ABSENT.
-- `onfinish` / `oncancel` / `onremove`: ABSENT (wrappers are
-  not `EventTarget`s; the listener registry in `DomBindings.cs`
-  is node/window-bucketed and generic).
+- `replaceState`: PARTIAL — `active` / `persisted` BUILT;
+  `removed` needs the item-3 replace machine.
+- `pending`: BUILT (true from schedule to frame — item 1).
+- `ready`: BUILT (genuine native deferred promise).
+- `finished`: BUILT (genuine native deferred promise).
+- `onfinish` / `oncancel` / `onremove`: BUILT as handler
+  surface (finish/cancel dispatch; `remove` fires with item 3).
 - `cancel()`: BUILT (CSS animations and transitions;
   `CallAnimationCancel`).
-- `finish()`: ABSENT.
+- `finish()`: BUILT (script + CSS seek; transitions complete
+  and drop — remainders item 2).
 - `play()`: BUILT, including restart of a script-cancelled CSS
   animation (`PageAnimationState.Restart`).
 - `pause()`: PARTIAL — BUILT for CSS animations; transitions
-  expose no pause (`ActiveTransition.Pause` returns false).
-- `updatePlaybackRate()`: ABSENT.
-- `reverse()`: ABSENT.
-- `persist()`: ABSENT.
-- `commitStyles()`: ABSENT.
+  expose no pause (`ActiveTransition.Pause` returns false;
+  standing gap).
+- `updatePlaybackRate()`: BUILT.
+- `reverse()`: PARTIAL — BUILT for script; CSS no-op (standing
+  gap).
+- `persist()`: BUILT (script + CSS flag).
+- `commitStyles()`: BUILT (script + CSS + transitions —
+  remainders item 2).
 
-## AnimationEffect — all ABSENT
+## AnimationEffect — 3 BUILT, 0 ABSENT
 
-- `getTiming()`: ABSENT.
-- `getComputedTiming()`: ABSENT.
-- `updateTiming()`: ABSENT.
+- `getTiming()`: BUILT (script + synthesised CSS, including
+  the Chrome linear-effect-easing shape).
+- `getComputedTiming()`: BUILT (script live; CSS live via
+  the record mirror).
+- `updateTiming()`: BUILT (script + CSS write path).
 
-## EffectTiming members (CSS path vs script surface)
+## EffectTiming members — 8 BUILT, 1 PARTIAL
 
-- `delay`: BUILT on the CSS path (`AnimationSpec.Delay`,
-  `AnimationClock.Sample`); no script surface.
-- `endDelay`: ABSENT (sampler has no end-delay term).
-- `fill`: PARTIAL — `none` / `forwards` / `backwards` / `both`
-  BUILT (`AnimationFillMode`, `FillSample`); `auto` ABSENT.
-- `iterationStart`: ABSENT (named in
-  `CssAnimationTiming.cs`'s own gap list).
+- `delay`: BUILT (`AnimationSpec.Delay`,
+  `AnimationClock.Sample`, script surface).
+- `endDelay`: BUILT (sampler term + computed timing).
+- `fill`: BUILT (`none` / `forwards` / `backwards` / `both`
+  + `auto` behaves-as-none per Chrome 158).
+- `iterationStart`: BUILT (sampler offset + computed timing).
 - `iterations`: BUILT (finite, zero, `infinite`).
-- `duration`: PARTIAL — BUILT on the CSS path; the WAAPI
-  `"auto"` form ABSENT (needs a Chrome 158 serialisation pin).
+- `duration`: BUILT (CSS path + WAAPI `"auto"` serialisation).
 - `direction`: BUILT (`normal` / `reverse` / `alternate` /
-  `alternate-reverse`, `IsReversed`).
-- `easing`: PARTIAL — `linear`, `ease*`, `cubic-bezier()`,
-  `steps()`, `step-start`, `step-end` BUILT
-  (`TimingFunction.Parse`); `linear()` and `jump-none` /
-  `jump-both` ABSENT (named gap); per-keyframe easing ABSENT.
-- `composite` / `iterationComposite`: ABSENT (sampler has no
-  composition stage; named gap).
+  `alternate-reverse`).
+- `easing`: BUILT (`linear`, `ease*`, `cubic-bezier()`,
+  `steps()` incl. jump forms, `linear()`; per-keyframe easing
+  on script and CSS stops — remainders item 2 captures the
+  stop-level `animation-timing-function`).
+- `composite` / `iterationComposite`: PARTIAL — accepted and
+  echoed; sampling stays replace until item 3.
 
-## ComputedEffectTiming — all ABSENT
+## ComputedEffectTiming — 5 BUILT
 
 - `endTime`, `activeDuration`, `localTime`, `progress`,
-  `currentIteration`: ABSENT (the sampler computes progress
-  internally but exposes none of it).
+  `currentIteration`: BUILT (script live + CSS live; null
+  outside the active phase per Chrome 158).
 
-## KeyframeEffect + keyframe dictionaries — all ABSENT
+## KeyframeEffect + keyframe dictionaries — 12 BUILT
 
-- `new KeyframeEffect()` (both forms): ABSENT.
-- `target`, `iterationComposite`, `composite`: ABSENT.
-- `getKeyframes()` / `setKeyframes()`: ABSENT.
+- `new KeyframeEffect()` (both forms): BUILT.
+- `target`, `iterationComposite`, `composite`: BUILT
+  (validated; retarget/write push live, incl. CSS records).
+- `getKeyframes()` / `setKeyframes()`: BUILT (script +
+  synthesised CSS with Chrome offsets/easing/composite).
 - `BaseComputedKeyframe` (`offset`, `computedOffset`,
-  `easing`, `composite`): ABSENT.
-- `BasePropertyIndexedKeyframe`: ABSENT.
-- `BaseKeyframe`: ABSENT.
+  `easing`, `composite`): BUILT.
+- `BasePropertyIndexedKeyframe`: BUILT.
+- `BaseKeyframe`: BUILT (offset/easing/composite shape read).
 - `KeyframeEffectOptions` / `KeyframeAnimationOptions`
-  (incl. `id`): ABSENT.
+  (incl. `id`): BUILT.
 - `IterationCompositeOperation`, `CompositeOperation`,
-  `CompositeOperationOrAuto`: ABSENT.
+  `CompositeOperationOrAuto`: BUILT as accepted values
+  (sampling stays replace until item 3).
 
-## Animatable mixin / Document — 2 BUILT, 2 ABSENT
+## Animatable mixin / Document — 4 BUILT
 
-- `Element.animate()`: ABSENT (the live symptom on record:
-  `this.hostElement.animate is not a function`).
+- `Element.animate()`: BUILT (array + property-indexed, null
+  / empty effects, options incl. `id`).
 - `Element.getAnimations()`: BUILT (element + `subtree`
   option; ShadowRoot joins in S5).
 - `Document.getAnimations()`: BUILT (aggregates the page).
-- `Document.timeline`: ABSENT (see above).
+- `Document.timeline`: BUILT (see above).
 
 ## AnimationPlaybackEvent — ABSENT (with a neighbour)
 
@@ -147,16 +184,18 @@ carries or should carry the member.
   `transitionrun` / `transitionend` strings in `DomBindings.cs`,
   no `TransitionEvent` interface.
 
-## Timing-model definitions (beyond the sampler)
+## Timing-model definitions — 3 BUILT, 1 ABSENT
 
 - Delay shift, finite/infinite iteration, per-iteration
   direction, fill modes, zero-duration handling: BUILT
   (`AnimationClock.Sample`, pure over spec + local time).
-- `endDelay` phase: ABSENT.
-- `iterationStart` offset: ABSENT.
+- `endDelay` phase: BUILT (sampler term + computed timing).
+- `iterationStart` offset: BUILT (sampler offset + computed
+  timing).
 - Non-document timelines (scroll timelines etc.): ABSENT —
-  out of scope entirely, checklisted only.
-- `playbackRate` scaling of local time: ABSENT.
+  item 4 owns the scroll timeline.
+- `playbackRate` scaling of local time: BUILT (rate-integrated
+  records + the 2x pin).
 
 ## CSS Animations / Transitions L1 gap census (slice not rebuilt)
 
@@ -172,11 +211,11 @@ carries or should carry the member.
   fallback: BUILT. Animated `getComputedStyle`: BUILT.
 - Transition trigger/retarget/reversal-shortening/cancel
   stickiness: BUILT.
-- Gaps (unchanged by this sweep unless the build says
-  otherwise): animation/transition event dispatch (see
-  above), pseudo-element animations, CSS-variable
-  animation, per-keyframe timing functions, `linear()`
-  easing, scroll-driven animations, composite modes.
+- Gaps: animation/transition event dispatch (see above),
+  pseudo-element animations, CSS-variable animation,
+  scroll-driven animations, composite modes. Closed by the
+  sweep: `linear()` easing, per-keyframe timing functions
+  (captured, synthesised, and pacing their segment).
 
 ## Chrome 158 pins (measured 2026-12-09, build 158.0.8127.88)
 
@@ -303,29 +342,44 @@ CSS `commitStyles()`, `Animation` / `KeyframeEffect` /
 `DocumentTimeline` `instanceof` via the established
 Symbol.hasInstance path. The engine needed no changes.
 
+Remainders item 2 (CSS integration, same records): transitions
+`finish()` (completes now, drops like a natural end) and
+`commitStyles()`; CSS `effect` synthesis (Chrome 158 shapes:
+effect easing `"linear"`, animation easing distributed onto
+keyframes that declare none, `composite "auto"`, offsets
+always specified, the timing-function declaration stripped)
+with per-generation identity; the CSS-side write path
+(`effect` assignment, `updateTiming`, `setKeyframes`,
+`composite` / `iterationComposite` / `target` setters push
+into record overrides — the name and style-driven pause stay
+with the stylesheet; `effect = null` returns the record to
+the stylesheet; shared effects push to every record using
+them); live `getComputedTiming()` on CSS effects; stop-level
+`animation-timing-function` capture that also paces its CSS
+segment; comma-safe list splitting for function-valued
+shorthands/longhands. Checks §283 pins the new surface;
+`waprove4` executes the record logic (29 checks).
+
 PARTIAL (works, named gap): composite add/accumulate (accepted,
-sampled replace -- no composition stage); `replaceState`
-(`removed` never surfaces -- item 3 builds the replace
-machine); CSS `effect` (absent -- the CSS parser drops the
-easing text the serialisation needs); CSS `id` / `startTime` /
-`playbackRate` / effect-assignment setters (no-ops);
-`reverse()` on CSS (no-op); `finish()` on transitions
-(no seek in transition records); `commitStyles()` on
-transitions; `timeline` assignment on CSS (no-op);
-`persist()` on CSS (marks `replaceState` only -- the record
-still unlists); restart-after-cancel reissues the `finished`
-promise pair (JS settle-once would otherwise pin the old
-rejection). State changes apply synchronously on the page
-clock; the async part is the pending task per call, resolved
-by the frame update.
+echoed, sampled replace -- item 3 builds the composition
+stage); `replaceState` (`removed` never surfaces -- item 3
+builds the replace machine); `reverse()` on CSS (no-op);
+`timeline` assignment on CSS (no-op); `persist()` on CSS
+(marks `replaceState` only -- the record still unlists);
+transition `pause()` (records expose no seek; standing gap);
+restart-after-cancel reissues the `finished` promise pair (JS
+settle-once would otherwise pin the old rejection). State
+changes apply synchronously on the page clock; the async
+part is the pending task per call, resolved by the frame
+update.
 
 ABSENT (named, not built): scroll timelines and any
 non-document timeline type; group/sequence effects;
-`replaceState: "removed"`; CSS
+`replaceState: "removed"` (item 3); CSS
 animation/transition event dispatch for WAAPI effects (Chrome
 158 fires none for script animations -- verified by probe);
-per-keyframe `composite` blending; iteration-start on the CSS
-path (no CSS syntax exists for it).
+the `AnimationPlaybackEvent` interface itself; iteration-start
+on the CSS path (no CSS syntax exists for it).
 
 ## Spec-vs-brief flags (diffs taken knowingly)
 
