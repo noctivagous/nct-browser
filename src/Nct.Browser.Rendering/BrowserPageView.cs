@@ -5921,7 +5921,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
             }
             var shadowStyles = Cascade.ComputeShadowSubtree(document, shadowSheets,
-                mediaContext, shadowRoot, hostStyle, interaction: interaction);
+                mediaContext, shadowRoot, hostStyle, interaction: interaction, outerStyles: styles);
             foreach (var (id, shadowStyle) in shadowStyles) { styles[id] = shadowStyle; boxStyles[id] = shadowStyle; }
         }
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);

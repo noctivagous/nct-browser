@@ -22867,6 +22867,161 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         $"294: a td author rule beats the td[align=right] hint (control -- Chrome left; got {Cs280(hint280ViewC, "hc1", "text-align")})");
 }
 else Console.WriteLine("294: skipped (native engines unavailable)");
+// ---- 295. Shadow DOM sweep: the rote surface. attachShadow accepts
+// the full ShadowOptions init (mode required, slotAssignment enum,
+// delegatesFocus/clonable/serializable stored) and rejects non-host
+// names; Event gains composed/composedPath with the shadow-crossing
+// path; :host/:host()/:host-context() style the host from shadow
+// sheets. Slot distribution, ::slotted, slotchange firing and the
+// declarative template form stay out (checklist sections 8-9).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var shPage = """
+        <html><head><style>
+        body { margin: 0; font-family: Arial; }
+        #hh { color: #ff0000; }
+        .tie { color: #ff0000; }
+        .plain { color: #ff0000; }
+        :host { color: #123456; }
+        </style></head><body>
+        <div class="ctx" id="ctxwrap"><div id="chc"></div></div>
+        <div id="hh"></div>
+        <div id="tiehost" class="tie"></div>
+        <div id="plainhost" class="plain"></div>
+        <div id="spechost" class="special"></div>
+        <div id="outer"><div id="mid"><button id="btn" type="button">go</button></div></div>
+        </body></html>
+        """;
+    var shFetch = new StorageFetcher();
+    using var shView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), shFetch), shFetch, networkGrant);
+    await shView.LoadBytesAsync(Encoding.UTF8.GetBytes(shPage));
+    shView.Evaluate("window.__fired = false;");
+    shView.Evaluate("""
+        (function () {
+          function mkStyle(css) { var st = document.createElement('style'); st.textContent = css; return st; }
+          function hostSpan(root, id, text) { var s = document.createElement('span'); s.id = id; s.textContent = text; root.appendChild(s); return s; }
+          var hh = document.getElementById('hh');
+          var hr = hh.attachShadow({ mode: 'open' });
+          hr.appendChild(mkStyle(':host { color: #00ff00; }'));
+          window.__hs = hostSpan(hr, 'hs', 'host-hi');
+          var tie = document.getElementById('tiehost');
+          var tier = tie.attachShadow({ mode: 'open' });
+          tier.appendChild(mkStyle(':host { color: #00ff00; }'));
+          window.__ts = hostSpan(tier, 'ts', 'tie-hi');
+          var spec = document.getElementById('spechost');
+          var specr = spec.attachShadow({ mode: 'open' });
+          specr.appendChild(mkStyle(':host(.special) { color: #0000ff; }'));
+          window.__ss = hostSpan(specr, 'ss', 'spec-hi');
+          var plain = document.getElementById('plainhost');
+          var plainr = plain.attachShadow({ mode: 'open' });
+          plainr.appendChild(mkStyle(':host(.special) { color: #0000ff; }'));
+          window.__ps = hostSpan(plainr, 'ps', 'plain-hi');
+          var chc = document.getElementById('chc');
+          var chcr = chc.attachShadow({ mode: 'open' });
+          chcr.appendChild(mkStyle(':host-context(.ctx) { color: #ff00ff; }'));
+          window.__cs = hostSpan(chcr, 'cs', 'ctx-hi');
+          var slotHost = document.createElement('div');
+          slotHost.id = 'slothost';
+          document.body.appendChild(slotHost);
+          var slotRoot = slotHost.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+          slotRoot.innerHTML = '<slot name="s1"></slot>';
+          window.__slot = slotRoot.querySelector('slot');
+          var light = document.createElement('b');
+          light.id = 'lb';
+          light.textContent = 'light-b';
+          slotHost.appendChild(light);
+          window.__slot.addEventListener('slotchange', function () { window.__fired = true; });
+          var ch = document.createElement('div');
+          ch.id = 'clonehost';
+          document.body.appendChild(ch);
+          var chr = ch.attachShadow({ mode: 'open', clonable: true });
+          var csp = document.createElement('span');
+          csp.textContent = 'clone-hi';
+          chr.appendChild(csp);
+          window.__cloneHost = ch;
+          var btn = document.getElementById('btn');
+          btn.addEventListener('tpath', function (e) {
+            window.__path = e.composedPath();
+            window.__composedFlag = e.composed;
+          });
+          btn.addEventListener('click', function (e) { window.__clickComposed = e.composed; });
+        })();
+        """);
+    Check((bool?)shView.Evaluate("document.querySelector(':host') === null") == true, "295: document.querySelector(':host') is valid and matches nothing (no throw)");
+    Check((bool?)shView.Evaluate("document.getElementById('hh').querySelector(':host') === null") == true, "295: element.querySelector(':host') matches nothing outside shadow evaluation");
+    Check((bool?)shView.Evaluate("document.getElementById('hh').matches(':host') === false") == true, "295: matches(':host') is false without a shadow context");
+    Check((bool?)shView.Evaluate("window.__hs && (function(){ try { window.__hs.getRootNode; return true; } catch(e){ return false; } })()") == true, "295: shadow span is reachable for traversal checks");
+    Check((bool?)shView.Evaluate("window.__hs.getRootNode() === document.getElementById('hh').shadowRoot") == true, "295: getRootNode() stops at the shadow root");
+    Check((bool?)shView.Evaluate("window.__hs.getRootNode({composed:true}) === document") == true, "295: getRootNode({composed:true}) crosses into the host tree");
+    Check((bool?)shView.Evaluate("document.getElementById('hh').getRootNode() === document") == true, "295: getRootNode() on the host is the document");
+    Check((bool?)shView.Evaluate("window.__hs.isConnected === true") == true, "295: isConnected is true inside a connected shadow tree");
+    Check((bool?)shView.Evaluate("new Event('e').composed === false") == true, "295: Event.composed defaults to false");
+    Check((bool?)shView.Evaluate("new Event('e', {composed:true}).composed === true") == true, "295: Event.composed reads the init dictionary");
+    Check((bool?)shView.Evaluate("new CustomEvent('c', {composed:true}).composed === true") == true, "295: CustomEvent.composed reads the init dictionary");
+    Check((bool?)shView.Evaluate("new Event('x').composedPath().length === 0") == true, "295: composedPath() outside dispatch is empty");
+    Check((string?)shView.Evaluate("(function(){ try { document.createElement('input').attachShadow({mode:'open'}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "295: attachShadow on an input rejects (not a valid shadow host)");
+    Check((string?)shView.Evaluate("(function(){ try { document.createElement('slot').attachShadow({mode:'open'}); return 'none'; } catch (e) { return e.name; } })()") == "NotSupportedError", "295: attachShadow on a slot rejects (not a valid shadow host)");
+    Check((bool?)shView.Evaluate("document.createElement('span').attachShadow({mode:'open'}) !== null") == true, "295: attachShadow accepts a listed host name (span)");
+    Check((string?)shView.Evaluate("(function(){ try { document.createElement('div').attachShadow({}); return 'none'; } catch (e) { return e.name; } })()") == "TypeError", "295: attachShadow without a mode throws TypeError");
+    Check((string?)shView.Evaluate("(function(){ try { document.createElement('div').attachShadow({mode:'x'}); return 'none'; } catch (e) { return e.name; } })()") == "TypeError", "295: attachShadow with a bad mode throws TypeError");
+    Check(((string?)shView.Evaluate("(function(){ try { document.createElement('div').attachShadow({mode:'open', slotAssignment:'bogus'}); return 'none'; } catch (e) { return e.name + '|' + e.message; } })()") ?? "").Contains("TypeError"), "295: a bad slotAssignment throws TypeError");
+    Check(((string?)shView.Evaluate("(function(){ try { document.createElement('div').attachShadow({mode:'open', slotAssignment:'bogus'}); return 'none'; } catch (e) { return e.message; } })()") ?? "").Contains("enum value"), "295: the slotAssignment TypeError names the enum violation");
+    Check((bool?)shView.Evaluate("document.createElement('div').attachShadow({mode:'open', slotAssignment:'manual', delegatesFocus:true, clonable:false, serializable:false}).mode === 'open'") == true, "295: a manual slotAssignment init is accepted (no distribution follows)");
+    Check((bool?)shView.Evaluate("window.__slot.assignedNodes().length === 0 && window.__slot.assignedElements().length === 0") == true, "295: assignedNodes/assignedElements stay honestly empty without distribution");
+    Check((bool?)shView.Evaluate("document.getElementById('lb').assignedSlot === null") == true, "295: assignedSlot is honestly null without distribution");
+    Check((bool?)shView.Evaluate("window.__slot.name === 's1'") == true, "295: slot.name reflects the attribute");
+    shView.Evaluate("window.__slot.name = 's2';");
+    Check((bool?)shView.Evaluate("window.__slot.name === 's2' && window.__slot.getAttribute('name') === 's2'") == true, "295: slot.name writes through to the attribute");
+    Check((bool?)shView.Evaluate("window.__hs.getRootNode().querySelector(':host span') !== null") == true, "295: shadowRoot.querySelector(':host span') reaches the shadow span through the host hop");
+    Check((bool?)shView.Evaluate("window.__hs.getRootNode().querySelector(':host') === null") == true, "295: shadowRoot.querySelector(':host') matches nothing (the host is not a descendant)");
+    Check((bool?)shView.Evaluate("(function(){ try { document.querySelector(':host('); return false; } catch (e) { return true; } })()") == true, "295: an unterminated :host() throws");
+    Check((bool?)shView.Evaluate("(function(){ try { document.querySelector(':host(div span)'); return false; } catch (e) { return true; } })()") == true, "295: :host() rejects a complex (non-compound) argument");
+    Check((bool?)shView.Evaluate("window.__cloneHost.cloneNode(true).shadowRoot !== null && window.__cloneHost.cloneNode(true).shadowRoot.querySelector('span') !== null") == true, "295: a deep clone copies a clonable shadow root with its children");
+    Check((bool?)shView.Evaluate("window.__cloneHost.cloneNode(false).shadowRoot === null") == true, "295: a shallow clone never copies shadow content");
+    Check((bool?)shView.Evaluate("document.getElementById('hh').cloneNode(true).shadowRoot === null") == true, "295: a deep clone drops a non-clonable shadow root");
+    Check((bool?)shView.Evaluate("(function(){ try { document.adoptNode(document.getElementById('hh').shadowRoot); return false; } catch (e) { return true; } })()") == true, "295: adoptNode of a shadow root throws");
+    shView.Evaluate("document.getElementById('btn').dispatchEvent(new Event('tpath', {bubbles:true, composed:true}));");
+    Check((bool?)shView.Evaluate("window.__composedFlag === true") == true, "295: the composed flag survives dispatch");
+    Check((bool?)shView.Evaluate("window.__path[0] === document.getElementById('btn')") == true, "295: composedPath starts at the target");
+    Check((bool?)shView.Evaluate("window.__path[window.__path.length-1] === window") == true, "295: a document-reaching path ends with the window");
+    shView.Evaluate("document.getElementById('btn').click();");
+    Check((bool?)shView.Evaluate("window.__clickComposed === true") == true, "295: the synthetic click is composed");
+    shView.Evaluate("""
+        window.__hs.addEventListener('tshadow2', function (e) {
+          window.__spath = e.composedPath();
+        });
+        window.__hs.dispatchEvent(new Event('tshadow2', {bubbles:true, composed:true}));
+        """);
+    Check((bool?)shView.Evaluate("window.__spath.indexOf(document.getElementById('hh')) !== -1") == true, "295: a composed shadow path crosses from the root to the host");
+    Check((bool?)shView.Evaluate("window.__spath.some(function(n){ return n.nodeName === '#shadow-root'; })") == true, "295: a composed shadow path includes the shadow root");
+    shView.Evaluate("""
+        window.__hs.addEventListener('tshadow3', function (e) {
+          window.__spath3 = e.composedPath();
+        });
+        window.__hs.dispatchEvent(new Event('tshadow3', {bubbles:true}));
+        """);
+    Check((bool?)shView.Evaluate("window.__spath3.indexOf(document.getElementById('hh')) === -1") == true, "295: a non-composed shadow path never reaches the host");
+    Check((string?)shView.Evaluate("window.__spath3[window.__spath3.length-1].nodeName") == "#shadow-root", "295: a non-composed shadow path stops at the shadow root");
+    shView.Evaluate("window.__slot.dispatchEvent(new Event('slotchange', {bubbles:true}));");
+    Check((bool?)shView.Evaluate("window.__fired === true") == true, "295: a manually dispatched slotchange reaches the slot listener");
+    shView.Relayout(800, 600);
+    var shDoc = shView.Document!;
+    string? ShColor(string text, string hostId)
+    {
+        var host = shDoc.Descendants(shDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == hostId);
+        var shadow = shDoc.ShadowRootOf(host)!;
+        var id = shDoc.Descendants(shadow).First(n => n.Kind == BrowserNodeKind.Text && n.Text == text).Id;
+        return shView.Layout!.Fragments.First(f => f.SourceNodeId == id).Color;
+    }
+    Check(string.Equals(ShColor("host-hi", "hh"), "#ff0000", StringComparison.OrdinalIgnoreCase), "295: a document #id rule beats :host on specificity (host-hi reads " + ShColor("host-hi", "hh") + ")");
+    Check(string.Equals(ShColor("tie-hi", "tiehost"), "#00ff00", StringComparison.OrdinalIgnoreCase), "295: shadow :host wins an exact-specificity tie with a document rule (tie-hi reads " + ShColor("tie-hi", "tiehost") + ")");
+    Check(string.Equals(ShColor("spec-hi", "spechost"), "#0000ff", StringComparison.OrdinalIgnoreCase), "295: :host(.special) styles the matching host (spec-hi reads " + ShColor("spec-hi", "spechost") + ")");
+    Check(string.Equals(ShColor("plain-hi", "plainhost"), "#ff0000", StringComparison.OrdinalIgnoreCase), "295: :host(.special) does not leak onto a host without the class (plain-hi reads " + ShColor("plain-hi", "plainhost") + ")");
+    Check(string.Equals(ShColor("ctx-hi", "chc"), "#ff00ff", StringComparison.OrdinalIgnoreCase), "295: :host-context(.ctx) styles through an outer ancestor (ctx-hi reads " + ShColor("ctx-hi", "chc") + ")");
+    Console.WriteLine("Browser shadow-dom sweep checks passed");
+}
+else Console.WriteLine("295: skipped (no Lexbor/JSC)");
+
 
 
 

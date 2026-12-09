@@ -1292,6 +1292,8 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callCreateAttributeNS = CallCreateAttributeNS;
     private static readonly GetPropertyCallback getEventBubbles = GetEventBubbles;
     private static readonly GetPropertyCallback getEventCancelable = GetEventCancelable;
+    private static readonly GetPropertyCallback getEventComposed = GetEventComposed;
+    private static readonly CallAsFunctionCallback callComposedPath = CallComposedPath;
     private static readonly GetPropertyCallback getEventDefaultPrevented = GetEventDefaultPrevented;
     private static readonly GetPropertyCallback getEventCurrentTarget = GetEventCurrentTarget;
     private static readonly CallAsFunctionCallback callPreventDefault = CallPreventDefault;
@@ -1606,6 +1608,26 @@ internal sealed partial class DomBindings : IDisposable
     private readonly HashSet<string> failedElementIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<(IntPtr Resolve, IntPtr Reject)>> whenDefinedWaiters = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> shadowModes = new(StringComparer.Ordinal);
+    /// <summary>The non-mode ShadowOptions carried per shadow root
+    /// (attachShadow init): parsed and validated, stored for the
+    /// future manual-assignment design. No behavior reads them yet
+    /// (delegatesFocus needs focus navigation, clonable feeds
+    /// cloneNode below, serializable needs getHTML).</summary>
+    private sealed record ShadowRootFlags(bool DelegatesFocus, string SlotAssignment, bool Clonable, bool Serializable);
+    private readonly Dictionary<string, ShadowRootFlags> shadowFlags = new(StringComparer.Ordinal);
+    /// <summary>Valid shadow host names (DOM Standard): the fixed
+    /// HTML list plus any valid custom element name. Anything else
+    /// (inputs, slots, SVG/MathML elements) rejects with
+    /// NotSupportedError.</summary>
+    private static readonly HashSet<string> ValidShadowHostNames = new(StringComparer.OrdinalIgnoreCase)
+    { "article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span" };
+    private static bool IsValidShadowHost(BrowserDocument.Node host)
+    {
+        if (host.Kind != BrowserNodeKind.Element || host.Name is null) return false;
+        if (host.Namespace is not (null or "http://www.w3.org/1999/xhtml")) return false;
+        var name = host.Name.ToLowerInvariant();
+        return ValidShadowHostNames.Contains(name) || IsValidCustomElementName(name);
+    }
     private IntPtr shadowRootClass;
     private IntPtr setPrototypeHelper;
     private readonly List<FetchCall> fetchCalls = [];
@@ -8791,7 +8813,8 @@ internal sealed partial class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
-        if (target is not null) target.Bindings.DispatchEvent(target.Node, "click");
+        // UI Events: click is composed (crosses shadow boundaries).
+        if (target is not null) target.Bindings.DispatchEvent(target.Node, "click", composed: true);
         return JSValueMakeUndefined(ctx);
     }
 
@@ -9482,6 +9505,7 @@ internal sealed partial class DomBindings : IDisposable
             clone = CloneNodeTree(target.Bindings.DocOf(target), target.Node, deep);
             target.Bindings.RecordCreationScope(target.Scope, clone);
             target.Bindings.CarryScriptStateToClone(target.Node, clone);
+            target.Bindings.CarryClonableShadow(target.Node, clone, deep);
             // S4: the clone's fragment classification carries
             // from the source's classification (the seam), not
             // the raw fragment record alone: fragment records,
@@ -9863,6 +9887,7 @@ internal sealed partial class DomBindings : IDisposable
         {
             clone = CloneNodeTree(document, source.Node, deep);
             CarryScriptStateToClone(source.Node, clone);
+            CarryClonableShadow(source.Node, clone, deep);
             var sourceClassification = Classify(source.Node);
             if (sourceClassification.IsFragment || sourceClassification.IsTemplateContent || sourceClassification.IsShadowRoot)
                 fragmentIds.Add(StoreQualifiedId(clone));
@@ -9881,6 +9906,7 @@ internal sealed partial class DomBindings : IDisposable
             clone = CloneNodeTree(adopterDoc, source.Node, deep);
             RecordCreationScope(adopter.Scope, clone);
             CarryScriptStateToClone(source.Node, clone);
+            CarryClonableShadow(source.Node, clone, deep);
             // S4: as in CallCloneNode, the clone's fragment
             // classification carries from the source's
             // classification, not the raw records.
@@ -14581,14 +14607,16 @@ internal sealed partial class DomBindings : IDisposable
         ("eventPhase", getEventPhase, null, 2),
         ("bubbles", getEventBubbles, null, 2),
         ("cancelable", getEventCancelable, null, 2),
-        ("defaultPrevented", getEventDefaultPrevented, null, 2)
+        ("defaultPrevented", getEventDefaultPrevented, null, 2),
+        ("composed", getEventComposed, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] EventFunctions() =>
     [
         ("preventDefault", callPreventDefault, 0),
         ("stopPropagation", callStopPropagation, 0),
-        ("stopImmediatePropagation", callStopImmediatePropagation, 0)
+        ("stopImmediatePropagation", callStopImmediatePropagation, 0),
+        ("composedPath", callComposedPath, 0)
     ];
 
     private static IntPtr GetEventType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -14852,9 +14880,9 @@ internal sealed partial class DomBindings : IDisposable
     /// preventDefault. Listener exceptions are collected into DispatchErrors.</summary>
     public List<string> DispatchErrors { get; } = [];
 
-    internal bool DispatchEvent(BrowserDocument.Node target, string type)
+    internal bool DispatchEvent(BrowserDocument.Node target, string type, bool composed = false)
     {
-        var state = new EventState { Type = type, TargetNode = target, Bindings = this, Bubbles = true, Cancelable = true };
+        var state = new EventState { Type = type, TargetNode = target, Bindings = this, Bubbles = true, Cancelable = true, Composed = composed };
         var handle = GCHandle.Alloc(state);
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
         var result = DispatchEventObject(state, eventObject, honorBubbles: false);
@@ -18982,7 +19010,8 @@ internal sealed partial class DomBindings : IDisposable
         ("eventPhase", getEventPhase, null, 2),
         ("bubbles", getEventBubbles, null, 2),
         ("cancelable", getEventCancelable, null, 2),
-        ("defaultPrevented", getEventDefaultPrevented, null, 2)
+        ("defaultPrevented", getEventDefaultPrevented, null, 2),
+        ("composed", getEventComposed, null, 2)
     ];
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MouseEventValues() =>
@@ -20011,14 +20040,32 @@ internal sealed partial class DomBindings : IDisposable
         if (target.Node.Kind != BrowserNodeKind.Element)
         { exception = target.Bindings.MakeNamedError("NotSupportedError", "attachShadow requires an element host."); return JSValueMakeUndefined(ctx); }
         string? mode = null;
+        var delegatesFocus = false;
+        var slotAssignment = "named";
+        var clonable = false;
+        var serializable = false;
         if (count >= 1)
         {
             var init = ReadArg(arguments, 0);
             if (!JSValueIsUndefined(ctx, init) && !JSValueIsNull(ctx, init) && JSValueIsObject(ctx, init))
+            {
                 mode = target.Bindings.GetStringProp(ctx, init, "mode");
+                delegatesFocus = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "delegatesFocus"));
+                var slotRaw = GetNamedProp(ctx, init, "slotAssignment");
+                if (!JSValueIsUndefined(ctx, slotRaw) && !JSValueIsNull(ctx, slotRaw))
+                {
+                    slotAssignment = ToManagedString(ctx, slotRaw);
+                    if (slotAssignment != "named" && slotAssignment != "manual")
+                    { exception = target.Bindings.MakeNamedError("TypeError", $"Failed to execute 'attachShadow' on 'Element': The provided value '{slotAssignment}' is not a valid enum value."); return JSValueMakeUndefined(ctx); }
+                }
+                clonable = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "clonable"));
+                serializable = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "serializable"));
+            }
         }
         if (mode != "open" && mode != "closed")
         { exception = target.Bindings.MakeNamedError("TypeError", "attachShadow requires a mode of 'open' or 'closed'."); return JSValueMakeUndefined(ctx); }
+        if (!IsValidShadowHost(target.Node))
+        { exception = target.Bindings.MakeNamedError("NotSupportedError", $"attachShadow: '{target.Node.Name}' is not a valid shadow host."); return JSValueMakeUndefined(ctx); }
         BrowserDocument.Node? shadow = null;
         try { shadow = target.Bindings.DocOf(target).AttachShadowRoot(target.Node); }
         catch (Exception ex) { exception = target.Bindings.MakeNamedError("NotSupportedError", ex.Message); return JSValueMakeUndefined(ctx); }
@@ -20027,6 +20074,7 @@ internal sealed partial class DomBindings : IDisposable
         // this record.
         target.Bindings.RecordCreationScope(target.Scope, shadow);
         target.Bindings.shadowModes[target.Bindings.StoreQualifiedId(shadow)] = mode;
+        target.Bindings.shadowFlags[target.Bindings.StoreQualifiedId(shadow)] = new ShadowRootFlags(delegatesFocus, slotAssignment, clonable, serializable);
         return target.Bindings.WrapShadowRoot(shadow);
     }
 
@@ -21748,6 +21796,26 @@ internal sealed partial class DomBindings : IDisposable
     /// unstarted one is a fresh script-created element (its
     /// creation was stamped by the create case in the mutation
     /// handler) and executes on insertion.</summary>
+    /// <summary>CloneNode/importNode shadow step (DOM Standard):
+    /// a deep clone of a host whose shadow root is clonable carries
+    /// a copy of that root (mode and flags preserved, children
+    /// deep-cloned). Non-clonable roots stay behind, and shallow
+    /// clones never copy shadow content.</summary>
+    private void CarryClonableShadow(BrowserDocument.Node source, BrowserDocument.Node clone, bool deep)
+    {
+        if (!deep) return;
+        var sourceDocument = DocOfNode(source);
+        var cloneDocument = DocOfNode(clone);
+        if (sourceDocument.ShadowRootOf(source) is not { } sourceShadow) return;
+        if (!shadowFlags.TryGetValue(StoreQualifiedId(sourceShadow), out var flags) || !flags.Clonable) return;
+        if (!shadowModes.TryGetValue(StoreQualifiedId(sourceShadow), out var mode)) mode = "open";
+        var cloneShadow = cloneDocument.AttachShadowRoot(clone);
+        RecordCreationScope(ChildScopeOf(clone), cloneShadow);
+        shadowModes[StoreQualifiedId(cloneShadow)] = mode;
+        shadowFlags[StoreQualifiedId(cloneShadow)] = flags;
+        foreach (var child in sourceShadow.Children) cloneDocument.Insert(cloneShadow, CloneNodeTree(cloneDocument, child, true));
+    }
+
     private void CarryScriptStateToClone(BrowserDocument.Node source, BrowserDocument.Node clone)
     {
         void Carry(BrowserDocument.Node sourceNode, BrowserDocument.Node cloneNode)
@@ -22316,6 +22384,42 @@ internal sealed partial class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         return JSValueMakeBoolean(ctx, EventStateOf(obj)?.Cancelable ?? false);
+    }
+
+    private static IntPtr GetEventComposed(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, EventStateOf(obj)?.Composed ?? false);
+    }
+
+    /// <summary>Event.composedPath (shadow DOM): the path the event
+    /// takes, innermost first. The walk follows parents and, for a
+    /// composed event, hops from a shadow root to its host (the
+    /// flat-tree crossing); a non-composed event's path stops at
+    /// its shadow root. A path reaching the document ends with
+    /// the window (the realm global, the defaultView identity).
+    /// No retargeting adjustment is applied: dispatch never
+    /// crosses trees here, so every listener sees the same
+    /// target. Outside dispatch (phase 0, including before the
+    /// first dispatch and after it completes) the answer is [].</summary>
+    private static IntPtr CallComposedPath(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(thisObject);
+        if (state?.TargetNode is null || state.Bindings is null || state.Phase is 0) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var bindings = state.Bindings;
+        var items = new List<IntPtr>();
+        var node = state.TargetNode;
+        while (node is not null)
+        {
+            items.Add(bindings.WrapNode(node));
+            if (node.Parent is { } parent) { node = parent; continue; }
+            if (state.Composed && bindings.DocOfNode(node).HostOf(node) is { } host) { node = host; continue; }
+            break;
+        }
+        if (node is not null && node.Kind == BrowserNodeKind.Document)
+            items.Add(JSContextGetGlobalObject(ctx));
+        return bindings.MakeArray([.. items]);
     }
 
     private static IntPtr GetEventDefaultPrevented(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
