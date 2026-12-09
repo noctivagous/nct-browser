@@ -274,6 +274,121 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal bool CancelPageAnimation(string id) => current is not null && current.Animations.Cancel(id);
     internal bool SeekPageAnimation(string id, double milliseconds) => current is not null && current.Animations.SetCurrentTime(id, milliseconds, AnimationNow);
 
+    internal string CreateScriptPageAnimation(ScriptAnimationData data) =>
+        current is not null ? current.Animations.CreateScriptAnimation(data, AnimationNow)
+        : throw new InvalidOperationException("No page is loaded.");
+
+    internal bool UpdateScriptPageTiming(string id, ScriptTimingData timing, out string? error)
+    {
+        error = null;
+        return current is not null && current.Animations.UpdateScriptTiming(id, timing, out error);
+    }
+
+    internal bool SetScriptPageKeyframes(string id, List<ScriptKeyframeData> keyframes, out string? error)
+    {
+        error = null;
+        return current is not null && current.Animations.SetScriptKeyframes(id, keyframes, out error);
+    }
+
+    internal IReadOnlyList<ScriptKeyframeSnapshot> GetScriptPageKeyframes(string id) =>
+        current is not null ? current.Animations.GetScriptKeyframes(id) : [];
+
+    internal ScriptTimingSnapshot? GetScriptPageTiming(string id) =>
+        current is not null ? current.Animations.GetScriptTiming(id) : null;
+
+    internal ComputedTimingSnapshot? GetComputedScriptPageTiming(string id) =>
+        current is not null ? current.Animations.GetComputedScriptTiming(id, AnimationNow) : null;
+
+    internal bool SetScriptPageRate(string id, double rate) =>
+        current is not null && current.Animations.SetScriptPlaybackRate(id, rate, AnimationNow);
+
+    internal bool SetScriptPageStartTime(string id, double startMs) =>
+        current is not null && current.Animations.SetScriptStartTime(id, startMs, AnimationNow);
+
+    internal double? GetScriptPageStartTime(string id) =>
+        current is not null ? current.Animations.GetScriptStartTime(id, AnimationNow) : null;
+
+    internal bool SetScriptPageTarget(string id, string? nodeId, bool hasEffect) =>
+        current is not null && current.Animations.SetScriptTarget(id, nodeId, hasEffect);
+
+    internal bool SetScriptPageTimeline(string id, double originMs, bool nullTimeline) =>
+        current is not null && current.Animations.SetScriptTimeline(id, originMs, nullTimeline);
+
+    internal bool SetScriptPagePersisted(string id) =>
+        current is not null && current.Animations.SetScriptPersisted(id);
+
+    internal bool SetScriptPageId(string id, string scriptId) =>
+        current is not null && current.Animations.SetScriptId(id, scriptId);
+
+    internal bool FinishScriptPageAnimation(string id, out string? error)
+    {
+        error = null;
+        return current is not null && current.Animations.FinishScriptAnimation(id, AnimationNow, out error);
+    }
+
+    internal bool FinishCssPageAnimation(string id, out string? error)
+    {
+        error = null;
+        return current is not null && current.Animations.FinishCssAnimation(id, AnimationNow, out error);
+    }
+
+    internal IReadOnlyList<ScriptKeyframeSnapshot> ResolvePageKeyframes(List<ScriptKeyframeData> keyframes) =>
+        current is not null ? current.Animations.ResolveKeyframes(keyframes) : [];
+
+    internal bool ReverseScriptPageAnimation(string id) =>
+        current is not null && current.Animations.ReverseScriptAnimation(id, AnimationNow);
+
+    /// <summary>commitStyles for a script animation: samples the
+    /// record now and merges the values into the target's inline
+    /// style (existing declarations for other properties stay).</summary>
+    internal bool CommitScriptPageAnimationStyles(string id)
+    {
+        if (current?.Document is not { } document) return false;
+        var values = current.Animations.SampleScriptNow(id, AnimationNow);
+        if (values is null) return false;
+        var target = current.Animations.ScriptTargetNode(id);
+        if (target is null) return false;
+        return MergePageStyle(document, target, values);
+    }
+
+    internal bool CommitCssPageAnimationStyles(string id)
+    {
+        if (current?.Document is not { } document) return false;
+        var values = current.Animations.SampleCssNow(id, AnimationNow);
+        if (values is null) return false;
+        // The CSS record ids carry their node and index.
+        var nodeId = FindCssAnimationNode(id);
+        if (nodeId is null) return false;
+        return MergePageStyle(document, nodeId, values);
+    }
+
+    private string? FindCssAnimationNode(string id)
+    {
+        // CSS record ids carry their node and index ("css:{node}:{index}").
+        if (!id.StartsWith("css:", StringComparison.Ordinal)) return null;
+        var rest = id["css:".Length..];
+        var colon = rest.LastIndexOf(':');
+        return colon <= 0 ? null : rest[..colon];
+    }
+
+    private static bool MergePageStyle(BrowserDocument document, string target, Dictionary<string, string> values)
+    {
+        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == target);
+        if (node is null) return false;
+        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in (node.GetAttribute("style") ?? "").Split(';'))
+        {
+            var decl = part.Trim();
+            if (decl.Length == 0) continue;
+            var colon = decl.IndexOf(':');
+            if (colon <= 0) continue;
+            merged[decl[..colon].Trim()] = decl[(colon + 1)..].Trim();
+        }
+        foreach (var (property, value) in values) merged[property] = value;
+        document.SetAttribute(node, "style", string.Join("; ", merged.Select(kv => $"{kv.Key}: {kv.Value}")));
+        return true;
+    }
+
     /// <summary>Images decoded for the current page (debug surface).</summary>
     public int ImageCount
     {
@@ -5292,6 +5407,56 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public bool SetAnimationCurrentTime(string animationId, double milliseconds) =>
             view.SeekPageAnimation(animationId, milliseconds);
+
+        public string CreateScriptAnimation(ScriptAnimationData data) => view.CreateScriptPageAnimation(data);
+
+        public bool UpdateScriptTiming(string animationId, ScriptTimingData timing, out string? error) =>
+            view.UpdateScriptPageTiming(animationId, timing, out error);
+
+        public bool SetScriptKeyframes(string animationId, List<ScriptKeyframeData> keyframes, out string? error) =>
+            view.SetScriptPageKeyframes(animationId, keyframes, out error);
+
+        public IReadOnlyList<ScriptKeyframeSnapshot> GetScriptKeyframes(string animationId) =>
+            view.GetScriptPageKeyframes(animationId);
+
+        public ScriptTimingSnapshot? GetScriptTiming(string animationId) => view.GetScriptPageTiming(animationId);
+
+        public ComputedTimingSnapshot? GetComputedScriptTiming(string animationId) =>
+            view.GetComputedScriptPageTiming(animationId);
+
+        public bool SetScriptPlaybackRate(string animationId, double rate) => view.SetScriptPageRate(animationId, rate);
+
+        public bool SetScriptStartTime(string animationId, double startTimeMs) =>
+            view.SetScriptPageStartTime(animationId, startTimeMs);
+
+        public double? GetScriptStartTime(string animationId) => view.GetScriptPageStartTime(animationId);
+
+        public bool SetScriptTarget(string animationId, string? nodeId, bool hasEffect) =>
+            view.SetScriptPageTarget(animationId, nodeId, hasEffect);
+
+        public bool SetScriptTimeline(string animationId, double originMs, bool nullTimeline) =>
+            view.SetScriptPageTimeline(animationId, originMs, nullTimeline);
+
+        public bool SetScriptPersisted(string animationId) => view.SetScriptPagePersisted(animationId);
+
+        public bool SetScriptId(string animationId, string scriptId) => view.SetScriptPageId(animationId, scriptId);
+
+        public bool FinishScriptAnimation(string animationId, out string? error) =>
+            view.FinishScriptPageAnimation(animationId, out error);
+
+        public bool FinishCssAnimation(string animationId, out string? error) =>
+            view.FinishCssPageAnimation(animationId, out error);
+
+        public bool CommitCssAnimationStyles(string animationId) =>
+            view.CommitCssPageAnimationStyles(animationId);
+
+        public IReadOnlyList<ScriptKeyframeSnapshot> ResolveKeyframes(List<ScriptKeyframeData> keyframes) =>
+            view.ResolvePageKeyframes(keyframes);
+
+        public bool ReverseScriptAnimation(string animationId) => view.ReverseScriptPageAnimation(animationId);
+
+        public bool CommitScriptAnimationStyles(string animationId) =>
+            view.CommitScriptPageAnimationStyles(animationId);
     }
 
     /// <summary>Evaluates a script in the current page's engine (debug

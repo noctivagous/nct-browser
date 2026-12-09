@@ -1731,6 +1731,7 @@ internal sealed class DomBindings : IDisposable
         InstallAbortAndFetch();
         InstallFetchApi();
         InstallFontLoading();
+        InstallWebAnimations();
         InstallPromiseRejectionReporting();
         InstallPerformanceAndLocation();
         InstallMutationObserver();
@@ -7308,11 +7309,34 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getAnimationCurrentTime = GetAnimationCurrentTime;
     private static readonly SetPropertyCallback setAnimationCurrentTime = SetAnimationCurrentTime;
     private static readonly GetPropertyCallback getAnimationStartTime = GetAnimationStartTime;
+    private static readonly SetPropertyCallback setAnimationStartTime = SetAnimationStartTime;
     private static readonly GetPropertyCallback getAnimationName = GetAnimationName;
     private static readonly GetPropertyCallback getTransitionProperty = GetTransitionProperty;
     private static readonly GetPropertyCallback getAnimationId = GetAnimationId;
+    private static readonly SetPropertyCallback setAnimationId = SetAnimationId;
+    private static readonly GetPropertyCallback getAnimationEffect = GetAnimationEffect;
+    private static readonly SetPropertyCallback setAnimationEffect = SetAnimationEffect;
+    private static readonly GetPropertyCallback getAnimationTimeline = GetAnimationTimeline;
+    private static readonly SetPropertyCallback setAnimationTimeline = SetAnimationTimeline;
+    private static readonly GetPropertyCallback getAnimationPlaybackRate = GetAnimationPlaybackRate;
+    private static readonly SetPropertyCallback setAnimationPlaybackRate = SetAnimationPlaybackRate;
+    private static readonly GetPropertyCallback getAnimationPending = GetAnimationPending;
+    private static readonly GetPropertyCallback getAnimationReplaceState = GetAnimationReplaceState;
+    private static readonly GetPropertyCallback getAnimationReady = GetAnimationReady;
+    private static readonly GetPropertyCallback getAnimationFinished = GetAnimationFinished;
+    private static readonly GetPropertyCallback getAnimationOnFinish = GetAnimationOnFinish;
+    private static readonly SetPropertyCallback setAnimationOnFinish = SetAnimationOnFinish;
+    private static readonly GetPropertyCallback getAnimationOnCancel = GetAnimationOnCancel;
+    private static readonly SetPropertyCallback setAnimationOnCancel = SetAnimationOnCancel;
+    private static readonly GetPropertyCallback getAnimationOnRemove = GetAnimationOnRemove;
+    private static readonly SetPropertyCallback setAnimationOnRemove = SetAnimationOnRemove;
+    private static readonly CallAsFunctionCallback callAnimationFinish = CallAnimationFinish;
+    private static readonly CallAsFunctionCallback callAnimationReverse = CallAnimationReverse;
+    private static readonly CallAsFunctionCallback callAnimationPersist = CallAnimationPersist;
+    private static readonly CallAsFunctionCallback callAnimationCommitStyles = CallAnimationCommitStyles;
+    private static readonly CallAsFunctionCallback callAnimationUpdatePlaybackRate = CallAnimationUpdatePlaybackRate;
 
-    private sealed record AnimationTarget(DomBindings Bindings, string AnimationId);
+    private sealed record AnimationTarget(DomBindings Bindings, string AnimationId, long Generation, JsAnimationState? Js);
 
     private static AnimationTarget? AnimationTargetOf(IntPtr obj)
     {
@@ -7352,16 +7376,34 @@ internal sealed class DomBindings : IDisposable
             [
                 ("playState", getAnimationPlayState, null, 2),
                 ("currentTime", getAnimationCurrentTime, setAnimationCurrentTime, 0),
-                ("startTime", getAnimationStartTime, null, 2),
+                ("startTime", getAnimationStartTime, setAnimationStartTime, 0),
                 ("animationName", getAnimationName, null, 2),
                 ("transitionProperty", getTransitionProperty, null, 2),
-                ("id", getAnimationId, null, 2),
+                ("id", getAnimationId, setAnimationId, 2),
+                ("effect", getAnimationEffect, setAnimationEffect, 0),
+                ("timeline", getAnimationTimeline, setAnimationTimeline, 0),
+                ("playbackRate", getAnimationPlaybackRate, setAnimationPlaybackRate, 0),
+                ("pending", getAnimationPending, null, 2),
+                ("replaceState", getAnimationReplaceState, null, 2),
+                ("ready", getAnimationReady, null, 2),
+                ("finished", getAnimationFinished, null, 2),
+                ("onfinish", getAnimationOnFinish, setAnimationOnFinish, 0),
+                ("oncancel", getAnimationOnCancel, setAnimationOnCancel, 0),
+                ("onremove", getAnimationOnRemove, setAnimationOnRemove, 0),
             ]),
             staticFunctions = BuildStaticFunctions(
             [
                 ("pause", callAnimationPause, 0),
                 ("play", callAnimationPlay, 0),
                 ("cancel", callAnimationCancel, 0),
+                ("finish", callAnimationFinish, 0),
+                ("reverse", callAnimationReverse, 0),
+                ("persist", callAnimationPersist, 0),
+                ("commitStyles", callAnimationCommitStyles, 0),
+                ("updatePlaybackRate", callAnimationUpdatePlaybackRate, 1),
+                ("addEventListener", callAddEventListener, 2),
+                ("removeEventListener", callRemoveEventListener, 2),
+                ("dispatchEvent", callDispatchEvent, 1),
             ]),
         };
         return JSClassCreate(ref definition);
@@ -7376,9 +7418,16 @@ internal sealed class DomBindings : IDisposable
         return obj;
     }
 
-    private IntPtr MakeAnimationWrapper(string animationId)
+    private IntPtr MakeAnimationWrapper(string animationId, long generation = -1, JsAnimationState? js = null)
     {
-        var handle = GCHandle.Alloc(new AnimationTarget(this, animationId));
+        var handle = GCHandle.Alloc(new AnimationTarget(this, animationId, generation, js));
+        var obj = JSObjectMake(context, animationClass, GCHandle.ToIntPtr(handle));
+        return obj;
+    }
+
+    private IntPtr MakeScriptAnimationWrapper(JsAnimationState js)
+    {
+        var handle = GCHandle.Alloc(new AnimationTarget(this, js.BridgeId ?? "", -1, js));
         var obj = JSObjectMake(context, animationClass, GCHandle.ToIntPtr(handle));
         return obj;
     }
@@ -7459,7 +7508,9 @@ internal sealed class DomBindings : IDisposable
         var subtree = count > 0 && ReadArg(arguments, 0) != IntPtr.Zero && JSValueIsObject(ctx, ReadArg(arguments, 0))
             && JSValueToBoolean(ctx, GetNamedProp(ctx, ReadArg(arguments, 0), "subtree"));
         var snapshots = target.Bindings.animations?.GetAnimations(target.Node.Id, subtree) ?? [];
-        return target.Bindings.MakeArray(snapshots.Select(s => target.Bindings.MakeAnimationWrapper(s.Id)).ToArray());
+        target.Bindings.SettleAllScriptAnimations();
+        return target.Bindings.MakeArray(snapshots.Select(s =>
+            target.Bindings.MakeAnimationWrapper(s.Id, s.Generation, target.Bindings.JsForBridge(s.Id))).ToArray());
     }
 
     private static IntPtr CallDocumentGetAnimations(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -7470,13 +7521,18 @@ internal sealed class DomBindings : IDisposable
         var subtree = count > 0 && ReadArg(arguments, 0) != IntPtr.Zero && JSValueIsObject(ctx, ReadArg(arguments, 0))
             && JSValueToBoolean(ctx, GetNamedProp(ctx, ReadArg(arguments, 0), "subtree"));
         var snapshots = target.Bindings.animations?.GetAnimations(null, subtree) ?? [];
-        return target.Bindings.MakeArray(snapshots.Select(s => target.Bindings.MakeAnimationWrapper(s.Id)).ToArray());
+        target.Bindings.SettleAllScriptAnimations();
+        return target.Bindings.MakeArray(snapshots.Select(s =>
+            target.Bindings.MakeAnimationWrapper(s.Id, s.Generation, target.Bindings.JsForBridge(s.Id))).ToArray());
     }
 
     private AnimationSnapshot? LookupAnimation(AnimationTarget target)
     {
         var all = animations?.GetAnimations(null, false) ?? [];
-        return all.FirstOrDefault(s => s.Id == target.AnimationId);
+        if (target.Js is { BridgeId: { } bridgeId })
+            return all.FirstOrDefault(s => s.Id == bridgeId);
+        return all.FirstOrDefault(s => s.Id == target.AnimationId
+            && (target.Generation < 0 || s.Generation == target.Generation));
     }
 
     private static IntPtr GetAnimationPlayState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -7484,6 +7540,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
+        target.Bindings.SettleAllScriptAnimations();
         return MakeString(ctx, target.Bindings.LookupAnimation(target)?.PlayState ?? "idle");
     }
 
@@ -7492,6 +7549,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
+        target.Bindings.SettleAllScriptAnimations();
         var snapshot = target.Bindings.LookupAnimation(target);
         return snapshot is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, snapshot.CurrentTimeMs);
     }
@@ -7503,7 +7561,12 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         var ms = JSValueToNumber(ctx, value, out _);
         if (double.IsNaN(ms)) return true;
-        target.Bindings.animations?.SetAnimationCurrentTime(target.AnimationId, ms);
+        if (target.Js is { } js)
+        {
+            if (js.BridgeId is not null) target.Bindings.animations?.SetAnimationCurrentTime(js.BridgeId, ms);
+        }
+        else target.Bindings.animations?.SetAnimationCurrentTime(target.AnimationId, ms);
+        target.Bindings.SettleAllScriptAnimations();
         return true;
     }
 
@@ -7512,8 +7575,31 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
+        target.Bindings.SettleAllScriptAnimations();
+        if (target.Js is { } js)
+        {
+            if (js.BridgeId is null || target.Bindings.animations is null) return JSValueMakeNull(ctx);
+            var start = target.Bindings.animations.GetScriptStartTime(js.BridgeId);
+            return start is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, start.Value);
+        }
         var snapshot = target.Bindings.LookupAnimation(target);
         return snapshot is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, snapshot.StartTimeMs);
+    }
+
+    private static bool SetAnimationStartTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return false;
+        // CSS start times are not settable (named gap); script
+        // records shift, and a pre-play value waits as pending.
+        if (target.Js is { } js)
+        {
+            var ms = JSValueToNumber(ctx, value, out _);
+            if (js.BridgeId is not null) target.Bindings.animations?.SetScriptStartTime(js.BridgeId, ms);
+            else js.PendingStartMs = ms;
+        }
+        return true;
     }
 
     private static IntPtr GetAnimationName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -7538,14 +7624,576 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(obj);
-        return target is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, target.AnimationId);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Js is { } js) return MakeString(ctx, js.ScriptId);
+        return MakeString(ctx, target.AnimationId);
+    }
+
+    private static bool SetAnimationId(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return false;
+        // CSS animations keep their record ids (named gap); only
+        // the script id attribute is settable.
+        if (target.Js is { } js)
+        {
+            js.ScriptId = ToManagedString(ctx, value);
+            if (js.BridgeId is not null) target.Bindings.animations?.SetScriptId(js.BridgeId, js.ScriptId);
+        }
+        return true;
+    }
+
+    private static IntPtr GetAnimationEffect(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        // CSS effects are not synthesised (named gap: the easing
+        // text the timing serialisation needs is dropped by the CSS
+        // parser); script effects return their live object.
+        if (target.Js?.Effect is { } effect && effect.Wrapper != IntPtr.Zero) return effect.Wrapper;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static bool SetAnimationEffect(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return false;
+        if (target.Js is { } js)
+        {
+            JsEffectState? effect = null;
+            if (!JSValueIsNull(ctx, value) && !JSValueIsUndefined(ctx, value))
+            {
+                if (!JSValueIsObject(ctx, value) || JsEffectHolderOf(value) is not { } holder)
+                {
+                    exception = target.Bindings.MakeNamedError("TypeError", "Animation effect must be a KeyframeEffect or null.");
+                    return true;
+                }
+                effect = holder.State;
+            }
+            if (js.Effect is { } old && target.Bindings.effectUsers.TryGetValue(old, out var list)) list.Remove(js);
+            js.Effect = effect;
+            if (effect is not null)
+            {
+                target.Bindings.TrackEffectUser(effect, js);
+                if (js.BridgeId is not null)
+                {
+                    target.Bindings.animations?.SetScriptKeyframes(js.BridgeId,
+                        effect.Keyframes.Select(k => new ScriptKeyframeData(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList(), out _);
+                    target.Bindings.animations?.UpdateScriptTiming(js.BridgeId, effect.Timing, out _);
+                    target.Bindings.animations?.SetScriptTarget(js.BridgeId, effect.TargetNodeId, true);
+                }
+            }
+            else if (js.BridgeId is not null)
+                target.Bindings.animations?.SetScriptTarget(js.BridgeId, null, hasEffect: false);
+            target.Bindings.SettleAllScriptAnimations();
+        }
+        // Assigning a CSS animation's effect needs rule mutation
+        // (named gap); the assignment is a no-op there.
+        return true;
+    }
+
+    private static IntPtr GetAnimationTimeline(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Js is { } js)
+        {
+            if (js.NullTimeline) return JSValueMakeNull(ctx);
+            if (js.TimelineOriginMs == 0) return target.Bindings.timelineWrapper;
+            return target.Bindings.TimelineWrapperFor(js.TimelineOriginMs);
+        }
+        return target.Bindings.timelineWrapper;
+    }
+
+    private static bool SetAnimationTimeline(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return false;
+        if (target.Js is { } js)
+        {
+            if (JSValueIsNull(ctx, value) && !JSValueIsUndefined(ctx, value))
+            {
+                js.NullTimeline = true;
+                if (js.BridgeId is not null) target.Bindings.animations?.SetScriptTimeline(js.BridgeId, 0, nullTimeline: true);
+            }
+            else if (!JSValueIsUndefined(ctx, value))
+            {
+                var priv = JSValueIsObject(ctx, value) ? JSObjectGetPrivate(value) : IntPtr.Zero;
+                if (priv == IntPtr.Zero || GCHandle.FromIntPtr(priv).Target is not TimelineHolder holder || holder.Bindings != target.Bindings)
+                {
+                    exception = target.Bindings.MakeNamedError("TypeError", "Animation timeline must be a DocumentTimeline or null.");
+                    return true;
+                }
+                js.NullTimeline = false;
+                js.TimelineOriginMs = holder.OriginMs;
+                if (js.BridgeId is not null) target.Bindings.animations?.SetScriptTimeline(js.BridgeId, holder.OriginMs, nullTimeline: false);
+            }
+            target.Bindings.SettleAllScriptAnimations();
+        }
+        return true;
+    }
+
+    private static IntPtr GetAnimationPlaybackRate(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        // CSS records run at rate 1 (named gap: no rate support in
+        // the CSS timing path).
+        return JSValueMakeNumber(ctx, target.Js?.Rate ?? 1);
+    }
+
+    private static bool SetAnimationPlaybackRate(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return false;
+        var rate = JSValueToNumber(ctx, value, out _);
+        if (double.IsNaN(rate))
+        {
+            exception = target.Bindings.MakeNamedError("TypeError",
+                "Failed to set the 'playbackRate' property on 'Animation': The provided double value is non-finite.");
+            return true;
+        }
+        if (target.Js is { } js)
+        {
+            js.Rate = rate;
+            if (js.BridgeId is not null) target.Bindings.animations?.SetScriptPlaybackRate(js.BridgeId, rate);
+            target.Bindings.SettleAllScriptAnimations();
+        }
+        return true;
+    }
+
+    private static IntPtr GetAnimationPending(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // No async start task source exists: animations start
+        // synchronously on the page clock, so nothing is ever
+        // pending (flagged in the checklist).
+        return JSValueMakeBoolean(ctx, false);
+    }
+
+    private static IntPtr GetAnimationReplaceState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        // No composite ordering exists, so nothing is ever removed
+        // (flagged); persist() flips active to persisted.
+        if (target.Js is { } js) return MakeString(ctx, js.PersistedFlag ? "persisted" : "active");
+        var key = $"o:css:{target.AnimationId}#{target.Generation}";
+        var persisted = target.Bindings.animationObservers.TryGetValue(key, out var state) && state.PersistedFlag;
+        return MakeString(ctx, persisted ? "persisted" : "active");
+    }
+
+    private static IntPtr GetAnimationReady(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var state = target.Bindings.EnsureObserver(target, obj);
+        target.Bindings.SettleAllScriptAnimations();
+        return state.ReadyPromise;
+    }
+
+    private static IntPtr GetAnimationFinished(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var state = target.Bindings.EnsureObserver(target, obj);
+        target.Bindings.SettleAllScriptAnimations();
+        return state.FinishedPromise;
+    }
+
+    private static IntPtr GetAnimationOnHandler(IntPtr ctx, IntPtr obj, string type, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Bindings.animationObservers.TryGetValue(
+                target.Js is { } js ? $"o:js:{js.Seq}#{js.Lifecycle}" : $"o:css:{target.AnimationId}#{target.Generation}",
+                out var state)
+            && state.OnHandlers.TryGetValue(type, out var fn)) return fn;
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetAnimationOnFinish(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetAnimationOnHandler(ctx, obj, "finish", out exception);
+
+    private static IntPtr GetAnimationOnCancel(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetAnimationOnHandler(ctx, obj, "cancel", out exception);
+
+    private static IntPtr GetAnimationOnRemove(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        GetAnimationOnHandler(ctx, obj, "remove", out exception);
+
+    private void SetAnimationOnHandler(IntPtr obj, string type, IntPtr value)
+    {
+        var target = AnimationTargetOf(obj);
+        if (target is null) return;
+        var state = EnsureObserver(target, obj);
+        var key = AnimationListenerKey(target);
+        if (state.OnHandlers.TryGetValue(type, out var old))
+        {
+            RemoveListener(key, type, old);
+            state.OnHandlers.Remove(type);
+        }
+        // WebIDL EventHandler: only a callable is stored; anything
+        // else clears (AddListener drops non-objects; IsFunctionValue
+        // guards the callable shape, the crash family it pins).
+        if (JSValueIsObject(context, value) && IsFunctionValue(context, value))
+        {
+            AddListener(key, type, value);
+            state.OnHandlers[type] = value;
+        }
+    }
+
+    private static bool SetAnimationOnFinish(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        AnimationTargetOf(obj)?.Bindings.SetAnimationOnHandler(obj, "finish", value);
+        return true;
+    }
+
+    private static bool SetAnimationOnCancel(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        AnimationTargetOf(obj)?.Bindings.SetAnimationOnHandler(obj, "cancel", value);
+        return true;
+    }
+
+    private static bool SetAnimationOnRemove(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        AnimationTargetOf(obj)?.Bindings.SetAnimationOnHandler(obj, "remove", value);
+        return true;
+    }
+
+    private IntPtr TimelineWrapperFor(double originMs)
+    {
+        if (timelineWrappers.TryGetValue(originMs, out var wrapper)) return wrapper;
+        wrapper = JSObjectMake(context, documentTimelineClass,
+            GCHandle.ToIntPtr(GCHandle.Alloc(new TimelineHolder(this, originMs))));
+        JSValueProtect(context, wrapper);
+        timelineWrappers[originMs] = wrapper;
+        return wrapper;
+    }
+
+    private static IntPtr CallAnimationFinish(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Js is { } js)
+        {
+            if (js.BridgeId is not null && target.Bindings.animations is { } bridge
+                && !bridge.FinishScriptAnimation(js.BridgeId, out var error) && error is not null)
+            {
+                exception = target.Bindings.MakeNamedError("InvalidStateError", error);
+                return JSValueMakeUndefined(ctx);
+            }
+        }
+        else if (target.Bindings.animations is { } bridge2
+            && !bridge2.FinishCssAnimation(target.AnimationId, out var error2) && error2 is not null)
+        {
+            exception = target.Bindings.MakeNamedError("InvalidStateError", error2);
+            return JSValueMakeUndefined(ctx);
+        }
+        target.Bindings.SettleAllScriptAnimations();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAnimationReverse(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Js?.BridgeId is { } bridgeId) target.Bindings.animations?.ReverseScriptAnimation(bridgeId);
+        // CSS records carry no rate (named gap); reversing one is a no-op.
+        target.Bindings.SettleAllScriptAnimations();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAnimationPersist(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Js is { } js)
+        {
+            js.PersistedFlag = true;
+            if (js.BridgeId is not null) target.Bindings.animations?.SetScriptPersisted(js.BridgeId);
+        }
+        else
+        {
+            // CSS records have no replace machine (named gap): the
+            // flag only shows in replaceState, the listing rule is
+            // unchanged.
+            var state = target.Bindings.EnsureObserver(target, thisObject);
+            state.PersistedFlag = true;
+        }
+        target.Bindings.SettleAllScriptAnimations();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAnimationCommitStyles(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Js is { } js)
+        {
+            if (js.BridgeId is not null) target.Bindings.animations?.CommitScriptAnimationStyles(js.BridgeId);
+        }
+        else target.Bindings.animations?.CommitCssAnimationStyles(target.AnimationId);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallAnimationUpdatePlaybackRate(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = AnimationTargetOf(thisObject);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        var rate = args.Length >= 1 ? JSValueToNumber(ctx, args[0], out _) : double.NaN;
+        if (double.IsNaN(rate))
+        {
+            exception = target.Bindings.MakeNamedError("TypeError",
+                "Failed to execute 'updatePlaybackRate' on 'Animation': The provided double value is non-finite.");
+            return JSValueMakeUndefined(ctx);
+        }
+        // Rate changes preserve the current time on both paths the
+        // setter covers (the pre-start Chrome divergence is flagged).
+        if (target.Js is { } js)
+        {
+            js.Rate = rate;
+            if (js.BridgeId is not null) target.Bindings.animations?.SetScriptPlaybackRate(js.BridgeId, rate);
+            target.Bindings.SettleAllScriptAnimations();
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    // ---- KeyframeEffect wrappers ----
+
+    private static IntPtr GetKeyframeEffectTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        if (state is null) return JSValueMakeUndefined(ctx);
+        if (state.TargetNodeId is null) return JSValueMakeNull(ctx);
+        var node = state.Bindings.document.Descendants(state.Bindings.document.DocumentNode)
+            .FirstOrDefault(n => n.Id == state.TargetNodeId);
+        return node is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(node);
+    }
+
+    private static bool SetKeyframeEffectTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        if (state is null) return false;
+        if (JSValueIsNull(ctx, value) || JSValueIsUndefined(ctx, value)) state.TargetNodeId = null;
+        else
+        {
+            var target = JSValueIsObject(ctx, value) ? TargetOf(value) : null;
+            if (target is null || target.Node.Kind != BrowserNodeKind.Element)
+            {
+                exception = state.Bindings.MakeNamedError("TypeError", "KeyframeEffect target must be an Element or null.");
+                return true;
+            }
+            state.TargetNodeId = target.Node.Id;
+        }
+        state.Bindings.PushEffectToUsers(state);
+        return true;
+    }
+
+    private static IntPtr GetKeyframeEffectIterationComposite(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        return state is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, state.Timing.IterationComposite);
+    }
+
+    private static bool SetKeyframeEffectIterationComposite(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        if (state is null) return false;
+        var text = ToManagedString(ctx, value).Trim().ToLowerInvariant();
+        if (text is not ("replace" or "accumulate"))
+        {
+            exception = state.Bindings.MakeNamedError("TypeError", $"KeyframeEffect: '{text}' is not a valid value for iterationComposite.");
+            return true;
+        }
+        state.Timing = state.Timing with { IterationComposite = text };
+        state.Bindings.PushEffectToUsers(state);
+        return true;
+    }
+
+    private static IntPtr GetKeyframeEffectComposite(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        return state is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, state.Timing.Composite);
+    }
+
+    private static bool SetKeyframeEffectComposite(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(obj)?.State;
+        if (state is null) return false;
+        var text = ToManagedString(ctx, value).Trim().ToLowerInvariant();
+        if (text is not ("replace" or "add" or "accumulate"))
+        {
+            exception = state.Bindings.MakeNamedError("TypeError", $"KeyframeEffect: '{text}' is not a valid value for composite.");
+            return true;
+        }
+        state.Timing = state.Timing with { Composite = text };
+        state.Bindings.PushEffectToUsers(state);
+        return true;
+    }
+
+    private static IntPtr CallEffectGetKeyframes(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(thisObject)?.State;
+        if (state is null) return JSValueMakeUndefined(ctx);
+        var data = state.Keyframes.Select(k => new ScriptKeyframeData(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList();
+        // Without a bridge the surface is empty (the getAnimations
+        // precedent); with one the host resolves the offsets.
+        var resolved = state.Bindings.animations?.ResolveKeyframes(data) ?? [];
+        return state.Bindings.MakeKeyframesArray(resolved);
+    }
+
+    private static IntPtr CallEffectSetKeyframes(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(thisObject)?.State;
+        if (state is null) return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        var keyframes = ReadScriptKeyframes(ctx, args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), out exception);
+        if (keyframes is null) return JSValueMakeUndefined(ctx);
+        state.Keyframes = keyframes;
+        state.Bindings.PushEffectToUsers(state);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallEffectGetTiming(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(thisObject)?.State;
+        return state is null ? JSValueMakeUndefined(ctx) : state.Bindings.MakeTimingObject(state.Timing);
+    }
+
+    private static IntPtr CallEffectGetComputedTiming(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(thisObject)?.State;
+        if (state is null) return JSValueMakeUndefined(ctx);
+        // A started effect reads the host's computed timing; a
+        // never-played one reports end/active from its specified
+        // timing with null local time, progress and iteration
+        // (Chrome 158: none of those exist before the timeline).
+        ComputedTimingSnapshot? computed = null;
+        AnimationObserverState? owner = null;
+        if (state.Bindings.animations is { } bridge)
+        {
+            owner = state.Bindings.animationObservers.Values.FirstOrDefault(s => s.Js?.Effect == state && s.Js?.BridgeId is not null);
+            if (owner?.Js?.BridgeId is { } bridgeId) computed = bridge.GetComputedScriptTiming(bridgeId);
+        }
+        computed ??= LocalComputedTiming(state.Timing);
+        return state.Bindings.MakeComputedTimingObject(computed);
+    }
+
+    private static ComputedTimingSnapshot LocalComputedTiming(ScriptTimingData timing)
+    {
+        double duration = timing.DurationIsAuto ? 0 : timing.DurationMs;
+        double active = duration * (timing.InfiniteIterations ? double.PositiveInfinity : timing.Iterations);
+        if (double.IsNaN(active)) active = 0;
+        double end = timing.DelayMs + active + timing.EndDelayMs;
+        return new(end, active, null, null, null, new ScriptTimingSnapshot(
+            timing.DurationIsAuto, timing.DurationMs, timing.DelayMs, timing.EndDelayMs,
+            timing.Fill, timing.IterationStart, timing.Iterations, timing.InfiniteIterations,
+            timing.Direction, timing.Easing, timing.Composite, timing.IterationComposite));
+    }
+
+    private static IntPtr CallEffectUpdateTiming(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = JsEffectHolderOf(thisObject)?.State;
+        if (state is null) return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        var input = args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx);
+        if (!JSValueIsNull(ctx, input) && !JSValueIsUndefined(ctx, input))
+        {
+            if (!ReadScriptTiming(ctx, input, full: false, state.Timing, out var timing, out _, out exception))
+                return JSValueMakeUndefined(ctx);
+            state.Timing = timing;
+            state.Bindings.PushEffectToUsers(state);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr MakeKeyframesArray(IReadOnlyList<ScriptKeyframeSnapshot> keyframes)
+    {
+        var items = new IntPtr[keyframes.Count];
+        for (int i = 0; i < keyframes.Count; i++)
+        {
+            var kf = keyframes[i];
+            var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(obj, "offset", kf.SpecifiedOffset is { } o ? JSValueMakeNumber(context, o) : JSValueMakeNull(context));
+            SetProp(obj, "computedOffset", JSValueMakeNumber(context, kf.ComputedOffset));
+            SetProp(obj, "easing", MakeString(context, kf.Easing));
+            SetProp(obj, "composite", MakeString(context, kf.Composite));
+            foreach (var (property, value) in kf.Declarations) SetProp(obj, property, MakeString(context, value));
+            items[i] = obj;
+        }
+        return MakeArray(items);
+    }
+
+    private IntPtr MakeTimingObject(ScriptTimingSnapshot timing)
+    {
+        var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(obj, "delay", JSValueMakeNumber(context, timing.DelayMs));
+        SetProp(obj, "endDelay", JSValueMakeNumber(context, timing.EndDelayMs));
+        SetProp(obj, "fill", MakeString(context, timing.Fill));
+        SetProp(obj, "iterationStart", JSValueMakeNumber(context, timing.IterationStart));
+        SetProp(obj, "iterations",
+            timing.InfiniteIterations ? JSValueMakeNumber(context, double.PositiveInfinity) : JSValueMakeNumber(context, timing.Iterations));
+        SetProp(obj, "duration", timing.DurationIsAuto ? MakeString(context, "auto") : JSValueMakeNumber(context, timing.DurationMs));
+        SetProp(obj, "direction", MakeString(context, timing.Direction));
+        SetProp(obj, "easing", MakeString(context, timing.Easing));
+        return obj;
+    }
+
+    private IntPtr MakeTimingObject(ScriptTimingData timing) => MakeTimingObject(new ScriptTimingSnapshot(
+        timing.DurationIsAuto, timing.DurationMs, timing.DelayMs, timing.EndDelayMs,
+        timing.Fill, timing.IterationStart, timing.Iterations, timing.InfiniteIterations,
+        timing.Direction, timing.Easing, timing.Composite, timing.IterationComposite));
+
+    private IntPtr MakeComputedTimingObject(ComputedTimingSnapshot computed)
+    {
+        var obj = MakeTimingObject(computed.Timing);
+        SetProp(obj, "endTime", JSValueMakeNumber(context, computed.EndTimeMs));
+        SetProp(obj, "activeDuration", JSValueMakeNumber(context, computed.ActiveDurationMs));
+        SetProp(obj, "localTime", computed.LocalTimeMs is { } local ? JSValueMakeNumber(context, local) : JSValueMakeNull(context));
+        SetProp(obj, "progress", computed.Progress is { } progress ? JSValueMakeNumber(context, progress) : JSValueMakeNull(context));
+        SetProp(obj, "currentIteration", computed.CurrentIteration is { } iteration ? JSValueMakeNumber(context, iteration) : JSValueMakeNull(context));
+        return obj;
     }
 
     private static IntPtr CallAnimationPause(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(thisObject);
-        if (target is not null) target.Bindings.animations?.PauseAnimation(target.AnimationId);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Js?.BridgeId is { } bridgeId) target.Bindings.animations?.PauseAnimation(bridgeId);
+        else if (target.Js is null) target.Bindings.animations?.PauseAnimation(target.AnimationId);
+        target.Bindings.SettleAllScriptAnimations();
         return JSValueMakeUndefined(ctx);
     }
 
@@ -7553,16 +8201,1005 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(thisObject);
-        if (target is not null) target.Bindings.animations?.PlayAnimation(target.AnimationId);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Js is { } js)
+        {
+            // Never-started animations start from their effect
+            // (Chrome 158: idle until first play); a cancelled
+            // script animation restarts from its effect, like the
+            // CSS restart path, with reissued finished promises.
+            if (js.BridgeId is null)
+            {
+                if (js.Effect is not null) target.Bindings.StartScriptRecord(js);
+            }
+            else if (target.Bindings.LookupAnimation(target) is null && js.Effect is not null)
+            {
+                target.Bindings.animations?.CancelAnimation(js.BridgeId);
+                js.Lifecycle++;
+                js.BridgeId = null;
+                target.Bindings.StartScriptRecord(js);
+            }
+            else target.Bindings.animations?.PlayAnimation(js.BridgeId!);
+        }
+        else target.Bindings.animations?.PlayAnimation(target.AnimationId);
+        target.Bindings.SettleAllScriptAnimations();
         return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Creates the host record for a script Animation
+    /// from its current effect, timeline, rate and id.</summary>
+    private void StartScriptRecord(JsAnimationState js)
+    {
+        if (animations is null || js.Effect is null) return;
+        var effect = js.Effect;
+        var data = new ScriptAnimationData(effect.TargetNodeId ?? "",
+            effect.Keyframes.Select(k => new ScriptKeyframeData(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList(),
+            effect.Timing, js.Rate, js.NullTimeline ? 0 : js.TimelineOriginMs, js.ScriptId);
+        js.BridgeId = animations.CreateScriptAnimation(data);
+        RegisterBridgeJs(js);
+        if (js.NullTimeline) animations.SetScriptTimeline(js.BridgeId, 0, nullTimeline: true);
+        if (js.PendingStartMs is { } pending) animations.SetScriptStartTime(js.BridgeId, pending);
     }
 
     private static IntPtr CallAnimationCancel(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(thisObject);
-        if (target is not null) target.Bindings.animations?.CancelAnimation(target.AnimationId);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        target.Bindings.animations?.CancelAnimation(target.Bindings.RecordIdOf(target));
+        // Ensure the observer first: cancelling as the very first
+        // touch must still mark the lifecycle, or the finished
+        // promise would pend forever on the next settle.
+        target.Bindings.EnsureObserver(target, thisObject).CancelledFlag = true;
+        target.Bindings.SettleAllScriptAnimations();
         return JSValueMakeUndefined(ctx);
+    }
+
+    // ---- Web Animations authoring surface (Element.animate, the
+    // Animation and KeyframeEffect constructors, document.timeline,
+    // effect timing, promises and events) ----
+    //
+    // Script animations ride the same records and clock the §116
+    // wrappers list: animate() and a played Animation create a
+    // host record through the bridge; getAnimations() lists it
+    // with live playState/currentTime exactly like a CSS one.
+    // Ready/finished are genuine native deferred promises per
+    // observed record lifecycle (one observer per record id plus
+    // generation, reissued when a script animation restarts after
+    // cancel); settlement runs on the engine thread at every
+    // animation entry point, so a ManualClock advance followed by
+    // any script read settles deterministically. Finish/cancel
+    // events dispatch through the one listener registry under a
+    // per-animation bucket. Animations start synchronously on the
+    // page clock (there is no async start task source), so
+    // `pending` always reads false — flagged in the checklist.
+
+    private IntPtr animationCtorObject;
+    private IntPtr keyframeEffectCtorObject;
+    private IntPtr documentTimelineCtorObject;
+    private IntPtr keyframeEffectClass;
+    private IntPtr documentTimelineClass;
+    private IntPtr timelineWrapper;
+    private readonly Dictionary<double, IntPtr> timelineWrappers = new();
+    private long animationSeq;
+    private readonly Dictionary<string, AnimationObserverState> animationObservers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, JsAnimationState> jsByBridgeId = new(StringComparer.Ordinal);
+
+    private JsAnimationState? JsForBridge(string? bridgeId) =>
+        bridgeId is not null && jsByBridgeId.TryGetValue(bridgeId, out var js) ? js : null;
+
+    private void RegisterBridgeJs(JsAnimationState js)
+    {
+        if (js.BridgeId is not null) jsByBridgeId[js.BridgeId] = js;
+    }
+
+    private static readonly CallAsConstructorCallback constructAnimation = ConstructAnimation;
+    private static readonly CallAsConstructorCallback constructKeyframeEffect = ConstructKeyframeEffect;
+    private static readonly CallAsConstructorCallback constructDocumentTimeline = ConstructDocumentTimeline;
+    private static readonly GetPropertyCallback getDocumentTimeline = GetDocumentTimeline;
+    private static readonly GetPropertyCallback getTimelineCurrentTime = GetTimelineCurrentTime;
+    private static readonly CallAsFunctionCallback callAnimate = CallAnimate;
+    private static readonly GetPropertyCallback getKeyframeEffectTarget = GetKeyframeEffectTarget;
+    private static readonly SetPropertyCallback setKeyframeEffectTarget = SetKeyframeEffectTarget;
+    private static readonly GetPropertyCallback getKeyframeEffectIterationComposite = GetKeyframeEffectIterationComposite;
+    private static readonly SetPropertyCallback setKeyframeEffectIterationComposite = SetKeyframeEffectIterationComposite;
+    private static readonly GetPropertyCallback getKeyframeEffectComposite = GetKeyframeEffectComposite;
+    private static readonly SetPropertyCallback setKeyframeEffectComposite = SetKeyframeEffectComposite;
+    private static readonly CallAsFunctionCallback callEffectGetKeyframes = CallEffectGetKeyframes;
+    private static readonly CallAsFunctionCallback callEffectSetKeyframes = CallEffectSetKeyframes;
+    private static readonly CallAsFunctionCallback callEffectGetTiming = CallEffectGetTiming;
+    private static readonly CallAsFunctionCallback callEffectGetComputedTiming = CallEffectGetComputedTiming;
+    private static readonly CallAsFunctionCallback callEffectUpdateTiming = CallEffectUpdateTiming;
+
+    /// <summary>One parsed script keyframe: unresolved offset,
+    /// kebab-case declarations, validated serialised easing and
+    /// composite.</summary>
+    private sealed record InputKeyframe(double? Offset, Dictionary<string, string> Declarations, string Easing, string Composite);
+
+    /// <summary>A script effect object (KeyframeEffect wrapper):
+    /// target node, keyframes, validated timing. Animations using
+    /// it are tracked so effect mutations push to live records.</summary>
+    private sealed class JsEffectState(DomBindings bindings)
+    {
+        public DomBindings Bindings = bindings;
+        public string? TargetNodeId;
+        public List<InputKeyframe> Keyframes = [];
+        public ScriptTimingData Timing = DefaultScriptTiming();
+        public IntPtr Wrapper;
+    }
+
+    private sealed record JsEffectHolder(JsEffectState State);
+
+    /// <summary>A script Animation object: the effect it points at,
+    /// the host record once played, the timeline, the WAAPI id,
+    /// and the playback rate. Never-started animations have no
+    /// bridge record (Chrome 158: idle, null times).</summary>
+    private sealed class JsAnimationState(DomBindings bindings, long seq)
+    {
+        public DomBindings Bindings = bindings;
+        public long Seq = seq;
+        public JsEffectState? Effect;
+        public bool PersistedFlag;
+        public string? BridgeId;
+        public double TimelineOriginMs;
+        public bool NullTimeline;
+        public string ScriptId = "";
+        public double Rate = 1;
+        public double? PendingStartMs;
+        public int Lifecycle;
+    }
+
+    private sealed record JsAnimationHolder(JsAnimationState State);
+
+    private sealed record TimelineHolder(DomBindings Bindings, double OriginMs);
+
+    /// <summary>Promise/event settlement per observed record
+    /// lifecycle: one observer per record id plus generation (CSS
+    /// and transitions) or per script-animation lifecycle. After
+    /// a cancel the finished promise rejects with AbortError and
+    /// the cancel event fires; after a finish the finished promise
+    /// resolves and the finish event fires. Settled promises stay
+    /// settled (JS settle-once); a script restart reissues the
+    /// pair, which the checklist flags.</summary>
+    private sealed class AnimationObserverState
+    {
+        public DomBindings Bindings = null!;
+        public string Key = "";
+        public string? RecordId;
+        public long Generation = -1;
+        public JsAnimationState? Js;
+        public bool EverActive;
+        public bool CancelledFlag;
+        public bool ReadySettled;
+        public bool FinishedSettled;
+        public bool PersistedFlag;
+        public IntPtr PrimaryWrapper;
+        public IntPtr ReadyPromise = IntPtr.Zero;
+        public IntPtr ReadyResolve = IntPtr.Zero;
+        public IntPtr ReadyReject = IntPtr.Zero;
+        public IntPtr FinishedPromise = IntPtr.Zero;
+        public IntPtr FinishedResolve = IntPtr.Zero;
+        public IntPtr FinishedReject = IntPtr.Zero;
+        public readonly Dictionary<string, IntPtr> OnHandlers = new(StringComparer.Ordinal);
+    }
+
+    private static ScriptTimingData DefaultScriptTiming() => new(false, 0, 0, 0, "auto", 0, 1, false, "normal", "linear", "replace", "replace");
+
+    private void InstallWebAnimations()
+    {
+        keyframeEffectClass = CreateConstructibleClass("NctKeyframeEffect",
+        [
+            ("target", getKeyframeEffectTarget, setKeyframeEffectTarget, 0),
+            ("iterationComposite", getKeyframeEffectIterationComposite, setKeyframeEffectIterationComposite, 0),
+            ("composite", getKeyframeEffectComposite, setKeyframeEffectComposite, 0),
+        ],
+        [
+            ("getKeyframes", callEffectGetKeyframes, 0),
+            ("setKeyframes", callEffectSetKeyframes, 1),
+            ("getTiming", callEffectGetTiming, 0),
+            ("getComputedTiming", callEffectGetComputedTiming, 0),
+            ("updateTiming", callEffectUpdateTiming, 1),
+        ], constructKeyframeEffect, throwWithoutNew);
+        keyframeEffectCtorObject = JSObjectMakeConstructor(context, keyframeEffectClass, constructKeyframeEffect);
+        constructorBindings[keyframeEffectCtorObject] = this;
+        interfaceNames[keyframeEffectCtorObject] = "KeyframeEffect";
+        SetGlobal("KeyframeEffect", keyframeEffectCtorObject);
+        InstallHasInstance("KeyframeEffect");
+        animationCtorObject = JSObjectMakeConstructor(context, animationClass, constructAnimation);
+        constructorBindings[animationCtorObject] = this;
+        interfaceNames[animationCtorObject] = "Animation";
+        SetGlobal("Animation", animationCtorObject);
+        InstallHasInstance("Animation");
+        documentTimelineClass = CreateConstructibleClass("NctDocumentTimeline",
+        [
+            ("currentTime", getTimelineCurrentTime, null, 2),
+        ],
+        [], constructDocumentTimeline, throwWithoutNew);
+        documentTimelineCtorObject = JSObjectMakeConstructor(context, documentTimelineClass, constructDocumentTimeline);
+        constructorBindings[documentTimelineCtorObject] = this;
+        interfaceNames[documentTimelineCtorObject] = "DocumentTimeline";
+        SetGlobal("DocumentTimeline", documentTimelineCtorObject);
+        InstallHasInstance("DocumentTimeline");
+        timelineWrapper = JSObjectMake(context, documentTimelineClass,
+            GCHandle.ToIntPtr(GCHandle.Alloc(new TimelineHolder(this, 0))));
+        JSValueProtect(context, timelineWrapper);
+    }
+
+    private string RecordIdOf(AnimationTarget target) => target.Js?.BridgeId ?? target.AnimationId;
+
+    private string AnimationListenerKey(AnimationTarget target) =>
+        target.Js is { } js ? "waevt:js:" + js.Seq : "waevt:rec:" + target.AnimationId;
+
+    private AnimationObserverState EnsureObserver(AnimationTarget target, IntPtr primaryWrapper)
+    {
+        string key = target.Js is { } js ? $"o:js:{js.Seq}#{js.Lifecycle}" : $"o:css:{target.AnimationId}#{target.Generation}";
+        if (!animationObservers.TryGetValue(key, out var state))
+        {
+            state = new AnimationObserverState { Bindings = this, Key = key, RecordId = RecordIdOf(target), Generation = target.Generation, Js = target.Js };
+            state.ReadyPromise = JSObjectMakeDeferredPromise(context, out state.ReadyResolve, out state.ReadyReject, out _);
+            state.FinishedPromise = JSObjectMakeDeferredPromise(context, out state.FinishedResolve, out state.FinishedReject, out _);
+            JSValueProtect(context, state.ReadyPromise);
+            JSValueProtect(context, state.ReadyResolve);
+            JSValueProtect(context, state.ReadyReject);
+            JSValueProtect(context, state.FinishedPromise);
+            JSValueProtect(context, state.FinishedResolve);
+            JSValueProtect(context, state.FinishedReject);
+            state.PrimaryWrapper = primaryWrapper;
+            JSValueProtect(context, primaryWrapper);
+            animationObservers[key] = state;
+        }
+        return state;
+    }
+
+    private void SettleAllScriptAnimations()
+    {
+        if (animations is null) return;
+        IReadOnlyList<AnimationSnapshot>? all = null;
+        // Snapshot: firing an event runs page script, which can
+        // observe (and create observers for) other animations.
+        foreach (var state in animationObservers.Values.ToArray())
+        {
+            all ??= animations.GetAnimations(null, false);
+            AnimationSnapshot? snap = null;
+            if (state.Js is { BridgeId: { } bridgeId })
+                snap = all.FirstOrDefault(s => s.Id == bridgeId);
+            else if (state.RecordId is { } recordId)
+                snap = all.FirstOrDefault(s => s.Id == recordId && (state.Generation < 0 || s.Generation == state.Generation));
+            if (snap is not null) state.EverActive = true;
+            if (!state.ReadySettled && snap is not null)
+            {
+                state.Bindings.SettlePromise(state.ReadyResolve, state.PrimaryWrapper);
+                state.ReadySettled = true;
+            }
+            if (!state.FinishedSettled)
+            {
+                if (snap is null)
+                {
+                    if (state.EverActive)
+                    {
+                        if (state.CancelledFlag)
+                        {
+                            state.Bindings.SettlePromise(state.FinishedReject,
+                                state.Bindings.MakeNamedError("AbortError", "The operation was aborted."));
+                            FireAnimationEvent(state, "cancel");
+                        }
+                        else
+                        {
+                            state.Bindings.SettlePromise(state.FinishedResolve, state.PrimaryWrapper);
+                            FireAnimationEvent(state, "finish");
+                        }
+                        state.FinishedSettled = true;
+                    }
+                }
+                else if (snap.PlayState == "finished")
+                {
+                    state.Bindings.SettlePromise(state.FinishedResolve, state.PrimaryWrapper);
+                    FireAnimationEvent(state, "finish");
+                    state.FinishedSettled = true;
+                }
+            }
+        }
+    }
+
+    private void SettlePromise(IntPtr settle, IntPtr value)
+    {
+        if (settle == IntPtr.Zero || value == IntPtr.Zero) return;
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, value);
+            JSObjectCallAsFunction(context, settle, JSValueMakeUndefined(context), 1, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private void FireAnimationEvent(AnimationObserverState state, string type)
+    {
+        var key = state.Js is { } js ? "waevt:js:" + js.Seq : "waevt:rec:" + (state.RecordId ?? "");
+        if ((!listeners.TryGetValue(key, out var byType) || !byType.TryGetValue(type, out var list) || list.Count == 0)
+            && !state.OnHandlers.ContainsKey(type)) return;
+        var eventState = new EventState { Type = type, Bindings = this };
+        var handle = GCHandle.Alloc(eventState);
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        DispatchAtSelf(eventState, eventObject, state.PrimaryWrapper, key);
+        // IDL event handlers are not listeners in this engine (no
+        // element carries on* properties); animation handlers run
+        // after the listener list, in registration order.
+        if (state.OnHandlers.TryGetValue(type, out var fn) && fn != IntPtr.Zero)
+        {
+            var args = Marshal.AllocHGlobal(IntPtr.Size);
+            try
+            {
+                Marshal.WriteIntPtr(args, eventObject);
+                JSObjectCallAsFunction(context, fn, state.PrimaryWrapper, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+            }
+            finally { Marshal.FreeHGlobal(args); }
+        }
+    }
+
+    private readonly Dictionary<JsEffectState, List<JsAnimationState>> effectUsers =
+        new(ReferenceEqualityComparer.Instance);
+
+    private void TrackEffectUser(JsEffectState effect, JsAnimationState js)
+    {
+        if (!effectUsers.TryGetValue(effect, out var list)) effectUsers[effect] = list = [];
+        if (!list.Contains(js)) list.Add(js);
+    }
+
+    private void PushEffectToUsers(JsEffectState effect)
+    {
+        if (!effectUsers.TryGetValue(effect, out var list)) return;
+        var keyframes = effect.Keyframes.Select(k => new ScriptKeyframeData(
+            k.Offset, k.Declarations, k.Easing, k.Composite)).ToList();
+        foreach (var js in list.ToArray())
+        {
+            if (js.BridgeId is null || js.Bindings.animations is null) continue;
+            js.Bindings.animations.SetScriptKeyframes(js.BridgeId, keyframes, out _);
+            js.Bindings.animations.UpdateScriptTiming(js.BridgeId, effect.Timing, out _);
+            js.Bindings.animations.SetScriptTarget(js.BridgeId, effect.TargetNodeId, true);
+        }
+    }
+
+    private static IntPtr CallAnimate(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Element)
+        {
+            exception = target?.Bindings.MakeNamedError("TypeError", "Illegal invocation.")
+                ?? MakeString(ctx, "TypeError: Illegal invocation.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var bindings = target.Bindings;
+        if (bindings.animations is null)
+        {
+            exception = bindings.MakeNamedError("TypeError", "Animations are unavailable in this context.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var args = ReadArgs(arguments, (int)count);
+        var keyframes = ReadScriptKeyframes(ctx, args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), out exception);
+        if (keyframes is null) return JSValueMakeUndefined(ctx);
+        if (!ReadScriptTiming(ctx, args.Length >= 2 ? args[1] : JSValueMakeUndefined(ctx),
+                full: true, DefaultScriptTiming(), out var timing, out var scriptId, out exception))
+            return JSValueMakeUndefined(ctx);
+        var effect = new JsEffectState(bindings) { TargetNodeId = target.Node.Id, Keyframes = keyframes, Timing = timing };
+        var js = new JsAnimationState(bindings, ++bindings.animationSeq)
+        {
+            Effect = effect,
+            ScriptId = scriptId,
+        };
+        bindings.TrackEffectUser(effect, js);
+        var data = new ScriptAnimationData(target.Node.Id,
+            keyframes.Select(k => new ScriptKeyframeData(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList(),
+            timing, js.Rate, 0, scriptId);
+        js.BridgeId = bindings.animations.CreateScriptAnimation(data);
+        bindings.RegisterBridgeJs(js);
+        bindings.SettleAllScriptAnimations();
+        return bindings.MakeScriptAnimationWrapper(js);
+    }
+
+    /// <summary>Reads the animate()/KeyframeEffect keyframes argument:
+    /// null/undefined means an empty effect (Chrome 158: no throw);
+    /// an array holds per-keyframe dictionaries; any other object is
+    /// a property-indexed keyframe object.</summary>
+    private static List<InputKeyframe>? ReadScriptKeyframes(IntPtr ctx, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (JSValueIsNull(ctx, value) || JSValueIsUndefined(ctx, value)) return [];
+        if (!JSValueIsObject(ctx, value))
+        {
+            exception = BindingsForContext(ctx)?.MakeNamedError("TypeError", "Element.animate: keyframes must be an object or null.")
+                ?? MakeString(ctx, "TypeError: Element.animate: keyframes must be an object or null.");
+            return null;
+        }
+        var frames = new List<InputKeyframe>();
+        if (JSValueIsArray(ctx, value))
+        {
+            var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, value, "length"), out _);
+            if (length < 0) length = 0;
+            for (uint i = 0; i < (uint)length; i++)
+            {
+                var item = JSObjectGetPropertyAtIndex(ctx, value, i, out _);
+                if (!JSValueIsObject(ctx, item))
+                {
+                    exception = BindingsForContext(ctx)?.MakeNamedError("TypeError", "Element.animate: each keyframe must be an object.")
+                        ?? MakeString(ctx, "TypeError: Element.animate: each keyframe must be an object.");
+                    return null;
+                }
+                var frame = ReadKeyframeFrame(ctx, item, out exception);
+                if (frame is null) return null;
+                frames.Add(frame);
+            }
+            return frames;
+        }
+        // Property-indexed form: each non-special property holds one
+        // value or a list; offset/easing/composite are scalars that
+        // broadcast or per-frame lists.
+        var keys = CallObjectKeys(ctx, value);
+        var propValues = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var specials = new Dictionary<string, List<string?>>(StringComparer.Ordinal);
+        foreach (var key in keys)
+        {
+            var raw = GetNamedProp(ctx, value, key);
+            if (key is "offset" or "easing" or "composite")
+            {
+                var list = new List<string?>();
+                if (JSValueIsArray(ctx, raw))
+                {
+                    var n = (int)JSValueToNumber(ctx, GetNamedProp(ctx, raw, "length"), out _);
+                    for (uint i = 0; i < (uint)Math.Max(0, n); i++)
+                    {
+                        var item = JSObjectGetPropertyAtIndex(ctx, raw, i, out _);
+                        list.Add(JSValueIsNull(ctx, item) || JSValueIsUndefined(ctx, item) ? null : ToManagedString(ctx, item));
+                    }
+                }
+                else list.Add(JSValueIsNull(ctx, raw) || JSValueIsUndefined(ctx, raw) ? null : ToManagedString(ctx, raw));
+                specials[key] = list;
+            }
+            else
+            {
+                var list = new List<string>();
+                if (JSValueIsArray(ctx, raw))
+                {
+                    var n = (int)JSValueToNumber(ctx, GetNamedProp(ctx, raw, "length"), out _);
+                    for (uint i = 0; i < (uint)Math.Max(0, n); i++)
+                        list.Add(ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, raw, i, out _)));
+                }
+                else list.Add(ToManagedString(ctx, raw));
+                propValues[key] = list;
+            }
+        }
+        int frameCount = 0;
+        foreach (var list in propValues.Values) frameCount = Math.Max(frameCount, list.Count);
+        foreach (var list in specials.Values) frameCount = Math.Max(frameCount, list.Count);
+        for (int i = 0; i < frameCount; i++)
+        {
+            var decls = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (prop, list) in propValues)
+            {
+                string rawValue;
+                if (list.Count == 1) rawValue = list[0];
+                else if (i < list.Count) rawValue = list[i];
+                else continue;
+                var name = prop.StartsWith("--", StringComparison.Ordinal) ? prop : CamelToKebab(prop);
+                decls[name] = rawValue;
+            }
+            var frame = MakeInputKeyframe(ctx,
+                PickSpecial(specials, "offset", i),
+                PickSpecial(specials, "easing", i) ?? "linear",
+                PickSpecial(specials, "composite", i) ?? "auto",
+                decls, out exception);
+            if (frame is null) return null;
+            frames.Add(frame);
+        }
+        return frames;
+    }
+
+    private static string? PickSpecial(Dictionary<string, List<string?>> specials, string name, int index)
+    {
+        if (!specials.TryGetValue(name, out var list) || list.Count == 0) return null;
+        return list.Count == 1 ? list[0] : index < list.Count ? list[index] : null;
+    }
+
+    private static InputKeyframe? ReadKeyframeFrame(IntPtr ctx, IntPtr item, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        string? offsetRaw = null, easingRaw = "linear", compositeRaw = "auto";
+        var decls = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var key in CallObjectKeys(ctx, item))
+        {
+            var raw = GetNamedProp(ctx, item, key);
+            if (key == "offset")
+                offsetRaw = JSValueIsNull(ctx, raw) || JSValueIsUndefined(ctx, raw) ? null : ToManagedString(ctx, raw);
+            else if (key == "easing")
+                easingRaw = JSValueIsNull(ctx, raw) || JSValueIsUndefined(ctx, raw) ? "linear" : ToManagedString(ctx, raw);
+            else if (key == "composite")
+                compositeRaw = JSValueIsNull(ctx, raw) || JSValueIsUndefined(ctx, raw) ? "auto" : ToManagedString(ctx, raw);
+            else
+            {
+                var name = key.StartsWith("--", StringComparison.Ordinal) ? key : CamelToKebab(key);
+                decls[name] = ToManagedString(ctx, raw);
+            }
+        }
+        return MakeInputKeyframe(ctx, offsetRaw, easingRaw, compositeRaw, decls, out exception);
+    }
+
+    private static IntPtr AnimationTypeError(IntPtr ctx, string message)
+    {
+        var bindings = BindingsForContext(ctx);
+        return bindings is null ? MakeString(ctx, "TypeError: " + message)
+            : bindings.MakeNamedError("TypeError", message);
+    }
+
+    private static InputKeyframe? MakeInputKeyframe(IntPtr ctx, string? offsetRaw, string? easingRaw, string? compositeRaw,
+        Dictionary<string, string> decls, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        double? offset = null;
+        if (offsetRaw is not null)
+        {
+            if (!double.TryParse(offsetRaw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+                || double.IsNaN(parsed))
+            {
+                exception = AnimationTypeError(ctx, "Element.animate: keyframe offset must be a number.");
+                return null;
+            }
+            offset = parsed;
+        }
+        var easingText = (easingRaw ?? "linear").Trim();
+        if (!TryParseScriptEasing(easingText, out var easing))
+        {
+            exception = AnimationTypeError(ctx, $"Element.animate: '{easingRaw}' is not a valid value for easing.");
+            return null;
+        }
+        var composite = (compositeRaw ?? "auto").Trim().ToLowerInvariant();
+        if (composite is not ("replace" or "add" or "accumulate" or "auto"))
+        {
+            exception = AnimationTypeError(ctx, $"Element.animate: '{compositeRaw}' is not a valid value for composite.");
+            return null;
+        }
+        return new InputKeyframe(offset, decls, easing, composite);
+    }
+
+    /// <summary>Strict easing validation for the script surface,
+    /// mirroring Rendering's TimingFunction.TryParseEasing (Core
+    /// cannot reference Rendering; the shared Chrome-158 shapes
+    /// are pinned in Checks §283). Returns the serialised form:
+    /// keywords lowercased, functions canonicalised, linear()
+    /// stops as "value position%".</summary>
+    private static bool TryParseScriptEasing(string source, out string normalized)
+    {
+        normalized = "linear";
+        var text = source.Trim();
+        if (text.Length == 0) return true;
+        var lower = text.ToLowerInvariant();
+        switch (lower)
+        {
+            case "linear":
+            case "ease":
+            case "ease-in":
+            case "ease-out":
+            case "ease-in-out":
+            case "step-start":
+            case "step-end":
+                normalized = lower;
+                return true;
+        }
+        if (lower.StartsWith("cubic-bezier(") && lower.EndsWith(')'))
+        {
+            var args = lower["cubic-bezier(".Length..^1].Split(',').Select(a => a.Trim()).ToArray();
+            if (args.Length == 4 && args.All(a => double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out _)))
+            {
+                var p = args.Select(a => double.Parse(a, CultureInfo.InvariantCulture)).ToArray();
+                if (p[0] >= 0 && p[0] <= 1 && p[2] >= 0 && p[2] <= 1 && p.All(double.IsFinite))
+                {
+                    normalized = $"cubic-bezier({p[0]}, {p[1]}, {p[2]}, {p[3]})";
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (lower.StartsWith("steps(") && lower.EndsWith(')'))
+        {
+            var args = lower["steps(".Length..^1].Split(',').Select(a => a.Trim()).ToArray();
+            if (args.Length >= 1 && int.TryParse(args[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n > 0)
+            {
+                var jump = args.Length > 1 ? args[1] : "end";
+                if (jump is "start" or "end" or "jump-start" or "jump-end" or "jump-none" or "jump-both")
+                {
+                    normalized = $"steps({n}, {jump})";
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (lower.StartsWith("linear(") && lower.EndsWith(')'))
+        {
+            if (TryParseScriptLinearStops(lower, out var stops))
+            {
+                normalized = "linear(" + string.Join(", ", stops.Select(s =>
+                    FormatScriptDouble(s.Value) + " " + FormatScriptDouble(s.Position * 100) + "%")) + ")";
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private static string FormatScriptDouble(double value)
+    {
+        if (value == Math.Truncate(value) && Math.Abs(value) < 1e15)
+            return ((long)value).ToString(CultureInfo.InvariantCulture);
+        return value.ToString("G17", CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryParseScriptLinearStops(string text, out List<(double Value, double Position)> stops)
+    {
+        stops = [];
+        var parts = text["linear(".Length..^1].Split(',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
+        if (parts.Count < 2) return false;
+        var values = new List<double>();
+        var positions = new List<double?>();
+        foreach (var part in parts)
+        {
+            var tokens = part.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length is < 1 or > 2) return false;
+            if (!double.TryParse(tokens[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+                || !double.IsFinite(value)) return false;
+            double? position = null;
+            if (tokens.Length == 2)
+            {
+                if (!tokens[1].EndsWith('%')) return false;
+                if (!double.TryParse(tokens[1][..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var pct)
+                    || !double.IsFinite(pct)) return false;
+                position = pct / 100;
+            }
+            values.Add(value);
+            positions.Add(position);
+        }
+        var resolved = new double[values.Count];
+        int i = 0;
+        while (i < values.Count)
+        {
+            if (positions[i] is { } fixed_)
+            {
+                resolved[i] = fixed_;
+                i++;
+                continue;
+            }
+            int run = i;
+            while (run < values.Count && positions[run] is null) run++;
+            double before = i == 0 ? 0 : resolved[i - 1];
+            double after = run >= values.Count ? 1 : positions[run]!.Value;
+            for (int k = i; k < run; k++)
+                resolved[k] = before + (after - before) * (k - i + 1) / (run - i + 1);
+            i = run;
+        }
+        for (int k = 0; k < values.Count; k++) stops.Add((values[k], resolved[k]));
+        return true;
+    }
+
+    /// <summary>Reads the effect-timing dictionary (animate options,
+    /// KeyframeEffect options, updateTiming patch): a number is a
+    /// duration in milliseconds; an object carries the members;
+    /// absent means defaults (full) or keep (patch). Invalid
+    /// members throw TypeError with Chrome-158-shaped messages.</summary>
+    private static bool ReadScriptTiming(IntPtr ctx, IntPtr options, bool full, ScriptTimingData keep,
+        out ScriptTimingData timing, out string scriptId, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        scriptId = "";
+        timing = keep;
+        bool durationIsAuto = full ? true : keep.DurationIsAuto;
+        double durationMs = full ? 0 : keep.DurationMs;
+        double delayMs = full ? 0 : keep.DelayMs;
+        double endDelayMs = full ? 0 : keep.EndDelayMs;
+        string fill = full ? "auto" : keep.Fill;
+        double iterationStart = full ? 0 : keep.IterationStart;
+        double iterations = full ? 1 : keep.Iterations;
+        bool infinite = full ? false : keep.InfiniteIterations;
+        string direction = full ? "normal" : keep.Direction;
+        string easing = full ? "linear" : keep.Easing;
+        string composite = full ? "replace" : keep.Composite;
+        string iterationComposite = full ? "replace" : keep.IterationComposite;
+        if (!JSValueIsNull(ctx, options) && !JSValueIsUndefined(ctx, options))
+        {
+            double numberDuration = double.NaN;
+            bool hasNumberDuration = false;
+            if (JSValueIsNumber(ctx, options))
+            {
+                numberDuration = JSValueToNumber(ctx, options, out _);
+                hasNumberDuration = true;
+            }
+            else if (!JSValueIsObject(ctx, options))
+            {
+                exception = AnimationTypeError(ctx, "Element.animate: options must be a number or an object.");
+                return false;
+            }
+            if (hasNumberDuration)
+            {
+                if (double.IsNaN(numberDuration) || numberDuration < 0)
+                {
+                    exception = AnimationTypeError(ctx, "Element.animate: duration must be non-negative or auto.");
+                    return false;
+                }
+                durationIsAuto = false;
+                durationMs = numberDuration;
+            }
+            else
+            {
+                IntPtr ReadRaw(string name)
+                {
+                    var v = GetNamedProp(ctx, options, name);
+                    return JSValueIsNull(ctx, v) || JSValueIsUndefined(ctx, v) ? IntPtr.Zero : v;
+                }
+                bool Has(string name)
+                {
+                    var v = GetNamedProp(ctx, options, name);
+                    return !JSValueIsNull(ctx, v) && !JSValueIsUndefined(ctx, v);
+                }
+                if (Has("duration"))
+                {
+                    var raw = ReadRaw("duration");
+                    if (JSValueIsNumber(ctx, raw))
+                    {
+                        var d = JSValueToNumber(ctx, raw, out _);
+                        if (double.IsNaN(d) || d < 0)
+                        {
+                            exception = AnimationTypeError(ctx, "Element.animate: duration must be non-negative or auto.");
+                            return false;
+                        }
+                        durationIsAuto = false;
+                        durationMs = d;
+                    }
+                    else
+                    {
+                        var text = ToManagedString(ctx, raw).Trim();
+                        if (!string.Equals(text, "auto", StringComparison.OrdinalIgnoreCase))
+                        {
+                            exception = AnimationTypeError(ctx, "Element.animate: duration must be non-negative or auto.");
+                            return false;
+                        }
+                        durationIsAuto = true;
+                        durationMs = 0;
+                    }
+                }
+                if (Has("delay") && !ReadFiniteDouble(ctx, ReadRaw("delay"), "delay", out delayMs, out exception)) return false;
+                if (Has("endDelay") && !ReadFiniteDouble(ctx, ReadRaw("endDelay"), "endDelay", out endDelayMs, out exception)) return false;
+                if (Has("fill"))
+                {
+                    fill = ToManagedString(ctx, ReadRaw("fill")).Trim().ToLowerInvariant();
+                    if (fill is not ("auto" or "none" or "forwards" or "backwards" or "both"))
+                    {
+                        exception = AnimationTypeError(ctx, $"Element.animate: '{fill}' is not a valid value for fill.");
+                        return false;
+                    }
+                }
+                if (Has("iterationStart"))
+                {
+                    var v = JSValueToNumber(ctx, ReadRaw("iterationStart"), out _);
+                    if (double.IsNaN(v) || v < 0)
+                    {
+                        exception = AnimationTypeError(ctx, "Element.animate: iterationStart must be non-negative.");
+                        return false;
+                    }
+                    iterationStart = v;
+                }
+                if (Has("iterations"))
+                {
+                    var v = JSValueToNumber(ctx, ReadRaw("iterations"), out _);
+                    if (double.IsNaN(v) || v < 0)
+                    {
+                        exception = AnimationTypeError(ctx, "Element.animate: iterationCount must be non-negative.");
+                        return false;
+                    }
+                    infinite = double.IsPositiveInfinity(v);
+                    iterations = infinite ? 1 : v;
+                }
+                if (Has("direction"))
+                {
+                    direction = ToManagedString(ctx, ReadRaw("direction")).Trim().ToLowerInvariant();
+                    if (direction is not ("normal" or "reverse" or "alternate" or "alternate-reverse"))
+                    {
+                        exception = AnimationTypeError(ctx, $"Element.animate: '{direction}' is not a valid value for direction.");
+                        return false;
+                    }
+                }
+                if (Has("easing"))
+                {
+                    var raw = ToManagedString(ctx, ReadRaw("easing")).Trim();
+                    if (!TryParseScriptEasing(raw, out easing))
+                    {
+                        exception = AnimationTypeError(ctx, $"Element.animate: '{raw}' is not a valid value for easing.");
+                        return false;
+                    }
+                }
+                if (Has("composite"))
+                {
+                    composite = ToManagedString(ctx, ReadRaw("composite")).Trim().ToLowerInvariant();
+                    if (composite is not ("replace" or "add" or "accumulate"))
+                    {
+                        exception = AnimationTypeError(ctx, $"Element.animate: '{composite}' is not a valid value for composite.");
+                        return false;
+                    }
+                }
+                if (Has("iterationComposite"))
+                {
+                    iterationComposite = ToManagedString(ctx, ReadRaw("iterationComposite")).Trim().ToLowerInvariant();
+                    if (iterationComposite is not ("replace" or "accumulate"))
+                    {
+                        exception = AnimationTypeError(ctx, $"Element.animate: '{iterationComposite}' is not a valid value for iterationComposite.");
+                        return false;
+                    }
+                }
+                if (Has("id")) scriptId = ToManagedString(ctx, ReadRaw("id"));
+            }
+        }
+        timing = new(durationIsAuto, durationMs, delayMs, endDelayMs, fill, iterationStart,
+            iterations, infinite, direction, easing, composite, iterationComposite);
+        return true;
+    }
+
+    private static bool ReadFiniteDouble(IntPtr ctx, IntPtr raw, string name, out double value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        value = JSValueToNumber(ctx, raw, out _);
+        if (!double.IsFinite(value))
+        {
+            exception = AnimationTypeError(ctx,
+                $"Failed to read the '{name}' property from 'EffectTiming': The provided double value is non-finite.");
+            return false;
+        }
+        return true;
+    }
+
+    private static IntPtr ConstructKeyframeEffect(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
+            return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        JsEffectState effect = new(bindings);
+        if (count >= 1 && JSValueIsObject(ctx, args[0]) && JsEffectHolderOf(args[0]) is { } source
+            && (count < 2 || JSValueIsNull(ctx, args[1]) || JSValueIsUndefined(ctx, args[1])))
+        {
+            // Copy constructor: KeyframeEffect(source).
+            effect.TargetNodeId = source.State.TargetNodeId;
+            effect.Keyframes = source.State.Keyframes
+                .Select(k => new InputKeyframe(k.Offset, new Dictionary<string, string>(k.Declarations, StringComparer.Ordinal), k.Easing, k.Composite)).ToList();
+            effect.Timing = source.State.Timing;
+        }
+        else
+        {
+            if (count < 2)
+            {
+                exception = bindings.MakeNamedError("TypeError", "KeyframeEffect requires a target and keyframes.");
+                return JSValueMakeUndefined(ctx);
+            }
+            if (!JSValueIsNull(ctx, args[0]) && !JSValueIsUndefined(ctx, args[0]))
+            {
+                var target = JSValueIsObject(ctx, args[0]) ? TargetOf(args[0]) : null;
+                if (target is null || target.Node.Kind != BrowserNodeKind.Element)
+                {
+                    exception = bindings.MakeNamedError("TypeError", "KeyframeEffect target must be an Element or null.");
+                    return JSValueMakeUndefined(ctx);
+                }
+                effect.TargetNodeId = target.Node.Id;
+            }
+            var keyframes = ReadScriptKeyframes(ctx, args[1], out exception);
+            if (keyframes is null) return JSValueMakeUndefined(ctx);
+            effect.Keyframes = keyframes;
+            if (!ReadScriptTiming(ctx, count >= 3 ? args[2] : JSValueMakeUndefined(ctx),
+                    full: true, DefaultScriptTiming(), out var timing, out _, out exception))
+                return JSValueMakeUndefined(ctx);
+            effect.Timing = timing;
+        }
+        var handle = GCHandle.Alloc(new JsEffectHolder(effect));
+        effect.Wrapper = JSObjectMake(ctx, bindings.keyframeEffectClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(ctx, effect.Wrapper);
+        return effect.Wrapper;
+    }
+
+    private static JsEffectHolder? JsEffectHolderOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as JsEffectHolder);
+    }
+
+    private static IntPtr ConstructAnimation(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
+            return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        JsEffectState? effect = null;
+        double originMs = 0;
+        bool nullTimeline = false;
+        if (count >= 1 && !JSValueIsNull(ctx, args[0]) && !JSValueIsUndefined(ctx, args[0]))
+        {
+            if (!JSValueIsObject(ctx, args[0]) || JsEffectHolderOf(args[0]) is not { } holder)
+            {
+                exception = bindings.MakeNamedError("TypeError", "Animation effect must be a KeyframeEffect or null.");
+                return JSValueMakeUndefined(ctx);
+            }
+            effect = holder.State;
+        }
+        if (count >= 2 && !JSValueIsNull(ctx, args[1]) && !JSValueIsUndefined(ctx, args[1]))
+        {
+            var priv = JSValueIsObject(ctx, args[1]) ? JSObjectGetPrivate(args[1]) : IntPtr.Zero;
+            if (priv == IntPtr.Zero || GCHandle.FromIntPtr(priv).Target is not TimelineHolder holder || holder.Bindings != bindings)
+            {
+                exception = bindings.MakeNamedError("TypeError", "Animation timeline must be a DocumentTimeline or null.");
+                return JSValueMakeUndefined(ctx);
+            }
+            originMs = holder.OriginMs;
+        }
+        if (count >= 2 && !JSValueIsUndefined(ctx, args[1]) && JSValueIsNull(ctx, args[1])) nullTimeline = true;
+        var js = new JsAnimationState(bindings, ++bindings.animationSeq)
+        {
+            Effect = effect,
+            TimelineOriginMs = originMs,
+            NullTimeline = nullTimeline,
+        };
+        if (effect is not null) bindings.TrackEffectUser(effect, js);
+        // Never-started animations have no host record (idle, null
+        // times); play() creates it from the effect.
+        return bindings.MakeScriptAnimationWrapper(js);
+    }
+
+    private static IntPtr ConstructDocumentTimeline(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
+            return JSValueMakeUndefined(ctx);
+        var args = ReadArgs(arguments, (int)count);
+        double originMs = 0;
+        if (count >= 1 && !JSValueIsNull(ctx, args[0]) && !JSValueIsUndefined(ctx, args[0]))
+        {
+            if (!JSValueIsObject(ctx, args[0]))
+            {
+                exception = bindings.MakeNamedError("TypeError", "DocumentTimeline options must be an object.");
+                return JSValueMakeUndefined(ctx);
+            }
+            var raw = GetNamedProp(ctx, args[0], "originTime");
+            if (!JSValueIsNull(ctx, raw) && !JSValueIsUndefined(ctx, raw))
+            {
+                originMs = JSValueToNumber(ctx, raw, out _);
+                if (double.IsNaN(originMs)) originMs = 0;
+            }
+        }
+        if (originMs == 0) return bindings.timelineWrapper;
+        if (!bindings.timelineWrappers.TryGetValue(originMs, out var wrapper))
+        {
+            wrapper = JSObjectMake(ctx, bindings.documentTimelineClass,
+                GCHandle.ToIntPtr(GCHandle.Alloc(new TimelineHolder(bindings, originMs))));
+            JSValueProtect(ctx, wrapper);
+            bindings.timelineWrappers[originMs] = wrapper;
+        }
+        return wrapper;
+    }
+
+    private static IntPtr GetDocumentTimeline(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // The page document wrapper carries a Target; any other
+        // receiver (a detached scope, a primitive) has no timeline.
+        Target? target = null;
+        try { target = TargetOf(obj); } catch (InvalidCastException) { }
+        var bindings = target?.Bindings;
+        if (bindings is null || bindings.disposed || bindings.timelineWrapper == IntPtr.Zero)
+            return JSValueMakeUndefined(ctx);
+        return bindings.timelineWrapper;
+    }
+
+    private static IntPtr GetTimelineCurrentTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var priv = JSObjectGetPrivate(obj);
+        var holder = priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as TimelineHolder;
+        if (holder?.Bindings.animations is null) return JSValueMakeNull(ctx);
+        return JSValueMakeNumber(ctx, holder.Bindings.animations.NowMilliseconds - holder.OriginMs);
     }
 
     private static IntPtr CallFocus(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -11449,6 +13086,16 @@ internal sealed class DomBindings : IDisposable
             return new EventTargetReceiver(detached.Bindings, "#doc-" + detached.Key, thisObject, null);
         if (EventTargetStateOf(thisObject) is { } standalone)
             return new EventTargetReceiver(standalone.Bindings, standalone.Key, thisObject, null);
+        // Immediate receivers (sloppy .call on a primitive) would
+        // fault inside JavaScriptCore on GetPrivate — the IsObject
+        // guard keeps the receiver validation total.
+        AnimationTarget? animation = null;
+        if (JSValueIsObject(ctx, thisObject))
+        {
+            try { animation = AnimationTargetOf(thisObject); } catch (InvalidCastException) { }
+        }
+        if (animation is not null)
+            return new EventTargetReceiver(animation.Bindings, animation.Bindings.AnimationListenerKey(animation), thisObject, null);
         return null;
     }
 
@@ -13226,6 +14873,10 @@ internal sealed class DomBindings : IDisposable
         // DocumentOrShadowRoot mixin member, ED CSSOM-1 6.2.3.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
             ("adoptedStyleSheets", getAdoptedStyleSheets, setAdoptedStyleSheets));
+        // document.timeline (Web Animations): the document timeline
+        // singleton, read off the bridge's animation clock.
+        DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
+            ("timeline", GetDocumentTimeline, null));
         // The splices: element and document wrappers now resolve
         // through the interface prototypes. The shadow wrapper
         // class's prototype is adopted in InstallCustomElements
@@ -13345,6 +14996,7 @@ internal sealed class DomBindings : IDisposable
             ("getClientRects", CallGetClientRects, 0),
             ("attachShadow", CallAttachShadow, 1),
             ("insertAdjacentHTML", CallInsertAdjacentHTML, 2),
+            ("animate", CallAnimate, 2),
             ("getAnimations", CallGetAnimations, 0));
         // Document: the creation family (createComment included
         // -- the main document gains it here; it previously
@@ -18432,6 +20084,23 @@ internal sealed class DomBindings : IDisposable
             try { sasState = SvgAnimatedStringStateOf(obj); } catch (InvalidCastException) { }
             return JSValueMakeBoolean(ctx, sasState is not null);
         }
+        // Web Animations wrappers carry their state in the private
+        // data (AnimationTarget, JsEffectHolder, TimelineHolder),
+        // answered here the way the Attr/SVG arms answer theirs.
+        if (name is "Animation" or "KeyframeEffect" or "DocumentTimeline")
+        {
+            var priv = JSObjectGetPrivate(obj);
+            object? waState = null;
+            try { waState = priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target; }
+            catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, waState switch
+            {
+                AnimationTarget => name == "Animation",
+                JsEffectHolder => name == "KeyframeEffect",
+                TimelineHolder => name == "DocumentTimeline",
+                _ => false,
+            });
+        }
         if (JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDetachedDocument")))
             return JSValueMakeBoolean(ctx, name is "EventTarget" or "Node" or "Document");
         // Node wrappers carry a Target in their private data and
@@ -23325,6 +24994,7 @@ internal sealed class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsString(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsUndefined(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsNull(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsArray(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsStrictEqual(IntPtr ctx, IntPtr a, IntPtr b);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);

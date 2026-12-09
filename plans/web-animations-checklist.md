@@ -263,6 +263,65 @@ virtual-time waits. Pre-tick/virtual-time artefacts are marked.
   they become honest (they need the composition stage or
   async task-source semantics the page has no pump for).
 
+## Build record (this sweep, on the §116 machinery)
+
+One object model: script animations are `ActiveScriptAnimation`
+records in `PageAnimationState`, sampled by the shared
+`AnimationClock` into the same overlay and listed by the same
+`GetAnimations()` after the CSS records (script wins ties).
+Checks §283 pins the surface.
+
+Now BUILT: `Element.animate()` (array + property-indexed forms,
+`null`/`[]` empty effects), `new KeyframeEffect()`
+(target/frames/options/number-options/copy),
+`new Animation()` (effect/timeline/empty), `new
+DocumentTimeline()` (originTime), `document.timeline`
+(singleton, stable identity, `currentTime` on the page clock),
+`effect` / `timeline` / `playbackRate` / `startTime` (setter) /
+`id` (setter) on script animations, `pending` (always false),
+`replaceState` (`active` / `persisted`), `pause` / `play`
+(incl. start-from-effect and restart-after-finish/cancel) /
+`cancel` / `finish` (InvalidStateError on infinite) /
+`reverse` / `persist` / `commitStyles` (script + CSS) /
+`updatePlaybackRate`, `ready` / `finished` (genuine native
+deferred promises, settled on the engine thread at every
+animation entry point), `finish` / `cancel` events plus
+`onfinish` / `oncancel` / `onremove`, `getKeyframes` /
+`setKeyframes` / `getTiming` / `getComputedTiming` /
+`updateTiming`, the timing members duration (incl. `"auto"`),
+delay, endDelay, fill (incl. `"auto"` = none), iterationStart,
+iterations (incl. Infinity), direction, easing (keywords,
+cubic-bezier, steps incl. jump-none/jump-both, `linear()`),
+composite values accepted (add/accumulate sample as replace --
+flagged), per-keyframe easing/composite, `iterationComposite`,
+effect `target` (retargets live records), CSS `finish()` and
+CSS `commitStyles()`, `Animation` / `KeyframeEffect` /
+`DocumentTimeline` `instanceof` via the established
+Symbol.hasInstance path. The engine needed no changes.
+
+PARTIAL (works, named gap): composite add/accumulate (accepted,
+sampled replace -- no composition stage); `pending` (always
+false); `replaceState` (`removed` never surfaces -- no replace
+machine); CSS `effect` (absent -- the CSS parser drops the
+easing text the serialisation needs); CSS `id` / `startTime` /
+`playbackRate` / effect-assignment setters (no-ops);
+`reverse()` on CSS (no-op); `finish()` on transitions
+(no seek in transition records); `commitStyles()` on
+transitions; `timeline` assignment on CSS (no-op);
+`persist()` on CSS (marks `replaceState` only -- the record
+still unlists); restart-after-cancel reissues the `finished`
+promise pair (JS settle-once would otherwise pin the old
+rejection); animations start synchronously on the page clock
+(`pending` never true -- there is no async start task source).
+
+ABSENT (named, not built): scroll timelines and any
+non-document timeline type; group/sequence effects;
+`replaceState: "removed"`; `pending: true`; CSS
+animation/transition event dispatch for WAAPI effects (Chrome
+158 fires none for script animations -- verified by probe);
+per-keyframe `composite` blending; iteration-start on the CSS
+path (no CSS syntax exists for it).
+
 ## Spec-vs-brief flags (diffs taken knowingly)
 
 - None yet. Every divergence the build takes from the spec

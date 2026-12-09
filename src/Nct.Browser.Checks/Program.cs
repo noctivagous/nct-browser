@@ -6086,7 +6086,8 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
 
     // Timing math: delay/fill, direction, zero-duration, easing.
     var fillBoth = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5), 1,
-        AnimationDirection.Normal, AnimationFillMode.Both, TimingFunction.Identity, false);
+        AnimationDirection.Normal, AnimationFillMode.Both, TimingFunction.Identity, false,
+        TimeSpan.Zero, 0);
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(2)) is { Phase: AnimationPhase.Before, Progress: 0 },
         "116: before the delay with backwards fill the animation holds its start");
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0 },
@@ -6098,7 +6099,8 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
         && AnimationClock.Sample(fillNone, TimeSpan.FromSeconds(15)).Phase == AnimationPhase.None,
         "116: fill none has no effect outside the active phase");
     var alternate = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.Zero, 2,
-        AnimationDirection.Alternate, AnimationFillMode.None, TimingFunction.Identity, false);
+        AnimationDirection.Alternate, AnimationFillMode.None, TimingFunction.Identity, false,
+        TimeSpan.Zero, 0);
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
         "116: the first alternate iteration runs forwards");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
@@ -6106,7 +6108,8 @@ else Console.WriteLine("101: skipped (no Lexbor/JSC)");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(20)).Phase == AnimationPhase.None,
         "116: after the last iteration a non-filling animation has no effect");
     var zeroDur = new AnimationSpec("s", TimeSpan.Zero, TimeSpan.Zero, 1,
-        AnimationDirection.Normal, AnimationFillMode.Forwards, TimingFunction.Identity, false);
+        AnimationDirection.Normal, AnimationFillMode.Forwards, TimingFunction.Identity, false,
+        TimeSpan.Zero, 0);
     Check(AnimationClock.Sample(zeroDur, TimeSpan.Zero) is { Phase: AnimationPhase.After, Progress: 1 },
         "116: a zero-duration forwards animation applies its end value immediately");
     var easeIn = TimingFunction.Parse("ease-in");
@@ -20630,6 +20633,154 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser negative-leading baseline checks passed");
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks not run");
+
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // ---- 283. Web Animations authoring surface (spec sweep): the
+    // checklist in plans/web-animations-checklist.md is the census;
+    // these checks pin the built surface on the same page clock and
+    // sampling machinery the §116 wrappers list. Chrome 158
+    // (158.0.8127.88, headless --dump-dom probes) is the reference
+    // where the spec text leaves a reading open; each such pin is
+    // marked. Animations start synchronously (no async start task
+    // source), so pending always reads false (flagged).
+    using var waView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var waClock = new ManualClock();
+    waView.SetAnimationClock(waClock);
+    await waView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<html><head></head><body><div id=\"b\">hi</div></body></html>"));
+    await waView.RunScriptsAsync();
+    waView.Relayout(400, 300);
+    string WEv(string script) => waView.Evaluate(script) as string ?? "";
+    double WNum(string script) => (double?)waView.Evaluate(script) ?? double.NaN;
+    string WB(string script) => WEv("String(" + script + ")");
+    Check(WB("typeof document.getElementById('b').animate") == "function", "283: animate exists on elements");
+    Check(WB("typeof Animation") == "function" && WB("typeof KeyframeEffect") == "function"
+        && WB("typeof DocumentTimeline") == "function", "283: the Animation, KeyframeEffect and DocumentTimeline constructors exist");
+    Check(WEv("var waEl = document.getElementById('b'); var wa = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); 'x'") == "x"
+        && WB("wa instanceof Animation") == "true", "283: animate returns an Animation (instanceof via Symbol.hasInstance)");
+    Check(WEv("wa.constructor.name") == "Object", "283: wrappers keep the prototype JSC gave them (MakeWrapper precedent; identity is hasInstance-based)");
+    Check(WEv("wa.playState") == "running" && WNum("wa.currentTime") == 0, "283: a fresh script animation runs from zero");
+    Check(WB("wa.pending") == "false", "283: pending reads false -- synchronous start, no async task source (flagged)");
+    Check(WB("wa.effect instanceof KeyframeEffect") == "true", "283: the effect is a KeyframeEffect");
+    Check(WB("wa.effect.target === waEl") == "true", "283: the effect targets the element");
+    Check(WNum("wa.effect.getTiming().duration") == 1000 && WEv("wa.effect.getTiming().fill") == "auto"
+        && WEv("wa.effect.getTiming().direction") == "normal" && WEv("wa.effect.getTiming().easing") == "linear"
+        && WNum("wa.effect.getTiming().iterations") == 1 && WNum("wa.effect.getTiming().iterationStart") == 0
+        && WNum("wa.effect.getTiming().delay") == 0 && WNum("wa.effect.getTiming().endDelay") == 0,
+        "283: getTiming echoes the specified timing");
+    Check(WEv("var waDef = waEl.animate({opacity: [0, 1]}); waDef.effect.getTiming().duration") == "auto"
+        && WEv("waDef.effect.getTiming().fill") == "auto", "283: duration and fill default to auto (Chrome 158)");
+    Check(WNum("waDef.effect.getKeyframes().length") == 2
+        && WB("waDef.effect.getKeyframes()[0].offset === null") == "true"
+        && WNum("waDef.effect.getKeyframes()[0].computedOffset") == 0
+        && WNum("waDef.effect.getKeyframes()[1].computedOffset") == 1
+        && WEv("waDef.effect.getKeyframes()[0].easing") == "linear"
+        && WEv("waDef.effect.getKeyframes()[0].composite") == "auto"
+        && WEv("waDef.effect.getKeyframes()[0].opacity") == "0"
+        && WEv("waDef.effect.getKeyframes()[1].opacity") == "1",
+        "283: getKeyframes serialises offsets, defaults and stringified values (Chrome 158)");
+    Check(WNum("waEl.animate([{opacity: '0.5'}], {duration: 300}).effect.getKeyframes()[0].computedOffset") == 1,
+        "283: a lone keyframe computes offset 1 (Chrome 158)");
+    waClock.Advance(TimeSpan.FromMilliseconds(500));
+    waView.Relayout(400, 300);
+    Check(WEv("getComputedStyle(waEl).opacity") == "0.5", "283: the script animation samples on the page clock (saw " + WEv("getComputedStyle(waEl).opacity") + ")");
+    Check(WNum("waEl.getAnimations().length") >= 1 && WEv("waEl.getAnimations()[0].playState") == "running",
+        "283: getAnimations lists the script animation with live state");
+    Check(WB("waEl.getAnimations()[0].effect === wa.effect") == "true", "283: listing wrappers share the live effect");
+    Check(WB("document.timeline.currentTime >= 500") == "true"
+        && WB("document.timeline instanceof DocumentTimeline") == "true"
+        && WB("document.timeline === document.timeline") == "true",
+        "283: document.timeline reads the page clock with stable identity");
+    Check(WB("wa.timeline === document.timeline") == "true", "283: script animations default to the document timeline");
+    Check(WB("wa.ready instanceof Promise && wa.finished instanceof Promise") == "true",
+        "283: ready and finished are genuine promises");
+    Check(WEv("var waReady = '?'; wa.ready.then(() => waReady = 'ok', () => waReady = 'no'); waReady") == "?",
+        "283: ready settles on the microtask checkpoint");
+    waView.PumpScriptTasks();
+    Check(WEv("waReady") == "ok", "283: ready resolves for a running animation");
+    Check(WB("wa.replaceState") == "active", "283: replaceState reads active (no composite ordering; remove never fires -- flagged)");
+    Check(WEv("wa.finish(); wa.playState") == "finished" && WNum("wa.currentTime") == 1000,
+        "283: finish() jumps to the end");
+    Check(WEv("var waFin = '?'; wa.finished.then(() => waFin = 'ok', e => waFin = 'rej'); waFin") == "?", "283: finished settles async");
+    waView.PumpScriptTasks();
+    Check(WEv("waFin") == "ok", "283: finished resolves after finish()");
+    Check(WEv("window.__waEv = []; wa.addEventListener('finish', () => window.__waEv.push('ev')); wa.onfinish = () => window.__waEv.push('on'); wa.play(); wa.finish(); window.__waEv.slice().sort().join(',')") == "ev,on",
+        "283: play() restarts a finished animation and finish() dispatches to listeners and onfinish");
+    Check(WEv("var waC = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 500, id: 'c1'}); waC.id") == "c1"
+        && WB("waEl.getAnimations().some(a => a.id === 'c1')") == "true",
+        "283: the id option round-trips and shows in listings");
+    Check(WEv("waC.cancel(); waC.playState") == "idle" && WB("waC.currentTime === null") == "true",
+        "283: cancel() idles with null current time");
+    Check(WEv("var waCSt = '?'; waC.finished.then(() => waCSt = 'ok', e => waCSt = e.name); waCSt") == "?", "283: cancel() settles finished async");
+    waView.PumpScriptTasks();
+    Check(WEv("waCSt") == "AbortError", "283: cancel() rejects finished with AbortError (Chrome 158)");
+    Check(WEv("window.__waCx = []; var waC2 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 500}); waC2.oncancel = () => window.__waCx.push('on'); waC2.addEventListener('cancel', () => window.__waCx.push('ev')); waC2.cancel(); window.__waCx.slice().sort().join(',')") == "ev,on",
+        "283: cancel() dispatches the cancel event to listeners and oncancel");
+    Check(WEv("var waP = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP.pause(); waP.playState") == "paused"
+        && WEv("waP.play(); waP.playState") == "running", "283: pause() and play() work on script animations");
+    Check(WNum("var waS = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waS.pause(); waS.currentTime = 250; waS.currentTime") == 250,
+        "283: currentTime seeks (paused)");
+    Check(WNum("waS.startTime = 200; waS.currentTime") == -200, "283: startTime shifts currentTime (Chrome 158: 200 -> -200)");
+    Check(WNum("var waR = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 400}); waR.playbackRate = 2; waR.playbackRate") == 2,
+        "283: playbackRate sets");
+    Check(WEv("var waRN = '?'; try { waR.playbackRate = NaN; } catch (e) { waRN = e.constructor.name; } waRN") == "TypeError",
+        "283: playbackRate rejects NaN with TypeError (Chrome 158)");
+    Check(WNum("var waRv = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 400}); waRv.reverse(); waRv.playbackRate") == -1
+        && WNum("waRv.currentTime") == 400, "283: reverse() flips the rate and jumps to the end (spec text; the pre-start Chrome reading differs -- flagged)");
+    Check(Math.Abs(WNum("var waT = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000, easing: 'ease-in'}); waT.pause(); waT.currentTime = 500; waT.effect.getComputedTiming().progress") - 0.31535673426536154) < 1e-9,
+        "283: computed progress is eased (Chrome 158: ease-in at half reads ~0.315)");
+    Check(WNum("var waI = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000, iterationStart: 0.5}); waI.pause(); waI.currentTime = 250; waI.effect.getComputedTiming().progress") == 0.75
+        && WNum("waI.effect.getComputedTiming().currentIteration") == 0
+        && WNum("waI.effect.getComputedTiming().localTime") == 250, "283: iterationStart shifts progress and iteration (Chrome 158)");
+    Check(WNum("var waCT = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waCT.pause(); waCT.effect.getComputedTiming().endTime") == 1000
+        && WNum("waCT.effect.getComputedTiming().activeDuration") == 1000, "283: computed endTime and activeDuration");
+    Check(WEv("var waD = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000, delay: 100, endDelay: 50}); waD.pause(); waD.currentTime = 0; String(waD.effect.getComputedTiming().progress)") == "null"
+        && WNum("waD.effect.getComputedTiming().localTime") == 0, "283: delay regions report null progress with the current local time (Chrome 158)");
+    Check(WNum("var waU = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waU.effect.updateTiming({duration: 200, easing: 'ease-in'}); waU.effect.getTiming().duration") == 200
+        && WEv("waU.effect.getTiming().easing") == "ease-in", "283: updateTiming replaces the timing");
+    Check(WEv("waU.effect.setKeyframes([{opacity: '0.2'}, {opacity: '0.8'}]); waU.effect.getKeyframes()[0].opacity") == "0.2"
+        && WNum("waU.effect.getKeyframes().length") == 2, "283: setKeyframes replaces the frames");
+    Check(WEv("var waE1 = '?'; try { waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 500, easing: 'bogus'}); } catch (e) { waE1 = e.constructor.name; } waE1") == "TypeError",
+        "283: invalid easing throws TypeError (Chrome 158)");
+    Check(WEv("var waE2 = '?'; try { waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 500, iterations: -1}); } catch (e) { waE2 = e.constructor.name; } waE2") == "TypeError",
+        "283: negative iterations throw TypeError (Chrome 158)");
+    Check(WEv("var waE3 = '?'; try { waEl.animate([{opacity: 0}, {opacity: 1}], {duration: -5}); } catch (e) { waE3 = e.constructor.name; } waE3") == "TypeError",
+        "283: negative duration throws TypeError (Chrome 158)");
+    Check(WEv("var waE4 = '?'; try { waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 'bogus'}); } catch (e) { waE4 = e.constructor.name; } waE4") == "TypeError",
+        "283: non-auto duration strings throw TypeError (Chrome 158)");
+    Check(WEv("var waE5 = '?'; try { waEl.animate([{opacity: 0}, {opacity: 1}], {delay: 'bogus'}); } catch (e) { waE5 = e.constructor.name; } waE5") == "TypeError",
+        "283: non-finite delay throws TypeError (Chrome 158)");
+    Check(WB("waEl.animate(null) instanceof Animation") == "true"
+        && WNum("waEl.animate([]).effect.getKeyframes().length") == 0, "283: animate(null) and animate([]) are empty effects, not throws (Chrome 158)");
+    Check(WEv("var waK = new KeyframeEffect(waEl, [{opacity: 0}, {opacity: '0.5', offset: 0.5, easing: 'ease-in'}], {duration: 2000, fill: 'both'}); var waA = new Animation(waK, document.timeline); waA.playState") == "idle"
+        && WB("waA.pending") == "false" && WB("waA.currentTime === null") == "true"
+        && WB("waK.target === waEl") == "true" && WB("waA.effect === waK") == "true", "283: the constructors build an idle animation (Chrome 158)");
+    Check(WEv("var waN = new Animation(); waN.playState") == "idle" && WB("waN.timeline === document.timeline") == "true",
+        "283: new Animation() defaults to the document timeline (Chrome 158)");
+    Check(WEv("waA.play(); waA.playState") == "running", "283: play() starts a constructed animation from its effect");
+    Check(WNum("var waF = new KeyframeEffect(null, [{opacity: 0}, {opacity: 1}], 250); waF.getTiming().duration") == 250
+        && WB("waF.target === null") == "true", "283: numeric options are a duration; null targets hold (Chrome 158)");
+    Check(WEv("var waNf = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 400}); waNf.effect = null; waNf.playState") == "finished"
+        && WNum("waNf.currentTime") == 0, "283: effect null reads finished with current time 0 (Chrome 158)");
+    Check(WEv("var waTl = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 400}); waTl.timeline = null; waTl.playState") == "running"
+        && WB("waTl.timeline === null") == "true", "283: timeline null holds with running state (Chrome 158)");
+    Check(WEv("var waP2 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 400}); waP2.persist(); waP2.replaceState") == "persisted",
+        "283: persist() marks persisted (Chrome 158)");
+    Check(WEv("var waCs = waEl.animate([{opacity: 0}, {opacity: '0.75'}], {duration: 1000, fill: 'forwards'}); waCs.pause(); waCs.currentTime = 1000; waCs.commitStyles(); waEl.getAttribute('style') || ''") == "opacity: 0.75",
+        "283: commitStyles writes the sampled value inline (Chrome 158)");
+    Check(WEv("waEl.removeAttribute('style'); var waFi = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 400, fill: 'forwards'}); waFi.finish(); waFi.playState") == "finished"
+        && WEv("waFi.play(); waFi.playState") == "running" && WNum("waFi.currentTime") == 0,
+        "283: play() after finish() restarts from zero (Chrome 158)");
+    Check(WEv("var waInf = '?'; try { waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 100, iterations: Infinity}).finish(); } catch (e) { waInf = e.constructor.name; } waInf") == "DOMException",
+        "283: finish() on the infinite throws InvalidStateError (Chrome 158)");
+    Check(WEv("var waIdle = new Animation(new KeyframeEffect(null, [{opacity: 0}]), document.timeline); waIdle.cancel(); waIdle.playState") == "idle",
+        "283: cancelling an idle animation is a no-op (Chrome 158)");
+    Check(WEv("var waFresh = document.createElement('div'); document.body.appendChild(waFresh); var waFill = waFresh.animate([{opacity: '0'}, {opacity: '1'}], {duration: 200, delay: 5000}); waFill.pause(); waFill.currentTime = 250; getComputedStyle(waFresh).opacity") == "1",
+        "283: fill auto behaves as none -- the base value shows through the delay (Chrome 158)");
+    Console.WriteLine("Browser web-animations authoring checks passed");
+}
+else Console.WriteLine("283: skipped (no Lexbor/JSC - web-animations checks not run)");
 
 
 

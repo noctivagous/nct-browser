@@ -37,7 +37,15 @@ internal sealed class PageAnimationState
     // only on a fresh computed-style change.
     private readonly Dictionary<string, (string NodeId, int Index, string Name)> cancelled = new(StringComparer.Ordinal);
 
-    public bool HasRunning => animations.Count > 0 || transitions.Count > 0;
+    // Script animations (Element.animate, played Animation objects):
+    // the same kind of record, on the same clock, that
+    // getAnimations() lists — but with no style backing, so they
+    // live in their own table keyed by unique record id and never
+    // reconcile against the cascade.
+    private readonly Dictionary<string, ActiveScriptAnimation> scripts = new(StringComparer.Ordinal);
+    private long sequence;
+
+    public bool HasRunning => animations.Count > 0 || transitions.Count > 0 || scripts.Count > 0;
 
     public void SetKeyframes(IEnumerable<CssKeyframesRule> rules)
     {
@@ -77,7 +85,7 @@ internal sealed class PageAnimationState
                     continue;
                 if (!animations.TryGetValue(key, out var record) || !string.Equals(record.Name, spec.Name, StringComparison.Ordinal))
                 {
-                    record = new ActiveCssAnimation(nodeId, index, spec.Name, now);
+                    record = new ActiveCssAnimation(nodeId, index, spec.Name, now) { Generation = ++sequence };
                     animations[key] = record;
                 }
                 record.Resync(spec, rule, now);
@@ -105,6 +113,11 @@ internal sealed class PageAnimationState
         TriggerTransitions(baseStyles, now);
         SampleTransitions(next, now);
 
+        // Script animations: sample on the same clock. They apply
+        // after the CSS records (a script effect wins its
+        // properties over a CSS one).
+        SampleScripts(next, now);
+
         // The previous snapshot for the next trigger pass.
         foreach (var (nodeId, style) in baseStyles)
             previousBase[nodeId] = new Dictionary<string, string>(style.Values, StringComparer.Ordinal);
@@ -130,7 +143,7 @@ internal sealed class PageAnimationState
         foreach (var record in transitions.Values.Where(t => Own(t.NodeId)).OrderBy(t => t.Sequence))
             result.Add(new(record.Id, "CSSTransition", record.Property,
                 record.PlayState(now), (now - record.Start - record.Delay).TotalMilliseconds < 0 ? 0 : record.Current(now).TotalMilliseconds,
-                record.Start.TotalMilliseconds));
+                record.Start.TotalMilliseconds, record.Generation, null));
         foreach (var record in animations.Values.Where(a => Own(a.NodeId)).OrderBy(a => a.NodeId, StringComparer.Ordinal).ThenBy(a => a.Index))
         {
             var local = record.Current(now);
@@ -138,13 +151,36 @@ internal sealed class PageAnimationState
             if (sample.Phase == AnimationPhase.None) continue;
             if (sample.Phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None) continue;
             result.Add(new(record.Id, "CSSAnimation", record.Name,
-                record.ScriptPlayState(now), local.TotalMilliseconds, record.Start.TotalMilliseconds));
+                record.ScriptPlayState(now), local.TotalMilliseconds, record.Start.TotalMilliseconds,
+                record.Generation, null));
+        }
+        // Script animations sample on the same clock and list after
+        // the CSS records (getAnimations order: transitions, CSS
+        // animations, then script animations). A script animation
+        // wins its properties over a CSS one (the replace stack:
+        // later effects override earlier ones).
+        foreach (var record in scripts.Values.Where(a => Own(a.NodeId)).OrderBy(a => a.Generation))
+        {
+            var tlNow = (now - record.TimelineOrigin).TotalMilliseconds;
+            var localMs = record.LocalMs(tlNow);
+            var playState = record.PlayState(tlNow);
+            if (playState == "finished" && record.FillBehavior() == AnimationFillMode.None)
+            {
+                // A finished non-filling animation has no effect and
+                // is no longer listed (the CSS §116 rule, shared).
+                if (!record.Persisted) continue;
+            }
+            result.Add(new(record.Id, "Animation", "",
+                playState, localMs, record.StartMs(tlNow), record.Generation, record.ScriptId));
         }
         return result;
     }
 
-    public bool Pause(string id, TimeSpan now) =>
-        Find(id, now) is { } record && record.Pause(now);
+    public bool Pause(string id, TimeSpan now)
+    {
+        if (Find(id, now) is { } record) return record.Pause(now);
+        return false;
+    }
 
     public bool Play(string id, TimeSpan now)
     {
@@ -164,7 +200,242 @@ internal sealed class PageAnimationState
             }
         foreach (var key in transitions.Keys.ToArray())
             if (transitions[key].Id == id) { transitions.Remove(key); return true; }
+        foreach (var key in scripts.Keys.ToArray())
+            if (key == id) { scripts.Remove(key); return true; }
         return false;
+    }
+
+    // ---- script animations (Element.animate, Animation objects) ----
+
+    public string CreateScriptAnimation(ScriptAnimationData data, TimeSpan now)
+    {
+        var generation = ++sequence;
+        var id = $"wa:{generation}";
+        var origin = TimeSpan.FromMilliseconds(data.TimelineOriginMs);
+        var record = new ActiveScriptAnimation(id, data.NodeId, generation, origin)
+        {
+            ScriptId = data.ScriptId,
+            Rate = data.PlaybackRate,
+            AnchorTlMs = (now - origin).TotalMilliseconds,
+        };
+        ApplyScriptTiming(record, data.Timing);
+        record.Keyframes = ScriptKeyframeSampling.Resolve(data.Keyframes.Select(k =>
+            new UnresolvedScriptKeyframe(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList());
+        scripts[id] = record;
+        return id;
+    }
+
+    private static void ApplyScriptTiming(ActiveScriptAnimation record, ScriptTimingData timing)
+    {
+        record.DurationIsAuto = timing.DurationIsAuto;
+        record.Duration = timing.DurationIsAuto ? TimeSpan.Zero : TimeSpan.FromMilliseconds(Math.Max(0, timing.DurationMs));
+        record.Delay = TimeSpan.FromMilliseconds(timing.DelayMs);
+        record.EndDelay = TimeSpan.FromMilliseconds(timing.EndDelayMs);
+        record.FillText = timing.Fill;
+        record.IterationStart = timing.IterationStart;
+        record.Iterations = timing.InfiniteIterations ? double.PositiveInfinity : Math.Max(0, timing.Iterations);
+        record.Direction = timing.Direction switch
+        {
+            "reverse" => AnimationDirection.Reverse,
+            "alternate" => AnimationDirection.Alternate,
+            "alternate-reverse" => AnimationDirection.AlternateReverse,
+            _ => AnimationDirection.Normal,
+        };
+        record.TimingText = timing.Easing;
+        record.Timing = TimingFunction.TryParseEasing(timing.Easing, out var fn, out _) ? fn : TimingFunction.Identity;
+        record.Composite = timing.Composite;
+        record.IterationComposite = timing.IterationComposite;
+    }
+
+    private bool WithScript(string id, Func<ActiveScriptAnimation, bool> op) =>
+        scripts.TryGetValue(id, out var record) && op(record);
+
+    public bool UpdateScriptTiming(string id, ScriptTimingData timing, out string? error)
+    {
+        error = null;
+        return WithScript(id, record => { ApplyScriptTiming(record, timing); return true; });
+    }
+
+    public bool SetScriptKeyframes(string id, List<ScriptKeyframeData> keyframes, out string? error)
+    {
+        error = null;
+        return WithScript(id, record =>
+        {
+            record.Keyframes = ScriptKeyframeSampling.Resolve(keyframes.Select(k =>
+                new UnresolvedScriptKeyframe(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList());
+            return true;
+        });
+    }
+
+    public IReadOnlyList<ScriptKeyframeSnapshot> GetScriptKeyframes(string id) =>
+        scripts.TryGetValue(id, out var record)
+            ? record.Keyframes.Select(k => new ScriptKeyframeSnapshot(
+                k.SpecifiedOffset, k.Offset,
+                new Dictionary<string, string>(k.Declarations, StringComparer.Ordinal),
+                k.EasingText, k.Composite)).ToList()
+            : [];
+
+    public ScriptTimingSnapshot? GetScriptTiming(string id) =>
+        scripts.TryGetValue(id, out var record) ? SnapshotTiming(record) : null;
+
+    private static ScriptTimingSnapshot SnapshotTiming(ActiveScriptAnimation record) => new(
+        record.DurationIsAuto, record.Duration.TotalMilliseconds,
+        record.Delay.TotalMilliseconds, record.EndDelay.TotalMilliseconds,
+        record.FillText, record.IterationStart,
+        double.IsPositiveInfinity(record.Iterations) ? 0 : record.Iterations,
+        double.IsPositiveInfinity(record.Iterations),
+        record.Direction switch
+        {
+            AnimationDirection.Reverse => "reverse",
+            AnimationDirection.Alternate => "alternate",
+            AnimationDirection.AlternateReverse => "alternate-reverse",
+            _ => "normal",
+        },
+        record.TimingText, record.Composite, record.IterationComposite);
+
+    public ComputedTimingSnapshot? GetComputedScriptTiming(string id, TimeSpan now)
+    {
+        if (!scripts.TryGetValue(id, out var record)) return null;
+        double tl = (now - record.TimelineOrigin).TotalMilliseconds;
+        double endMs = record.EndMs();
+        double activeMs = double.IsPositiveInfinity(endMs) ? double.PositiveInfinity
+            : endMs - record.Delay.TotalMilliseconds - Math.Max(0, record.EndDelay.TotalMilliseconds);
+        double? progress = null;
+        double? iteration = null;
+        double local = record.LocalMs(tl);
+        var sample = AnimationClock.Sample(record.TimingSnapshot(), TimeSpan.FromMilliseconds(local));
+        if (sample.Phase == AnimationPhase.Active)
+        {
+            // The current iteration and directed progress behind the
+            // eased sample (Chrome 158: iterationStart 0.5 at local
+            // 250 of 1000 reads iteration 0, progress 0.75).
+            double duration = record.Duration.TotalSeconds;
+            double shifted = duration > 0
+                ? (local / 1000 - record.Delay.TotalSeconds) / duration + record.IterationStart
+                : record.IterationStart;
+            iteration = Math.Floor(shifted);
+            double directed = Math.Clamp(shifted - iteration.Value, 0, 1);
+            bool reversed = record.Direction switch
+            {
+                AnimationDirection.Reverse => true,
+                AnimationDirection.Alternate => ((long)iteration.Value % 2) == 1,
+                AnimationDirection.AlternateReverse => ((long)iteration.Value % 2) == 0,
+                _ => false,
+            };
+            if (reversed) directed = 1 - directed;
+            progress = record.Timing.Evaluate(directed);
+        }
+        return new(endMs, activeMs, local, progress, iteration, SnapshotTiming(record));
+    }
+
+    public bool SetScriptPlaybackRate(string id, double rate, TimeSpan now) =>
+        WithScript(id, record => { record.SetRate(rate, now); return true; });
+
+    public bool SetScriptStartTime(string id, double startMs, TimeSpan now) =>
+        WithScript(id, record => { record.SetStartTime(startMs, now); return true; });
+
+    public double? GetScriptStartTime(string id, TimeSpan now) =>
+        scripts.TryGetValue(id, out var record)
+            ? record.StartMs((now - record.TimelineOrigin).TotalMilliseconds)
+            : null;
+
+    public bool SetScriptTarget(string id, string? nodeId, bool hasEffect) =>
+        WithScript(id, record =>
+        {
+            if (nodeId is not null) record.NodeId = nodeId;
+            record.HasEffect = hasEffect;
+            return true;
+        });
+
+    public bool SetScriptTimeline(string id, double originMs, bool nullTimeline) =>
+        WithScript(id, record =>
+        {
+            record.TimelineOrigin = TimeSpan.FromMilliseconds(originMs);
+            record.NullTimeline = nullTimeline;
+            return true;
+        });
+
+    public bool SetScriptPersisted(string id) =>
+        WithScript(id, record => { record.Persisted = true; return true; });
+
+    public bool SetScriptId(string id, string scriptId) =>
+        WithScript(id, record => { record.ScriptId = scriptId; return true; });
+
+    public string? ScriptTargetNode(string id) =>
+        scripts.TryGetValue(id, out var record) ? record.NodeId : null;
+
+    public bool FinishScriptAnimation(string id, TimeSpan now, out string? error)
+    {
+        error = null;
+        if (!scripts.TryGetValue(id, out var record)) return false;
+        double active = record.Duration.TotalSeconds * record.Iterations;
+        if (double.IsNaN(active)) active = 0;
+        if (double.IsPositiveInfinity(active) || double.IsPositiveInfinity(record.Rate)
+            || double.IsNegativeInfinity(record.Rate))
+        {
+            error = "Cannot finish Animation with an infinite target effect end.";
+            return false;
+        }
+        double tl = (now - record.TimelineOrigin).TotalMilliseconds;
+        record.PositionMs = record.Rate < 0 ? 0 : record.EndMs();
+        record.AnchorTlMs = tl;
+        return true;
+    }
+
+    /// <summary>Jumps a CSS animation to its end. Transitions
+    /// expose no seek, so finish() on one reads back false.</summary>
+    public bool FinishCssAnimation(string id, TimeSpan now, out string? error)
+    {
+        error = null;
+        var record = animations.Values.FirstOrDefault(a => a.Id == id);
+        if (record is null) return false;
+        double active = record.TimingSnapshot().Duration.TotalSeconds * record.TimingSnapshot().Iterations;
+        if (double.IsNaN(active)) active = 0;
+        if (double.IsPositiveInfinity(active))
+        {
+            error = "Cannot finish Animation with an infinite target effect end.";
+            return false;
+        }
+        var spec = record.TimingSnapshot();
+        return record.Seek(TimeSpan.FromSeconds(spec.Delay.TotalSeconds + active), now);
+    }
+
+    /// <summary>Samples one CSS animation now for commitStyles
+    /// (the rule the record synced against is retained).</summary>
+    public Dictionary<string, string>? SampleCssNow(string id, TimeSpan now)
+    {
+        var record = animations.Values.FirstOrDefault(a => a.Id == id);
+        if (record is null || record.KeyframesRule is null) return null;
+        var spec = record.TimingSnapshot();
+        var sample = AnimationClock.Sample(spec, record.Current(now));
+        if (sample.Phase is AnimationPhase.None) return null;
+        if (sample.Phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None) return null;
+        return SampleKeyframes(record.KeyframesRule, sample.Progress);
+    }
+
+    /// <summary>Resolves script keyframes without a record (a
+    /// never-played effect's getKeyframes).</summary>
+    public IReadOnlyList<ScriptKeyframeSnapshot> ResolveKeyframes(List<ScriptKeyframeData> keyframes) =>
+        ScriptKeyframeSampling.Resolve(keyframes.Select(k =>
+            new UnresolvedScriptKeyframe(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList())
+        .Select(k => new ScriptKeyframeSnapshot(
+            k.SpecifiedOffset, k.Offset,
+            new Dictionary<string, string>(k.Declarations, StringComparer.Ordinal),
+            k.EasingText, k.Composite)).ToList();
+
+    public bool ReverseScriptAnimation(string id, TimeSpan now) =>
+        WithScript(id, record => record.Reverse(now));
+
+    /// <summary>Samples one script record now for commitStyles
+    /// (the view merges the values into the inline style).</summary>
+    public Dictionary<string, string>? SampleScriptNow(string id, TimeSpan now)
+    {
+        if (!scripts.TryGetValue(id, out var record) || !record.HasEffect) return null;
+        double tl = (now - record.TimelineOrigin).TotalMilliseconds;
+        var sample = AnimationClock.Sample(record.TimingSnapshot(), TimeSpan.FromMilliseconds(record.LocalMs(tl)));
+        if (sample.Phase is AnimationPhase.None) return null;
+        if (sample.Phase == AnimationPhase.After && record.FillBehavior() == AnimationFillMode.None) return null;
+        return ScriptKeyframeSampling.Sample(record.Keyframes, sample.Progress);
     }
 
     /// <summary>Restarts a script-cancelled CSS animation from its
@@ -178,7 +449,7 @@ internal sealed class PageAnimationState
         var specs = AnimationSpecParser.Parse(baseStyle);
         if (c.Index >= specs.Count || !string.Equals(specs[c.Index].Name, c.Name, StringComparison.Ordinal)) return false;
         if (!keyframes.TryGetValue(c.Name, out var rule)) return false;
-        var record = new ActiveCssAnimation(c.NodeId, c.Index, c.Name, now);
+        var record = new ActiveCssAnimation(c.NodeId, c.Index, c.Name, now) { Generation = ++sequence };
         record.Resync(specs[c.Index], rule, now);
         animations[(c.NodeId, c.Index)] = record;
         cancelled.Remove(id);
@@ -194,6 +465,7 @@ internal sealed class PageAnimationState
             if (record.Id == id) return record;
         foreach (var record in transitions.Values)
             if (record.Id == id) return record;
+        if (scripts.TryGetValue(id, out var script)) return script;
         return null;
     }
 
@@ -292,13 +564,13 @@ internal sealed class PageAnimationState
                     // keeps the full specified duration.
                     var current = SampleTransitionValue(running, now);
                     var duration = ScaleReversal(spec.Duration, running.From, running.To, current, to);
-                    transitions[key] = running.Retarget(current, to, now, duration, spec.Timing, spec.Delay, ++transitionSeq);
+                    transitions[key] = running.Retarget(current, to, now, duration, spec.Timing, spec.Delay, ++transitionSeq, ++sequence);
                 }
                 else
                 {
                     transitions[key] = new ActiveTransition(nodeId, property.ToLowerInvariant(),
                         $"tr:{nodeId}:{property.ToLowerInvariant()}:{++transitionSeq}",
-                        from, to, now, spec.Duration, spec.Delay, spec.Timing, transitionSeq);
+                        from, to, now, spec.Duration, spec.Delay, spec.Timing, transitionSeq, ++sequence);
                 }
             }
         }
@@ -319,6 +591,25 @@ internal sealed class PageAnimationState
             // CSS animations sampled above win for the same property:
             // only fill when no animation claimed it.
             props.TryAdd(record.Property, SampleTransitionValue(record, now));
+        }
+    }
+
+    private void SampleScripts(Dictionary<string, Dictionary<string, string>> next, TimeSpan now)
+    {
+        foreach (var record in scripts.Values)
+        {
+            var tlNow = (now - record.TimelineOrigin).TotalMilliseconds;
+            if (!record.HasEffect) continue;
+            var spec = record.TimingSnapshot();
+            var local = TimeSpan.FromMilliseconds(record.LocalMs(tlNow));
+            var sample = AnimationClock.Sample(spec, local);
+            if (sample.Phase == AnimationPhase.None) continue;
+            if (sample.Phase == AnimationPhase.After && record.FillBehavior() == AnimationFillMode.None) continue;
+            if (!next.TryGetValue(record.NodeId, out var props)) next[record.NodeId] = props = new(StringComparer.OrdinalIgnoreCase);
+            // The replace stack: a script effect wins its properties
+            // over CSS animations and transitions.
+            foreach (var (property, value) in ScriptKeyframeSampling.Sample(record.Keyframes, sample.Progress))
+                props[property] = value;
         }
     }
 
@@ -368,10 +659,174 @@ internal sealed class PageAnimationState
         bool Seek(TimeSpan position, TimeSpan now);
     }
 
+    /// <summary>One script animation (Element.animate, a played
+    /// Animation object): keyframes resolved once, timing in
+    /// timeline-local terms, sampled by the shared AnimationClock.
+    /// Local time is position-plus-rate integration from an anchor
+    /// (timeline time of the last rate/position change), so rate 0
+    /// holds and negative rates run backwards. Page-clock callers
+    /// pass page time; the record subtracts its timeline origin
+    /// itself. New Animation() objects that were never played have
+    /// no record; effect null reads finished with current time 0
+    /// and a null timeline holds its position (Chrome 158).</summary>
+    private sealed class ActiveScriptAnimation(
+        string id, string nodeId, long generation, TimeSpan timelineOrigin) : IAnimatable
+    {
+        public string Id { get; } = id;
+        public long Generation { get; } = generation;
+        public string NodeId { get; set; } = nodeId;
+        public TimeSpan TimelineOrigin { get; set; } = timelineOrigin;
+        public bool NullTimeline { get; set; }
+        public bool HasEffect { get; set; } = true;
+        public string ScriptId { get; set; } = "";
+        public bool Persisted { get; set; }
+        public List<ResolvedScriptKeyframe> Keyframes { get; set; } = [];
+        public TimeSpan Duration { get; set; }
+        public bool DurationIsAuto { get; set; }
+        public TimeSpan Delay { get; set; }
+        public TimeSpan EndDelay { get; set; }
+        public double Iterations { get; set; } = 1;
+        public double IterationStart { get; set; }
+        public AnimationDirection Direction { get; set; }
+        public string FillText { get; set; } = "auto";
+        public TimingFunction Timing { get; set; } = TimingFunction.Identity;
+        public string TimingText { get; set; } = "linear";
+        public string Composite { get; set; } = "replace";
+        public string IterationComposite { get; set; } = "replace";
+        public double Rate { get; set; } = 1;
+        public double PositionMs { get; set; }
+        public double AnchorTlMs { get; set; }
+        private bool frozen;
+        private double hold;
+
+        public double LocalMs(double tlNowMs)
+        {
+            if (!HasEffect) return 0;
+            if (NullTimeline) return PositionMs;
+            if (frozen) return hold;
+            return PositionMs + (tlNowMs - AnchorTlMs) * Rate;
+        }
+
+        public double StartMs(double tlNowMs)
+        {
+            if (Rate == 0) return AnchorTlMs;
+            return AnchorTlMs - PositionMs / Rate;
+        }
+
+        public double EndMs()
+        {
+            double active = Duration.TotalSeconds * Iterations;
+            if (double.IsNaN(active)) active = 0;
+            double endDelay = EndDelay.TotalSeconds;
+            if (endDelay < 0) endDelay = 0;
+            return (Delay.TotalSeconds + active + endDelay) * 1000;
+        }
+
+        public AnimationFillMode FillBehavior() => FillText switch
+        {
+            "forwards" => AnimationFillMode.Forwards,
+            "backwards" => AnimationFillMode.Backwards,
+            "both" => AnimationFillMode.Both,
+            _ => AnimationFillMode.None,
+        };
+
+        public AnimationSpec TimingSnapshot() => new("", Duration, Delay, Iterations, Direction,
+            FillBehavior(), Timing, false, EndDelay, IterationStart);
+
+        public string PlayState(double tlNowMs)
+        {
+            if (!HasEffect) return "finished";
+            if (frozen) return "paused";
+            double local = LocalMs(tlNowMs);
+            if (Rate < 0) return local <= 0 ? "finished" : "running";
+            if (Rate == 0) return "running";
+            double end = EndMs();
+            if (!double.IsPositiveInfinity(end) && local >= end) return "finished";
+            return "running";
+        }
+
+        public bool Pause(TimeSpan now)
+        {
+            hold = LocalMs((now - TimelineOrigin).TotalMilliseconds);
+            frozen = true;
+            return true;
+        }
+
+        public bool Play(TimeSpan now)
+        {
+            double tl = (now - TimelineOrigin).TotalMilliseconds;
+            // Playing a finished animation restarts it (Chrome 158:
+            // play() after finish() reads running from 0) — whether
+            // or not it was paused at the end.
+            double local = frozen ? hold : LocalMs(tl);
+            if (FinishedAt(local))
+            {
+                PositionMs = Rate < 0 ? EndMs() : 0;
+                if (double.IsPositiveInfinity(PositionMs)) PositionMs = 0;
+                AnchorTlMs = tl;
+            }
+            else if (frozen)
+            {
+                PositionMs = hold;
+                AnchorTlMs = tl;
+            }
+            frozen = false;
+            return true;
+        }
+
+        private bool FinishedAt(double local)
+        {
+            if (!HasEffect) return true;
+            if (Rate < 0) return local <= 0;
+            if (Rate == 0) return false;
+            double end = EndMs();
+            return !double.IsPositiveInfinity(end) && local >= end;
+        }
+
+        public bool Seek(TimeSpan position, TimeSpan now)
+        {
+            double ms = position.TotalMilliseconds;
+            if (ms < 0) ms = 0;
+            if (frozen) hold = ms;
+            else { PositionMs = ms; AnchorTlMs = (now - TimelineOrigin).TotalMilliseconds; }
+            return true;
+        }
+
+        public void SetRate(double rate, TimeSpan now)
+        {
+            double tl = (now - TimelineOrigin).TotalMilliseconds;
+            PositionMs = LocalMs(tl);
+            AnchorTlMs = tl;
+            Rate = rate;
+        }
+
+        public void SetStartTime(double startMs, TimeSpan now)
+        {
+            double tl = (now - TimelineOrigin).TotalMilliseconds;
+            PositionMs = (tl - startMs) * Rate;
+            AnchorTlMs = tl;
+        }
+
+        public bool Reverse(TimeSpan now)
+        {
+            double tl = (now - TimelineOrigin).TotalMilliseconds;
+            double local = LocalMs(tl);
+            double end = EndMs();
+            double next = -Rate;
+            if (next < 0 && local <= 0 && !double.IsPositiveInfinity(end)) local = end;
+            else if (next > 0 && !double.IsPositiveInfinity(end) && local >= end) local = 0;
+            Rate = next;
+            PositionMs = local;
+            AnchorTlMs = tl;
+            return true;
+        }
+    }
+
     private sealed class ActiveCssAnimation(
         string nodeId, int index, string name, TimeSpan start) : IAnimatable
     {
         public string Id => $"css:{NodeId}:{Index}";
+        public long Generation { get; set; }
         public string NodeId { get; } = nodeId;
         public int Index { get; } = index;
         public string Name { get; private set; } = name;
@@ -386,10 +841,14 @@ internal sealed class PageAnimationState
         private bool stylePaused;
         private bool frozen;
         private TimeSpan hold;
+        private CssKeyframesRule? keyframes;
+
+        public CssKeyframesRule? KeyframesRule => keyframes;
 
         public void Resync(AnimationSpec spec, CssKeyframesRule rule, TimeSpan now)
         {
             Name = spec.Name;
+            keyframes = rule;
             duration = spec.Duration;
             delay = spec.Delay;
             iterations = spec.Iterations;
@@ -404,7 +863,8 @@ internal sealed class PageAnimationState
         }
 
         public AnimationSpec TimingSnapshot() =>
-            new(Name, duration, delay, iterations, direction, fill, timing, stylePaused || scriptPaused);
+            new(Name, duration, delay, iterations, direction, fill, timing, stylePaused || scriptPaused,
+                TimeSpan.Zero, 0);
 
         public AnimationFillMode FillSnapshot() => fill;
 
@@ -458,9 +918,10 @@ internal sealed class PageAnimationState
     private sealed class ActiveTransition(
         string nodeId, string property, string id,
         string from, string to, TimeSpan start, TimeSpan duration, TimeSpan delay,
-        TimingFunction timing, long sequence) : IAnimatable
+        TimingFunction timing, long sequence, long generation) : IAnimatable
     {
         public string Id { get; } = id;
+        public long Generation { get; } = generation;
         public string NodeId { get; } = nodeId;
         public string Property { get; } = property;
         public string From { get; } = from;
@@ -474,8 +935,8 @@ internal sealed class PageAnimationState
         public bool Finished(TimeSpan now) =>
             (now - Start - Delay).TotalSeconds >= Duration.TotalSeconds;
 
-        public ActiveTransition Retarget(string from, string to, TimeSpan start, TimeSpan duration, TimingFunction timing, TimeSpan delay, long sequence) =>
-            new(NodeId, Property, $"tr:{NodeId}:{Property}:{sequence}", from, to, start, duration, delay, timing, sequence);
+        public ActiveTransition Retarget(string from, string to, TimeSpan start, TimeSpan duration, TimingFunction timing, TimeSpan delay, long sequence, long generation) =>
+            new(NodeId, Property, $"tr:{NodeId}:{Property}:{sequence}", from, to, start, duration, delay, timing, sequence, generation);
 
         /// <summary>A running transition whose property is no longer
         /// covered by the element's transition list is cancelled.</summary>

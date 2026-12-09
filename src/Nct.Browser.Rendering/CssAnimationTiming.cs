@@ -283,6 +283,8 @@ internal abstract class TimingFunction
             "step-end" => Steps(1, false),
             _ when text.StartsWith("cubic-bezier(") && text.EndsWith(')') => ParseCubic(text),
             _ when text.StartsWith("steps(") && text.EndsWith(')') => ParseSteps(text),
+            _ when text.StartsWith("linear(") && text.EndsWith(')')
+                && TryParseLinearStops(text, out var stops) => LinearStops(stops),
             _ => Identity, // unknown timing: fail open to linear
         };
     }
@@ -307,19 +309,168 @@ internal abstract class TimingFunction
             var jump = args.Length > 1 ? args[1] : "end";
             return jump switch
             {
-                "start" or "jump-start" => Steps(n, true),
-                "end" or "jump-end" => Steps(n, false),
+                "start" or "jump-start" => Steps(n, StepJump.Start),
+                "end" or "jump-end" => Steps(n, StepJump.End),
+                "jump-none" => Steps(n, StepJump.None),
+                "jump-both" => Steps(n, StepJump.Both),
                 _ => Steps(n, false),
             };
         }
         return Identity;
     }
 
+    /// <summary>Strict easing validation for the script surface
+    /// (Element.animate, KeyframeEffect, updateTiming): the CSS
+    /// shorthand path fails open to linear, but WebIDL rejects an
+    /// invalid easing with a TypeError. Returns the function and
+    /// its serialised form (Chrome 158 shapes: keywords lowercased,
+    /// linear() stops as "value position%").</summary>
+    public static bool TryParseEasing(string? source, out TimingFunction fn, out string normalized)
+    {
+        fn = Identity;
+        normalized = "linear";
+        var text = (source ?? "").Trim();
+        if (text.Length == 0) return true;
+        var lower = text.ToLowerInvariant();
+        switch (lower)
+        {
+            case "linear":
+            case "ease":
+            case "ease-in":
+            case "ease-out":
+            case "ease-in-out":
+            case "step-start":
+            case "step-end":
+                fn = Parse(lower);
+                normalized = lower;
+                return true;
+        }
+        if (lower.StartsWith("cubic-bezier(") && lower.EndsWith(')'))
+        {
+            var args = lower["cubic-bezier(".Length..^1].Split(',').Select(a => a.Trim()).ToArray();
+            if (args.Length == 4 && args.All(a => double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out _)))
+            {
+                var p = args.Select(a => double.Parse(a, CultureInfo.InvariantCulture)).ToArray();
+                if (p[0] >= 0 && p[0] <= 1 && p[2] >= 0 && p[2] <= 1
+                    && p.All(double.IsFinite))
+                {
+                    fn = CubicBezier(p[0], p[1], p[2], p[3]);
+                    normalized = $"cubic-bezier({p[0]}, {p[1]}, {p[2]}, {p[3]})";
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (lower.StartsWith("steps(") && lower.EndsWith(')'))
+        {
+            var args = lower["steps(".Length..^1].Split(',').Select(a => a.Trim()).ToArray();
+            if (args.Length >= 1 && int.TryParse(args[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n > 0)
+            {
+                var jump = args.Length > 1 ? args[1] : "end";
+                StepJump mode = jump switch
+                {
+                    "start" or "jump-start" => StepJump.Start,
+                    "end" or "jump-end" => StepJump.End,
+                    "jump-none" => StepJump.None,
+                    "jump-both" => StepJump.Both,
+                    _ => (StepJump)(-1),
+                };
+                if ((int)mode >= 0)
+                {
+                    fn = Steps(n, mode);
+                    normalized = $"steps({n}, {jump})";
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (lower.StartsWith("linear(") && lower.EndsWith(')'))
+        {
+            if (TryParseLinearStops(lower, out var stops))
+            {
+                fn = LinearStops(stops);
+                normalized = "linear(" + string.Join(", ", stops.Select(s =>
+                    FormatDouble(s.Value) + " " + FormatDouble(s.Position * 100) + "%")) + ")";
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private static string FormatDouble(double value)
+    {
+        if (value == Math.Truncate(value) && Math.Abs(value) < 1e15)
+            return ((long)value).ToString(CultureInfo.InvariantCulture);
+        return value.ToString("G17", CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryParseLinearStops(string text, out List<(double Value, double Position)> stops)
+    {
+        // linear(a, b 25%, ...): at least two stops, each a number
+        // with an optional percentage. Unpositioned stops distribute
+        // evenly (first 0, last 1); Chrome 158 serialises
+        // linear(0, 1) as "linear(0 0%, 1 100%)".
+        stops = [];
+        var inner = text["linear(".Length..^1];
+        var parts = inner.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
+        if (parts.Count < 2) return false;
+        var values = new List<double>();
+        var positions = new List<double?>();
+        foreach (var part in parts)
+        {
+            var tokens = part.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length is < 1 or > 2) return false;
+            if (!double.TryParse(tokens[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+                || !double.IsFinite(value)) return false;
+            double? position = null;
+            if (tokens.Length == 2)
+            {
+                var pos = tokens[1];
+                if (!pos.EndsWith('%')) return false;
+                if (!double.TryParse(pos[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var pct)
+                    || !double.IsFinite(pct)) return false;
+                position = pct / 100;
+            }
+            values.Add(value);
+            positions.Add(position);
+        }
+        // Distribute unpositioned stops between their positioned
+        // neighbours (first defaults 0, last defaults 1).
+        var resolved = new double[values.Count];
+        int i = 0;
+        while (i < values.Count)
+        {
+            if (positions[i] is { } fixed_)
+            {
+                resolved[i] = fixed_;
+                i++;
+                continue;
+            }
+            int run = i;
+            while (run < values.Count && positions[run] is null) run++;
+            double before = i == 0 ? 0 : resolved[i - 1];
+            double after = run >= values.Count ? 1 : positions[run]!.Value;
+            for (int k = i; k < run; k++)
+                resolved[k] = before + (after - before) * (k - i + 1) / (run - i + 1);
+            i = run;
+        }
+        for (int k = 0; k < values.Count; k++)
+            stops.Add((values[k], resolved[k]));
+        return true;
+    }
+
     public static TimingFunction CubicBezier(double x1, double y1, double x2, double y2) =>
         new CubicBezierTiming(x1, y1, x2, y2);
 
     public static TimingFunction Steps(int count, bool jumpStart) =>
-        new StepsTiming(count, jumpStart);
+        new StepsTiming(count, jumpStart ? StepJump.Start : StepJump.End);
+
+    public static TimingFunction Steps(int count, StepJump jump) =>
+        new StepsTiming(count, jump);
+
+    public static TimingFunction LinearStops(List<(double Value, double Position)> stops) =>
+        new LinearStopsTiming(stops);
 
     private sealed class LinearTiming : TimingFunction
     {
@@ -370,15 +521,46 @@ internal abstract class TimingFunction
         }
     }
 
-    private sealed class StepsTiming(int count, bool jumpStart) : TimingFunction
+    /// <summary>steps() jump terms: End and None pace identically
+    /// (the change lands at the interval end); Start jumps at the
+    /// beginning; Both jumps at both ends.</summary>
+    internal enum StepJump { Start, End, None, Both }
+
+    private sealed class StepsTiming(int count, StepJump jump) : TimingFunction
     {
         public override double Evaluate(double x)
         {
-            if (x <= 0) return jumpStart ? 1.0 / count : 0;
+            if (jump == StepJump.Both)
+            {
+                if (x <= 0) return 1.0 / (count + 1);
+                if (x >= 1) return 1;
+                return (Math.Floor(x * count) + 1) / (count + 1);
+            }
+            if (x <= 0) return jump == StepJump.Start ? 1.0 / count : 0;
             if (x >= 1) return 1;
-            return jumpStart
+            return jump == StepJump.Start
                 ? Math.Min(1, (Math.Floor(x * count) + 1) / count)
                 : Math.Floor(x * count) / count;
+        }
+    }
+
+    private sealed class LinearStopsTiming(List<(double Value, double Position)> stops) : TimingFunction
+    {
+        public override double Evaluate(double x)
+        {
+            if (stops.Count == 0) return x;
+            if (x <= stops[0].Position) return stops[0].Value;
+            for (int i = 1; i < stops.Count; i++)
+            {
+                if (x <= stops[i].Position)
+                {
+                    var (v0, p0) = stops[i - 1];
+                    var (v1, p1) = stops[i];
+                    if (p1 <= p0) return v1;
+                    return v0 + (v1 - v0) * (x - p0) / (p1 - p0);
+                }
+            }
+            return stops[^1].Value;
         }
     }
 }
@@ -408,10 +590,13 @@ internal sealed record AnimationSpec(
     AnimationDirection Direction,
     AnimationFillMode Fill,
     TimingFunction Timing,
-    bool Paused)
+    bool Paused,
+    TimeSpan EndDelay,
+    double IterationStart)
 {
     public static readonly AnimationSpec Default = new("none", TimeSpan.Zero, TimeSpan.Zero,
-        1, AnimationDirection.Normal, AnimationFillMode.None, TimingFunction.Identity, false);
+        1, AnimationDirection.Normal, AnimationFillMode.None, TimingFunction.Identity, false,
+        TimeSpan.Zero, 0);
 }
 
 /// <summary>Parses the animation shorthand and longhands out of a
@@ -559,7 +744,7 @@ internal static class AnimationSpecParser
     private static bool IsTimingKeyword(string lower) =>
         lower is "linear" or "ease" or "ease-in" or "ease-out" or "ease-in-out"
             or "step-start" or "step-end"
-            || lower.StartsWith("cubic-bezier(") || lower.StartsWith("steps(");
+            || lower.StartsWith("cubic-bezier(") || lower.StartsWith("steps(") || lower.StartsWith("linear(");
 
     private static List<string> SplitList(string? source) =>
         string.IsNullOrWhiteSpace(source)
@@ -702,14 +887,19 @@ internal static class AnimationClock
         double delay = spec.Delay.TotalSeconds;
         double iterations = spec.Iterations;
         if (iterations < 0) iterations = 0;
+        double endDelay = spec.EndDelay.TotalSeconds;
+        if (endDelay < 0) endDelay = 0;
+        double shift = spec.IterationStart;
+        if (!(shift >= 0)) shift = 0;
         double activeDuration = duration * iterations; // 0 * Infinity = NaN: handled below
         if (double.IsNaN(activeDuration)) activeDuration = 0;
-        double end = delay + activeDuration;
+        double end = delay + activeDuration + endDelay;
         double t = localTime.TotalSeconds;
 
         // Zero-duration (or zero-iteration) animations have no active
         // phase: before the delay point they show the backwards fill,
-        // at/after it the forwards fill.
+        // at/after it the forwards fill (the end delay is part of
+        // the after phase).
         if (duration <= 0 || iterations <= 0 || double.IsInfinity(iterations) && duration <= 0)
         {
             if (t < delay) return FillSample(spec, backwards: true);
@@ -718,11 +908,16 @@ internal static class AnimationClock
         if (t < delay) return FillSample(spec, backwards: true);
         if (!double.IsPositiveInfinity(activeDuration) && t >= end) return FillSample(spec, backwards: false);
 
-        double iteration = duration > 0 ? Math.Floor((t - delay) / duration) : 0;
-        if (!double.IsPositiveInfinity(iterations) && iteration >= iterations)
+        // iterationStart shifts which iteration the local time lands
+        // in: the shifted position drives both the iteration index
+        // (and hence the direction) and the within-iteration
+        // progress. Chrome 158 pin: duration 1000, iterationStart
+        // 0.5, local 250 -> progress 0.75, iteration 0.
+        double shifted = duration > 0 ? (t - delay) / duration + shift : shift;
+        double iteration = Math.Floor(shifted);
+        if (!double.IsPositiveInfinity(iterations) && (t - delay) / duration >= iterations)
             return FillSample(spec, backwards: false);
-        double iterationTime = duration > 0 ? (t - delay - iteration * duration) / duration : 0;
-        iterationTime = Math.Clamp(iterationTime, 0, 1);
+        double iterationTime = Math.Clamp(shifted - iteration, 0, 1);
         bool reversed = IsReversed(spec.Direction, (long)iteration);
         double progress = reversed ? 1 - iterationTime : iterationTime;
         return new(AnimationPhase.Active, spec.Timing.Evaluate(progress));
@@ -1053,5 +1248,121 @@ internal static class ValueInterpolator
     {
         if (Math.Abs(value) < 0.0000005) value = 0;
         return value.ToString("0.######", CultureInfo.InvariantCulture);
+    }
+}
+
+/// <summary>One script-authored keyframe before offset resolution:
+/// the offset may be null (computed later), declarations are raw
+/// property to raw value, easing/composite are the validated
+/// serialised forms ("linear", "auto" defaults).</summary>
+internal sealed record UnresolvedScriptKeyframe(
+    double? Offset,
+    Dictionary<string, string> Declarations,
+    string Easing,
+    string Composite);
+
+/// <summary>A script keyframe with its computed offset and parsed
+/// easing, ready to sample. Composite modes other than replace
+/// sample as replace (the sampler has no composition stage — a
+/// documented approximation, flagged in the checklist).</summary>
+internal sealed record ResolvedScriptKeyframe(
+    double Offset,
+    double? SpecifiedOffset,
+    Dictionary<string, string> Declarations,
+    TimingFunction Easing,
+    string EasingText,
+    string Composite);
+
+/// <summary>Keyframe offset resolution and per-segment sampling
+/// for script effects. Resolution order pins the Chrome 158
+/// readings: a trailing null offset computes to 1 (a lone
+/// keyframe reads computedOffset 1), then a leading null to 0,
+/// then the gaps distribute evenly.</summary>
+internal static class ScriptKeyframeSampling
+{
+    public static List<ResolvedScriptKeyframe> Resolve(IList<UnresolvedScriptKeyframe> keyframes)
+    {
+        var result = new List<ResolvedScriptKeyframe>(keyframes.Count);
+        if (keyframes.Count == 0) return result;
+        var offsets = new double[keyframes.Count];
+        bool[] has = new bool[keyframes.Count];
+        for (int i = 0; i < keyframes.Count; i++)
+            if (keyframes[i].Offset is { } o && !double.IsNaN(o))
+            {
+                offsets[i] = Math.Clamp(o, 0, 1);
+                has[i] = true;
+            }
+        // Trailing nulls compute to 1 first (so a lone null reads
+        // 1, not 0), then a leading null to 0, then gaps spread.
+        if (!has[^1]) { offsets[^1] = 1; has[^1] = true; }
+        if (!has[0]) { offsets[0] = 0; has[0] = true; }
+        int i2 = 0;
+        while (i2 < offsets.Length)
+        {
+            if (has[i2]) { i2++; continue; }
+            int run = i2;
+            while (run < offsets.Length && !has[run]) run++;
+            double after = run >= offsets.Length ? 1 : offsets[run];
+            double before = offsets[i2 - 1];
+            for (int k = i2; k < run; k++)
+                offsets[k] = before + (after - before) * (k - i2 + 1) / (run - i2 + 1);
+            i2 = run;
+        }
+        for (int i = 0; i < keyframes.Count; i++)
+        {
+            var kf = keyframes[i];
+            TimingFunction ease = kf.Easing == "linear" ? TimingFunction.Identity
+                : TimingFunction.TryParseEasing(kf.Easing, out var fn, out _) ? fn : TimingFunction.Identity;
+            result.Add(new(offsets[i], kf.Offset, kf.Declarations, ease, kf.Easing, kf.Composite));
+        }
+        return result;
+    }
+
+    /// <summary>Samples resolved script keyframes at an eased
+    /// whole-effect progress. Segment pacing comes from the lower
+    /// keyframe's easing (the interval starting at it); properties
+    /// a stop omits hold their neighbour's value, the same
+    /// underlying-value simplification the CSS sampler uses.</summary>
+    public static Dictionary<string, string> Sample(IList<ResolvedScriptKeyframe> stops, double progress)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (stops.Count == 0) return result;
+        if (stops.Count == 1)
+        {
+            foreach (var (property, value) in stops[0].Declarations)
+                if (ValueInterpolator.IsAnimatable(property)) result[property] = value;
+            return result;
+        }
+        var properties = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var stop in stops)
+            foreach (var (property, value) in stop.Declarations)
+            {
+                var expanded = ValueInterpolator.ExpandShorthand(property, value);
+                properties.Add(expanded?.Key ?? property);
+            }
+        foreach (var property in properties)
+        {
+            if (!ValueInterpolator.IsAnimatable(property)) continue;
+            (int Index, string Raw)? lower = null, upper = null;
+            for (int i = 0; i < stops.Count; i++)
+                if (stops[i].Declarations.TryGetValue(property, out var raw))
+                {
+                    if (stops[i].Offset <= progress) lower = (i, raw);
+                    if (stops[i].Offset >= progress && upper is null) upper = (i, raw);
+                }
+            string? value = (lower, upper) switch
+            {
+                (null, null) => null,
+                ({ } lo, null) => lo.Raw,
+                (null, { } hi) => hi.Raw,
+                ({ } lo, { } hi) when lo.Index == hi.Index => hi.Raw,
+                ({ } lo, { } hi) when stops[hi.Index].Offset == stops[lo.Index].Offset => hi.Raw,
+                ({ } lo, { } hi) => ValueInterpolator.Interpolate(property, lo.Raw, hi.Raw,
+                    stops[lo.Index].Easing.Evaluate(
+                        (progress - stops[lo.Index].Offset) / (stops[hi.Index].Offset - stops[lo.Index].Offset))),
+            };
+            if (value is not null) result[property] = value;
+        }
+        return result;
     }
 }

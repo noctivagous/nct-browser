@@ -30,6 +30,70 @@ public interface IAnimationBridge
     bool CancelAnimation(string animationId);
     bool SetAnimationCurrentTime(string animationId, double milliseconds);
 
+    /// <summary>Creates a script animation (Element.animate or a
+    /// played Animation object) on the page clock and returns its
+    /// record id. Keyframe offsets/timing arrive pre-validated;
+    /// the host resolves offsets and samples on the shared
+    /// machinery. The record is the same kind of object, on the
+    /// same clock, that getAnimations() already lists.</summary>
+    string CreateScriptAnimation(ScriptAnimationData data);
+
+    /// <summary>Replaces a script record's effect timing
+    /// (updateTiming / effect assignment). Returns false with an
+    /// error when the record is gone.</summary>
+    bool UpdateScriptTiming(string animationId, ScriptTimingData timing, out string? error);
+
+    /// <summary>Replaces a script record's keyframes
+    /// (setKeyframes / effect assignment).</summary>
+    bool SetScriptKeyframes(string animationId, List<ScriptKeyframeData> keyframes, out string? error);
+
+    IReadOnlyList<ScriptKeyframeSnapshot> GetScriptKeyframes(string animationId);
+    ScriptTimingSnapshot? GetScriptTiming(string animationId);
+    ComputedTimingSnapshot? GetComputedScriptTiming(string animationId);
+
+    /// <summary>Sets the playback rate, preserving the current
+    /// time (NaN and infinities are rejected by the caller).</summary>
+    bool SetScriptPlaybackRate(string animationId, double rate);
+
+    bool SetScriptStartTime(string animationId, double startTimeMs);
+    double? GetScriptStartTime(string animationId);
+
+    /// <summary>Moves a script record to another target (effect
+    /// target assignment) or marks its effect null.</summary>
+    bool SetScriptTarget(string animationId, string? nodeId, bool hasEffect);
+
+    /// <summary>Retargets a script record at another timeline
+    /// (null detaches: the current time holds, per Chrome 158).</summary>
+    bool SetScriptTimeline(string animationId, double originMs, bool nullTimeline);
+
+    bool SetScriptPersisted(string animationId);
+    bool SetScriptId(string animationId, string scriptId);
+
+    /// <summary>Jumps a script record to its target end. Infinite
+    /// active duration (or rate) cannot finish: false with an
+    /// InvalidStateError message, per Chrome 158.</summary>
+    bool FinishScriptAnimation(string animationId, out string? error);
+
+    /// <summary>Jumps a CSS animation to its end (seek to
+    /// delay plus active duration). Infinite animations cannot
+    /// finish; transitions expose no seek and read back false
+    /// with no error (named gap).</summary>
+    bool FinishCssAnimation(string animationId, out string? error);
+
+    /// <summary>Writes a CSS animation's currently sampled
+    /// values into its target's inline style (commitStyles).</summary>
+    bool CommitCssAnimationStyles(string animationId);
+
+    /// <summary>Resolves script keyframes without a record (a
+    /// never-played effect's getKeyframes).</summary>
+    IReadOnlyList<ScriptKeyframeSnapshot> ResolveKeyframes(List<ScriptKeyframeData> keyframes);
+
+    bool ReverseScriptAnimation(string animationId);
+
+    /// <summary>Writes the script record's currently sampled
+    /// values into the target's inline style (commitStyles).</summary>
+    bool CommitScriptAnimationStyles(string animationId);
+
     /// <summary>The host animation clock's current time in
     /// milliseconds (the same clock CSS/WAAPI sampling reads).
     /// requestAnimationFrame timestamps come from here.</summary>
@@ -51,4 +115,85 @@ public sealed record AnimationSnapshot(
     string Name,
     string PlayState,
     double CurrentTimeMs,
-    double StartTimeMs);
+    double StartTimeMs,
+    long Generation,
+    string? ScriptId);
+
+/// <summary>One script-authored keyframe crossing the bridge:
+/// the offset may be null (the host resolves it), declarations
+/// are kebab-case property to raw value, easing/composite are
+/// validated serialised forms.</summary>
+public sealed record ScriptKeyframeData(
+    double? Offset,
+    Dictionary<string, string> Declarations,
+    string Easing,
+    string Composite);
+
+/// <summary>Script effect timing crossing the bridge, in Web
+/// Animations member order. DurationIsAuto serialises as "auto"
+/// (and computes as zero); Fill "auto" serialises as "auto"
+/// (and behaves as none, per Chrome 158).</summary>
+public sealed record ScriptTimingData(
+    bool DurationIsAuto,
+    double DurationMs,
+    double DelayMs,
+    double EndDelayMs,
+    string Fill,
+    double IterationStart,
+    double Iterations,
+    bool InfiniteIterations,
+    string Direction,
+    string Easing,
+    string Composite,
+    string IterationComposite);
+
+/// <summary>Everything CreateScriptAnimation needs: the target,
+/// keyframes, timing, rate, the timeline origin (page-clock
+/// milliseconds subtracted to read that timeline), and the WAAPI
+/// id attribute.</summary>
+public sealed record ScriptAnimationData(
+    string NodeId,
+    List<ScriptKeyframeData> Keyframes,
+    ScriptTimingData Timing,
+    double PlaybackRate,
+    double TimelineOriginMs,
+    string ScriptId);
+
+/// <summary>One resolved script keyframe for getKeyframes():
+/// the specified offset (null when the author gave none), the
+/// computed offset, and the serialised easing/composite.</summary>
+public sealed record ScriptKeyframeSnapshot(
+    double? SpecifiedOffset,
+    double ComputedOffset,
+    Dictionary<string, string> Declarations,
+    string Easing,
+    string Composite);
+
+/// <summary>Specified script timing for getTiming(): durations
+/// in milliseconds, fill/direction/easing/composite serialised
+/// exactly as the author-facing dictionary reads.</summary>
+public sealed record ScriptTimingSnapshot(
+    bool DurationIsAuto,
+    double DurationMs,
+    double DelayMs,
+    double EndDelayMs,
+    string Fill,
+    double IterationStart,
+    double Iterations,
+    bool InfiniteIterations,
+    string Direction,
+    string Easing,
+    string Composite,
+    string IterationComposite);
+
+/// <summary>Computed script timing for getComputedTiming():
+/// end/active durations, the local time and the eased directed
+/// progress with its iteration (null outside the active phase,
+/// per Chrome 158), plus the specified timing echo.</summary>
+public sealed record ComputedTimingSnapshot(
+    double EndTimeMs,
+    double ActiveDurationMs,
+    double? LocalTimeMs,
+    double? Progress,
+    double? CurrentIteration,
+    ScriptTimingSnapshot Timing);
