@@ -435,8 +435,10 @@ internal abstract class TimingFunction
             values.Add(value);
             positions.Add(position);
         }
-        // Distribute unpositioned stops between their positioned
-        // neighbours (first defaults 0, last defaults 1).
+        // Distribute unpositioned stops evenly between their positioned
+        // neighbours (CSS Easing 2): a run touching the start puts its
+        // first stop at 0, a run touching the end puts its last stop at 1
+        // (Chrome 158: linear(0, 1) serialises as "linear(0 0%, 1 100%)").
         var resolved = new double[values.Count];
         int i = 0;
         while (i < values.Count)
@@ -449,10 +451,20 @@ internal abstract class TimingFunction
             }
             int run = i;
             while (run < values.Count && positions[run] is null) run++;
+            int n = run - i;
             double before = i == 0 ? 0 : resolved[i - 1];
             double after = run >= values.Count ? 1 : positions[run]!.Value;
             for (int k = i; k < run; k++)
-                resolved[k] = before + (after - before) * (k - i + 1) / (run - i + 1);
+            {
+                if (i == 0 && run >= values.Count)
+                    resolved[k] = n == 1 ? 0 : before + (after - before) * (k - i) / (n - 1);
+                else if (i == 0)
+                    resolved[k] = after * (k - i) / n;
+                else if (run >= values.Count)
+                    resolved[k] = before + (after - before) * (k - i + 1) / n;
+                else
+                    resolved[k] = before + (after - before) * (k - i + 1) / (n + 1);
+            }
             i = run;
         }
         for (int k = 0; k < values.Count; k++)

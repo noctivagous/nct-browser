@@ -20697,13 +20697,13 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: ready and finished are genuine promises");
     Check(WEv("var waReady = '?'; wa.ready.then(() => waReady = 'ok', () => waReady = 'no'); waReady") == "?",
         "283: ready settles on the microtask checkpoint");
-    waView.PumpScriptTasks();
+    for (int i = 0; i < 20 && WEv("waReady") != "ok"; i++) { waView.PumpScriptTasks(); await Task.Delay(10); }
     Check(WEv("waReady") == "ok", "283: ready resolves for a running animation");
     Check(WB("wa.replaceState") == "active", "283: replaceState reads active (no composite ordering; remove never fires -- flagged)");
     Check(WEv("wa.finish(); wa.playState") == "finished" && WNum("wa.currentTime") == 1000,
         "283: finish() jumps to the end");
     Check(WEv("var waFin = '?'; wa.finished.then(() => waFin = 'ok', e => waFin = 'rej'); waFin") == "?", "283: finished settles async");
-    waView.PumpScriptTasks();
+    for (int i = 0; i < 20 && WEv("waFin") != "ok"; i++) { waView.PumpScriptTasks(); await Task.Delay(10); }
     Check(WEv("waFin") == "ok", "283: finished resolves after finish()");
     Check(WEv("window.__waEv = []; wa.addEventListener('finish', () => window.__waEv.push('ev')); wa.onfinish = () => window.__waEv.push('on'); wa.play(); wa.finish(); window.__waEv.slice().sort().join(',')") == "ev,on",
         "283: play() restarts a finished animation and finish() dispatches to listeners and onfinish");
@@ -20713,7 +20713,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(WEv("waC.cancel(); waC.playState") == "idle" && WB("waC.currentTime === null") == "true",
         "283: cancel() idles with null current time");
     Check(WEv("var waCSt = '?'; waC.finished.then(() => waCSt = 'ok', e => waCSt = e.name); waCSt") == "?", "283: cancel() settles finished async");
-    waView.PumpScriptTasks();
+    for (int i = 0; i < 20 && WEv("waCSt") != "ok" && !WEv("waCSt").StartsWith("Abort"); i++) { waView.PumpScriptTasks(); await Task.Delay(10); }
     Check(WEv("waCSt") == "AbortError", "283: cancel() rejects finished with AbortError (Chrome 158)");
     Check(WEv("window.__waCx = []; var waC2 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 500}); waC2.oncancel = () => window.__waCx.push('on'); waC2.addEventListener('cancel', () => window.__waCx.push('ev')); waC2.cancel(); window.__waCx.slice().sort().join(',')") == "ev,on",
         "283: cancel() dispatches the cancel event to listeners and oncancel");
@@ -20776,8 +20776,16 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: finish() on the infinite throws InvalidStateError (Chrome 158)");
     Check(WEv("var waIdle = new Animation(new KeyframeEffect(null, [{opacity: 0}]), document.timeline); waIdle.cancel(); waIdle.playState") == "idle",
         "283: cancelling an idle animation is a no-op (Chrome 158)");
-    Check(WEv("var waFresh = document.createElement('div'); document.body.appendChild(waFresh); var waFill = waFresh.animate([{opacity: '0'}, {opacity: '1'}], {duration: 200, delay: 5000}); waFill.pause(); waFill.currentTime = 250; getComputedStyle(waFresh).opacity") == "1",
+    Check(WEv("var waFresh = document.createElement('div'); document.body.appendChild(waFresh); var waFill = waFresh.animate([{opacity: '0'}, {opacity: '1'}], {duration: 200, delay: 5000}); waFill.pause(); waFill.currentTime = 250; 'staged'") == "staged",
+        "283: fill-auto fixture stages");
+    waView.Relayout(400, 300);
+    Check(WEv("getComputedStyle(waFresh).opacity") == "1",
         "283: fill auto behaves as none -- the base value shows through the delay (Chrome 158)");
+    Check(WEv("var waRt = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waRt.playbackRate = 2; 'staged'") == "staged",
+        "283: rate fixture stages");
+    waClock.Advance(TimeSpan.FromMilliseconds(250));
+    waView.Relayout(400, 300);
+    Check(WNum("waRt.currentTime") == 500, "283: playbackRate scales the clock (2x advances 500ms in 250ms)");
     Console.WriteLine("Browser web-animations authoring checks passed");
 }
 else Console.WriteLine("283: skipped (no Lexbor/JSC - web-animations checks not run)");
