@@ -447,6 +447,20 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         }
     }
 
+    /// <summary>Reads the page's adopted stylesheets for the cascade
+    /// join (Stage 3 CSSOM lane, queue 8.2): the document list and,
+    /// per shadow-root node id, each shadow list, as serial snapshots
+    /// the host converts to engine sheets. Empty when no document is
+    /// bound or the engine is disposed.</summary>
+    public (List<AdoptedSheetData> Document, Dictionary<string, List<AdoptedSheetData>> Shadows) ReadAdoptedSnapshots()
+    {
+        lock (gate)
+        {
+            if (disposed || dom is null) return (new(), new());
+            return (dom.SnapshotAdoptedDocumentSheets(), dom.SnapshotAdoptedShadowSheets());
+        }
+    }
+
     /// <summary>Fires a lifecycle event at the window (DOMContentLoaded's
     /// window step, load) through the DOM bindings.</summary>
     public bool DispatchWindowEvent(string type)

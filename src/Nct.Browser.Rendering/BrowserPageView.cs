@@ -3280,11 +3280,65 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// signal.</summary>
     private void RefreshSheetDerived(PageContext context, CssStylesheet? addedSheet)
     {
-        context.Animations.SetKeyframes(context.AuthorSheetKeyframeSegments.SelectMany(sheetSegments => sheetSegments).SelectMany(seg => KeyframesParser.Parse(seg.Text, seg.Context, MediaContextNow())));
+        var adoptedKeyframes = context.AdoptedDocSheets
+            .Where(a => !a.Disabled && AdoptedMediaMatches(a.MediaQueries, MediaContextNow()))
+            .Select(a => (Text: a.Text, Context: (CssImportRule?)null));
+        context.Animations.SetKeyframes(context.AuthorSheetKeyframeSegments.SelectMany(sheetSegments => sheetSegments).SelectMany(seg => KeyframesParser.Parse(seg.Text, seg.Context, MediaContextNow()))
+            .Concat(adoptedKeyframes.SelectMany(seg => KeyframesParser.Parse(seg.Text, seg.Context, MediaContextNow()))));
         SeedFontFaces(context);
         context.StyleRevision++;
         if (addedSheet is { FontFaces.Count: > 0 }) StartFontCollection(context);
         if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+    }
+
+    /// <summary>Re-reads the page's adopted stylesheets from the
+    /// bindings and refreshes the cascade's derived state (Stage 3
+    /// CSSOM lane, queue 8.2). Runs on the script thread under the
+    /// engine gate, like the dynamic-sheet applies it mirrors: the
+    /// converted sheets land on the context, then the shared
+    /// derived refresh recomputes keyframes, fonts and the style
+    /// revision the layout cache keys on.</summary>
+    private void SyncAdoptedSheets(PageContext context)
+    {
+        if (context.IsDisposed || context.Document is null) return;
+        List<AdoptedSheetData> doc = new();
+        Dictionary<string, List<AdoptedSheetData>> shadows = new();
+        if (context.JsEngine is JavaScriptCoreEngine jsc)
+        {
+            try { (doc, shadows) = jsc.ReadAdoptedSnapshots(); }
+            catch { return; }
+        }
+        context.AdoptedDocSheets.Clear();
+        for (var i = 0; i < doc.Count; i++) context.AdoptedDocSheets.Add(ConvertAdoptedSheet(doc[i], "adopted:d:" + i));
+        context.AdoptedShadowSheets.Clear();
+        foreach (var (key, list) in shadows)
+        {
+            var converted = new List<PageContext.AdoptedSheet>(list.Count);
+            for (var i = 0; i < list.Count; i++) converted.Add(ConvertAdoptedSheet(list[i], "adopted:s:" + key + ":" + i));
+            context.AdoptedShadowSheets[key] = converted;
+        }
+        CssStylesheet? withFaces = null;
+        foreach (var adopted in context.AdoptedDocSheets)
+            if (adopted.Sheet.FontFaces.Count > 0) { withFaces ??= adopted.Sheet; }
+        RefreshSheetDerived(context, withFaces);
+    }
+
+    private static PageContext.AdoptedSheet ConvertAdoptedSheet(AdoptedSheetData data, string key) =>
+        new(CssStylesheetParser.Parse(data.Text, null, null, key), data.MediaQueries, data.Disabled, data.Text);
+
+    /// <summary>Whether an adopted sheet's sheet-level media admits
+    /// the given viewport (ED CSSOM-1 6.1: the MediaList built from
+    /// the constructor init; empty means all). Unparseable queries
+    /// arrive normalized as "not all" and never match.</summary>
+    private static bool AdoptedMediaMatches(string[] queries, CssMediaContext mediaContext)
+    {
+        if (queries.Length == 0) return true;
+        foreach (var query in queries)
+        {
+            var condition = CssStylesheetParser.TryParseMediaCondition(query);
+            if (condition is not null && mediaContext.Matches(condition)) return true;
+        }
+        return false;
     }
 
     /// <summary>Fetches and registers the context's @font-face faces.
@@ -3304,6 +3358,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         foreach (var sheet in context.AuthorSheets)
             foreach (var face in sheet.FontFaces)
+                context.Fonts.GetOrAddRule(face);
+        // 8.2: adopted document sheets carry their own @font-face
+        // rules into the Font Loading set, like author sheets.
+        foreach (var adopted in context.AdoptedDocSheets)
+            foreach (var face in adopted.Sheet.FontFaces)
                 context.Fonts.GetOrAddRule(face);
     }
 
@@ -3344,7 +3403,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // loading in anticipation of this pass).
         var blocked = new List<CssFontFaceRule>();
         var mediaContext = MediaContextNow();
-        foreach (var sheet in context.AuthorSheets)
+        // 8.2: adopted document sheets join the font collection
+        // exactly as author sheets do (same conditions, same dedup).
+        foreach (var sheet in context.AuthorSheets.Concat(context.AdoptedDocSheets.Select(a => a.Sheet)))
         {
             foreach (var face in sheet.FontFaces)
             {
@@ -4623,6 +4684,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         /// never collected.</summary>
         public void ReconcileStylesheetElement(string nodeId) => view.ReconcileStylesheetElement(context, nodeId);
 
+        /// <summary>The page's adopted stylesheets changed (Stage 3
+        /// CSSOM lane, queue 8.2): forward to the view's adopted
+        /// sync, which re-reads the bindings lists, converts them
+        /// to engine sheets and refreshes the derived cascade
+        /// state, like any other sheet-set change.</summary>
+        public void AdoptedStyleSheetsChanged() => view.SyncAdoptedSheets(context);
+
         public void Fetch(PageFetchRequest request, Action<PageFetchResult?, PageFetchFailure?> completion)
         {
             if (context.Token.IsCancellationRequested) return;
@@ -5372,6 +5440,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var laidFrameRevision = context.FrameRevision;
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
+        // 8.2: adopted document sheets join the cascade after the
+        // document's own sheets, in adoption order (ED CSSOM-1 6.2);
+        // disabled and media-mismatched sheets stay out.
+        var mediaContext = new CssMediaContext(viewportWidth, viewportHeight);
+        foreach (var adopted in context.AdoptedDocSheets)
+        {
+            if (adopted.Disabled) continue;
+            if (!AdoptedMediaMatches(adopted.MediaQueries, mediaContext)) continue;
+            sheets.Add(adopted.Sheet);
+        }
         var layoutTrace = context.Trace.Start("Layout", context.TraceRoot);
         var layoutWatch = System.Diagnostics.Stopwatch.StartNew();
         context.NoteLayoutEntered();
@@ -5379,7 +5457,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         try
         {
         var cascadeTrace = context.Trace.Start("Resolve styles", layoutTrace);
-        var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, new CssMediaContext(viewportWidth, viewportHeight), interaction: interaction);
+        var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, mediaContext, interaction: interaction);
         if (Cascade.LastInlineDiagnostics is { Count: > 0 } inlineDrops)
             BrowserDebugLog.Log("style", $"cascade dropped {inlineDrops.Count} malformed inline declaration(s): {string.Join(" | ", inlineDrops.Take(5))}");
         context.Trace.End(cascadeTrace);
@@ -5423,8 +5501,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     || !string.Equals(styleElement.Name, "style", StringComparison.OrdinalIgnoreCase)) continue;
                 shadowSheets.Add(CssStylesheetParser.Parse(TextOf(styleElement), null, null, host.Id + "/shadow/" + styleElement.Id));
             }
+            // 8.2: a shadow root's adopted sheets join its cascade
+            // after its style-element sheets, in adoption order
+            // (ED CSSOM-1 6.2); document sheets never enter here.
+            if (context.AdoptedShadowSheets.TryGetValue(shadowRoot.Id, out var adoptedShadow))
+            {
+                foreach (var adopted in adoptedShadow)
+                {
+                    if (adopted.Disabled) continue;
+                    if (!AdoptedMediaMatches(adopted.MediaQueries, mediaContext)) continue;
+                    shadowSheets.Add(adopted.Sheet);
+                }
+            }
             var shadowStyles = Cascade.ComputeShadowSubtree(document, shadowSheets,
-                new CssMediaContext(viewportWidth, viewportHeight), shadowRoot, hostStyle, interaction: interaction);
+                mediaContext, shadowRoot, hostStyle, interaction: interaction);
             foreach (var (id, shadowStyle) in shadowStyles) { styles[id] = shadowStyle; boxStyles[id] = shadowStyle; }
         }
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);

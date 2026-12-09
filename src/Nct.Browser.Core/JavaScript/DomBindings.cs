@@ -8,6 +8,12 @@ using Nct.Browser.Core.Lexbor;
 
 namespace Nct.Browser.Core.JavaScript;
 
+/// <summary>One adopted stylesheet as the cascade join reads it
+/// (Stage 3 CSSOM lane, queue 8.2): the constructed sheet's
+/// serialized rules, its sheet-level media queries and its disabled
+/// flag. Produced by the bindings, converted by the host.</summary>
+public sealed record AdoptedSheetData(string Text, string[] MediaQueries, bool Disabled);
+
 /// <summary>
 /// The DOM bindings: a `document` global whose objects are thin wrappers over
 /// BrowserDocument node identities — the engine architecture rule (wrappers
@@ -1852,6 +1858,9 @@ internal sealed class DomBindings : IDisposable
             "postHostTask" => bindings.PostHostTask(ctx, args),
             "queueMicrotask" => bindings.QueueMicrotaskNative(ctx, args, out exception),
             "cloneHostValue" => bindings.CloneHostValue(ctx, args),
+            "adoptedCheck" => bindings.AdoptedCheckValue(ctx, args, out exception),
+            "adoptedCommit" => bindings.AdoptedCommitList(ctx, args, out exception),
+            "adoptedSnapshot" => bindings.AdoptedSnapshotForScope(ctx, args, out exception),
 
             "makeFormData" => bindings.MakeFormDataObject(ctx),
             "makeBlob" => bindings.MakeBlobFromHost(ctx, args, out exception),
@@ -12888,6 +12897,10 @@ internal sealed class DomBindings : IDisposable
         // stack's top, or null outside classic script execution.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
             ("currentScript", GetCurrentScript, null));
+        // adoptedStyleSheets (Stage 3 CSSOM lane, queue 8.2): the
+        // DocumentOrShadowRoot mixin member, ED CSSOM-1 6.2.3.
+        DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
+            ("adoptedStyleSheets", getAdoptedStyleSheets, setAdoptedStyleSheets));
         // The splices: element and document wrappers now resolve
         // through the interface prototypes. The shadow wrapper
         // class's prototype is adopted in InstallCustomElements
@@ -13377,6 +13390,11 @@ internal sealed class DomBindings : IDisposable
         public DomBindings Bindings = bindings;
         public List<string> MediaQueries = [];
         public bool Disabled;
+        // ED CSSOM-1 6.1: every sheet built by the IDL constructor
+        // carries the constructed flag (section 266 sets it at
+        // creation; the flag exists so the 8.2 adoption checks read
+        // a real state rather than assuming it).
+        public bool Constructed = true;
         public string? BaseUrl;
         public List<CssomRule> Rules = [];
         public bool DisallowModification;
@@ -14018,6 +14036,12 @@ internal sealed class DomBindings : IDisposable
         cssMediaListClass = CreateCssomIndexedClass("MediaList", CssMediaListValues(), CssMediaListFunctions(), hasCssMediaListProperty, getCssMediaListProperty, setCssMediaListProperty);
         MakeInterface("MediaList", objectProto, InterfaceKind.Illegal);
         AdoptClassPrototype(cssMediaListClass, "MediaList", objectProto);
+        // 8.2: the host half of the adoptedStyleSheets ObservableArray
+        // surface (the script half is the evaluated glue below).
+        SetGlobal("__nctAdoptedCheck", MakeHostFunction("adoptedCheck"));
+        SetGlobal("__nctAdoptedCommit", MakeHostFunction("adoptedCommit"));
+        SetGlobal("__nctAdoptedSnapshot", MakeHostFunction("adoptedSnapshot"));
+        EvalAdoptedGlue();
     }
 
     private IntPtr ConstructCssStyleSheetFromHost(IntPtr ctx, IntPtr[] args)
@@ -14064,6 +14088,10 @@ internal sealed class DomBindings : IDisposable
         foreach (var old in state.RuleWrappers.Values) JSValueUnprotect(state.Bindings.context, old);
         state.RuleWrappers.Clear();
         state.Rules = ParseCssomRules(text, null, keyframes: false);
+        // 8.2: replace()/replaceSync() on an adopted sheet take
+        // effect in the rendered cascade, so an install on an
+        // adopted sheet invalidates like any adoption change.
+        state.Bindings.NotifyAdoptedChangedIfAdopted(state);
     }
 
     private static IntPtr CallCssReplace(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -14169,6 +14197,9 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         if (CssomSheetOf(obj) is not { } state) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
         SetCssomMediaQueries(state, CssomMediaListHolderOf(value) is { } mh ? string.Join(", ", mh.Sheet.MediaQueries) : ToManagedString(ctx, value));
+        // 8.2: a media change on an adopted sheet can enter or leave
+        // the cascade, so it invalidates like any adoption change.
+        state.Bindings.NotifyAdoptedChangedIfAdopted(state);
         return true;
     }
 
@@ -14184,6 +14215,9 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         if (CssomSheetOf(obj) is not { } state) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
         state.Disabled = JSValueToBoolean(ctx, value);
+        // 8.2: a disabled flip on an adopted sheet enters or leaves
+        // the cascade, so it invalidates like any adoption change.
+        state.Bindings.NotifyAdoptedChangedIfAdopted(state);
         return true;
     }
 
@@ -14298,6 +14332,10 @@ internal sealed class DomBindings : IDisposable
         if (CssomMediaListHolderOf(obj)?.Sheet is not { } state) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
         if (FromName(name) != "mediaText") return false;
         SetCssomMediaQueries(state, ToManagedString(ctx, value));
+        // 8.2: a mediaText write on an adopted sheet can enter or
+        // leave the cascade, so it invalidates like any adoption
+        // change.
+        state.Bindings.NotifyAdoptedChangedIfAdopted(state);
         return true;
     }
 
@@ -14345,6 +14383,311 @@ internal sealed class DomBindings : IDisposable
         JSValueProtect(ctx, obj);
         state.MediaWrapper = obj;
         return obj;
+    }
+
+    // ---- adoptedStyleSheets (Stage 3 CSSOM lane, queue 8.2, section 275) ----
+    //
+    // ED CSSOM-1 6.2.3 on the DocumentOrShadowRoot mixin: the attribute
+    // is an ObservableArray<CSSStyleSheet>. The getter returns the same
+    // live array proxy on every read (Chrome 158: Array.isArray true,
+    // Object.isFrozen false, identical across gets); indexed sets,
+    // length truncation, deletion and the array methods mutate the
+    // adoption through the per-index checks, while whole-array
+    // assignment converts the sequence and replaces the list
+    // atomically. The visible list object lives in script (a Proxy of
+    // a plain array, so Array.isArray holds and the methods work);
+    // the adopted state lives here, keyed by scope ("d" for the page
+    // document, "s:<node id>" for a shadow root), and the host side
+    // validates every element: a non-sheet is a TypeError, a sheet
+    // whose constructed flag is unset or whose constructor document
+    // is not this document is a NotAllowedError (ED 6.2.3, Chrome
+    // messages pinned by section 275). Detached documents keep the
+    // pre-existing shape (no migrated members there); the checks
+    // below scope to the page document and its shadow roots.
+    private readonly List<CssomSheetState> adoptedDocumentSheets = new();
+    private readonly Dictionary<string, List<CssomSheetState>> adoptedShadowSheets = new(StringComparer.Ordinal);
+
+    private static readonly GetPropertyCallback getAdoptedStyleSheets = GetAdoptedStyleSheets;
+    private static readonly SetPropertyCallback setAdoptedStyleSheets = SetAdoptedStyleSheets;
+
+    private static bool AdoptedScopeOf(IntPtr obj, out DomBindings bindings, out string scopeKey, out string iface)
+    {
+        bindings = null!;
+        scopeKey = "";
+        iface = "Document";
+        var target = SafeTargetOf(obj);
+        if (target is null) return false;
+        bindings = target.Bindings;
+        var classification = bindings.Classify(target.Node);
+        if (classification.IsShadowRoot) { scopeKey = "s:" + target.Node.Id; iface = "ShadowRoot"; return true; }
+        if (classification.IsDocument) { scopeKey = "d"; iface = "Document"; return true; }
+        return false;
+    }
+
+    private static IntPtr GetAdoptedStyleSheets(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (!AdoptedScopeOf(obj, out var bindings, out var scopeKey, out var iface))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return bindings.CallAdoptedGet(ctx, obj, scopeKey, iface, out exception);
+    }
+
+    private static bool SetAdoptedStyleSheets(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (!AdoptedScopeOf(obj, out var bindings, out var scopeKey, out var iface))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
+        return bindings.CallAdoptedSet(ctx, obj, scopeKey, iface, value, out exception);
+    }
+
+    private IntPtr CallAdoptedGet(IntPtr ctx, IntPtr receiver, string scopeKey, string iface, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var fn = GetGlobalPropStatic(ctx, "__nctAdoptedGet");
+        if (fn == IntPtr.Zero || !JSValueIsObject(ctx, fn))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            // The glue takes the receiver as its first argument
+            // (__nctAdoptedGet(receiver, scopeKey, iface)); passing
+            // it only as thisObject left the string scope key in
+            // that slot, and the glue's WeakMap rejected it.
+            Marshal.WriteIntPtr(buffer, receiver);
+            Marshal.WriteIntPtr(buffer + IntPtr.Size, MakeString(ctx, scopeKey));
+            Marshal.WriteIntPtr(buffer + IntPtr.Size * 2, MakeString(ctx, iface));
+            return JSObjectCallAsFunction(ctx, fn, receiver, 3, buffer, out exception);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private bool CallAdoptedSet(IntPtr ctx, IntPtr receiver, string scopeKey, string iface, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var fn = GetGlobalPropStatic(ctx, "__nctAdoptedSet");
+        if (fn == IntPtr.Zero || !JSValueIsObject(ctx, fn))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 4);
+        try
+        {
+            // Same marshalling rule as the getter: the glue is
+            // __nctAdoptedSet(receiver, scopeKey, iface, value).
+            Marshal.WriteIntPtr(buffer, receiver);
+            Marshal.WriteIntPtr(buffer + IntPtr.Size, MakeString(ctx, scopeKey));
+            Marshal.WriteIntPtr(buffer + IntPtr.Size * 2, MakeString(ctx, iface));
+            Marshal.WriteIntPtr(buffer + IntPtr.Size * 3, value);
+            JSObjectCallAsFunction(ctx, fn, receiver, 4, buffer, out exception);
+            return exception == IntPtr.Zero;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private bool TryAdoptedList(string scopeKey, out List<CssomSheetState> list)
+    {
+        if (scopeKey == "d") { list = adoptedDocumentSheets; return true; }
+        if (scopeKey.StartsWith("s:", StringComparison.Ordinal))
+        {
+            var id = scopeKey[2..];
+            if (!adoptedShadowSheets.TryGetValue(id, out var shadow)) { shadow = new(); adoptedShadowSheets[id] = shadow; }
+            list = shadow;
+            return true;
+        }
+        list = null!;
+        return false;
+    }
+
+    private bool ValidateAdoptedValue(IntPtr ctx, IntPtr value, string iface, bool whole, out CssomSheetState? state, out IntPtr error)
+    {
+        state = null;
+        error = IntPtr.Zero;
+        var found = JSValueIsObject(ctx, value) ? CssomSheetOf(value) : null;
+        if (found is null)
+        {
+            error = MakeNamedErrorStatic(ctx, "TypeError", whole
+                ? "Failed to set the 'adoptedStyleSheets' property on '" + iface + "': Failed to convert value to 'CSSStyleSheet'."
+                : "Failed to convert value to 'CSSStyleSheet'.");
+            return false;
+        }
+        if (!found.Constructed)
+        {
+            error = MakeCssomDOMException(ctx, "NotAllowedError", whole
+                ? "Failed to set the 'adoptedStyleSheets' property on '" + iface + "': Can't adopt non-constructed stylesheets."
+                : "Can't adopt non-constructed stylesheets.");
+            return false;
+        }
+        if (!ReferenceEquals(found.Bindings.document, document))
+        {
+            error = MakeCssomDOMException(ctx, "NotAllowedError", whole
+                ? "Failed to set the 'adoptedStyleSheets' property on '" + iface + "': Sharing constructed stylesheets in multiple documents is not allowed."
+                : "Sharing constructed stylesheets in multiple documents is not allowed.");
+            return false;
+        }
+        state = found;
+        return true;
+    }
+
+    private IntPtr AdoptedCheckValue(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (args.Length < 3)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var iface = ToManagedString(ctx, args[1]);
+        var whole = JSValueToBoolean(ctx, args[2]);
+        if (!ValidateAdoptedValue(ctx, args[0], iface, whole, out _, out var error)) exception = error;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr AdoptedCommitList(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (args.Length < 4 || !JSValueIsObject(ctx, args[1]))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var scopeKey = ToManagedString(ctx, args[0]);
+        var arr = args[1];
+        var iface = ToManagedString(ctx, args[2]);
+        var whole = JSValueToBoolean(ctx, args[3]);
+        var incoming = new List<CssomSheetState>();
+        var lenVal = GetNamedProp(ctx, arr, "length");
+        var len = (uint)Math.Max(0, JSValueToNumber(ctx, lenVal, out _));
+        for (uint i = 0; i < len; i++)
+        {
+            var item = JSObjectGetPropertyAtIndex(ctx, arr, i, out _);
+            if (!ValidateAdoptedValue(ctx, item, iface, whole, out var sheet, out var error))
+            { exception = error; return JSValueMakeUndefined(ctx); }
+            incoming.Add(sheet!);
+        }
+        if (!TryAdoptedList(scopeKey, out var list))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        list.Clear();
+        list.AddRange(incoming);
+        NotifyAdoptedChanged();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr AdoptedSnapshotForScope(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (args.Length < 1)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var scopeKey = ToManagedString(ctx, args[0]);
+        if (!TryAdoptedList(scopeKey, out var list)) return MakeArray([]);
+        var items = new IntPtr[list.Count];
+        for (var i = 0; i < list.Count; i++) items[i] = list[i].Self;
+        return MakeArray(items);
+    }
+
+    private void NotifyAdoptedChanged() => network?.AdoptedStyleSheetsChanged();
+
+    private void NotifyAdoptedChangedIfAdopted(CssomSheetState state)
+    {
+        if (adoptedDocumentSheets.Contains(state)) { NotifyAdoptedChanged(); return; }
+        foreach (var list in adoptedShadowSheets.Values)
+            if (list.Contains(state)) { NotifyAdoptedChanged(); return; }
+    }
+
+    public List<AdoptedSheetData> SnapshotAdoptedDocumentSheets()
+    {
+        var result = new List<AdoptedSheetData>(adoptedDocumentSheets.Count);
+        foreach (var sheet in adoptedDocumentSheets) result.Add(SnapshotAdoptedSheet(sheet));
+        return result;
+    }
+
+    public Dictionary<string, List<AdoptedSheetData>> SnapshotAdoptedShadowSheets()
+    {
+        var result = new Dictionary<string, List<AdoptedSheetData>>(StringComparer.Ordinal);
+        foreach (var (id, list) in adoptedShadowSheets)
+        {
+            var snapshot = new List<AdoptedSheetData>(list.Count);
+            foreach (var sheet in list) snapshot.Add(SnapshotAdoptedSheet(sheet));
+            result[id] = snapshot;
+        }
+        return result;
+    }
+
+    private static AdoptedSheetData SnapshotAdoptedSheet(CssomSheetState state) =>
+        new(string.Join("\n", state.Rules.Select(SerializeCssomRule)), state.MediaQueries.ToArray(), state.Disabled);
+
+    // The script-side half of the ObservableArray surface: the visible
+    // list object is a Proxy of a plain array (so Array.isArray holds
+    // and push/pop/splice/index/length behave as arrays), while every
+    // mutation funnels through the host checks and the atomic commit.
+    // All lines below are ASCII by programme rule.
+    private const string AdoptedGlueSource =
+        "var __nctAdoptedByReceiver = new WeakMap();\n" +
+        "function __nctAdoptedToIndex(p) {\n" +
+        "  if (typeof p !== 'string' || p === '') return undefined;\n" +
+        "  var n = Number(p);\n" +
+        "  if (!Number.isInteger(n) || n < 0 || n > 4294967294) return undefined;\n" +
+        "  if (String(n) !== p) return undefined;\n" +
+        "  return n;\n" +
+        "}\n" +
+        "function __nctAdoptedSetTrap(t, scopeKey, iface, p, v) {\n" +
+        "  if (p === 'length') {\n" +
+        "    var n = Number(v);\n" +
+        "    if (!Number.isInteger(n) || n < 0 || n > 4294967295) throw new RangeError('Invalid array length');\n" +
+        "    if (n < t.length) { t.length = n; __nctAdoptedCommit(scopeKey, t, iface, 0); }\n" +
+        "    return true;\n" +
+        "  }\n" +
+        "  if (typeof p === 'string') {\n" +
+        "    var idx = __nctAdoptedToIndex(p);\n" +
+        "    if (idx !== undefined) {\n" +
+        "      if (idx > t.length) return true;\n" +
+        "      __nctAdoptedCheck(v, iface, 0);\n" +
+        "      t[idx] = v;\n" +
+        "      __nctAdoptedCommit(scopeKey, t, iface, 0);\n" +
+        "      return true;\n" +
+        "    }\n" +
+        "    t[p] = v;\n" +
+        "    return true;\n" +
+        "  }\n" +
+        "  t[p] = v;\n" +
+        "  return true;\n" +
+        "}\n" +
+        "function __nctAdoptedGet(receiver, scopeKey, iface) {\n" +
+        "  var rec = __nctAdoptedByReceiver.get(receiver);\n" +
+        "  if (rec) return rec.proxy;\n" +
+        "  var backing = __nctAdoptedSnapshot(scopeKey);\n" +
+        "  var proxy = new Proxy(backing, {\n" +
+        "    get: function (t, p, r) { return Reflect.get(t, p, r); },\n" +
+        "    set: function (t, p, v, r) { return __nctAdoptedSetTrap(t, scopeKey, iface, p, v); },\n" +
+        "    deleteProperty: function (t, p) {\n" +
+        "      if (typeof p === 'string') {\n" +
+        "        var idx = __nctAdoptedToIndex(p);\n" +
+        "        if (idx !== undefined) {\n" +
+        "          if (idx >= t.length) return true;\n" +
+        "          t.splice(idx, 1);\n" +
+        "          __nctAdoptedCommit(scopeKey, t, iface, 0);\n" +
+        "          return true;\n" +
+        "        }\n" +
+        "      }\n" +
+        "      return Reflect.deleteProperty(t, p);\n" +
+        "    },\n" +
+        "    defineProperty: function (t, p, d) {\n" +
+        "      if ((p === 'length' || (typeof p === 'string' && __nctAdoptedToIndex(p) !== undefined)) && d !== null && typeof d === 'object' && 'value' in d) {\n" +
+        "        return __nctAdoptedSetTrap(t, scopeKey, iface, p, d.value);\n" +
+        "      }\n" +
+        "      return Reflect.defineProperty(t, p, d);\n" +
+        "    }\n" +
+        "  });\n" +
+        "  __nctAdoptedByReceiver.set(receiver, { proxy: proxy, backing: backing });\n" +
+        "  return proxy;\n" +
+        "}\n" +
+        "function __nctAdoptedSet(receiver, scopeKey, iface, value) {\n" +
+        "  var seqErr = \"Failed to set the 'adoptedStyleSheets' property on '\" + iface + \"': The provided value cannot be converted to a sequence.\";\n" +
+        "  if (value === null || value === undefined) throw new TypeError(seqErr);\n" +
+        "  var vt = typeof value;\n" +
+        "  if ((vt !== 'object' && vt !== 'function') || typeof value[Symbol.iterator] !== 'function') throw new TypeError(seqErr);\n" +
+        "  var arr = Array.from(value);\n" +
+        "  __nctAdoptedCommit(scopeKey, arr, iface, 1);\n" +
+        "  var rec = __nctAdoptedByReceiver.get(receiver);\n" +
+        "  if (rec) { rec.backing.length = 0; for (var i = 0; i < arr.length; i++) rec.backing.push(arr[i]); }\n" +
+        "}\n";
+
+    private void EvalAdoptedGlue()
+    {
+        var source = JSStringCreateWithUTF8CString(AdoptedGlueSource);
+        try { JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out _); }
+        finally { JSStringRelease(source); }
     }
 
     /// <summary>Creates an interface constructor whose prototype is a
@@ -15551,6 +15894,13 @@ internal sealed class DomBindings : IDisposable
         // HTMLElement / HTMLTemplateElement and ShadowRoot).
         DefineRegisteredAccessors(shadowRootInterfacePrototype, ReceiverBrand.Fragment,
             ("innerHTML", GetInnerHTML, SetInnerHTML));
+        // adoptedStyleSheets (Stage 3 CSSOM lane, queue 8.2): the
+        // DocumentOrShadowRoot mixin member on shadow roots, ED
+        // CSSOM-1 6.2.3. Plain DocumentFragments never reach this
+        // registration (only shadow wrappers chain through the
+        // ShadowRoot interface prototype).
+        DefineRegisteredAccessors(shadowRootInterfacePrototype, ReceiverBrand.Fragment,
+            ("adoptedStyleSheets", getAdoptedStyleSheets, setAdoptedStyleSheets));
         // S5: ShadowRoot.getAnimations joins the registered layer
         // (Document.prototype and Element.prototype take theirs
         // in InstallMigratedMembers group 12). The implementation

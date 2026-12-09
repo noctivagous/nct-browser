@@ -140,4 +140,14 @@ public interface IPageNetworkBridge
     /// by id. The default ignores the notification: a host with
     /// no cascade of its own has nothing to reconcile.</summary>
     void ReconcileStylesheetElement(string nodeId) { }
+
+    /// <summary>Notifies the host that the page's adopted stylesheets
+    /// changed (Stage 3 CSSOM lane, queue 8.2): an adoptedStyleSheets
+    /// set, an in-place list mutation, or a replace()/replaceSync()/
+    /// disabled/media change on an adopted sheet. The host re-reads
+    /// the adopted lists and refreshes the cascade's derived state,
+    /// as it does after any other sheet-set change. The default
+    /// ignores the notification: a host with no cascade of its own
+    /// has nothing to refresh.</summary>
+    void AdoptedStyleSheetsChanged() { }
 }

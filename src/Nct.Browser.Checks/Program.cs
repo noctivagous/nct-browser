@@ -19691,6 +19691,147 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - radius/overflow checks not run");
 
+// ---------------------------------------------------------------------
+// 275: adoptedStyleSheets (Stage 3 CSSOM lane, queue 8.2, second
+// block). The DocumentOrShadowRoot mixin member, ED CSSOM-1 6.2.3
+// (the mixin itself is defined by the WHATWG DOM Standard): the
+// getter/setter pair as a live ObservableArray (same identity,
+// array-shaped, in-place mutation through the per-index checks,
+// whole-array replacement atomic), the ED type and error cases
+// (TypeError for non-sequences and non-sheets, NotAllowedError for
+// non-constructed and cross-document sheets -- the latter two are
+// implemented but have no fixture: NCT exposes no non-constructed
+// sheet and the harness runs one document per realm, proven in the
+// block record with Chrome 158 probes), and cascade application of
+// adopted sheets for the document and its shadow roots in array
+// order after the document's own sheets (ED CSSOM-1 6.2), with
+// setting, replacing, clearing, re-ordering, replace()/replaceSync()
+// on adopted sheets, disabled and sheet-level media all restyling
+// the document accordingly. Expected values come from the ED text
+// and, where the ED leaves observable behaviour to measurement,
+// from Chrome for Testing 158 on this rig (probes in the block
+// record). Out of scope: native slots (8.3), shadow breadth beyond
+// this boundary (8.4), link.sheet (8.5) and the mutation surface
+// beyond replace/replaceSync (8.6).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var view275 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view275.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>#t{color:rgb(1, 1, 1);}#s{color:rgb(2, 2, 2);}</style>" +
+        "<div id=\"t\">t</div><span id=\"s\">s</span><div id=\"host\"></div>"));
+    await view275.RunScriptsAsync();
+    string S275(string s) => view275.Evaluate(s) as string ?? "";
+    bool B275(string s) => S275(s) == "yes";
+    async Task<bool> WaitFor275(Func<bool> condition)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            if (condition()) return true;
+            await Task.Delay(10);
+        }
+        return condition();
+    }
+    string Col275(string id) => S275("getComputedStyle(document.getElementById('" + id + "')).color");
+    view275.Relayout(1280, 1600);
+    Check(B275("(function(){ var a = document.adoptedStyleSheets; return (Array.isArray(a) && a.length === 0) ? 'yes' : 'no'; })()"),
+        "275: document.adoptedStyleSheets starts as an empty array (ED 6.2.3)");
+    Check(B275("(function(){ var a = document.adoptedStyleSheets; return ((a === document.adoptedStyleSheets) && !Object.isFrozen(a)) ? 'yes' : 'no'; })()"),
+        "275: the getter returns the same live object on every read (ED ObservableArray; Chrome: identical, not frozen)");
+    Check(B275("(function(){ var d = Object.getOwnPropertyDescriptor(Document.prototype, 'adoptedStyleSheets'); return (d && typeof d.get === 'function' && typeof d.set === 'function' && d.enumerable === true && d.configurable === true && ('adoptedStyleSheets' in document) && !document.hasOwnProperty('adoptedStyleSheets')) ? 'yes' : 'no'; })()"),
+        "275: the member lives on Document.prototype as an enumerable configurable accessor (ED 6.2.3)");
+    Check(B275("(function(){ var s = new CSSStyleSheet(); s.replaceSync('#t{color:rgb(10, 0, 0);}'); var a = document.adoptedStyleSheets; a[0] = s; return (document.adoptedStyleSheets.length === 1 && document.adoptedStyleSheets[0] === s) ? 'yes' : 'no'; })()"),
+        "275: indexed set adopts through the live list (ED set-an-indexed-value)");
+    view275.Evaluate("document.adoptedStyleSheets = [];");
+    Check(B275("(function(){ var s1 = new CSSStyleSheet(); s1.replaceSync('#t{color:rgb(10, 0, 0);}'); var s2 = new CSSStyleSheet(); s2.replaceSync('#t{color:rgb(0, 20, 0);}'); var src = [s1, s2]; document.adoptedStyleSheets = src; src.push(new CSSStyleSheet()); var p = document.adoptedStyleSheets; return (p.length === 2 && p[0] === s1 && p[1] === s2) ? 'yes' : 'no'; })()"),
+        "275: whole-array assignment replaces the list with a copy (ED; Chrome: the caller's later push does not adopt)");
+    Check(B275("(function(){ var p = document.adoptedStyleSheets; var s = new CSSStyleSheet(); s.replaceSync('#t{color:rgb(10, 0, 0);}'); document.adoptedStyleSheets = [s]; return ((p === document.adoptedStyleSheets) && p.length === 1 && p[0] === s) ? 'yes' : 'no'; })()"),
+        "275: the list object stays identical across whole-array sets (Chrome proxy-stable)");
+    view275.Evaluate("document.adoptedStyleSheets = [];");
+    Check(B275("(function(){ var errs = []; [5, 'x', null, undefined].forEach(function (v) { try { document.adoptedStyleSheets = v; errs.push('no'); } catch (e) { errs.push(e instanceof TypeError ? 'yes' : 'no:' + e.name); } }); return (errs.join(',') === 'yes,yes,yes,yes' && document.adoptedStyleSheets.length === 0) ? 'yes' : 'no'; })()"),
+        "275: assigning a non-sequence throws TypeError and adopts nothing (Chrome: 5, 'x', null, undefined)");
+    Check(B275("(function(){ try { document.adoptedStyleSheets = [{}]; return 'no'; } catch (e) { return (e instanceof TypeError && String(e.message).indexOf(\"Failed to convert value to 'CSSStyleSheet'\") >= 0 && document.adoptedStyleSheets.length === 0) ? 'yes' : 'no'; } })()"),
+        "275: a non-sheet element throws TypeError with the conversion message (Chrome)");
+    Check(B275("(function(){ var s = new CSSStyleSheet(); s.replaceSync('#t{color:rgb(10, 0, 0);}'); document.adoptedStyleSheets = [s]; try { document.adoptedStyleSheets = [s, {}]; return 'no'; } catch (e) { var a = document.adoptedStyleSheets; return ((e instanceof TypeError) && a.length === 1 && a[0] === s) ? 'yes' : 'no'; } })()"),
+        "275: a failed whole-array set is atomic: the previous list survives (WebIDL replace)");
+    Check(B275("(function(){ document.adoptedStyleSheets = []; var s = new CSSStyleSheet(); s.replaceSync('#t{color:rgb(10, 0, 0);}'); var a = document.adoptedStyleSheets; var outOfRange = (function(){ a[5] = s; return a.length === 0; })(); var ext = (function(){ a.length = 3; return a.length === 0; })(); var idx = (function(){ a[0] = s; return a.length === 1 && a[0] === s; })(); try { a[0] = {}; return 'no'; } catch (e) { if (!(e instanceof TypeError)) return 'no'; } try { a.push({}); return 'no'; } catch (e) { if (!(e instanceof TypeError)) return 'no'; } document.adoptedStyleSheets = []; return (outOfRange && ext && idx) ? 'yes' : 'no'; })()"),
+        "275: out-of-range index writes and length extension are ignored, indexed and method writes validate (Chrome)");
+    Check(B275("(function(){ document.adoptedStyleSheets = []; var s = new CSSStyleSheet(); s.replaceSync('#t{color:rgb(10, 0, 0);}'); document.adoptedStyleSheets = [s, s]; return (document.adoptedStyleSheets.length === 2) ? 'yes' : 'no'; })()"),
+        "275: the same sheet twice is allowed (Chrome duplicates)");
+    Check(B275("(function(){ document.adoptedStyleSheets = []; var s = new CSSStyleSheet(); s.replaceSync('#t{color:rgb(10, 0, 0);}'); document.adoptedStyleSheets = Object.freeze([s]); var a = document.adoptedStyleSheets; document.adoptedStyleSheets = document.adoptedStyleSheets; return (a.length === 1 && a[0] === s) ? 'yes' : 'no'; })()"),
+        "275: a frozen array assigns and self-assignment preserves (Chrome reads convert)");
+    Check(B275("(function(){ try { Object.getOwnPropertyDescriptor(Document.prototype, 'adoptedStyleSheets').get.call({}); return 'no'; } catch (e) { return ((e instanceof TypeError) && e.message === 'Illegal invocation') ? 'yes' : 'no'; } })()"),
+        "275: the getter rejects foreign receivers with Illegal invocation TypeError");
+    Check(B275("(function(){ return (document.createElement('template').content.adoptedStyleSheets === undefined) ? 'yes' : 'no'; })()"),
+        "275: plain fragments carry no adoptedStyleSheets (the mixin is DocumentOrShadowRoot only)");
+    view275.Evaluate("document.adoptedStyleSheets = [];");
+    Check(B275("(function(){ var h = document.getElementById('host'); var sh = h.attachShadow({ mode: 'open' }); sh.innerHTML = '<span id=\"ss\">x</span><style>span{color:rgb(5, 5, 5);}</style>'; var d = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'adoptedStyleSheets'); var ss = new CSSStyleSheet(); ss.replaceSync('span{color:rgb(0, 60, 0);}'); sh.adoptedStyleSheets = [ss]; return ((sh.adoptedStyleSheets.length === 1) && (document.adoptedStyleSheets.length === 0) && d && (typeof d.get === 'function') && (typeof d.set === 'function')) ? 'yes' : 'no'; })()"),
+        "275: shadow roots carry their own adopted list, independent of the document's (ED 6.2/6.2.3)");
+    view275.Evaluate("document.adoptedStyleSheets = []; document.getElementById('host').shadowRoot.adoptedStyleSheets = [];");
+    view275.Evaluate("window.__a275 = new CSSStyleSheet(); window.__a275.replaceSync('#t{color:rgb(10, 0, 0);}'); document.adoptedStyleSheets = [window.__a275];");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(10, 0, 0)",
+        "275: an adopted sheet joins the document cascade after the document's sheets (ED 6.2; want rgb(10, 0, 0), saw " + Col275("t") + ")");
+    view275.Evaluate("window.__b275 = new CSSStyleSheet(); window.__b275.replaceSync('#t{color:rgb(0, 20, 0);}'); document.adoptedStyleSheets = [window.__a275, window.__b275];");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(0, 20, 0)",
+        "275: adopted sheets apply in array order with the later sheet winning (ED 6.2; saw " + Col275("t") + ")");
+    view275.Evaluate("document.adoptedStyleSheets = [window.__b275, window.__a275];");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(10, 0, 0)",
+        "275: re-ordering the adopted list re-resolves the cascade (saw " + Col275("t") + ")");
+    view275.Evaluate("document.adoptedStyleSheets = [];");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(1, 1, 1)",
+        "275: clearing restores the document value (saw " + Col275("t") + ")");
+    view275.Evaluate("window.__c275 = new CSSStyleSheet(); window.__c275.replaceSync('#t{color:rgb(0, 0, 30);}'); document.adoptedStyleSheets = [window.__c275];");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(0, 0, 30)",
+        "275: adoption before the first join still applies (saw " + Col275("t") + ")");
+    view275.Evaluate("window.__c275.replaceSync('#t{color:rgb(9, 9, 9);}');");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(9, 9, 9)",
+        "275: replaceSync() on an adopted sheet takes effect in the rendered cascade (saw " + Col275("t") + ")");
+    view275.Evaluate("window.__r275 = 'pending'; window.__c275.replace('#t{color:rgb(0, 0, 40);}').then(function (v) { window.__r275 = (v === window.__c275) ? 'resolved-self' : 'resolved-other'; }, function (e) { window.__r275 = 'rejected:' + e.name; });");
+    Check(await WaitFor275(() => S275("window.__r275") == "resolved-self"),
+        "275: replace() on an adopted sheet resolves with the sheet itself (ED 6.1.2)");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(0, 0, 40)",
+        "275: replace() on an adopted sheet takes effect in the rendered cascade (saw " + Col275("t") + ")");
+    view275.Evaluate("window.__c275.disabled = true;");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(1, 1, 1)",
+        "275: disabling an adopted sheet removes it from the cascade (saw " + Col275("t") + ")");
+    view275.Evaluate("window.__c275.disabled = false;");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(0, 0, 40)",
+        "275: re-enabling restores the adopted value (saw " + Col275("t") + ")");
+    view275.Evaluate("document.adoptedStyleSheets = []; window.__m275 = new CSSStyleSheet({ media: '(min-width: 99999px)' }); window.__m275.replaceSync('#t{color:rgb(30, 0, 0);}'); document.adoptedStyleSheets = [window.__m275];");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(1, 1, 1)",
+        "275: a media-mismatched adopted sheet stays out of the cascade (saw " + Col275("t") + ")");
+    view275.Evaluate("window.__m275.media.mediaText = 'all';");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(30, 0, 0)",
+        "275: a media change on an adopted sheet re-enters the cascade (saw " + Col275("t") + ")");
+    view275.Evaluate("document.adoptedStyleSheets = []; window.__g275 = new CSSStyleSheet(); window.__g275.replaceSync('@media (min-width: 99999px) { #t { color: rgb(40, 0, 0); } }'); document.adoptedStyleSheets = [window.__g275];");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(1, 1, 1)",
+        "275: a gated @media rule inside an adopted sheet stays out (conversion preserves grouping; saw " + Col275("t") + ")");
+    view275.Evaluate("window.__g275.replaceSync('@media screen { #t { color: rgb(0, 0, 50); } }');");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(0, 0, 50)",
+        "275: a matching @media rule inside an adopted sheet applies (saw " + Col275("t") + ")");
+    view275.Evaluate("document.adoptedStyleSheets = []; window.__d275 = new CSSStyleSheet(); window.__d275.replaceSync('#t{color:rgb(10, 0, 0);}'); document.adoptedStyleSheets = [window.__d275];");
+    view275.Relayout(1280, 1600);
+    Check(Col275("t") == "rgb(10, 0, 0)" && Col275("s") == "rgb(2, 2, 2)" && S275("getComputedStyle(document.getElementById('host').shadowRoot.querySelector('#ss')).color") == "rgb(5, 5, 5)",
+        "275: adopted document sheets restyle only the document tree: the shadow span keeps its style-element value (t=" + Col275("t") + " s=" + Col275("s") + ")");
+    view275.Evaluate("window.__s275 = new CSSStyleSheet(); window.__s275.replaceSync('span{color:rgb(0, 60, 0);}'); document.getElementById('host').shadowRoot.adoptedStyleSheets = [window.__s275];");
+    view275.Relayout(1280, 1600);
+    Check(S275("getComputedStyle(document.getElementById('host').shadowRoot.querySelector('#ss')).color") == "rgb(0, 60, 0)" && Col275("t") == "rgb(10, 0, 0)",
+        "275: a shadow adopted sheet beats the shadow style elements while the document value stands (ED 6.2 ordering)");
+    Console.WriteLine("adopted stylesheet checks passed");
+}
+else Console.WriteLine("275: skipped (no Lexbor/JSC)");
 
 
 

@@ -169,6 +169,25 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// text as a single null-context segment.</summary>
     internal List<List<(string Text, CssImportRule? Context)>> AuthorSheetKeyframeSegments { get; } = [];
 
+    /// <summary>One adopted stylesheet converted for the cascade
+    /// (Stage 3 CSSOM lane, queue 8.2): the engine sheet parsed from
+    /// the constructed sheet's serialized rules, the sheet-level
+    /// media queries and disabled flag (filtered at assembly, so a
+    /// resize re-evaluates them against the live viewport), and the
+    /// serialized text (the keyframes and font passes read it the
+    /// way they read author sheet texts).</summary>
+    internal sealed record AdoptedSheet(CssStylesheet Sheet, string[] MediaQueries, bool Disabled, string Text);
+
+    /// <summary>The document's adopted stylesheets, in adoption
+    /// order: they join the cascade after AuthorSheets (ED CSSOM-1
+    /// 6.2), refreshed from the bindings on every adoption change.</summary>
+    internal List<AdoptedSheet> AdoptedDocSheets { get; } = [];
+
+    /// <summary>Each shadow root's adopted stylesheets by shadow
+    /// node id, in adoption order: they join that root's cascade
+    /// after its style-element sheets (ED CSSOM-1 6.2).</summary>
+    internal Dictionary<string, List<AdoptedSheet>> AdoptedShadowSheets { get; } = new(StringComparer.Ordinal);
+
     /// <summary>One stylesheet element's dynamic-path state:
     /// the href a fetch is in flight for (links only) and the
     /// key -- href for a link, text for a &lt;style&gt; -- whose
