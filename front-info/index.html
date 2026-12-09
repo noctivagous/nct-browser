@@ -109,6 +109,16 @@
         margin: 0 0 10px;
         color: var(--ink-soft);
       }
+      .origin-quote {
+        grid-column: 1 / 10;
+        font-size: clamp(20px, 2.2vw, 27px);
+        line-height: 1.35;
+        font-weight: 500;
+        letter-spacing: -0.01em;
+        margin: 36px 0 0;
+        border-left: 6px solid var(--red);
+        padding-left: 20px;
+      }
       .intro-block { margin-top: 56px; }
       .intro-lead {
         grid-column: 4 / 10;
@@ -640,6 +650,7 @@
         .framing { grid-column: 1 / -1; }
         .last-updated { grid-column: 1 / -1; }
         .tagline { grid-column: 1 / -1; }
+        .origin-quote { grid-column: 1 / -1; }
         .closing { grid-column: 1 / -1; }
         .lc-conditions { grid-column: 1 / -1; }
         .index-list { grid-template-columns: repeat(3, 1fr); }
@@ -664,6 +675,7 @@
         .framing { grid-column: 1 / -1; margin-top: 36px; }
         .last-updated { grid-column: 1 / -1; margin-top: 36px; }
         .tagline { grid-column: 1 / -1; margin-top: 20px; }
+        .origin-quote { grid-column: 1 / -1; margin-top: 24px; }
         .features, .usable { margin-top: 64px; }
         .fm-headrow { display: none; }
         .fm-row { display: block; padding: 14px 0 16px; }
@@ -719,6 +731,7 @@
       <h1 class="title">NCT<br />Browser</h1>
       <p class="title-sub">A web browser in development. This page shows how it currently renders a selection of public websites, set beside the same pages in Google Chrome.</p>
       <p class="tagline">This page tracks NCT Browser's progress.</p>
+      <blockquote class="origin-quote">&ldquo;I had a layout engine, I decided to see if it could lay out web pages by attaching and building out additional parts with AI, and now here I am working on a web browser engine. NCT Browser is just the working name.&rdquo;</blockquote>
     </header>
 
     <section class="grid intro-block" aria-label="Introduction">
