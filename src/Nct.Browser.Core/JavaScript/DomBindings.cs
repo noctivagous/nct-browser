@@ -1929,6 +1929,7 @@ internal sealed class DomBindings : IDisposable
             "canvasStyleSet" => bindings.CanvasStyleSet(ctx, host, args),
             "responseStaticError" => bindings.ResponseStaticError(ctx, host),
             "responseStaticRedirect" => bindings.ResponseStaticRedirect(ctx, host, args),
+            "responseStaticJson" => bindings.ResponseStaticJson(ctx, host, args),
             "collectionItem" => bindings.CollectionItemCall(ctx, host, args),
             "collectionNamedItem" => bindings.CollectionNamedItemCall(ctx, host, args),
             "namedNodeMapItem" => bindings.NamedNodeMapItemCall(ctx, host, args),
@@ -3672,51 +3673,7 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr StartFetch(IntPtr ctx, IntPtr[] args)
     {
-        if (network is null || args.Length == 0) return JSValueMakeUndefined(ctx);
-        // Seed the plan from a Request object, a legacy {url}
-        // object, or a URL string; an init dictionary overrides per
-        // member. Parsing is shared with the Request constructor
-        // (ApplyRequestInit), so fetch() and Request accept the same
-        // subset: any non-forbidden method; author headers as a
-        // plain object, a sequence of pairs, or a Headers instance;
-        // string/Blob/FormData/BufferSource/params bodies;
-        // credentials omit / same-origin / include; mode cors /
-        // same-origin; redirect follow / error / manual; an
-        // AbortSignal. Rejected members fail closed with a TypeError.
-        string? unsupported = null;
-        var plan = new RequestState(this);
-        if (RequestOf(args[0]) is { } source)
-        {
-            if (source.Body?.Used == true)
-                unsupported = "request body has already been consumed.";
-            else
-            {
-                plan.Url = source.Url;
-                plan.Method = source.Method;
-                plan.Headers.Entries.AddRange(source.Headers.Entries);
-                plan.Body = source.Body is { } sourceBody ? new BodyState(sourceBody.Bytes, sourceBody.ContentType, sourceBody.Charset) : null;
-                plan.Mode = source.Mode;
-                plan.Credentials = source.Credentials;
-                plan.Redirect = source.Redirect;
-                plan.Cache = source.Cache;
-                plan.Referrer = source.Referrer;
-                plan.Integrity = source.Integrity;
-                plan.Keepalive = source.Keepalive;
-                plan.Duplex = source.Duplex;
-                plan.Signal = source.Signal;
-            }
-        }
-        else if (JSValueIsObject(ctx, args[0]))
-        {
-            plan.Url = GetStringProp(ctx, args[0], "url") ?? "";
-        }
-        else plan.Url = ToManagedString(ctx, args[0]);
-        var init = IntPtr.Zero;
-        if (RequestOf(args[0]) is null && JSValueIsObject(ctx, args[0])) init = args[0];
-        if (args.Length >= 2 && JSValueIsObject(ctx, args[1])) init = args[1];
-        if (unsupported is null && init != IntPtr.Zero)
-            unsupported = ApplyRequestInit(ctx, init, plan);
-
+        if (network is null) return JSValueMakeUndefined(ctx);
         var call = new FetchCall(this);
         fetchCalls.Add(call);
         // Workstream C: the promise is a native deferred promise
@@ -3724,12 +3681,34 @@ internal sealed class DomBindings : IDisposable
         // %Promise% by construction, never the page-replaceable
         // global constructor. Its resolving functions are the
         // executor-captured pair, protected until settlement.
+        // Fetch §5.6 makes the promise first, then runs Request
+        // construction over (input, init): a construction failure
+        // rejects it.
         var promise = JSObjectMakeDeferredPromise(ctx, out var fetchResolve, out var fetchReject, out var promiseEx);
         if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
         call.Resolve = fetchResolve;
         call.Reject = fetchReject;
         JSValueProtect(ctx, call.Resolve);
         JSValueProtect(ctx, call.Reject);
+        // Seed the plan through the shared Request-construction spine
+        // (SeedRequestState + ApplyRequestInit — row G1), so fetch()
+        // and new Request() accept and reject exactly the same
+        // inputs. The legacy {url} object shape predates Request and
+        // is kept (checklist row S2-R1).
+        string? unsupported = null;
+        var plan = new RequestState(this);
+        var inputWasRequest = false;
+        if (args.Length == 0)
+            unsupported = "fetch requires an input URL or Request.";
+        else if (RequestOf(args[0]) is null && JSValueIsObject(ctx, args[0]))
+            plan.Url = GetStringProp(ctx, args[0], "url") ?? "";
+        else if (SeedRequestState(this, ctx, args[0], plan, out inputWasRequest) is { } seedError)
+            unsupported = seedError;
+        var init = IntPtr.Zero;
+        if (args.Length > 0 && RequestOf(args[0]) is null && JSValueIsObject(ctx, args[0])) init = args[0];
+        if (args.Length >= 2 && JSValueIsObject(ctx, args[1])) init = args[1];
+        if (unsupported is null && init != IntPtr.Zero)
+            unsupported = ApplyRequestInit(ctx, init, plan, inputWasRequest);
         if (unsupported is not null)
         {
             CompleteFetch(call, null, new PageFetchFailure($"fetch option not supported in this subset: {unsupported}"));
@@ -3742,18 +3721,24 @@ internal sealed class DomBindings : IDisposable
         }
         // The transport carries Content-Type beside the author
         // headers (as it always has); an explicit author header
-        // wins over the body's implied type.
+        // wins over the body's implied type. An empty type (a
+        // typeless Blob, or an explicitly emptied header) normalises
+        // to null: the transport parses the value as a media type
+        // and cannot represent empty.
         var headers = plan.Headers.Entries.Where(h => h.Key != "content-type").ToList();
         var contentType = plan.Headers.Entries.FirstOrDefault(h => h.Key == "content-type").Value ?? plan.Body?.ContentType;
+        if (string.IsNullOrEmpty(contentType)) contentType = null;
         network.Fetch(new PageFetchRequest(plan.Url, plan.Method, headers, plan.Body?.Bytes, contentType, plan.Credentials, plan.Mode, plan.Redirect),
             (result, failure) => CompleteFetch(call, result, failure));
         return promise;
     }
 
-    /// <summary>The Fetch Standard's normalized methods are
-    /// uppercased; any other method keeps its case.</summary>
+    /// <summary>Fetch §2.2.1 normalization: exactly
+    /// DELETE/GET/HEAD/OPTIONS/POST/PUT uppercase; every other method —
+    /// including PATCH — keeps its case. (Surface 2 owned row: the
+    /// bridge used to uppercase PATCH; the spec lists six.)</summary>
     private static string NormalizeFetchMethod(string method) =>
-        method.ToUpperInvariant() is { } upper && upper is "DELETE" or "GET" or "HEAD" or "OPTIONS" or "POST" or "PUT" or "PATCH"
+        method.ToUpperInvariant() is { } upper && upper is "DELETE" or "GET" or "HEAD" or "OPTIONS" or "POST" or "PUT"
             ? upper : method;
 
     private IntPtr FetchAbort(IntPtr ctx, HostFunction host)
@@ -3843,7 +3828,10 @@ internal sealed class DomBindings : IDisposable
     // the snapshot does not move). Members not backed by the
     // transport fail closed: mode 'no-cors' (no opaque responses),
     // non-empty integrity (nothing verifies it), multipart
-    // formData() (no multipart decoder).
+    // formData() (no multipart decoder). Referrer/referrerPolicy are
+    // processed per §5.4 (surface 2) though nothing is emitted;
+    // ReadableStream bodies, the body getter for present bodies, and
+    // textStream() are stream-blocked (checklist-fetch-api.md §I).
 
     private sealed class HeadersState(string guard)
     {
@@ -3873,7 +3861,8 @@ internal sealed class DomBindings : IDisposable
         public string Credentials = "same-origin";
         public string Redirect = "follow";
         public string Cache = "default";
-        public string Referrer = "";
+        public string Referrer = "client";
+        public string ReferrerPolicy = "";
         public string Integrity = "";
         public bool Keepalive;
         public string Duplex = "";
@@ -3913,9 +3902,12 @@ internal sealed class DomBindings : IDisposable
                     ? ct + "; charset=" + cs : ct));
             var contentType = headers.Entries.FirstOrDefault(h => h.Key == "content-type").Value ?? result.ContentType ?? "";
             state.Body = new BodyState(result.Bytes, contentType, result.CharacterSet ?? "utf-8");
-            // An opaque-redirect or network-error response exposes
-            // no headers to mutate: the guard is immutable.
-            if (result.Type is "opaqueredirect" or "error") headers.Guard = "immutable";
+            // Fetch §5.6 creates the fetch() response with the
+            // immutable guard (surface 2 row F8): script can read but
+            // never mutate it. CORS exposed-header filtering happens
+            // construction-upstream in the transport/CorsPolicy, so
+            // nothing post-construction needs to mutate.
+            headers.Guard = "immutable";
             state.Headers = headers;
             return state;
         }
@@ -3938,6 +3930,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callHeadersGetSetCookie = CallHeadersGetSetCookie;
     private static readonly CallAsFunctionCallback callBodyText = CallBodyText;
     private static readonly CallAsFunctionCallback callBodyArrayBuffer = CallBodyArrayBuffer;
+    private static readonly CallAsFunctionCallback callBodyBytes = CallBodyBytes;
     private static readonly CallAsFunctionCallback callBodyBlob = CallBodyBlob;
     private static readonly CallAsFunctionCallback callBodyJson = CallBodyJson;
     private static readonly CallAsFunctionCallback callBodyFormData = CallBodyFormData;
@@ -3951,6 +3944,10 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getRequestRedirect = GetRequestRedirect;
     private static readonly GetPropertyCallback getRequestCache = GetRequestCache;
     private static readonly GetPropertyCallback getRequestReferrer = GetRequestReferrer;
+    private static readonly GetPropertyCallback getRequestReferrerPolicy = GetRequestReferrerPolicy;
+    private static readonly GetPropertyCallback getRequestDestination = GetRequestDestination;
+    private static readonly GetPropertyCallback getRequestIsReloadNavigation = GetRequestIsReloadNavigation;
+    private static readonly GetPropertyCallback getRequestIsHistoryNavigation = GetRequestIsHistoryNavigation;
     private static readonly GetPropertyCallback getRequestIntegrity = GetRequestIntegrity;
     private static readonly GetPropertyCallback getRequestKeepalive = GetRequestKeepalive;
     private static readonly GetPropertyCallback getRequestDuplex = GetRequestDuplex;
@@ -4007,6 +4004,10 @@ internal sealed class DomBindings : IDisposable
             ("redirect", getRequestRedirect, null, 2),
             ("cache", getRequestCache, null, 2),
             ("referrer", getRequestReferrer, null, 2),
+            ("referrerPolicy", getRequestReferrerPolicy, null, 2),
+            ("destination", getRequestDestination, null, 2),
+            ("isReloadNavigation", getRequestIsReloadNavigation, null, 2),
+            ("isHistoryNavigation", getRequestIsHistoryNavigation, null, 2),
             ("integrity", getRequestIntegrity, null, 2),
             ("keepalive", getRequestKeepalive, null, 2),
             ("duplex", getRequestDuplex, null, 2),
@@ -4017,6 +4018,7 @@ internal sealed class DomBindings : IDisposable
         [
             ("text", callBodyText, 0),
             ("arrayBuffer", callBodyArrayBuffer, 0),
+            ("bytes", callBodyBytes, 0),
             ("blob", callBodyBlob, 0),
             ("json", callBodyJson, 0),
             ("formData", callBodyFormData, 0),
@@ -4037,6 +4039,7 @@ internal sealed class DomBindings : IDisposable
         [
             ("text", callBodyText, 0),
             ("arrayBuffer", callBodyArrayBuffer, 0),
+            ("bytes", callBodyBytes, 0),
             ("blob", callBodyBlob, 0),
             ("json", callBodyJson, 0),
             ("formData", callBodyFormData, 0),
@@ -4053,6 +4056,7 @@ internal sealed class DomBindings : IDisposable
         SetGlobal("Response", responseCtorObject);
         SetProp(responseCtorObject, "error", MakeHostFunction("responseStaticError"));
         SetProp(responseCtorObject, "redirect", MakeHostFunction("responseStaticRedirect"));
+        SetProp(responseCtorObject, "json", MakeHostFunction("responseStaticJson"));
         // Symbol-keyed properties are outside the P/Invoke surface,
         // so iteration is tagged from script: Headers iterates its
         // entries; each iterator returns itself.
@@ -4426,11 +4430,16 @@ internal sealed class DomBindings : IDisposable
 
     private static IntPtr RejectPromiseWith(IntPtr ctx, IntPtr error) => SettledNativePromise(ctx, error, reject: true);
 
-    private static BodyState? BodyOfThis(IntPtr thisObject, out DomBindings? bindings)
+    /// <summary>The body to consume for a Body-mixin call, with its
+    /// live header list for MIME typing. A holder without a body
+    /// consumes an empty body (Fetch §5.3: null body resolves with
+    /// empty bytes); a non-holder yields null.</summary>
+    private static BodyState? BodyOfThis(IntPtr thisObject, out DomBindings? bindings, out HeadersState? headers)
     {
         bindings = null;
-        if (RequestOf(thisObject) is { } request) { bindings = request.Bindings; return request.Body; }
-        if (ResponseOf(thisObject) is { } response) { bindings = response.Bindings; return response.Body; }
+        headers = null;
+        if (RequestOf(thisObject) is { } request) { bindings = request.Bindings; headers = request.Headers; return request.Body ?? new BodyState([], "", "utf-8"); }
+        if (ResponseOf(thisObject) is { } response) { bindings = response.Bindings; headers = response.Headers; return response.Body; }
         return null;
     }
 
@@ -4451,7 +4460,7 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr CallBodyText(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        if (BodyOfThis(thisObject, out var bindings, out _) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
         var reject = DisturbBody(ctx, body, out var ok);
         if (!ok) return reject;
         return ResolvePromiseWith(ctx, MakeString(ctx, TextDecoding.DecodeBytes(body.Bytes, body.Charset)));
@@ -4460,25 +4469,50 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr CallBodyArrayBuffer(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        if (BodyOfThis(thisObject, out var bindings, out _) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
         var reject = DisturbBody(ctx, body, out var ok);
         if (!ok) return reject;
         return ResolvePromiseWith(ctx, bindings.MakeArrayBufferFromBytes(ctx, body.Bytes));
     }
 
+    /// <summary>Fetch §5.3 bytes(): the body's bytes as a Uint8Array.</summary>
+    private static IntPtr CallBodyBytes(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BodyOfThis(thisObject, out var bindings, out _) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        var reject = DisturbBody(ctx, body, out var ok);
+        if (!ok) return reject;
+        return ResolvePromiseWith(ctx, bindings.MakeUint8Array(ctx, body.Bytes));
+    }
+
+    /// <summary>Fetch §5.3 blob(): the type comes from the live headers
+    /// ("get the MIME type"), essence-lowercased — not from the
+    /// extraction-time Content-Type, which an explicit init header may
+    /// have overridden.</summary>
     private static IntPtr CallBodyBlob(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        if (BodyOfThis(thisObject, out var bindings, out var headers) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
         var reject = DisturbBody(ctx, body, out var ok);
         if (!ok) return reject;
-        return ResolvePromiseWith(ctx, bindings.MakeBlobJsObject(body.Bytes, body.ContentType));
+        return ResolvePromiseWith(ctx, bindings.MakeBlobJsObject(body.Bytes, BlobTypeOf(headers)));
+    }
+
+    /// <summary>The live-headers MIME type for blob(): the Content-Type
+    /// essence lowercased with parameters kept verbatim, or "" when
+    /// absent (extraction failure reads as null).</summary>
+    private static string BlobTypeOf(HeadersState? headers)
+    {
+        var raw = headers?.Entries.FirstOrDefault(h => h.Key == "content-type").Value;
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var cut = raw.IndexOf(';');
+        return cut < 0 ? raw.Trim().ToLowerInvariant() : raw[..cut].Trim().ToLowerInvariant() + raw[cut..];
     }
 
     private static IntPtr CallBodyJson(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        if (BodyOfThis(thisObject, out var bindings, out _) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
         var reject = DisturbBody(ctx, body, out var ok);
         if (!ok) return reject;
         var text = TextDecoding.DecodeBytes(body.Bytes, body.Charset);
@@ -4498,7 +4532,7 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr CallBodyFormData(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BodyOfThis(thisObject, out var bindings) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
+        if (BodyOfThis(thisObject, out var bindings, out _) is not { } body || bindings is null) return JSValueMakeUndefined(ctx);
         var reject = DisturbBody(ctx, body, out var ok);
         if (!ok) return reject;
         var essence = body.ContentType.Split(';')[0].Trim().ToLowerInvariant();
@@ -4538,6 +4572,55 @@ internal sealed class DomBindings : IDisposable
         return obj;
     }
 
+    /// <summary>Copies every request field from a Request input (Fetch
+    /// §5.4 "Set request to a new request with ..."). The header list
+    /// is a copy; the body bytes are copied (whole-buffer bodies tee
+    /// as a plain copy without streams).</summary>
+    private static void CopyRequestState(RequestState state, RequestState source)
+    {
+        state.Url = source.Url;
+        state.Method = source.Method;
+        state.Headers.Entries.AddRange(source.Headers.Entries);
+        state.Body = source.Body is { } sourceBody ? new BodyState(sourceBody.Bytes, sourceBody.ContentType, sourceBody.Charset) : null;
+        state.Mode = source.Mode;
+        state.Credentials = source.Credentials;
+        state.Redirect = source.Redirect;
+        state.Cache = source.Cache;
+        state.Referrer = source.Referrer;
+        state.ReferrerPolicy = source.ReferrerPolicy;
+        state.Integrity = source.Integrity;
+        state.Keepalive = source.Keepalive;
+        state.Duplex = source.Duplex;
+        state.Signal = source.Signal;
+    }
+
+    /// <summary>Seeds a request state from constructor/fetch input:
+    /// a Request object (copied; disturbed bodies throw) or a URL
+    /// string (resolved; credentials-bearing URLs throw per §5.4).
+    /// Shared by the Request constructor and fetch() (row G1) so the
+    /// two never diverge. Null means seeded; a string is the
+    /// TypeError message.</summary>
+    private static string? SeedRequestState(DomBindings bindings, IntPtr ctx, IntPtr input, RequestState state, out bool inputWasRequest)
+    {
+        inputWasRequest = false;
+        if (RequestOf(input) is { } source)
+        {
+            if (source.Body?.Used == true) return "Request input body has already been consumed.";
+            CopyRequestState(state, source);
+            inputWasRequest = true;
+            return null;
+        }
+        var raw = ToManagedString(ctx, input);
+        if (bindings.ResolveRequestUrl(raw) is not { } resolved)
+            return "Request input URL does not resolve against the page URL.";
+        if (UrlHasCredentials(resolved)) return "Request input URL includes credentials.";
+        state.Url = resolved;
+        return null;
+    }
+
+    private static bool UrlHasCredentials(string absoluteUrl) =>
+        Uri.TryCreate(absoluteUrl, UriKind.Absolute, out var uri) && uri.UserInfo.Length > 0;
+
     private static IntPtr ConstructRequest(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -4549,40 +4632,14 @@ internal sealed class DomBindings : IDisposable
         }
         var state = new RequestState(bindings);
         var input = ReadArg(arguments, 0);
-        if (RequestOf(input) is { } source)
+        if (SeedRequestState(bindings, ctx, input, state, out var inputWasRequest) is { } seedError)
         {
-            if (source.Body?.Used == true)
-            {
-                exception = bindings.MakeNamedError("TypeError", "Request input body has already been consumed.");
-                return JSValueMakeUndefined(ctx);
-            }
-            state.Url = source.Url;
-            state.Method = source.Method;
-            state.Headers.Entries.AddRange(source.Headers.Entries);
-            state.Body = source.Body is { } sourceBody ? new BodyState(sourceBody.Bytes, sourceBody.ContentType, sourceBody.Charset) : null;
-            state.Mode = source.Mode;
-            state.Credentials = source.Credentials;
-            state.Redirect = source.Redirect;
-            state.Cache = source.Cache;
-            state.Referrer = source.Referrer;
-            state.Integrity = source.Integrity;
-            state.Keepalive = source.Keepalive;
-            state.Duplex = source.Duplex;
-            state.Signal = source.Signal;
-        }
-        else
-        {
-            var raw = ToManagedString(ctx, input);
-            if (bindings.ResolveRequestUrl(raw) is not { } resolved)
-            {
-                exception = bindings.MakeNamedError("TypeError", "Request input URL does not resolve against the page URL.");
-                return JSValueMakeUndefined(ctx);
-            }
-            state.Url = resolved;
+            exception = bindings.MakeNamedError("TypeError", seedError);
+            return JSValueMakeUndefined(ctx);
         }
         var init = count >= 2 ? ReadArg(arguments, 1) : IntPtr.Zero;
         if (init != IntPtr.Zero && !JSValueIsUndefined(ctx, init) && !JSValueIsNull(ctx, init)
-            && bindings.ApplyRequestInit(ctx, init, state) is { } error)
+            && bindings.ApplyRequestInit(ctx, init, state, inputWasRequest) is { } error)
         {
             exception = bindings.MakeNamedError("TypeError", error);
             return JSValueMakeUndefined(ctx);
@@ -4592,6 +4649,95 @@ internal sealed class DomBindings : IDisposable
         if (state.Body is { } requestBody && !state.Headers.Entries.Any(h => h.Key == "content-type") && requestBody.ContentType.Length > 0)
             state.Headers.Entries.Add(new("content-type", requestBody.ContentType));
         return bindings.MakeRequestObject(state);
+    }
+
+    /// <summary>Fetch §5.5 "initialize a response": parses a
+    /// ResponseInit into status, statusText and a filled
+    /// response-guard header list. Null means done; a string is the
+    /// failure message, with rangeError selecting RangeError over
+    /// TypeError. Shared by the constructor and Response.json().</summary>
+    private static string? ParseResponseInit(IntPtr ctx, DomBindings bindings, IntPtr init, HeadersState headers, out int status, out string statusText, out bool rangeError)
+    {
+        status = 200;
+        statusText = "";
+        rangeError = false;
+        if (init == IntPtr.Zero || JSValueIsUndefined(ctx, init) || JSValueIsNull(ctx, init)) return null;
+        if (!JSValueIsObject(ctx, init)) return "Response init must be an object.";
+        var statusProp = GetNamedProp(ctx, init, "status");
+        if (statusProp != IntPtr.Zero && !JSValueIsUndefined(ctx, statusProp) && !JSValueIsNull(ctx, statusProp))
+            status = (int)JSValueToNumber(ctx, statusProp, out _);
+        var statusTextProp = GetNamedProp(ctx, init, "statusText");
+        if (statusTextProp != IntPtr.Zero && !JSValueIsUndefined(ctx, statusTextProp) && !JSValueIsNull(ctx, statusTextProp))
+            statusText = ToManagedString(ctx, statusTextProp);
+        var headersProp = GetNamedProp(ctx, init, "headers");
+        if (headersProp != IntPtr.Zero && !JSValueIsUndefined(ctx, headersProp) && !JSValueIsNull(ctx, headersProp)
+            && FillHeaders(ctx, headersProp, headers) is { } headersError)
+            return headersError;
+        if (status is < 200 or > 599)
+        {
+            rangeError = true;
+            return "Response status must be in the range 200 to 599.";
+        }
+        // Reason-phrase = HTAB / SP / VCHAR / obs-text: only CTLs
+        // other than HTAB, DEL, and chars above U+00FF throw
+        // (surface 2 row F2; the bridge used to reject obs-text and
+        // redundantly DEL).
+        if (statusText.Any(c => c is < ' ' and not '\t' || c is '\x7f' || c > 'ÿ'))
+            return "Response statusText is not a valid reason phrase.";
+        return null;
+    }
+
+    /// <summary>Fetch §5.5 Response.json(data, init): the realm's
+    /// JSON.stringify serializes data (its throw propagates
+    /// synchronously; an undefined result is a TypeError per Infra
+    /// serialize), the UTF-8 bytes become the body, init applies as
+    /// usual, and Content-Type defaults to application/json. A
+    /// null-body status with this always-present body throws.</summary>
+    private IntPtr ResponseStaticJson(IntPtr ctx, HostFunction host, IntPtr[] args)
+    {
+        var data = args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx);
+        var json = GetGlobalPropStatic(ctx, "JSON");
+        var stringify = GetNamedProp(ctx, json, "stringify");
+        IntPtr text;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, data);
+            text = JSObjectCallAsFunction(ctx, stringify, json, 1, buffer, out var stringifyEx);
+            if (stringifyEx != IntPtr.Zero)
+            {
+                pendingHostException = stringifyEx;
+                return JSValueMakeUndefined(ctx);
+            }
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+        if (text == IntPtr.Zero || JSValueIsUndefined(ctx, text))
+        {
+            pendingHostException = MakeNamedError("TypeError", "Response.json data cannot be serialized to JSON.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var init = args.Length >= 2 ? args[1] : IntPtr.Zero;
+        var headers = new HeadersState("response");
+        if (ParseResponseInit(ctx, this, init, headers, out var status, out var statusText, out var rangeError) is { } initError)
+        {
+            pendingHostException = MakeNamedError(rangeError ? "RangeError" : "TypeError", initError);
+            return JSValueMakeUndefined(ctx);
+        }
+        if (status is 101 or 103 or 204 or 205 or 304)
+        {
+            pendingHostException = MakeNamedError("TypeError", "A null-body status cannot carry a body.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var state = new ResponseState(this)
+        {
+            Status = status,
+            StatusText = statusText,
+            Body = new BodyState(System.Text.Encoding.UTF8.GetBytes(ToManagedString(ctx, text)), "application/json"),
+        };
+        if (!headers.Entries.Any(h => h.Key == "content-type"))
+            headers.Entries.Add(new("content-type", "application/json"));
+        state.Headers = headers;
+        return MakeResponseObject(state);
     }
 
     private static IntPtr ConstructResponse(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
@@ -4612,41 +4758,13 @@ internal sealed class DomBindings : IDisposable
             state.Body = new BodyState(extracted.Value.Bytes, DefaultBodyContentType(extracted.Value.Kind, extracted.Value.SuggestedType));
         }
         var init = count >= 2 ? ReadArg(arguments, 1) : IntPtr.Zero;
-        var status = 200;
-        var statusText = "";
         var headers = new HeadersState("response");
-        if (init != IntPtr.Zero && !JSValueIsUndefined(ctx, init) && !JSValueIsNull(ctx, init))
+        if (ParseResponseInit(ctx, bindings, init, headers, out var status, out var statusText, out var rangeError) is { } initError)
         {
-            if (!JSValueIsObject(ctx, init))
-            {
-                exception = bindings.MakeNamedError("TypeError", "Response init must be an object.");
-                return JSValueMakeUndefined(ctx);
-            }
-            var statusProp = GetNamedProp(ctx, init, "status");
-            if (statusProp != IntPtr.Zero && !JSValueIsUndefined(ctx, statusProp) && !JSValueIsNull(ctx, statusProp))
-                status = (int)JSValueToNumber(ctx, statusProp, out _);
-            var statusTextProp = GetNamedProp(ctx, init, "statusText");
-            if (statusTextProp != IntPtr.Zero && !JSValueIsUndefined(ctx, statusTextProp) && !JSValueIsNull(ctx, statusTextProp))
-                statusText = ToManagedString(ctx, statusTextProp);
-            var headersProp = GetNamedProp(ctx, init, "headers");
-            if (headersProp != IntPtr.Zero && !JSValueIsUndefined(ctx, headersProp) && !JSValueIsNull(ctx, headersProp)
-                && FillHeaders(ctx, headersProp, headers) is { } headersError)
-            {
-                exception = bindings.MakeNamedError("TypeError", headersError);
-                return JSValueMakeUndefined(ctx);
-            }
-        }
-        if (status is < 200 or > 599)
-        {
-            exception = bindings.MakeNamedError("RangeError", "Response status must be in the range 200 to 599.");
+            exception = bindings.MakeNamedError(rangeError ? "RangeError" : "TypeError", initError);
             return JSValueMakeUndefined(ctx);
         }
-        if (statusText.Any(c => c is < ' ' and not '\t' || c > '~' || c is '\x7f'))
-        {
-            exception = bindings.MakeNamedError("TypeError", "Response statusText is not a valid reason phrase.");
-            return JSValueMakeUndefined(ctx);
-        }
-        if (status is 101 or 204 or 205 or 304 && hasBody)
+        if (status is 101 or 103 or 204 or 205 or 304 && hasBody)
         {
             exception = bindings.MakeNamedError("TypeError", "A null-body status cannot carry a body.");
             return JSValueMakeUndefined(ctx);
@@ -4679,8 +4797,42 @@ internal sealed class DomBindings : IDisposable
         PropString(ctx, obj, "redirect", out exception, r => r.Redirect, _ => "follow");
     private static IntPtr GetRequestCache(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
         PropString(ctx, obj, "cache", out exception, r => r.Cache, _ => "default");
-    private static IntPtr GetRequestReferrer(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
-        PropString(ctx, obj, "referrer", out exception, r => r.Referrer, _ => "about:client");
+    /// <summary>Fetch §5.4 referrer getter: "no-referrer" reads as
+    /// the empty string, "client" as "about:client", otherwise the
+    /// stored (same-origin) URL serialized.</summary>
+    private static IntPtr GetRequestReferrer(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is { } req) return MakeString(ctx, req.Referrer is "no-referrer" ? "" : req.Referrer is "client" ? "about:client" : req.Referrer);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetRequestReferrerPolicy(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
+        PropString(ctx, obj, "referrerPolicy", out exception, r => r.ReferrerPolicy, _ => "");
+
+    private static IntPtr GetRequestDestination(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // Script-created requests are never navigation-driven; the
+        // destination stays the default empty string (surface 4 owns
+        // subresource destinations).
+        if (RequestOf(obj) is not null) return MakeString(ctx, "");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetRequestIsReloadNavigation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is not null) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetRequestIsHistoryNavigation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is not null) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeUndefined(ctx);
+    }
 
     private static IntPtr GetRequestIntegrity(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
         PropString(ctx, obj, "integrity", out exception, r => r.Integrity, _ => "");
@@ -4692,8 +4844,14 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeBoolean(ctx, false);
     }
 
-    private static IntPtr GetRequestDuplex(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
-        PropString(ctx, obj, "duplex", out exception, r => r.Duplex, _ => "");
+    /// <summary>Fetch §5.4: the duplex getter unconditionally
+    /// returns "half".</summary>
+    private static IntPtr GetRequestDuplex(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (RequestOf(obj) is not null) return MakeString(ctx, "half");
+        return JSValueMakeUndefined(ctx);
+    }
 
     /// <summary>The streaming body is not modelled in this slice:
     /// bodies are consumed whole through text()/json() and friends,
@@ -4806,8 +4964,13 @@ internal sealed class DomBindings : IDisposable
             Redirect = source.Redirect,
             Cache = source.Cache,
             Referrer = source.Referrer,
+            ReferrerPolicy = source.ReferrerPolicy,
+            Integrity = source.Integrity,
+            Keepalive = source.Keepalive,
+            Duplex = source.Duplex,
             Signal = source.Signal,
         };
+        copy.Headers.Guard = source.Headers.Guard;
         copy.Headers.Entries.AddRange(source.Headers.Entries);
         return bindings.MakeRequestObject(copy);
     }
@@ -4831,6 +4994,7 @@ internal sealed class DomBindings : IDisposable
             Type = source.Type,
             Body = new BodyState(source.Body.Bytes, source.Body.ContentType, source.Body.Charset),
         };
+        copy.Headers.Guard = source.Headers.Guard;
         copy.Headers.Entries.AddRange(source.Headers.Entries);
         return bindings.MakeResponseObject(copy);
     }
@@ -4860,6 +5024,11 @@ internal sealed class DomBindings : IDisposable
             return JSValueMakeUndefined(ctx);
         }
         var state = new ResponseState(this) { Status = status };
+        // Fetch §5.5 creates the redirect response with the immutable
+        // guard (surface 2 row F5): the Location is readable but the
+        // list is not script-mutable. The direct list add below is
+        // construction, not a Headers-method mutation.
+        state.Headers = new HeadersState("immutable");
         state.Headers.Entries.Add(new("location", resolved));
         return MakeResponseObject(state);
     }
@@ -4884,22 +5053,50 @@ internal sealed class DomBindings : IDisposable
     private static readonly string[] ValidReferrerPolicies = ["", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin",
         "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"];
 
+    /// <summary>Fetch §5.4 referrer processing: "" → "no-referrer";
+    /// "about:client" or a cross-origin URL → "client"; a same-origin
+    /// URL (against the page URL) is stored serialized; parse
+    /// failure → null (the caller throws a TypeError).</summary>
+    private string? ProcessReferrer(string referrer)
+    {
+        if (referrer == "") return "no-referrer";
+        if (referrer == "about:client") return "client";
+        if (ResolveRequestUrl(referrer) is not { } resolved) return null;
+        if (navigation?.CurrentUrl is { } baseUrl
+            && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
+            && Uri.TryCreate(resolved, UriKind.Absolute, out var parsed)
+            && parsed.Scheme.Equals(baseUri.Scheme, StringComparison.OrdinalIgnoreCase)
+            && parsed.Host.Equals(baseUri.Host, StringComparison.OrdinalIgnoreCase)
+            && parsed.Port == baseUri.Port)
+            return parsed.AbsoluteUri;
+        return "client";
+    }
+
     /// <summary>Applies a RequestInit dictionary onto a request
     /// state (a fresh construction or a fetch() override). Returns
     /// the failure message, if any. Accepted-but-unimplemented
-    /// members (cache, referrer, referrerPolicy, keepalive, duplex)
-    /// are recorded and ignored — the transport behind them is a
-    /// plain network fetch with no cache, no referrer emission and
-    /// no streaming. Rejected members fail closed: a non-empty
-    /// integrity (nothing verifies it), window (must be null),
-    /// mode 'no-cors' (no opaque responses).</summary>
-    private string? ApplyRequestInit(IntPtr ctx, IntPtr init, RequestState state)
+    /// members (cache, keepalive, duplex) are recorded and ignored —
+    /// the transport behind them is a plain network fetch with no
+    /// cache, no referrer emission and no streaming. Referrer and
+    /// referrer policy ARE processed per §5.4 (observable through
+    /// the getters) though nothing is emitted on the wire. Rejected
+    /// members fail closed: a non-empty integrity (nothing verifies
+    /// it), window (must be null), mode 'no-cors' (no opaque
+    /// responses).</summary>
+    private string? ApplyRequestInit(IntPtr ctx, IntPtr init, RequestState state, bool inputWasRequest)
     {
+        // Fetch §5.4: a non-empty init on a Request input resets the
+        // referrer to "client" and the policy to "" unless init sets
+        // them (service-worker redirect sanitising; origin/URL-list
+        // have no bridge observable and stay).
+        var initNonEmpty = new[] { "method", "headers", "body", "referrer", "referrerPolicy", "mode",
+            "credentials", "cache", "redirect", "integrity", "keepalive", "signal", "duplex", "priority", "window" }
+            .Any(n => GetNamedProp(ctx, init, n) is { } p && p != IntPtr.Zero && !JSValueIsUndefined(ctx, p));
         var methodProp = GetNamedProp(ctx, init, "method");
         if (methodProp != IntPtr.Zero && !JSValueIsUndefined(ctx, methodProp) && !JSValueIsNull(ctx, methodProp))
         {
             var method = NormalizeFetchMethod(ToManagedString(ctx, methodProp));
-            if (method is "CONNECT" or "TRACE" or "TRACK")
+            if (!FetchHeaderRules.IsHeaderName(method) || FetchHeaderRules.IsForbiddenMethod(method))
                 return $"method '{method}' is forbidden.";
             state.Method = method;
         }
@@ -4929,13 +5126,13 @@ internal sealed class DomBindings : IDisposable
             if (extracted is null) return bodyError ?? "body (unsupported body type).";
             state.Body = new BodyState(extracted.Value.Bytes, extracted.Value.SuggestedType ?? DefaultBodyContentType(extracted.Value.Kind, null));
         }
-        if (hasBody && state.Method is "GET" or "HEAD")
+        // Fetch §5.4: a missing, null or undefined init body keeps any
+        // copied input body — no init shape clears it (the old code
+        // cleared on any missing member, since a missing property
+        // still reads as a non-zero undefined value). The GET/HEAD
+        // bar covers init AND copied bodies alike.
+        if (state.Body is not null && state.Method is "GET" or "HEAD")
             return $"method '{state.Method}' cannot carry a body.";
-        if (!hasBody && GetNamedProp(ctx, init, "body") != IntPtr.Zero)
-        {
-            // Explicit null/undefined body clears a copied one.
-            state.Body = null;
-        }
         var credentialsProp = GetNamedProp(ctx, init, "credentials");
         if (credentialsProp != IntPtr.Zero && !JSValueIsUndefined(ctx, credentialsProp) && !JSValueIsNull(ctx, credentialsProp))
         {
@@ -4965,14 +5162,26 @@ internal sealed class DomBindings : IDisposable
             if (Array.IndexOf(ValidCaches, cache) < 0) return $"cache '{cache}'.";
             state.Cache = cache;
         }
+        if (state.Cache == "only-if-cached" && state.Mode != "same-origin")
+            return "cache 'only-if-cached' requires mode 'same-origin'.";
         var referrerProp = GetNamedProp(ctx, init, "referrer");
         if (referrerProp != IntPtr.Zero && !JSValueIsUndefined(ctx, referrerProp) && !JSValueIsNull(ctx, referrerProp))
-            state.Referrer = ToManagedString(ctx, referrerProp);
+        {
+            if (ProcessReferrer(ToManagedString(ctx, referrerProp)) is not { } referrer)
+                return "referrer (does not resolve against the page URL).";
+            state.Referrer = referrer;
+        }
+        else if (inputWasRequest && initNonEmpty)
+        {
+            state.Referrer = "client";
+            state.ReferrerPolicy = "";
+        }
         var referrerPolicyProp = GetNamedProp(ctx, init, "referrerPolicy");
         if (referrerPolicyProp != IntPtr.Zero && !JSValueIsUndefined(ctx, referrerPolicyProp) && !JSValueIsNull(ctx, referrerPolicyProp))
         {
             var policy = ToManagedString(ctx, referrerPolicyProp);
             if (Array.IndexOf(ValidReferrerPolicies, policy) < 0) return $"referrerPolicy '{policy}'.";
+            state.ReferrerPolicy = policy;
         }
         var integrityProp = GetNamedProp(ctx, init, "integrity");
         if (integrityProp != IntPtr.Zero && !JSValueIsUndefined(ctx, integrityProp) && !JSValueIsNull(ctx, integrityProp)

@@ -20675,6 +20675,106 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("Browser fetch-headers checks passed");
 }
 else Console.WriteLine("282: skipped (no Lexbor/JSC)");
+// 283: Fetch API surface (checklist-fetch-api.md, live
+// fetch.spec.whatwg.org text 2026-12-09): the §5.4 Request IDL and
+// construction steps, §5.2 body extraction incl. Content-Type
+// defaults, clone rules, §5.3 consumption (bytes(), null-body,
+// live-headers blob type), §5.5 Response incl. Response.json() and
+// guard semantics, §5.6 fetch() argument processing and rejection
+// taxonomy, and the redirect-mode spine over the wire. The
+// ReadableStream rows are stream-blocked (checklist §I) and pinned
+// as absent, not silently skipped.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var m283 = new MiniHttpServer(path => path switch
+    {
+        "/data" => (200, "Content-Type: text/plain", "s2-data"),
+        "/json" => (200, "Content-Type: application/json", "{\"v\":7}"),
+        "/redir-same" => (302, "Location: /data", ""),
+        "/redir2" => (302, "Location: /redir-same", ""),
+        "/m" => (200, "Content-Type: text/plain", "m"),
+        _ => (200, "Content-Type: text/html", "<title>283</title>"),
+    });
+    var fetch283 = new PageFetcher();
+    using var view283 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetch283), fetch283, networkGrant);
+    await view283.NavigateAsync(new Uri($"http://127.0.0.1:{m283.Port}/"));
+    string S283(string s) => view283.Evaluate(s) as string ?? "";
+    async Task<string?> T283(string script)
+    {
+        view283.Evaluate("window.__x283 = 'pending';" + script);
+        for (int i = 0; i < 200; i++)
+        {
+            view283.PumpScriptTasks();
+            if (view283.Evaluate("window.__x283") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check(S283("(function(){var o=[];o.push(new Request('http://127.0.0.1:9/x',{method:'patch'}).method);o.push(new Request('http://127.0.0.1:9/x',{method:'delete'}).method);o.push(new Request('http://127.0.0.1:9/x',{method:'CHICKEN'}).method);o.push(new Request('http://127.0.0.1:9/x',{method:'Egg'}).method);var t='';try{new Request('http://127.0.0.1:9/x',{method:'bad method'});}catch(e){t+=e.name;}try{new Request('http://127.0.0.1:9/x',{method:'Connect'});}catch(e){t+=e.name;}try{new Request('http://127.0.0.1:9/x',{method:''});}catch(e){t+=e.name;}return o.join(',')+'|'+t;})()")
+        == "patch,DELETE,CHICKEN,Egg|TypeErrorTypeErrorTypeError", "283: PATCH keeps its case, the six normalise, the rest pass through; non-tokens and forbidden (any case) throw");
+    Check(S283("(function(){var o='';try{new Request('http://u:p@127.0.0.1:9/x');}catch(e){o+=e.name;}o+='|';try{new Request('http://127.0.0.1:9/x');o+='ok';}catch(e){o+=e.name;}return o;})()")
+        == "TypeError|ok", "283: a Request URL with credentials throws; without them constructs");
+    Check(S283("(function(){var o='';try{new Request('/x283',{cache:'only-if-cached'});}catch(e){o+=e.name;}var r=new Request('/x283',{cache:'only-if-cached',mode:'same-origin'});return o+'|'+r.cache+','+r.mode;})()")
+        == "TypeError|only-if-cached,same-origin", "283: only-if-cached requires same-origin mode");
+    Check(S283("(function(){var same=new Request('/p283').url;var o=[];var d=new Request('http://127.0.0.1:9/x');o.push(d.referrer);o.push(d.referrerPolicy);o.push(new Request('http://127.0.0.1:9/x',{referrer:''}).referrer===''?'empty':'NONEMPTY');o.push(new Request('http://127.0.0.1:9/x',{referrer:same}).referrer===same?'same':'DIFFERENT');o.push(new Request('http://127.0.0.1:9/x',{referrer:'https://other.test/p'}).referrer);o.push(new Request('http://127.0.0.1:9/x',{referrer:'about:client'}).referrer);try{new Request('http://127.0.0.1:9/x',{referrer:'http://'});o.push('NO-THROW');}catch(e){o.push(e.name);}var b=new Request('http://127.0.0.1:9/x',{referrer:same,referrerPolicy:'no-referrer'});var r2=new Request(b,{method:'POST',body:'x'});o.push(r2.referrer==='about:client'&&r2.referrerPolicy===''?'reset':'KEPT');var r3=new Request(b);o.push(r3.referrer===same&&r3.referrerPolicy==='no-referrer'?'kept':'LOST');return o.join('|');})()")
+        == "about:client||empty|same|about:client|about:client|TypeError|reset|kept", "283: referrer defaults, processing, getter mapping, and non-empty-init reset");
+    Check(S283("(function(){var r=new Request('http://127.0.0.1:9/x',{referrerPolicy:'origin'});return [r.destination,r.isReloadNavigation,r.isHistoryNavigation,r.duplex,r.referrerPolicy].join('|');})()")
+        == "|false|false|half|origin", "283: destination, reload/history flags, duplex and referrerPolicy read defaults");
+    Check(await T283("(async () => { var r = Response.json({a:1}); var o = r.status+'|'+(await r.text())+'|'+r.headers.get('content-type'); var r2 = Response.json([1], {status:201, headers:{'Content-Type':'text/x'}}); o+='|'+r2.status+'|'+(await r2.text())+'|'+r2.headers.get('content-type')+'|'+r2.type; var e=''; try{Response.json('x',{status:204});}catch(er){e+=er.name;} try{var c={};c.self=c;Response.json(c);}catch(er){e+=er.name;} try{Response.json(undefined);}catch(er){e+=er.name;} try{Response.json('x',5);}catch(er){e+=er.name;} window.__x283 = o+'|'+e; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "200|{\"a\":1}|application/json|201|[1]|text/x|default|TypeErrorTypeErrorTypeErrorTypeError", "283: Response.json() serialises, defaults the content type, applies init, and validates");
+    Check(S283("(function(){var rd=Response.redirect('/r283');var o=rd.status+'|'+rd.headers.get('location').endsWith('/r283');try{rd.headers.set('a','b');o+='|NO-THROW';}catch(e){o+='|'+e.name;}try{rd.headers.append('a','b');o+='|NO-THROW';}catch(e){o+='|'+e.name;}try{Response.redirect('/x',200);}catch(e){o+='|'+e.name;}return o;})()")
+        == "302|true|TypeError|TypeError|RangeError", "283: redirect responses are immutable with a readable Location; bad status is a RangeError");
+    Check(S283("(function(){var b=new Request('http://127.0.0.1:9/x',{method:'POST',body:'b',credentials:'include',mode:'same-origin',redirect:'manual',cache:'no-store',referrerPolicy:'origin',keepalive:true,duplex:'half'});var c=b.clone();var o=[c.method,c.credentials,c.mode,c.redirect,c.cache,c.duplex,c.keepalive,c.referrerPolicy,c.referrer].join('|');o+='|'+(c.headers===b.headers?'SAME':'diff')+'|'+c.url.endsWith('/x')+'|'+c.bodyUsed;var e=Response.error();try{e.clone().headers.set('a','b');o+='|NO-THROW';}catch(er){o+='|'+er.name;}return o;})()")
+        == "POST|include|same-origin|manual|no-store|half|true|origin|about:client|diff|true|false|TypeError", "283: Request clones copy every field; error-response clones stay immutable");
+    Check(S283("(function(){var o='';var r=new Response('x',{statusText:'caf\\u00e9'});o+=r.statusText.length+'|';try{new Response('x',{statusText:'a\\nb'});}catch(e){o+=e.name;}o+='|';try{new Response('x',{statusText:'a\\x7fb'});}catch(e){o+=e.name;}o+='|';try{new Response('x',{status:204});o+='NO-THROW';}catch(e){o+=e.name;}o+='|';try{new Response('x',{status:103});o+='NO-THROW';}catch(e){o+=e.name;}o+='|'+new Response(null,{status:204}).status;return o;})()")
+        == "4|TypeError|TypeError|TypeError|RangeError|204", "283: statusText allows obs-text but not newlines/DEL; null-body statuses reject bodies (103 fails at init range)");
+    Check(S283("(function(){var r=new Response('x');var o=(r.body===null)+'|'+(typeof r.textStream);var q=new Request('http://127.0.0.1:9/x');return o+'|'+(q.body===null)+'|'+(typeof q.textStream);})()")
+        == "true|undefined|true|undefined", "283: without streams the body getter reads null and textStream() is absent");
+    Check(await T283("(async () => { var r = await fetch('/data'); var o=''; try{r.headers.set('a','b');o+='A';}catch(e){o+=e.name;} try{r.headers.append('a','b');o+='D';}catch(e){o+=e.name;} try{r.headers.delete('content-type');o+='X';}catch(e){o+=e.name;} o+='|'+r.headers.get('content-type'); try{r.clone().headers.set('a','b');o+='|NO-THROW';}catch(e){o+='|'+e.name;} window.__x283 = o; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "TypeErrorTypeErrorTypeError|text/plain|TypeError", "283: fetch() network responses carry immutable headers, clone included");
+    Check(await T283("(async () => { var r=new Request('http://127.0.0.1:9/x'); var t=await r.text(); var b=await r.bytes(); var bl=await r.blob(); var ab=await r.arrayBuffer(); var j=''; try{await r.clone().json();}catch(e){j=e.name;} var f=''; try{await r.clone().formData();}catch(e){f=e.name;} window.__x283 = t.length+'|'+b.length+'|'+bl.size+','+bl.type+'|'+ab.byteLength+'|'+j+'|'+f+'|'+r.bodyUsed; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "0|0|0,|0|SyntaxError|TypeError|false", "283: bodiless Request consumption resolves empty; bytes() gives a Uint8Array");
+    Check(await T283("(async () => { var r=new Response('hi'); var u=await r.bytes(); var o=(u instanceof Uint8Array)+'|'+u.length+'|'+u[0]+'|'+r.bodyUsed; var r2=new Response('x',{headers:{'Content-Type':'TEXT/HTML; Charset=UTF-8'}}); var bl=await r2.blob(); o+='|'+bl.type+'|'+bl.size; var r3=new Response('y'); r3.headers.delete('content-type'); var bl3=await r3.blob(); window.__x283 = o+'|'+bl3.type; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "true|2|104|true|text/html; Charset=UTF-8|1|", "283: blob() types from the live headers, essence-lowercased; deleted reads empty");
+    Check(await T283("(async () => { var o=''; try{await fetch();}catch(e){o+=e.name;} try{await fetch('http://u:p@127.0.0.1:" + m283.Port + "/data');}catch(e){o+='|'+e.name;} try{await fetch('/data',{method:'bad method'});}catch(e){o+='|'+e.name;} try{await fetch('/data',{cache:'only-if-cached'});}catch(e){o+='|'+e.name;} try{await fetch('http://');}catch(e){o+='|'+e.name;} try{new Request(new Request('/data',{method:'POST',body:'x'}),{method:'GET'});}catch(e){o+='|'+e.name;} window.__x283 = o; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError", "283: fetch() runs Request construction; its failures reject the promise");
+    Check(await T283("(async () => { var b=new Request('/m',{method:'POST',body:'a',credentials:'include'}); var r=await fetch(b,{method:'DELETE'}); window.__x283 = (await r.text())+'|'+r.type; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "m|basic", "283: fetch(Request, init) overrides the method and keeps the body");
+    {
+        // The transport writes Content-Type through
+        // MediaTypeHeaderValue, which normalises spacing/casing
+        // ("text/plain; charset=utf-8"); the pin compares meaning,
+        // not .NET's serialisation.
+        static string Norm283(string? s) => (s ?? "").Replace(" ", "").ToLowerInvariant();
+        var del = m283.Requests.Where(r => r.Path == "/m" && r.Method == "DELETE").ToList();
+        Check(del.Count == 1 && System.Text.Encoding.UTF8.GetString(del[0].Body ?? []) == "a"
+            && Norm283(del[0].ContentType) == "text/plain;charset=utf-8",
+            "283: the override DELETE carried the copied string body with its default content type");
+    }
+    Check(await T283("(async () => { await fetch('/m',{method:'POST',body:'s'}); await fetch('/m',{method:'POST',body:new URLSearchParams('a=1')}); await fetch('/m',{method:'POST',body:new Blob(['xy'],{type:'text/csv'})}); await fetch('/m',{method:'POST',body:new Blob(['z'])}); await fetch('/m',{method:'POST',headers:{'Content-Type':'text/xml'},body:'s2'}); window.__x283 = 'sent'; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "sent", "283: one POST per body kind reaches the server");
+    {
+        static string Norm283b(string? s) => (s ?? "").Replace(" ", "").ToLowerInvariant();
+        var posts = m283.Requests.Where(r => r.Path == "/m" && r.Method == "POST").ToList();
+        Check(posts.Count == 5
+            && Norm283b(posts[0].ContentType) == "text/plain;charset=utf-8" && System.Text.Encoding.UTF8.GetString(posts[0].Body ?? []) == "s"
+            && Norm283b(posts[1].ContentType) == "application/x-www-form-urlencoded;charset=utf-8" && System.Text.Encoding.UTF8.GetString(posts[1].Body ?? []) == "a=1"
+            && Norm283b(posts[2].ContentType) == "text/csv" && System.Text.Encoding.UTF8.GetString(posts[2].Body ?? []) == "xy"
+            && string.IsNullOrEmpty(posts[3].ContentType) && System.Text.Encoding.UTF8.GetString(posts[3].Body ?? []) == "z"
+            && Norm283b(posts[4].ContentType) == "text/xml" && System.Text.Encoding.UTF8.GetString(posts[4].Body ?? []) == "s2",
+            "283: the wire Content-Types are the per-kind defaults (none for a typeless Blob) with explicit winning");
+    }
+    Check(await T283("(async () => { var r=await fetch('/m',{method:'delete'}); var o=await r.text(); try{await fetch('/m',{method:'patch'});}catch(e){o+='|'+e.name;} try{await fetch('/data',{method:'Connect'});}catch(e){o+='|'+e.name;} window.__x283 = o; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "m|TypeError|TypeError", "283: delete normalises on the wire; raw lowercase and forbidden methods fail");
+    Check(await T283("(async () => { var r=await fetch('/redir2'); var o=(await r.text())+'|'+r.redirected+'|'+r.url.endsWith('/data'); var e=''; try{await fetch('/redir-same',{redirect:'error'});}catch(ex){e=ex.name;} var m=await fetch('/redir-same',{redirect:'manual'}); var d=await fetch('/data',{redirect:'manual'}); window.__x283 = o+'|'+e+'|'+m.status+'|'+m.type+'|'+d.status+'|'+d.type; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "s2-data|true|true|TypeError|0|opaqueredirect|200|basic", "283: follow resolves the chain, error rejects, manual answers opaqueredirect");
+    Check(await T283("(async () => { var b=new Request('/data',{method:'POST',body:'x'}); await b.text(); var o=''; try{await fetch(b);}catch(e){o+=e.name;} try{new Request(b);}catch(e){o+='|'+e.name;} window.__x283 = o; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "TypeError|TypeError", "283: a consumed Request body rejects fetch() and re-construction");
+    Check(await T283("(async () => { var b=new Request('/data',{credentials:'include',mode:'same-origin'}); var o=b.credentials+'|'+b.mode; var r=await fetch(b); o+='|'+(await r.text()); var b2=new Request(b,{credentials:'omit'}); window.__x283 = o+'|'+b2.credentials+'|'+b2.mode; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "include|same-origin|s2-data|omit|same-origin", "283: mode and credentials survive Request copies into fetch()");
+    Console.WriteLine("Browser fetch-api checks passed");
+}
+else Console.WriteLine("283: skipped (no Lexbor/JSC)");
 
 
 
