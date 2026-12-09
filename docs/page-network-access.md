@@ -267,6 +267,33 @@ state, so its policy is recorded here in the same terms.
   order guarantees beyond insertion order, and any partitioning
   (no third-party contexts exist here to partition against).
 
+## Update (2026-12-08): Web Storage -- the interface surface (section 272)
+
+The 2026-12-02 design above stands on isolation, quota and
+persistence, but two of its statements were stale and are
+superseded here. `sessionStorage` IS implemented: a per-view
+(per tab) in-memory store on the same machinery, surviving
+same-view navigation and dying with the view. `storage` events
+ARE implemented: a mutation raises a storage event in the other
+documents sharing the store and origin, never in the mutating
+document (Checks section 76). Section 272 adds the interface
+surface the census measured against Chrome 158: `window.Storage`
+and `window.StorageEvent` constructors (Storage is an illegal
+constructor; instances are adopted onto `Storage.prototype` and
+read `[object Storage]`), brand-checked operations (an extracted
+method throws Illegal invocation), WebIDL arity and conversion
+semantics (a Symbol key throws TypeError; `key()` converts as an
+unsigned long), `window.onstorage` as a live handler property,
+and storage errors as real DOMExceptions (QuotaExceededError
+code 22, SecurityError code 18). Two measured residuals are
+registered (LED-130: the named-property descriptor shape
+JavaScriptCore synthesizes for class-callback objects, and
+assignment to a method name; LED-131: dispatched storage events
+report the document as target -- the codebase's uniform
+window-event convention -- against Chrome's window). Event
+dispatch remains synchronous, and the opaque-origin throw
+remains at operation level, as recorded in 2026-12-02.
+
 ## Update (2026-12-01): the private-network gate
 
 The gap above is now closed for the checked transport. A public
