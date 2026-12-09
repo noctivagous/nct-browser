@@ -4192,3 +4192,61 @@ Wikipedia IntrinsicWidths family, T1, archive.org's DOM).
 The census's honest headline: the corpus no longer has a
 ranked list of shared layout mechanisms waiting behind
 LED-129; it has Group 5's script programme and a tail.
+
+## (n) Scanline instrument -- prototype validation and adoption (2026-12-09)
+
+Built under the user's go-ahead on fixed terms (read-only
+analysis over existing run data; no worktrees, builds, gates
+or repo writes in the prototype phase): a scanline evaluation
+over the paired layout dumps from the (m) re-census. Boxes
+are clustered adaptively by Chrome position (a new cluster
+when the successive gap exceeds the 8px stage band); a
+cluster's median delta is its step estimate, admitted as a
+step only under a coherence test (|median| >= 4.0 and >= 60%
+of boxes within 2.0px); per-box residuals after step removal
+are the local error; intended-line grouping separates
+same-line offsets (the baseline/leading class) from
+whole-line displacement.
+
+Validation first, against three known answers, on the (m)
+dumps (provenance established three ways: the section 278
+build, pre-section-279): the cppreference / LED-129 step
+read -14.26 at #bodyContent (the element itself -14.81), as
+a step; the kernel.org banner link (-9.20 against its h1's
++0.00) was classified line-internal, not a step; the nps.gov
+USWDS header step was found cold at +120.17 (hand-measured
++120.3). Three of three, identical in all three runs of each
+page, no parameter changes. Corpus output over the same
+dumps: raw delta mass 3,468,723 -> residual 795,516 after
+step removal -- 77.1% of the corpus's paired-box delta mass
+is step structure, and boxes beyond the 8px band fall 7,829
+-> 3,293. Caveats recorded with the result: the instrument
+decomposes paired-box geometry and does not certify cause --
+the thousand-pixel "steps" on loc.gov, github, python and
+usa.gov coincide with script-state DOM divergence and are
+pairing artefacts in substance; on near-clean pages the
+decomposition is noise (arxiv's residual exceeds its raw
+mass); DuckDuckGo's mass is 2.6% steps, not step structure
+at all.
+
+ADOPTED (user decision 1a, 2026-12-09): the scanline
+instrument is a standing census instrument, landed in the
+repo at tools/scanline/ (the instrument, its validation
+record and a corpus summary), on five terms: (1) it runs at
+the next census against that census's fresh dumps
+(post-section-284 build); (2) steps whose paired boxes'
+content differs across engines are labelled pairing
+artefacts in the output, not presented as layout steps --
+DDG's 2.6% is the calibration case; (3) step share is
+reported only where a page's mass is large and structured
+(a stated threshold, in the spirit of the coherence test) --
+near-clean pages report no step decomposition; (4) the
+census output gains the per-page step table (location, size,
+box count) plus residual mass after step removal, alongside
+the existing band-share figures; (5) the resulting
+first-step table orders the document-page layout
+investigations that follow the current integration queue's
+drain -- loc.gov, commons, nps, the cppreference in-table
+deepening under LED-126, slashdot, gov.uk and rust's +16.7
+step are the known heads of that list, re-measured on the
+fresh dumps before any ordering is treated as final.
