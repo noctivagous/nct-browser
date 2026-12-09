@@ -19331,6 +19331,131 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("270: skipped (native engines unavailable)");
 
+// 271: the layout grid (register LED-126 item 1) and the invalid
+// keyword rule (LED-126 item 4, the python.org pre) and the
+// min-content of a nowrap inline run (item 2, the Commons table).
+// Chrome's layout
+// geometry lives on a 1/64 px fixed-point grid (LayoutUnit): a CSS
+// length, once resolved against its context, is rounded to the
+// nearest 1/64 before it takes part in layout. NCT resolved at full
+// double precision, so six floats of width:16.6667% inside a 1176 px
+// container measured 196.000392 px each and the sixth no longer fit
+// its row (python.org's footer sitemap in its no-script CSS form:
+// Chrome places all six in the first row). Resolved lengths now
+// quantize at CssLength.Resolve / CssCalc.ResolveLength
+// (LayoutGrid.Quantize); font-size resolution is exempt -- Chrome
+// keeps the computed font size itself at full float precision and
+// grids only the geometry derived from it (the UA button's
+// 13.3333 px: quantizing the size shrank the content-sized button
+// in ParityChecks by 0.0104). The fixture below is the sitemap
+// construction itself; Chrome 158 measures (Arial): every float
+// 196 wide, f6 at (980, 0), f7 tucked under f6 at (980, 286.375),
+// f8 dropped below f7 to (0, 536.75), the UL 7 tall (its floats are
+// NOT contained -- the live page's 545 px UL height is set inline
+// by the site's Masonry script, not by CSS), the clearfix wrapper
+// 787.125 tall. Before the fix NCT placed f6 at (784, 321.375),
+// f7 at (0, 607.75), f8 at (196, 607.75) and the wrapper at 858.125.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    Check(CssCalc.Parse("16.6667%").ResolveLength(new CssLengthContext(16, 16, 1176, 1280, 800)) == 196,
+        "271: a percentage length resolves onto the 1/64 layout grid (16.6667% of 1176 is exactly 196, not 196.000392)");
+    Check(CssLength.Parse("10.008px").Resolve(new CssLengthContext(16, 16, null, 1280, 800)) == 10.015625,
+        "271: a fractional px length rounds to the nearest 1/64 (10.008px becomes 10.015625)");
+    Check(CssFontSize.Resolve("13.3333px", 16, 16, 1280, 800) is { } fs271 && Math.Abs(fs271 - 13.3333) < 0.0001 && Math.Abs(fs271 - 13.328125) > 0.001,
+        "271: font-size resolution stays off the grid (13.3333px resolves to itself, not to 13.328125)");
+    Check(CssLength.Parse("1.3125em").Resolve(new CssLengthContext(14, 16, null, 1280, 800)) == 18.375,
+        "271: an em length whose product already sits on the grid is unchanged (1.3125em at 14px = 18.375)");
+    // Item 3 of the same register row (the gov.uk half): a media
+    // query keyword may abut a closing parenthesis with no
+    // whitespace -- gov.uk's homepage stylesheet carries
+    // "@media(min-width: 20em)and (min-width: 40.0625em)" for its
+    // floated two-thirds search column. The parser split queries
+    // on a whitespace-bounded "and", glued the two conditions
+    // into one garbage feature, and the rule never matched (live:
+    // the search column at 990 wide against Chrome's 660). The
+    // split now tokenizes: "and" joins at parenthesis depth zero
+    // when it is an identifier token, and "and(" is a function
+    // token, not the keyword -- Chrome rejects those queries too
+    // (measured: both glued forms stay unapplied at 1280).
+    var mq271 = new CssMediaContext(1280, 800);
+    Check(CssStylesheetParser.TryParseMediaCondition("(min-width: 20em)and (min-width: 40.0625em)") is { } mqA && mq271.Matches(mqA),
+        "271: a media query whose and abuts the closing parenthesis still joins ((min-width: 20em)and (min-width: 40.0625em) matches at 1280)");
+    Check(CssStylesheetParser.TryParseMediaCondition("(min-width: 20em) and (min-width: 40.0625em)") is { } mqB && mq271.Matches(mqB),
+        "271: the whitespace form of the same query matches as the control");
+    Check(CssStylesheetParser.TryParseMediaCondition("(min-width: 20em)and(min-width: 40.0625em)") is { } mqC && !mq271.Matches(mqC),
+        "271: and( is a function token, not the keyword -- the glued query does not match (Chrome agrees)");
+    Check(CssStylesheetParser.TryParseMediaCondition("(orientation: landscape)") is { } mqD && mqD.Alternatives.Count == 1 && mqD.Alternatives[0].Features.Count == 1 && mqD.Alternatives[0].Features[0].Feature == "orientation",
+        "271: the and inside a parenthesized value (landscape) is never read as a join");
+    var s271Fetcher = new G271Fetcher();
+    using var s271View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s271Fetcher), s271Fetcher, networkGrant);
+    await s271View.NavigateAsync(new Uri("http://g271.test/"));
+    double X271(string id) => double.Parse((string)s271View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double Y271(string id) => double.Parse((string)s271View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double W271(string id) => double.Parse((string)s271View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H271(string id) => double.Parse((string)s271View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    bool Near271(double v, double want) => Math.Abs(v - want) < 0.6;
+    Check(Near271(X271("f6"), 980) && Near271(Y271("f6"), 0) && Near271(W271("f6"), 196),
+        $"271: the sixth 16.6667% float stays in the first row at exactly 196 wide (f6 at ({X271("f6")}, {Y271("f6")}) w {W271("f6")}; before the fix it dropped below f5)");
+    Check(Near271(X271("f7"), 980) && Near271(Y271("f7"), 286.375),
+        $"271: the seventh float tucks under the sixth (f7 at ({X271("f7")}, {Y271("f7")}) want (980, 286.375))");
+    Check(Near271(X271("f8"), 0) && Near271(Y271("f8"), 536.75),
+        $"271: the eighth float drops below the seventh to the left edge (f8 at ({X271("f8")}, {Y271("f8")}) want (0, 536.75))");
+    Check(Near271(H271("sm"), 7),
+        $"271: the float container itself stays 7 tall -- floats are not contained by a plain block (sm h {H271("sm")}; the live 545 is script-set, not CSS)");
+    Check(Near271(H271("wrap"), 787.125),
+        $"271: the clearfix wrapper contains the floats including their bottom margins (wrap h {H271("wrap")} want 787.125)");
+    // The invalid keyword rule: python.org's pre carries
+    // "white-space: pre-wrap; white-space: -moz-pre-wrap !important;
+    // white-space: -pre-wrap; white-space: -o-pre-wrap". The three
+    // vendor values are invalid for white-space, so a browser drops
+    // those declarations and pre-wrap stands; NCT offered the
+    // !important one, the text walker read the unknown keyword as
+    // normal flow, and the pre's ten lines merged into wrapped
+    // prose (live: 442x120 against Chrome's 442x240, exactly half).
+    // Keyword-grammar declarations are now validated at the
+    // cascade's offer (CssSupports.IsValidKeywordValue), the same
+    // rule the display filter already applied. Chrome 158 measures
+    // all three pres below at 120 (six 20px lines, no padding).
+    using var s271bView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s271Fetcher), s271Fetcher, networkGrant);
+    await s271bView.NavigateAsync(new Uri("http://g271b.test/"));
+    double H271b(string id) => double.Parse((string)s271bView.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    double X271b(string id) => double.Parse((string)s271bView.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    Check(Near271(H271b("pa"), 120),
+        $"271: a pre whose white-space chain ends in invalid vendor keywords keeps its valid pre-wrap (pa h {H271b("pa")} want 120; before the fix the !important vendor value won and the lines merged into wrapped prose)");
+    Check(Near271(H271b("pb"), 120),
+        $"271: the plain pre-wrap control stands at the same height (pb h {H271b("pb")} want 120)");
+    Check(Near271(H271b("pc"), 120),
+        $"271: a pre whose only white-space declaration is invalid falls back to the UA sheet's pre (pc h {H271b("pc")} want 120)");
+    Check(Near271(X271b("fb"), 300),
+        $"271: an invalid keyword in another property drops the same way (fb x {X271b("fb")} want 300: float:bogus dropped, float:right stands; before the fix the bogus value won and the box stayed in flow at x 0)");
+    // Item 2 of the same register row: the min-content of a nowrap
+    // inline run. A table cell with white-space: nowrap holding a
+    // row of inline-blocks has min-content == max-content -- no
+    // break opportunity exists inside the run. The min-content
+    // walk took the widest single item instead, and the auto
+    // table distribution starved the column below its min-content
+    // (live Commons: the actions cell at 383.8 against Chrome's
+    // 426, its row overflowing leftward out of the cell). The
+    // distribution rule itself already matched Chrome's measured
+    // rule; only the intrinsic input was wrong.
+    using var s271cView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s271Fetcher), s271Fetcher, networkGrant);
+    await s271cView.NavigateAsync(new Uri("http://g271c.test/"));
+    double W271c(string id) => double.Parse((string)s271cView.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double Y271c(string id) => double.Parse((string)s271cView.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    Check(Near271(W271c("tc"), 600),
+        $"271: the table takes its specified 600px width (tc w {W271c("tc")})");
+    Check(Math.Abs(W271c("cb") - (W271c("cu") + 2)) < 0.6,
+        $"271: the nowrap cell is sized to its unwrapped row plus its padding (cb {W271c("cb")} vs row {W271c("cu")} + 2; before the fix the cell measured at its widest item and the row overflowed the cell)");
+    Check(W271c("cb") > W271c("l3") + 100,
+        $"271: the nowrap cell's min-content sums its inline-block items rather than taking the widest one (cb {W271c("cb")} vs widest item {W271c("l3")})");
+    Check(Math.Abs(W271c("ca") + W271c("cb") - 600) < 0.6,
+        $"271: the wrappable cell takes the remainder of the table width (ca {W271c("ca")} + cb {W271c("cb")})");
+    Check(Math.Abs(Y271c("l1") - Y271c("l3")) < 0.6,
+        $"271: the nowrap row stays on one line inside its cell (l1 y {Y271c("l1")}, l3 y {Y271c("l3")})");
+}
+else Console.WriteLine("271: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21708,6 +21833,72 @@ body { margin: 0; font-family: Arial; font-size: 16px; }
 """;
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(uri.Host.StartsWith("g270q", StringComparison.Ordinal) ? QuirksHtml : StandardsHtml)));
+}
+sealed class G271Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; font-size: 16px; }
+.wrap { width: 1176px; }
+.wrap:after { content: ""; display: table; clear: both; }
+ul.sitemap { margin: 0; padding: 0 0 0.5em; list-style: none; font-size: 0.875em; }
+ul.sitemap li { float: left; width: 16.6667%; margin-bottom: 1.3125em; }
+</style></head><body>
+<div class="wrap" id="wrap"><ul class="sitemap" id="sm">
+<li id="f1"><div style="height:197px">A</div></li>
+<li id="f2"><div style="height:374px">B</div></li>
+<li id="f3"><div style="height:338px">C</div></li>
+<li id="f4"><div style="height:515px">D</div></li>
+<li id="f5"><div style="height:303px">E</div></li>
+<li id="f6"><div style="height:268px">F</div></li>
+<li id="f7"><div style="height:232px">G</div></li>
+<li id="f8"><div style="height:232px">H</div></li>
+</ul></div>
+</body></html>
+""";
+    private const string HtmlB = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; font-size: 16px; }
+pre { font-family: monospace; font-size: 13px; line-height: 20px; margin: 0; padding: 0; }
+#pa { white-space: pre-wrap; white-space: -moz-pre-wrap !important; white-space: -pre-wrap; white-space: -o-pre-wrap; }
+#pc { white-space: -moz-pre-wrap; }
+</style></head><body>
+<pre id="pa"><code><span>line one</span>
+<span>line two</span>
+<span>line three</span>
+<span>line four</span>
+<span>line five</span>
+<span>line six</span></code></pre>
+<pre id="pb" style="white-space: pre-wrap"><code><span>line one</span>
+<span>line two</span>
+<span>line three</span>
+<span>line four</span>
+<span>line five</span>
+<span>line six</span></code></pre>
+<pre id="pc"><code><span>line one</span>
+<span>line two</span>
+<span>line three</span>
+<span>line four</span>
+<span>line five</span>
+<span>line six</span></code></pre>
+<div style="width:400px"><div id="fb" style="float:bogus; float:right; width:100px; height:10px"></div></div>
+</body></html>
+""";
+    private const string HtmlC = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; font-size: 16px; }
+table { width: 600px; border-collapse: collapse; }
+td { vertical-align: top; }
+.a { padding: 0 10px; }
+.b { padding: 1px; white-space: nowrap; }
+ul { margin: 0; padding: 0; }
+li { display: inline-block; padding: 0 10px; }
+</style></head><body>
+<table id="tc"><tr><td class="a" id="ca"><div>Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu</div></td><td class="b" id="cb"><ul id="cu"><li id="l1">Upload</li> <li id="l2">Explore</li> <li id="l3">Participate</li></ul></td></tr></table>
+</body></html>
+""";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(uri.Host.StartsWith("g271c", StringComparison.Ordinal) ? HtmlC : uri.Host.StartsWith("g271b", StringComparison.Ordinal) ? HtmlB : Html)));
 }
 sealed class Gate269Fetcher : PageFetcher
 {
