@@ -78,6 +78,7 @@ internal static class Program
         var capabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "0"
             ? PageCapabilities.None : new PageCapabilities(new[] { PageCapability.Network });
         using var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: capabilities);
+        view.SetViewport(options.Width, options.Height);
         var diagnostics = options.Url!.IsFile
             ? await view.LoadBytesAsync(await File.ReadAllBytesAsync(options.Url.LocalPath))
             : await view.NavigateAsync(options.Url);
