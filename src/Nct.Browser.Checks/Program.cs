@@ -20405,6 +20405,58 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("279: skipped (native engines unavailable)");
 
+// Section 281: named colours + legacy colour parsing (surface 2).
+// The shared parser (engine CssColor) carries the full CSS Color 4
+// §6.1 table (148 keywords) and the HTML legacy colour rules; the
+// exhaustive pins live in the engine ParityChecks. This section pins
+// the browser-visible representatives: a named colour through
+// cascade to paint, canvas agreement for the motivating defect's
+// keywords (lime and cyan failed in the shared parser until this
+// surface; canvas keeps its own pilot grammar in DomBindings, so
+// these pins lock the two grammars to the same sRGB values until
+// the canvas surface moves canvas onto the shared parser), and the
+// bgcolor presentational hint through the legacy rules (chucknorris
+// paints #c00000; transparent still maps to no hint, as before).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    static bool Near281(CssColor c, double r, double g, double b, double a = 1, double tol = 0.01) =>
+        Math.Abs(c.R - r) <= tol && Math.Abs(c.G - g) <= tol && Math.Abs(c.B - b) <= tol && Math.Abs(c.A - a) <= tol;
+    Check(Near281(CssColor.Parse("lime"), 0, 1, 0), "281: the shared parser resolves lime to #00ff00");
+    Check(Near281(CssColor.Parse("cyan"), 0, 1, 1) && CssColor.Parse("cyan") == CssColor.Parse("aqua"), "281: the shared parser resolves cyan to #00ffff, the aqua alias");
+    Check(CssColor.Parse("rebeccapurple") == CssColor.Parse("#663399") && CssColor.Parse("grey") == CssColor.Parse("#808080"), "281: the shared parser resolves rebeccapurple and the grey spelling");
+    using var namedView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new NamedColour281Fetcher()), pageCapabilities: networkGrant);
+    await namedView.NavigateAsync(new Uri("https://named281.test/"));
+    Check((string?)namedView.Evaluate("window.__limeStyle") == "lime", "281: canvas fillStyle round-trips the lime keyword");
+    Check((string?)namedView.Evaluate("window.__cyanStyle") == "cyan", "281: canvas fillStyle round-trips the cyan keyword");
+    namedView.Relayout(800, 600);
+    static (double X, double Y, double W, double H) Box281(BrowserPageView view, string id)
+    {
+        var node = view.Document!.Descendants(view.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = view.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return (box.X, box.Y, box.Width, box.Height);
+    }
+    var limeBox = Box281(namedView, "namedlime");
+    var cyanBox = Box281(namedView, "namedcyan");
+    var canvasBox = Box281(namedView, "cv281");
+    using var namedSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    namedView.Paint(namedSurface.Canvas, 800);
+    namedSurface.Canvas.Flush();
+    using var namedSnapshot = namedSurface.Snapshot();
+    using var namedBitmap = SkiaSharp.SKBitmap.FromImage(namedSnapshot);
+    var limePx = namedBitmap.GetPixel((int)(limeBox.X + 50), (int)(limeBox.Y + 10));
+    Check(limePx.Green > 200 && limePx.Red < 60 && limePx.Blue < 60, $"281: a named cascade colour paints (lime div pixel {limePx})");
+    var cyanPx = namedBitmap.GetPixel((int)(cyanBox.X + 50), (int)(cyanBox.Y + 10));
+    Check(cyanPx.Green > 200 && cyanPx.Blue > 200 && cyanPx.Red < 60, $"281: a named cascade colour paints (cyan div pixel {cyanPx})");
+    var canvasLimePx = namedBitmap.GetPixel((int)(canvasBox.X + 10), (int)(canvasBox.Y + 10));
+    Check(canvasLimePx.Green > 200 && canvasLimePx.Red < 60 && canvasLimePx.Blue < 60, $"281: canvas agrees with the shared parser on lime (pixel {canvasLimePx})");
+    var canvasCyanPx = namedBitmap.GetPixel((int)(canvasBox.X + 30), (int)(canvasBox.Y + 10));
+    Check(canvasCyanPx.Green > 200 && canvasCyanPx.Blue > 200 && canvasCyanPx.Red < 60, $"281: canvas agrees with the shared parser on cyan (pixel {canvasCyanPx})");
+    var pageBg = namedView.PageBackground();
+    Check(pageBg.Red == 192 && pageBg.Green == 0 && pageBg.Blue == 0, $"281: bgcolor chucknorris paints through the legacy rules (page background {pageBg})");
+    Console.WriteLine("Browser named-colour checks passed");
+}
+else Console.WriteLine("281: skipped (native engines unavailable)");
+
 
 
 
@@ -22218,6 +22270,26 @@ sealed class CanvasFetcher : PageFetcher
             + "ctx.beginPath(); ctx.moveTo(50, 0); ctx.lineTo(100, 0); ctx.lineTo(100, 50); ctx.lineTo(50, 50); ctx.closePath();"
             + "ctx.fillStyle = 'rgb(0, 0, 255)'; ctx.fill();"
             + "window.__drawn = true;"
+            + "</script></body></html>")));
+}
+
+/// <summary>Section 281's fetcher: two divs with named cascade
+/// colours, a canvas filled with the lime and cyan keywords, and a
+/// body bgcolor that only the legacy rules resolve.</summary>
+sealed class NamedColour281Fetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<html><body bgcolor=\"chucknorris\">"
+            + "<div id=\"namedlime\" style=\"background-color: lime; width: 100px; height: 20px\"></div>"
+            + "<div id=\"namedcyan\" style=\"background-color: cyan; width: 100px; height: 20px\"></div>"
+            + "<canvas id=\"cv281\" width=\"40\" height=\"20\"></canvas>"
+            + "<script>"
+            + "var ctx281 = document.getElementById('cv281').getContext('2d');"
+            + "ctx281.fillStyle = 'lime'; ctx281.fillRect(0, 0, 20, 20);"
+            + "window.__limeStyle = ctx281.fillStyle;"
+            + "ctx281.fillStyle = 'cyan'; ctx281.fillRect(20, 0, 20, 20);"
+            + "window.__cyanStyle = ctx281.fillStyle;"
             + "</script></body></html>")));
 }
 
