@@ -4120,6 +4120,41 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     using var frBitmap = SkiaSharp.SKBitmap.FromImage(frSnapshot);
     var childPx = frBitmap.GetPixel((int)(frBox.X + 10), (int)(frBox.Y + 10));
     Check(childPx.Green > 180 && childPx.Red < 80 && childPx.Blue < 80, $"iframe: the child's styled content paints inside the frame (pixel {childPx})");
+    // A delayed child changes the child frame only: the already current
+    // parent layout must remain the same object, yet the child must paint.
+    var delayedFetcher = new DelayedFrameFetcher();
+    using var delayedView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), delayedFetcher), delayedFetcher, networkGrant);
+    await delayedView.NavigateAsync(new Uri("https://frame.test/"));
+    await delayedFetcher.Requested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    await Task.Delay(250); // allow the unrelated initial resource collectors to settle
+    var oldParent = delayedView.Relayout(800, 768)!;
+    var fullPasses = 0;
+    var oldLayoutHook = BrowserPageView.RelayoutEnteredHook;
+    BrowserPageView.RelayoutEnteredHook = _ => Interlocked.Increment(ref fullPasses);
+    try
+    {
+        delayedFetcher.Release.TrySetResult();
+        for (int i = 0; i < 200 && delayedView.ChildFrameCount == 0; i++) await Task.Delay(10);
+        Check(delayedView.ChildFrameCount == 1, "284: frame scope: delayed child arrived");
+        var afterChild = delayedView.Relayout(800, 768)!;
+        Check(ReferenceEquals(oldParent, afterChild) && fullPasses == 0,
+            "284: frame scope: child arrival reuses the current parent layout");
+        var iframe = delayedView.Document!.Descendants(delayedView.Document.DocumentNode).First(n => n.GetAttribute("id") == "fr");
+        var bounds = afterChild.Fragments.First(f => f.SourceNodeId == iframe.Id && f.Text is null).BorderBox;
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 768));
+        delayedView.Paint(surface.Canvas, 800);
+        using var image = surface.Snapshot();
+        using var bitmap = SkiaSharp.SKBitmap.FromImage(image);
+        var px = bitmap.GetPixel((int)(bounds.X + 10), (int)(bounds.Y + 10));
+        Check(px.Green > 180 && px.Red < 80 && px.Blue < 80, $"284: frame scope: newly arrived child is laid out and painted ({px})");
+        delayedView.Document.SetAttribute(iframe, "width", "300");
+        var changedParent = delayedView.Relayout(800, 768)!;
+        Check(!ReferenceEquals(afterChild, changedParent) && fullPasses > 0,
+            "284: frame scope: parent DOM changes still force a full parent pass");
+        var resized = changedParent.Fragments.First(f => f.SourceNodeId == iframe.Id && f.Text is null).BorderBox;
+        Check(Math.Abs(resized.Width - 304) < 0.6, "284: frame scope: changed parent dimensions propagate to the frame box");
+    }
+    finally { delayedFetcher.Release.TrySetResult(); BrowserPageView.RelayoutEnteredHook = oldLayoutHook; }
     Console.WriteLine("Browser iframe checks passed");
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - iframe checks not run");
@@ -22567,6 +22602,21 @@ sealed class FrameFetcher : PageFetcher
 /// <summary>Section 77's fetcher: a canvas whose script fills
 /// the left half with a fillRect and the right half with a path
 /// fill, recording its fillStyle for the round-trip check.</summary>
+sealed class DelayedFrameFetcher : PageFetcher
+{
+    public TaskCompletionSource Requested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<html><body><iframe id='fr' src='/child.html' width='200' height='100'></iframe></body></html>")));
+    public override async Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri); Requested.TrySetResult(); await Release.Task.WaitAsync(cancellationToken);
+        return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<html><head><style>body { margin: 0 } .box { background-color: rgb(0,200,0); height: 40px }</style></head><body><div class='box'></div></body></html>"));
+    }
+}
+
 sealed class CanvasFetcher : PageFetcher
 {
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>

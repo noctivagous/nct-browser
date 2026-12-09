@@ -1251,7 +1251,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             n.Kind == BrowserNodeKind.Element
             && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase))?.Id;
 
-    private void LayoutChildFrames(PageContext context, LayoutResult parentLayout)
+    private void LayoutChildFrames(PageContext context, LayoutResult parentLayout, bool onlyChanged = false)
     {
         List<KeyValuePair<string, ChildFrame>> frames;
         lock (context.ResourceGate) frames = context.ChildFrames.ToList();
@@ -1260,6 +1260,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var fragment = parentLayout.Fragments.FirstOrDefault(f => f.SourceNodeId == nodeId && f.Text is null);
             if (fragment is null) { frame.Layout = null; continue; }
             var rect = fragment.ContentBox;
+            // A frame-only revision leaves existing child documents and their
+            // parent-provided viewports unchanged; lay out only new children.
+            if (onlyChanged && frame.Layout is not null && frame.Styles is not null && frame.ContentRect == rect) continue;
             frame.ContentRect = rect;
             try
             {
@@ -5421,7 +5424,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // even though the document itself is untouched.
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
-        if (context.Layout is not null && context.LaidOutVersion == document.Version && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision && context.LaidOutFrameRevision == context.FrameRevision && context.LaidOutAnimationRevision == context.AnimationRevision && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5 && context.LaidOutInteraction == interaction) { WheelTrace.Log("relayout cache-hit"); return context.Layout; }
+        bool parentCurrent = context.Layout is not null && context.LaidOutVersion == document.Version
+            && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision
+            && context.LaidOutAnimationRevision == context.AnimationRevision
+            && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5
+            && context.LaidOutInteraction == interaction;
+        if (parentCurrent)
+        {
+            int frameRevision;
+            lock (context.ResourceGate) frameRevision = context.FrameRevision;
+            if (context.LaidOutFrameRevision != frameRevision)
+            {
+                // Capture before enumerating: a child arriving during this work
+                // must leave a revision mismatch for the next paint.
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                LayoutChildFrames(context, context.Layout!, onlyChanged: true);
+                context.LaidOutFrameRevision = frameRevision;
+                WheelTrace.Log($"relayout frame-only gen={context.Generation} frameRevision={frameRevision} ms={watch.ElapsedMilliseconds}");
+            }
+            else WheelTrace.Log("relayout cache-hit");
+            return context.Layout;
+        }
         // (The Report-1 latest-wins stale-width path was removed in
         // Report 2: it never engaged — the size signal and the paints
         // share the same UI thread — and the snapshot design
