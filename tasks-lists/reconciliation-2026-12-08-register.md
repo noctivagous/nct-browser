@@ -160,7 +160,7 @@ Entries: 9 -- DONE 1 / PARTIAL 2 / OPEN 0 / SUPERSEDED 0 / DECISION OWED 6 / UNV
 
 ## tier3-priority-slices.md
 
-Entries: 16 -- DONE 8 / PARTIAL 5 / OPEN 2 / SUPERSEDED 1 / DECISION OWED 0 / UNVERIFIED 0.
+Entries: 17 -- DONE 9 / PARTIAL 5 / OPEN 2 / SUPERSEDED 1 / DECISION OWED 0 / UNVERIFIED 0.
 
 | ID | Item | Disposition | Kind | Supporting record | Queue |
 |---|---|---|---|---|---|
@@ -180,6 +180,7 @@ Entries: 16 -- DONE 8 / PARTIAL 5 / OPEN 2 / SUPERSEDED 1 / DECISION OWED 0 / UN
 | T3-14 | Integration onto main: merge, renumber sections 108-112 to 116-121 | DONE | implementation | Tier 3 to main reconciliation f9aaef6; FORM DRIFT 5 | - |
 | T3-15 | Integration verdict: WAAPI surface runs (animations slice, sec116) | PARTIAL | implementation | Overstates: Element.animate absent; FORM DRIFT 5 | 12.7 |
 | T3-16 | Full integrated gates: Checks 1818/0, ParityChecks exit 0, layout-compare re-run | DONE | verification-debt | Integration record 2026-12-04, f9aaef6 landing | - |
+| T3-17 | HTML named character references: full-table expansion verification (HTML Standard section 13.5; entities.json) | DONE | verification-debt | Section 286 landing 2026-12-09: 2,757 pins over all 2,231 entries -- document text exhaustive; attributes exhaustive for the semicolon-less legacy and multi-codepoint classes; fragments exhaustive over the legacy + multi-codepoint subset; not separately pinned: unquoted attribute values, attribute values in fragments, plaintext/foreign-content text | - |
 
 ## major-browser-feature-programmes.md
 
