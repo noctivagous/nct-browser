@@ -824,6 +824,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         lock (gate)
         {
             context = new PageContext(++latestGeneration, uri, pageCapabilities);
+            context.CanvasStore.ImageBytesProvider = nodeId => CanvasPngFor(context, nodeId);
             latestTrace = context.Trace;
             previous = building;
             building = context;
@@ -1602,9 +1603,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// image it replaces (disposed with the context, since a paint
     /// may still hold the reference) and recording the source it
     /// came from. Callers hold the resource gate.</summary>
+    /// <summary>PNG bytes for a collected image, for canvas
+    /// drawImage/patterns (lazily decoded image cache in the
+    /// store). Callers do not hold the resource gate.</summary>
+    private static byte[]? CanvasPngFor(PageContext context, string nodeId)
+    {
+        SKImage image;
+        lock (context.ResourceGate)
+        {
+            if (context.IsDisposed || !context.Images.TryGetValue(nodeId, out var found) || found is null) return null;
+            image = found;
+        }
+        try
+        {
+            using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+            return data.ToArray();
+        }
+        catch { return null; }
+    }
+
     private static void AcceptImage(PageContext context, string nodeId, string src, SKImage image, bool ratioOnly = false)
     {
         if (context.Images.TryGetValue(nodeId, out var replaced)) context.RetiredImages.Add(replaced);
+        context.CanvasStore.DropImageCache(nodeId);
         context.Images[nodeId] = image;
         context.ImageSources[nodeId] = src;
         context.ImageSizes[nodeId] = (image.Width, image.Height);
