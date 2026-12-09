@@ -57,9 +57,18 @@ public static class DebugInfo
         return b.ToString();
     }
 
+    // The dumps in this class walk the live document (Descendants
+    // enumerations, Children recursions via BuildPaths/DumpNode).
+    // Each public dump therefore runs under the view's engine
+    // gate, the Paint/Relayout discipline: ungated, a script
+    // mutation landing mid-walk tears the enumeration -- the
+    // LC-69 exception family (see BrowserPageView.WithEngineGate).
     public static string DomDump(BrowserPageView? view)
+        => view is null ? "(no document)" : view.WithEngineGate(() => DomDumpCore(view));
+
+    private static string DomDumpCore(BrowserPageView view)
     {
-        if (view?.Document is not { } document) return "(no document)";
+        if (view.Document is not { } document) return "(no document)";
         var b = new StringBuilder();
         DumpNode(document.DocumentNode, 0, b);
         return b.ToString();
@@ -67,6 +76,9 @@ public static class DebugInfo
 
     /// <summary>Complete node and attribute snapshot for offline diagnostics.</summary>
     public static string DomJson(BrowserPageView view)
+        => view.WithEngineGate(() => DomJsonCore(view));
+
+    private static string DomJsonCore(BrowserPageView view)
     {
         if (view.Document is not { } document) return "{\"nodes\":[]}";
         var paths = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -123,6 +135,9 @@ public static class DebugInfo
     }
 
     public static string StylesDump(BrowserPageView? view)
+        => view is null ? "(no computed styles)" : view.WithEngineGate(() => StylesDumpCore(view));
+
+    private static string StylesDumpCore(BrowserPageView view)
     {
         if (view?.Styles is not { } styles) return "(no computed styles)";
         if (view.Document is not { } document) return "(no document)";
@@ -159,6 +174,9 @@ public static class DebugInfo
 
     /// <summary>Machine-readable layout and computed styles for a headless capture.</summary>
     public static string CaptureJson(BrowserPageView view, Uri input, IReadOnlyList<string> navigationDiagnostics)
+        => view.WithEngineGate(() => CaptureJsonCore(view, input, navigationDiagnostics));
+
+    private static string CaptureJsonCore(BrowserPageView view, Uri input, IReadOnlyList<string> navigationDiagnostics)
     {
         var paths = new Dictionary<string, string>(StringComparer.Ordinal);
         if (view.Document is { } document) BuildPaths(document.DocumentNode, "", paths);
@@ -205,6 +223,9 @@ public static class DebugInfo
     /// focus, and the laid-out box. The same records an accessibility
     /// tree would consume.</summary>
     public static string ControlsJson(BrowserPageView? view)
+        => view is null ? "{\"controls\":[]}" : view.WithEngineGate(() => ControlsJsonCore(view));
+
+    private static string ControlsJsonCore(BrowserPageView view)
     {
         if (view is null) return "{\"controls\":[]}";
         var paths = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -230,6 +251,9 @@ public static class DebugInfo
     }
 
     public static string LinesJson(BrowserPageView? view)
+        => view is null ? "{\"blocks\":[]}" : view.WithEngineGate(() => LinesJsonCore(view));
+
+    private static string LinesJsonCore(BrowserPageView view)
     {
         if (view is not null) view.Relayout(view.LastViewportWidth > 0 ? view.LastViewportWidth : 1084);
         if (view?.Layout is not { } layout || view.Document is not { } document)

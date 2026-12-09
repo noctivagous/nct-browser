@@ -354,6 +354,53 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return (document, committed, context.LaidOutVersion);
         }
     }
+    /// <summary>Runs `work` while holding the current context's
+    /// engine gate -- the same serializer Relayout and Paint hold
+    /// while they read the live document -- or runs it directly
+    /// when the context has no engine (a scriptless page, or no
+    /// page yet). The context is captured once, as in Relayout:
+    /// the work runs under this context's gate, whatever
+    /// navigation does meanwhile. For out-of-view walks of the
+    /// live document -- the headless layout capture
+    /// (LayoutCompare.BuildNctDump): the page's script thread
+    /// mutates the document under this gate, so a walk that
+    /// enumerates it ungated can meet a collection mid-mutation
+    /// (the layout-compare exception family, register LC-69).
+    /// Holding the gate holds the script thread off for the
+    /// walk's whole duration; on a WHATWG-class document that is
+    /// minutes, which is acceptable on the capture path -- the
+    /// shell never calls this -- and is the price of a coherent
+    /// dump.</summary>
+    public T WithEngineGate<T>(Func<T> work)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        var context = current;
+        if (context?.JsEngine?.SyncRoot is { } sync) { lock (sync) return work(); }
+        return work();
+    }
+
+    /// <summary>True when `exception` is one of the raw signatures
+    /// of a live-document walk that raced a script-thread mutation
+    /// (the LC-69 family): the enumerator's "Collection was
+    /// modified", the concurrent-dictionary corruption message, or
+    /// the document store's "Node is not active in this document"
+    /// for a wrapper whose node a mutation removed mid-walk. The
+    /// capture's generation bracket converts mutations that
+    /// complete between enumerations into a coherent-capture
+    /// failure; these are the ones that land mid-enumeration
+    /// instead. The headless capture's retry treats them like
+    /// that failure -- a bounded retry, never a silent swallow: a
+    /// persistent race still ends the capture incomplete.</summary>
+    public static bool IsDocumentWalkRace(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        if (exception is InvalidOperationException invalid)
+            return invalid.Message.StartsWith("Collection was modified", StringComparison.Ordinal)
+                || invalid.Message.StartsWith("Operations that change non-concurrent collections", StringComparison.Ordinal);
+        return exception is ArgumentException argument
+            && argument.Message == "Node is not active in this document.";
+    }
+
     /// <summary>True while resource collection for the current
     /// page (images, fonts, child frames) is still in flight on
     /// its background tasks. A capture that must represent a
@@ -6525,6 +6572,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// the page background, so it compares against a browser viewport shot.</summary>
     public byte[] RenderPng(double viewportWidth)
     {
+        // The export paint walks the live document (the painter's
+        // Descendants reads), so it takes the engine gate like
+        // Paint does -- the ungated form is the LC-69 firing
+        // shape proven at RecordPicture below.
+        return WithEngineGate(() => RenderPngCore(viewportWidth));
+    }
+
+    private byte[] RenderPngCore(double viewportWidth)
+    {
         var currentLayout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
         return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: ImageLookupFor(context), backgroundImages: ImageLookupFor(context),
@@ -6533,6 +6589,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     /// <summary>Record the page paint operations for replay or export. The caller owns the picture.</summary>
     public SKPicture RecordPicture(double viewportWidth)
+    {
+        // The recorded paint enumerates the live document (the
+        // painter reads Descendants, e.g. for fieldset legends),
+        // so it takes the engine gate like Paint does. Ungated,
+        // a due timer firing mid-paint tears the enumeration:
+        // the LC-69 field firings trace here (RecordPicture ->
+        // FragmentPainter.Paint -> FieldsetLegendGap ->
+        // BrowserDocument.Descendants, "Collection was
+        // modified"), escaping the headless capture before the
+        // compare walk is ever reached.
+        return WithEngineGate(() => RecordPictureCore(viewportWidth));
+    }
+
+    private SKPicture RecordPictureCore(double viewportWidth)
     {
         var layout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;

@@ -170,6 +170,17 @@ internal static class Program
                     {
                         await Task.Delay(150);
                     }
+                    catch (Exception ex) when (attempt < 2 && BrowserPageView.IsDocumentWalkRace(ex))
+                    {
+                        // The same bounded retry for the raw
+                        // mid-walk mutation signatures (LC-69):
+                        // the gate makes them a rarity, but a
+                        // mutation that still lands in flight
+                        // tears the capture rather than deciding
+                        // it -- retry it like the bracket's own
+                        // failure above.
+                        await Task.Delay(150);
+                    }
                 }
                 if (options.Layout is { } layoutPath) await File.WriteAllTextAsync(layoutPath, nctDump);
             }

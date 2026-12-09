@@ -111,6 +111,21 @@ public static class LayoutCompare
 
     public static string BuildNctDump(BrowserPageView view, Uri url, int width, int height, SettleInfo? settle = null, int maxElements = 0)
     {
+        // The walk enumerates the LIVE document (Descendants,
+        // Children, the wrapper store) while the page's script
+        // thread mutates it under the engine gate; ungated, a due
+        // timer firing mid-enumeration corrupts the walk -- the
+        // LC-69 exception family (see
+        // BrowserPageView.IsDocumentWalkRace). The whole capture
+        // therefore runs under the gate, the Relayout/Paint
+        // discipline: the version bracket in the core still
+        // guards the document/layout pairing, and the gate keeps
+        // that bracket from being the only line of defence.
+        return view.WithEngineGate(() => BuildNctDumpCore(view, url, width, height, settle, maxElements));
+    }
+
+    private static string BuildNctDumpCore(BrowserPageView view, Uri url, int width, int height, SettleInfo? settle = null, int maxElements = 0)
+    {
         // ONE coherent generation: the committed bundle (layout,
         // styles, composed transforms) is a single immutable unit
         // swapped in by one reference assignment; bracket the walk

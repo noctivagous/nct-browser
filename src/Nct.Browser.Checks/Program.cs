@@ -19107,6 +19107,67 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 else Console.WriteLine("268: skipped (native engines unavailable)");
 
 
+// ---------------------------------------------------------------------
+// 269: the layout-capture walk race (layout-compare exception
+// item, signatures 1-2; source: the exception investigation,
+// which reproduced the family live on en.wikipedia.org at 5/20
+// under load). BuildNctDump enumerates the live document while
+// the page's script thread mutates it under the engine gate; the
+// ungated walk met collections mid-mutation -- "Collection was
+// modified" from the enumerators, the concurrent-dictionary
+// corruption from the wrapper store, "Node is not active in
+// this document" for a wrapper whose node a mutation removed --
+// and each aborted the capture outright, because the generation
+// bracket only converts mutations that complete BETWEEN
+// enumerations into its retryable IncoherentCaptureException.
+// The walk now runs under the gate (BrowserPageView.WithEngineGate,
+// the Relayout/Paint serializer), and the App's capture retry
+// classifies the raw signatures as retryable alongside it
+// (BrowserPageView.IsDocumentWalkRace). The gate itself is a
+// threading property -- its proof is the live Wikipedia series in
+// the tranche record; what pins here is the classification
+// contract and the gate helper's passthrough behaviour.
+{
+    // The genuine runtime enumerator failure, caught from a real
+    // mutation during an enumeration.
+    Exception? enumRace269 = null;
+    var list269 = new List<int> { 1, 2, 3 };
+    try { foreach (var item269 in list269) list269.Add(item269); }
+    catch (Exception ex) { enumRace269 = ex; }
+    Check(enumRace269 is not null && BrowserPageView.IsDocumentWalkRace(enumRace269),
+        "269: a real enumerator 'Collection was modified' classifies as a walk race");
+    Check(BrowserPageView.IsDocumentWalkRace(new InvalidOperationException(
+        "Operations that change non-concurrent collections must have exclusive access. A concurrent update was performed on this collection and corrupted its state. The collection's state is no longer correct.")),
+        "269: the concurrent-dictionary corruption message classifies as a walk race");
+    Check(BrowserPageView.IsDocumentWalkRace(new ArgumentException("Node is not active in this document.")),
+        "269: the document store's stale-node ArgumentException classifies as a walk race");
+    Check(!BrowserPageView.IsDocumentWalkRace(new InvalidOperationException("No page was laid out.")),
+        "269: an unrelated InvalidOperationException does not classify as a walk race");
+    Check(!BrowserPageView.IsDocumentWalkRace(new ArgumentException("Node is not active in this document. (extra)")),
+        "269: the stale-node classification is an exact match, not a prefix");
+    Check(!BrowserPageView.IsDocumentWalkRace(new Exception("Collection was modified; enumeration operation may not execute.")),
+        "269: the enumerator message on the wrong exception type does not classify");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var gate269View = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    Check(gate269View.WithEngineGate(() => 42) == 42,
+        "269: WithEngineGate returns the delegate's value with no page loaded");
+    var marker269 = new InvalidOperationException("delegate failure");
+    Exception? propagated269 = null;
+    try { gate269View.WithEngineGate<int>(() => throw marker269); }
+    catch (Exception ex) { propagated269 = ex; }
+    Check(ReferenceEquals(propagated269, marker269),
+        "269: WithEngineGate propagates the delegate's exception unchanged");
+    var gate269Fetcher = new Gate269Fetcher();
+    using var gate269Page = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gate269Fetcher), gate269Fetcher, networkGrant);
+    await gate269Page.NavigateAsync(new Uri("http://gate269.test/"));
+    Check(gate269Page.WithEngineGate(() => gate269Page.Document is not null),
+        "269: WithEngineGate runs the delegate under the gate on a loaded page");
+}
+else Console.WriteLine("269: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21428,6 +21489,30 @@ sealed class Flex209Fetcher : PageFetcher
         "<div id=\"e\"><span id=\"p1\">A</span> <span id=\"p2\">B</span></div>" +
         "<div id=\"f\"><span id=\"q1\">A</span> <span id=\"q2\">B</span></div>" +
         "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 269 page: a trivial document
+/// with an inline script, so the loaded page has an engine and
+/// the gate path (not the engineless passthrough) is what the
+/// section's WithEngineGate pin runs.</summary>
+sealed class Gate269Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><script>window.__gate269 = 1;</script></head><body><p id=\"g269\">gate</p></body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
