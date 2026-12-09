@@ -20865,10 +20865,11 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks not run");
 
-// Section 282: HTML named character references (HTML Standard §13.5;
+// Section 286: HTML named character references (HTML Standard §13.5;
 // the WHATWG entities table, entities.json, fetched 2026-12-09,
 // SHA-256 D741D877AC77C4194C4AD526B5B4A19AEF8DFE411AB840A466891CDBB9F362E6
-// -- see checklist-entities.md in the worktree root: 2,231 entries,
+// -- provenance: the fetch checklist (checklist-entities.md, candidate/html-entities worktree)
+// is archived with the section 286 ledger entry: 2,231 entries,
 // 106 semicolon-less legacy entries, 93 multi-codepoint entries).
 // Census verdict: NCT keeps no managed entity table. Document parsing
 // (LexborHtmlParser.Parse), fragment parsing (ParseFragment, behind
@@ -20883,17 +20884,17 @@ else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks n
 // file in the Checks project; nothing is fetched at test time).
 if (LexborHtmlParser.IsAvailable)
 {
-    string entitiesPath282 = Path.Combine(AppContext.BaseDirectory, "entities.json");
-    Check(File.Exists(entitiesPath282), "282: the entities.json data file ships beside the Checks binary");
-    if (File.Exists(entitiesPath282))
+    string entitiesPath286 = Path.Combine(AppContext.BaseDirectory, "entities.json");
+    Check(File.Exists(entitiesPath286), "286: the entities.json data file ships beside the Checks binary");
+    if (File.Exists(entitiesPath286))
     {
-        using var table282 = System.Text.Json.JsonDocument.Parse(File.ReadAllText(entitiesPath282));
-        var entries282 = table282.RootElement.EnumerateObject().ToArray();
-        Check(entries282.Length == 2231, $"282: the table carries all 2,231 entries (n={entries282.Length})");
-        var parser282 = new LexborHtmlParser();
-        string Text282(string html)
+        using var table286 = System.Text.Json.JsonDocument.Parse(File.ReadAllText(entitiesPath286));
+        var entries286 = table286.RootElement.EnumerateObject().ToArray();
+        Check(entries286.Length == 2231, $"286: the table carries all 2,231 entries (n={entries286.Length})");
+        var parser286 = new LexborHtmlParser();
+        string Text286(string html)
         {
-            var parsed = parser282.Parse(Encoding.UTF8.GetBytes(html), null);
+            var parsed = parser286.Parse(Encoding.UTF8.GetBytes(html), null);
             var sb = new StringBuilder();
             void Walk(ImportedHtmlNode n)
             {
@@ -20903,16 +20904,16 @@ if (LexborHtmlParser.IsAvailable)
             foreach (var n in parsed.Nodes) Walk(n);
             return sb.ToString();
         }
-        string Frag282(string html)
+        string Frag286(string html)
         {
             var sb = new StringBuilder();
-            foreach (var n in parser282.ParseFragment(html, "div").Nodes)
+            foreach (var n in parser286.ParseFragment(html, "div").Nodes)
                 if (n.Kind == ImportedHtmlKind.Text) sb.Append(n.Text);
             return sb.ToString();
         }
-        string Attr282(string html)
+        string Attr286(string html)
         {
-            var parsed = parser282.Parse(Encoding.UTF8.GetBytes(html), null);
+            var parsed = parser286.Parse(Encoding.UTF8.GetBytes(html), null);
             string found = "";
             void Walk(ImportedHtmlNode n)
             {
@@ -20922,48 +20923,48 @@ if (LexborHtmlParser.IsAvailable)
             foreach (var n in parsed.Nodes) Walk(n);
             return found;
         }
-        static string Expansion282(System.Text.Json.JsonProperty entry) =>
+        static string Expansion286(System.Text.Json.JsonProperty entry) =>
             string.Concat(entry.Value.GetProperty("codepoints").EnumerateArray().Select(cp => char.ConvertFromUtf32(cp.GetInt32())));
-        foreach (var entry in entries282)
-            Check(Text282("<p>" + entry.Name + "</p>") == Expansion282(entry),
-                $"282: text expands {entry.Name} to its codepoints");
-        foreach (var entry in entries282.Where(e => !e.Name.EndsWith(';')))
+        foreach (var entry in entries286)
+            Check(Text286("<p>" + entry.Name + "</p>") == Expansion286(entry),
+                $"286: text expands {entry.Name} to its codepoints");
+        foreach (var entry in entries286.Where(e => !e.Name.EndsWith(';')))
         {
-            string expected282 = Expansion282(entry);
-            Check(Attr282("<div title=\"a " + entry.Name + " b\">x</div>") == "a " + expected282 + " b",
-                $"282: attribute value expands legacy {entry.Name} before a space");
-            Check(Attr282("<div title=\"" + entry.Name + "=\">x</div>") == entry.Name + "=",
-                $"282: attribute value leaves legacy {entry.Name} literal before =");
+            string expected286 = Expansion286(entry);
+            Check(Attr286("<div title=\"a " + entry.Name + " b\">x</div>") == "a " + expected286 + " b",
+                $"286: attribute value expands legacy {entry.Name} before a space");
+            Check(Attr286("<div title=\"" + entry.Name + "=\">x</div>") == entry.Name + "=",
+                $"286: attribute value leaves legacy {entry.Name} literal before =");
         }
-        foreach (var entry in entries282.Where(e => e.Value.GetProperty("codepoints").GetArrayLength() > 1))
-            Check(Attr282("<div title=\"" + entry.Name + "\">x</div>") == Expansion282(entry),
-                $"282: attribute value expands multi-codepoint {entry.Name}");
-        foreach (var entry in entries282.Where(e => !e.Name.EndsWith(';') || e.Value.GetProperty("codepoints").GetArrayLength() > 1))
-            Check(Frag282(entry.Name) == Expansion282(entry),
-                $"282: fragment parse expands {entry.Name}");
-        Check(Attr282("<div title=\"&ampx\">x</div>") == "&ampx", "282: attribute value leaves &ampx literal (alphanumeric follows)");
-        Check(Attr282("<div title=\"&AMP1\">x</div>") == "&AMP1", "282: attribute value leaves &AMP1 literal (alphanumeric follows)");
-        Check(Attr282("<div title=\"&copy2\">x</div>") == "&copy2", "282: attribute value leaves &copy2 literal (alphanumeric follows)");
-        Check(Attr282("<div title=\"&gt0\">x</div>") == "&gt0", "282: attribute value leaves &gt0 literal (digit follows)");
-        Check(Attr282("<div title=\"&lt3\">x</div>") == "&lt3", "282: attribute value leaves &lt3 literal (digit follows)");
-        Check(Attr282("<div title=\"&quot9\">x</div>") == "&quot9", "282: attribute value leaves &quot9 literal (digit follows)");
-        Check(Attr282("<div title=\"&amp;=x\">x</div>") == "&=x", "282: attribute value still expands ;-terminated &amp; before =");
-        Check(Attr282("<div title=\"&lt;1\">x</div>") == "<1", "282: attribute value still expands ;-terminated &lt; before a digit");
-        Check(Attr282("<div title=\"&gt;a\">x</div>") == ">a", "282: attribute value still expands ;-terminated &gt; before a letter");
-        Check(Attr282("<div title=\"&quot;=\">x</div>") == "\"=", "282: attribute value still expands ;-terminated &quot; before =");
-        Check(Attr282("<div title=\"&copy;x\">x</div>") == "\u00A9x", "282: attribute value still expands ;-terminated &copy; before a letter");
-        Check(Attr282("<div title=\"&nbsp;=\">x</div>") == "\u00A0=", "282: attribute value still expands ;-terminated &nbsp; before =");
-        Check(Attr282("<div title=\"&AMP;1\">x</div>") == "&1", "282: attribute value still expands ;-terminated &AMP; before a digit");
-        Check(Attr282("<div title=\"&reg;z\">x</div>") == "\u00AEz", "282: attribute value still expands ;-terminated &reg; before a letter");
-        Check(Text282("<p>&thisisnotanentity;</p>") == "&thisisnotanentity;", "282: an unknown ;-terminated reference stays literal in text");
-        Check(Text282("<p>&ampx;</p>") == "&x;", "282: &ampx; in text expands the legacy &amp prefix and leaves x; literal");
-        Check(Text282("<title>&amp;&copy;</title>") == "&\u00A9", "282: RCDATA title expands named references");
-        Check(Text282("<textarea>&amp;</textarea>") == "&", "282: RCDATA textarea expands named references");
-        Check(Text282("<script>&amp;</script>") == "&amp;", "282: script stays raw text (no named-reference expansion)");
-        Check(Text282("<style>&amp;</style>") == "&amp;", "282: style stays raw text (no named-reference expansion)");
+        foreach (var entry in entries286.Where(e => e.Value.GetProperty("codepoints").GetArrayLength() > 1))
+            Check(Attr286("<div title=\"" + entry.Name + "\">x</div>") == Expansion286(entry),
+                $"286: attribute value expands multi-codepoint {entry.Name}");
+        foreach (var entry in entries286.Where(e => !e.Name.EndsWith(';') || e.Value.GetProperty("codepoints").GetArrayLength() > 1))
+            Check(Frag286(entry.Name) == Expansion286(entry),
+                $"286: fragment parse expands {entry.Name}");
+        Check(Attr286("<div title=\"&ampx\">x</div>") == "&ampx", "286: attribute value leaves &ampx literal (alphanumeric follows)");
+        Check(Attr286("<div title=\"&AMP1\">x</div>") == "&AMP1", "286: attribute value leaves &AMP1 literal (alphanumeric follows)");
+        Check(Attr286("<div title=\"&copy2\">x</div>") == "&copy2", "286: attribute value leaves &copy2 literal (alphanumeric follows)");
+        Check(Attr286("<div title=\"&gt0\">x</div>") == "&gt0", "286: attribute value leaves &gt0 literal (digit follows)");
+        Check(Attr286("<div title=\"&lt3\">x</div>") == "&lt3", "286: attribute value leaves &lt3 literal (digit follows)");
+        Check(Attr286("<div title=\"&quot9\">x</div>") == "&quot9", "286: attribute value leaves &quot9 literal (digit follows)");
+        Check(Attr286("<div title=\"&amp;=x\">x</div>") == "&=x", "286: attribute value still expands ;-terminated &amp; before =");
+        Check(Attr286("<div title=\"&lt;1\">x</div>") == "<1", "286: attribute value still expands ;-terminated &lt; before a digit");
+        Check(Attr286("<div title=\"&gt;a\">x</div>") == ">a", "286: attribute value still expands ;-terminated &gt; before a letter");
+        Check(Attr286("<div title=\"&quot;=\">x</div>") == "\"=", "286: attribute value still expands ;-terminated &quot; before =");
+        Check(Attr286("<div title=\"&copy;x\">x</div>") == "\u00A9x", "286: attribute value still expands ;-terminated &copy; before a letter");
+        Check(Attr286("<div title=\"&nbsp;=\">x</div>") == "\u00A0=", "286: attribute value still expands ;-terminated &nbsp; before =");
+        Check(Attr286("<div title=\"&AMP;1\">x</div>") == "&1", "286: attribute value still expands ;-terminated &AMP; before a digit");
+        Check(Attr286("<div title=\"&reg;z\">x</div>") == "\u00AEz", "286: attribute value still expands ;-terminated &reg; before a letter");
+        Check(Text286("<p>&thisisnotanentity;</p>") == "&thisisnotanentity;", "286: an unknown ;-terminated reference stays literal in text");
+        Check(Text286("<p>&ampx;</p>") == "&x;", "286: &ampx; in text expands the legacy &amp prefix and leaves x; literal");
+        Check(Text286("<title>&amp;&copy;</title>") == "&\u00A9", "286: RCDATA title expands named references");
+        Check(Text286("<textarea>&amp;</textarea>") == "&", "286: RCDATA textarea expands named references");
+        Check(Text286("<script>&amp;</script>") == "&amp;", "286: script stays raw text (no named-reference expansion)");
+        Check(Text286("<style>&amp;</style>") == "&amp;", "286: style stays raw text (no named-reference expansion)");
     }
 }
-else Console.WriteLine("282: skipped (native lexbor unavailable)");
+else Console.WriteLine("286: skipped (native lexbor unavailable)");
 
 
 
