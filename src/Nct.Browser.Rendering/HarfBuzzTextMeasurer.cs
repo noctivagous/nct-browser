@@ -39,13 +39,14 @@ public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
 
     public TextMeasure Measure(string text, double fontSize, FontFace face)
     {
-        var primary = FontResolver.Resolve(face);
+        var primary = FontResolver.Resolve(face, text);
         var (ascent, descent, height) = LineMetrics(primary, fontSize);
         double baseline = ascent;
         if (string.IsNullOrEmpty(text)) return new(new Size(0, height), baseline, ascent + descent);
         double width = 0;
+        double letterSpacing = face.LetterSpacingAt(fontSize), wordSpacing = face.WordSpacingAt(fontSize);
         foreach (var segment in FontFallback.SegmentText(text, face))
-            width += FontFallback.ShapeWidth(segment.Text, segment.Typeface, fontSize);
+            width += FontFallback.ShapeWidth(segment.Text, segment.Typeface, fontSize, letterSpacing, wordSpacing);
         return new(new Size(width, height), baseline, ascent + descent);
     }
 
@@ -68,9 +69,10 @@ public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
         if (string.IsNullOrEmpty(text)) return null;
         var result = new double[text.Length];
         int offset = 0;
+        double letterSpacing = face.LetterSpacingAt(fontSize), wordSpacing = face.WordSpacingAt(fontSize);
         foreach (var segment in FontFallback.SegmentText(text, face))
         {
-            var advances = FontFallback.ShapeClusters(segment.Text, segment.Typeface, fontSize);
+            var advances = FontFallback.ShapeClusters(segment.Text, segment.Typeface, fontSize, letterSpacing, wordSpacing);
             Array.Copy(advances, 0, result, offset, advances.Length);
             offset += segment.Text.Length;
         }

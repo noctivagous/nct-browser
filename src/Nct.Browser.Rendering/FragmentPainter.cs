@@ -340,8 +340,9 @@ public static class FragmentPainter
                 // shaped (joined) forms; each line's words were placed
                 // in visual order by layout (bidi), and each fragment
                 // knows where its glyphs start within its box.
-                var face = new FontFace(fragment.FontFamily ?? fontFamily, fragment.FontWeight, fragment.FontItalic);
-                var typeface = FontResolver.Resolve(face);
+                var face = new FontFace(fragment.FontFamily ?? fontFamily, fragment.FontWeight, fragment.FontItalic,
+                    fragment.LetterSpacing, 0, fragment.WordSpacing, 0);
+                var typeface = FontResolver.Resolve(face, fragment.Text);
                 using var font = new SKFont(typeface, (float)fontSize);
                 textPaint.Color = ParseColor(fragment.Color) ?? ParseColor(style?.Get("color")) ?? SKColors.Black;
                 var metrics = font.Metrics;
@@ -371,6 +372,17 @@ public static class FragmentPainter
                 foreach (var segment in FontFallback.SegmentText(fragment.Text, face))
                 {
                     var shapeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+                    if (face.HasSpacing
+                        && FontFallback.ShapeSpaced(segment.Text, segment.Typeface, fontSize, face.LetterSpacingAt(fontSize), face.WordSpacingAt(fontSize)) is { } spaced)
+                    {
+                        if (shapeWatch is not null) PaintTrace.ShapeMs += shapeWatch.ElapsedMilliseconds;
+                        if (PaintTrace.Enabled) { PaintTrace.Segments++; PaintTrace.Glyphs += spaced.Glyphs.Length; }
+                        var spacedDrawWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+                        PaintSpacedRun(canvas, spaced, segment.Typeface, fontSize, rect.X + advance, baselineY, textPaint);
+                        if (spacedDrawWatch is not null) PaintTrace.DrawMs += spacedDrawWatch.ElapsedMilliseconds;
+                        advance += spaced.Width;
+                        continue;
+                    }
                     var shaped = FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize);
                     if (shapeWatch is not null) PaintTrace.ShapeMs += shapeWatch.ElapsedMilliseconds;
                     if (PaintTrace.Enabled) { PaintTrace.Segments++; PaintTrace.Glyphs += shaped.Points.Length; }
@@ -522,7 +534,7 @@ public static class FragmentPainter
 
     private static void PaintCentered(SKCanvas canvas, string text, FontFace face, double fontSize, double centerX, double rowTop, double rowHeight, SKPaint paint)
     {
-        var typeface = FontResolver.Resolve(face);
+        var typeface = FontResolver.Resolve(face, text);
         using var font = new SKFont(typeface, (float)fontSize);
         double baseline = rowTop + (rowHeight / 2) - (font.Metrics.Ascent + font.Metrics.Descent) / 2;
         double width = MeasureShapedWidth(text, face, fontSize);
@@ -682,6 +694,13 @@ public static class FragmentPainter
         double advance = 0;
         foreach (var segment in FontFallback.SegmentText(text, face))
         {
+            if (face.HasSpacing
+                && FontFallback.ShapeSpaced(segment.Text, segment.Typeface, fontSize, face.LetterSpacingAt(fontSize), face.WordSpacingAt(fontSize)) is { } spaced)
+            {
+                PaintSpacedRun(canvas, spaced, segment.Typeface, fontSize, x + advance, baselineY, paint);
+                advance += spaced.Width;
+                continue;
+            }
             var shaped = FontFallback.Shape(segment.Text, segment.Typeface, (float)fontSize);
             PaintShapedRun(canvas, shaped, segment.Text, segment.Typeface, fontSize, x + advance, baselineY, paint);
             advance += shaped.Width;
@@ -691,8 +710,9 @@ public static class FragmentPainter
     private static double MeasureShapedWidth(string text, FontFace face, double fontSize)
     {
         double width = 0;
+        double letterSpacing = face.LetterSpacingAt(fontSize), wordSpacing = face.WordSpacingAt(fontSize);
         foreach (var segment in FontFallback.SegmentText(text, face))
-            width += FontFallback.ShapeWidth(segment.Text, segment.Typeface, fontSize);
+            width += FontFallback.ShapeWidth(segment.Text, segment.Typeface, fontSize, letterSpacing, wordSpacing);
         return width;
     }
 
@@ -1094,6 +1114,33 @@ public static class FragmentPainter
             var b = fragment.BorderBox;
             canvas.DrawRect(new SKRect((float)b.X + 0.5f, (float)b.Y + 0.5f, (float)(b.X + b.Width) - 0.5f, (float)(b.Y + b.Height) - 0.5f), ring);
         }
+    }
+
+    /// <summary>Paints one letter/word-spaced segment as a positioned
+    /// glyph run from the raw HarfBuzz shaping (FontFallback.ShapeSpaced):
+    /// the measurer's own glyphs and positions, spacing included. A
+    /// segment whose glyph IDs exceed the blob's 16-bit glyph space
+    /// falls back to the canvas text path for that segment only, as
+    /// PaintShapedRun does (spacing is lost on that path).</summary>
+    private static void PaintSpacedRun(SKCanvas canvas, FontFallback.SpacedRun spaced, SKTypeface typeface, double fontSize, double x, double baselineY, SKPaint paint)
+    {
+        var glyphs = spaced.Glyphs;
+        if (glyphs.Length == 0 || glyphs.Any(g => g > ushort.MaxValue))
+        {
+            using var fallbackFont = new SKFont(typeface, (float)fontSize);
+            canvas.DrawText(spaced.Text, (float)x, (float)baselineY, SKTextAlign.Left, fallbackFont, paint);
+            return;
+        }
+        using var font = new SKFont(typeface, (float)fontSize);
+        using var builder = new SKTextBlobBuilder();
+        var run = builder.AllocatePositionedRun(font, glyphs.Length, null);
+        for (int i = 0; i < glyphs.Length; i++)
+        {
+            run.Glyphs[i] = glyphs[i];
+            run.Positions[i] = spaced.Points[i];
+        }
+        using var blob = builder.Build();
+        if (blob is not null) canvas.DrawText(blob, (float)x, (float)baselineY, paint);
     }
 
     /// <summary>Paints one shaped segment as a positioned glyph run: the

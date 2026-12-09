@@ -52,7 +52,7 @@ internal sealed class PageFontBridge(PageContext context) : IFontLoadingBridge
             context.Fonts.MarkError(face, error);
             return error;
         }
-        FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface);
+        FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface, face.UnicodeRange);
         context.Fonts.MarkLoaded(face, typeface);
         return null;
     }

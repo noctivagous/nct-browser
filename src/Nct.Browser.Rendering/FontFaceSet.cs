@@ -44,6 +44,13 @@ public sealed class PageFontFace : IFontFaceHandle
     public int WeightMax { get; }
     public string Style { get; }
 
+    /// <summary>The @font-face unicode-range descriptor, verbatim
+    /// (null for script-constructed faces and rules that omit it;
+    /// both mean the full range). Carried so the resolver can
+    /// select among a family's subset faces by the text being
+    /// shaped (section 276).</summary>
+    public string? UnicodeRange { get; internal set; }
+
     public PageFontStatus Status { get; internal set; } = PageFontStatus.Unloaded;
 
     /// <summary>The decoded face once loaded. Owned by the
@@ -153,7 +160,8 @@ public sealed class FontFaceSet
                     && face.BaseUri == rule.BaseUri
                     && string.Equals(face.Family, rule.Family, StringComparison.OrdinalIgnoreCase)
                     && face.WeightMin == rule.WeightMin && face.WeightMax == rule.WeightMax
-                    && string.Equals(face.Style, rule.Style, StringComparison.OrdinalIgnoreCase))
+                    && string.Equals(face.Style, rule.Style, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(face.UnicodeRange, rule.UnicodeRange, StringComparison.OrdinalIgnoreCase))
                     return face;
             }
             // @font-face entries carry the first source as their
@@ -163,6 +171,7 @@ public sealed class FontFaceSet
             {
                 Status = PageFontStatus.Loading,
                 BaseUri = rule.BaseUri,
+                UnicodeRange = rule.UnicodeRange,
             };
             faces.Add(seeded);
             return seeded;

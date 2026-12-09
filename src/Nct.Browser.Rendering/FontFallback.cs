@@ -47,7 +47,7 @@ public static class FontFallback
 
     public static List<Segment> SegmentText(string text, FontFace face)
     {
-        var primary = FontResolver.Resolve(face);
+        var primary = FontResolver.Resolve(face, text);
         var segments = new List<Segment>();
         if (text.Length == 0) return segments;
 
@@ -207,7 +207,7 @@ public static class FontFallback
     public static string FaceNameFor(string text, FontFace face)
     {
         var segments = SegmentText(text, face);
-        return segments.Count > 0 ? segments[0].Typeface.FamilyName : FontResolver.Resolve(face).FamilyName;
+        return segments.Count > 0 ? segments[0].Typeface.FamilyName : FontResolver.Resolve(face, text).FamilyName;
     }
 
     // ------------------------------------------------------------------
@@ -288,19 +288,116 @@ public static class FontFallback
     /// could be built for the typeface.
     /// </summary>
     public static double ShapeWidth(string text, SKTypeface typeface, double fontSize)
+        => ShapeWidth(text, typeface, fontSize, 0, 0);
+
+    /// <summary>Features that keep letter-spaced text unligatured:
+    /// browsers do not form ligatures under letter-spacing (CSS Text
+    /// 3's tracking rules; measured on the fx-spacing fixture's "fi"
+    /// arm, section 276 -- Chrome's width was the unligatured sum
+    /// plus one spacing per character).</summary>
+    private static readonly HarfBuzzSharp.Feature[] NoLigatures =
+        [HarfBuzzSharp.Feature.Parse("liga=0"), HarfBuzzSharp.Feature.Parse("clig=0")];
+
+    private static bool IsWordSeparator(string text, int cluster) =>
+        cluster >= 0 && cluster < text.Length && (text[cluster] == ' ' || text[cluster] == '\u00A0');
+
+    /// <summary>
+    /// The shaped advance of a segment in CSS pixels, with CSS
+    /// letter-spacing / word-spacing applied (section 276): the
+    /// letter-spacing is added after EVERY shaped cluster, the last
+    /// one included and spaces included (Chrome's measure on the
+    /// fx-spacing arms); the word-spacing is added to each word
+    /// separator's advance (U+0020 and, in Chrome, U+00A0). Under
+    /// letter-spacing the shaping drops ligatures, so the cluster
+    /// count is the grapheme count. With both spacings zero this is
+    /// exactly ShapeWidth's unspaced accounting.
+    /// </summary>
+    public static double ShapeWidth(string text, SKTypeface typeface, double fontSize, double letterSpacing, double wordSpacing)
     {
         var found = HbFontFor(typeface);
-        if (found is null) return Shape(text, typeface, (float)fontSize).Width;
+        if (found is null)
+        {
+            double width = Shape(text, typeface, (float)fontSize).Width;
+            if (letterSpacing == 0 && wordSpacing == 0) return width;
+            // No HarfBuzz face for this typeface: the shaper's width
+            // plus per-rune spacing -- an approximation on a path
+            // that is already approximate (the unspaced fallback
+            // shapes without cluster detail too).
+            int runes = 0, separators = 0;
+            foreach (var rune in text.EnumerateRunes()) runes++;
+            foreach (var c in text) if (c == ' ' || c == '\u00A0') separators++;
+            return width + letterSpacing * runes + wordSpacing * separators;
+        }
         var (font, upem) = found.Value;
         lock (gate)
         {
             using var buffer = new HarfBuzzSharp.Buffer();
             buffer.AddUtf16(text);
             buffer.GuessSegmentProperties();
-            font.Shape(buffer);
+            if (letterSpacing != 0) font.Shape(buffer, NoLigatures); else font.Shape(buffer);
             long units = 0;
+            int clusters = 0, separators = 0, lastCluster = -1;
+            var infos = buffer.GlyphInfos;
             foreach (var pos in buffer.GlyphPositions) units += pos.XAdvance;
-            return units * fontSize / upem;
+            if (letterSpacing != 0 || wordSpacing != 0)
+            {
+                for (int i = 0; i < infos.Length; i++)
+                {
+                    int cluster = (int)infos[i].Cluster;
+                    if (cluster == lastCluster) continue;
+                    lastCluster = cluster;
+                    clusters++;
+                    if (IsWordSeparator(text, cluster)) separators++;
+                }
+            }
+            return units * fontSize / upem + letterSpacing * clusters + wordSpacing * separators;
+        }
+    }
+
+    /// <summary>One letter/word-spaced segment shaped through raw
+    /// HarfBuzz: glyph IDs with positioned origins and the total
+    /// advance, spacing included -- the painter's counterpart of the
+    /// spaced ShapeWidth accounting, from the same shaping rules, so
+    /// spaced paint cannot drift from spaced measurement. Null when
+    /// no HarfBuzz face could be built for the typeface (the caller
+    /// falls back to the shaper path).</summary>
+    public readonly record struct SpacedRun(string Text, ushort[] Glyphs, SKPoint[] Points, double Width);
+
+    public static SpacedRun? ShapeSpaced(string text, SKTypeface typeface, double fontSize, double letterSpacing, double wordSpacing)
+    {
+        var found = HbFontFor(typeface);
+        if (found is null) return null;
+        var (font, upem) = found.Value;
+        lock (gate)
+        {
+            using var buffer = new HarfBuzzSharp.Buffer();
+            buffer.AddUtf16(text);
+            buffer.GuessSegmentProperties();
+            if (letterSpacing != 0) font.Shape(buffer, NoLigatures); else font.Shape(buffer);
+            var infos = buffer.GlyphInfos;
+            var positions = buffer.GlyphPositions;
+            var glyphs = new ushort[infos.Length];
+            var points = new SKPoint[infos.Length];
+            double scale = fontSize / upem;
+            double penUnits = 0, extraPx = 0;
+            int lastCluster = -1;
+            bool lastWasSeparator = false;
+            for (int i = 0; i < infos.Length; i++)
+            {
+                int cluster = (int)infos[i].Cluster;
+                if (i > 0 && cluster != lastCluster)
+                    extraPx += letterSpacing + (lastWasSeparator ? wordSpacing : 0);
+                glyphs[i] = (ushort)infos[i].Codepoint;
+                points[i] = new SKPoint(
+                    (float)(penUnits * scale + positions[i].XOffset * scale + extraPx),
+                    (float)(-positions[i].YOffset * scale));
+                penUnits += positions[i].XAdvance;
+                lastCluster = cluster;
+                lastWasSeparator = IsWordSeparator(text, cluster);
+            }
+            double width = penUnits * scale + extraPx;
+            if (infos.Length > 0) width += letterSpacing + (lastWasSeparator ? wordSpacing : 0);
+            return new SpacedRun(text, glyphs, points, width);
         }
     }
 
@@ -313,18 +410,37 @@ public static class FontFallback
     /// range sums exact at the segment's edges.
     /// </summary>
     public static double[] ShapeClusters(string text, SKTypeface typeface, double fontSize)
+        => ShapeClusters(text, typeface, fontSize, 0, 0);
+
+    /// <summary>Per-character advances with letter/word spacing
+    /// applied (section 276): each cluster's first character carries
+    /// its cluster's advance plus the letter-spacing, and a word
+    /// separator's cluster also carries the word-spacing -- so the
+    /// entries still sum to the spaced ShapeWidth.</summary>
+    public static double[] ShapeClusters(string text, SKTypeface typeface, double fontSize, double letterSpacing, double wordSpacing)
     {
         var result = new double[text.Length];
         if (text.Length == 0) return result;
         var found = HbFontFor(typeface);
-        if (found is null) { result[0] = Shape(text, typeface, (float)fontSize).Width; return result; }
+        if (found is null)
+        {
+            result[0] = Shape(text, typeface, (float)fontSize).Width;
+            if (letterSpacing != 0 || wordSpacing != 0)
+            {
+                int runes = 0, separators = 0;
+                foreach (var rune in text.EnumerateRunes()) runes++;
+                foreach (var c in text) if (c == ' ' || c == '\u00A0') separators++;
+                result[0] += letterSpacing * runes + wordSpacing * separators;
+            }
+            return result;
+        }
         var (font, upem) = found.Value;
         lock (gate)
         {
             using var buffer = new HarfBuzzSharp.Buffer();
             buffer.AddUtf16(text);
             buffer.GuessSegmentProperties();
-            font.Shape(buffer);
+            if (letterSpacing != 0) font.Shape(buffer, NoLigatures); else font.Shape(buffer);
             var infos = buffer.GlyphInfos;
             var positions = buffer.GlyphPositions;
             for (int i = 0; i < infos.Length; i++)
@@ -332,6 +448,18 @@ public static class FontFallback
                 int cluster = (int)infos[i].Cluster;
                 if (cluster >= 0 && cluster < result.Length)
                     result[cluster] += positions[i].XAdvance * fontSize / upem;
+            }
+            if (letterSpacing != 0 || wordSpacing != 0)
+            {
+                int lastCluster = -1;
+                for (int i = 0; i < infos.Length; i++)
+                {
+                    int cluster = (int)infos[i].Cluster;
+                    if (cluster == lastCluster) continue;
+                    lastCluster = cluster;
+                    if (cluster >= 0 && cluster < result.Length)
+                        result[cluster] += letterSpacing + (IsWordSeparator(text, cluster) ? wordSpacing : 0);
+                }
             }
         }
         return result;

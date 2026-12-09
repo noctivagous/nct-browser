@@ -19833,6 +19833,161 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("275: skipped (no Lexbor/JSC)");
 
+// Section 276: letter-spacing / word-spacing (LED-122). Before this
+// section neither property existed anywhere in the text pipeline --
+// the cascade did not inherit them, FaceOf never read them, and the
+// measurer seam had no spacing parameter -- so spaced text measured
+// at its unspaced width (the Gutenberg shelf titles' +5.17 was
+// exactly -0.02em x 21.6px x 12 chars unapplied, section 267; the
+// rust-lang section headings carry letter-spacing: 1px at 36px
+// and measured 7-11% narrow). The semantics are Chrome 158's, measured on the
+// fx-spacing fixture trio before the fix: letter-spacing is added
+// after EVERY shaped cluster, the last one included, spaces
+// included; word-spacing is added to each word separator's advance
+// (U+0020 and, in Chrome, U+00A0); percentages of both resolve
+// against the FONT SIZE (word-spacing:100% added exactly 1.00 x
+// font-size per separator, not the space advance); ligatures are
+// not formed under letter-spacing; a combining sequence takes one
+// spacing per grapheme cluster. The cascade now inherits both
+// properties; FaceOf parses them into the face's fixed and
+// font-size-relative parts (FontFace.ParseSpacing, calc()s
+// decomposed by probing); the host measurer applies them inside
+// the HarfBuzz shaping (ligatures off when letter-spacing is set),
+// and fragments carry the used values so the painter and the
+// selection geometry shape the same spaced runs.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var spacingPage = """
+        <html><head><style>
+        body { margin: 0; font-family: Arial; }
+        .ib { display: inline-block; white-space: nowrap; }
+        .row { display: block; }
+        </style></head><body>
+        <div class="row"><span class="ib" id="a1" style="font-size:20px">ABCDEFGH</span></div>
+        <div class="row"><span class="ib" id="a2" style="font-size:20px; letter-spacing:10px">ABCDEFGH</span></div>
+        <div class="row"><span class="ib" id="a3" style="font-size:20px; letter-spacing:-2px">ABCDEFGH</span></div>
+        <div class="row"><span class="ib" id="a4" style="font-size:20px; letter-spacing:0.5em">ABCDEFGH</span></div>
+        <div class="row"><span class="ib" id="b1" style="font-size:20px; word-spacing:10px">one two three</span></div>
+        <div class="row"><span class="ib" id="b2" style="font-size:20px; letter-spacing:10px">one two three</span></div>
+        <div class="row"><span class="ib" id="b3" style="font-size:20px; word-spacing:10px">one&nbsp;two three</span></div>
+        <div class="row"><span class="ib" id="c1" style="font-family:'Times New Roman'; font-size:40px; letter-spacing:10px">fi</span></div>
+        <div class="row"><span class="ib" id="c0" style="font-family:'Times New Roman'; font-size:40px">fi</span></div>
+        <div id="d1" style="width:120px; font-size:20px; letter-spacing:6px">AAAA BBBB CCCC</div>
+        <div id="d0" style="width:120px; font-size:20px">AAAA BBBB CCCC</div>
+        <div id="e1" style="width:400px; text-align:center"><span class="ib" id="e1s" style="font-size:20px; letter-spacing:10px">ABCD</span></div>
+        <div class="row"><span class="ib" id="f1" style="font-size:20px; word-spacing:0.5em">one two three</span></div>
+        <div class="row"><span class="ib" id="g1" style="font-size:20px; word-spacing:100%">one two three</span></div>
+        <div class="row"><span class="ib" id="g2" style="font-size:20px; letter-spacing:10%">ABCDEFGH</span></div>
+        <div class="row"><span class="ib" id="g4" style="font-size:20px; letter-spacing:10px">e&#x301;xy</span></div>
+        <div class="row" style="letter-spacing:10px"><span class="ib" id="inh" style="font-size:20px">ABCD</span></div>
+        <div class="row" style="letter-spacing:10px"><span class="ib" id="rst" style="font-size:20px; letter-spacing:normal">ABCD</span></div>
+        <div class="row"><span class="ib" id="clc" style="font-size:20px; letter-spacing:calc(2px + 0.1em)">ABCD</span></div>
+        <div class="row"><span class="ib" id="wrd" style="font-size:20px; word-spacing:calc(4px + 0.1em)">one two three</span></div>
+        <div class="row" style="word-spacing:9px"><span class="ib" id="winh" style="font-size:20px">one two three</span></div>
+        </body></html>
+        """;
+    var spacingFetch = new StorageFetcher();
+    using var spacingView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), spacingFetch), spacingFetch, networkGrant);
+    await spacingView.LoadBytesAsync(Encoding.UTF8.GetBytes(spacingPage));
+    spacingView.Relayout(800, 600);
+    (double W, double H, double X) SpBox(string id)
+    {
+        var node = spacingView.Document!.Descendants(spacingView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = spacingView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return (box.Width, box.Height, box.X);
+    }
+    bool SpNear(double actual, double expected) => Math.Abs(actual - expected) <= 0.75;
+    Check(SpNear(SpBox("a1").W, 111.12), "276: the unspaced control measures at Chrome's 111.12 (the font environment both engines share)");
+    Check(SpNear(SpBox("a2").W, 191.12), "276: letter-spacing adds after every character including the last (8 x 10px over the control)");
+    Check(SpNear(SpBox("a3").W, 95.12), "276: negative letter-spacing subtracts per character");
+    Check(SpNear(SpBox("a4").W, 191.12), "276: letter-spacing in em resolves against the element's font size");
+    Check(SpNear(SpBox("g2").W, 127.12), "276: letter-spacing percentages resolve against the font size (10% of 20px per character)");
+    Check(SpNear(SpBox("b2").W, 251.20), "276: letter-spacing applies after spaces too (13 characters incl. 2 spaces)");
+    Check(SpNear(SpBox("b1").W, 141.20), "276: word-spacing adds to each U+0020 separator's advance");
+    Check(SpNear(SpBox("b3").W, 141.20), "276: word-spacing also applies at U+00A0 (Chrome's separator set)");
+    Check(SpNear(SpBox("f1").W, 141.20), "276: word-spacing in em resolves against the font size");
+    Check(SpNear(SpBox("g1").W, 161.20), "276: word-spacing percentages resolve against the font size, not the space advance (100% = 20px per separator)");
+    Check(SpNear(SpBox("c1").W, 44.44) && SpNear(SpBox("c0").W, 24.44), "276: letter-spacing breaks the fi ligature (unligatured sum + 2 spacings, against the ligature's own 24.44)");
+    Check(SpNear(SpBox("g4").W, 61.12), "276: a combining sequence takes one spacing per grapheme cluster (3 clusters, not 4 code units)");
+    Check(SpNear(SpBox("d1").H, 69) && SpNear(SpBox("d0").H, 46), "276: spaced words wrap by their spaced widths (3 lines against the control's 2)");
+    Check(SpNear(SpBox("e1s").W, 95.58) && SpNear(SpBox("e1s").X, 152.20), "276: the trailing spacing counts in the box and in centering ((400 - 95.58) / 2)");
+    Check(SpNear(SpBox("inh").W, 95.58), "276: letter-spacing inherits into descendants");
+    Check(SpNear(SpBox("rst").W, 55.58), "276: letter-spacing: normal resets an inherited value");
+    Check(SpNear(SpBox("clc").W, 71.58), "276: a calc() letter-spacing decomposes into its fixed and font-relative parts (2px + 0.1em = 4px per character)");
+    Check(SpNear(SpBox("wrd").W, 133.20), "276: a calc() word-spacing likewise (4px + 0.1em = 6px per separator)");
+    Check(SpNear(SpBox("winh").W, 139.20), "276: word-spacing inherits into descendants");
+    using var spacingSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    spacingView.Paint(spacingSurface.Canvas, 800);
+    spacingSurface.Canvas.Flush();
+    using var spacingSnapshot = spacingSurface.Snapshot();
+    using var spacingBitmap = SkiaSharp.SKBitmap.FromImage(spacingSnapshot);
+    (int Min, int Max) SpInk(string id)
+    {
+        var node = spacingView.Document!.Descendants(spacingView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = spacingView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        int min = int.MaxValue, max = int.MinValue;
+        for (int y = (int)box.Y + 2; y < (int)(box.Y + box.Height) - 2; y++)
+            for (int x = 0; x < 500; x++)
+            {
+                var px = spacingBitmap.GetPixel(x, y);
+                if (px.Red < 110 && px.Green < 110 && px.Blue < 110) { if (x < min) min = x; if (x > max) max = x; }
+            }
+        return (min, max);
+    }
+    var inkA1 = SpInk("a1");
+    var inkA2 = SpInk("a2");
+    Check(inkA1.Max - inkA1.Min <= 115 && inkA2.Max - inkA2.Min >= 170,
+        "276: spaced text paints spread to its measured width (ink spans: control <= 115, letter-spaced >= 170), not bunched at the run start");
+    // Unicode-range subset selection (same section, second
+    // mechanism): a family registered as several @font-face rules
+    // with disjoint unicode-ranges must serve each text from the
+    // face whose range covers it. Before this fix the resolver
+    // registry keyed a registration by family/weight/style alone,
+    // so the CYRILLIC-range registration below REPLACED the Latin
+    // one and Latin text shaped through the Times face -- on
+    // rust-lang, whose seven Fira subsets are separate files with
+    // disjoint glyph coverage, Latin headings shaped through the
+    // last-registered (vietnamese) subset and its missing-glyph
+    // platform fallback, measuring 2-6% narrow at exact heights.
+    // The registry now keys registrations by range as well, and
+    // resolution prefers the covering face for the text's first
+    // strong character.
+    if (File.Exists(@"C:\Windows\Fonts\times.ttf"))
+    {
+        var subsetFetch = new Subset276Fetcher(@"C:\Windows\Fonts\arial.ttf", @"C:\Windows\Fonts\times.ttf");
+        using var subsetView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), subsetFetch), subsetFetch, networkGrant);
+        await subsetView.NavigateAsync(new Uri("https://subset276.test/"));
+        for (int i = 0; i < 200; i++)
+        {
+            subsetView.PumpScriptTasks();
+            if (subsetView.Evaluate("window.__readyFired") is bool ready276 && ready276) break;
+            await Task.Delay(25);
+        }
+        subsetView.Relayout(800, 600);
+        double SubW(string id)
+        {
+            var el = subsetView.Document!.Descendants(subsetView.Document.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == id);
+            var textId = el.Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+            return subsetView.Layout!.Fragments.First(f => f.SourceNodeId == textId).BorderBox.Width;
+        }
+        Check(Math.Abs(SubW("lat") - SubW("ari")) <= 0.75,
+            $"276: Latin text selects the Latin-range face (subset {SubW("lat"):F2} vs Arial {SubW("ari"):F2})");
+        Check(Math.Abs(SubW("cyr") - SubW("tnrC")) <= 0.75,
+            $"276: Cyrillic text selects the Cyrillic-range face (subset {SubW("cyr"):F2} vs Times {SubW("tnrC"):F2})");
+        Check(Math.Abs(SubW("lat") - SubW("tnrL")) > 2,
+            $"276: the Latin paragraph is not shaped by the Cyrillic-range face (subset {SubW("lat"):F2} vs Times Latin {SubW("tnrL"):F2})");
+        var ranges276 = FontResolver.ParseUnicodeRanges("U+0000-00FF, U+0131");
+        var wild276 = FontResolver.ParseUnicodeRanges("U+4??");
+        Check(ranges276.Any(r => 0x131 >= r.Lo && 0x131 <= r.Hi) && !ranges276.Any(r => 0x400 >= r.Lo && 0x400 <= r.Hi)
+            && wild276.Any(r => 0x4FF >= r.Lo && 0x4FF <= r.Hi) && !wild276.Any(r => 0x500 >= r.Lo && 0x500 <= r.Hi)
+            && FontResolver.ParseUnicodeRanges(null).Any(r => 0x10FFFF >= r.Lo && 0x10FFFF <= r.Hi),
+            "276: unicode-range parsing (list, single, wildcard U+4??, null = full range)");
+    }
+    Console.WriteLine("Browser letter/word spacing checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - spacing checks not run");
+
+
 
 
 
@@ -20842,6 +20997,55 @@ sealed class FontFace119Fetcher(string fontFile) : PageFetcher
         if (uri.AbsolutePath == "/bufsrc.ttf")
             return new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(fontFile));
         return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+    }
+}
+
+
+/// <summary>Section 276: serves one page declaring a single family
+/// as two @font-face rules with disjoint unicode-ranges -- Arial
+/// bytes for the Latin range (declared first), Times bytes for the
+/// Cyrillic range -- plus the measurement paragraphs (test text in
+/// the family, and system Arial / Times New Roman controls).
+/// </summary>
+sealed class Subset276Fetcher(string arialFile, string timesFile) : PageFetcher
+{
+    private const string Html = "<html><head><style>"
+        + "@font-face { font-family: 'Range276'; src: url('https://subset276.test/lat276.ttf') format('truetype'); unicode-range: U+0000-00FF; }"
+        + "@font-face { font-family: 'Range276'; src: url('https://subset276.test/cyr276.ttf') format('truetype'); unicode-range: U+0400-04FF; }"
+        + "p { font-size: 20px; margin: 0; } .ib { display: inline-block; }"
+        + ".lat { font-family: 'Range276'; } .cyr { font-family: 'Range276'; }"
+        + ".ari { font-family: Arial; } .tnr { font-family: 'Times New Roman'; }"
+        + "</style></head><body>"
+        + "<p><span class=\"ib lat\" id=\"lat\">Range check</span></p>"
+        + "<p><span class=\"ib cyr\" id=\"cyr\">\u041F\u0440\u0438\u0432\u0435\u0442 \u043C\u0438\u0440</span></p>"
+        + "<p><span class=\"ib ari\" id=\"ari\">Range check</span></p>"
+        + "<p><span class=\"ib tnr\" id=\"tnrL\">Range check</span></p>"
+        + "<p><span class=\"ib tnr\" id=\"tnrC\">\u041F\u0440\u0438\u0432\u0435\u0442 \u043C\u0438\u0440</span></p>"
+        + "<script>window.__readyFired = false; document.fonts.ready.then(function(){ window.__readyFired = true; });</script>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Serve(uri);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Serve(uri);
+    }
+
+    private Task<FetchedPage> Serve(Uri uri)
+    {
+        if (uri.AbsolutePath == "/lat276.ttf")
+            return Task.FromResult(new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(arialFile)));
+        if (uri.AbsolutePath == "/cyr276.ttf")
+            return Task.FromResult(new FetchedPage(uri, 200, "font/ttf", null, File.ReadAllBytes(timesFile)));
+        return Task.FromResult(new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()));
     }
 }
 

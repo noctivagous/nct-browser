@@ -3490,7 +3490,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (typeface is not null)
             {
-                FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface);
+                FontResolver.RegisterWebFont(context, face.Family, face.WeightMin, face.WeightMax, face.Style, typeface, face.UnicodeRange);
                 context.Fonts.MarkLoaded(entry, typeface);
                 BrowserDebugLog.Log("font", $"registered @font-face '{face.Family}' ({face.Style} {face.WeightMin}-{face.WeightMax}) from {usedUrl} in {ms}ms");
             }

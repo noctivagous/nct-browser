@@ -86,12 +86,13 @@ public static class SelectionGeometry
     {
         var fragment = unit.Fragment;
         double fontSize = fragment.FontSize > 0 ? fragment.FontSize : 16;
-        var face = new FontFace(fragment.FontFamily, fragment.FontWeight, fragment.FontItalic);
+        var face = new FontFace(fragment.FontFamily, fragment.FontWeight, fragment.FontItalic,
+            fragment.LetterSpacing, 0, fragment.WordSpacing, 0);
         var advances = new double[unit.Text.Length];
         int pos = 0;
         foreach (var segment in FontFallback.SegmentText(unit.Text, face))
         {
-            var seg = FontFallback.ShapeClusters(segment.Text, segment.Typeface, fontSize);
+            var seg = FontFallback.ShapeClusters(segment.Text, segment.Typeface, fontSize, face.LetterSpacingAt(fontSize), face.WordSpacingAt(fontSize));
             Array.Copy(seg, 0, advances, pos, Math.Min(seg.Length, advances.Length - pos));
             pos += seg.Length;
         }
