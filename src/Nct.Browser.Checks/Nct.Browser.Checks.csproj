@@ -11,5 +11,6 @@
   </ItemGroup>
   <ItemGroup>
     <None Update="Fonts\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="entities.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
