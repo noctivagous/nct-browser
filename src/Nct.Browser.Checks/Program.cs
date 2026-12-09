@@ -20964,7 +20964,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "286: ready resolves the controlling registration (saw: " + (swReady ?? "pending") + ")");
     Check(await SW286("var c = navigator.serviceWorker.controller; window.__sw286 = c ? c.scriptURL + '|' + c.state : 'none';") == Base() + "/a-sw.js|activated",
         "286: controller exposes the active handle with script URL and state");
-    Check(await SW286("navigator.serviceWorker.register('/a-sw.js').then(function (r) { window.__sw286 = (r.installing === undefined ? 'inst-none' : 'inst-some') + '|' + (r.waiting === null ? 'wait-null' : 'wait-some') + '|' + (r.active ? r.active.state : 'no-active'); });") == "inst-none|wait-null|activated",
+    Check(await SW286("navigator.serviceWorker.register('/a-sw.js', { scope: '/a/' }).then(function (r) { window.__sw286 = (r.installing === undefined ? 'inst-none' : 'inst-some') + '|' + (r.waiting === null ? 'wait-null' : 'wait-some') + '|' + (r.active ? r.active.state : 'no-active'); });") == "inst-none|wait-null|activated",
         "286: transitional handles settle: installing empty after activation, waiting always null, active set");
     Check(await SW286("fetch('/a/sync').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "install,activate",
         "286: lifecycle order: install runs before activate before the first fetch (saw: " + (swView.Evaluate("window.__sw286") as string ?? "none") + ")");
@@ -20976,7 +20976,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(swWait is not null && swWait.EndsWith(":" + Base() + "/wait/", StringComparison.Ordinal)
         && int.TryParse(swWait.Split(':')[0], out var swElapsed) && swElapsed >= 250,
         "286: install waitUntil gates activation: registration with a 300ms install wait settles late (saw: " + (swWait ?? "none") + ")");
-    Check(swView.ActiveServiceWorkerCount == 2, "286: the gated registration tracks a second realm");
+    var swGatedRealmCount = swView.ActiveServiceWorkerCount;
+    Check(swGatedRealmCount == 2, "286: the gated registration tracks a second realm (saw: " + swGatedRealmCount + ")");
     Check(await SW286("navigator.serviceWorker.register('/reject-sw.js', { scope: '/reject/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name; });") == "TypeError",
         "286: a rejected install waitUntil fails the version (register rejects)");
     Check(swView.ActiveServiceWorkerCount == 2, "286: the failed version leaves no realm behind");
