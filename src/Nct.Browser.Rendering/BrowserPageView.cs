@@ -5521,11 +5521,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var boxes = BoxGeneration.Generate(document, boxStyles, this, this, pseudoStyles, this);
         context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
         var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
+        var textCacheBefore = measurer.CacheStatistics;
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
         var layout = DocumentLayout.Layout(boxes, styles, viewportWidth, viewportHeight, measurer, bidiResolver,
             document.CompatMode == HtmlCompatMode.Quirks, BodySourceNodeId(document));
         context.Trace.End(geometryTrace, detail: $"{layout.Fragments.Count} fragments; {layout.Diagnostics.Count} diagnostics");
         var geometryMs = layoutWatch.ElapsedMilliseconds - cascadeMs - boxesMs;
+        if (Environment.GetEnvironmentVariable("NCT_TEXT_CACHE_STATS") == "1")
+        {
+            var cs = measurer.CacheStatistics;
+            BrowserDebugLog.Log("layout", $"text-cache gen={context.Generation} lookups={cs.Lookups - textCacheBefore.Lookups} hits={cs.Hits - textCacheBefore.Hits} evictions={cs.Evictions - textCacheBefore.Evictions} excluded={cs.Excluded - textCacheBefore.Excluded} computations={cs.Computations - textCacheBefore.Computations} size={cs.Count} totalLookups={cs.Lookups} totalHits={cs.Hits} totalEvictions={cs.Evictions}");
+        }
         if (layoutWatch.ElapsedMilliseconds >= 100)
         {
             var ct = Cascade.LastTimings;

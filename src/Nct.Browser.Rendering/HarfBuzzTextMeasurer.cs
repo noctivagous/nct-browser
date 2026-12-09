@@ -14,6 +14,61 @@ namespace Nct.Browser.Rendering;
 /// </summary>
 public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
 {
+    public const int DefaultCacheCapacity = 32768;
+    private const int MaxCachedTextLength = 256;
+    private readonly bool cacheEnabled;
+    private readonly BoundedMeasurementCache<MeasurementKey, TextMeasure> cache;
+    private readonly object generationGate = new();
+    private long cacheGeneration = -1;
+    private long excluded, computations;
+
+    public HarfBuzzTextMeasurer(bool? cacheEnabled = null, int cacheCapacity = DefaultCacheCapacity)
+    {
+        this.cacheEnabled = cacheEnabled ?? Environment.GetEnvironmentVariable("NCT_TEXT_MEASURE_CACHE") != "0";
+        cache = new(cacheCapacity);
+    }
+
+    private readonly struct TypefaceIdentity : IEquatable<TypefaceIdentity>
+    {
+        private readonly SKTypeface face;
+        public TypefaceIdentity(SKTypeface face) => this.face = face;
+        public bool Equals(TypefaceIdentity other) => ReferenceEquals(face, other.face);
+        public override bool Equals(object? obj) => obj is TypefaceIdentity other && Equals(other);
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(face);
+    }
+
+    // Doubles are keyed by their bits, including signed zero, and all face
+    // spacing components are retained rather than just the computed sum.
+    private readonly record struct MeasurementKey(string Text, long Size, string? Family, int Weight, bool Italic,
+        long LetterPx, long LetterEm, long WordPx, long WordEm, TypefaceIdentity Typeface, long FontRevision);
+
+    public (long Lookups, long Hits, long Evictions, int Count, long Excluded, long Computations) CacheStatistics
+    {
+        get { var s = cache.Statistics; return (s.Lookups, s.Hits, s.Evictions, s.Count,
+            System.Threading.Interlocked.Read(ref excluded), System.Threading.Interlocked.Read(ref computations)); }
+    }
+
+    private void EnsureGeneration(long generation)
+    {
+        lock (generationGate)
+        {
+            if (cacheGeneration == generation) return;
+            cache.Clear();
+            cacheGeneration = generation;
+        }
+    }
+
+    private static bool HasSingleResolvedFace(string text, SKTypeface primary)
+    {
+        // For ASCII whose every code point is covered, SegmentText's run-font
+        // selection and per-character fallback both choose this same primary.
+        // Anything else takes the exact uncached multi-run shaping path.
+        if (text.Length > MaxCachedTextLength) return false;
+        foreach (char c in text)
+            if (c > 0x7f || primary.GetGlyph(c) == 0) return false;
+        return true;
+    }
+
     public TextMeasure Measure(string text, double fontSize) => Measure(text, fontSize, FontFace.Default);
 
     /// <summary>
@@ -38,6 +93,43 @@ public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
     }
 
     public TextMeasure Measure(string text, double fontSize, FontFace face)
+    {
+        if (!cacheEnabled || text is null || text.Length > MaxCachedTextLength || face.Family is { Length: > 256 })
+        {
+            System.Threading.Interlocked.Increment(ref excluded);
+            System.Threading.Interlocked.Increment(ref computations);
+            return MeasureUncached(text!, fontSize, face);
+        }
+        while (true)
+        {
+            var revision = FontResolver.RegistrationRevision;
+            var primary = FontResolver.Resolve(face, text);
+            if (revision != FontResolver.RegistrationRevision) continue;
+            if (!HasSingleResolvedFace(text, primary))
+            {
+                System.Threading.Interlocked.Increment(ref excluded);
+                System.Threading.Interlocked.Increment(ref computations);
+                return MeasureUncached(text, fontSize, face);
+            }
+            EnsureGeneration(revision);
+            var key = new MeasurementKey(text, BitConverter.DoubleToInt64Bits(fontSize), face.Family, face.Weight, face.Italic,
+                BitConverter.DoubleToInt64Bits(face.LetterSpacingPx), BitConverter.DoubleToInt64Bits(face.LetterSpacingEm),
+                BitConverter.DoubleToInt64Bits(face.WordSpacingPx), BitConverter.DoubleToInt64Bits(face.WordSpacingEm),
+                new TypefaceIdentity(primary), revision);
+            if (cache.TryGet(key, out var result))
+            {
+                if (revision == FontResolver.RegistrationRevision) return result;
+                continue;
+            }
+            System.Threading.Interlocked.Increment(ref computations);
+            result = MeasureUncached(text, fontSize, face);
+            if (revision != FontResolver.RegistrationRevision) continue;
+            cache.Put(key, result);
+            return result;
+        }
+    }
+
+    private static TextMeasure MeasureUncached(string text, double fontSize, FontFace face)
     {
         var primary = FontResolver.Resolve(face, text);
         var (ascent, descent, height) = LineMetrics(primary, fontSize);
@@ -81,5 +173,5 @@ public sealed class HarfBuzzTextMeasurer : ITextMeasurer, IDisposable
 
     /// <summary>Shapers and typefaces live in process-lifetime caches; there
     /// is nothing per-instance to release.</summary>
-    public void Dispose() { }
+    public void Dispose() => cache.Clear();
 }
