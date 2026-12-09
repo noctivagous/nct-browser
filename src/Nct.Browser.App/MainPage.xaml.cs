@@ -151,7 +151,10 @@ public partial class MainPage : ContentPage
         {
             Storage = new WebStorage(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "NctBrowser", "storage.json"))
+                "NctBrowser", "storage.json")),
+            IdbDatabases = new Nct.Browser.Core.IndexedDb.IdbDatabaseManager(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "NctBrowser", "IndexedDB"))
         };
         view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), appFetcher), pageCapabilities: pageCapabilities);
         // Progressive presentation: the surface repaints when a page

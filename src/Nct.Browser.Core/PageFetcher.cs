@@ -79,6 +79,13 @@ public class PageFetcher : IResourceFetcher
     /// transport reads it.</summary>
     public WebStorage Storage { get; set; } = new();
 
+    /// <summary>The session's IndexedDB storage manager: one
+    /// SQLite database per origin, in-memory unless the host
+    /// replaces it with a directory-backed instance (the app
+    /// does, at %LOCALAPPDATA%\NctBrowser\IndexedDB). It backs
+    /// the indexedDB binding only; no transport reads it.</summary>
+    public IndexedDb.IdbDatabaseManager IdbDatabases { get; set; } = new();
+
     /// <summary>The user-agent string every client of this fetcher
     /// sends. The script-visible navigator.userAgent returns the same
     /// string (DomBindings), so a page sees the identity the wire

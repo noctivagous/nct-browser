@@ -2003,6 +2003,10 @@ internal sealed partial class DomBindings : IDisposable
 
             "makeFormData" => bindings.MakeFormDataObject(ctx),
             "makeBlob" => bindings.MakeBlobFromHost(ctx, args, out exception),
+            "idb.keyRangeOnly" => bindings.IdbKeyRangeOnly(ctx, args, out exception),
+            "idb.keyRangeLowerBound" => bindings.IdbKeyRangeLowerBound(ctx, args, out exception),
+            "idb.keyRangeUpperBound" => bindings.IdbKeyRangeUpperBound(ctx, args, out exception),
+            "idb.keyRangeBound" => bindings.IdbKeyRangeBound(ctx, args, out exception),
             "makeFile" => bindings.MakeFileFromHost(ctx, args, out exception),
             "urlCanParse" => bindings.UrlCanParse(ctx, args, out exception),
             "urlParse" => bindings.UrlParse(ctx, args, out exception),
@@ -15006,6 +15010,8 @@ internal sealed partial class DomBindings : IDisposable
             return new EventTargetReceiver(detached.Bindings, "#doc-" + detached.Key, thisObject, null);
         if (EventTargetStateOf(thisObject) is { } standalone)
             return new EventTargetReceiver(standalone.Bindings, standalone.Key, thisObject, null);
+        if (IdbTargetOf(ctx, thisObject) is { } idb)
+            return new EventTargetReceiver(idb.Bindings, idb.Key, thisObject, null);
         return null;
     }
 
@@ -16196,6 +16202,7 @@ internal sealed partial class DomBindings : IDisposable
         SetGlobal("atob", MakeHostFunction("base64.atob"));
         SetGlobal("btoa", MakeHostFunction("base64.btoa"));
         InstallStructuredClone();
+        InstallIndexedDb();
         InstallTraversal();
         InstallMessageChannel();
         InstallDOMParser();
@@ -22531,6 +22538,14 @@ internal sealed partial class DomBindings : IDisposable
                 return JSValueMakeBoolean(ctx, true);
             if (name == "Attr")
                 return JSValueMakeBoolean(ctx, false);
+            // Every IndexedDB wrapper is an EventTarget (their
+            // classes parent on the migrated EventTarget class);
+            // the IDB-name arms below answer the narrow query.
+            if (name == "EventTarget")
+            {
+                try { return JSValueMakeBoolean(ctx, IdbTargetOf(ctx, obj) is not null); }
+                catch (InvalidCastException) { }
+            }
         }
         if (name == "SVGAnimatedString")
         {
@@ -22592,6 +22607,27 @@ internal sealed partial class DomBindings : IDisposable
         }
         if (name == "Storage")
             return JSValueMakeBoolean(ctx, StorageHolderOf(obj) is not null);
+        if (name is "IDBFactory" or "IDBRequest" or "IDBOpenDBRequest" or "IDBDatabase" or "IDBTransaction" or "IDBObjectStore" or "IDBIndex" or "IDBKeyRange" or "IDBCursor" or "IDBCursorWithValue" or "IDBRecord")
+        {
+            IdbTarget? idb = null;
+            try { idb = IdbTargetOf(ctx, obj); } catch (InvalidCastException) { }
+            if (idb?.State is null)
+                return JSValueMakeBoolean(ctx, name is "IDBFactory" && idb is not null);
+            return JSValueMakeBoolean(ctx, name switch
+            {
+                "IDBRequest" => idb.State is IdbRequestState,
+                "IDBOpenDBRequest" => idb.State is IdbRequestState { IsOpenRequest: true },
+                "IDBDatabase" => idb.State is IdbConnectionState,
+                "IDBTransaction" => idb.State is IdbTransactionState,
+                "IDBObjectStore" => idb.State is IdbStoreState,
+                "IDBIndex" => idb.State is IdbIndexState,
+                "IDBCursor" => idb.State is IdbCursorState,
+                "IDBCursorWithValue" => idb.State is IdbCursorState { WithValue: true },
+                "IDBKeyRange" => idb.State is IdbKeyRangeState,
+                "IDBRecord" => idb.State is IdbRecordView,
+                _ => false,
+            });
+        }
         EventState? state = null;
         try { state = EventStateOf(obj); } catch (InvalidCastException) { }
         if (state is not null)
@@ -22611,6 +22647,7 @@ internal sealed partial class DomBindings : IDisposable
                 "AnimationEvent" => state.Kind == "AnimationEvent",
                 "MediaQueryListEvent" => state.Kind == "MediaQueryListEvent",
                 "StorageEvent" => state.Kind == "StorageEvent",
+                "IDBVersionChangeEvent" => state.Kind == "IDBVersionChangeEvent",
                 _ => false
             });
         if (name is "DOMException" or "CustomElementRegistry")
@@ -28162,6 +28199,7 @@ internal sealed partial class DomBindings : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        IdbDispose();
         if (swReadyCalls is { } ready)
         {
             if (!ready.Settled) JSValueUnprotect(context, ready.Resolve);

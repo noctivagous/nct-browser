@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using Nct.Browser.Core.Debug;
+using Nct.Browser.Core.IndexedDb;
 using Nct.Layout.Browser;
 
 namespace Nct.Browser.Core.JavaScript;
@@ -330,7 +331,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
     /// silently dropping the page's event listeners and pending timers.
     /// Binding a different document replaces the bindings and everything
     /// they registered.</summary>
-    public void BindDocument(BrowserDocument document, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IMediaPipelineBackend? mediaBackend = null, IWorkerBridge? workers = null, IBrowsingContextBridge? browsingContexts = null, IServiceWorkerBridge? serviceWorkers = null)
+    public void BindDocument(BrowserDocument document, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IMediaPipelineBackend? mediaBackend = null, IWorkerBridge? workers = null, IBrowsingContextBridge? browsingContexts = null, IServiceWorkerBridge? serviceWorkers = null, IndexedDb.IdbDatabaseManager? idb = null)
     {
         ArgumentNullException.ThrowIfNull(document);
         lock (gate)
@@ -340,6 +341,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
             dom?.Dispose();
             boundDocument = document;
             dom = new DomBindings(context, realmGlobalThis, realmWindowPrototype, realmEventTargetPrototype, document, scheduler, controls, layout, network, navigation, cookies, storage, sessionStorage, canvas, blobUrls, animations, fonts, this, mediaBackend, workers, browsingContexts, serviceWorkers);
+            dom.IdbDatabases = idb;
         }
     }
 
