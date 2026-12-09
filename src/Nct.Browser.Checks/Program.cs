@@ -1053,8 +1053,9 @@ if (JavaScriptCoreEngine.IsAvailable)
     aView.Evaluate("var c2 = new AbortController(); var mine = { code: 7 }; c2.abort(mine); window.__caught = null; try { c2.signal.throwIfAborted(); } catch (e) { window.__caught = e; }");
     Check(Equals(aView.Evaluate("window.__caught === mine && c2.signal.reason === mine"), true), "a: custom reason passes through throwIfAborted by identity");
     Check(Equals(aView.Evaluate("AbortSignal.abort().aborted"), true), "a: AbortSignal.abort() is born aborted");
-    aView.Evaluate("window.__ts = AbortSignal.timeout(0);");
-    Check(Equals(aView.Evaluate("window.__ts.aborted"), false), "a: timeout signal is not aborted synchronously");
+    // Read in the creating script turn: with the owner pump enabled a
+    // zero-delay timer may run between two separate Evaluate calls.
+    Check(Equals(aView.Evaluate("window.__ts = AbortSignal.timeout(0); window.__ts.aborted"), false), "a: timeout signal is not aborted synchronously");
     // Regime-aware (Gate D completion, Report 9): with the owner
     // claimed, the pump only signals it and the task runs on the
     // owner asynchronously; in the synchronous regime the pump is
@@ -20506,6 +20507,39 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 else Console.WriteLine("280: skipped (native engines unavailable)");
 
 
+// 281: an out-of-flow block creates an anonymous block around the
+// remaining inline content. Intrinsic measurement must inherit the
+// same font face through that box that line layout uses.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var html281 = """
+<!doctype html><style>
+.group { display:flex; flex-wrap:wrap; align-items:baseline; }
+.item { font-family:Arial; font-size:19px; line-height:19px; box-sizing:border-box;
+        display:inline-block; position:relative; padding:8px 10px 7px; border:2px solid transparent; }
+.positioned::before { content:""; display:block; position:absolute; top:-2px; right:-2px; bottom:-4px; left:-2px; }
+.minimum { width:min-content; white-space:nowrap; }
+</style>
+<div class="group"><button id="flex" class="item positioned">Accept additional cookies</button>
+<button id="plain" class="item">Accept additional cookies</button></div>
+<button id="outside" class="item positioned">Accept additional cookies</button>
+<span id="generic" class="item positioned">Accept additional cookies</span>
+<span id="minimum" class="item positioned minimum">Accept additional cookies</span>
+""";
+    var fetch281 = new StorageFetcher();
+    using var view281 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetch281), fetch281, networkGrant);
+    await view281.LoadBytesAsync(Encoding.UTF8.GetBytes(html281));
+    view281.Relayout(1280, 800);
+    double Measure281(string id, string dimension) => double.Parse((string)view281.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dimension})"), CultureInfo.InvariantCulture);
+    foreach (var id in new[] { "flex", "plain", "outside", "generic", "minimum" })
+    {
+        double w = Measure281(id, "width"), h = Measure281(id, "height");
+        Check(Math.Abs(w - 238.42) < 0.6 && Math.Abs(h - 38) < 0.6,
+            $"281: {id} uses the inherited face through intrinsic sizing (got {w}x{h}, Chrome 238.42x38)");
+    }
+    Console.WriteLine("intrinsic inherited face checks passed");
+}
+else Console.WriteLine("281: skipped (no Lexbor/JSC)");
 
 
 
