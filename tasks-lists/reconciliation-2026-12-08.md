@@ -38,6 +38,33 @@ the product UA policy question) remain the user's, undecided:
 they are not adopted as work and not dropped, and stay carried
 as decisions owed until the user takes them up.
 
+## Lane policy (user ruling, 2026-12-09)
+
+The user clarified the standing arrangement on 2026-12-09.
+The adopted queue is worked in TWO LANES IN PARALLEL: the
+Muse Code lane carries the Stage 3 / Group 8 blocks,
+and the Groups lane carries this queue's groups. Neither
+lane waits for the other; integration stays serial through
+Kavi in both lanes (sessions propose, Kavi integrates).
+Within the Groups lane, priority is RENDERING IMPROVEMENTS
+ON THE PAGE -- the rendered output of the 28-site front-info
+corpus -- ordered by on-page rendering impact, STARTING
+WITH GROUP 7 (the paint-layer and value-layer remainders).
+The paint tranche (LED-72 first) is Group 7's opening; the
+font-measurement family (Group 7 rows LED-52/53/54 PARTIAL,
+LED-110, LED-122 letter-spacing) follows inside the same
+group; then the box-generation remainders
+(LED-125/127/124/128), the Group B census causes, and the
+corpus-visible Group 4/5 items, per the sequence proposed
+2026-12-09. First instance of the parallel shape: 8.2
+(adoptedStyleSheets) dispatched 2026-12-09 in parallel
+with the Groups lane's paint tranche, under the user's
+ruling of the same date; 8.3-8.6 remain behind the
+rendering push until their turn or the user's further
+word. This note changes no item's status and no group's
+membership; it records the lanes and the order the
+Groups-lane work is taken in.
+
 ## Basis
 
 - tasks-lists/youtube-capability-programme.md (the capability
