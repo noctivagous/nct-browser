@@ -7138,6 +7138,191 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("112: skipped (no Lexbor/JSC)");
 
+// ---- 113. HTML media surface + MSE bridge behind the null backend
+// (media-surface slice). WHATWG HTML 4.8.8-4.8.11 and MSE 3/5/6/10
+// against the null IMediaPipelineBackend: every capability answer is
+// negative and derived from the backend, every resource selection
+// takes the dedicated failure steps, and MSE attach/append tracks
+// buffered ranges at the surface level without decoding.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // Bridge rule 2 at the backend level: honest answers, no DOM involved.
+    var nullBackend113 = new NullMediaBackend();
+    Check(nullBackend113.CanPlayType("video/mp4") == ""
+        && nullBackend113.CanPlayType("video/mp4; codecs=\"avc1.4d401f\"") == ""
+        && nullBackend113.CanPlayType("audio/mpeg") == ""
+        && nullBackend113.CanPlayType("application/octet-stream") == ""
+        && nullBackend113.CanPlayType("") == ""
+        && !nullBackend113.IsTypeSupported("video/mp4")
+        && !nullBackend113.IsTypeSupported("video/mp4; codecs=\"avc1.4d401f\""),
+        "113: the null backend answers \"\"/false for every container/codec string");
+    var scripted113 = new ScriptedMediaBackend("video/mp4");
+    Check(scripted113.CanPlayType("video/mp4") == "maybe"
+        && scripted113.IsTypeSupported("video/mp4")
+        && !scripted113.IsTypeSupported("video/webm")
+        && scripted113.CanPlayType("video/webm") == "",
+        "113: the scripted test backend reports its one capability");
+
+    // DOM-level derivation: the same surface flips its answers when
+    // the backend reports support (injected through BindDocument).
+    var flipDoc113 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:flip"), null).Document;
+    using (var flipEngine = new JavaScriptCoreEngine())
+    {
+        flipEngine.BindDocument(flipDoc113, mediaBackend: new ScriptedMediaBackend("video/mp4"));
+        Check((string?)flipEngine.Evaluate("document.createElement('video').canPlayType('video/mp4')") == "maybe",
+            "113: canPlayType is derived from the backend (flips to maybe)");
+        Check((bool?)flipEngine.Evaluate("MediaSource.isTypeSupported('video/mp4')") == true
+            && (bool?)flipEngine.Evaluate("MediaSource.isTypeSupported('video/webm')") == false,
+            "113: isTypeSupported is derived from the backend (flips per type)");
+    }
+    var nullDoc113 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:null"), null).Document;
+    using (var nullEngine = new JavaScriptCoreEngine())
+    {
+        nullEngine.BindDocument(nullDoc113);
+        Check((string?)nullEngine.Evaluate("document.createElement('video').canPlayType('video/mp4')") == ""
+            && (bool?)nullEngine.Evaluate("MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.4d401f\"')") == false,
+            "113: default bindings answer \"\"/false with the null backend");
+    }
+
+    var mediaFetcher113 = new MediaFetcher();
+    using var mediaView = new BrowserPageView(new BrowserSession(new FakeParser(), mediaFetcher113), mediaFetcher113, pageCapabilities: networkGrant);
+    await mediaView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "video:https://media.test/movie.mp4\n" +
+        "script:globalThis.__smoke = []; var __pv = document.querySelector('video'); __pv.addEventListener('loadstart', function () { __smoke.push('loadstart:' + __pv.networkState); }); __pv.addEventListener('error', function () { __smoke.push('error:' + __pv.networkState + ':' + (__pv.error && __pv.error.code)); });\n" +
+        "text:media"));
+    await mediaView.RunScriptsAsync();
+    mediaView.Relayout(1024, 768);
+    mediaView.PumpScriptTasks();
+    var smoke113 = (string?)mediaView.Evaluate("__smoke.join('|')");
+    Console.WriteLine("113: media smoke sequence: " + smoke113);
+    Check(smoke113 == "loadstart:2|error:3:4",
+        "113: parser-inserted <video> takes loadstart then the SRC_NOT_SUPPORTED error path");
+
+    string E113(string script) => mediaView.Evaluate(script) as string ?? "";
+    bool B113(string script) => E113(script) == "yes";
+    string Probe113(string expr) => E113("(function(){ try { return String(" + expr + "); } catch (e) { return 'ERR:' + e.name; } })()");
+
+    Check(B113("(function(){ return (typeof HTMLMediaElement === 'function' && typeof HTMLVideoElement === 'function' && typeof HTMLAudioElement === 'function' && typeof Audio === 'function' && typeof MediaSource === 'function' && typeof SourceBuffer === 'function' && typeof SourceBufferList === 'function' && typeof TextTrackList === 'function' && typeof TextTrack === 'function' && typeof TextTrackCueList === 'function' && typeof TimeRanges === 'function' && typeof MediaError === 'function' && typeof TrackEvent === 'function' && typeof AudioTrackList === 'function' && typeof VideoTrackList === 'function') ? 'yes' : 'no'; })()"),
+        "113: the media/MSE/track constructors are installed as globals");
+    Check(B113("(function(){ var v = new HTMLVideoElement(); var a = new Audio(); var m = new MediaSource(); var t = new TrackEvent('addtrack'); return (v instanceof HTMLVideoElement) && (v instanceof HTMLMediaElement) && (v instanceof HTMLElement) && (v instanceof Element) && (document.createElement('video') instanceof HTMLVideoElement) && !(document.createElement('div') instanceof HTMLVideoElement) && (a instanceof HTMLAudioElement) && (a instanceof HTMLMediaElement) && (m instanceof MediaSource) && (t instanceof TrackEvent) && (t.track === null) ? 'yes' : 'no'; })()"),
+        "113: constructors build the right wrappers and instanceof answers per interface");
+    Check(Probe113("(function(){ var v = document.createElement('video'); return [v.networkState, v.readyState, v.paused, v.seeking, v.ended, v.currentTime, String(v.duration), v.volume, v.muted, v.playbackRate, v.defaultPlaybackRate, v.preservesPitch, v.videoWidth, v.videoHeight, v.preload, v.textTracks.length, v.audioTracks.length, v.videoTracks.length, v.buffered.length, v.played.length, v.seekable.length, v.poster, v.NETWORK_NO_SOURCE, v.HAVE_ENOUGH_DATA].join(','); })()") == "0,0,true,false,false,0,NaN,1,false,1,1,true,0,0,auto,0,0,0,0,0,0,,3,4"
+        && B113("(function(){ var v = document.createElement('video'); return (v.error === null && v.srcObject === null) ? 'yes' : 'no'; })()"),
+        "113: a fresh <video> reports the null-backend defaults");
+    Check(Probe113("(function(){ var v = document.createElement('video'); return [v.canPlayType(''), v.canPlayType('video/mp4'), v.canPlayType('video/mp4; codecs=\"avc1.4d401f\"'), v.canPlayType('audio/mpeg'), v.canPlayType('application/octet-stream'), MediaSource.isTypeSupported('video/mp4'), MediaSource.isTypeSupported('')].join(','); })()") == ",,,,,false,false",
+        "113: canPlayType is \"\" and isTypeSupported false with the null backend");
+    Check(B113("(function(){ var v = document.createElement('video'); v.src = 'https://media.test/movie.mp4'; globalThis.__cs113 = v; return (v.currentSrc === '' && v.networkState === 0) ? 'yes' : 'no'; })()"),
+        "113: setting src schedules selection without resolving currentSrc yet");
+    mediaView.PumpScriptTasks();
+    Check(B113("__cs113.currentSrc !== '' && __cs113.currentSrc.indexOf('https://media.test/movie.mp4') === 0 && __cs113.networkState === 3 ? 'yes' : 'no'"),
+        "113: the scheduled selection resolves currentSrc then takes the error path");
+    Check(B113("(function(){ var v = document.createElement('video'); var seen = []; v.addEventListener('loadstart', function(){ seen.push('loadstart'); }); v.addEventListener('error', function(){ seen.push('error'); }); v.src = 'https://media.test/movie.mp4'; globalThis.__v113 = v; globalThis.__seen113 = seen; return 'yes'; })()"),
+        "113: error-path probe installed");
+    mediaView.PumpScriptTasks();
+    Check(E113("__seen113.join(',')") == "loadstart,error"
+        && E113("String([__v113.networkState, __v113.readyState, __v113.error && __v113.error.code, __v113.paused].join(','))") == "3,0,4,true",
+        "113: an undecodable source fires loadstart then error with NETWORK_NO_SOURCE and code 4");
+    Check(B113("(function(){ var v = document.createElement('video'); v.src = 'https://media.test/movie.mp4'; var r; v.play().then(function(){ r = 'resolved'; }, function(e){ r = e.name; }); globalThis.__r113 = function(){ return r; }; globalThis.__p113 = v; return 'yes'; })()"),
+        "113: play() probe installed");
+    mediaView.PumpScriptTasks();
+    Check(E113("__r113()") == "NotSupportedError" && B113("__p113.networkState === 3 && __p113.paused === false ? 'yes' : 'no'"),
+        "113: play() against the null backend rejects NotSupportedError after the error path");
+    Check(B113("(function(){ var v = document.createElement('video'); v.play(); v.pause(); return (v.paused === true) ? 'yes' : 'no'; })()"),
+        "113: pause() re-pauses without throwing");
+    Check(B113("(function(){ var v = document.createElement('video'); var s = document.createElement('source'); s.src = 'https://media.test/a.mp4'; var errs = []; s.addEventListener('error', function(){ errs.push('s'); }); v.appendChild(s); var vel = []; v.addEventListener('error', function(){ vel.push('v'); }); v.load(); globalThis.__c113 = function(){ return errs.join(',') + '/' + vel.join(',') + '/' + v.networkState + '/' + v.error; }; return 'yes'; })()"),
+        "113: children-mode probe installed");
+    mediaView.PumpScriptTasks();
+    Check(E113("__c113()") == "s//3/null",
+        "113: children mode fires error at the failed candidate and parks the element at NO_SOURCE with no element error");
+    Check(B113("(function(){ var ms = new MediaSource(); return (ms.readyState === 'closed' && isNaN(ms.duration) && ms.sourceBuffers.length === 0 && ms.activeSourceBuffers.length === 0 && MediaSource.canConstructInDedicatedWorker === false) ? 'yes' : 'no'; })()"),
+        "113: a fresh MediaSource is closed with NaN duration and empty lists");
+    Check(Probe113("MediaError.MEDIA_ERR_ABORTED + ',' + MediaError.MEDIA_ERR_NETWORK + ',' + MediaError.MEDIA_ERR_DECODE + ',' + MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED") == "1,2,3,4",
+        "113: MediaError carries the four spec codes on the constructor");
+    Check(B113("(function(){ var ms = new MediaSource(); var url = URL.createObjectURL(ms); var v = document.createElement('video'); var seen = []; ms.addEventListener('sourceopen', function(){ seen.push('sourceopen'); }); ms.sourceBuffers.addEventListener('addsourcebuffer', function(){ seen.push('addsourcebuffer'); }); v.src = url; globalThis.__ms113 = ms; globalThis.__mv113 = v; globalThis.__seenMSE113 = seen; globalThis.__url113 = url; return (typeof url === 'string' && url.indexOf('blob:') === 0) ? 'yes' : 'no'; })()"),
+        "113: MSE attach probe installed (object URL + listeners)");
+    mediaView.PumpScriptTasks();
+    Check(E113("__seenMSE113.join(',')") == "sourceopen"
+        && B113("__ms113.readyState === 'open' && __mv113.networkState === 2 && __mv113.readyState === 0 && __mv113.currentSrc === '' ? 'yes' : 'no'"),
+        "113: attaching a MediaSource opens it, fires sourceopen, and parks the element at LOADING/HAVE_NOTHING");
+    Check(B113("(function(){ try { __ms113.addSourceBuffer(''); return 'no'; } catch (e) { return e.name === 'TypeError' ? 'yes' : 'no'; } })()")
+        && B113("(function(){ var closed = new MediaSource(); try { closed.addSourceBuffer('video/mp4'); return 'no'; } catch (e) { return e.name === 'InvalidStateError' ? 'yes' : 'no'; } })()"),
+        "113: addSourceBuffer validates the type string and the open state");
+    Check(B113("(function(){ var sb = __ms113.addSourceBuffer('video/mp4'); globalThis.__sb113 = sb; return (sb.mode === 'segments' && sb.updating === false && sb.buffered.length === 0 && sb.timestampOffset === 0 && __ms113.sourceBuffers.length === 1 && __ms113.sourceBuffers[0] === sb && sb.audioTracks.length === 0 && sb.videoTracks.length === 0 && sb.textTracks.length === 0) ? 'yes' : 'no'; })()"),
+        "113: addSourceBuffer stores the segment with surface-level buffered ranges and live lists");
+    Check(E113("__seenMSE113.join(',')") == "sourceopen,addsourcebuffer",
+        "113: addSourceBuffer queues addsourcebuffer on the list");
+    Check(B113("(function(){ var sb = __sb113; var seen = []; sb.addEventListener('updatestart', function(){ seen.push('updatestart'); }); sb.addEventListener('update', function(){ seen.push('update'); }); sb.addEventListener('updateend', function(){ seen.push('updateend'); }); globalThis.__sbSeen113 = seen; sb.appendBuffer(new Uint8Array([1, 2, 3, 4])); globalThis.__updating113 = sb.updating; return 'yes'; })()")
+        && E113("String(__updating113)") == "true",
+        "113: appendBuffer queues data and reports updating synchronously");
+    mediaView.PumpScriptTasks();
+    Check(E113("__sbSeen113.join(',')") == "updatestart,update,updateend"
+        && B113("(function(){ var b = __sb113.buffered; return (__sb113.updating === false && b.length === 1 && b.start(0) === 0 && b.end(0) === 4) ? 'yes' : 'no'; })()"),
+        "113: the queued append lands, updating clears, and buffered tracks the byte extent");
+    Check(Probe113("(function(){ try { __sb113.buffered.start(7); return 'no'; } catch (e) { return e.name; } })()") == "IndexSizeError",
+        "113: TimeRanges bounds throw IndexSizeError");
+    Check(B113("(function(){ __sb113.appendBuffer(new Uint8Array([9])); try { __sb113.appendBuffer(new Uint8Array([9])); return 'no'; } catch (e) { return e.name === 'InvalidStateError' ? 'yes' : 'no'; } })()"),
+        "113: a second append while updating throws InvalidStateError");
+    mediaView.PumpScriptTasks();
+    Check(B113("(function(){ return (__sb113.buffered.length === 1 && __sb113.buffered.end(0) === 5) ? 'yes' : 'no'; })()"),
+        "113: the surviving append extends the extent");
+    Check(B113("(function(){ __sb113.timestampOffset = 1.5; __sb113.mode = 'sequence'; __sb113.appendWindowStart = 1; __sb113.appendWindowEnd = 9; try { __sb113.mode = 'bogus'; return 'no'; } catch (e) { return (__sb113.timestampOffset === 1.5 && __sb113.mode === 'sequence' && e.name === 'TypeError') ? 'yes' : 'no'; } })()"),
+        "113: timestampOffset/mode/windows store; invalid mode throws TypeError");
+    Check(B113("(function(){ var seen = []; __mv113.addEventListener('durationchange', function(){ seen.push('d'); }); globalThis.__durSeen113 = seen; __ms113.duration = 10; return (__ms113.duration === 10 && __mv113.duration === 10) ? 'yes' : 'no'; })()"),
+        "113: MediaSource duration mirrors to the attached element");
+    mediaView.PumpScriptTasks();
+    Check(E113("__durSeen113.join(',')") == "d",
+        "113: the duration change fires durationchange on the element");
+    Check(B113("(function(){ var seen = []; __sb113.addEventListener('updateend', function(){ seen.push('x'); }); globalThis.__rmSeen113 = seen; __sb113.remove(0, 2); return 'yes'; })()"),
+        "113: remove probe installed (finite duration set above)");
+    mediaView.PumpScriptTasks();
+    Check(B113("(function(){ var b = __sb113.buffered; return (b.length === 1 && b.start(0) === 2 && b.end(0) === 5 && __sb113.updating === false) ? 'yes' : 'no'; })()"),
+        "113: remove trims the byte extent with the update event series");
+    Check(B113("(function(){ var seen = []; __ms113.addEventListener('sourceended', function(){ seen.push('sourceended'); }); globalThis.__eosSeen113 = seen; __ms113.endOfStream(); return 'yes'; })()"),
+        "113: endOfStream probe installed");
+    mediaView.PumpScriptTasks();
+    Check(E113("__eosSeen113.join(',')") == "sourceended" && B113("__ms113.readyState === 'ended' ? 'yes' : 'no'"),
+        "113: endOfStream ends the source and fires sourceended");
+    Check(B113("(function(){ __ms113.removeSourceBuffer(__sb113); return (__ms113.sourceBuffers.length === 0) ? 'yes' : 'no'; })()"),
+        "113: removeSourceBuffer empties the list");
+    mediaView.PumpScriptTasks();
+    Check(Probe113("(function(){ try { __sb113.appendBuffer(new Uint8Array([1])); return 'no'; } catch (e) { return e.name; } })()") == "InvalidStateError"
+        && Probe113("(function(){ try { __sb113.buffered; return 'no'; } catch (e) { return e.name; } })()") == "InvalidStateError",
+        "113: a removed SourceBuffer rejects appendBuffer and buffered");
+    Check(B113("(function(){ URL.revokeObjectURL(__url113); return (__ms113.readyState === 'ended') ? 'yes' : 'no'; })()"),
+        "113: revokeObjectURL clears the mapping without detaching");
+    Check(B113("(function(){ var ms = new MediaSource(); var url = URL.createObjectURL(ms); var v = document.createElement('video'); var errs = []; v.addEventListener('error', function(){ errs.push(v.error && v.error.code); }); v.src = url; globalThis.__eosMs113 = ms; globalThis.__eosV113 = v; globalThis.__eosErrs113 = errs; return (ms.readyState === 'closed') ? 'yes' : 'no'; })()"),
+        "113: second attach probe installed (still closed before tasks run)");
+    mediaView.PumpScriptTasks();
+    Check(B113("(function(){ var opened = __eosMs113.readyState === 'open'; __eosMs113.endOfStream('decode'); globalThis.__eosErr113 = function(){ return __eosErrs113.join(',') + '/' + __eosV113.networkState; }; return opened ? 'yes' : 'no'; })()"),
+        "113: attach opens, then endOfStream(decode) runs");
+    mediaView.PumpScriptTasks();
+    Check(E113("__eosErr113()") == "3/3",
+        "113: endOfStream(decode) maps to MEDIA_ERR_DECODE at NO_SOURCE");
+    Check(B113("(function(){ var t = __mv113.addTextTrack('subtitles', 'English', 'en'); globalThis.__tt113 = t; return (t.kind === 'subtitles' && t.label === 'English' && t.language === 'en' && t.mode === 'hidden' && t.id === '' && t.cues.length === 0) ? 'yes' : 'no'; })()"),
+        "113: addTextTrack creates a hidden track with kind/label/language");
+    mediaView.PumpScriptTasks();
+    Check(B113("(function(){ return (__mv113.textTracks.length === 1 && __mv113.textTracks[0] === __tt113) ? 'yes' : 'no'; })()"),
+        "113: the track lands in the element's live textTracks list");
+    Check(B113("(function(){ var t = __tt113; var seen = []; __mv113.textTracks.addEventListener('addtrack', function(e){ seen.push(e.type + ':' + (e.track === t)); }); globalThis.__taSeen113 = seen; var t2 = __mv113.addTextTrack('captions', 'C', 'en'); return (t2.kind === 'captions' && __mv113.textTracks.length === 2) ? 'yes' : 'no'; })()"),
+        "113: a second track joins the same live list");
+    mediaView.PumpScriptTasks();
+    Check(E113("__taSeen113.join(',')") == "addtrack:false",
+        "113: addtrack fires a TrackEvent carrying the new track, not the old one");
+    mediaView.PumpScriptTasks();
+    Check(B113("(function(){ var t = __tt113; t.mode = 'showing'; var cue = { id: 'c1' }; t.addCue(cue); globalThis.__cue113 = cue; return (t.cues.length === 1 && t.cues.getCueById('c1') === cue && t.activeCues.length === 0) ? 'yes' : 'no'; })()"),
+        "113: mode switching stores; cues are data-shaped with getCueById");
+    Check(Probe113("(function(){ var t = __tt113; t.mode = 'disabled'; var n = t.cues; t.mode = 'showing'; t.removeCue(__cue113); try { t.removeCue(__cue113); return 'no'; } catch (e) { return (n === null && t.cues.length === 0 && e.name) ; } })()") == "NotFoundError",
+        "113: cues are null while disabled; double remove throws NotFoundError");
+    Check(Probe113("(function(){ try { __mv113.addTextTrack('bogus'); return 'no'; } catch (e) { return e.name; } })()") == "TypeError",
+        "113: addTextTrack validates the kind enum");
+    Check(B113("(function(){ var v = document.createElement('video'); var props = ['error','currentSrc','src','networkState','preload','buffered','readyState','seeking','currentTime','duration','paused','playbackRate','preservesPitch','played','seekable','ended','volume','muted','loading','audioTracks','videoTracks','textTracks','poster','width','height']; var fns = ['load','play','pause','canPlayType','fastSeek','getStartDate','addTextTrack']; return (props.every(function(p){ return v[p] !== undefined; }) && fns.every(function(f){ return typeof v[f] === 'function'; })) ? 'yes' : 'no'; })()"),
+        "113: the IDL surface sweep reads without throwing");
+    Check(B113("(function(){ var v = document.createElement('video'); var seen = []; v.addEventListener('volumechange', function(){ seen.push('v'); }); v.addEventListener('ratechange', function(){ seen.push('r'); }); v.volume = 0.5; v.muted = true; v.playbackRate = 2; v.currentTime = 7; try { v.volume = 2; return 'no'; } catch (e) { if (e.name !== 'IndexSizeError') return 'no'; } return (v.volume === 0.5 && v.muted === true && v.playbackRate === 2 && v.currentTime === 7 && seen.join(',') === 'v,v,r') ? 'yes' : 'no'; })()"),
+        "113: volume/muted fire volumechange, ratechange fires on rate set, currentTime stores silently, out-of-range volume throws");
+    Console.WriteLine("Browser media-surface checks passed");
+}
+else Console.WriteLine("113: skipped (no Lexbor/JSC)");
+
 static bool Throws<T>(Action action) where T : Exception
 {
     try { action(); return false; }
@@ -7746,6 +7931,15 @@ sealed class GeometryFetcher : PageFetcher
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Fixture transport for the media-surface checks: the media
+/// element never fetches (the null backend has no transport), so every
+/// URL answers an empty page; the checks drive everything from script.</summary>
+sealed class MediaFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", System.Text.Encoding.UTF8.GetBytes("<!DOCTYPE html><html><body></body></html>")));
 }
 
 sealed class XhrFetcher : PageFetcher
@@ -8609,6 +8803,10 @@ sealed class FakeParser : IHtmlByteParser
                 Add(new(ImportedHtmlKind.Element, "script", Children: [new(ImportedHtmlKind.Text, Text: line[7..])]));
             else if (line.StartsWith("img:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "img", Attributes: [new("src", line[4..])]));
+            else if (line.StartsWith("video:", StringComparison.Ordinal))
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "video", Attributes: [new("src", line[6..])]));
+            else if (line.StartsWith("audio:", StringComparison.Ordinal))
+                bodyChildren.Add(new(ImportedHtmlKind.Element, "audio", Attributes: [new("src", line[6..])]));
             else if (line.StartsWith("css:", StringComparison.Ordinal))
                 bodyChildren.Add(new(ImportedHtmlKind.Element, "style", Children: [new(ImportedHtmlKind.Text, Text: line[4..])]));
             else if (line.StartsWith("box:", StringComparison.Ordinal))

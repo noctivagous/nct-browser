@@ -311,5 +311,32 @@ naming, but the bridge stays neutral for either future adapter.
 - D4 (sourcing direction): the brief says sourcing records prefer GStreamer + MSE; the records actually leave the adapter open (OS media foundation vs bundled library). The bridge is adapter-neutral; the demux->decode->sink naming is the brief's shape only. Flagged here.
 - No other spec-required capability claim was found that the null backend cannot honestly back: every other negative is the spec's own failure step (dedicated failure steps, HAVE_NOTHING seek early-return, play() NotSupportedError).
 
+## Completion diff (2026-12-09, candidate/media-surface)
+
+Implemented (`real`): every row in sections 1, 2, 4-9, 10 (HAVE_NOTHING subset),
+11 (pinned table + never-rise), 12 (pending-promise machinery + play/pause
+paths that the null backend reaches; the unreached resolve/notify arms are
+coded but unreachable), 13 (early-return + fastSeek no-op), 14 (empty lists),
+15 (TextTrackList/TextTrack/addTextTrack/TrackEvent; cue storage opaque),
+16 (extents-backed TimeRanges), 17 (loadstart/abort/emptied/error/play/
+waiting/timeupdate/volumechange/ratechange/mode-change/addtrack/change/
+removetrack/sourceopen/sourceended/sourceclose/updatestart/update/updateend/
+abort fired; the data-needing events never fire), 18 (minus `handle`),
+19 (Window attach/detach; duration/EOS rules projected), 20 (minus
+`changeType` body and parser branches), 21 (SourceBufferList; 10.1/10.2
+empty-active projection; 10.3/11/12 deferred), 22, 23.
+Data-shaped (`data`): cue contents, buffered byte extents, activeCues (empty).
+Named placeholders (`named`): none shipped beyond the deferred list below.
+Deferred (`deferred`, missing by name): HTMLTrackElement/HTMLSourceElement
+element bindings; MediaSourceHandle + srcObject assignment;
+ManagedMediaSource/changeType bodies; workers; in-band track parsing;
+WebVTT/VTTCue; EME/DRM (no surface at all, per brief). N/A rows hold.
+New disagreement found during implementation: D5 —
+`MediaSource.canConstructInDedicatedWorker` returns false (spec text says
+true) because Dedicated workers are pilot-not-built; claiming true would
+advertise a capability the null backend cannot back.
+Gate: Checks 1675 ok (53 new in section 113), ParityChecks 10 passed lines,
+both exit 0 with the null backend active.
+
 
 

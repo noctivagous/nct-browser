@@ -27,7 +27,7 @@ namespace Nct.Browser.Core.JavaScript;
 /// the private data is a GCHandle to the managed target, freed by the class
 /// finalize callback or at binding disposal.
 /// </summary>
-internal sealed class DomBindings : IDisposable
+internal sealed partial class DomBindings : IDisposable
 {
     private const string Lib = "JavaScriptCore";
 
@@ -954,7 +954,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null)
+    public DomBindings(IntPtr context, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IMediaPipelineBackend? mediaBackend = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -973,6 +973,7 @@ internal sealed class DomBindings : IDisposable
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         TraceRej("bindings constructed and registered");
         this.blobUrls = blobUrls;
+        this.mediaBackend = mediaBackend ?? new NullMediaBackend();
         elementClass = CreateClass("NctElement", ElementValues(), ElementFunctions());
         styleClass = CreateStyleClass();
         computedStyleClass = CreateComputedStyleClass();
@@ -1114,6 +1115,7 @@ internal sealed class DomBindings : IDisposable
         if (bindings.disposed) return JSValueMakeUndefined(ctx);
         var args = new IntPtr[count];
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
+        if (host.Name.StartsWith("media", StringComparison.Ordinal)) return bindings.MediaHostDispatch(ctx, host, thisObject, args);
         if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
         if (host.Name == "makeTextDecoder") return bindings.MakeTextDecoderObject(ctx, args, out exception);
         if (host.Name == "makeIntersectionObserver") return bindings.MakeIntersectionObserverObject(ctx, args, out exception);
@@ -2449,6 +2451,12 @@ internal sealed class DomBindings : IDisposable
     private IntPtr UrlCreateObjectURL(IntPtr ctx, IntPtr[] args, out IntPtr exception)
     {
         exception = IntPtr.Zero;
+        // MSE 3.15.1: MediaSource object URLs mint from the media registry.
+        if (args.Length >= 1 && MediaStateOf(args[0]) is MediaSourceState)
+        {
+            var minted = MediaCreateObjectUrl(ctx, args, out _);
+            if (minted != IntPtr.Zero) return minted;
+        }
         if (args.Length < 1 || BlobOf(ctx, args[0]) is not { } blob)
         {
             exception = MakeNamedError("TypeError", "URL.createObjectURL requires a Blob argument.");
@@ -2468,8 +2476,11 @@ internal sealed class DomBindings : IDisposable
     private IntPtr UrlRevokeObjectURL(IntPtr ctx, IntPtr[] args, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (args.Length >= 1 && blobUrls is not null)
-            blobUrls.Revoke(ToManagedString(ctx, args[0]));
+        if (args.Length >= 1 && ToManagedString(ctx, args[0]) is { } url)
+        {
+            MediaRevokeObjectUrl(url);
+            blobUrls?.Revoke(url);
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -4434,7 +4445,8 @@ internal sealed class DomBindings : IDisposable
         ("offsetWidth", getOffsetWidth, null, 2),
         ("offsetHeight", getOffsetHeight, null, 2),
         ("shadowRoot", getShadowRoot, null, 2),
-        ("style", getStyle, null, 2)
+        ("style", getStyle, null, 2),
+        .. MediaElementValues()
     ];
 
     private (string, CallAsFunctionCallback, uint)[] ElementFunctions() =>
@@ -4482,7 +4494,8 @@ internal sealed class DomBindings : IDisposable
         ("close", callDialogClose, 0),
         ("setSelectionRange", callSetSelectionRange, 0),
         ("submit", callSubmitFormElement, 0),
-        ("select", callSelect, 0)
+        ("select", callSelect, 0),
+        .. MediaElementFunctions()
     ];
 
     private static IntPtr GetTagName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -4560,7 +4573,9 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsSrcElement(target.Node)) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "src", ToManagedString(ctx, value)));
+        var ok = Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "src", ToManagedString(ctx, value)));
+        if (ok && exception == IntPtr.Zero) target.Bindings.MediaSrcAttributeSet(target.Node);
+        return ok;
     }
 
     // ---- form controls: value / focus / activation through the bridge ----
@@ -5770,6 +5785,11 @@ internal sealed class DomBindings : IDisposable
             var oldValue = target.Node.GetAttribute(name);
             Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, name, value));
             if (exception == IntPtr.Zero && oldValue != value) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, value);
+            // WHATWG 4.8.11 attribute-change steps: setting src (non-null)
+            // on a media element invokes the load algorithm.
+            if (exception == IntPtr.Zero && value is not null &&
+                name is not null && name.Equals("src", StringComparison.OrdinalIgnoreCase))
+                target.Bindings.MediaSrcAttributeSet(target.Node);
         }
         return JSValueMakeUndefined(ctx);
     }
@@ -7394,7 +7414,13 @@ internal sealed class DomBindings : IDisposable
         var state = new EventState { Type = type, TargetNode = target, Bindings = this, Bubbles = true, Cancelable = true };
         var handle = GCHandle.Alloc(state);
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
-        return DispatchEventObject(state, eventObject, honorBubbles: false);
+        var result = DispatchEventObject(state, eventObject, honorBubbles: false);
+        // WHATWG 4.8.11: parser-inserted media elements run resource
+        // selection at document load (no load-image pass exists for
+        // media, so the bindings scan here, like StartImageCollection).
+        if (!disposed && type == "DOMContentLoaded" && target == document.DocumentNode)
+            ScanMediaElementsForSelection();
+        return result;
     }
 
     /// <summary>Delivers an event object to listeners along the
@@ -7525,12 +7551,13 @@ internal sealed class DomBindings : IDisposable
         var eventPrototype = MakeInterface("Event", IntPtr.Zero, InterfaceKind.Event);
         MakeInterface("CustomEvent", eventPrototype, InterfaceKind.CustomEvent);
         MakeInterface("PromiseRejectionEvent", eventPrototype, InterfaceKind.PromiseRejectionEvent);
+        InstallMedia(htmlElementPrototype, eventTargetPrototype, eventPrototype);
     }
 
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, MediaVideo, MediaAudio, MediaSourceCtor, TrackEventCtor }
 
     /// <summary>Creates an interface constructor and its prototype.
     /// The constructor is a real JavaScript function, evaluated from
@@ -7553,6 +7580,10 @@ internal sealed class DomBindings : IDisposable
             InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
             InterfaceKind.Text => "(function Text(data) { return __nctConstructText(data); })",
             InterfaceKind.Comment => "(function Comment(data) { return __nctConstructComment(data); })",
+            InterfaceKind.MediaVideo => "(function HTMLVideoElement() { return __nctConstructMediaElement('video', new.target); })",
+            InterfaceKind.MediaAudio => "(function HTMLAudioElement() { return __nctConstructMediaElement('audio', new.target); })",
+            InterfaceKind.MediaSourceCtor => "(function MediaSource() { return __nctConstructMediaSource(); })",
+            InterfaceKind.TrackEventCtor => "(function TrackEvent(type, init) { return __nctConstructTrackEvent(type, init); })",
             _ => $"(function {name}() {{ throw new TypeError('Illegal constructor'); }})",
         });
         interfaceNames[ctor] = name;
@@ -8137,6 +8168,13 @@ internal sealed class DomBindings : IDisposable
         var obj = args[0];
         if (obj == JSContextGetGlobalObject(ctx))
             return JSValueMakeBoolean(ctx, name == "EventTarget");
+        // MSE / track / TimeRanges / MediaError / TrackEvent objects
+        // (class instances and array-backed lists alike).
+        try
+        {
+            if (MediaInstanceOf(obj, name)) return JSValueMakeBoolean(ctx, true);
+        }
+        catch (InvalidCastException) { }
         if (name == "NodeList")
             return JSValueMakeBoolean(ctx, JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctNodeList")));
         if (name == "HTMLCollection")
@@ -8153,12 +8191,19 @@ internal sealed class DomBindings : IDisposable
         if (target is not null)
         {
             var node = target.Node;
+            var isMediaTag = node.Kind == BrowserNodeKind.Element && node.Name is { } mediaTag &&
+                (mediaTag.Equals("video", StringComparison.OrdinalIgnoreCase) || mediaTag.Equals("audio", StringComparison.OrdinalIgnoreCase));
+            var isVideo = isMediaTag && node.Name is { } vn && vn.Equals("video", StringComparison.OrdinalIgnoreCase);
+            var isAudio = isMediaTag && node.Name is { } an && an.Equals("audio", StringComparison.OrdinalIgnoreCase);
             return JSValueMakeBoolean(ctx, name switch
             {
                 "EventTarget" or "Node" => true,
                 "Document" => node.Kind == BrowserNodeKind.Document,
                 "Element" => node.Kind == BrowserNodeKind.Element,
                 "HTMLElement" => node.Kind == BrowserNodeKind.Element && !InSvgSubtree(node),
+                "HTMLMediaElement" => isMediaTag,
+                "HTMLVideoElement" => isVideo,
+                "HTMLAudioElement" => isAudio,
                 "ShadowRoot" => node.Kind == BrowserNodeKind.Element && target.Bindings.document.HostOf(node) is not null,
                 "CharacterData" => node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment,
                 "Text" => node.Kind == BrowserNodeKind.Text,
@@ -12050,6 +12095,18 @@ internal sealed class DomBindings : IDisposable
         timerCallbacks.Clear();
         foreach (var obj in hostFunctionObjects) JSValueUnprotect(context, obj);
         hostFunctionObjects.Clear();
+        foreach (var obj in mediaWrappers) if (obj != IntPtr.Zero) JSValueUnprotect(context, obj);
+        mediaWrappers.Clear();
+        foreach (var obj in mediaCues) if (obj != IntPtr.Zero) JSValueUnprotect(context, obj);
+        mediaCues.Clear();
+        foreach (var (resolve, reject) in mediaPending)
+        {
+            if (resolve != IntPtr.Zero) JSValueUnprotect(context, resolve);
+            if (reject != IntPtr.Zero) JSValueUnprotect(context, reject);
+        }
+        mediaPending.Clear();
+        mediaStates.Clear();
+        mediaObjectUrls.Clear();
         foreach (var state in abortSignals)
         {
             JSValueUnprotect(context, state.Wrapper);
