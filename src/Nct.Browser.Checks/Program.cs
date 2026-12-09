@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Security.Cryptography;
 using System.IO;
 using System.Net;
@@ -19986,6 +19986,97 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser letter/word spacing checks passed");
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - spacing checks not run");
+
+// Section 279: a baseline below its line box (negative leading). When
+// an element's used line-height is SMALLER than its font's natural
+// height, CSS splits the negative leading evenly above and below the
+// content area, so the baseline sits OUTSIDE the line-height box --
+// below its bottom when the descent goes negative -- while the line
+// box keeps the used line-height. The kernel.org banner is the live
+// shape: normalize.css sets line-height: 130% on the root, which
+// computes to a 20.8px LENGTH there and inherits as that length into
+// the 48px Oswald banner heading (natural height 73px); Chrome places
+// the heading's link by the unclamped baseline (y = 18 at a 45px line
+// top), while the engine clamped every baseline into [0, line-height]
+// (StrutFrom, ApplyLineHeight and the line builders' item contracts)
+// and placed the link 9.2px high (y = 8.797) with the line box itself
+// correct in both engines. The clamp is gone end to end: StrutFrom and
+// ApplyLineHeight return the half-leading baseline unclamped, and
+// LineBuilder / FlowScaffold / InlineFormatting accept baselines
+// outside [0, height] and take true ascent/descent maxima (a
+// below-box baseline contributes a negative descent instead of
+// flooring the line height at the baseline). The fixture generalises
+// the banner in the shared font environment (Arial): a 48px link
+// under the root's inherited 130% line-height length. Arial at 48px
+// measures ascent 43, descent 10, gap 2 (natural height 55), so the
+// true baseline sits at 43 + (20.8 - 55) / 2 = 25.9 inside the 20.8px
+// line box and the link's box top lands at 25.9 - 43 = -17.1 relative
+// to the line top; the clamped engine put it at 20.8 - 43 = -22.2.
+// Chrome 158 measured on this fixture (kernel-probe/fixture279.html):
+// wrap height 20.797, link top -17.0, link height 53, mixed height
+// 31.797, following block at +20.797, control line 55 -- the pins
+// below hold their 0.75 tolerance against those numbers and the
+// engine's own (identical but for the mixed height, 31.3 against
+// Chrome's 31.797, and the link top, -17.1 against -17.0). The one
+// loose pin is the control link's top: Chrome puts it at +1.0 where
+// the engine puts 0, a 1px ascent-source difference at 48px in this
+// environment, not the placement mechanism this section pins. The
+// fixture has no doctype, so it runs in quirks mode (as the suite's
+// other fixtures do; kernel.org itself is standards-mode, where the
+// clamp was the whole defect): the quirks line-growth term in
+// DocumentLayout also floored a quirks content line's descent at 0
+// where the quirk means the strut term is ABSENT, which alone
+// inflated this fixture's first line box to its baseline (25.9 in
+// place of 20.8) -- that term is now negative infinity, and the
+// first pin below covers it.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var lhPage = """
+        <html><head><style>
+        html { line-height: 130%; }
+        body { margin: 0; font-family: Arial; }
+        #wrap { font-size: 48px; width: 400px; }
+        #after { height: 5px; }
+        #mix { width: 400px; }
+        #mix a { font-size: 48px; }
+        #normal { line-height: normal; width: 400px; }
+        #normal a { font-size: 48px; }
+        </style></head><body>
+        <div id="wrap"><a id="big" href="#">Ag</a></div>
+        <div id="after"></div>
+        <div id="mix">x <a id="mixbig" href="#">Ag</a></div>
+        <div id="normal"><a id="normalbig" href="#">Ag</a></div>
+        </body></html>
+        """;
+    var lhFetch = new StorageFetcher();
+    using var lhView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), lhFetch), lhFetch, networkGrant);
+    await lhView.LoadBytesAsync(Encoding.UTF8.GetBytes(lhPage));
+    lhView.Relayout(800, 600);
+    (double W, double H, double X, double Y) LhBox(string id)
+    {
+        var node = lhView.Document!.Descendants(lhView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = lhView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return (box.Width, box.Height, box.X, box.Y);
+    }
+    bool LhNear(double actual, double expected) => Math.Abs(actual - expected) <= 0.75;
+    bool LhNearLoose(double actual, double expected) => Math.Abs(actual - expected) <= 1.25;
+    Check(LhNear(LhBox("wrap").H, 20.8),
+        $"279: the line box keeps the inherited line-height length (130% of the 16px root = 20.8) under a 48px font whose natural height is 55 (wrap h={LhBox("wrap").H:F3})");
+    Check(LhNear(LhBox("big").H, 53),
+        $"279: the link's content height is the font's ascent + descent (43 + 10 = 53), not the line-height (link h={LhBox("big").H:F3})");
+    Check(LhNear(LhBox("big").Y - LhBox("wrap").Y, -17.1),
+        $"279: the link is placed by the unclamped baseline -- top = baseline 25.9 - ascent 43 = -17.1 rel the line top (got {LhBox("big").Y - LhBox("wrap").Y:F3}; the clamped engine gave -22.2)");
+    Check(LhNear(LhBox("after").Y - LhBox("wrap").Y, 20.8),
+        $"279: the following block is not pushed by the overflowing content (after y rel = {LhBox("after").Y - LhBox("wrap").Y:F3})");
+    Check(LhNear(LhBox("mix").H, 31.3),
+        $"279: on a mixed line the 16px strut's descent (20.8 - 15.4 = 5.4) extends the line box below the big link's negative descent -- height = 25.9 + 5.4 = 31.3 (got {LhBox("mix").H:F3})");
+    Check(LhNear(LhBox("mixbig").Y - LhBox("mix").Y, -17.1),
+        $"279: the big link on the mixed line is placed by the same unclamped baseline (top rel = {LhBox("mixbig").Y - LhBox("mix").Y:F3})");
+    Check(LhNear(LhBox("normal").H, 55) && LhNearLoose(LhBox("normalbig").Y - LhBox("normal").Y, 0),
+        $"279: control -- line-height: normal is unchanged: the line takes the natural height 55 and the link sits at its top (h={LhBox("normal").H:F3}, top rel = {LhBox("normalbig").Y - LhBox("normal").Y:F3})");
+    Console.WriteLine("Browser negative-leading baseline checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks not run");
 
 
 
