@@ -20865,7 +20865,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks not run");
 
-// Section 286: HTML named character references (HTML Standard §13.5;
+// Section 286: HTML named character references (HTML Standard section 13.5;
 // the WHATWG entities table, entities.json, fetched 2026-12-09,
 // SHA-256 D741D877AC77C4194C4AD526B5B4A19AEF8DFE411AB840A466891CDBB9F362E6
 // -- provenance: the fetch checklist (checklist-entities.md, candidate/html-entities worktree)
