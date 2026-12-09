@@ -1889,6 +1889,8 @@ internal sealed class DomBindings : IDisposable
             "customElements.whenDefined" => bindings.CustomElementsWhenDefined(ctx, args),
             "makeTextEncoder" => bindings.MakeTextEncoderObject(ctx),
             "makeXhr" => bindings.MakeXhrObject(ctx),
+            "makePath2D" => bindings.CanvasMakePath2D(ctx, host, args),
+            "makeImageData" => bindings.CanvasMakeImageData(ctx, host, args),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
             "windowPostMessage" => bindings.PostMessage(ctx, args, out exception),
             "requestAnimationFrame" => bindings.RequestAnimationFrame(ctx, args),
@@ -10956,8 +10958,8 @@ internal sealed class DomBindings : IDisposable
         if (canvasStates.TryGetValue(node.Id, out var existing)) return existing;
         var width = 300;
         var height = 150;
-        if (node.GetAttribute("width") is { } w && int.TryParse(w, out var wv) && wv > 0) width = wv;
-        if (node.GetAttribute("height") is { } h && int.TryParse(h, out var hv) && hv > 0) height = hv;
+        if (node.GetAttribute("width") is { } w && int.TryParse(w, out var wv) && wv >= 0) width = wv;
+        if (node.GetAttribute("height") is { } h && int.TryParse(h, out var hv) && hv >= 0) height = hv;
         if (!canvas.EnsureStore(node.Id, width, height)) return null;
         var state = new CanvasState { Node = node, StoreWidth = width, StoreHeight = height };
         canvasStates[node.Id] = state;
@@ -11246,9 +11248,10 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
-    // roundRect records as move/line/arc ops. A negative radius
-    // throws RangeError; a non-finite radius is treated as zero and
-    // non-finite box args ignore the call.
+    // roundRect records as move/line/arc ops. The radii resolve to
+    // four (rx, ry) corner pairs; a negative radius or an empty or
+    // overlong list throws RangeError, while a non-finite box arg
+    // or radius ignores the call.
     private IntPtr CanvasRoundRect(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not CanvasState s || args.Length < 4) return JSValueMakeUndefined(ctx);
@@ -11256,72 +11259,85 @@ internal sealed class DomBindings : IDisposable
         var w = CanvasNum(ctx, args, 2); var h = CanvasNum(ctx, args, 3);
         if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(w) || !double.IsFinite(h))
             return JSValueMakeUndefined(ctx);
-        double[] radii;
+        (double X, double Y)[]? radii;
         try { radii = CanvasRoundRadii(ctx, args.Length > 4 ? args[4] : IntPtr.Zero); }
-        catch (ArgumentException)
+        catch (ArgumentException ex)
         {
-            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("RangeError", "roundRect: radius is negative.");
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("RangeError", "roundRect: " + ex.Message);
             return JSValueMakeUndefined(ctx);
         }
-        if (radii.Any(v => !double.IsFinite(v))) radii = [0, 0, 0, 0];
+        if (radii is null) return JSValueMakeUndefined(ctx);
         CanvasRecordRoundRect(s.PathOps, x, y, w, h, radii);
         return JSValueMakeUndefined(ctx);
     }
 
-    // Records a clamped roundRect as move/line/arc ops.
-    private static void CanvasRecordRoundRect(List<CanvasPathOp> ops, double x, double y, double w, double h, double[] radii)
+    // Records a clamped roundRect as move/line/arc ops. When shared
+    // edges are shorter than their corner pairs, every corner
+    // scales by the single smallest ratio that fits.
+    private static void CanvasRecordRoundRect(List<CanvasPathOp> ops, double x, double y, double w, double h, (double X, double Y)[] radii)
     {
-        // Clamp shared-edge pairs so corners cannot overlap.
-        double top = radii[0] + radii[1], bottom = radii[3] + radii[2];
-        double left = radii[0] + radii[3], right = radii[1] + radii[2];
-        if (w >= 0)
-        {
-            if (top > w && top > 0) { radii[0] *= w / top; radii[1] *= w / top; }
-            if (bottom > w && bottom > 0) { radii[3] *= w / bottom; radii[2] *= w / bottom; }
-        }
-        if (h >= 0)
-        {
-            if (left > h && left > 0) { radii[0] *= h / left; radii[3] *= h / left; }
-            if (right > h && right > 0) { radii[1] *= h / right; radii[2] *= h / right; }
-        }
-        var (tl, tr, br, bl) = (radii[0], radii[1], radii[2], radii[3]);
-        ops.Add(new('M', x + tl, y));
-        ops.Add(new('L', x + w - tr, y));
-        if (tr > 0) ops.Add(CanvasPathOp.Arc(x + w - tr, y + tr, tr, -Math.PI / 2, 0, false));
-        ops.Add(new('L', x + w, y + h - br));
-        if (br > 0) ops.Add(CanvasPathOp.Arc(x + w - br, y + h - br, br, 0, Math.PI / 2, false));
-        ops.Add(new('L', x + bl, y + h));
-        if (bl > 0) ops.Add(CanvasPathOp.Arc(x + bl, y + h - bl, bl, Math.PI / 2, Math.PI, false));
-        ops.Add(new('L', x, y + tl));
-        if (tl > 0) ops.Add(CanvasPathOp.Arc(x + tl, y + tl, tl, Math.PI, Math.PI * 1.5, false));
+        var aw = Math.Abs(w); var ah = Math.Abs(h);
+        double top = radii[0].X + radii[1].X, bottom = radii[3].X + radii[2].X;
+        double left = radii[0].Y + radii[3].Y, right = radii[1].Y + radii[2].Y;
+        var scale = 1.0;
+        if (top > aw && top > 0) scale = Math.Min(scale, aw / top);
+        if (bottom > aw && bottom > 0) scale = Math.Min(scale, aw / bottom);
+        if (left > ah && left > 0) scale = Math.Min(scale, ah / left);
+        if (right > ah && right > 0) scale = Math.Min(scale, ah / right);
+        var corners = radii.Select(c => (X: c.X * scale, Y: c.Y * scale)).ToArray();
+        var (tl, tr, br, bl) = (corners[0], corners[1], corners[2], corners[3]);
+        ops.Add(new('M', x + tl.X, y));
+        ops.Add(new('L', x + w - tr.X, y));
+        if (tr.X > 0 && tr.Y > 0) ops.Add(CanvasPathOp.Ellipse(x + w - tr.X, y + tr.Y, tr.X, tr.Y, 0, -Math.PI / 2, 0, false));
+        ops.Add(new('L', x + w, y + h - br.Y));
+        if (br.X > 0 && br.Y > 0) ops.Add(CanvasPathOp.Ellipse(x + w - br.X, y + h - br.Y, br.X, br.Y, 0, 0, Math.PI / 2, false));
+        ops.Add(new('L', x + bl.X, y + h));
+        if (bl.X > 0 && bl.Y > 0) ops.Add(CanvasPathOp.Ellipse(x + bl.X, y + h - bl.Y, bl.X, bl.Y, 0, Math.PI / 2, Math.PI, false));
+        ops.Add(new('L', x, y + tl.Y));
+        if (tl.X > 0 && tl.Y > 0) ops.Add(CanvasPathOp.Ellipse(x + tl.X, y + tl.Y, tl.X, tl.Y, 0, Math.PI, Math.PI * 1.5, false));
         ops.Add(new('Z', 0, 0));
     }
 
-    // Normalizes the roundRect radii argument to [tl, tr, br, bl];
-    // throws ArgumentException on a negative radius.
-    private static double[] CanvasRoundRadii(IntPtr ctx, IntPtr value)
+    // Normalizes the roundRect radii argument to [tl, tr, br, bl]
+    // corner (rx, ry) pairs. Each entry is a number (a uniform
+    // radius) or an {x, y} DOMPointInit; a bare {x, y} object
+    // applies to all four corners, and other primitives convert as
+    // numbers. Returns null when a radius is non-finite (the call
+    // is ignored); throws ArgumentException on a negative radius
+    // or a list with zero or more than four entries (RangeError).
+    private static (double X, double Y)[]? CanvasRoundRadii(IntPtr ctx, IntPtr value)
     {
-        if (value == IntPtr.Zero) return [0, 0, 0, 0];
-        if (JSValueIsNumber(ctx, value)) return ExpandRadii([JSValueToNumber(ctx, value, out _)]);
-        var radiiLength = JSValueIsObject(ctx, value) ? GetNamedProp(ctx, value, "length") : IntPtr.Zero;
-        if (radiiLength != IntPtr.Zero && !JSValueIsUndefined(ctx, radiiLength))
+        var none = new[] { (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0) };
+        if (value == IntPtr.Zero || JSValueIsUndefined(ctx, value)) return none;
+        if (JSValueIsObject(ctx, value))
         {
-            var n = (int)Math.Clamp(JSValueToNumber(ctx, radiiLength, out _), 0, 4);
-            if (n > 0)
+            var radiiLength = GetNamedProp(ctx, value, "length");
+            if (radiiLength != IntPtr.Zero && !JSValueIsUndefined(ctx, radiiLength))
             {
-                var list = new double[n];
+                var n = (int)JSValueToNumber(ctx, radiiLength, out _);
+                if (n <= 0 || n > 4) throw new ArgumentException("radii list must have 1 to 4 entries.");
+                var list = new (double, double)[n];
                 for (var i = 0; i < n; i++)
                 {
                     var item = JSObjectGetPropertyAtIndex(ctx, value, (uint)i, out _);
-                    list[i] = item == IntPtr.Zero ? 0 : JSValueToNumber(ctx, item, out _);
+                    if (CanvasRoundRadiusItem(ctx, item) is not { } pair) return null;
+                    list[i] = pair;
                 }
-                return ExpandRadii(list);
+                return ExpandPairs(list);
             }
+            if (CanvasRoundRadiusPoint(ctx, value) is { } single) return [single, single, single, single];
+            var fallback = JSValueToNumber(ctx, value, out _);
+            if (!double.IsFinite(fallback)) return null;
+            if (fallback < 0) throw new ArgumentException("radius is negative.");
+            return [(fallback, fallback), (fallback, fallback), (fallback, fallback), (fallback, fallback)];
         }
-        return [0, 0, 0, 0];
-        static double[] ExpandRadii(double[] list)
+        var uniform = JSValueToNumber(ctx, value, out _);
+        if (!double.IsFinite(uniform)) return null;
+        if (uniform < 0) throw new ArgumentException("radius is negative.");
+        return [(uniform, uniform), (uniform, uniform), (uniform, uniform), (uniform, uniform)];
+        static (double, double)[] ExpandPairs((double, double)[] list)
         {
-            if (list.Any(v => v < 0)) throw new ArgumentException("negative radius");
+            if (list.Any(c => c.Item1 < 0 || c.Item2 < 0)) throw new ArgumentException("radius is negative.");
             return list.Length switch
             {
                 1 => [list[0], list[0], list[0], list[0]],
@@ -11330,6 +11346,33 @@ internal sealed class DomBindings : IDisposable
                 _ => [list[0], list[1], list[2], list[3]],
             };
         }
+    }
+
+    // Reads one radii entry: a number is a uniform radius, an
+    // object is an {x, y} DOMPointInit; null when non-finite.
+    private static (double X, double Y)? CanvasRoundRadiusItem(IntPtr ctx, IntPtr item)
+    {
+        if (item == IntPtr.Zero || JSValueIsUndefined(ctx, item)) return (0, 0);
+        if (JSValueIsObject(ctx, item)) return CanvasRoundRadiusPoint(ctx, item);
+        var n = JSValueToNumber(ctx, item, out _);
+        if (!double.IsFinite(n)) return null;
+        return (n, n);
+    }
+
+    // Reads an {x, y} DOMPointInit (missing coordinates default to
+    // 0); null when a present coordinate is non-finite, or when
+    // neither coordinate is present.
+    private static (double X, double Y)? CanvasRoundRadiusPoint(IntPtr ctx, IntPtr value)
+    {
+        var xProp = GetNamedProp(ctx, value, "x");
+        var yProp = GetNamedProp(ctx, value, "y");
+        var hasX = xProp != IntPtr.Zero && !JSValueIsUndefined(ctx, xProp);
+        var hasY = yProp != IntPtr.Zero && !JSValueIsUndefined(ctx, yProp);
+        if (!hasX && !hasY) return null;
+        var x = hasX ? JSValueToNumber(ctx, xProp, out _) : 0;
+        var y = hasY ? JSValueToNumber(ctx, yProp, out _) : 0;
+        if (!double.IsFinite(x) || !double.IsFinite(y)) return null;
+        return (x, y);
     }
 
     private IntPtr CanvasSaveRestore(IntPtr ctx, HostFunction host, bool save)
@@ -11388,27 +11431,36 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
-    // Resolves (ops, fillRule, nextArg) for fill/stroke/clip/hit:
-    // an optional leading Path2D selects its ops, an optional rule
-    // string selects the fill rule (invalid rules are ignored).
-    private (List<CanvasPathOp> Ops, string Rule, int Next) CanvasResolvePath(IntPtr ctx, CanvasState s, IntPtr[] args)
+    // Resolves (ops, fillRule, nextArg) for fill/stroke/clip: an
+    // optional leading Path2D selects its ops, an optional rule
+    // string selects the fill rule. The rule is a WebIDL enum, so a
+    // present-but-invalid value raises TypeError (Error is set).
+    private (List<CanvasPathOp> Ops, string Rule, int Next, string? Error) CanvasResolvePath(IntPtr ctx, CanvasState s, IntPtr[] args)
     {
         var ops = s.PathOps;
         var at = 0;
         if (args.Length > 0 && Path2DOf(args[0]) is { } p2d) { ops = p2d.Ops; at = 1; }
         var rule = "nonzero";
-        if (args.Length > at && JSValueIsString(ctx, args[at]) && ToManagedString(ctx, args[at]) is { } text)
+        string? error = null;
+        if (args.Length > at && !JSValueIsUndefined(ctx, args[at]))
         {
+            var text = ToManagedString(ctx, args[at]);
             if (text is "nonzero" or "evenodd") rule = text;
+            else error = "fill rule must be 'nonzero' or 'evenodd'.";
             at++;
         }
-        return (ops, rule, at);
+        return (ops, rule, at, error);
     }
 
     private IntPtr CanvasPathPaint(IntPtr ctx, HostFunction host, IntPtr[] args, bool stroke)
     {
         if (host.State is not CanvasState s || canvas is null) return JSValueMakeUndefined(ctx);
-        var (ops, rule, _) = CanvasResolvePath(ctx, s, args);
+        var (ops, rule, _, error) = CanvasResolvePath(ctx, s, args);
+        if (error is not null)
+        {
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", error);
+            return JSValueMakeUndefined(ctx);
+        }
         if (stroke) canvas.StrokePath(s.Node.Id, ops, CanvasStrokeOf(s));
         else canvas.FillPath(s.Node.Id, ops, rule, CanvasFillOf(s));
         return JSValueMakeUndefined(ctx);
@@ -11417,7 +11469,12 @@ internal sealed class DomBindings : IDisposable
     private IntPtr CanvasClip(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not CanvasState s || canvas is null) return JSValueMakeUndefined(ctx);
-        var (ops, rule, _) = CanvasResolvePath(ctx, s, args);
+        var (ops, rule, _, error) = CanvasResolvePath(ctx, s, args);
+        if (error is not null)
+        {
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", error);
+            return JSValueMakeUndefined(ctx);
+        }
         canvas.ClipPath(s.Node.Id, ops, rule);
         return JSValueMakeUndefined(ctx);
     }
@@ -11445,9 +11502,22 @@ internal sealed class DomBindings : IDisposable
     private IntPtr CanvasHitTest(IntPtr ctx, HostFunction host, IntPtr[] args, bool stroke)
     {
         if (host.State is not CanvasState s || canvas is null) return JSValueMakeBoolean(ctx, false);
-        var (ops, rule, at) = CanvasResolvePath(ctx, s, args);
+        var ops = s.PathOps;
+        var at = 0;
+        if (args.Length > 0 && Path2DOf(args[0]) is { } p2d) { ops = p2d.Ops; at = 1; }
         var x = CanvasNum(ctx, args, at); var y = CanvasNum(ctx, args, at + 1);
         if (!double.IsFinite(x) || !double.IsFinite(y)) return JSValueMakeBoolean(ctx, false);
+        var rule = "nonzero";
+        if (args.Length > at + 2 && !JSValueIsUndefined(ctx, args[at + 2]))
+        {
+            var text = ToManagedString(ctx, args[at + 2]);
+            if (text is "nonzero" or "evenodd") rule = text;
+            else
+            {
+                host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", "fill rule must be 'nonzero' or 'evenodd'.");
+                return JSValueMakeBoolean(ctx, false);
+            }
+        }
         return JSValueMakeBoolean(ctx, canvas.HitPath(s.Node.Id, ops, rule, x, y, stroke, CanvasStrokeOf(s)));
     }
 
@@ -11566,19 +11636,15 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
-    // setLineDash: non-finite values ignore the call; a negative
-    // value throws SyntaxError; an odd list is concatenated with
-    // itself. getLineDash returns a copy.
+    // setLineDash: non-finite or negative values ignore the call
+    // (no state change, no exception); an odd list is concatenated
+    // with itself. getLineDash returns a copy.
     private IntPtr CanvasSetLineDash(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not CanvasState s || args.Length < 1) return JSValueMakeUndefined(ctx);
         var dash = CanvasReadDoubles(ctx, args[0]);
         if (dash is null || dash.Any(v => !double.IsFinite(v))) return JSValueMakeUndefined(ctx);
-        if (dash.Any(v => v < 0))
-        {
-            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("SyntaxError", "setLineDash: dash values must not be negative.");
-            return JSValueMakeUndefined(ctx);
-        }
+        if (dash.Any(v => v < 0)) return JSValueMakeUndefined(ctx);
         s.LineDash = new(dash.Length % 2 == 1 ? dash.Concat(dash) : dash);
         return JSValueMakeUndefined(ctx);
     }
@@ -11659,6 +11725,9 @@ internal sealed class DomBindings : IDisposable
         }
     }
 
+    private static void CanvasThrowType(HostFunction host, string message) =>
+        host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", message);
+
     private IntPtr CanvasStyleSet(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not CanvasStyleHook hook || args.Length == 0) return JSValueMakeUndefined(ctx);
@@ -11667,9 +11736,11 @@ internal sealed class DomBindings : IDisposable
         {
             case "lineCap":
                 if (ToManagedString(ctx, args[0]) is { } capText && capText is "butt" or "round" or "square") s.LineCap = capText;
+                else CanvasThrowType(host, "lineCap must be 'butt', 'round' or 'square'.");
                 break;
             case "lineJoin":
                 if (ToManagedString(ctx, args[0]) is { } joinText && joinText is "miter" or "round" or "bevel") s.LineJoin = joinText;
+                else CanvasThrowType(host, "lineJoin must be 'miter', 'round' or 'bevel'.");
                 break;
             case "miterLimit":
                 var miter = JSValueToNumber(ctx, args[0], out _);
@@ -11712,18 +11783,22 @@ internal sealed class DomBindings : IDisposable
                 break;
             case "textAlign":
                 if (ToManagedString(ctx, args[0]) is { } alignText && alignText is "start" or "end" or "left" or "right" or "center") s.TextAlign = alignText;
+                else CanvasThrowType(host, "textAlign must be 'start', 'end', 'left', 'right' or 'center'.");
                 break;
             case "textBaseline":
                 if (ToManagedString(ctx, args[0]) is { } baselineText && baselineText is "top" or "hanging" or "middle" or "alphabetic" or "ideographic" or "bottom") s.TextBaseline = baselineText;
+                else CanvasThrowType(host, "textBaseline must be a valid baseline keyword.");
                 break;
             case "direction":
                 if (ToManagedString(ctx, args[0]) is { } dirText && dirText is "ltr" or "rtl" or "inherit") s.Direction = dirText;
+                else CanvasThrowType(host, "direction must be 'ltr', 'rtl' or 'inherit'.");
                 break;
             case "imageSmoothingEnabled":
                 s.Smoothing = JSValueToBoolean(ctx, args[0]);
                 break;
             case "imageSmoothingQuality":
                 if (ToManagedString(ctx, args[0]) is { } qualityText && qualityText is "low" or "medium" or "high") s.SmoothingQuality = qualityText;
+                else CanvasThrowType(host, "imageSmoothingQuality must be 'low', 'medium' or 'high'.");
                 break;
             case "filter":
                 // Named, recorded no-op: stored and serialized, never applied.
@@ -12057,7 +12132,7 @@ internal sealed class DomBindings : IDisposable
         var m = Enumerable.Range(0, 4).Select(i => CanvasNum(ctx, args, i)).ToArray();
         if (m.Any(v => !double.IsFinite(v)))
         {
-            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("SyntaxError", "createLinearGradient: arguments must be finite.");
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", "createLinearGradient: arguments must be finite.");
             return JSValueMakeNull(ctx);
         }
         var state = new CanvasGradientState();
@@ -12071,7 +12146,7 @@ internal sealed class DomBindings : IDisposable
         var m = Enumerable.Range(0, 6).Select(i => CanvasNum(ctx, args, i)).ToArray();
         if (m.Any(v => !double.IsFinite(v)))
         {
-            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("SyntaxError", "createRadialGradient: arguments must be finite.");
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", "createRadialGradient: arguments must be finite.");
             return JSValueMakeNull(ctx);
         }
         if (m[2] < 0 || m[5] < 0)
@@ -12091,7 +12166,7 @@ internal sealed class DomBindings : IDisposable
         var angle = CanvasNum(ctx, args, 0); var x = CanvasNum(ctx, args, 1); var y = CanvasNum(ctx, args, 2);
         if (!double.IsFinite(angle) || !double.IsFinite(x) || !double.IsFinite(y))
         {
-            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("SyntaxError", "createConicGradient: arguments must be finite.");
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", "createConicGradient: arguments must be finite.");
             return JSValueMakeNull(ctx);
         }
         var state = new CanvasGradientState { Paint = { IsConic = true } };
@@ -12103,9 +12178,14 @@ internal sealed class DomBindings : IDisposable
     {
         if (host.State is not CanvasGradientState state || args.Length < 2) return JSValueMakeUndefined(ctx);
         var offset = CanvasNum(ctx, args, 0);
-        if (!double.IsFinite(offset) || offset < 0 || offset > 1)
+        if (!double.IsFinite(offset))
         {
-            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("SyntaxError", "addColorStop: offset must be in [0, 1].");
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", "addColorStop: offset must be finite.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (offset < 0 || offset > 1)
+        {
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("IndexSizeError", "addColorStop: offset must be in [0, 1].");
             return JSValueMakeUndefined(ctx);
         }
         if (ToManagedString(ctx, args[1]) is not { } text || ParseCanvasColor(text) is not { } color)
@@ -12196,11 +12276,30 @@ internal sealed class DomBindings : IDisposable
         return (byte[])state.Rgba.Clone();
     }
 
-    private static int CanvasToImageSize(double value)
+    // Spec-shaped ImageData dimensions. The createImageData method
+    // takes plain doubles: non-finite raises TypeError, zero raises
+    // IndexSizeError, and negatives use the absolute magnitude
+    // (capped at the embedding's 16384 limit). The ImageData
+    // constructor takes unsigned longs instead (NaN becomes 0,
+    // negatives wrap), so it reports through unsignedOk.
+    private static bool CanvasImageSize(double value, bool unsignedOk, out int size, out string? errorName)
     {
-        if (!double.IsFinite(value)) return -1;
-        var floored = Math.Floor(value);
-        return floored is < 1 or > 16384 ? -1 : (int)floored;
+        errorName = null;
+        size = 0;
+        var magnitude = unsignedOk ? CanvasToUint32(value) : Math.Abs(value);
+        if (!unsignedOk && !double.IsFinite(value)) { errorName = "TypeError"; return false; }
+        var floored = Math.Floor(magnitude);
+        if (floored < 1 || floored > 16384) { errorName = "IndexSizeError"; return false; }
+        size = (int)floored;
+        return true;
+    }
+
+    private static double CanvasToUint32(double value)
+    {
+        if (!double.IsFinite(value) || value == 0) return 0;
+        var truncated = Math.Truncate(value) % 4294967296.0;
+        if (truncated < 0) truncated += 4294967296.0;
+        return truncated;
     }
 
     private IntPtr BuildImageDataObject(CanvasImageDataState state)
@@ -12223,17 +12322,26 @@ internal sealed class DomBindings : IDisposable
     private IntPtr CanvasCreateImageData(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not CanvasState) return JSValueMakeUndefined(ctx);
-        var state = CanvasParseImageDataArgs(ctx, args, out var error);
+        var state = CanvasParseImageDataArgs(ctx, args, dataForm: false, out var errorName, out var error);
         if (state is null)
         {
-            if (error is not null) CanvasFailIndexSize(host, error);
+            if (error is not null) CanvasFail(host, errorName ?? "IndexSizeError", error);
             return JSValueMakeUndefined(ctx);
         }
         return BuildImageDataObject(state);
     }
 
-    private CanvasImageDataState? CanvasParseImageDataArgs(IntPtr ctx, IntPtr[] args, out string? error)
+    // Parses createImageData(sw, sh) / (imagedata) and the
+    // ImageData constructor's (sw, sh) / (data, sw, sh) /
+    // (imagedata) forms. dataForm allows the constructor's typed
+    // data overload; the method has no such overload, so a first
+    // argument there converts as a plain double (a typed array is
+    // NaN, hence TypeError). Error names follow the spec: the
+    // method's doubles throw TypeError when non-finite, while bad
+    // sizes and short buffers throw IndexSizeError.
+    private CanvasImageDataState? CanvasParseImageDataArgs(IntPtr ctx, IntPtr[] args, bool dataForm, out string? errorName, out string? error)
     {
+        errorName = null;
         error = null;
         if (args.Length < 1) return null;
         if (ImageDataOf(args[0]) is { } source)
@@ -12242,65 +12350,77 @@ internal sealed class DomBindings : IDisposable
                 Width = source.Width, Height = source.Height,
                 Rgba = new byte[4 * source.Width * source.Height],
             };
-        var dataForm = args.Length >= 3 && JSValueIsObject(ctx, args[0])
+        var typed = args.Length >= 3 && JSValueIsObject(ctx, args[0])
             && JSValueGetTypedArrayType(ctx, args[0]) is 3 or 4;
-        var width = CanvasToImageSize(CanvasNum(ctx, args, dataForm ? 1 : 0));
-        var height = CanvasToImageSize(CanvasNum(ctx, args, dataForm ? 2 : 1));
-        if (width < 0 || height < 0) { error = "createImageData: dimensions are out of range."; return null; }
-        var rgba = dataForm ? CanvasReadTypedBytes(ctx, args[0], 4 * width * height) : new byte[4 * width * height];
-        if (rgba is null) { error = "createImageData: data length must equal 4*width*height."; return null; }
+        if (typed && !dataForm)
+        {
+            errorName = "TypeError";
+            error = "createImageData: dimensions must be finite numbers.";
+            return null;
+        }
+        if (!CanvasImageSize(CanvasNum(ctx, args, typed ? 1 : 0), dataForm, out var width, out var widthError))
+        {
+            errorName = widthError;
+            error = "createImageData: width is out of range.";
+            return null;
+        }
+        if (!CanvasImageSize(CanvasNum(ctx, args, typed ? 2 : 1), dataForm, out var height, out var heightError))
+        {
+            errorName = heightError;
+            error = "createImageData: height is out of range.";
+            return null;
+        }
+        var rgba = typed ? CanvasReadTypedBytes(ctx, args[0], 4 * width * height) : new byte[4 * width * height];
+        if (rgba is null)
+        {
+            errorName = "IndexSizeError";
+            error = "createImageData: data length must equal 4*width*height.";
+            return null;
+        }
         return new CanvasImageDataState { Width = width, Height = height, Rgba = rgba };
     }
 
-    private IntPtr path2DClass;
-    private IntPtr imageDataClass;
-
-    private static readonly CallAsConstructorCallback constructPath2D = ConstructPath2D;
-    private static readonly CallAsConstructorCallback constructImageData = ConstructImageData;
-
+    // Path2D and ImageData install as real JS function wrappers
+    // (the TextEncoder/FormData pattern), so typeof reports
+    // 'function' like the browsers: the older
+    // JSObjectMakeConstructor shape reports 'object' in this
+    // engine. A constructor without new still returns the object
+    // (the engine's accepted tradeoff, shared with FormData).
     private void InstallCanvasGlobals()
     {
-        path2DClass = CreateConstructibleClass("Path2D", [], [], constructPath2D, throwWithoutNew);
-        var path2DCtor = JSObjectMakeConstructor(context, path2DClass, constructPath2D);
-        constructorBindings[path2DCtor] = this;
-        SetGlobal("Path2D", path2DCtor);
-        imageDataClass = CreateConstructibleClass("ImageData", [], [], constructImageData, throwWithoutNew);
-        var imageDataCtor = JSObjectMakeConstructor(context, imageDataClass, constructImageData);
-        constructorBindings[imageDataCtor] = this;
-        SetGlobal("ImageData", imageDataCtor);
+        SetGlobal("__nctMakePath2D", MakeHostFunction("makePath2D"));
+        SetGlobal("__nctMakeImageData", MakeHostFunction("makeImageData"));
+        SetGlobal("Path2D", EvaluateFunction("(function Path2D(path) { return __nctMakePath2D(path); })"));
+        SetGlobal("ImageData", EvaluateFunction("(function ImageData(a, b, c) { return __nctMakeImageData(a, b, c); })"));
         SetGlobal("createImageBitmap", MakeHostFunction("canvasCreateImageBitmapGlobal"));
     }
 
-    private static IntPtr ConstructPath2D(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    private IntPtr CanvasMakePath2D(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
-        exception = IntPtr.Zero;
-        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
         var state = new CanvasPath2DState();
-        if (count >= 1)
+        if (args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]))
         {
-            var arg = ReadArg(arguments, 0);
-            if (bindings.Path2DOf(arg) is { } src) state.Ops.AddRange(src.Ops);
+            var arg = args[0];
+            if (Path2DOf(arg) is { } src) state.Ops.AddRange(src.Ops);
             else if (ToManagedString(ctx, arg) is { } text && CanvasParsePathData(text) is { } parsed) state.Ops.AddRange(parsed);
         }
-        return bindings.BuildPath2DObject(state);
+        return BuildPath2DObject(state);
     }
 
-    private static IntPtr ConstructImageData(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    private IntPtr CanvasMakeImageData(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
-        exception = IntPtr.Zero;
-        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
-        var state = bindings.CanvasParseImageDataArgs(ctx, ReadArgs(arguments, (int)count), out var error);
+        var state = CanvasParseImageDataArgs(ctx, args, dataForm: true, out var errorName, out var error);
         if (state is null)
         {
-            if (error is not null) exception = bindings.MakeNamedError("IndexSizeError", error);
+            if (error is not null) CanvasFail(host, errorName ?? "IndexSizeError", error);
             return JSValueMakeUndefined(ctx);
         }
-        return bindings.BuildImageDataObject(state);
+        return BuildImageDataObject(state);
     }
 
-    private static IntPtr CanvasFailIndexSize(HostFunction host, string message)
+    private static IntPtr CanvasFail(HostFunction host, string name, string message)
     {
-        host.Bindings.pendingHostException = host.Bindings.MakeNamedError("IndexSizeError", message);
+        host.Bindings.pendingHostException = host.Bindings.MakeNamedError(name, message);
         return JSValueMakeUndefined(host.Bindings.context);
     }
 
@@ -12323,10 +12443,13 @@ internal sealed class DomBindings : IDisposable
         var text = ToManagedString(ctx, args[0]) ?? "undefined";
         var x = CanvasNum(ctx, args, 1); var y = CanvasNum(ctx, args, 2);
         if (!double.IsFinite(x) || !double.IsFinite(y)) return JSValueMakeUndefined(ctx);
-        var maxWidth = args.Length > 3 ? CanvasNum(ctx, args, 3) : double.NaN;
-        if (double.IsNaN(maxWidth)) maxWidth = double.PositiveInfinity;
-        if (!double.IsFinite(maxWidth)) maxWidth = double.PositiveInfinity;
-        if (maxWidth <= 0) return JSValueMakeUndefined(ctx);
+        var maxWidth = double.PositiveInfinity;
+        if (args.Length > 3 && !JSValueIsUndefined(ctx, args[3]))
+        {
+            maxWidth = CanvasNum(ctx, args, 3);
+            if (double.IsNaN(maxWidth) || maxWidth <= 0) return JSValueMakeUndefined(ctx);
+            if (!double.IsFinite(maxWidth)) maxWidth = double.PositiveInfinity;
+        }
         if (stroke) canvas.StrokeText(s.Node.Id, text, x, y, maxWidth, CanvasStrokeOf(s), s.Font, s.TextAlign, s.TextBaseline, s.Direction);
         else canvas.FillText(s.Node.Id, text, x, y, maxWidth, CanvasFillOf(s), s.Font, s.TextAlign, s.TextBaseline, s.Direction);
         return JSValueMakeUndefined(ctx);
@@ -12354,13 +12477,23 @@ internal sealed class DomBindings : IDisposable
     }
 
     // drawImage(image, dx, dy), (image, dx, dy, dw, dh) and
-    // (image, sx, sy, sw, sh, dx, dy, dw, dh). Zero-size or
-    // unknown sources and non-finite args are ignored.
+    // (image, sx, sy, sw, sh, dx, dy, dw, dh). A canvas source
+    // with no pixels raises InvalidStateError; unknown sources
+    // and non-finite args are ignored, and a zero source or
+    // destination size paints nothing.
     private IntPtr CanvasDrawImage(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not CanvasState s || canvas is null || args.Length < 3) return JSValueMakeUndefined(ctx);
         var source = CanvasResolveImageSource(ctx, args[0]);
         if (source is null) return JSValueMakeUndefined(ctx);
+        if (TargetOf(args[0]) is { } target
+            && string.Equals(target.Node.Name, "canvas", StringComparison.OrdinalIgnoreCase)
+            && canvas.TryGetImageSize(source, out var sourceWidth, out var sourceHeight)
+            && (sourceWidth == 0 || sourceHeight == 0))
+        {
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("InvalidStateError", "drawImage: the source canvas has no image data.");
+            return JSValueMakeUndefined(ctx);
+        }
         double sx = 0, sy = 0, sw = 0, sh = 0, dx, dy, dw = 0, dh = 0;
         int form;
         if (args.Length >= 9)
@@ -12391,15 +12524,27 @@ internal sealed class DomBindings : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
-    // getImageData(sx, sy, sw, sh): negative sizes flip like the
-    // rect ops; out-of-store pixels read as transparent black.
+    // getImageData(sx, sy, sw, sh): the coordinates are plain
+    // doubles (non-finite raises TypeError); a zero width or
+    // height raises IndexSizeError; negative sizes extend the
+    // rectangle left/up; out-of-store pixels read as transparent
+    // black.
     private IntPtr CanvasGetImageData(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not CanvasState s || canvas is null || args.Length < 4) return JSValueMakeUndefined(ctx);
         var coords = Enumerable.Range(0, 4).Select(i => CanvasNum(ctx, args, i)).ToArray();
-        for (var i = 0; i < 4; i++) if (!double.IsFinite(coords[i])) coords[i] = 0;
+        if (coords.Any(v => !double.IsFinite(v)))
+        {
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", "getImageData: arguments must be finite.");
+            return JSValueMakeUndefined(ctx);
+        }
         var sx = (int)coords[0]; var sy = (int)coords[1];
         var sw = (int)coords[2]; var sh = (int)coords[3];
+        if (sw == 0 || sh == 0)
+        {
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("IndexSizeError", "getImageData: width and height must not be zero.");
+            return JSValueMakeUndefined(ctx);
+        }
         if (sw < 0) { sx += sw; sw = -sw; }
         if (sh < 0) { sy += sh; sh = -sh; }
         var pixels = canvas.GetPixels(s.Node.Id, sx, sy, sw, sh);
@@ -12407,19 +12552,40 @@ internal sealed class DomBindings : IDisposable
         return BuildImageDataObject(new CanvasImageDataState { Width = sw, Height = sh, Rgba = pixels });
     }
 
+    // putImageData ignores the transform, clip, shadows, alpha
+    // and compositing (pixels are replaced wholesale). The dirty
+    // rectangle normalizes per the spec steps (negative sizes
+    // shift inward, overhang shrinks, an empty result paints
+    // nothing); non-finite arguments raise TypeError.
     private IntPtr CanvasPutImageData(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not CanvasState s || canvas is null || args.Length < 3) return JSValueMakeUndefined(ctx);
         if (ImageDataOf(args[0]) is not { } image) return JSValueMakeUndefined(ctx);
         var dx = CanvasNum(ctx, args, 1); var dy = CanvasNum(ctx, args, 2);
-        if (!double.IsFinite(dx) || !double.IsFinite(dy)) return JSValueMakeUndefined(ctx);
+        if (!double.IsFinite(dx) || !double.IsFinite(dy))
+        {
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", "putImageData: offsets must be finite.");
+            return JSValueMakeUndefined(ctx);
+        }
         double dirtyX = 0, dirtyY = 0, dirtyW = image.Width, dirtyH = image.Height;
         if (args.Length >= 7)
         {
             dirtyX = CanvasNum(ctx, args, 3); dirtyY = CanvasNum(ctx, args, 4);
             dirtyW = CanvasNum(ctx, args, 5); dirtyH = CanvasNum(ctx, args, 6);
             if (!double.IsFinite(dirtyX) || !double.IsFinite(dirtyY) || !double.IsFinite(dirtyW) || !double.IsFinite(dirtyH))
+            {
+                host.Bindings.pendingHostException = host.Bindings.MakeNamedError("TypeError", "putImageData: dirty rectangle must be finite.");
                 return JSValueMakeUndefined(ctx);
+            }
+            if (dirtyW < 0) { dirtyX += dirtyW; dirtyW = -dirtyW; }
+            if (dirtyH < 0) { dirtyY += dirtyH; dirtyH = -dirtyH; }
+            if (dirtyX < 0) { dirtyW += dirtyX; dirtyX = 0; }
+            if (dirtyY < 0) { dirtyH += dirtyY; dirtyY = 0; }
+            if (dirtyX > image.Width) { dirtyX = image.Width; dirtyW = 0; }
+            if (dirtyY > image.Height) { dirtyY = image.Height; dirtyH = 0; }
+            dirtyW = Math.Min(dirtyW, image.Width - dirtyX);
+            dirtyH = Math.Min(dirtyH, image.Height - dirtyY);
+            if (dirtyW <= 0 || dirtyH <= 0) return JSValueMakeUndefined(ctx);
         }
         canvas.PutPixels(s.Node.Id, CanvasReadImageDataBytes(ctx, image), image.Width, image.Height, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH);
         return JSValueMakeUndefined(ctx);
@@ -12551,14 +12717,14 @@ internal sealed class DomBindings : IDisposable
         var w = CanvasNum(ctx, args, 2); var h = CanvasNum(ctx, args, 3);
         if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(w) || !double.IsFinite(h))
             return JSValueMakeUndefined(ctx);
-        double[] radii;
+        (double X, double Y)[]? radii;
         try { radii = CanvasRoundRadii(ctx, args.Length > 4 ? args[4] : IntPtr.Zero); }
-        catch (ArgumentException)
+        catch (ArgumentException ex)
         {
-            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("RangeError", "roundRect: radius is negative.");
+            host.Bindings.pendingHostException = host.Bindings.MakeNamedError("RangeError", "roundRect: " + ex.Message);
             return JSValueMakeUndefined(ctx);
         }
-        if (radii.Any(v => !double.IsFinite(v))) radii = [0, 0, 0, 0];
+        if (radii is null) return JSValueMakeUndefined(ctx);
         CanvasRecordRoundRect(state.Ops, x, y, w, h, radii);
         return JSValueMakeUndefined(ctx);
     }
