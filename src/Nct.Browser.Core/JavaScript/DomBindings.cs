@@ -3728,7 +3728,7 @@ internal sealed class DomBindings : IDisposable
         var headers = plan.Headers.Entries.Where(h => h.Key != "content-type").ToList();
         var contentType = plan.Headers.Entries.FirstOrDefault(h => h.Key == "content-type").Value ?? plan.Body?.ContentType;
         if (string.IsNullOrEmpty(contentType)) contentType = null;
-        network.Fetch(new PageFetchRequest(plan.Url, plan.Method, headers, plan.Body?.Bytes, contentType, plan.Credentials, plan.Mode, plan.Redirect),
+        network.Fetch(new PageFetchRequest(plan.Url, plan.Method, headers, plan.Body?.Bytes, contentType, plan.Credentials, plan.Mode, plan.Redirect, plan.ReferrerPolicy),
             (result, failure) => CompleteFetch(call, result, failure));
         return promise;
     }
@@ -3826,9 +3826,10 @@ internal sealed class DomBindings : IDisposable
     // Iteration is per-instance host iterators over a sorted
     // snapshot (live-mutation-during-iteration is a documented gap:
     // the snapshot does not move). Members not backed by the
-    // transport fail closed: mode 'no-cors' (no opaque responses),
-    // non-empty integrity (nothing verifies it), multipart
-    // formData() (no multipart decoder). Referrer/referrerPolicy are
+    // transport fail closed: non-empty integrity (nothing verifies
+    // it) and window; multipart formData() has no multipart decoder.
+    // mode 'no-cors' resolves to opaque responses (surface 3).
+    // Referrer/referrerPolicy are
     // processed per §5.4 (surface 2) though nothing is emitted;
     // ReadableStream bodies, the body getter for present bodies, and
     // textStream() are stream-blocked (checklist-fetch-api.md §I).
@@ -4607,6 +4608,13 @@ internal sealed class DomBindings : IDisposable
         {
             if (source.Body?.Used == true) return "Request input body has already been consumed.";
             CopyRequestState(state, source);
+            // Fetch §5.4: the copied guard follows the copied mode.
+            if (state.Mode == "no-cors")
+            {
+                if (!FetchHeaderRules.IsCorsSafelistedMethod(state.Method))
+                    return $"method '{state.Method}' is not allowed in mode 'no-cors'.";
+                state.Headers.Guard = "request-no-cors";
+            }
             inputWasRequest = true;
             return null;
         }
@@ -5046,7 +5054,7 @@ internal sealed class DomBindings : IDisposable
         return null;
     }
 
-    private static readonly string[] ValidModes = ["cors", "same-origin"];
+    private static readonly string[] ValidModes = ["cors", "same-origin", "no-cors"];
     private static readonly string[] ValidCredentials = ["omit", "same-origin", "include"];
     private static readonly string[] ValidRedirects = ["follow", "error", "manual"];
     private static readonly string[] ValidCaches = ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"];
@@ -5081,8 +5089,9 @@ internal sealed class DomBindings : IDisposable
     /// referrer policy ARE processed per §5.4 (observable through
     /// the getters) though nothing is emitted on the wire. Rejected
     /// members fail closed: a non-empty integrity (nothing verifies
-    /// it), window (must be null), mode 'no-cors' (no opaque
-    /// responses).</summary>
+    /// it) and window (must be null). A no-cors mode constrains the
+    /// method to CORS-safelisted and the guard to request-no-cors
+    /// (surface 3).</summary>
     private string? ApplyRequestInit(IntPtr ctx, IntPtr init, RequestState state, bool inputWasRequest)
     {
         // Fetch §5.4: a non-empty init on a Request input resets the
@@ -5144,7 +5153,6 @@ internal sealed class DomBindings : IDisposable
         if (modeProp != IntPtr.Zero && !JSValueIsUndefined(ctx, modeProp) && !JSValueIsNull(ctx, modeProp))
         {
             var mode = ToManagedString(ctx, modeProp);
-            if (mode == "no-cors") return "mode 'no-cors' is not supported in this subset (no opaque responses).";
             if (Array.IndexOf(ValidModes, mode) < 0) return $"mode '{mode}'.";
             state.Mode = mode;
         }
@@ -5208,6 +5216,25 @@ internal sealed class DomBindings : IDisposable
             state.Signal = signal;
         }
         // keepalive and duplex ride the plain transport: accepted, ignored.
+        // Fetch §5.4: a no-cors request keeps a CORS-safelisted
+        // method and request-no-cors headers only. The guard
+        // switches, and a non-empty init re-fills the copied headers
+        // through it (each pair re-tested, as the standard's fill
+        // prescribes); with an empty init the copied entries stand
+        // as previously sanitised.
+        if (state.Mode == "no-cors")
+        {
+            if (!FetchHeaderRules.IsCorsSafelistedMethod(state.Method))
+                return $"method '{state.Method}' is not allowed in mode 'no-cors'.";
+            state.Headers.Guard = "request-no-cors";
+            if (initNonEmpty)
+            {
+                var copied = state.Headers.Entries.ToList();
+                state.Headers.Entries.Clear();
+                foreach (var entry in copied)
+                    if (AppendHeader(state.Headers, entry.Key, entry.Value) is { } sanitizeError) return sanitizeError;
+            }
+        }
         return null;
     }
 

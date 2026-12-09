@@ -578,10 +578,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// classic-only request path. The request rides the script
     /// transport: the Origin header on cross-origin hops, the
     /// caller's credentials rule (omit: never credentialed;
-    /// same-origin: credentialed on same-origin hops only;
-    /// include: credentialed on every hop, SameSite-filtered
-    /// against the page initiator), the per-hop policy check and
-    /// the private-network address gate. A cross-origin final
+    /// same-origin: credentialed only while the redirect chain never
+    /// left same-origin (Fetch §4.6 tainting rule); include:
+    /// credentialed on every hop, SameSite-filtered against the page
+    /// initiator), the per-hop policy check and the private-network
+    /// address gate. A cross-origin final
     /// response must then carry a CORS grant for the page origin
     /// (an exact-origin grant, plus Access-Control-Allow-
     /// Credentials when the request was credentialed) before its
@@ -605,7 +606,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     serializedOrigin,
                     uri => PageNetworkPolicy.Check(context, uri), cancellationToken)
                 : await fetcher.FetchForScriptRequestAsync(
-                    new ScriptFetchRequest(target, "GET", [], null, null, credentials, context.Uri),
+                    new ScriptFetchRequest(target, "GET", [], null, null, credentials, context.Uri,
+                        "cors", serializedOrigin, "",
+                        (headers, method, unsafeNames, credentialed) =>
+                            CorsPolicy.EvaluatePreflight(headers, serializedOrigin, method, unsafeNames, credentialed)),
                     hop => !PageOrigin.SameOrigin(context.Uri, hop),
                     serializedOrigin,
                     uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
@@ -4732,24 +4736,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 try
                 {
-                    // Script fetch (docs/cors-design.md; P3 extends
-                    // the surface to methods, author headers, string
-                    // bodies and credentials modes): the
+                    // Script fetch (the CORS protocol, surface 3): the
                     // capability/mixed-content check and the
                     // private-network gate run per hop BEFORE each
-                    // request is sent. A cross-origin request that is
-                    // not CORS-safelisted is preceded by a preflight
-                    // whose response must grant the method and the
-                    // non-safelisted headers; the final response is
-                    // then CORS-evaluated in the credentials mode it
-                    // was fetched under — same-origin results expose
-                    // all headers, a cross-origin result only its
-                    // CORS-exposed set, and a result with no valid
-                    // grant is discarded here (it was received; it is
-                    // never exposed). Subresources and navigation do
-                    // not use this path; they take PageNetworkPolicy
-                    // and the address gate alone.
+                    // request is sent. The transport carries the
+                    // sticky tainting (basic while the chain never
+                    // left same-origin): an unsafe cors-mode hop is
+                    // preceded by a preflight (cache-consulted) whose
+                    // response must grant the method and the unsafe
+                    // headers. The final evaluation keys on whether
+                    // the chain ever left — a same-origin chain is
+                    // basic under every mode (headers minus
+                    // set-cookie), a no-cors chain that left is
+                    // opaque, and a cors-mode chain that left is
+                    // CORS-evaluated in the credentials mode it was
+                    // fetched under (exposed headers only, and a
+                    // result with no valid grant is discarded here:
+                    // received but never exposed). Subresources and
+                    // navigation do not use this path; they take
+                    // PageNetworkPolicy and the address gate alone.
                     var serializedOrigin = PageOrigin.Serialize(context.Uri)!;
+                    // The request carries the bridge's referrer policy
+                    // (for the non-cors Origin degradation); the host
+                    // attaches its own origin and preflight evaluator.
+                    request = request with { SerializedOrigin = serializedOrigin };
                     var credentials = request.Credentials switch
                     {
                         "omit" => ScriptCredentials.Omit,
@@ -4762,60 +4772,55 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("fetch mode 'same-origin' forbids a cross-origin request; no request was sent."));
                         return;
                     }
-                    // The effective header set for the simple /
-                    // preflight computation: the author headers plus
-                    // the body's content type.
-                    var effectiveHeaders = request.ContentType is { } ct
-                        ? [.. request.Headers, new KeyValuePair<string, string>("Content-Type", ct)]
-                        : request.Headers;
-                    bool needsPreflight = crossOrigin && !CorsPolicy.IsSimpleRequest(request.Method, effectiveHeaders);
+                    // Fetch §4.1: a no-cors request with a redirect
+                    // mode other than follow is a network error.
+                    if (request.Mode == "no-cors" && request.Redirect != "follow")
+                    {
+                        view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("fetch mode 'no-cors' forbids the redirect mode '" + request.Redirect + "'."));
+                        return;
+                    }
+                    // The sticky tainting mirror (Fetch §4.1): basic
+                    // while every hop so far was same-origin with the
+                    // page, cors/opaque once the chain leaves. The
+                    // transport decides per hop; this closure sees the
+                    // same hops through the shared check and records
+                    // whether the chain ever left, which is what the
+                    // final evaluation keys on.
+                    var crossedOrigin = false;
                     void CheckScriptHop(Uri hop)
                     {
                         PageNetworkPolicy.Check(context, hop);
                         if (request.Mode == "same-origin" && !PageOrigin.SameOrigin(context.Uri, hop))
                             throw new UnauthorizedAccessException("fetch mode 'same-origin' forbids a cross-origin redirect.");
-                        // Per-hop CORS checks and redirected preflights are not
-                        // implemented. Deny these redirects before sending a
-                        // request rather than carrying an earlier grant forward.
-                        if (!PageOrigin.SameOrigin(target, hop))
-                            throw new UnauthorizedAccessException("Cross-origin fetch redirects are not supported.");
-                        if (needsPreflight && hop != target)
-                            throw new UnauthorizedAccessException("Redirects after CORS preflight are not supported.");
+                        if (!PageOrigin.SameOrigin(context.Uri, hop)) crossedOrigin = true;
                     }
+                    // The host's preflight-response evaluator, closed
+                    // over the page origin (the transport sends each
+                    // OPTIONS itself and consults this per unsafe hop).
+                    EvaluatePreflightResponse evaluatePreflight = (headers, method, unsafeNames, credentialed) =>
+                        CorsPolicy.EvaluatePreflight(headers, serializedOrigin, method, unsafeNames, credentialed);
+                    request = request with { EvaluatePreflight = evaluatePreflight };
                     FetchedPage fetched;
                     using (Nct.Browser.Core.PageFetcher.BeginAddressGate(view.AddressGateFor(context.Uri)))
                     {
-                        if (needsPreflight)
-                        {
-                            var nonSafelisted = CorsPolicy.NonSafelistedHeaderNames(effectiveHeaders);
-                            var preflight = await view.fetcher.FetchPreflightAsync(target, request.Method, nonSafelisted,
-                                serializedOrigin, uri => PageNetworkPolicy.Check(context, uri), context.Token);
-                            if (preflight.StatusCode is < 200 or > 299)
-                            {
-                                view.QueueFetchCompletion(context, completion, null, new PageFetchFailure($"CORS preflight failed: the preflight response status was {preflight.StatusCode}; the actual request was not sent."));
-                                return;
-                            }
-                            var (ok, reason) = CorsPolicy.EvaluatePreflight(preflight.Headers, serializedOrigin, request.Method, nonSafelisted, credentials: credentials == ScriptCredentials.Include);
-                            if (!ok)
-                            {
-                                view.QueueFetchCompletion(context, completion, null, new PageFetchFailure($"CORS preflight failed: {reason}; the actual request was not sent."));
-                                return;
-                            }
-                        }
                         // The legacy entry point serves exactly the
                         // original subset (plain GET, no author
-                        // headers, no body, same-origin credentials);
-                        // stub transports override only it. Everything
-                        // richer takes the full request transport.
+                        // headers, no body, same-origin credentials,
+                        // cors/same-origin mode); stub transports
+                        // override only it. Everything richer —
+                        // including every no-cors request, whose
+                        // tainting the legacy loop cannot name — takes
+                        // the full request transport.
                         var legacySubset = request.Method == "GET" && request.Headers.Count == 0 && request.Body is null
-                            && credentials == ScriptCredentials.SameOrigin;
+                            && credentials == ScriptCredentials.SameOrigin && request.Mode != "no-cors";
                         fetched = legacySubset
                             ? await view.fetcher.FetchForScriptAsync(target,
                                 hop => !PageOrigin.SameOrigin(context.Uri, hop),
                                 serializedOrigin,
                                 CheckScriptHop, context.Token)
                             : await view.fetcher.FetchForScriptRequestAsync(
-                                new ScriptFetchRequest(target, request.Method, request.Headers, request.Body, request.ContentType, credentials, context.Uri),
+                                new ScriptFetchRequest(target, request.Method, request.Headers, request.Body, request.ContentType, credentials, context.Uri,
+                                    request.Mode, request.SerializedOrigin, request.ReferrerPolicy, request.EvaluatePreflight),
                                 hop => !PageOrigin.SameOrigin(context.Uri, hop),
                                 serializedOrigin,
                                 CheckScriptHop, context.Token);
@@ -4840,9 +4845,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         view.QueueFetchCompletion(context, completion, new PageFetchResult(0, "", null, null, [], [], "", "opaqueredirect", true), null);
                         return;
                     }
-                    if (PageOrigin.SameOrigin(context.Uri, fetched.FinalUri))
+                    // The final evaluation keys on the sticky
+                    // tainting (Fetch §4.1): a chain that never left
+                    // same-origin is basic under every mode —
+                    // including no-cors (main-fetch branch 1); a
+                    // no-cors chain that left is opaque; a cors-mode
+                    // chain that left is CORS-checked. (A same-origin
+                    // mode chain cannot have left: the hop check
+                    // denies it before sending.)
+                    if (!crossedOrigin)
                     {
                         view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ScriptVisibleHeaders(fetched.Headers), fetched.StatusText, "basic", redirected), null);
+                        return;
+                    }
+                    if (request.Mode == "no-cors")
+                    {
+                        view.QueueFetchCompletion(context, completion, new PageFetchResult(0, "", null, null, [], [], "", "opaque", false), null);
                         return;
                     }
                     var credentialed = credentials == ScriptCredentials.Include;

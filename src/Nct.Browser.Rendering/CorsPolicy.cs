@@ -90,59 +90,27 @@ public static class CorsPolicy
         headers.Where(h => string.Equals(h.Key, name, StringComparison.OrdinalIgnoreCase)).Select(h => h.Value);
 
     // ---- Preflight (the CORS-preflight check) --------------------
-
-    /// <summary>The content types a request may carry and stay
-    /// CORS-safelisted.</summary>
-    private static readonly HashSet<string> SafelistedContentTypes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "application/x-www-form-urlencoded", "multipart/form-data", "text/plain",
-    };
-
-    /// <summary>Whether one author header is CORS-safelisted:
-    /// Accept, Accept-Language and Content-Language always;
-    /// Content-Type only with a safelisted media type. Range is
-    /// NOT treated as safelisted in this slice (the Fetch
-    /// Standard's simple-range carve-out is not implemented), so a
-    /// Range header makes the request preflight — the safe side.</summary>
-    public static bool IsSafelistedHeader(string name, string value)
-    {
-        if (System.Text.Encoding.UTF8.GetByteCount(value) > 128) return false;
-        if (name.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("Content-Language", StringComparison.OrdinalIgnoreCase))
-            return value.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or ' ' or '*' or ',' or '-' or '.' or ';' or '=');
-        bool hasUnsafeByte = value.Any(c => (c < 0x20 && c != '\t') || c == 0x7f || "\"():<>?@[\\]{}".Contains(c));
-        if (name.Equals("Accept", StringComparison.OrdinalIgnoreCase)) return !hasUnsafeByte;
-        if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
-        {
-            if (hasUnsafeByte) return false;
-            var mediaType = value.Split(';')[0].Trim();
-            return SafelistedContentTypes.Contains(mediaType);
-        }
-        return false;
-    }
+    //
+    // The safelist determination lives in one place only:
+    // FetchHeaderRules (surface 1's tables, extended with the
+    // CORS-safelisted method predicate surface 1 mapped here).
+    // These shims delegate so the policy never re-derives them.
 
     /// <summary>A request is CORS-safelisted ("simple") — and so
-    /// needs no preflight — when its method is GET, HEAD or POST
-    /// and every author header is safelisted. The header list
-    /// includes the effective Content-Type (an author-set one, or
-    /// the string-body default).</summary>
-    public static bool IsSimpleRequest(string method, IReadOnlyList<KeyValuePair<string, string>> headers)
-    {
-        if (!method.Equals("GET", StringComparison.OrdinalIgnoreCase)
-            && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
-            && !method.Equals("POST", StringComparison.OrdinalIgnoreCase))
-            return false;
-        return headers.All(h => IsSafelistedHeader(h.Key, h.Value));
-    }
+    /// needs no preflight — when its method is CORS-safelisted and
+    /// every author header is. The header list includes the
+    /// effective Content-Type (an author-set one, or the body
+    /// default).</summary>
+    public static bool IsSimpleRequest(string method, IReadOnlyList<KeyValuePair<string, string>> headers) =>
+        Nct.Browser.Core.JavaScript.FetchHeaderRules.IsCorsSafelistedMethod(method)
+        && headers.All(h => Nct.Browser.Core.JavaScript.FetchHeaderRules.IsCorsSafelistedRequestHeader(h.Key, h.Value));
 
-    /// <summary>The lowercased names of the author headers that are
-    /// not CORS-safelisted — the set a preflight must ask about in
-    /// Access-Control-Request-Headers.</summary>
+    /// <summary>The CORS-unsafe request-header names for a header
+    /// list — the set a preflight asks about in
+    /// Access-Control-Request-Headers (Fetch §2.2.2, with the 1024
+    /// safelist-value budget and sorted-lowercase order).</summary>
     public static IReadOnlyList<string> NonSafelistedHeaderNames(IReadOnlyList<KeyValuePair<string, string>> headers) =>
-        headers.Where(h => !IsSafelistedHeader(h.Key, h.Value))
-            .Select(h => h.Key.ToLowerInvariant())
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
+        Nct.Browser.Core.JavaScript.FetchHeaderRules.CorsUnsafeRequestHeaderNames(headers);
 
     /// <summary>Evaluates a preflight response: the CORS check on
     /// Access-Control-Allow-Origin (and Allow-Credentials under
@@ -161,7 +129,12 @@ public static class CorsPolicy
             .SelectMany(v => v.Split(','), (_, v) => v.Trim())
             .Where(v => v.Length > 0)
             .ToList();
-        if (!methods.Any(m => m.Equals(method, StringComparison.OrdinalIgnoreCase))
+        // Fetch §4.8: a CORS-safelisted method need not be listed
+        // (a header-triggered preflight for POST passes an
+        // Allow-Methods without POST); an unlisted non-safelisted
+        // method passes only on `*` without credentials.
+        if (!methods.Any(m => m.Equals(method, StringComparison.Ordinal))
+            && !Nct.Browser.Core.JavaScript.FetchHeaderRules.IsCorsSafelistedMethod(method)
             && !(methods.Contains("*") && !credentials))
             return (false, $"the preflight response does not allow the method {method}");
         var allowedHeaders = HeaderValues(headers, "Access-Control-Allow-Headers")

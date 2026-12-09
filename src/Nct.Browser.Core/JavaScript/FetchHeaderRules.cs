@@ -137,6 +137,51 @@ internal static class FetchHeaderRules
     public static bool IsNoCorsSafelistedRequestHeader(string name, string value) =>
         IsNoCorsSafelistedRequestHeaderName(name) && IsCorsSafelistedRequestHeader(name, value);
 
+    /// <summary>A CORS-safelisted method (§2.2.1): ` GET `, ` HEAD `,
+    /// or ` POST `. Surface 1 row C12 mapped this predicate to
+    /// surface 3; it drives the no-cors constructor bar and the
+    /// preflight method rule.</summary>
+    public static bool IsCorsSafelistedMethod(string method) =>
+        method.Equals("GET", StringComparison.Ordinal)
+            || method.Equals("HEAD", StringComparison.Ordinal)
+            || method.Equals("POST", StringComparison.Ordinal);
+
+    /// <summary>A CORS non-wildcard request-header name (§2.2.2): `
+    /// Authorization `. A preflight `*` never covers it, and a
+    /// cross-origin redirect always strips it.</summary>
+    public static bool IsCorsNonWildcardRequestHeaderName(string name) =>
+        name.Equals("authorization", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The Fetch request-body-header names (§2.2.2): deleted
+    /// from the header list on a 301/302-POST or 303 method rewrite
+    /// during a redirect. Surface 1 row C11 mapped this list here.</summary>
+    public static bool IsRequestBodyHeaderName(string name) =>
+        name.ToLowerInvariant() is "content-encoding" or "content-language" or "content-location" or "content-type";
+
+    /// <summary>The Fetch "CORS-unsafe request-header names" for a
+    /// header list (§2.2.2): every header that is not a
+    /// CORS-safelisted (name, value) pair, plus — when the combined
+    /// value length of the safelisted pairs exceeds 1024 — those too.
+    /// Returned as a sorted lowercase set, which is the
+    /// Access-Control-Request-Headers wire order.</summary>
+    public static IReadOnlyList<string> CorsUnsafeRequestHeaderNames(IEnumerable<KeyValuePair<string, string>> headers)
+    {
+        var unsafeNames = new List<string>();
+        var potentiallyUnsafe = new List<string>();
+        var safelistValueSize = 0;
+        foreach (var h in headers)
+        {
+            if (IsCorsSafelistedRequestHeader(h.Key, h.Value))
+            {
+                potentiallyUnsafe.Add(h.Key.ToLowerInvariant());
+                safelistValueSize += h.Value.Length;
+            }
+            else unsafeNames.Add(h.Key.ToLowerInvariant());
+        }
+        if (safelistValueSize > 1024) unsafeNames.AddRange(potentiallyUnsafe);
+        return unsafeNames.Distinct(StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal).ToList();
+    }
+
     private static string MimeEssence(string value)
     {
         var cut = value.IndexOf(';');

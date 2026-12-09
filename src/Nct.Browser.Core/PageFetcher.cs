@@ -34,8 +34,29 @@ public enum ScriptCredentials { Omit, SameOrigin, Include }
 /// separately as the body's), the body bytes, the credentials mode
 /// and the page URI that initiates it (the SameSite initiator for
 /// cross-origin credentialed hops).</summary>
+/// <summary>The host's evaluator for one preflight response:
+/// the transport sends the OPTIONS itself through
+/// FetchPreflightAsync; deciding the grant stays with the host's
+/// CORS policy (null fails the preflight closed).</summary>
+public delegate (bool Ok, string Reason) EvaluatePreflightResponse(
+    IReadOnlyList<KeyValuePair<string, string>> ResponseHeaders,
+    string Method, IReadOnlyList<string> UnsafeHeaderNames, bool Credentialed);
+
+/// <summary>One script fetch() request for the script transport:
+/// the target, method, author headers (Content-Type travels
+/// separately as the body's), the body bytes, the credentials mode
+/// and the page URI that initiates it (the SameSite initiator for
+/// cross-origin credentialed hops). The CORS state (surface 3):
+/// the fetch mode (the loop denies cross-origin hops for
+/// same-origin, taints opaque for no-cors, and CORS-evaluates for
+/// cors), the serialised page origin (the Origin value and the
+/// preflight identity), the fetch referrer policy (the non-cors
+/// Origin degradation), and the host's preflight-response
+/// evaluator.</summary>
 public sealed record ScriptFetchRequest(Uri Uri, string Method, IReadOnlyList<KeyValuePair<string, string>> Headers,
-    byte[]? Body, string? ContentType, ScriptCredentials Credentials, Uri? CookieInitiator);
+    byte[]? Body, string? ContentType, ScriptCredentials Credentials, Uri? CookieInitiator,
+    string Mode = "cors", string? SerializedOrigin = null, string ReferrerPolicy = "",
+    EvaluatePreflightResponse? EvaluatePreflight = null);
 
 /// <summary>Fetches pages as raw bytes. Decoding is the parser's job; the fetcher never interprets the body.</summary>
 public class PageFetcher : IResourceFetcher
@@ -272,25 +293,34 @@ public class PageFetcher : IResourceFetcher
         FetchForScriptRequestAsync(new ScriptFetchRequest(uri, "GET", [], null, null, ScriptCredentials.SameOrigin, null),
             isCrossOrigin, originHeader, check, cancellationToken);
 
-    /// <summary>The full script-request transport (P3): the checked
-    /// redirect loop with per-hop origin and credentials awareness.
-    /// Each hop runs the caller's policy check before sending and
-    /// takes the ambient address gate's pinned addresses. Whether a
-    /// hop is credentialed follows the request's credentials mode:
-    /// omit never, same-origin only on same-origin hops, include on
-    /// every hop. A credentialed hop composes the jar's cookies
+    /// <summary>The full script-request transport (P3, CORS
+    /// protocol in surface 3): the checked redirect loop with
+    /// per-hop Fetch tainting, Origin and credentials. Each hop runs
+    /// the caller's policy check before sending and takes the
+    /// ambient address gate's pinned addresses. Tainting starts
+    /// basic and sticks: the first hop that is not same-origin (as
+    /// the caller classifies it) moves it to cors (cors mode) or
+    /// opaque (no-cors mode); a same-origin-mode request to a
+    /// cross-origin hop is a network error. Whether a hop is
+    /// credentialed follows Fetch §4.6: include on every hop, or —
+    /// with same-origin credentials — only while the tainting is
+    /// still basic. A credentialed hop composes the jar's cookies
     /// (SameSite-filtered against the page initiator for cross-origin
     /// hops, unfiltered same-origin — same-origin is same-site) and
     /// stores the response's cookies; an uncredentialed hop does
-    /// neither. The Origin header rides cross-origin hops and
-    /// non-GET/HEAD hops. Author headers are re-sent on redirects
-    /// only while the chain stays same-origin. CORS evaluation of
-    /// the final response is the CALLER's job — this method returns
-    /// the response with its headers either way, because a CORS
-    /// failure means "sent but never exposed". Stub transports that
-    /// override only the legacy GET entry point keep serving it;
-    /// anything richer through a stub requires overriding this
-    /// method.</summary>
+    /// neither. The Origin value follows Fetch §3.2 from the sticky
+    /// tainting (cors: always; basic non-GET/HEAD: referrer-policy
+    /// degraded unless the mode is cors). An unsafe cors-mode hop is
+    /// preceded by a preflight (§4.8) unless the preflight cache
+    /// (§4.9) covers it. Redirects follow §4.5: credentialed targets
+    /// fail, POST/303 rewrites drop the body and the request-body
+    /// headers, and a hop that changes origin strips Authorization.
+    /// CORS evaluation of the final response is the CALLER's job —
+    /// this method returns the response with its headers either way,
+    /// because a CORS failure means "sent but never exposed". Stub
+    /// transports that override only the legacy GET entry point keep
+    /// serving it; anything richer through a stub requires
+    /// overriding this method.</summary>
     public virtual async Task<FetchedPage> FetchForScriptRequestAsync(ScriptFetchRequest scriptRequest, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scriptRequest);
@@ -303,6 +333,8 @@ public class PageFetcher : IResourceFetcher
         string? contentType = scriptRequest.ContentType;
         var authorHeaders = scriptRequest.Headers;
         var current = scriptRequest.Uri;
+        var tainting = "basic";
+        var origin = scriptRequest.SerializedOrigin ?? originHeader;
         for (var redirects = 0; ; redirects++)
         {
             check(current);
@@ -310,16 +342,34 @@ public class PageFetcher : IResourceFetcher
             if (CurrentAddressGate.Value is { } gate)
                 pinned = await gate(current, cancellationToken);
             var cross = isCrossOrigin(current);
+            if (tainting == "basic" && !cross)
+            {
+                // Main-fetch branch 1: same-origin first contact —
+                // no mode check, no preflight, tainting stays basic.
+            }
+            else if (scriptRequest.Mode == "same-origin")
+            {
+                throw new HttpRequestException("fetch mode 'same-origin' forbids a chain that leaves same-origin; no request was sent.");
+            }
+            else if (scriptRequest.Mode == "no-cors")
+            {
+                tainting = "opaque";
+            }
+            else
+            {
+                tainting = "cors";
+                await PreflightHopAsync(scriptRequest, method, authorHeaders, contentType, origin, current, check, cancellationToken);
+            }
             var credentialed = scriptRequest.Credentials switch
             {
                 ScriptCredentials.Omit => false,
                 ScriptCredentials.Include => true,
-                _ => !cross,
+                _ => tainting == "basic",
             };
             using var request = new HttpRequestMessage(new HttpMethod(method), current);
             if (pinned is not null) request.Options.Set(PinnedAddressesKey, pinned);
-            if (originHeader is not null && (cross || (method is not "GET" && method is not "HEAD")))
-                request.Headers.TryAddWithoutValidation("Origin", originHeader);
+            if (ComputeOriginValue(tainting, method, scriptRequest.Mode, origin, scriptRequest.ReferrerPolicy, current, isCrossOrigin) is { } originValue)
+                request.Headers.TryAddWithoutValidation("Origin", originValue);
             // Author headers split by .NET's header model: most are
             // request headers, but the entity headers (Content-Encoding,
             // Content-Language, ...) are CONTENT headers -- the request
@@ -359,19 +409,30 @@ public class PageFetcher : IResourceFetcher
             {
                 if (redirects >= 20) throw new HttpRequestException("Too many redirects.");
                 var next = new Uri(current, location);
-                // Author headers do not cross origins on a redirect;
-                // the transport compares scheme + authority (the
-                // canonical origin comparison lives with the caller).
-                if (!string.Equals(next.Scheme, current.Scheme, StringComparison.OrdinalIgnoreCase)
-                    || !string.Equals(next.Authority, current.Authority, StringComparison.OrdinalIgnoreCase))
-                    authorHeaders = [];
-                current = next;
+                // Fetch §4.5: a redirect to a credentials-bearing URL
+                // fails when the tainting is cors, or when the mode is
+                // cors and the location origin differs from the request
+                // origin (the caller classifies cross-origins).
+                if (next.UserInfo.Length > 0
+                    && (tainting == "cors" || (scriptRequest.Mode == "cors" && isCrossOrigin(next))))
+                    throw new HttpRequestException("Redirect to a credentials-bearing URL is not allowed for a CORS request.");
+                var originChanged = !string.Equals(next.Scheme, current.Scheme, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(next.Authority, current.Authority, StringComparison.OrdinalIgnoreCase);
                 if ((status is 301 or 302 && method.Equals("POST", StringComparison.OrdinalIgnoreCase)) || (status == 303 && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)))
                 {
                     method = "GET";
                     body = null;
                     contentType = null;
+                    authorHeaders = StripHeaders(authorHeaders, JavaScript.FetchHeaderRules.IsRequestBodyHeaderName);
                 }
+                // Fetch §4.5: the moment another origin is seen, the
+                // Authorization header is removed. Anything else rides
+                // along. (The scheme + authority comparison is the
+                // recorded approximation of same-origin; the canonical
+                // origin comparison lives with the caller.)
+                if (originChanged)
+                    authorHeaders = StripHeaders(authorHeaders, JavaScript.FetchHeaderRules.IsCorsNonWildcardRequestHeaderName);
+                current = next;
                 continue;
             }
             var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
@@ -379,13 +440,122 @@ public class PageFetcher : IResourceFetcher
         }
     }
 
+    /// <summary>The session's CORS-preflight cache (Fetch §4.9),
+    /// consulted and populated by the script redirect loop.</summary>
+    private readonly JavaScript.CorsPreflightCache preflightCache = new();
+
+    /// <summary>The per-hop preflight gate (Fetch §4.4/§4.8): an
+    /// unsafe cors-mode hop sends an OPTIONS preflight unless the
+    /// cache covers the method and every unsafe header name. A
+    /// failed preflight clears the (origin, URL) entries and is a
+    /// network error — the actual request is never sent. A
+    /// successful one stores its allow-list grants.</summary>
+    private async Task PreflightHopAsync(ScriptFetchRequest scriptRequest, string method,
+        IReadOnlyList<KeyValuePair<string, string>> authorHeaders, string? contentType,
+        string? origin, Uri current, Action<Uri> check, CancellationToken cancellationToken)
+    {
+        var unsafeNames = JavaScript.FetchHeaderRules.CorsUnsafeRequestHeaderNames(EffectiveHeaders(authorHeaders, contentType));
+        if (JavaScript.FetchHeaderRules.IsCorsSafelistedMethod(method) && unsafeNames.Count == 0) return;
+        var credentialed = scriptRequest.Credentials == ScriptCredentials.Include;
+        if (origin is null) throw new HttpRequestException("CORS preflight failed: the page has no establishable origin; the actual request was not sent.");
+        var urlKey = current.GetLeftPart(UriPartial.Query);
+        // Fetch §4.4: skip the preflight when the cache covers the
+        // method (an entry match, or a safelisted method with the
+        // use-preflight flag unset — always, here) and every unsafe
+        // header name.
+        if ((preflightCache.CoversMethod(origin, urlKey, credentialed, method)
+                || JavaScript.FetchHeaderRules.IsCorsSafelistedMethod(method))
+            && unsafeNames.All(name => preflightCache.CoversHeader(origin, urlKey, credentialed, name)))
+            return;
+        var preflight = await FetchPreflightAsync(current, method, unsafeNames, origin, check, cancellationToken);
+        if (preflight.StatusCode is < 200 or > 299)
+        {
+            preflightCache.Clear(origin, urlKey);
+            throw new HttpRequestException($"CORS preflight failed: the preflight response status was {preflight.StatusCode}; the actual request was not sent.");
+        }
+        var (ok, reason) = scriptRequest.EvaluatePreflight?.Invoke(preflight.Headers, method, unsafeNames, credentialed)
+            ?? (false, "the preflight response cannot be evaluated by this transport.");
+        if (!ok)
+        {
+            preflightCache.Clear(origin, urlKey);
+            throw new HttpRequestException($"CORS preflight failed: {reason}; the actual request was not sent.");
+        }
+        preflightCache.Store(origin, urlKey, credentialed,
+            SplitHeaderList(preflight.Headers, "Access-Control-Allow-Methods"),
+            SplitHeaderList(preflight.Headers, "Access-Control-Allow-Headers"),
+            JavaScript.CorsPreflightCache.ParseMaxAge(preflight.Headers));
+    }
+
+    /// <summary>The effective header set for the safelist
+    /// computation: the author headers plus the body's content type
+    /// (which travels beside the list), deduplicated.</summary>
+    private static List<KeyValuePair<string, string>> EffectiveHeaders(
+        IReadOnlyList<KeyValuePair<string, string>> authorHeaders, string? contentType)
+    {
+        var effective = authorHeaders.ToList();
+        if (contentType is not null
+            && !effective.Any(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)))
+            effective.Add(new("Content-Type", contentType));
+        return effective;
+    }
+
+    /// <summary>The per-hop Origin value (Fetch §3.2 "append a
+    /// request Origin header"): tainting cors always sends the
+    /// serialised origin; GET/HEAD sends none under any other
+    /// tainting; otherwise (basic or opaque, non-GET/HEAD) the mode
+    /// decides —
+    /// cors sends the origin whole, any other mode degrades it per
+    /// the fetch referrer policy (the empty policy resolves to
+    /// strict-origin-when-cross-origin). A null page origin sends
+    /// none.</summary>
+    private static string? ComputeOriginValue(string tainting, string method, string mode,
+        string? origin, string referrerPolicy, Uri current, Func<Uri, bool> isCrossOrigin)
+    {
+        if (origin is null) return null;
+        if (tainting == "cors") return origin;
+        if (method is "GET" or "HEAD") return null;
+        if (mode == "cors") return origin;
+        var value = origin;
+        switch (referrerPolicy)
+        {
+            case "no-referrer":
+                return "null";
+            case "no-referrer-when-downgrade":
+            case "strict-origin":
+            case "strict-origin-when-cross-origin":
+            case "":
+                // The page scheme is not observable here; the
+                // serialised origin carries it, so a downgrade is a
+                // non-https target against an https page origin.
+                if (origin.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                    && !current.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+                    return "null";
+                break;
+            case "same-origin":
+                if (isCrossOrigin(current)) return "null";
+                break;
+        }
+        return value;
+    }
+
+    private static List<KeyValuePair<string, string>> StripHeaders(
+        IReadOnlyList<KeyValuePair<string, string>> headers, Func<string, bool> strip) =>
+        headers.Where(h => !strip(h.Key)).ToList();
+
+    private static List<string> SplitHeaderList(IReadOnlyList<KeyValuePair<string, string>> headers, string name) =>
+        headers.Where(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase))
+            .SelectMany(h => h.Value.Split(',')).Select(v => v.Trim())
+            .Where(v => v.Length > 0).ToList();
+
     /// <summary>A CORS preflight: one OPTIONS request, never
     /// credentialed, never redirected (a redirect or a non-2xx
-    /// status is the caller's failure to report), carrying the
-    /// Origin and Access-Control-Request-* headers. The caller's
-    /// policy check and the ambient address gate apply as for every
-    /// checked request. Evaluating the response is the caller's
-    /// job (CorsPolicy.EvaluatePreflight).</summary>
+    /// status is the caller's failure to report), carrying Origin,
+    /// Accept: */* and the Access-Control-Request-* headers (Fetch
+    /// §4.8 — the header names join with ",", deliberately not the
+    /// combine form). The caller's policy check and the ambient
+    /// address gate apply as for every checked request. Evaluating
+    /// the response is the caller's job (the host's
+    /// EvaluatePreflightResponse, or CorsPolicy.EvaluatePreflight).</summary>
     public virtual async Task<FetchedPage> FetchPreflightAsync(Uri uri, string requestMethod, IReadOnlyList<string> requestHeaderNames, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(uri);
@@ -398,9 +568,10 @@ public class PageFetcher : IResourceFetcher
         using var request = new HttpRequestMessage(HttpMethod.Options, uri);
         if (pinned is not null) request.Options.Set(PinnedAddressesKey, pinned);
         if (originHeader is not null) request.Headers.TryAddWithoutValidation("Origin", originHeader);
+        request.Headers.TryAddWithoutValidation("Accept", "*/*");
         request.Headers.TryAddWithoutValidation("Access-Control-Request-Method", requestMethod);
         if (requestHeaderNames.Count > 0)
-            request.Headers.TryAddWithoutValidation("Access-Control-Request-Headers", string.Join(", ", requestHeaderNames));
+            request.Headers.TryAddWithoutValidation("Access-Control-Request-Headers", string.Join(",", requestHeaderNames));
         using var response = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
         return new(uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };

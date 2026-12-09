@@ -8,8 +8,9 @@ namespace Nct.Browser.Core.JavaScript;
 /// transport supplied no header set. StatusText is the final
 /// response's reason phrase (empty over HTTP/2, which sends none);
 /// Type is the Fetch response type the bindings expose ("basic",
-/// "cors", "opaqueredirect", "error"); Redirected names whether the
-/// final URL differs from the requested one.</summary>
+/// "cors", "opaque", "opaqueredirect", "error"); Redirected names
+/// whether the final URL differs from the requested one (never for
+/// opaque, whose URL list is empty).</summary>
 public sealed record PageFetchResult(int Status, string FinalUrl, string? ContentType, string? CharacterSet, byte[] Bytes, IReadOnlyList<KeyValuePair<string, string>>? Headers = null, string StatusText = "", string Type = "basic", bool Redirected = false);
 
 /// <summary>A failed page fetch: a network or policy error, in
@@ -65,11 +66,17 @@ public sealed record PageModuleFetchResult(int Status, string FinalUrl, byte[] B
 /// resolves it against the page), the method, the author headers,
 /// the string body bytes with their effective content type, the
 /// credentials mode ("omit", "same-origin" or "include"), the fetch
-/// mode ("cors" or "same-origin") and the redirect mode ("follow",
-/// "error" or "manual"). Options outside the supported subset never
-/// get here — the bindings reject them first.</summary>
+/// mode ("cors", "same-origin" or "no-cors"), the referrer policy
+/// (for the non-cors Origin degradation) and the redirect mode
+/// ("follow", "error" or "manual"). A serialised origin and a
+/// preflight-response evaluator ride alongside for the CORS layers;
+/// without an evaluator an unsafe hop fails closed. Options outside
+/// the supported subset never get here — the bindings reject them
+/// first.</summary>
 public sealed record PageFetchRequest(string Url, string Method, IReadOnlyList<KeyValuePair<string, string>> Headers,
-    byte[]? Body, string? ContentType, string Credentials, string Mode, string Redirect = "follow");
+    byte[]? Body, string? ContentType, string Credentials, string Mode, string Redirect = "follow",
+    string ReferrerPolicy = "", string? SerializedOrigin = null,
+    EvaluatePreflightResponse? EvaluatePreflight = null);
 
 /// <summary>
 /// The page's network surface, implemented by the host (the page
