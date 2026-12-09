@@ -2122,8 +2122,11 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     GEv("document.getElementById('pg1').value = 150");
     Check(GNum("document.getElementById('pg1').value") == 100 && GNum("document.getElementById('pg1').position") == 1,
         "gauge: a set value clamps to the max");
-    GEv("document.getElementById('pg1').max = 0");
+    GEv("document.getElementById('pg1').setAttribute('max', '0')");
     Check(GNum("document.getElementById('pg1').max") == 1, "gauge: a non-positive max reads as 1");
+    GEv("document.getElementById('pg1').setAttribute('max', '100')");
+    GEv("document.getElementById('pg1').max = 0");
+    Check(GNum("document.getElementById('pg1').max") == 100, "gauge: setting a non-positive max is a no-op (ReflectPositive)");
     GEv("document.getElementById('mt2').setAttribute('high', '10')");
     Check(GNum("document.getElementById('mt2').high") == 40, "gauge: a high below the low rises to the low");
     GEv("document.getElementById('mt2').setAttribute('min', '200')");
@@ -20405,6 +20408,450 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("279: skipped (native engines unavailable)");
 
+// Section 283: the IDL reflection sweep (surface 4). For every
+// HTML element interface, every reflected attribute the HTML
+// Standard's IDL declares is pinned round-trip (set IDL, the
+// content attribute reads back per the spec mapping; set the
+// content attribute, the IDL reads back), plus targeted pins
+// for each typed-reflection rule (boolean presence, enumerated
+// missing/invalid defaults, URL resolution, numeric
+// parse/clamp edges, setter guards and throws). The normative
+// reference is checklist-idl.md in the repo root; section 283
+// is owned by the reflection sweep and stays pinned here.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    const string reflPage = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+        <select id="sel1"><option id="opt1">Plain</option><option id="opt2" label="Given">Other</option></select>
+        <button id="btn1"></button>
+        <div id="pop1" popover="manual">Pop</div>
+        <form id="form1"></form>
+        <input id="in1" type="text">
+        <details id="det1"></details>
+        <dialog id="dlg1"></dialog>
+        <progress id="pg1"></progress>
+        <meter id="mt1"></meter>
+        <div id="host1"></div>
+        </body></html>
+        """;
+    using var reflView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await reflView.LoadBytesAsync(Encoding.UTF8.GetBytes(reflPage));
+    await reflView.RunScriptsAsync();
+    reflView.Relayout(800, 600);
+    object? REv(string script) => reflView.Evaluate(script);
+    string RVal(string script)
+    {
+        var v = REv(script);
+        return v is null ? "null" : v is bool b ? (b ? "true" : "false")
+            : v is double d ? d.ToString("R", CultureInfo.InvariantCulture) : v.ToString() ?? "null";
+    }
+    // The URL-resolution probes need a genuine document base: the
+    // LoadBytesAsync view above has no navigation URL, so relative
+    // references there fall back to the raw attribute (the
+    // harness-only path). This second view serves the same page over
+    // the stub transport at https://refl.test/dir/page.html.
+    using var reflBaseView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new ReflStubFetcher(Encoding.UTF8.GetBytes(reflPage))), pageCapabilities: networkGrant);
+    await reflBaseView.NavigateAsync(new Uri("https://refl.test/dir/page.html"));
+    await reflBaseView.RunScriptsAsync();
+    object? BEv(string script) => reflBaseView.Evaluate(script);
+    string BVal(string script)
+    {
+        var v = BEv(script);
+        return v is null ? "null" : v.ToString() ?? "null";
+    }
+    // One fresh detached element per probe, so no probe can
+    // inherit state from another. The sweep registers IDL
+    // names whose content attribute differs (htmlFor/for,
+    // dateTime/datetime, ...); every probe below names the
+    // content attribute explicitly.
+    string SetIdlAttr(string tag, string prop, string attr, string jsValue) =>
+        $"(() => {{ const el = document.createElement('{tag}'); el.{prop} = {jsValue}; return el.getAttribute('{attr}') ?? 'null'; }})()";
+    string GetIdl(string tag, string prop, string attr, string attrValue) =>
+        $"(() => {{ const el = document.createElement('{tag}'); el.setAttribute('{attr}', '{attrValue}'); return el.{prop}; }})()";
+    // Plain string reflections: set IDL writes the content
+    // attribute verbatim; a missing attribute reads "".
+    var strRows = new (string Tag, string Prop, string Attr, string Value)[]
+    {
+        ("div", "title", "title", "Hello"), ("div", "lang", "lang", "en"),
+        ("div", "accessKey", "accesskey", "k"), ("time", "dateTime", "datetime", "2026-01-02"),
+        ("ol", "type", "type", "a"), ("li", "type", "type", "circle"),
+        ("div", "align", "align", "center"), ("a", "target", "target", "_blank"),
+        ("a", "download", "download", "f.txt"), ("a", "type", "type", "text/html"),
+        ("a", "hreflang", "hreflang", "fr"), ("base", "target", "target", "_top"),
+        ("meta", "name", "name", "author"), ("meta", "content", "content", "x"),
+        ("meta", "media", "media", "screen"), ("meta", "scheme", "scheme", "s"),
+        ("meta", "httpEquiv", "http-equiv", "refresh"), ("style", "media", "media", "print"),
+        ("body", "bgColor", "bgcolor", "red"), ("h1", "align", "align", "left"),
+        ("p", "align", "align", "right"), ("hr", "color", "color", "blue"),
+        ("hr", "size", "size", "3"), ("hr", "width", "width", "50%"),
+        ("blockquote", "cite", "cite", "https://c.test/q"), ("ins", "dateTime", "datetime", "2026-03-04"),
+        ("q", "cite", "cite", "https://c.test/r"), ("a", "ping", "ping", "https://p.test/"),
+        ("area", "alt", "alt", "A"), ("area", "coords", "coords", "1,2,3"),
+        ("area", "shape", "shape", "rect"), ("area", "target", "target", "_self"),
+        ("area", "download", "download", "g"), ("link", "media", "media", "screen"),
+        ("link", "integrity", "integrity", "sha1"), ("link", "hreflang", "hreflang", "de"),
+        ("link", "type", "type", "text/css"), ("link", "imageSrcset", "imagesrcset", "a 1x"),
+        ("link", "imageSizes", "imagesizes", "10px"), ("source", "type", "type", "video/mp4"),
+        ("source", "srcset", "srcset", "s 1x"), ("source", "sizes", "sizes", "5px"),
+        ("source", "media", "media", "screen"), ("img", "alt", "alt", "pic"),
+        ("img", "srcset", "srcset", "i 2x"), ("img", "sizes", "sizes", "9px"),
+        ("img", "useMap", "usemap", "#m"), ("iframe", "name", "name", "f1"),
+        ("iframe", "allow", "allow", "camera"), ("embed", "type", "type", "video/mp4"),
+        ("embed", "width", "width", "300"), ("embed", "height", "height", "150"),
+        ("object", "type", "type", "application/pdf"), ("object", "name", "name", "o1"),
+        ("object", "width", "width", "200"), ("object", "height", "height", "100"),
+        ("param", "name", "name", "p"), ("param", "value", "value", "v"),
+        ("param", "type", "type", "t"), ("param", "valueType", "valuetype", "data"),
+        ("map", "name", "name", "m1"), ("table", "summary", "summary", "s"),
+        ("td", "headers", "headers", "h1"), ("td", "abbr", "abbr", "a"),
+        ("form", "acceptCharset", "accept-charset", "utf-8"), ("form", "name", "name", "f"),
+        ("form", "target", "target", "_blank"), ("label", "htmlFor", "for", "in1"),
+        ("input", "accept", "accept", "image/*"), ("input", "alt", "alt", "go"),
+        ("input", "dirName", "dirname", "d"), ("input", "name", "name", "n"),
+        ("input", "pattern", "pattern", "a+"), ("input", "placeholder", "placeholder", "ph"),
+        ("input", "step", "step", "2"), ("button", "name", "name", "b"),
+        ("button", "formTarget", "formtarget", "_blank"), ("select", "name", "name", "s"),
+        ("optgroup", "label", "label", "g"), ("textarea", "dirName", "dirname", "d"),
+        ("textarea", "name", "name", "t"), ("textarea", "placeholder", "placeholder", "ph"),
+        ("output", "name", "name", "o"), ("fieldset", "name", "name", "fs"),
+        ("details", "name", "name", "dn"), ("legend", "align", "align", "center"),
+        ("template", "htmlFor", "for", "in1"),
+        ("template", "shadowRootCustomElementRegistry", "shadowrootcustomelementregistry", "r"),
+        ("marquee", "behavior", "behavior", "slide"), ("marquee", "direction", "direction", "up"),
+        ("marquee", "height", "height", "40"), ("marquee", "width", "width", "60"),
+        ("frameset", "cols", "cols", "50%,*"), ("frameset", "rows", "rows", "10,*"),
+        ("frame", "name", "name", "fr"), ("frame", "scrolling", "scrolling", "no"),
+        ("frame", "marginHeight", "marginheight", "4"), ("frame", "marginWidth", "marginwidth", "6"),
+        ("font", "face", "face", "serif"), ("font", "color", "color", "red"),
+        ("font", "size", "size", "4"), ("html", "version", "version", "v"),
+        ("script", "charset", "charset", "utf-8"), ("script", "event", "event", "onclick"),
+        ("script", "htmlFor", "for", "b1"), ("track", "srclang", "srclang", "en"),
+        ("track", "label", "label", "English"),
+    };
+    foreach (var row in strRows)
+    {
+        Check(RVal(SetIdlAttr(row.Tag, row.Prop, row.Attr, $"'{row.Value}'")) == row.Value,
+            $"283: {row.Tag}.{row.Prop} = '{row.Value}' writes the {row.Attr} content attribute");
+        Check(RVal(GetIdl(row.Tag, row.Prop, row.Attr, row.Value)) == row.Value,
+            $"283: {row.Attr} = '{row.Value}' reads back through {row.Tag}.{row.Prop}");
+    }
+    Check(RVal("(() => { const el = document.createElement('div'); return el.title; })()") == "",
+        "283: a missing string attribute reads \"\"");
+    Check(RVal("(() => { const el = document.createElement('div'); el.title = ''; return el.getAttribute('title'); })()") == "",
+        "283: setting \"\" writes the empty content attribute");
+    // Boolean reflections: presence. Set true writes the empty
+    // attribute; set false removes it.
+    var boolRows = new (string Tag, string Prop, string Attr)[]
+    {
+        ("div", "autofocus", "autofocus"), ("div", "inert", "inert"),
+        ("ol", "reversed", "reversed"), ("ol", "compact", "compact"),
+        ("ul", "compact", "compact"), ("menu", "compact", "compact"),
+        ("dl", "compact", "compact"), ("hr", "noShade", "noshade"),
+        ("input", "disabled", "disabled"), ("input", "multiple", "multiple"),
+        ("input", "readOnly", "readonly"), ("input", "required", "required"),
+        ("input", "alpha", "alpha"), ("input", "switch", "switch"),
+        ("input", "defaultChecked", "checked"), ("button", "disabled", "disabled"),
+        ("button", "formNoValidate", "formnovalidate"), ("form", "noValidate", "novalidate"),
+        ("select", "disabled", "disabled"), ("select", "multiple", "multiple"),
+        ("select", "required", "required"), ("optgroup", "disabled", "disabled"),
+        ("option", "disabled", "disabled"), ("option", "defaultSelected", "selected"),
+        ("textarea", "disabled", "disabled"), ("textarea", "readOnly", "readonly"),
+        ("textarea", "required", "required"), ("fieldset", "disabled", "disabled"),
+        ("link", "disabled", "disabled"), ("track", "default", "default"),
+        ("img", "isMap", "ismap"), ("iframe", "allowFullscreen", "allowfullscreen"),
+        ("video", "controls", "controls"), ("video", "loop", "loop"),
+        ("video", "autoplay", "autoplay"), ("video", "defaultMuted", "muted"),
+        ("video", "disableRemotePlayback", "disableremoteplayback"),
+        ("video", "playsInline", "playsinline"), ("area", "noHref", "nohref"),
+        ("frame", "noResize", "noresize"), ("marquee", "trueSpeed", "truespeed"),
+        ("details", "open", "open"), ("dialog", "open", "open"),
+    };
+    foreach (var row in boolRows)
+    {
+        Check(RVal(SetIdlAttr(row.Tag, row.Prop, row.Attr, "true")) == "",
+            $"283: {row.Tag}.{row.Prop} = true writes the empty {row.Attr} attribute");
+        Check(RVal($"(() => {{ const el = document.createElement('{row.Tag}'); el.setAttribute('{row.Attr}', ''); el.{row.Prop} = false; return el.getAttribute('{row.Attr}') ?? 'null'; }})()") == "null",
+            $"283: {row.Tag}.{row.Prop} = false removes the {row.Attr} attribute");
+        Check(RVal(GetIdl(row.Tag, row.Prop, row.Attr, "")) == "true",
+            $"283: present {row.Attr} reads true through {row.Tag}.{row.Prop}");
+    }
+    Check(RVal("(() => { const el = document.createElement('div'); return el.autofocus; })()") == "false",
+        "283: a missing boolean attribute reads false");
+    // URL reflections: missing reads "", resolution against
+    // the document base, failure reads "".
+    var urlRows = new (string Tag, string Prop, string Attr, string Value)[]
+    {
+        ("blockquote", "cite", "cite", "https://c.test/q"), ("ins", "cite", "cite", "https://c.test/i"),
+        ("q", "cite", "cite", "https://c.test/r"), ("object", "data", "data", "https://c.test/o.pdf"),
+        ("frame", "src", "src", "https://c.test/f.html"), ("frame", "longDesc", "longdesc", "https://c.test/d"),
+        ("video", "poster", "poster", "https://c.test/p.png"),
+    };
+    foreach (var row in urlRows)
+    {
+        Check(RVal(SetIdlAttr(row.Tag, row.Prop, row.Attr, $"'{row.Value}'")) == row.Value,
+            $"283: {row.Tag}.{row.Prop} writes the {row.Attr} URL verbatim");
+        Check(RVal(GetIdl(row.Tag, row.Prop, row.Attr, row.Value)) == row.Value,
+            $"283: absolute {row.Attr} resolves to itself through {row.Tag}.{row.Prop}");
+    }
+    Check(RVal("(() => { const el = document.createElement('blockquote'); return el.cite; })()") == "",
+        "283: a missing URL attribute reads \"\"");
+    Check(BVal("(() => { const el = document.createElement('img'); el.setAttribute('src', 'i/x.png'); return el.src; })()") == "https://refl.test/dir/i/x.png",
+        "283: a relative URL resolves against the document base");
+    // form.action / formAction: missing or empty reads the
+    // document URL; otherwise resolve, failure reads raw.
+    Check(RVal("document.createElement('form').action") == RVal("document.URL"),
+        "283: a missing form action reads the document URL");
+    Check(RVal("(() => { const el = document.createElement('form'); el.setAttribute('action', ''); return el.action; })()") == RVal("document.URL"),
+        "283: an empty form action reads the document URL");
+    Check(BVal("(() => { const el = document.createElement('button'); el.setAttribute('formaction', '/s'); return el.formAction; })()") == "https://refl.test/s",
+        "283: formAction resolves against the document base");
+    // Enumerated reflections: canonical keywords, missing
+    // and invalid defaults per attribute.
+    var enumRows = new (string Tag, string Prop, string Attr, string Valid, string Missing, string Invalid)[]
+    {
+        ("div", "dir", "dir", "RTL", "", ""),
+        ("div", "enterKeyHint", "enterkeyhint", "Search", "", ""),
+        ("div", "inputMode", "inputmode", "Email", "", ""),
+        ("div", "popoverTargetAction", "popovertargetaction", "Show", "toggle", "toggle"),
+        ("a", "referrerPolicy", "referrerpolicy", "No-Referrer", "", ""),
+        ("img", "loading", "loading", "lazy", "eager", "eager"),
+        ("img", "decoding", "decoding", "sync", "auto", "auto"),
+        ("img", "fetchPriority", "fetchpriority", "high", "auto", "auto"),
+        ("img", "crossOrigin", "crossorigin", "use-credentials", "null", "anonymous"),
+        ("link", "fetchPriority", "fetchpriority", "low", "auto", "auto"),
+        ("link", "crossOrigin", "crossorigin", "anonymous", "null", "anonymous"),
+        ("link", "as", "as", "Image", "", ""),
+        ("script", "fetchPriority", "fetchpriority", "high", "auto", "auto"),
+        ("track", "kind", "kind", "Captions", "subtitles", "metadata"),
+        ("td", "scope", "scope", "RowGroup", "auto", "auto"),
+        ("form", "method", "method", "POST", "get", "get"),
+        ("form", "enctype", "enctype", "multipart/form-data", "application/x-www-form-urlencoded", "application/x-www-form-urlencoded"),
+        ("form", "autocomplete", "autocomplete", "off", "on", "on"),
+        ("button", "formMethod", "formmethod", "dialog", "", "get"),
+        ("input", "colorSpace", "colorspace", "display-p3", "limited-srgb", "limited-srgb"),
+        ("input", "formEnctype", "formenctype", "text/plain", "", "application/x-www-form-urlencoded"),
+        ("textarea", "wrap", "wrap", "hard", "soft", "soft"),
+        ("video", "preload", "preload", "metadata", "", ""),
+        ("dialog", "closedBy", "closedby", "none", "", ""),
+        ("template", "shadowRootMode", "shadowrootmode", "closed", "", ""),
+        ("template", "shadowRootSlotAssignment", "shadowrootslotassignment", "manual", "named", "named"),
+        ("div", "popover", "popover", "manual", "null", ""),
+        ("area", "referrerPolicy", "referrerpolicy", "same-origin", "", ""),
+        ("iframe", "loading", "loading", "eager", "eager", "eager"),
+        ("iframe", "referrerPolicy", "referrerpolicy", "origin", "", ""),
+    };
+    foreach (var row in enumRows)
+    {
+        Check(RVal(GetIdl(row.Tag, row.Prop, row.Attr, row.Valid)) == row.Valid.ToLowerInvariant(),
+            $"283: {row.Attr} = '{row.Valid}' reads the canonical keyword through {row.Tag}.{row.Prop}");
+        Check(RVal($"(() => {{ const el = document.createElement('{row.Tag}'); return el.{row.Prop}; }})()") == row.Missing,
+            $"283: missing {row.Attr} reads '{row.Missing}' through {row.Tag}.{row.Prop}");
+        Check(RVal(GetIdl(row.Tag, row.Prop, row.Attr, "bogus-value")) == row.Invalid,
+            $"283: invalid {row.Attr} reads '{row.Invalid}' through {row.Tag}.{row.Prop}");
+    }
+    // Numerics: defaults, clamps, ranges, setter guards and
+    // the WebIDL throws (NaN/Infinity, negative where
+    // forbidden, contentEditable keywords).
+    var numRows = new (string Tag, string Prop, string Attr, string Missing, string Invalid, string Clamped)[]
+    {
+        ("ol", "start", "start", "1", "1", "-3"),
+        ("li", "value", "value", "0", "0", "-3"),
+        ("pre", "width", "width", "0", "0", "-5"),
+        ("select", "size", "size", "0", "0", "4"),
+        ("input", "maxLength", "maxlength", "-1", "-1", "10"),
+        ("input", "minLength", "minlength", "-1", "-1", "10"),
+        ("input", "size", "size", "20", "20", "30"),
+        ("textarea", "cols", "cols", "20", "20", "40"),
+        ("textarea", "rows", "rows", "2", "2", "8"),
+        ("td", "colSpan", "colspan", "1", "1", "5"),
+        ("td", "rowSpan", "rowspan", "1", "1", "5"),
+        ("col", "span", "span", "1", "1", "5"),
+        ("canvas", "width", "width", "300", "300", "640"),
+        ("canvas", "height", "height", "150", "150", "480"),
+        ("video", "width", "width", "0", "0", "640"),
+        ("h1", "headingOffset", "headingoffset", "0", "0", "3"),
+        ("marquee", "hspace", "hspace", "0", "0", "7"),
+        ("marquee", "scrollAmount", "scrollamount", "6", "6", "9"),
+        ("marquee", "scrollDelay", "scrolldelay", "85", "85", "60"),
+    };
+    foreach (var row in numRows)
+    {
+        Check(RVal($"(() => {{ const el = document.createElement('{row.Tag}'); return el.{row.Prop}; }})()") == row.Missing,
+            $"283: missing {row.Attr} reads {row.Missing} through {row.Tag}.{row.Prop}");
+        Check(RVal(GetIdl(row.Tag, row.Prop, row.Attr, "bogus")) == row.Invalid,
+            $"283: non-numeric {row.Attr} reads {row.Invalid} through {row.Tag}.{row.Prop}");
+        Check(RVal(GetIdl(row.Tag, row.Prop, row.Attr, row.Clamped)) == row.Clamped,
+            $"283: {row.Attr} = '{row.Clamped}' reads through {row.Tag}.{row.Prop}");
+    }
+    Check(RVal(GetIdl("td", "colSpan", "colspan", "0")) == "1",
+        "283: colSpan clamps the 0 minimum up to 1");
+    Check(RVal(GetIdl("td", "colSpan", "colspan", "2000")) == "1000",
+        "283: colSpan clamps above 1000 down to 1000");
+    Check(RVal(GetIdl("td", "rowSpan", "rowspan", "0")) == "0",
+        "283: rowSpan keeps the 0 minimum");
+    Check(RVal(GetIdl("h1", "headingOffset", "headingoffset", "99")) == "8",
+        "283: headingOffset clamps to the 0-8 range");
+    Check(RVal(SetIdlAttr("td", "colSpan", "colspan", "0")) == "0" && RVal(GetIdl("td", "colSpan", "colspan", "0")) == "1",
+        "283: setting colSpan = 0 writes \"0\" but reads back clamped to 1");
+    Check(RVal(SetIdlAttr("td", "rowSpan", "rowspan", "-3")) == "1" && RVal(GetIdl("td", "rowSpan", "rowspan", "-3")) == "1",
+        "283: setting rowSpan = -3 falls back to the default 1");
+    Check(RVal("(() => { try { document.createElement('input').maxLength = -5; return 'no-throw'; } catch (e) { return e.name; } })()") == "IndexSizeError",
+        "283: a negative maxLength throws IndexSizeError");
+    Check(RVal("(() => { try { document.createElement('input').size = 0; return 'no-throw'; } catch (e) { return e.name; } })()") == "IndexSizeError",
+        "283: a zero input size throws IndexSizeError");
+    Check(RVal("(() => { const el = document.createElement('progress'); el.max = 0; return el.getAttribute('max') ?? 'null'; })()") == "null",
+        "283: setting progress max <= 0 is a no-op");
+    Check(RVal("(() => { try { document.createElement('progress').max = NaN; return 'no-throw'; } catch (e) { return e.name; } })()") == "TypeError",
+        "283: a non-finite gauge double throws TypeError");
+    Check(RVal("(() => { try { document.createElement('meter').value = Infinity; return 'no-throw'; } catch (e) { return e.name; } })()") == "TypeError",
+        "283: a non-finite meter value throws TypeError");
+    Check(RVal("(() => { try { document.createElement('div').contentEditable = 'bogus'; return 'no-throw'; } catch (e) { return e.name; } })()") == "SyntaxError",
+        "283: a bogus contentEditable keyword throws SyntaxError");
+    // Marquee loop: parsed >= 1 else -1; setting only lands
+    // for values > 0 or exactly -1.
+    Check(RVal("document.createElement('marquee').loop") == "-1",
+        "283: a missing loop reads -1");
+    Check(RVal(GetIdl("marquee", "loop", "loop", "0")) == "-1",
+        "283: loop = 0 reads -1");
+    Check(RVal(GetIdl("marquee", "loop", "loop", "5")) == "5",
+        "283: loop = 5 reads 5");
+    Check(RVal(SetIdlAttr("marquee", "loop", "loop", "-1")) == "-1",
+        "283: loop = -1 writes \"-1\"");
+    Check(RVal("(() => { const el = document.createElement('marquee'); el.loop = 0; return el.getAttribute('loop') ?? 'null'; })()") == "null",
+        "283: loop = 0 writes nothing");
+    // Prose-defined globals: hidden, translate, draggable,
+    // spellcheck, contentEditable, tabIndex, autocapitalize,
+    // writingSuggestions, autocorrect.
+    Check(RVal("document.createElement('div').hidden") == "false",
+        "283: a missing hidden reads false");
+    Check(RVal(GetIdl("div", "hidden", "hidden", "until-found")) == "until-found"
+        && RVal(GetIdl("div", "hidden", "hidden", "UNTIL-FOUND")) == "until-found",
+        "283: hidden = until-found reads back (ASCII case-insensitive)");
+    Check(RVal(GetIdl("div", "hidden", "hidden", "yes")) == "true",
+        "283: any other present hidden value reads true");
+    Check(RVal("(() => { const el = document.createElement('div'); el.hidden = 'until-found'; return el.getAttribute('hidden'); })()") == "until-found",
+        "283: hidden = 'until-found' writes the keyword");
+    Check(RVal("(() => { const el = document.createElement('div'); el.setAttribute('hidden', ''); el.hidden = false; return el.getAttribute('hidden') ?? 'null'; })()") == "null",
+        "283: hidden = false removes the attribute");
+    Check(RVal("document.createElement('div').translate") == "true",
+        "283: translation defaults to enabled");
+    Check(RVal(GetIdl("div", "translate", "translate", "no")) == "false",
+        "283: translate = no reads false");
+    Check(RVal(SetIdlAttr("div", "translate", "translate", "false")) == "no",
+        "283: translate = false writes \"no\"");
+    Check(RVal("document.createElement('img').draggable") == "true",
+        "283: images are draggable by default");
+    Check(RVal("document.createElement('div').draggable") == "false",
+        "283: divs are not draggable by default");
+    Check(RVal("(() => { const a = document.createElement('a'); a.setAttribute('href', 'https://a.test/'); return a.draggable; })()") == "true",
+        "283: links with href are draggable by default");
+    Check(RVal("document.createElement('div').spellcheck") == "true",
+        "283: spellcheck defaults to true");
+    Check(RVal(GetIdl("div", "spellcheck", "spellcheck", "false")) == "false",
+        "283: spellcheck = false reads false");
+    Check(RVal("document.createElement('div').contentEditable") == "inherit",
+        "283: contentEditable defaults to inherit");
+    Check(RVal(GetIdl("div", "contentEditable", "contenteditable", "")) == "true",
+        "283: empty contenteditable reads true");
+    Check(RVal("(() => { const el = document.createElement('div'); el.contentEditable = 'inherit'; return el.getAttribute('contenteditable') ?? 'null'; })()") == "null",
+        "283: contentEditable = inherit removes the attribute");
+    Check(RVal("document.createElement('div').tabIndex") == "-1",
+        "283: a div's default tabIndex is -1");
+    Check(RVal("(() => { const a = document.createElement('a'); a.setAttribute('href', 'https://a.test/'); return a.tabIndex; })()") == "0",
+        "283: a linked anchor's default tabIndex is 0");
+    Check(RVal(GetIdl("input", "tabIndex", "tabindex", "3")) == "3",
+        "283: an explicit tabindex reads through");
+    Check(RVal("document.createElement('div').autocapitalize") == "",
+        "283: autocapitalize defaults to \"\"");
+    Check(RVal("document.createElement('div').writingSuggestions") == "true",
+        "283: writingSuggestions defaults to true");
+    Check(RVal("document.createElement('div').autocorrect") == "true",
+        "283: autocorrect defaults to true");
+    // input type: limited to known values, text default.
+    Check(RVal("document.createElement('input').type") == "text",
+        "283: a missing input type reads text");
+    Check(RVal(GetIdl("input", "type", "type", "TEXT")) == "text",
+        "283: input type lowercases the keyword");
+    Check(RVal(GetIdl("input", "type", "type", "bogus")) == "text",
+        "283: an invalid input type falls back to text");
+    // button type/command: the submit default and the custom
+    // command state.
+    Check(RVal("document.createElement('button').type") == "submit",
+        "283: a missing button type reads submit");
+    Check(RVal(GetIdl("button", "type", "type", "reset")) == "reset",
+        "283: button type = reset reads reset");
+    Check(RVal("(() => { const el = document.createElement('button'); el.setAttribute('type', 'auto'); el.setAttribute('command', 'show-modal'); return el.type; })()") == "button",
+        "283: auto with a command reads button");
+    Check(RVal("(() => { const sel = document.createElement('select'); const el = document.createElement('button'); el.setAttribute('type', 'auto'); sel.appendChild(el); return el.type; })()") == "button",
+        "283: auto in a select reads button (a select parent is never a submit button)");
+    Check(RVal(GetIdl("button", "command", "command", "show-modal")) == "show-modal",
+        "283: a known command reads its keyword");
+    Check(RVal(GetIdl("button", "command", "command", "bogus")) == "",
+        "283: an unknown command reads \"\"");
+    Check(RVal(GetIdl("button", "command", "command", "--custom")) == "--custom",
+        "283: a custom -- command reads its value");
+    // autocomplete: content attribute verbatim, missing "on".
+    Check(RVal("document.createElement('input').autocomplete") == "on",
+        "283: a missing autocomplete reads on");
+    Check(RVal(GetIdl("input", "autocomplete", "autocomplete", "email")) == "email",
+        "283: autocomplete reads the attribute verbatim");
+    // Referrer policy on script was a plain string; it is an
+    // enumerated reflection.
+    Check(RVal(GetIdl("script", "referrerPolicy", "referrerpolicy", "No-Referrer")) == "no-referrer",
+        "283: script referrerPolicy lowercases the keyword");
+    Check(RVal(GetIdl("script", "referrerPolicy", "referrerpolicy", "bogus")) == "",
+        "283: an invalid script referrerPolicy reads \"\"");
+    // option label: the attribute, else the option's text.
+    Check(RVal("document.getElementById('opt1').label") == "Plain",
+        "283: an option label falls back to the option text");
+    Check(RVal("document.getElementById('opt2').label") == "Given",
+        "283: an option label reads the attribute first");
+    // Element references: commandForElement / popoverTargetElement.
+    Check(RVal("(() => { const b = document.getElementById('btn1'); b.popoverTargetElement = document.getElementById('pop1'); return b.getAttribute('popovertarget'); })()") == "",
+        "283: setting popoverTargetElement writes the empty attribute");
+    Check(RVal("(() => { const b = document.getElementById('btn1'); b.popoverTargetElement = document.getElementById('pop1'); return b.popoverTargetElement.id; })()") == "pop1",
+        "283: an explicitly set popoverTargetElement reads back");
+    Check(RVal("(() => { const b = document.getElementById('btn1'); b.popoverTargetElement = null; return (b.popoverTargetElement ?? 'null') + '/' + (b.getAttribute('popovertarget') ?? 'null'); })()") == "null/null",
+        "283: clearing popoverTargetElement removes the attribute and reads null");
+    Check(RVal("(() => { const b = document.createElement('button'); b.setAttribute('commandfor', 'in1'); return b.commandForElement.id; })()") == "in1",
+        "283: commandForElement resolves the id content attribute");
+    Check(RVal("document.createElement('button').commandForElement") == "null",
+        "283: a missing commandForElement reads null");
+    // New interfaces and the datalist routing fix: every
+    // interface the sweep adds is constructible with its
+    // prototype, and datalist is no longer unknown.
+    var ifaceRows = new (string Tag, string Iface)[]
+    {
+        ("body", "HTMLBodyElement"), ("table", "HTMLTableElement"),
+        ("caption", "HTMLTableCaptionElement"), ("col", "HTMLTableColElement"),
+        ("colgroup", "HTMLTableColElement"), ("thead", "HTMLTableSectionElement"),
+        ("tbody", "HTMLTableSectionElement"), ("tfoot", "HTMLTableSectionElement"),
+        ("tr", "HTMLTableRowElement"), ("td", "HTMLTableCellElement"),
+        ("th", "HTMLTableCellElement"), ("object", "HTMLObjectElement"),
+        ("video", "HTMLVideoElement"), ("blockquote", "HTMLQuoteElement"),
+        ("q", "HTMLQuoteElement"), ("ins", "HTMLModElement"),
+        ("del", "HTMLModElement"), ("ol", "HTMLOListElement"),
+        ("ul", "HTMLUListElement"), ("menu", "HTMLMenuElement"),
+        ("dl", "HTMLDListElement"), ("pre", "HTMLPreElement"),
+        ("p", "HTMLParagraphElement"), ("h2", "HTMLHeadingElement"),
+        ("hr", "HTMLHRElement"), ("div", "HTMLDivElement"),
+        ("br", "HTMLBRElement"), ("map", "HTMLMapElement"),
+        ("param", "HTMLParamElement"), ("font", "HTMLFontElement"),
+        ("marquee", "HTMLMarqueeElement"), ("frameset", "HTMLFrameSetElement"),
+        ("frame", "HTMLFrameElement"), ("dir", "HTMLDirectoryElement"),
+        ("html", "HTMLHtmlElement"), ("meta", "HTMLMetaElement"),
+        ("style", "HTMLStyleElement"), ("legend", "HTMLLegendElement"),
+        ("optgroup", "HTMLOptGroupElement"), ("time", "HTMLTimeElement"),
+        ("datalist", "HTMLDataListElement"), ("xyz", "HTMLUnknownElement"),
+    };
+    foreach (var row in ifaceRows)
+    {
+        Check(RVal($"document.createElement('{row.Tag}') instanceof {row.Iface}") == "true",
+            $"283: createElement('{row.Tag}') is a {row.Iface}");
+    }
+}
+else Console.WriteLine("283: skipped (native engines unavailable)");
+
 
 
 
@@ -21292,6 +21739,21 @@ sealed class RedirectStubFetcher : PageFetcher
 
     // Script-initiated navigation rides the checked transport
     // (section 66): the stub serves it from the same canned web.
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves fixed bytes as the section-283 reflection page, so
+/// the section's URL-resolution pins run against a real document
+/// base (https://refl.test/dir/page.html).</summary>
+sealed class ReflStubFetcher(byte[] body) : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", body));
+
     public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
     {
         check(uri);

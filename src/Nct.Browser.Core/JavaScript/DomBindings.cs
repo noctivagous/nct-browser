@@ -194,6 +194,10 @@ internal sealed class DomBindings : IDisposable
     }
     private readonly Stack<BrowserDocument.Node> currentScriptStack = new();
     private readonly Dictionary<string, IntPtr> scriptHandlerValues = new(StringComparer.Ordinal);
+    // IDL reflection sweep (surface 4): the explicitly-set
+    // element of each Element? reflection (commandForElement,
+    // popoverTargetElement), keyed like scriptHandlerValues.
+    private readonly Dictionary<string, WeakReference<BrowserDocument.Node>> reflectedElements = new(StringComparer.Ordinal);
     private IntPtr scriptElementClass;
     private IntPtr characterDataClass;
     private IntPtr textClass;
@@ -239,15 +243,23 @@ internal sealed class DomBindings : IDisposable
         ["col"] = "HTMLTableColElement",
         ["colgroup"] = "HTMLTableColElement",
         ["data"] = "HTMLDataElement",
-        ["dlist"] = "HTMLDataListElement",
+        // IDL reflection sweep (surface 4): "dlist" was a
+        // typo for "datalist" -- datalist elements routed to
+        // the shared class and missed even the interface
+        // prototype chain the table already built.
+        ["datalist"] = "HTMLDataListElement",
         ["del"] = "HTMLModElement",
         ["details"] = "HTMLDetailsElement",
         ["dialog"] = "HTMLDialogElement",
+        ["dir"] = "HTMLDirectoryElement",
         ["div"] = "HTMLDivElement",
         ["dl"] = "HTMLDListElement",
         ["embed"] = "HTMLEmbedElement",
         ["fieldset"] = "HTMLFieldSetElement",
+        ["font"] = "HTMLFontElement",
         ["form"] = "HTMLFormElement",
+        ["frame"] = "HTMLFrameElement",
+        ["frameset"] = "HTMLFrameSetElement",
         ["h1"] = "HTMLHeadingElement",
         ["h2"] = "HTMLHeadingElement",
         ["h3"] = "HTMLHeadingElement",
@@ -266,6 +278,7 @@ internal sealed class DomBindings : IDisposable
         ["li"] = "HTMLLIElement",
         ["link"] = "HTMLLinkElement",
         ["map"] = "HTMLMapElement",
+        ["marquee"] = "HTMLMarqueeElement",
         ["menu"] = "HTMLMenuElement",
         ["meta"] = "HTMLMetaElement",
         ["meter"] = "HTMLMeterElement",
@@ -275,6 +288,7 @@ internal sealed class DomBindings : IDisposable
         ["option"] = "HTMLOptionElement",
         ["output"] = "HTMLOutputElement",
         ["p"] = "HTMLParagraphElement",
+        ["param"] = "HTMLParamElement",
         ["picture"] = "HTMLPictureElement",
         ["pre"] = "HTMLPreElement",
         ["progress"] = "HTMLProgressElement",
@@ -5784,9 +5798,10 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         if (IsGauge(target.Node))
         {
-            double number = JSValueToNumber(ctx, value, out _);
-            return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "value",
-                number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            // IDL reflection sweep (surface 4): progress/meter
+            // value is a plain double reflection (non-finite
+            // values throw per Web IDL).
+            return ReflectDoubleSet(ctx, obj, "value", value, false, out exception);
         }
         // The setter half of the S2 value population extension:
         // data and option write the value attribute, li writes
@@ -5856,11 +5871,15 @@ internal sealed class DomBindings : IDisposable
         if (target is not null && attribute is "max" or "min" && IsInputElement(target.Node))
             return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute, ToManagedString(ctx, value)));
         if (target is null || !IsGauge(target.Node)) return false;
+        // IDL reflection sweep (surface 4): the gauge setters
+        // are typed double reflections -- non-finite values
+        // throw, and progress max (limited to only positive
+        // numbers) ignores values <= 0. progress has no other
+        // double members (its value rides SetValue's gauge
+        // branch, likewise a plain double reflection).
         bool progress = target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase);
         if (progress && attribute != "max") return false;
-        double number = JSValueToNumber(ctx, value, out _);
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute,
-            number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        return ReflectDoubleSet(ctx, obj, attribute, value, progress && attribute == "max", out exception);
     }
 
     private static IntPtr GetGaugeMax(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) => GetGaugeNumber(ctx, obj, "max", out exception);
@@ -5882,6 +5901,764 @@ internal sealed class DomBindings : IDisposable
             || !target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase)) return JSValueMakeUndefined(ctx);
         return JSValueMakeNumber(ctx, GaugeValues.Progress(target.Node).Position ?? -1);
     }
+
+    // ---- IDL reflection sweep (surface 4): generic
+    // content-attribute reflection factories. Each factory takes
+    // the content attribute name (and the reflection parameters
+    // the HTML Standard's Reflect* annotations carry) and returns
+    // the Get/Set callbacks a DefineRegisteredAccessors tuple
+    // needs -- the table-driven half of the sweep, following the
+    // GetScriptReflectedAttribute precedent. The brand on the
+    // registration is the receiver gate (S2); these factories do
+    // no tag gating of their own. Typed rules below implement
+    // the "Reflecting content attributes in IDL attributes"
+    // algorithms (§2.6.1): string (missing -> ""), boolean
+    // (presence), URL (resolve, missing/failure -> ""), long
+    // (int32 range, default, -1 for non-negative without
+    // default), unsigned long (minimum, positive, clamped
+    // range, default), double (positive, default), and the
+    // limited-to-known-values enumerated branch (ASCII
+    // case-insensitive match, canonical keyword, missing and
+    // invalid defaults). CEReactions are not modelled; the
+    // attribute write is the observable half.
+    private static IntPtr ReflectStringGet(IntPtr ctx, IntPtr obj, string attribute, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return target is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, target.Node.GetAttribute(attribute) ?? "");
+    }
+
+    private static bool ReflectStringSet(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute, ToManagedString(ctx, value)));
+    }
+
+    private static IntPtr ReflectBoolGet(IntPtr ctx, IntPtr obj, string attribute, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return target is null ? JSValueMakeUndefined(ctx) : JSValueMakeBoolean(ctx, target.Node.GetAttribute(attribute) is not null);
+    }
+
+    private static bool ReflectBoolSet(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            if (JSValueToBoolean(ctx, value)) target.Bindings.document.SetAttribute(target.Node, attribute, "");
+            else target.Bindings.document.RemoveAttribute(target.Node, attribute);
+        });
+    }
+
+    private static string? ReflectResolveUrl(Target target, string? raw)
+    {
+        if (raw is null) return null;
+        if (target.Bindings.navigation?.CurrentUrl is { } baseUrl
+            && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
+            && Uri.TryCreate(baseUri, raw, out var resolved))
+            return resolved.AbsoluteUri;
+        return raw;
+    }
+
+    private static IntPtr ReflectUrlGet(IntPtr ctx, IntPtr obj, string attribute, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, ReflectResolveUrl(target, target.Node.GetAttribute(attribute)) ?? "");
+    }
+
+    private static bool ReflectUrlSet(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, attribute, value, out exception);
+
+    private static string? ReflectEnumMatch(string? raw, string[] keywords, string? missingDefault, string? invalidDefault)
+    {
+        if (raw is null) return missingDefault;
+        foreach (var keyword in keywords)
+            if (string.Equals(raw, keyword, StringComparison.OrdinalIgnoreCase)) return keyword;
+        return invalidDefault;
+    }
+
+    private static IntPtr ReflectEnumGet(IntPtr ctx, IntPtr obj, string attribute, string[] keywords, string? missingDefault, string? invalidDefault, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, ReflectEnumMatch(target.Node.GetAttribute(attribute), keywords, missingDefault, invalidDefault) ?? "");
+    }
+
+    private static IntPtr ReflectNullableEnumGet(IntPtr ctx, IntPtr obj, string attribute, string[] keywords, string? missingDefault, string? invalidDefault, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var match = ReflectEnumMatch(target.Node.GetAttribute(attribute), keywords, missingDefault, invalidDefault);
+        return match is null ? JSValueMakeNull(ctx) : MakeString(ctx, match);
+    }
+
+    private static bool ReflectNullableEnumSet(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            if (JSValueIsNull(ctx, value) || JSValueIsUndefined(ctx, value))
+                target.Bindings.document.RemoveAttribute(target.Node, attribute);
+            else
+                target.Bindings.document.SetAttribute(target.Node, attribute, ToManagedString(ctx, value));
+        });
+    }
+
+    private static long? ReflectParseLong(string? raw, bool nonNegative)
+    {
+        if (raw is null) return null;
+        var text = raw.Trim();
+        if (nonNegative)
+        {
+            if (text.StartsWith('-') || text.StartsWith('+')) return null;
+            if (!long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsed)) return null;
+            return parsed is >= -2147483648 and <= 2147483647 ? parsed : null;
+        }
+        if (!long.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var signed)) return null;
+        return signed is >= -2147483648 and <= 2147483647 ? signed : null;
+    }
+
+    private static IntPtr ReflectLongGet(IntPtr ctx, IntPtr obj, string attribute, long? defaultValue, bool nonNegative, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var parsed = ReflectParseLong(target.Node.GetAttribute(attribute), nonNegative);
+        if (parsed.HasValue) return JSValueMakeNumber(ctx, parsed.Value);
+        if (defaultValue.HasValue) return JSValueMakeNumber(ctx, defaultValue.Value);
+        return JSValueMakeNumber(ctx, nonNegative ? -1 : 0);
+    }
+
+    private static bool ReflectLongSet(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, bool nonNegative, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var number = (long)JSValueToNumber(ctx, value, out _);
+        if (nonNegative && number < 0)
+        {
+            exception = MakeNamedErrorStatic(ctx, "IndexSizeError", "The value is negative.");
+            return false;
+        }
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute,
+            number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    private static long? ReflectParseULong(string? raw)
+    {
+        if (raw is null) return null;
+        var text = raw.Trim();
+        if (text.StartsWith('-') || text.StartsWith('+')) return null;
+        if (!long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsed)) return null;
+        return parsed is >= 0 and <= 2147483647 ? parsed : null;
+    }
+
+    private static IntPtr ReflectULongGet(IntPtr ctx, IntPtr obj, string attribute, long? defaultValue, bool positive, long rangeMin, long rangeMax, bool clamped, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        long minimum = clamped ? rangeMin : positive ? 1 : 0;
+        long maximum = clamped ? rangeMax : 2147483647;
+        var parsed = ReflectParseULong(target.Node.GetAttribute(attribute));
+        if (parsed.HasValue && parsed.Value >= minimum && parsed.Value <= maximum) return JSValueMakeNumber(ctx, parsed.Value);
+        if (parsed.HasValue && clamped) return JSValueMakeNumber(ctx, parsed.Value < minimum ? minimum : maximum);
+        if (defaultValue.HasValue) return JSValueMakeNumber(ctx, defaultValue.Value);
+        return JSValueMakeNumber(ctx, minimum);
+    }
+
+    private static bool ReflectULongSet(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, long? defaultValue, bool positive, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var number = (long)JSValueToNumber(ctx, value, out _);
+        if (positive && number == 0)
+        {
+            exception = MakeNamedErrorStatic(ctx, "IndexSizeError", "The value is zero.");
+            return false;
+        }
+        long minimum = positive ? 1 : 0;
+        long newValue = defaultValue ?? minimum;
+        if (number >= minimum && number <= 2147483647) newValue = number;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute,
+            newValue.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    private static double? ReflectParseDouble(string? raw)
+    {
+        if (raw is null) return null;
+        return double.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed) && !double.IsNaN(parsed) ? parsed : null;
+    }
+
+    private static IntPtr ReflectDoubleGet(IntPtr ctx, IntPtr obj, string attribute, double? defaultValue, bool positive, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var parsed = ReflectParseDouble(target.Node.GetAttribute(attribute));
+        if (parsed.HasValue && parsed.Value > 0) return JSValueMakeNumber(ctx, parsed.Value);
+        if (parsed.HasValue && !positive) return JSValueMakeNumber(ctx, parsed.Value);
+        if (defaultValue.HasValue) return JSValueMakeNumber(ctx, defaultValue.Value);
+        return JSValueMakeNumber(ctx, 0);
+    }
+
+    private static bool ReflectDoubleSet(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, bool positive, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var number = JSValueToNumber(ctx, value, out _);
+        if (double.IsNaN(number) || double.IsInfinity(number))
+        {
+            exception = MakeNamedErrorStatic(ctx, "TypeError", "The value is not a finite floating-point number.");
+            return false;
+        }
+        if (positive && number <= 0) return true;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute,
+            number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    // ---- IDL reflection sweep (surface 4): custom
+    // prose-defined reflections. Each follows its section's
+    // getter/setter steps against the state NCT models (content
+    // attributes, the element tree, control state); state NCT
+    // does not model is recorded in checklist-idl.md as a named
+    // gap rather than built here.
+
+    private static bool TranslateEnabled(BrowserDocument.Node node)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+        {
+            var raw = current.GetAttribute("translate");
+            if (raw is null) continue;
+            if (string.Equals(raw, "yes", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(raw, "no", StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        return true;
+    }
+
+    private static IntPtr GetTranslate(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return target is null ? JSValueMakeUndefined(ctx) : JSValueMakeBoolean(ctx, TranslateEnabled(target.Node));
+    }
+
+    private static bool SetTranslate(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var on = JSValueToBoolean(ctx, value);
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "translate", on ? "yes" : "no"));
+    }
+
+    private static bool IsDraggableByDefault(BrowserDocument.Node node)
+    {
+        var name = node.Name;
+        if (string.Equals(name, "img", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "object", StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(name, "a", StringComparison.OrdinalIgnoreCase)) return node.GetAttribute("href") is not null;
+        return false;
+    }
+
+    private static IntPtr GetDraggable(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute("draggable");
+        if (string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase)) return JSValueMakeBoolean(ctx, true);
+        if (string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase)) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, IsDraggableByDefault(target.Node));
+    }
+
+    private static bool SetDraggable(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var on = JSValueToBoolean(ctx, value);
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "draggable", on ? "true" : "false"));
+    }
+
+    private static IntPtr GetSpellcheck(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // The per-element default behavior is UA-defined (user
+        // preferences NCT does not model): NCT treats every
+        // element as true-by-default, which matches the
+        // observable getter for the missing/invalid states.
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute("spellcheck");
+        if (string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase)) return JSValueMakeBoolean(ctx, true);
+        if (string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase)) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, true);
+    }
+
+    private static bool SetSpellcheck(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var on = JSValueToBoolean(ctx, value);
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "spellcheck", on ? "true" : "false"));
+    }
+
+    private static IntPtr GetContentEditable(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute("contenteditable");
+        if (string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase) || (raw is not null && raw.Length == 0))
+            return MakeString(ctx, "true");
+        if (string.Equals(raw, "plaintext-only", StringComparison.OrdinalIgnoreCase))
+            return MakeString(ctx, "plaintext-only");
+        if (string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase))
+            return MakeString(ctx, "false");
+        return MakeString(ctx, "inherit");
+    }
+
+    private static bool SetContentEditable(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var text = ToManagedString(ctx, value);
+        if (string.Equals(text, "inherit", StringComparison.OrdinalIgnoreCase))
+            return Guard(ctx, ref exception, () => target.Bindings.document.RemoveAttribute(target.Node, "contenteditable"));
+        string canonical;
+        if (string.Equals(text, "true", StringComparison.OrdinalIgnoreCase)) canonical = "true";
+        else if (string.Equals(text, "plaintext-only", StringComparison.OrdinalIgnoreCase)) canonical = "plaintext-only";
+        else if (string.Equals(text, "false", StringComparison.OrdinalIgnoreCase)) canonical = "false";
+        else
+        {
+            exception = MakeNamedErrorStatic(ctx, "SyntaxError", "The contentEditable value is not a valid keyword.");
+            return false;
+        }
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "contenteditable", canonical));
+    }
+
+    private static bool IsNativelyFocusable(BrowserDocument.Node node)
+    {
+        var name = node.Name;
+        if (name is null) return false;
+        if (string.Equals(name, "a", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "area", StringComparison.OrdinalIgnoreCase))
+            return node.GetAttribute("href") is not null;
+        if (string.Equals(name, "input", StringComparison.OrdinalIgnoreCase))
+            return !string.Equals(node.GetAttribute("type"), "hidden", StringComparison.OrdinalIgnoreCase)
+                && node.GetAttribute("disabled") is null;
+        return string.Equals(name, "select", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "textarea", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "button", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "iframe", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static IntPtr GetTabIndex(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // The tabindex value (parsed content attribute) when
+        // present and valid, else the focusable default. NCT
+        // has no shadow-DOM or delegated-focus model; the
+        // static tag test above is the state that exists.
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var parsed = ReflectParseLong(target.Node.GetAttribute("tabindex"), false);
+        if (parsed.HasValue) return JSValueMakeNumber(ctx, parsed.Value);
+        return JSValueMakeNumber(ctx, IsNativelyFocusable(target.Node) ? 0 : -1);
+    }
+
+    private static bool SetTabIndex(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectLongSet(ctx, obj, "tabindex", value, false, out exception);
+
+    private static readonly string[] AutocapitalizeKeywords = ["off", "none", "on", "sentences", "words", "characters"];
+
+    private static string OwnAutocapitalizationHint(BrowserDocument.Node node)
+    {
+        var raw = node.GetAttribute("autocapitalize");
+        if (raw is null || raw.Length == 0) return "";
+        foreach (var keyword in AutocapitalizeKeywords)
+            if (string.Equals(raw, keyword, StringComparison.OrdinalIgnoreCase)) return keyword;
+        return "sentences";
+    }
+
+    private static bool IsAutocapitalizeInheriting(BrowserDocument.Node node) =>
+        node.Name is "button" or "fieldset" or "input" or "output" or "select" or "textarea";
+
+    private static IntPtr GetAutocapitalize(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // No form-owner model: inheriting elements without an
+        // own hint fall through to the default, recorded as a
+        // named gap in checklist-idl.md.
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var own = OwnAutocapitalizationHint(target.Node);
+        if (own.Length > 0) return MakeString(ctx, own is "off" ? "none" : own is "on" ? "sentences" : own);
+        return MakeString(ctx, "");
+    }
+
+    private static bool SetAutocapitalize(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, "autocapitalize", value, out exception);
+
+    private static IntPtr GetWritingSuggestions(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute("writingsuggestions");
+        if (string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, "false");
+        if (string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, "true");
+        for (var current = target.Node.Parent; current is not null; current = current.Parent)
+        {
+            var parentRaw = current.GetAttribute("writingsuggestions");
+            if (string.Equals(parentRaw, "false", StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, "false");
+        }
+        return MakeString(ctx, "true");
+    }
+
+    private static bool SetWritingSuggestions(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, "writingsuggestions", value, out exception);
+
+    private static IntPtr GetAutocorrect(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // No form-owner model: inheriting url/email/password
+        // inputs still resolve through the same steps against
+        // the state that exists (own attribute only).
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute("autocorrect");
+        if (string.Equals(raw, "on", StringComparison.OrdinalIgnoreCase)) return JSValueMakeBoolean(ctx, true);
+        if (string.Equals(raw, "off", StringComparison.OrdinalIgnoreCase)) return JSValueMakeBoolean(ctx, false);
+        var name = target.Node.Name;
+        if (IsAutocapitalizeInheriting(target.Node))
+        {
+            if (string.Equals(name, "input", StringComparison.OrdinalIgnoreCase))
+            {
+                var type = target.Node.GetAttribute("type");
+                if (string.Equals(type, "url", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(type, "email", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(type, "password", StringComparison.OrdinalIgnoreCase))
+                    return JSValueMakeBoolean(ctx, false);
+            }
+            return JSValueMakeBoolean(ctx, true);
+        }
+        return JSValueMakeBoolean(ctx, true);
+    }
+
+    private static bool SetAutocorrect(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var on = JSValueToBoolean(ctx, value);
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "autocorrect", on ? "on" : "off"));
+    }
+
+    private static bool IsSubmitButton(BrowserDocument.Node node)
+    {
+        var raw = node.GetAttribute("type");
+        if (raw is null) return true;
+        if (string.Equals(raw, "submit", StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(raw, "button", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(raw, "reset", StringComparison.OrdinalIgnoreCase)) return false;
+        // Any other value (including the "auto" keyword) maps to
+        // the Auto state; the Auto state is a submit button only
+        // when BOTH command and commandfor are absent and the
+        // parent is not a select element.
+        if (node.GetAttribute("command") is not null || node.GetAttribute("commandfor") is not null) return false;
+        if (node.Parent is not null && string.Equals(node.Parent.Name, "select", StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
+    private static IntPtr GetButtonType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (IsSubmitButton(target.Node)) return MakeString(ctx, "submit");
+        var raw = target.Node.GetAttribute("type");
+        if (string.Equals(raw, "auto", StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, "button");
+        if (string.Equals(raw, "button", StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, "button");
+        if (string.Equals(raw, "reset", StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, "reset");
+        return MakeString(ctx, "button");
+    }
+
+    private static bool SetButtonType(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, "type", value, out exception);
+
+    private static readonly string[] ButtonCommandKeywords =
+        ["show-popover", "hide-popover", "toggle-popover", "show-modal", "close", "request-close", "show-picker"];
+
+    private static IntPtr GetButtonCommand(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute("command");
+        if (raw is null) return MakeString(ctx, "");
+        foreach (var keyword in ButtonCommandKeywords)
+            if (string.Equals(raw, keyword, StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, keyword);
+        if (raw.StartsWith("--")) return MakeString(ctx, raw);
+        return MakeString(ctx, "");
+    }
+
+    private static bool SetButtonCommand(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, "command", value, out exception);
+
+    private static readonly string[] InputTypeKeywords =
+        ["hidden", "text", "search", "tel", "url", "email", "password", "date", "month",
+         "week", "time", "datetime-local", "number", "range", "color", "checkbox", "radio",
+         "file", "submit", "image", "reset", "button"];
+
+    private static IntPtr GetInputTypeReflect(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute("type");
+        if (raw is not null)
+            foreach (var keyword in InputTypeKeywords)
+                if (string.Equals(raw, keyword, StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, keyword);
+        return MakeString(ctx, "text");
+    }
+
+    private static bool SetInputTypeReflect(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, "type", value, out exception);
+
+    private static IntPtr GetAutocomplete(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        // The IDL-exposed autofill value needs the autofill
+        // processing model (hint sets, scopes, form owners)
+        // NCT does not model: against the state that exists
+        // the content attribute reads back verbatim and a
+        // missing attribute exposes "on" (the no-form-owner
+        // default). Recorded as a named gap in
+        // checklist-idl.md.
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, target.Node.GetAttribute("autocomplete") ?? "on");
+    }
+
+    private static bool SetAutocomplete(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, "autocomplete", value, out exception);
+
+    private static IntPtr GetSubmitUrl(IntPtr ctx, IntPtr obj, string attribute, out IntPtr exception)
+    {
+        // form.action and formAction: the getter returns the
+        // document URL when the attribute is missing or empty,
+        // resolves otherwise, and falls back to the raw value
+        // when resolution fails.
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute(attribute);
+        if (string.IsNullOrEmpty(raw))
+            return MakeString(ctx, target.Bindings.navigation?.CurrentUrl ?? "about:blank");
+        return MakeString(ctx, ReflectResolveUrl(target, raw) ?? raw);
+    }
+
+    private static bool SetSubmitUrl(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, attribute, value, out exception);
+
+    private static IntPtr GetFormAction(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+        => GetSubmitUrl(ctx, obj, "formaction", out exception);
+
+    private static bool SetFormAction(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => SetSubmitUrl(ctx, obj, "formaction", value, out exception);
+
+    private static IntPtr GetAction(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+        => GetSubmitUrl(ctx, obj, "action", out exception);
+
+    private static bool SetAction(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => SetSubmitUrl(ctx, obj, "action", value, out exception);
+
+    private static IntPtr GetImageDimension(IntPtr ctx, IntPtr obj, string attribute, bool isInput, out IntPtr exception)
+    {
+        // img height/width and input type=image height/width:
+        // the rendered dimensions when rendered, else the
+        // content attributes defaulting to the natural size.
+        // NCT has no rendering or natural-size model for these
+        // paths, so the getter reads the content attribute
+        // (missing/invalid -> 0); rendered-vs-natural is a
+        // named gap in checklist-idl.md.
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (isInput && !string.Equals(target.Node.GetAttribute("type"), "image", StringComparison.OrdinalIgnoreCase))
+            return JSValueMakeNumber(ctx, 0);
+        return ReflectULongGet(ctx, obj, attribute, null, false, 0, 0, false, out exception);
+    }
+
+    private static IntPtr GetImageWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+        => GetImageDimension(ctx, obj, "width", false, out exception);
+
+    private static IntPtr GetImageHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+        => GetImageDimension(ctx, obj, "height", false, out exception);
+
+    private static bool SetImageWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectULongSet(ctx, obj, "width", value, null, false, out exception);
+
+    private static bool SetImageHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectULongSet(ctx, obj, "height", value, null, false, out exception);
+
+    private static IntPtr GetInputDimension(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (!string.Equals(target.Node.GetAttribute("type"), "image", StringComparison.OrdinalIgnoreCase))
+            return JSValueMakeNumber(ctx, 0);
+        var attribute = ToManagedString(ctx, propertyName);
+        return ReflectULongGet(ctx, obj, attribute, null, false, 0, 0, false, out exception);
+    }
+
+    private static bool SetInputDimension(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectULongSet(ctx, obj, ToManagedString(ctx, propertyName), value, null, false, out exception);
+
+    private static IntPtr GetMarqueeLoop(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var parsed = ReflectParseLong(target.Node.GetAttribute("loop"), false);
+        if (parsed.HasValue && parsed.Value >= 1) return JSValueMakeNumber(ctx, parsed.Value);
+        return JSValueMakeNumber(ctx, -1);
+    }
+
+    private static bool SetMarqueeLoop(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var number = (long)JSValueToNumber(ctx, value, out _);
+        if (number != -1 && number <= 0) return true;
+        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "loop",
+            number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    private static IntPtr GetOptionLabel(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        return MakeString(ctx, target.Node.GetAttribute("label") ?? TextContentOf(target.Bindings, target.Node));
+    }
+
+    private static bool SetOptionLabel(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => ReflectStringSet(ctx, obj, "label", value, out exception);
+
+    private static IntPtr GetElementReflection(IntPtr ctx, IntPtr obj, string attribute, out IntPtr exception)
+    {
+        // commandForElement / popoverTargetElement: the
+        // element-reference reflection. The explicitly-set
+        // element lives in a per-bindings weak map; otherwise
+        // the content attribute resolves by id in the same
+        // tree. NCT has no shadow DOM, so same-root is the
+        // same document.
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var key = target.Node.Id + "\n" + attribute;
+        if (target.Bindings.reflectedElements.TryGetValue(key, out var weak)
+            && weak.TryGetTarget(out var explicitElement)
+            && explicitElement is not null)
+        {
+            if (target.Bindings.document.Descendants(target.Bindings.document.DocumentNode).Any(n => n.Id == explicitElement.Id))
+                return target.Bindings.WrapElement(explicitElement);
+            return JSValueMakeNull(ctx);
+        }
+        var raw = target.Node.GetAttribute(attribute);
+        if (string.IsNullOrEmpty(raw)) return JSValueMakeNull(ctx);
+        var match = target.Bindings.document.Descendants(target.Bindings.document.DocumentNode)
+            .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == raw);
+        return match is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(match);
+    }
+
+    private static bool SetElementReflection(IntPtr ctx, IntPtr obj, string attribute, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        if (!JSValueIsNull(ctx, value) && !JSValueIsUndefined(ctx, value) && SafeTargetOf(value) is null)
+        {
+            exception = MakeNamedErrorStatic(ctx, "TypeError", "The value is not an element.");
+            return false;
+        }
+        return Guard(ctx, ref exception, () =>
+        {
+            var key = target.Node.Id + "\n" + attribute;
+            if (JSValueIsNull(ctx, value) || JSValueIsUndefined(ctx, value))
+            {
+                target.Bindings.reflectedElements.Remove(key);
+                target.Bindings.document.RemoveAttribute(target.Node, attribute);
+                return;
+            }
+            var elementTarget = SafeTargetOf(value)!;
+            target.Bindings.reflectedElements[key] =
+                new WeakReference<BrowserDocument.Node>(elementTarget.Node);
+            target.Bindings.document.SetAttribute(target.Node, attribute, "");
+        });
+    }
+
+    private static IntPtr GetCommandForElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+        => GetElementReflection(ctx, obj, "commandfor", out exception);
+
+    private static bool SetCommandForElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => SetElementReflection(ctx, obj, "commandfor", value, out exception);
+
+    private static IntPtr GetPopoverTargetElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+        => GetElementReflection(ctx, obj, "popovertarget", out exception);
+
+    private static bool SetPopoverTargetElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+        => SetElementReflection(ctx, obj, "popovertarget", value, out exception);
+
+    // IDL reflection sweep (surface 4): the limited-to-known-values
+    // keyword tables. Canonical form is the table entry (always
+    // lowercase); comparison is ASCII case-insensitive. A missing
+    // or invalid default of null means "no keyword" ("" for
+    // non-nullable IDL, null for nullable IDL).
+    private static readonly string[] DirKeywords = ["ltr", "rtl", "auto"];
+    private static readonly string[] FetchPriorityKeywords = ["high", "low", "auto"];
+    private static readonly string[] PreloadKeywords = ["none", "metadata", "auto"];
+    private static readonly string[] LoadingKeywords = ["lazy", "eager"];
+    private static readonly string[] DecodingKeywords = ["async", "sync", "auto"];
+    private static readonly string[] CrossOriginKeywords = ["anonymous", "use-credentials"];
+    private static readonly string[] ColorSpaceKeywords = ["limited-srgb", "display-p3"];
+    private static readonly string[] TrackKindKeywords = ["subtitles", "captions", "descriptions", "chapters", "metadata"];
+    private static readonly string[] ScopeKeywords = ["row", "col", "rowgroup", "colgroup"];
+    private static readonly string[] MethodKeywords = ["get", "post", "dialog"];
+    private static readonly string[] EnctypeKeywords = ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
+    private static readonly string[] OnOffKeywords = ["on", "off"];
+    private static readonly string[] WrapKeywords = ["soft", "hard"];
+    private static readonly string[] EnterKeyHintKeywords = ["enter", "done", "go", "next", "previous", "search", "send"];
+    private static readonly string[] InputModeKeywords = ["none", "text", "tel", "url", "email", "numeric", "decimal", "search"];
+    private static readonly string[] PopoverKeywords = ["none", "manual", "auto"];
+    private static readonly string[] PopoverTargetActionKeywords = ["toggle", "show", "hide"];
+    private static readonly string[] ClosedByKeywords = ["any", "closerequest", "none"];
+    private static readonly string[] ShadowRootModeKeywords = ["open", "closed"];
+    private static readonly string[] ShadowRootSlotAssignmentKeywords = ["named", "manual"];
+    private static readonly string[] AsKeywords =
+        ["audio", "audioworklet", "document", "embed", "font", "frame", "iframe", "image",
+         "json", "manifest", "object", "paintworklet", "report", "script", "serviceworker",
+         "sharedworker", "style", "text", "track", "video", "worker", "xslt"];
 
     private static IntPtr GetChecked(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
@@ -6634,12 +7411,25 @@ internal sealed class DomBindings : IDisposable
     // the app meant to hide -- the mini-guide ally span, the
     // rich grid's empty title container, the feed nudge's
     // empty button container -- took layout space instead.
+    // IDL reflection sweep (surface 4): the hidden IDL
+    // attribute is (boolean or unrestricted double or
+    // DOMString)? -- "until-found" reads back as the string,
+    // any other present value reads true, absent reads false.
+    // Setting follows the union conversion: null/undefined,
+    // false, "", 0 and NaN remove; a string "until-found"
+    // (ASCII case-insensitive) sets "until-found"; anything
+    // else sets the empty string. This replaces the boolean
+    // presence version, which lost the until-found state.
     private static IntPtr GetHidden(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || target.Node.Kind != BrowserNodeKind.Element) return JSValueMakeUndefined(ctx);
-        return JSValueMakeBoolean(ctx, target.Node.GetAttribute("hidden") is not null);
+        var raw = target.Node.GetAttribute("hidden");
+        if (raw is null) return JSValueMakeBoolean(ctx, false);
+        if (string.Equals(raw, "until-found", StringComparison.OrdinalIgnoreCase))
+            return MakeString(ctx, "until-found");
+        return JSValueMakeBoolean(ctx, true);
     }
 
     private static bool SetHidden(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -6647,11 +7437,33 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || target.Node.Kind != BrowserNodeKind.Element) return false;
-        var on = JSValueToBoolean(ctx, value);
         return Guard(ctx, ref exception, () =>
         {
-            if (on) target.Bindings.document.SetAttribute(target.Node, "hidden", "");
-            else target.Bindings.document.RemoveAttribute(target.Node, "hidden");
+            if (JSValueIsNull(ctx, value) || JSValueIsUndefined(ctx, value))
+            {
+                target.Bindings.document.RemoveAttribute(target.Node, "hidden");
+                return;
+            }
+            if (JSValueIsBoolean(ctx, value))
+            {
+                if (JSValueToBoolean(ctx, value)) target.Bindings.document.SetAttribute(target.Node, "hidden", "");
+                else target.Bindings.document.RemoveAttribute(target.Node, "hidden");
+                return;
+            }
+            if (JSValueIsNumber(ctx, value))
+            {
+                var number = JSValueToNumber(ctx, value, out _);
+                if (number == 0 || double.IsNaN(number)) target.Bindings.document.RemoveAttribute(target.Node, "hidden");
+                else target.Bindings.document.SetAttribute(target.Node, "hidden", "");
+                return;
+            }
+            var text = ToManagedString(ctx, value);
+            if (string.Equals(text, "until-found", StringComparison.OrdinalIgnoreCase))
+                target.Bindings.document.SetAttribute(target.Node, "hidden", "until-found");
+            else if (text.Length == 0)
+                target.Bindings.document.RemoveAttribute(target.Node, "hidden");
+            else
+                target.Bindings.document.SetAttribute(target.Node, "hidden", "");
         });
     }
 
@@ -11757,6 +12569,19 @@ internal sealed class DomBindings : IDisposable
         HtmlBaseElement, HtmlLinkElement, HtmlImageElement, HtmlSourceElement,
         HtmlTrackElement, HtmlEmbedElement, HtmlDetailsElement, HtmlDialogElement,
         HtmlTemplateElement, HtmlSlotElement,
+        // IDL reflection sweep (surface 4): one brand per
+        // element interface the sweep registers reflected
+        // attributes on. Populations compose from the same
+        // IsHtmlTag classification as the S2/S5 brands.
+        HtmlBodyElement, HtmlTableElement, HtmlTableCaptionElement, HtmlTableColElement,
+        HtmlTableSectionElement, HtmlTableRowElement, HtmlTableCellElement, HtmlObjectElement,
+        HtmlVideoElement, HtmlQuoteElement, HtmlModElement, HtmlOListElement,
+        HtmlUListElement, HtmlMenuElement, HtmlDListElement, HtmlPreElement,
+        HtmlParagraphElement, HtmlHeadingElement, HtmlHRElement, HtmlDivElement,
+        HtmlBRElement, HtmlMapElement, HtmlParamElement, HtmlFontElement,
+        HtmlMarqueeElement, HtmlFrameSetElement, HtmlFrameElement, HtmlDirectoryElement,
+        HtmlHtmlElement, HtmlMetaElement, HtmlStyleElement, HtmlLegendElement,
+        HtmlOptGroupElement, HtmlTimeElement,
     }
 
     private static Target? BrandTarget(ReceiverBrand brand, IntPtr receiver)
@@ -11866,6 +12691,42 @@ internal sealed class DomBindings : IDisposable
             ReceiverBrand.HtmlDialogElement => IsHtmlTag(classification, "dialog") ? target : null,
             ReceiverBrand.HtmlTemplateElement => classification.IsTemplateElement ? target : null,
             ReceiverBrand.HtmlSlotElement => IsHtmlTag(classification, "slot") ? target : null,
+            // IDL reflection sweep (surface 4): per-interface
+            // populations for the sweep's registrations.
+            ReceiverBrand.HtmlBodyElement => IsHtmlTag(classification, "body") ? target : null,
+            ReceiverBrand.HtmlTableElement => IsHtmlTag(classification, "table") ? target : null,
+            ReceiverBrand.HtmlTableCaptionElement => IsHtmlTag(classification, "caption") ? target : null,
+            ReceiverBrand.HtmlTableColElement => IsHtmlTag(classification, "col") || IsHtmlTag(classification, "colgroup") ? target : null,
+            ReceiverBrand.HtmlTableSectionElement => IsHtmlTag(classification, "thead") || IsHtmlTag(classification, "tbody") || IsHtmlTag(classification, "tfoot") ? target : null,
+            ReceiverBrand.HtmlTableRowElement => IsHtmlTag(classification, "tr") ? target : null,
+            ReceiverBrand.HtmlTableCellElement => IsHtmlTag(classification, "td") || IsHtmlTag(classification, "th") ? target : null,
+            ReceiverBrand.HtmlObjectElement => IsHtmlTag(classification, "object") ? target : null,
+            ReceiverBrand.HtmlVideoElement => IsHtmlTag(classification, "video") ? target : null,
+            ReceiverBrand.HtmlQuoteElement => IsHtmlTag(classification, "blockquote") || IsHtmlTag(classification, "q") ? target : null,
+            ReceiverBrand.HtmlModElement => IsHtmlTag(classification, "ins") || IsHtmlTag(classification, "del") ? target : null,
+            ReceiverBrand.HtmlOListElement => IsHtmlTag(classification, "ol") ? target : null,
+            ReceiverBrand.HtmlUListElement => IsHtmlTag(classification, "ul") ? target : null,
+            ReceiverBrand.HtmlMenuElement => IsHtmlTag(classification, "menu") ? target : null,
+            ReceiverBrand.HtmlDListElement => IsHtmlTag(classification, "dl") ? target : null,
+            ReceiverBrand.HtmlPreElement => IsHtmlTag(classification, "pre") ? target : null,
+            ReceiverBrand.HtmlParagraphElement => IsHtmlTag(classification, "p") ? target : null,
+            ReceiverBrand.HtmlHeadingElement => IsHtmlTag(classification, "h1") || IsHtmlTag(classification, "h2") || IsHtmlTag(classification, "h3") || IsHtmlTag(classification, "h4") || IsHtmlTag(classification, "h5") || IsHtmlTag(classification, "h6") ? target : null,
+            ReceiverBrand.HtmlHRElement => IsHtmlTag(classification, "hr") ? target : null,
+            ReceiverBrand.HtmlDivElement => IsHtmlTag(classification, "div") ? target : null,
+            ReceiverBrand.HtmlBRElement => IsHtmlTag(classification, "br") ? target : null,
+            ReceiverBrand.HtmlMapElement => IsHtmlTag(classification, "map") ? target : null,
+            ReceiverBrand.HtmlParamElement => IsHtmlTag(classification, "param") ? target : null,
+            ReceiverBrand.HtmlFontElement => IsHtmlTag(classification, "font") ? target : null,
+            ReceiverBrand.HtmlMarqueeElement => IsHtmlTag(classification, "marquee") ? target : null,
+            ReceiverBrand.HtmlFrameSetElement => IsHtmlTag(classification, "frameset") ? target : null,
+            ReceiverBrand.HtmlFrameElement => IsHtmlTag(classification, "frame") ? target : null,
+            ReceiverBrand.HtmlDirectoryElement => IsHtmlTag(classification, "dir") ? target : null,
+            ReceiverBrand.HtmlHtmlElement => IsHtmlTag(classification, "html") ? target : null,
+            ReceiverBrand.HtmlMetaElement => IsHtmlTag(classification, "meta") ? target : null,
+            ReceiverBrand.HtmlStyleElement => IsHtmlTag(classification, "style") ? target : null,
+            ReceiverBrand.HtmlLegendElement => IsHtmlTag(classification, "legend") ? target : null,
+            ReceiverBrand.HtmlOptGroupElement => IsHtmlTag(classification, "optgroup") ? target : null,
+            ReceiverBrand.HtmlTimeElement => IsHtmlTag(classification, "time") ? target : null,
             // The SVG brands (S3 / S2b): the classification's
             // SVG element population; the anchor brand adds the
             // tag name (SVG names are case-sensitive in the
@@ -12885,7 +13746,8 @@ internal sealed class DomBindings : IDisposable
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMediaElement"], ReceiverBrand.HtmlMediaElement,
             ("src", GetSrc, SetSrc));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDetailsElement"], ReceiverBrand.HtmlDetailsElement,
-            ("open", GetOpen, SetOpen));
+            ("open", GetOpen, SetOpen),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDialogElement"], ReceiverBrand.HtmlDialogElement,
             ("open", GetOpen, SetOpen),
             ("returnValue", GetReturnValue, SetReturnValue));
@@ -12893,6 +13755,377 @@ internal sealed class DomBindings : IDisposable
             ("content", GetTemplateContent, null));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLSlotElement"], ReceiverBrand.HtmlSlotElement,
             ("name", GetSlotName, SetSlotName));
+        // (13) IDL reflection sweep (surface 4): the reflected
+        // attributes checklist-idl.md enumerates, homed on
+        // their declaring interfaces under per-interface
+        // brands. Table-driven: the generic Reflect* factories
+        // serve the mechanical reflections; the named
+        // Get/Set* customs serve the prose-defined ones. The
+        // on* event-handler family is out (attribute-text
+        // compilation subsystem -- checklist gap class).
+        // HTMLElement globals: title, contentEditable,
+        // translate, dir, accessKey, draggable, spellcheck,
+        // writingSuggestions, autocapitalize, autocorrect,
+        // autofocus, inert, tabIndex, enterKeyHint, inputMode,
+        // popover, popoverTarget*, headingOffset, headingReset,
+        // htmlCustomElementRegistry (lang/hidden predate).
+        DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.HtmlElement,
+            ("title", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "title", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "title", value, out ex)),
+            ("contentEditable", GetContentEditable, SetContentEditable),
+            ("translate", GetTranslate, SetTranslate),
+            ("dir", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "dir", DirKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "dir", value, out ex)),
+            ("accessKey", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "accesskey", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "accesskey", value, out ex)),
+            ("draggable", GetDraggable, SetDraggable),
+            ("spellcheck", GetSpellcheck, SetSpellcheck),
+            ("writingSuggestions", GetWritingSuggestions, SetWritingSuggestions),
+            ("autocapitalize", GetAutocapitalize, SetAutocapitalize),
+            ("autocorrect", GetAutocorrect, SetAutocorrect),
+            ("autofocus", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "autofocus", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "autofocus", value, out ex)),
+            ("inert", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "inert", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "inert", value, out ex)),
+            ("tabIndex", GetTabIndex, SetTabIndex),
+            ("enterKeyHint", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "enterkeyhint", EnterKeyHintKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "enterkeyhint", value, out ex)),
+            ("inputMode", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "inputmode", InputModeKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "inputmode", value, out ex)),
+            ("popover", (ctx, obj, name, out ex) => ReflectNullableEnumGet(ctx, obj, "popover", PopoverKeywords, null, "", out ex), (ctx, obj, name, value, out ex) => ReflectNullableEnumSet(ctx, obj, "popover", value, out ex)),
+            ("popoverTargetElement", GetPopoverTargetElement, SetPopoverTargetElement),
+            ("popoverTargetAction", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "popovertargetaction", PopoverTargetActionKeywords, "toggle", "toggle", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "popovertargetaction", value, out ex)),
+            ("headingOffset", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "headingoffset", null, false, 0, 8, true, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "headingoffset", value, null, false, out ex)),
+            ("headingReset", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "headingreset", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "headingreset", value, out ex)),
+            ("htmlCustomElementRegistry", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "customelementregistry", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "customelementregistry", value, out ex)));
+        // The HTMLOrSVGOrMathMLElement mixin members on the SVG
+        // chain (autofocus/tabIndex; nonce needs the crypto slot
+        // -- checklist gap, not served).
+        DefineRegisteredAccessors(svgElementPrototype, ReceiverBrand.SvgElement,
+            ("autofocus", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "autofocus", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "autofocus", value, out ex)),
+            ("tabIndex", GetTabIndex, SetTabIndex));
+        // Document.dir.
+        DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
+            ("dir", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "dir", DirKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "dir", value, out ex)));
+        // html version; base target; meta set; style media;
+        // body obsoletes; heading/paragraph/hr/pre/div/br/legend
+        // obsoletes share the same factories.
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLHtmlElement"], ReceiverBrand.HtmlHtmlElement,
+            ("version", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "version", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "version", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLBaseElement"], ReceiverBrand.HtmlBaseElement,
+            ("target", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "target", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "target", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMetaElement"], ReceiverBrand.HtmlMetaElement,
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("httpEquiv", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "http-equiv", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "http-equiv", value, out ex)),
+            ("content", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "content", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "content", value, out ex)),
+            ("media", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "media", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "media", value, out ex)),
+            ("scheme", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "scheme", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "scheme", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLStyleElement"], ReceiverBrand.HtmlStyleElement,
+            ("media", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "media", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "media", value, out ex)),
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLBodyElement"], ReceiverBrand.HtmlBodyElement,
+            ("text", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "text", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "text", value, out ex)),
+            ("link", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "link", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "link", value, out ex)),
+            ("vLink", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "vlink", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "vlink", value, out ex)),
+            ("aLink", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "alink", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "alink", value, out ex)),
+            ("bgColor", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "bgcolor", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "bgcolor", value, out ex)),
+            ("background", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "background", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "background", value, out ex)));
+        // Obsolete alignment surfaces (h1-h6, p, hr, pre, div,
+        // ul, menu, dl, br, legend): plain reflections kept
+        // for compatibility, like the rest of the sweep.
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLHeadingElement"], ReceiverBrand.HtmlHeadingElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLParagraphElement"], ReceiverBrand.HtmlParagraphElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLHRElement"], ReceiverBrand.HtmlHRElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)),
+            ("color", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "color", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "color", value, out ex)),
+            ("noShade", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "noshade", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "noshade", value, out ex)),
+            ("size", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "size", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "size", value, out ex)),
+            ("width", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "width", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "width", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLPreElement"], ReceiverBrand.HtmlPreElement,
+            ("width", (ctx, obj, name, out ex) => ReflectLongGet(ctx, obj, "width", null, false, out ex), (ctx, obj, name, value, out ex) => ReflectLongSet(ctx, obj, "width", value, false, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDivElement"], ReceiverBrand.HtmlDivElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLBRElement"], ReceiverBrand.HtmlBRElement,
+            ("clear", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "clear", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "clear", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLLegendElement"], ReceiverBrand.HtmlLegendElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLOListElement"], ReceiverBrand.HtmlOListElement,
+            ("reversed", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "reversed", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "reversed", value, out ex)),
+            ("start", (ctx, obj, name, out ex) => ReflectLongGet(ctx, obj, "start", 1, false, out ex), (ctx, obj, name, value, out ex) => ReflectLongSet(ctx, obj, "start", value, false, out ex)),
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)),
+            ("compact", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "compact", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "compact", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLUListElement"], ReceiverBrand.HtmlUListElement,
+            ("compact", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "compact", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "compact", value, out ex)),
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMenuElement"], ReceiverBrand.HtmlMenuElement,
+            ("compact", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "compact", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "compact", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDListElement"], ReceiverBrand.HtmlDListElement,
+            ("compact", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "compact", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "compact", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLLIElement"], ReceiverBrand.HtmlLiElement,
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLQuoteElement"], ReceiverBrand.HtmlQuoteElement,
+            ("cite", (ctx, obj, name, out ex) => ReflectUrlGet(ctx, obj, "cite", out ex), (ctx, obj, name, value, out ex) => ReflectUrlSet(ctx, obj, "cite", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLModElement"], ReceiverBrand.HtmlModElement,
+            ("cite", (ctx, obj, name, out ex) => ReflectUrlGet(ctx, obj, "cite", out ex), (ctx, obj, name, value, out ex) => ReflectUrlSet(ctx, obj, "cite", value, out ex)),
+            ("dateTime", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "datetime", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "datetime", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTimeElement"], ReceiverBrand.HtmlTimeElement,
+            ("dateTime", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "datetime", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "datetime", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLAnchorElement"], ReceiverBrand.HtmlAnchorElement,
+            ("target", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "target", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "target", value, out ex)),
+            ("download", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "download", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "download", value, out ex)),
+            ("ping", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "ping", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "ping", value, out ex)),
+            ("referrerPolicy", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "referrerpolicy", ValidReferrerPolicies, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "referrerpolicy", value, out ex)),
+            ("hreflang", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "hreflang", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "hreflang", value, out ex)),
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLAreaElement"], ReceiverBrand.HtmlAreaElement,
+            ("alt", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "alt", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "alt", value, out ex)),
+            ("coords", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "coords", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "coords", value, out ex)),
+            ("shape", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "shape", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "shape", value, out ex)),
+            ("target", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "target", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "target", value, out ex)),
+            ("download", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "download", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "download", value, out ex)),
+            ("ping", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "ping", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "ping", value, out ex)),
+            ("referrerPolicy", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "referrerpolicy", ValidReferrerPolicies, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "referrerpolicy", value, out ex)),
+            ("noHref", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "nohref", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "nohref", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLLinkElement"], ReceiverBrand.HtmlLinkElement,
+            ("crossOrigin", (ctx, obj, name, out ex) => ReflectNullableEnumGet(ctx, obj, "crossorigin", CrossOriginKeywords, null, "anonymous", out ex), (ctx, obj, name, value, out ex) => ReflectNullableEnumSet(ctx, obj, "crossorigin", value, out ex)),
+            ("as", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "as", AsKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "as", value, out ex)),
+            ("media", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "media", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "media", value, out ex)),
+            ("integrity", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "integrity", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "integrity", value, out ex)),
+            ("hreflang", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "hreflang", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "hreflang", value, out ex)),
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)),
+            ("imageSrcset", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "imagesrcset", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "imagesrcset", value, out ex)),
+            ("imageSizes", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "imagesizes", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "imagesizes", value, out ex)),
+            ("referrerPolicy", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "referrerpolicy", ValidReferrerPolicies, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "referrerpolicy", value, out ex)),
+            ("disabled", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disabled", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disabled", value, out ex)),
+            ("fetchPriority", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "fetchpriority", FetchPriorityKeywords, "auto", "auto", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "fetchpriority", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLSourceElement"], ReceiverBrand.HtmlSourceElement,
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)),
+            ("srcset", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "srcset", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "srcset", value, out ex)),
+            ("sizes", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "sizes", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "sizes", value, out ex)),
+            ("media", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "media", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "media", value, out ex)),
+            ("width", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "width", null, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "width", value, null, false, out ex)),
+            ("height", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "height", null, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "height", value, null, false, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLImageElement"], ReceiverBrand.HtmlImageElement,
+            ("alt", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "alt", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "alt", value, out ex)),
+            ("srcset", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "srcset", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "srcset", value, out ex)),
+            ("sizes", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "sizes", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "sizes", value, out ex)),
+            ("crossOrigin", (ctx, obj, name, out ex) => ReflectNullableEnumGet(ctx, obj, "crossorigin", CrossOriginKeywords, null, "anonymous", out ex), (ctx, obj, name, value, out ex) => ReflectNullableEnumSet(ctx, obj, "crossorigin", value, out ex)),
+            ("useMap", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "usemap", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "usemap", value, out ex)),
+            ("isMap", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "ismap", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "ismap", value, out ex)),
+            ("width", GetImageWidth, SetImageWidth),
+            ("height", GetImageHeight, SetImageHeight),
+            ("decoding", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "decoding", DecodingKeywords, "auto", "auto", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "decoding", value, out ex)),
+            ("loading", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "loading", LoadingKeywords, "eager", "eager", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "loading", value, out ex)),
+            ("referrerPolicy", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "referrerpolicy", ValidReferrerPolicies, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "referrerpolicy", value, out ex)),
+            ("fetchPriority", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "fetchpriority", FetchPriorityKeywords, "auto", "auto", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "fetchpriority", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLIFrameElement"], ReceiverBrand.HtmlIFrameElement,
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("allow", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "allow", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "allow", value, out ex)),
+            ("allowFullscreen", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "allowfullscreen", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "allowfullscreen", value, out ex)),
+            ("referrerPolicy", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "referrerpolicy", ValidReferrerPolicies, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "referrerpolicy", value, out ex)),
+            ("loading", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "loading", LoadingKeywords, "eager", "eager", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "loading", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLEmbedElement"], ReceiverBrand.HtmlEmbedElement,
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)),
+            ("width", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "width", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "width", value, out ex)),
+            ("height", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "height", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "height", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLObjectElement"], ReceiverBrand.HtmlObjectElement,
+            ("data", (ctx, obj, name, out ex) => ReflectUrlGet(ctx, obj, "data", out ex), (ctx, obj, name, value, out ex) => ReflectUrlSet(ctx, obj, "data", value, out ex)),
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("width", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "width", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "width", value, out ex)),
+            ("height", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "height", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "height", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLParamElement"], ReceiverBrand.HtmlParamElement,
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("value", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "value", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "value", value, out ex)),
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)),
+            ("valueType", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "valuetype", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "valuetype", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMediaElement"], ReceiverBrand.HtmlMediaElement,
+            ("crossOrigin", (ctx, obj, name, out ex) => ReflectNullableEnumGet(ctx, obj, "crossorigin", CrossOriginKeywords, null, "anonymous", out ex), (ctx, obj, name, value, out ex) => ReflectNullableEnumSet(ctx, obj, "crossorigin", value, out ex)),
+            ("preload", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "preload", PreloadKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "preload", value, out ex)),
+            ("loop", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "loop", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "loop", value, out ex)),
+            ("autoplay", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "autoplay", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "autoplay", value, out ex)),
+            ("controls", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "controls", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "controls", value, out ex)),
+            ("defaultMuted", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "muted", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "muted", value, out ex)),
+            ("disableRemotePlayback", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disableremoteplayback", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disableremoteplayback", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLVideoElement"], ReceiverBrand.HtmlVideoElement,
+            ("width", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "width", null, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "width", value, null, false, out ex)),
+            ("height", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "height", null, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "height", value, null, false, out ex)),
+            ("poster", (ctx, obj, name, out ex) => ReflectUrlGet(ctx, obj, "poster", out ex), (ctx, obj, name, value, out ex) => ReflectUrlSet(ctx, obj, "poster", value, out ex)),
+            ("playsInline", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "playsinline", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "playsinline", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMapElement"], ReceiverBrand.HtmlMapElement,
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTableElement"], ReceiverBrand.HtmlTableElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)),
+            ("bgColor", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "bgcolor", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "bgcolor", value, out ex)),
+            ("border", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "border", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "border", value, out ex)),
+            ("cellPadding", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "cellpadding", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "cellpadding", value, out ex)),
+            ("cellSpacing", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "cellspacing", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "cellspacing", value, out ex)),
+            ("frame", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "frame", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "frame", value, out ex)),
+            ("rules", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "rules", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "rules", value, out ex)),
+            ("summary", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "summary", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "summary", value, out ex)),
+            ("width", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "width", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "width", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTableCaptionElement"], ReceiverBrand.HtmlTableCaptionElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTableColElement"], ReceiverBrand.HtmlTableColElement,
+            ("span", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "span", 1, false, 1, 1000, true, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "span", value, 1, false, out ex)),
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)),
+            ("ch", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "char", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "char", value, out ex)),
+            ("chOff", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "charoff", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "charoff", value, out ex)),
+            ("vAlign", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "valign", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "valign", value, out ex)),
+            ("width", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "width", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "width", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTableSectionElement"], ReceiverBrand.HtmlTableSectionElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)),
+            ("ch", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "char", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "char", value, out ex)),
+            ("chOff", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "charoff", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "charoff", value, out ex)),
+            ("vAlign", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "valign", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "valign", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTableRowElement"], ReceiverBrand.HtmlTableRowElement,
+            ("align", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "align", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "align", value, out ex)),
+            ("bgColor", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "bgcolor", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "bgcolor", value, out ex)),
+            ("ch", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "char", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "char", value, out ex)),
+            ("chOff", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "charoff", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "charoff", value, out ex)),
+            ("vAlign", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "valign", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "valign", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTableCellElement"], ReceiverBrand.HtmlTableCellElement,
+            ("colSpan", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "colspan", 1, false, 1, 1000, true, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "colspan", value, 1, false, out ex)),
+            ("rowSpan", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "rowspan", 1, false, 0, 65534, true, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "rowspan", value, 1, false, out ex)),
+            ("headers", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "headers", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "headers", value, out ex)),
+            ("abbr", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "abbr", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "abbr", value, out ex)),
+            ("scope", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "scope", ScopeKeywords, "auto", "auto", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "scope", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTrackElement"], ReceiverBrand.HtmlTrackElement,
+            ("kind", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "kind", TrackKindKeywords, "subtitles", "metadata", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "kind", value, out ex)),
+            ("srclang", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "srclang", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "srclang", value, out ex)),
+            ("label", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "label", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "label", value, out ex)),
+            ("default", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "default", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "default", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLFormElement"], ReceiverBrand.HtmlFormElement,
+            ("acceptCharset", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "accept-charset", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "accept-charset", value, out ex)),
+            ("action", GetAction, SetAction),
+            ("autocomplete", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "autocomplete", OnOffKeywords, "on", "on", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "autocomplete", value, out ex)),
+            ("enctype", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "enctype", EnctypeKeywords, "application/x-www-form-urlencoded", "application/x-www-form-urlencoded", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "enctype", value, out ex)),
+            ("encoding", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "enctype", EnctypeKeywords, "application/x-www-form-urlencoded", "application/x-www-form-urlencoded", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "enctype", value, out ex)),
+            ("method", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "method", MethodKeywords, "get", "get", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "method", value, out ex)),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("noValidate", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "novalidate", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "novalidate", value, out ex)),
+            ("target", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "target", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "target", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLLabelElement"], ReceiverBrand.HtmlLabelElement,
+            ("htmlFor", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "for", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "for", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLInputElement"], ReceiverBrand.HtmlInputElement,
+            ("accept", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "accept", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "accept", value, out ex)),
+            ("alpha", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "alpha", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "alpha", value, out ex)),
+            ("alt", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "alt", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "alt", value, out ex)),
+            ("autocomplete", GetAutocomplete, SetAutocomplete),
+            ("defaultChecked", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "checked", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "checked", value, out ex)),
+            ("colorSpace", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "colorspace", ColorSpaceKeywords, "limited-srgb", "limited-srgb", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "colorspace", value, out ex)),
+            ("dirName", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "dirname", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "dirname", value, out ex)),
+            ("disabled", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disabled", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disabled", value, out ex)),
+            ("formAction", GetFormAction, SetFormAction),
+            ("formEnctype", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "formenctype", EnctypeKeywords, "", "application/x-www-form-urlencoded", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "formenctype", value, out ex)),
+            ("formMethod", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "formmethod", MethodKeywords, "", "get", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "formmethod", value, out ex)),
+            ("formNoValidate", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "formnovalidate", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "formnovalidate", value, out ex)),
+            ("formTarget", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "formtarget", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "formtarget", value, out ex)),
+            ("height", GetInputDimension, SetInputDimension),
+            ("width", GetInputDimension, SetInputDimension),
+            ("maxLength", (ctx, obj, name, out ex) => ReflectLongGet(ctx, obj, "maxlength", -1, true, out ex), (ctx, obj, name, value, out ex) => ReflectLongSet(ctx, obj, "maxlength", value, true, out ex)),
+            ("minLength", (ctx, obj, name, out ex) => ReflectLongGet(ctx, obj, "minlength", -1, true, out ex), (ctx, obj, name, value, out ex) => ReflectLongSet(ctx, obj, "minlength", value, true, out ex)),
+            ("multiple", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "multiple", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "multiple", value, out ex)),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("pattern", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "pattern", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "pattern", value, out ex)),
+            ("placeholder", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "placeholder", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "placeholder", value, out ex)),
+            ("readOnly", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "readonly", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "readonly", value, out ex)),
+            ("required", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "required", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "required", value, out ex)),
+            ("size", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "size", 20, true, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "size", value, 20, true, out ex)),
+            ("step", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "step", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "step", value, out ex)),
+            ("switch", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "switch", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "switch", value, out ex)),
+            ("type", GetInputTypeReflect, SetInputTypeReflect),
+            ("defaultValue", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "value", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "value", value, out ex)),
+            ("popoverTargetElement", GetPopoverTargetElement, SetPopoverTargetElement),
+            ("popoverTargetAction", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "popovertargetaction", PopoverTargetActionKeywords, "toggle", "toggle", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "popovertargetaction", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLButtonElement"], ReceiverBrand.HtmlButtonElement,
+            ("command", GetButtonCommand, SetButtonCommand),
+            ("commandForElement", GetCommandForElement, SetCommandForElement),
+            ("disabled", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disabled", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disabled", value, out ex)),
+            ("formAction", GetFormAction, SetFormAction),
+            ("formEnctype", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "formenctype", EnctypeKeywords, "", "application/x-www-form-urlencoded", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "formenctype", value, out ex)),
+            ("formMethod", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "formmethod", MethodKeywords, "", "get", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "formmethod", value, out ex)),
+            ("formNoValidate", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "formnovalidate", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "formnovalidate", value, out ex)),
+            ("formTarget", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "formtarget", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "formtarget", value, out ex)),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("type", GetButtonType, SetButtonType),
+            ("popoverTargetElement", GetPopoverTargetElement, SetPopoverTargetElement),
+            ("popoverTargetAction", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "popovertargetaction", PopoverTargetActionKeywords, "toggle", "toggle", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "popovertargetaction", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLSelectElement"], ReceiverBrand.HtmlSelectElement,
+            ("autocomplete", GetAutocomplete, SetAutocomplete),
+            ("disabled", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disabled", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disabled", value, out ex)),
+            ("multiple", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "multiple", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "multiple", value, out ex)),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("required", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "required", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "required", value, out ex)),
+            ("size", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "size", 0, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "size", value, 0, false, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLOptGroupElement"], ReceiverBrand.HtmlOptGroupElement,
+            ("disabled", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disabled", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disabled", value, out ex)),
+            ("label", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "label", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "label", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLOptionElement"], ReceiverBrand.HtmlOptionElement,
+            ("disabled", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disabled", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disabled", value, out ex)),
+            ("defaultSelected", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "selected", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "selected", value, out ex)),
+            ("label", GetOptionLabel, SetOptionLabel));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTextAreaElement"], ReceiverBrand.HtmlTextAreaElement,
+            ("autocomplete", GetAutocomplete, SetAutocomplete),
+            ("cols", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "cols", 20, true, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "cols", value, 20, true, out ex)),
+            ("dirName", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "dirname", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "dirname", value, out ex)),
+            ("disabled", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disabled", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disabled", value, out ex)),
+            ("maxLength", (ctx, obj, name, out ex) => ReflectLongGet(ctx, obj, "maxlength", -1, true, out ex), (ctx, obj, name, value, out ex) => ReflectLongSet(ctx, obj, "maxlength", value, true, out ex)),
+            ("minLength", (ctx, obj, name, out ex) => ReflectLongGet(ctx, obj, "minlength", -1, true, out ex), (ctx, obj, name, value, out ex) => ReflectLongSet(ctx, obj, "minlength", value, true, out ex)),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("placeholder", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "placeholder", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "placeholder", value, out ex)),
+            ("readOnly", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "readonly", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "readonly", value, out ex)),
+            ("required", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "required", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "required", value, out ex)),
+            ("rows", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "rows", 2, true, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "rows", value, 2, true, out ex)),
+            ("wrap", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "wrap", WrapKeywords, "soft", "soft", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "wrap", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLOutputElement"], ReceiverBrand.HtmlOutputElement,
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLFieldSetElement"], ReceiverBrand.HtmlFieldSetElement,
+            ("disabled", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disabled", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disabled", value, out ex)),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDialogElement"], ReceiverBrand.HtmlDialogElement,
+            ("closedBy", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "closedby", ClosedByKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "closedby", value, out ex)));
+        DefineRegisteredAccessors(scriptElementPrototype, ReceiverBrand.ScriptElement,
+            ("fetchPriority", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "fetchpriority", FetchPriorityKeywords, "auto", "auto", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "fetchpriority", value, out ex)),
+            ("charset", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "charset", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "charset", value, out ex)),
+            ("event", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "event", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "event", value, out ex)),
+            ("htmlFor", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "for", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "for", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTemplateElement"], ReceiverBrand.HtmlTemplateElement,
+            ("htmlFor", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "for", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "for", value, out ex)),
+            ("shadowRootMode", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "shadowrootmode", ShadowRootModeKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "shadowrootmode", value, out ex)),
+            ("shadowRootDelegatesFocus", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "shadowrootdelegatesfocus", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "shadowrootdelegatesfocus", value, out ex)),
+            ("shadowRootSerializable", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "shadowrootserializable", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "shadowrootserializable", value, out ex)),
+            ("shadowRootSlotAssignment", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "shadowrootslotassignment", ShadowRootSlotAssignmentKeywords, "named", "named", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "shadowrootslotassignment", value, out ex)),
+            ("shadowRootClonable", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "shadowrootclonable", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "shadowrootclonable", value, out ex)),
+            ("shadowRootCustomElementRegistry", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "shadowrootcustomelementregistry", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "shadowrootcustomelementregistry", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLCanvasElement"], ReceiverBrand.HtmlCanvasElement,
+            ("width", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "width", 300, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "width", value, 300, false, out ex)),
+            ("height", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "height", 150, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "height", value, 150, false, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMarqueeElement"], ReceiverBrand.HtmlMarqueeElement,
+            ("behavior", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "behavior", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "behavior", value, out ex)),
+            ("bgColor", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "bgcolor", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "bgcolor", value, out ex)),
+            ("direction", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "direction", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "direction", value, out ex)),
+            ("height", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "height", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "height", value, out ex)),
+            ("width", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "width", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "width", value, out ex)),
+            ("hspace", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "hspace", 0, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "hspace", value, 0, false, out ex)),
+            ("vspace", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "vspace", 0, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "vspace", value, 0, false, out ex)),
+            ("scrollAmount", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "scrollamount", 6, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "scrollamount", value, 6, false, out ex)),
+            ("scrollDelay", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "scrolldelay", 85, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "scrolldelay", value, 85, false, out ex)),
+            ("loop", GetMarqueeLoop, SetMarqueeLoop),
+            ("trueSpeed", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "truespeed", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "truespeed", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLFrameSetElement"], ReceiverBrand.HtmlFrameSetElement,
+            ("cols", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "cols", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "cols", value, out ex)),
+            ("rows", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "rows", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "rows", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLFrameElement"], ReceiverBrand.HtmlFrameElement,
+            ("frameBorder", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "frameborder", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "frameborder", value, out ex)),
+            ("scrolling", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "scrolling", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "scrolling", value, out ex)),
+            ("marginHeight", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "marginheight", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "marginheight", value, out ex)),
+            ("marginWidth", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "marginwidth", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "marginwidth", value, out ex)),
+            ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
+            ("noResize", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "noresize", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "noresize", value, out ex)),
+            ("longDesc", (ctx, obj, name, out ex) => ReflectUrlGet(ctx, obj, "longdesc", out ex), (ctx, obj, name, value, out ex) => ReflectUrlSet(ctx, obj, "longdesc", value, out ex)),
+            ("src", (ctx, obj, name, out ex) => ReflectUrlGet(ctx, obj, "src", out ex), (ctx, obj, name, value, out ex) => ReflectUrlSet(ctx, obj, "src", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLDirectoryElement"], ReceiverBrand.HtmlDirectoryElement,
+            ("compact", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "compact", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "compact", value, out ex)));
+        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLFontElement"], ReceiverBrand.HtmlFontElement,
+            ("color", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "color", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "color", value, out ex)),
+            ("face", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "face", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "face", value, out ex)),
+            ("size", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "size", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "size", value, out ex)));
         // document.currentScript (DS1): the coordinator-owned
         // stack's top, or null outside classic script execution.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
@@ -13147,10 +14380,17 @@ internal sealed class DomBindings : IDisposable
         ["HTMLDataListElement"] = ["datalist"],
         ["HTMLDetailsElement"] = ["details"],
         ["HTMLDialogElement"] = ["dialog"],
+        // IDL reflection sweep (surface 4): the standard's
+        // remaining element interfaces (all carrying
+        // reflected attributes).
+        ["HTMLDirectoryElement"] = ["dir"],
         ["HTMLDivElement"] = ["div"],
         ["HTMLEmbedElement"] = ["embed"],
         ["HTMLFieldSetElement"] = ["fieldset"],
+        ["HTMLFontElement"] = ["font"],
         ["HTMLFormElement"] = ["form"],
+        ["HTMLFrameElement"] = ["frame"],
+        ["HTMLFrameSetElement"] = ["frameset"],
         ["HTMLHRElement"] = ["hr"],
         ["HTMLHeadElement"] = ["head"],
         ["HTMLHeadingElement"] = ["h1", "h2", "h3", "h4", "h5", "h6"],
@@ -13163,6 +14403,7 @@ internal sealed class DomBindings : IDisposable
         ["HTMLLegendElement"] = ["legend"],
         ["HTMLLinkElement"] = ["link"],
         ["HTMLMapElement"] = ["map"],
+        ["HTMLMarqueeElement"] = ["marquee"],
         ["HTMLMediaElement"] = ["audio", "video"],
         ["HTMLMenuElement"] = ["menu"],
         ["HTMLMetaElement"] = ["meta"],
@@ -17814,11 +19055,16 @@ internal sealed class DomBindings : IDisposable
     private static bool SetScriptType(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
         SetScriptReflectedAttribute(ctx, obj, "type", value, out exception);
 
+    // IDL reflection sweep (surface 4): referrerPolicy is an
+    // enumerated reflection (limited to known values, missing
+    // and invalid -> ""), not the plain string the script
+    // surface shipped. Keywords are the shared
+    // ValidReferrerPolicies table (fetch integration).
     private static IntPtr GetScriptReferrerPolicy(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) =>
-        GetScriptReflectedAttribute(ctx, obj, "referrerpolicy", out exception);
+        ReflectEnumGet(ctx, obj, "referrerpolicy", ValidReferrerPolicies, "", "", out exception);
 
     private static bool SetScriptReferrerPolicy(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception) =>
-        SetScriptReflectedAttribute(ctx, obj, "referrerpolicy", value, out exception);
+        ReflectStringSet(ctx, obj, "referrerpolicy", value, out exception);
 
     /// <summary>script.integrity: content-attribute reflection
     /// only. No SRI enforcement exists anywhere in the fetch
