@@ -326,6 +326,11 @@ internal sealed class DomBindings : IDisposable
     private IntPtr hostFunctionClass;
     private IntPtr functionPrototype;
     private IntPtr queueMicrotaskFunction;
+    private readonly IWorkerBridge? workerBridge;
+    private IntPtr workerInstanceClass;
+    private IntPtr workerCtorObject;
+    private readonly Dictionary<string, WorkerInstanceState> workerStates = new(StringComparer.Ordinal);
+    private readonly List<IntPtr> workerWrappers = [];
 
     // Native microtask support (Workstream A): the custom JSC build
     // exports NCTJSCEnqueueMicrotask, and callbacks ride the VM's own
@@ -1557,7 +1562,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null)
+    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IWorkerBridge? workers = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -1577,6 +1582,7 @@ internal sealed class DomBindings : IDisposable
         this.storage = storage;
         this.sessionStorage = sessionStorage;
         this.canvas = canvas;
+        this.workerBridge = workers;
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         TraceRej("bindings constructed and registered");
         TraceMt("registered");
@@ -1737,6 +1743,7 @@ internal sealed class DomBindings : IDisposable
         InstallUrlAndImage();
         InstallStorage();
         InstallWindowPlatform();
+        InstallWorkers();
     }
 
     private void SetGlobal(string name, IntPtr value)
@@ -1890,6 +1897,8 @@ internal sealed class DomBindings : IDisposable
             "makeXhr" => bindings.MakeXhrObject(ctx),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
             "windowPostMessage" => bindings.PostMessage(ctx, args, out exception),
+            "workerOnPropGet" => bindings.WorkerOnPropGet(host, args),
+            "workerOnPropSet" => bindings.WorkerOnPropSet(host, args),
             "requestAnimationFrame" => bindings.RequestAnimationFrame(ctx, args),
             "cancelAnimationFrame" => bindings.CancelAnimationFrame(ctx, args),
             "postHostTask" => bindings.PostHostTask(ctx, args),
@@ -22340,6 +22349,293 @@ internal sealed class DomBindings : IDisposable
         SetProp(eventObject, "origin", MakeString(context, origin));
         SetProp(eventObject, "source", JSContextGetGlobalObject(context));
         DeliverToWindowListeners(state, eventObject, list);
+    }
+
+    // ---- Dedicated workers (workers pilot) -----------------------------------
+    //
+    // A dedicated Worker is a page-side handle (instances of the Worker
+    // constructor below) backed by a separate script realm the host owns
+    // through IWorkerBridge: the constructor resolves and same-origin
+    // checks the URL, the host fetches and evaluates the script off the
+    // page's queue, and messages cross realms as JSON. Termination and page
+    // teardown drop the realm; nothing pending ever fires afterwards.
+
+    private sealed class WorkerInstanceState(DomBindings bindings, string id, IWorkerBridge bridge)
+    {
+        public DomBindings Bindings = bindings;
+        public string Id = id;
+        public IWorkerBridge Bridge = bridge;
+        public bool Closed;
+        public IntPtr Wrapper;
+        public IntPtr OnMessage;
+        public IntPtr OnError;
+        public IntPtr OnMessageError;
+    }
+
+    private static WorkerInstanceState? WorkerInstanceOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as WorkerInstanceState;
+    }
+
+    private void InstallWorkers()
+    {
+        if (workerBridge is null) return;
+        // Worker instances carry no class values: on this JavaScriptCore
+        // build, static value callbacks do not fire on objects made
+        // by a JSObjectMakeConstructor class (measured: the onmessage
+        // setter never ran while postMessage, a static function,
+        // worked). The onmessage/onerror/onmessageerror handlers are
+        // installed per instance with Object.defineProperty instead —
+        // the same accessor mechanism as window.location.
+        workerInstanceClass = CreateConstructibleClass("NctWorker", [],
+            [("postMessage", callWorkerPostMessage, 0),
+             ("terminate", callWorkerTerminate, 0),
+             ("addEventListener", callWorkerAddListener, 0),
+             ("removeEventListener", callWorkerRemoveListener, 0)],
+            ConstructWorker);
+        workerCtorObject = JSObjectMakeConstructor(context, workerInstanceClass, ConstructWorker);
+        constructorBindings[workerCtorObject] = this;
+        SetGlobal("Worker", workerCtorObject);
+    }
+
+    private static readonly CallAsFunctionCallback callWorkerPostMessage = CallWorkerPostMessage;
+    private static readonly CallAsFunctionCallback callWorkerTerminate = CallWorkerTerminate;
+    private static readonly CallAsFunctionCallback callWorkerAddListener = CallWorkerAddListener;
+    private static readonly CallAsFunctionCallback callWorkerRemoveListener = CallWorkerRemoveListener;
+
+    private static bool SameOriginUrls(Uri a, Uri b) =>
+        string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase)
+        && a.Port == b.Port;
+
+    private static IntPtr ConstructWorker(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        return bindings.NewWorker(count == 0 ? [] : ReadArgs(arguments, (int)count), out exception);
+    }
+
+    private IntPtr NewWorker(IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (workerBridge is null) { exception = MakeNamedError("TypeError", "Worker is unavailable in this context."); return JSValueMakeUndefined(context); }
+        if (args.Length == 0 || JSValueIsUndefined(context, args[0]) || JSValueIsNull(context, args[0]))
+        { exception = MakeNamedError("TypeError", "Worker requires a script URL."); return JSValueMakeUndefined(context); }
+        var url = ToManagedString(context, args[0]);
+        var baseUrl = navigation?.CurrentUrl;
+        if (baseUrl is null) { exception = MakeNamedError("TypeError", "Worker requires a page URL."); return JSValueMakeUndefined(context); }
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) || !Uri.TryCreate(baseUri, url, out var target))
+        { exception = MakeNamedError("SyntaxError", "Worker script URL does not resolve against the page URL."); return JSValueMakeUndefined(context); }
+        if (target.Scheme is not ("http" or "https"))
+        { exception = MakeNamedError("TypeError", "Only http(s) worker scripts are supported in this subset."); return JSValueMakeUndefined(context); }
+        if (!SameOriginUrls(baseUri, target))
+        { exception = MakeNamedError("SecurityError", "Worker script '" + target.AbsoluteUri + "' is cross-origin with the page."); return JSValueMakeUndefined(context); }
+        if (args.Length >= 2 && !JSValueIsUndefined(context, args[1]) && !JSValueIsNull(context, args[1]))
+        {
+            if (!JSValueIsObject(context, args[1]))
+            { exception = MakeNamedError("TypeError", "Worker options must be an object."); return JSValueMakeUndefined(context); }
+            var type = GetNamedProp(context, args[1], "type");
+            if (type != IntPtr.Zero && !JSValueIsUndefined(context, type) && ToManagedString(context, type) != "classic")
+            { exception = MakeNamedError("NotSupportedError", "Module workers are not supported in this pilot."); return JSValueMakeUndefined(context); }
+        }
+        string id;
+        try { id = workerBridge.CreateWorker(target.AbsoluteUri); }
+        catch (Exception ex) { exception = MakeNamedError("TypeError", "Worker could not be created: " + ex.Message); return JSValueMakeUndefined(context); }
+        var state = new WorkerInstanceState(this, id, workerBridge);
+        var wrapper = JSObjectMake(context, workerInstanceClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(context, wrapper);
+        state.Wrapper = wrapper;
+        DefineWorkerHandler(wrapper, state, "onmessage");
+        DefineWorkerHandler(wrapper, state, "onerror");
+        DefineWorkerHandler(wrapper, state, "onmessageerror");
+        workerStates[id] = state;
+        workerWrappers.Add(wrapper);
+        return wrapper;
+    }
+
+    private sealed record WorkerPropKey(WorkerInstanceState State, string Kind);
+
+    private void DefineWorkerHandler(IntPtr wrapper, WorkerInstanceState state, string name)
+    {
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "get", MakeHostFunction("workerOnPropGet", new WorkerPropKey(state, name)));
+        SetProp(descriptor, "set", MakeHostFunction("workerOnPropSet", new WorkerPropKey(state, name)));
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
+        var objectCtor = GetGlobalProp("Object");
+        var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(args, 0, wrapper);
+            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, name));
+            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+            JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private IntPtr WorkerOnPropGet(HostFunction host, IntPtr[] args)
+    {
+        if (!disposed && host.State is WorkerPropKey key)
+        {
+            var slot = key.Kind switch
+            {
+                "onmessage" => key.State.OnMessage,
+                "onerror" => key.State.OnError,
+                "onmessageerror" => key.State.OnMessageError,
+                _ => IntPtr.Zero,
+            };
+            return slot == IntPtr.Zero ? JSValueMakeUndefined(context) : slot;
+        }
+        return JSValueMakeUndefined(context);
+    }
+
+    private IntPtr WorkerOnPropSet(HostFunction host, IntPtr[] args)
+    {
+        if (!disposed && host.State is WorkerPropKey key && args.Length >= 1)
+        {
+            switch (key.Kind)
+            {
+                case "onmessage": SetWorkerHandler(ref key.State.OnMessage, args[0]); break;
+                case "onerror": SetWorkerHandler(ref key.State.OnError, args[0]); break;
+                case "onmessageerror": SetWorkerHandler(ref key.State.OnMessageError, args[0]); break;
+            }
+        }
+        return JSValueMakeUndefined(context);
+    }
+
+    private static IntPtr CallWorkerPostMessage(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (WorkerInstanceOf(thisObject) is not { } state || state.Closed) return JSValueMakeUndefined(ctx);
+        var args = count == 0 ? [] : ReadArgs(arguments, (int)count);
+        var dataJson = state.Bindings.JsonStringify(ctx, args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), out var serError);
+        if (serError != IntPtr.Zero) { exception = serError; return JSValueMakeUndefined(ctx); }
+        if (args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1]) && JSValueIsObject(ctx, args[1]))
+        {
+            var transfer = GetNamedProp(ctx, args[1], "transfer");
+            if (transfer != IntPtr.Zero && !JSValueIsUndefined(ctx, transfer) && !JSValueIsNull(ctx, transfer)
+                && JSValueIsObject(ctx, transfer) && TransferLength(ctx, transfer) > 0)
+            { exception = state.Bindings.MakeNamedError("DataCloneError", "transfer is not supported in this slice."); return JSValueMakeUndefined(ctx); }
+        }
+        try { state.Bridge.PostToWorker(state.Id, dataJson); }
+        catch (Exception ex) { state.Bindings.scheduler.Errors.Add("worker postMessage: " + ex.Message); }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallWorkerTerminate(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (WorkerInstanceOf(thisObject) is { } state && !state.Closed)
+        {
+            state.Closed = true;
+            try { state.Bridge.TerminateWorker(state.Id); }
+            catch (Exception ex) { state.Bindings.scheduler.Errors.Add("worker terminate: " + ex.Message); }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallWorkerAddListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (WorkerInstanceOf(thisObject) is { } state && count >= 2)
+        {
+            var (capture, once) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            state.Bindings.AddListener("worker:" + state.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture, once);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallWorkerRemoveListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (WorkerInstanceOf(thisObject) is { } state && count >= 2)
+        {
+            var (capture, _) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            state.Bindings.RemoveListener("worker:" + state.Id, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private void SetWorkerHandler(ref IntPtr slot, IntPtr value)
+    {
+        var function = JSObjectIsFunction(context, value) ? value : IntPtr.Zero;
+        if (slot != IntPtr.Zero) JSValueUnprotect(context, slot);
+        slot = function;
+        if (slot != IntPtr.Zero) JSValueProtect(context, slot);
+    }
+
+    /// <summary>The transfer list's length (a sequence's item count), or
+    /// zero when the option is absent or not an object. Only the length
+    /// matters here: any non-empty transfer is rejected.</summary>
+    private static int TransferLength(IntPtr ctx, IntPtr transfer)
+    {
+        var lengthProp = GetNamedProp(ctx, transfer, "length");
+        if (lengthProp == IntPtr.Zero || JSValueIsUndefined(ctx, lengthProp)) return 0;
+        var length = JSValueToNumber(ctx, lengthProp, out _);
+        return double.IsNaN(length) || length <= 0 ? 0 : (int)length;
+    }
+
+    /// <summary>Delivers a worker-to-page message to the Worker object with
+    /// the given id. Dropped when the worker is gone or terminated.</summary>
+    internal void DispatchWorkerMessage(string workerId, string? dataJson, string origin)
+    {
+        if (disposed || !workerStates.TryGetValue(workerId, out var state) || state.Closed || state.Wrapper == IntPtr.Zero) return;
+        var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(evt, "type", MakeString(context, "message"));
+        SetProp(evt, "data", dataJson is null ? JSValueMakeUndefined(context) : JsonParse(context, dataJson));
+        SetProp(evt, "origin", MakeString(context, origin));
+        SetProp(evt, "source", state.Wrapper);
+        SetProp(evt, "ports", MakeArray([]));
+        DeliverToWorkerListeners(state.Wrapper, "worker:" + workerId, "message", evt, state.OnMessage);
+    }
+
+    /// <summary>Delivers a worker error to the Worker object with the given
+    /// id. An onerror handler returning true suppresses the report; an
+    /// otherwise unhandled error is recorded in DispatchErrors.</summary>
+    internal void DispatchWorkerError(string workerId, string message, string filename, int lineno, int colno)
+    {
+        if (disposed || !workerStates.TryGetValue(workerId, out var state) || state.Closed || state.Wrapper == IntPtr.Zero) return;
+        var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(evt, "type", MakeString(context, "error"));
+        SetProp(evt, "message", MakeString(context, message));
+        SetProp(evt, "filename", MakeString(context, filename));
+        SetProp(evt, "lineno", JSValueMakeNumber(context, lineno));
+        SetProp(evt, "colno", JSValueMakeNumber(context, colno));
+        SetProp(evt, "error", JSValueMakeNull(context));
+        var hasListeners = listeners.TryGetValue("worker:" + workerId, out var byType) && byType.TryGetValue("error", out var list) && list.Count > 0;
+        var handled = DeliverToWorkerListeners(state.Wrapper, "worker:" + workerId, "error", evt, state.OnError);
+        if (!handled && !hasListeners && state.OnError == IntPtr.Zero)
+            DispatchErrors.Add(message);
+    }
+
+    private bool DeliverToWorkerListeners(IntPtr wrapper, string bucket, string type, IntPtr evt, IntPtr handler)
+    {
+        List<ListenerEntry> snapshot = listeners.TryGetValue(bucket, out var byType) && byType.TryGetValue(type, out var list) ? [.. list] : [];
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        var handled = false;
+        try
+        {
+            Marshal.WriteIntPtr(args, evt);
+            foreach (var entry in snapshot)
+            {
+                if (entry.Once) RemoveListener(bucket, type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, wrapper, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (disposed) return handled;
+            }
+            if (handler != IntPtr.Zero)
+            {
+                var result = JSObjectCallAsFunction(context, handler, wrapper, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                else if (type == "error" && result != IntPtr.Zero && JSValueToBoolean(context, result))
+                    handled = true;
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
+        return handled;
     }
 
 

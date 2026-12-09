@@ -330,7 +330,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
     /// silently dropping the page's event listeners and pending timers.
     /// Binding a different document replaces the bindings and everything
     /// they registered.</summary>
-    public void BindDocument(BrowserDocument document, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null)
+    public void BindDocument(BrowserDocument document, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IWorkerBridge? workers = null)
     {
         ArgumentNullException.ThrowIfNull(document);
         lock (gate)
@@ -339,7 +339,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
             if (dom is not null && ReferenceEquals(boundDocument, document)) return;
             dom?.Dispose();
             boundDocument = document;
-            dom = new DomBindings(context, realmGlobalThis, realmWindowPrototype, realmEventTargetPrototype, document, scheduler, controls, layout, network, navigation, cookies, storage, sessionStorage, canvas, blobUrls, animations, fonts, this);
+            dom = new DomBindings(context, realmGlobalThis, realmWindowPrototype, realmEventTargetPrototype, document, scheduler, controls, layout, network, navigation, cookies, storage, sessionStorage, canvas, blobUrls, animations, fonts, this, workers);
         }
     }
 
@@ -948,6 +948,40 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
             throw;
         }
         finally { lock (gate) moduleCompletions.Remove(id); }
+    }
+
+    /// <summary>The raw context handle for same-assembly hosts that
+    /// install their own globals (worker realms). Zero after disposal.</summary>
+    internal IntPtr ContextHandle
+    {
+        get { lock (gate) return disposed ? IntPtr.Zero : context; }
+    }
+
+    /// <summary>Delivers a worker-to-page message to the page Worker object
+    /// with the given id. Safe after disposal (no delivery).</summary>
+    public void DispatchWorkerMessage(string workerId, string? dataJson, string origin)
+    {
+        ArgumentNullException.ThrowIfNull(workerId);
+        ArgumentNullException.ThrowIfNull(origin);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.DispatchWorkerMessage(workerId, dataJson, origin);
+        }
+    }
+
+    /// <summary>Delivers a worker error to the page Worker object with the
+    /// given id. Safe after disposal (no delivery).</summary>
+    public void DispatchWorkerError(string workerId, string message, string filename, int lineno, int colno)
+    {
+        ArgumentNullException.ThrowIfNull(workerId);
+        ArgumentNullException.ThrowIfNull(message);
+        ArgumentNullException.ThrowIfNull(filename);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.DispatchWorkerError(workerId, message, filename, lineno, colno);
+        }
     }
 
     public object? Evaluate(string script) => Evaluate(script, null);

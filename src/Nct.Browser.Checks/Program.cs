@@ -20760,6 +20760,129 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks not run");
 
+// ---- 285. Dedicated workers pilot: construction, a real round-trip,
+// ordering, error events, terminate() semantics and fetch-gate refusal,
+// each pinned end to end through the checked transport with the stub
+// fetcher. The worker realm runs on its own thread (the recorded design);
+// the host never pumps it. Service workers are census-only: no pins here.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var w285 = new MiniHttpServer(path => path switch
+    {
+        "/echo-worker.js" => (200, "Content-Type: application/javascript", "onmessage = function (e) { postMessage('echo:' + e.data); };"),
+        "/counter-worker.js" => (200, "Content-Type: application/javascript", "var n = 0; onmessage = function (e) { n++; postMessage('n=' + n + ':' + e.data); };"),
+        "/error-worker.js" => (200, "Content-Type: application/javascript", "onmessage = function (e) { throw new Error('worker boom ' + e.data); };"),
+        "/parse-error-worker.js" => (200, "Content-Type: application/javascript", "this is ((not valid javascript;"),
+        "/timer-worker.js" => (200, "Content-Type: application/javascript", "onmessage = function (e) { var m = e.data; setTimeout(function () { postMessage('late:' + m); }, 30); };"),
+        "/self-worker.js" => (200, "Content-Type: application/javascript", "postMessage(typeof self === 'object' && self === globalThis && typeof window === 'undefined' && typeof document === 'undefined' ? 'self-ok' : 'self-bad');"),
+        "/import-worker.js" => (200, "Content-Type: application/javascript", "importScripts('/x.js'); postMessage('imported');"),
+        "/plain-worker.js" => (200, "Content-Type: text/plain", "onmessage = function (e) { postMessage('should-never-run'); };"),
+        "/missing-worker.js" => (404, "Content-Type: text/plain", "nope"),
+        _ => (200, "Content-Type: text/html", "<title>w285</title><p>w285</p>"),
+    });
+    var w285Fetcher = new PageFetcher();
+    using var w285View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w285Fetcher), w285Fetcher, networkGrant);
+    await w285View.NavigateAsync(new Uri($"http://127.0.0.1:{w285.Port}/"));
+    async Task<string?> W285(string script, int budgetMs = 8000)
+    {
+        w285View.Evaluate("window.__w285 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w285View.PumpScriptTasks();
+            if (w285View.Evaluate("window.__w285") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    void EndWorker()
+    {
+        try { w285View.Evaluate("try { window.__w.terminate(); } catch (e) { } window.__w = undefined;"); } catch { }
+        w285View.PumpScriptTasks();
+    }
+
+    Check(await W285("window.__w = new Worker('/echo-worker.js'); window.__w285 = (typeof Worker !== 'undefined' && window.__w instanceof Worker) ? 'ctor-ok' : 'ctor-bad';") == "ctor-ok",
+        "285: Worker constructor exists and its instances satisfy instanceof");
+    EndWorker();
+    Check(w285View.ActiveWorkerCount == 0, "285: terminate() drops the worker realm (count back to 0)");
+    Check(await W285("window.__w = new Worker('/echo-worker.js'); window.__w.onmessage = function (e) { window.__w285 = e.data + '|' + e.type + '|' + (e.source === window.__w); }; window.__w.postMessage('hi');") == "echo:hi|message|true",
+        "285: postMessage round-trips through the worker realm with type and source (saw: " + (w285View.Evaluate("window.__w285") as string ?? "none") + "; workers: " + w285View.ActiveWorkerCount + ")");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/echo-worker.js'); var seen = []; window.__w.addEventListener('message', function (e) { seen.push(e.data); if (seen.length === 2) window.__w285 = seen.join(','); }); window.__w.postMessage('a'); window.__w.postMessage('b');") == "echo:a,echo:b",
+        "285: addEventListener receives every posted message in order");
+    EndWorker();
+    Check(await W285("var a = new Worker('/counter-worker.js'); var b = new Worker('/counter-worker.js'); window.__w = a; window.__w2 = b; var out = []; function done(e) { out.push(e.data); if (out.length === 2) window.__w285 = out.sort().join(','); } a.onmessage = done; b.onmessage = done; a.postMessage('x'); b.postMessage('x');") == "n=1:x,n=1:x",
+        "285: two workers from one script hold separate states (separate script contexts)");
+    try { w285View.Evaluate("try { window.__w.terminate(); } catch (e) { } try { window.__w2.terminate(); } catch (e) { } window.__w = undefined; window.__w2 = undefined;"); } catch { }
+    w285View.PumpScriptTasks();
+    Check(await W285("window.__w = new Worker('/error-worker.js'); window.__w.onerror = function (e) { window.__w285 = e.type + ':' + e.message + ':' + e.filename; }; window.__w.postMessage('Z');") is { } w285err
+        && w285err.StartsWith("error:", StringComparison.Ordinal) && w285err.Contains("worker boom Z") && w285err.EndsWith("error-worker.js", StringComparison.Ordinal),
+        "285: a runtime error in the worker fires an error event with type, message and filename (saw: " + (w285View.Evaluate("window.__w285") as string ?? "none") + ")");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/parse-error-worker.js'); window.__w.onerror = function (e) { window.__w285 = e.type + ':' + e.message; };") is { } w285parse
+        && w285parse.StartsWith("error:", StringComparison.Ordinal),
+        "285: a worker script parse failure fires an error event without any postMessage");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/timer-worker.js'); window.__w.onmessage = function (e) { window.__w285 = e.data; }; window.__w.postMessage('x'); window.__w.terminate();", 600) is null,
+        "285: terminate() clears the queue: a timer posted before termination never fires");
+    Check(w285View.ActiveWorkerCount == 0, "285: the terminated-while-loading worker leaves no realm behind");
+    Check(await W285("window.__w = new Worker('/echo-worker.js'); window.__w.onmessage = function (e) { window.__w285 = e.data; }; window.__w.postMessage('first'); window.__w.terminate(); window.__w.postMessage('second');", 600) is null,
+        "285: no message is delivered after terminate(), and posting afterwards stays silent");
+    Check(w285View.ActiveWorkerCount == 0, "285: terminate() during a live worker drops the realm");
+    {
+        var cyclesOk = true;
+        for (var i = 0; i < 5; i++)
+        {
+            var got = await W285("window.__w = new Worker('/echo-worker.js'); window.__w.onmessage = function (e) { window.__w285 = e.data; }; window.__w.postMessage('c" + i + "');", 8000);
+            if (got != "echo:c" + i) { cyclesOk = false; break; }
+            EndWorker();
+            if (w285View.ActiveWorkerCount != 0) { cyclesOk = false; break; }
+        }
+        Check(cyclesOk, "285: repeated construct/terminate cycles answer every round-trip and leak no engines (count back to 0 each time)");
+    }
+    Check(await W285("try { new Worker('http://example.test/x.js'); window.__w285 = 'no-throw'; } catch (e) { window.__w285 = e.name; }") == "SecurityError",
+        "285: a cross-origin Worker URL throws SecurityError at construction");
+    Check(await W285("try { new Worker('/echo-worker.js', { type: 'module' }); window.__w285 = 'no-throw'; } catch (e) { window.__w285 = e.name; }") == "NotSupportedError",
+        "285: a module worker throws named not-supported, never a silent classic fallback");
+    Check(await W285("window.__w = new Worker('/echo-worker.js', { type: 'classic', name: 'w' }); window.__w285 = (window.__w instanceof Worker) ? 'classic-ok' : 'classic-bad';") == "classic-ok",
+        "285: classic options construct normally");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/self-worker.js'); window.__w.onmessage = function (e) { window.__w285 = e.data; };") == "self-ok",
+        "285: the worker realm exposes self (and no window or document)");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/echo-worker.js'); try { window.__w.postMessage('x', { transfer: [] }); window.__w285 = 'empty-ok'; } catch (e) { window.__w285 = 'err:' + e.name; }") == "empty-ok",
+        "285: an empty transfer list posts normally");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/echo-worker.js'); try { window.__w.postMessage('x', { transfer: [{}] }); window.__w285 = 'no-throw'; } catch (e) { window.__w285 = e.name; }") == "DataCloneError",
+        "285: a non-empty transfer list fails closed with DataCloneError");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/echo-worker.js'); var o = {}; o.self = o; try { window.__w.postMessage(o); window.__w285 = 'no-throw'; } catch (e) { window.__w285 = e.name; }") == "DataCloneError",
+        "285: an unserializable message fails closed with DataCloneError");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/import-worker.js'); window.__w.onerror = function (e) { window.__w285 = e.message; };") is { } w285imp
+        && w285imp.Contains("importScripts"),
+        "285: importScripts fails closed with an explicit error event");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/plain-worker.js'); window.__w.onerror = function (e) { window.__w285 = e.type + ':' + e.message; }; window.__w.postMessage('go');", 6000) is { } w285mime
+        && w285mime.StartsWith("error:", StringComparison.Ordinal) && w285mime.Contains("MIME"),
+        "285: a worker script refused by the MIME gate fires an error event and never executes (saw: " + (w285View.Evaluate("window.__w285") as string ?? "none") + ")");
+    Check(w285View.ActiveWorkerCount == 1, "285: the refused worker's record stays until termination");
+    EndWorker();
+    Check(w285View.ActiveWorkerCount == 0, "285: the refused worker leaves no realm behind");
+    Check(await W285("window.__w = new Worker('/missing-worker.js'); window.__w.onerror = function (e) { window.__w285 = e.type + ':' + e.message; };", 6000) is { } w285miss
+        && w285miss.StartsWith("error:", StringComparison.Ordinal),
+        "285: a worker script the checked transport refuses (404) fires an error event and never executes");
+    EndWorker();
+    Check(await W285("window.__w = new Worker('/counter-worker.js'); window.__w.onmessage = function (e) { window.__w285 = e.data; }; window.__w.postMessage('before-nav');") == "n=1:before-nav",
+        "285: the navigation-lifetime worker loads and answers before navigation");
+    Check(w285View.ActiveWorkerCount == 1, "285: the page holds one live worker before navigation");
+    await w285View.NavigateAsync(new Uri($"http://127.0.0.1:{w285.Port}/page2"));
+    Check(w285View.ActiveWorkerCount == 0, "285: navigation terminates the previous page's workers with its context");
+    Check((w285View.Evaluate("1 + 1") as double?) == 2, "285: the new page's realm works after its workers were torn down");
+    Check(w285View.ActiveWorkerCount == 0, "285: no worker realms leak past the suite");
+    Console.WriteLine("Browser dedicated-worker pilot checks passed");
+}
+else Console.WriteLine("285: skipped (no Lexbor/JSC)");
+
 
 
 

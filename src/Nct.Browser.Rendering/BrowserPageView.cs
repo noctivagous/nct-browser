@@ -1,4 +1,5 @@
-﻿using System.Globalization;
+﻿using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
 using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
@@ -159,6 +160,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private static readonly List<string> EmptyDiagnostics = [];
 
     private readonly WorkBudget schedulerBudget;
+
+    private readonly ConcurrentDictionary<string, WorkerRecord> workers = new();
+    private int workerSeq;
+
+    /// <summary>One dedicated worker owned by a page context: the host
+    /// fetches its script, evaluates it in a separate script realm on its
+    /// own thread, and terminates the realm with the page. A null scope
+    /// means the worker is still loading (or failed to load); messages to
+    /// it are dropped or buffered while loading.</summary>
+    private sealed class WorkerRecord
+    {
+        public required string Id;
+        public required PageContext Context;
+        public required string ScriptUrl;
+        public WorkerScope? Scope;
+        /// <summary>Messages posted while the script is still loading;
+        /// flushed in order once the realm exists (dropped on failure).</summary>
+        public readonly List<string?> Pending = [];
+        public bool Failed;
+    }
 
     public BrowserPageView(BrowserSession session, Nct.Browser.Core.Resources.IResourceFetcher? fetcher = null, PageCapabilities? pageCapabilities = null, WorkBudgetCoordinator? workCoordinator = null, WorkBudget? workBudget = null)
     {
@@ -801,6 +822,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (ReferenceEquals(building, context)) building = null;
         }
+        TerminateWorkersFor(context);
         UnregisterTraceContext(context);
         context.Dispose();
     }
@@ -862,7 +884,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         BrowserDebugLog.Log("nav", $"published page context gen={context.Generation} uri={context.Uri}");
         RecordHistoryOnPublish(context);
         Stage(context, "published");
-        if (old is not null) { UnregisterTraceContext(old); old.Dispose(); }
+        if (old is not null) { TerminateWorkersFor(old); UnregisterTraceContext(old); old.Dispose(); }
         PagePublished?.Invoke();
     }
 
@@ -4254,8 +4276,242 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this, context), new PageFontBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context));
         return context.JsEngine;
+    }
+
+    // ---- Dedicated workers (workers pilot) ----------------------------------
+    //
+    // Dedicated workers are owned by their page context: the host fetches the
+    // script through the checked transport, evaluates it in a WorkerScope
+    // (a separate script realm with its own thread and task queue), and
+    // terminates the realm when the page is replaced, abandoned or disposed.
+    // Worker-to-page messages are re-posted onto the page engine's queue;
+    // nothing from a dead page ever runs.
+
+    /// <summary>A worker script load the host refused, in page-visible terms
+    /// (the DOMException name the bindings raise).</summary>
+    internal sealed class WorkerScriptException(string errorName, string message) : Exception(message)
+    {
+        public string ErrorName { get; } = errorName;
+    }
+
+    /// <summary>Fetches a worker script through the checked transport with
+    /// the context's policy, enforcing a JavaScript MIME type and decoding
+    /// the bytes. Throws WorkerScriptException (surfaced as an error event)
+    /// on failure — the script never executes.</summary>
+    internal async Task<string> FetchWorkerScriptAsync(PageContext context, Uri target, CancellationToken cancellationToken)
+    {
+        FetchedPage fetched;
+        try
+        {
+            fetched = await FetchCheckedForContextAsync(context, target, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            throw new WorkerScriptException("TypeError", "Worker script fetch failed: " + ex.Message);
+        }
+        if (fetched.ContentType is { } contentType && !IsJavaScriptMime(contentType.Split(';')[0].Trim()))
+            throw new WorkerScriptException("TypeError", "Worker script MIME type '" + contentType + "' is not a JavaScript MIME type.");
+        if (fetched.StatusCode is < 200 or > 299)
+            throw new WorkerScriptException("TypeError", "Worker script fetch failed: HTTP " + fetched.StatusCode + ".");
+        return TextDecoding.DecodeBytes(fetched.Bytes, fetched.CharacterSet);
+    }
+
+    private static string SerializePageOrigin(PageContext context) =>
+        PageOrigin.Serialize(context.Uri) ?? "null";
+
+    private void OnWorkerMessage(PageContext context, string id, string? dataJson, string origin)
+    {
+        if (context.IsDisposed) return;
+        var engine = context.JsEngine;
+        if (engine is null) return;
+        try
+        {
+            engine.QueueTask(() =>
+            {
+                if (context.IsDisposed) return;
+                try { engine.DispatchWorkerMessage(id, dataJson, origin); }
+                catch { /* a dead page never receives the message */ }
+            });
+        }
+        catch (ObjectDisposedException) { /* the page is gone; the message is dropped */ }
+    }
+
+    private void FireWorkerError(PageContext context, string id, string message, string filename)
+    {
+        if (context.IsDisposed) return;
+        var engine = context.JsEngine;
+        if (engine is null) return;
+        try
+        {
+            engine.QueueTask(() =>
+            {
+                if (context.IsDisposed) return;
+                try { engine.DispatchWorkerError(id, message, filename, 0, 0); }
+                catch { /* a dead page never receives the error */ }
+            });
+        }
+        catch (ObjectDisposedException) { /* the page is gone; the error is dropped */ }
+    }
+
+    private void TerminateWorkersFor(PageContext context)
+    {
+        foreach (var pair in workers.ToArray())
+        {
+            if (!ReferenceEquals(pair.Value.Context, context)) continue;
+            if (workers.TryRemove(pair.Key, out var record))
+            {
+                try { record.Scope?.Close(); }
+                catch { /* teardown stays best-effort */ }
+                try { record.Scope?.Dispose(); }
+                catch { /* teardown stays best-effort */ }
+            }
+        }
+    }
+
+    /// <summary>Test seam (Checks): how many dedicated worker realms this
+    /// view currently tracks. Proves termination and page-lifetime cleanup
+    /// deterministically.</summary>
+    internal int ActiveWorkerCount => workers.Count;
+
+    private void TerminateAllWorkers()
+    {
+        foreach (var pair in workers.ToArray())
+        {
+            if (workers.TryRemove(pair.Key, out var record))
+            {
+                try { record.Scope?.Close(); }
+                catch { /* teardown stays best-effort */ }
+                try { record.Scope?.Dispose(); }
+                catch { /* teardown stays best-effort */ }
+            }
+        }
+    }
+
+    private sealed class WorkerHostBridge(BrowserPageView view, PageContext context) : IWorkerBridge
+    {
+        public string CreateWorker(string scriptUrl)
+        {
+            var id = "w" + Interlocked.Increment(ref view.workerSeq);
+            var record = new WorkerRecord
+            {
+                Id = id,
+                Context = context,
+                ScriptUrl = scriptUrl,
+            };
+            view.workers[id] = record;
+            if (!Uri.TryCreate(scriptUrl, UriKind.Absolute, out var target)
+                || target.Scheme is not ("http" or "https")
+                || !PageOrigin.SameOrigin(context.Uri, target))
+            {
+                // The constructor already validated this (fail-closed
+                // re-check): the failure surfaces as an error event, and the
+                // record stays until termination so it is delivered.
+                record.Failed = true;
+                view.FireWorkerError(context, id, "SecurityError: Worker script '" + scriptUrl + "' is cross-origin with the page.", scriptUrl);
+                return id;
+            }
+            record.ScriptUrl = target.AbsoluteUri;
+            _ = RunAsync(target, id);
+            return id;
+
+            async Task RunAsync(Uri scriptTarget, string workerId)
+            {
+                string source;
+                try
+                {
+                    source = await view.FetchWorkerScriptAsync(context, scriptTarget, context.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { view.workers.TryRemove(workerId, out _); return; }
+                catch (WorkerScriptException ex)
+                {
+                    Fail(workerId, ex.ErrorName + ": " + ex.Message);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Fail(workerId, "TypeError: Worker script load failed: " + ex.Message);
+                    return;
+                }
+                WorkerScope scope;
+                try
+                {
+                    scope = new WorkerScope(scriptTarget.AbsoluteUri, SerializePageOrigin(context));
+                }
+                catch (Exception ex)
+                {
+                    Fail(workerId, "TypeError: The worker context could not be created: " + ex.Message);
+                    return;
+                }
+                scope.MessageToHost += (json, _) => view.OnWorkerMessage(context, workerId, json, SerializePageOrigin(context));
+                scope.ErrorToHost += message => view.FireWorkerError(context, workerId, message, scriptTarget.AbsoluteUri);
+                if (!view.workers.TryGetValue(workerId, out var loaded) || context.IsDisposed)
+                {
+                    try { scope.Dispose(); }
+                    catch { /* teardown stays best-effort */ }
+                    return;
+                }
+                // The realm is published before its script runs so the
+                // load itself cannot race termination; messages posted
+                // while loading flush only AFTER evaluation, when the
+                // worker's onmessage handler exists to receive them.
+                loaded.Scope = scope;
+
+                void Fail(string failedId, string message)
+                {
+                    if (view.workers.TryGetValue(failedId, out var failed)) failed.Failed = true;
+                    view.FireWorkerError(context, failedId, message, scriptTarget.AbsoluteUri);
+                }
+                try
+                {
+                    scope.EvaluateScript(source);
+                }
+                catch (Exception ex)
+                {
+                    view.FireWorkerError(context, workerId, "Error: Worker evaluation failed: " + ex.Message, scriptTarget.AbsoluteUri);
+                }
+                // The script has run (its onmessage handler, if any, is
+                // installed): flush what arrived while it was loading.
+                if (view.workers.TryGetValue(workerId, out var evaluated) && !evaluated.Failed && !context.IsDisposed)
+                {
+                    foreach (var pending in evaluated.Pending)
+                    {
+                        try { scope.PostMessageToWorker(pending); }
+                        catch { /* delivery to a torn-down worker is dropped */ }
+                    }
+                    evaluated.Pending.Clear();
+                }
+            }
+        }
+
+        public void PostToWorker(string workerId, string? dataJson)
+        {
+            try
+            {
+                if (view.workers.TryGetValue(workerId, out var record) && !record.Failed && !record.Context.IsDisposed)
+                {
+                    if (record.Scope is { } scope) scope.PostMessageToWorker(dataJson);
+                    else record.Pending.Add(dataJson);
+                }
+            }
+            catch { /* delivery to a torn-down worker is dropped */ }
+        }
+
+        public void TerminateWorker(string workerId)
+        {
+            try
+            {
+                if (view.workers.TryRemove(workerId, out var record))
+                {
+                    try { record.Scope?.Close(); }
+                    catch { /* teardown stays best-effort */ }
+                    try { record.Scope?.Dispose(); }
+                    catch { /* teardown stays best-effort */ }
+                }
+            }
+            catch { /* teardown stays best-effort */ }
+        }
     }
 
     /// <summary>The script bindings' path back to this context's control
@@ -6779,6 +7035,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             building?.Dispose();
             building = null;
         }
+        TerminateAllWorkers();
         workScheduler.Dispose();
         measurer.Dispose();
     }
