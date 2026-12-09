@@ -118,6 +118,50 @@ directory); nothing here runs server-side.
   budget records the timeout with the budget named in
   `results-nct.json`, exactly as other load timeouts are
   recorded.
+- Upload retry -- the upload stage's three rsync legs are
+  retried, but only on a connection-class failure: exit 255
+  whose output carries a transport signature (the SSH banner
+  or key-exchange timeouts -- `kex_exchange_identification`,
+  `banner exchange` -- or connection timed out / refused /
+  reset, network unreachable, no route to host). Up to 2
+  retries, 25 s apart, every attempt logged with its number;
+  if the retries run out, the publish fails with the last
+  attempt's output, as before. Any other failure -- a
+  non-255 exit, or a 255 without a transport signature (an
+  auth failure, a remote path error, a partial transfer) --
+  fails the publish at once, exactly as before. The retry
+  is safe because the uploads are add-only (no `--delete`
+  anywhere) and rsync converges to the same end state on a
+  re-run. Lineage (user ruling, 2026-12-09): the 2026-12-08
+  20:00 scheduled run captured fully, then died at the
+  fonts leg on a transient SSH timeout to the host; upload
+  was the one stage with no retry. The classification and
+  the bound live in `Invoke-RsyncChecked` in the workshop's
+  `publish.ps1` (local only, per the scripts rule below).
+- Document cache rule -- the published page itself is served
+  with `Cache-Control: no-cache`, so a returning browser
+  revalidates the document on every load instead of serving
+  the previous publish from cache: unchanged -> a 304,
+  republished -> the fresh page on an ordinary reload. The
+  rule answers the host default for text/html (max-age=600:
+  up to 10 minutes in which a browser that fetched the page
+  just before a publish would not revalidate at all). It
+  lives in one marked, hand-maintained block in the server
+  root `.htaccess` (`# BEGIN Front-Info document cache`),
+  scoped by an exact-URI condition to `/` and `/index.html`
+  only -- subdirectory pages keep the host defaults, and
+  the screenshots keep their own short-cache rule in
+  `shots/`. The publish pipeline never writes the root
+  file: `publish.ps1` carries the expected value
+  (`$script:RootDocumentCacheControl`) and verifies the
+  rule is live on every run -- a HEAD check in
+  Stage-Validate (before upload, so a page is never
+  published into a stale-serving state) and again in
+  Stage-Verify (after upload); a publish fails if the
+  served header is not the rule. Applied by hand
+  2026-12-09 (user decision 1B, the exact-URI form); the
+  pre-change root file is backed up in the account home
+  directory, off the web root.
 - Pipeline scripts -- standing rule (user, 2026-12-08): no
   PowerShell scripts of this pipeline are committed to the
   repo. `publish.ps1`, `daily.ps1`, `capture-only.ps1`,
