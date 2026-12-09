@@ -40,6 +40,7 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     {
         Generation = generation;
         RequestedUri = requestedUri;
+        BrowsingContexts = new BrowsingContextBridge(this);
         Capabilities = capabilities ?? PageCapabilities.None;
         Trace = new PipelineTrace(generation);
         TraceRoot = Trace.Start("Navigation");
@@ -410,6 +411,13 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     internal int FrameRevision { get; set; }
     internal int LaidOutFrameRevision { get; set; } = -1;
 
+    /// <summary>The child-context bridge for this page: the pilot
+    /// backend over the ChildFrames records above. The surface
+    /// reaches children only through here; the bridge owns the
+    /// navigation policy, the record lifecycle, and the refusal
+    /// diagnostics. Dies with the page (see Teardown).</summary>
+    internal IBrowsingContextBridge BrowsingContexts { get; }
+
     // ---- Script state ----
 
     internal JavaScriptCoreEngine? JsEngine { get; set; }
@@ -704,7 +712,7 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
         JsEngine?.Dispose();
         JsEngine = null;
         CanvasStore.Dispose();
-        ChildFrames.Clear();
+        BrowsingContexts.DiscardChildren();
         FontResolver.UnregisterWebFonts(this);
         lock (ResourceGate)
         {
