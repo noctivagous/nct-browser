@@ -8998,6 +8998,22 @@ else Console.WriteLine("112: skipped (no Lexbor/JSC)");
 // describe that viewport, not the historic 1024px fallback.
 if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 {
+    var viewportlessFetcher = new ViewportlessCheckpointFetcher();
+    var defaultViewport = AppContext.GetData("Nct.Browser.InitialViewport");
+    AppContext.SetData("Nct.Browser.InitialViewport", null);
+    BrowserPageView viewportless;
+    try { viewportless = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), viewportlessFetcher), viewportlessFetcher, networkGrant); }
+    finally { AppContext.SetData("Nct.Browser.InitialViewport", defaultViewport); }
+    using (viewportless)
+    {
+        var navigation = viewportless.NavigateAsync(new Uri("https://viewportless.test/"));
+        await navigation.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(Convert.ToDouble(viewportless.Evaluate("window.__checkpointWidth")) == 512,
+            "relayout waste: a viewport-less host completes navigation and scripts see the 1024px fallback");
+        viewportless.Relayout(800, 600);
+        Check(Convert.ToDouble(viewportless.Evaluate("document.getElementById('target').offsetWidth")) == 400,
+            "relayout waste: a later reported viewport replaces fallback geometry");
+    }
     using var reuseView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     reuseView.SetViewport(1084, 768);
     using var entered = new ManualResetEventSlim();
@@ -20579,6 +20595,13 @@ sealed class MiniHttpServer : IDisposable
 /// <summary>Serves the section-50 fixture: an auto-height column
 /// flex container whose first item grows, over fixed-height items,
 /// followed by a plain block.</summary>
+sealed class ViewportlessCheckpointFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<style>body{margin:0} #target{width:50vw}</style><div id='target'>x</div><script>window.__checkpointWidth=document.getElementById('target').offsetWidth</script>")));
+}
+
 sealed class FlexColumnFetcher : PageFetcher
 {
     private const string Html = "<html><head><style>"

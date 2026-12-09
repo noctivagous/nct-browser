@@ -162,7 +162,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private readonly object viewportGate = new();
     private (double Width, double Height) requestedViewport;
-    private readonly TaskCompletionSource<bool> viewportReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Reports the host's actual layout viewport before navigation or paint.</summary>
     public void SetViewport(double width, double height = 768)
@@ -170,12 +169,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
             throw new ArgumentOutOfRangeException(nameof(width));
         lock (viewportGate) requestedViewport = (width, height);
-        viewportReady.TrySetResult(true);
     }
 
     private (double Width, double Height) RequestedViewport()
     {
-        lock (viewportGate) return requestedViewport;
+        lock (viewportGate)
+            return requestedViewport.Width > 0 ? requestedViewport :
+                (LastViewportWidth > 0 ? LastViewportWidth : 1024,
+                 LastViewportHeight > 0 ? LastViewportHeight : 768);
     }
 
 
@@ -3632,9 +3633,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // alone cannot tell the two apart.
             var checkpointWatch = System.Diagnostics.Stopwatch.StartNew();
             ReportProgress(context, "Laying out", "before scripts");
-            await viewportReady.Task.WaitAsync(context.Token);
-            // Select the viewport *inside* the layout gate: a paint may
-            // have requested a newer size while this checkpoint waited.
+            // A reported viewport is recorded before its layout starts;
+            // the layout gate therefore waits for that work and reuses it.
+            // A host that has reported none need not wait for a frame loop:
+            // use the last layout size or the ordinary default instead.
+            // Select again inside the gate and retry if a report races it.
             void CheckpointUnderLayoutGate(bool engineGateHeld)
             {
                 lock (context.LayoutGate)
