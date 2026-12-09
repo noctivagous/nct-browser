@@ -630,7 +630,7 @@ Entries: 119 -- DONE 41 / PARTIAL 21 / OPEN 47 / SUPERSEDED 3 / DECISION OWED 1 
 | LED-86 | DS inline-module load-delivery divergence not corrected in DS4 | OPEN | implementation | DS closing accounting; Recon 5.9 | 5.9 |
 | LED-87 | DS import.meta.url for dynamic inline modules, conformance risk | OPEN | investigation | DS closing accounting; Recon 5.9 | 5.9 |
 | LED-88 | SVG radial r% userSpaceOnUse and gradient presentation attrs unprobed | OPEN | investigation | Section 221 remainder; Recon 7.4 | 7.4 |
-| LED-89 | WHATWG long-document strategy: options recorded, no decision | OPEN | decision-owed | Investigation (i) lead 7; Recon Group 6 | 6 |
+| LED-89 | WHATWG long-document programme: measured analysis and four-stage optimisation sequence (tasks-lists/whatwg-long-document.md) | OPEN | implementation | Measured 2026-12-09 (342,126 elements / 742,463 nodes; NCT passes 70-101 s; sampled peak 3.44 GB): the pre-measurement figures (Investigation (i) lead 7; ~130-144 s per pass, memory past 8 GB) are REFUTED and superseded by the doc. Stage 1 (redundant-pass elimination) DONE at section 283, (b)-form checkpoint conditioning included; stages 2-4 (layout profiling; viewport-first; incremental import) remain the programme. Stage 3's first slice stopped at the completion-fence design (doc addendum, 2026-12-09) | 6 |
 | LED-90 | @container half of item 7 still absent | OPEN | implementation | Phase 8 items 6-7, section 128 | - |
 | LED-91 | Construction side findings recorded not chased | OPEN | investigation | Sections 159-162; Recon 12.9 | 12.9 |
 | LED-92 | Base-WIZ traced comparison stands as platform gap, no closure | OPEN | investigation | Investigations (a)/(b); Recon 12.10 | 12.10 |

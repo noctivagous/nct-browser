@@ -76,3 +76,13 @@ Explicit non-goals: no timeout, no size limit, no pagination, no refusing the pa
 - whatwg-probe/ in the main browser checkout: standard.html (the saved page, section 1), heap-stat.txt, nct-run.log, nct-memory.csv
 - C:/Users/jprat/Documents/GitHub/relayout-verification/whatwg-final.log -- the after-stage-1 trace
 - Analysis provenance: measurement and options reports relayed in the "Advice for browser engine development" chat, 2026-12-09; stage-1 implementation by a CLI editor agent, committed by Kavi (the editor's sandbox could not write Git metadata).
+
+## Addendum -- 2026-12-09 (section 283 integration; stage 3 first slice)
+
+Stage 1 is integrated on main at ledger section 283 (browser 1bbd694 + a8d10a2 + 5c0ab53 on 9daaebb). The (b)-form conditioning of the checkpoint wait is part of the landed shape: a host that has reported no viewport proceeds at the last known viewport or the 1024x768 fallback, and a viewport reported during fallback layout is detected and laid out again before scripts run. The ledger entry carries the full arc (the first form's verification stop, decision (a), the user's reversal to (b)) and the standing host contract.
+
+Stage 3 (viewport-first) -- first slice STOPPED, not implemented (external editor, in its viewport worktrees; no source changes, no commits). No safe way was established to hand a partial layout to paint while guaranteeing that synchronous geometry reads receive the completed layout -- the completion fence. The fence enumeration (every synchronous geometry-read entry point, plus a completion contract for the layout object) is stage 3's named blocker and its first deliverable when the work resumes.
+
+Fresh baseline on the slice's branch (the same saved document, local mirror): first paint 62.28 s; four passes at 56.5 / 64.7 / 76.1 / 69.4 s.
+
+Probe evidence (temporary instrumentation, removed): a stop after 11,635 fragments at y = 23,093.6 px was possible; the partial layout and the full layout produced identical viewport pixels when painted with the live document. Painting the partial through the existing snapshot path differed by 7,550 px -- a second, separate observation, recorded as such.
