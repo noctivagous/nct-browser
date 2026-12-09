@@ -60,7 +60,10 @@ census members.
 
 Still absent: the `AnimationTimeline` base interface, the
 `AnimationPlaybackEvent` interface + init dict, non-document
-timelines (item 4 owns the scroll timeline). Still partial:
+timelines (item 4 named-returns the scroll timeline -- the
+scroller contract owns it), group/sequence effects (item 4
+finds them carry-able in-slice; next structural build).
+Still partial:
 transition `pause()` and CSS `reverse()` (standing named
 gaps, outside the remainders).
 
@@ -199,7 +202,8 @@ gaps, outside the remainders).
 - `iterationStart` offset: BUILT (sampler offset + computed
   timing).
 - Non-document timelines (scroll timelines etc.): ABSENT —
-  item 4 owns the scroll timeline.
+  item 4 named-returns the scroll timeline (scroller
+  contract owns the live input; design note above).
 - `playbackRate` scaling of local time: BUILT (rate-integrated
   records + the 2x pin).
 
@@ -388,6 +392,51 @@ approximated -- named gap); no unlisting on overlap, so
 never fires. §283 pins the surface (compiled -- no working
 realm binary on this machine); `waprove5` executes the
 record logic (19 checks).
+
+Remainders item 4 — design note (read before building
+either; written 2026-12-09, no code changed for item 4).
+
+Scroll timelines: NAMED RETURN, not built. The sampler
+math would carry scroll-derived progress (`AnimationClock.
+Sample` is a pure function of spec + local time), but every
+layer above it integrates page-clock time only:
+`ActiveScriptAnimation.LocalMs` is position plus
+(timeline-now minus anchor) times rate; each record carries
+one `TimelineOrigin` `TimeSpan` plus a `NullTimeline` bool;
+`playState`, `finish()`, and `currentTime` are all
+time-keyed; `PageAnimationState.Update` takes base styles
+plus page time and nothing carries a scroll offset; the
+bridge timeline setter rejects non-`DocumentTimeline` with
+`TypeError` and the only timeline holder is
+`TimelineHolder(Bindings, OriginMs)`; resampling is
+style-pass driven, so a scroll with no style change
+re-samples nothing. A scroll timeline needs a new timeline
+class, per-record scroll source/axis/offsets, live scroll
+offsets pushed in, and scroll-driven resampling -- and the
+live input plus invalidation are owned outside this slice's
+machinery (scroller/layout), not in `PageAnimationState`.
+A class with stub input would be a placeholder, so none is
+shipped: the architecture as it stands cannot carry live
+scroll timelines. Evidence for this verdict is the note
+itself (this paragraph); a future build starts at the
+scroller contract, not here.
+
+Group/sequence effects: CARRY-ABLE, not built this turn.
+The chain is flat end to end and self-contained in this
+slice: `JsEffectState` is target plus one keyframe list plus
+one timing; `ActiveScriptAnimation` is one resolved stop
+list plus one timing/composite; both samplers take a flat
+stop list and a single progress; computed timing is single;
+the bridge exposes only `KeyframeEffect`. Carrying trees
+needs, all in-slice: `GroupEffect`/`SequenceEffect` bridge
+classes with child lists; a record-side effect tree
+(children with own timings plus sequence offsets);
+recursive sampling (group shares progress across children
+and composites them; sequence offsets each child by summed
+active durations); hierarchical getKeyframes/getTiming/
+getComputedTiming; retarget across children; Chrome probes
+for the group timing math; §283 pins. That is the next
+structural build; nothing of it is claimed here.
 
 PARTIAL (works, named gap): `reverse()` on CSS (no-op);
 `timeline` assignment on CSS (no-op); `persist()` on CSS
