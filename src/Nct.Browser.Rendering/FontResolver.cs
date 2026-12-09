@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text;
 using Nct.Browser.Core.Text;
 using Nct.Layout.Browser;
@@ -21,6 +21,9 @@ public static class FontResolver
 {
     private static readonly Dictionary<(string Family, int Weight, bool Italic), SKTypeface> cache = new();
     private static readonly object gate = new();
+    private static long registrationRevision;
+    /// <summary>Changes whenever the web-font registry changes.</summary>
+    public static long RegistrationRevision => System.Threading.Interlocked.Read(ref registrationRevision);
 
     private static readonly IReadOnlyDictionary<string, string> GenericFamilies =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -67,6 +70,7 @@ public static class FontResolver
         {
             webFonts.RemoveAll(w => ReferenceEquals(w.Owner, owner) && string.Equals(w.Family, family, StringComparison.OrdinalIgnoreCase) && w.WeightMin == weightMin && w.WeightMax == weightMax && w.Style == style && w.RangeKey == rangeKey);
             webFonts.Add((owner, family, weightMin, weightMax, style, rangeKey, ranges, face));
+            System.Threading.Interlocked.Increment(ref registrationRevision);
         }
     }
 
@@ -146,6 +150,7 @@ public static class FontResolver
             foreach (var entry in webFonts.Where(w => ReferenceEquals(w.Owner, owner)).ToArray())
             {
                 webFonts.Remove(entry);
+                System.Threading.Interlocked.Increment(ref registrationRevision);
                 entry.Face.Dispose();
             }
         }

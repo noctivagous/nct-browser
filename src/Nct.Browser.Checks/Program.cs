@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Security.Cryptography;
 using System.IO;
 using System.Net;
@@ -26,6 +26,78 @@ static void Check(bool condition, string name)
 {
     if (!condition) throw new Exception($"CHECK FAILED: {name}");
     Console.WriteLine($"ok: {name}");
+}
+
+// Bounded, bit-preserving text measurement cache.
+{
+    static bool SameBits(TextMeasure a, TextMeasure b) =>
+        BitConverter.DoubleToInt64Bits(a.Size.Width) == BitConverter.DoubleToInt64Bits(b.Size.Width)
+        && BitConverter.DoubleToInt64Bits(a.Size.Height) == BitConverter.DoubleToInt64Bits(b.Size.Height)
+        && BitConverter.DoubleToInt64Bits(a.Baseline) == BitConverter.DoubleToInt64Bits(b.Baseline)
+        && BitConverter.DoubleToInt64Bits(a.ContentHeight) == BitConverter.DoubleToInt64Bits(b.ContentHeight);
+    using var memo = new HarfBuzzTextMeasurer(true, 16);
+    using var plain = new HarfBuzzTextMeasurer(false);
+    var face = new FontFace("Arial");
+    var first = memo.Measure("repeat text", 16, face);
+    var second = memo.Measure("repeat text", 16, face);
+    Check(SameBits(first, second) && SameBits(first, plain.Measure("repeat text", 16, face))
+        && memo.CacheStatistics.Computations == 1 && memo.CacheStatistics.Hits == 1,
+        "text cache: repeat is bit-identical and shapes only once");
+    var before = memo.CacheStatistics.Computations;
+    memo.Measure("repeat text", 17, face);
+    memo.Measure("repeat text", 16, face with { LetterSpacingPx = 1 });
+    memo.Measure("repeat text", 16, face with { WordSpacingPx = 1 });
+    memo.Measure("repeat text", 16, new FontFace("Times New Roman"));
+    Check(memo.CacheStatistics.Computations == before + 4,
+        "text cache: size, letter spacing, word spacing and face cause misses");
+    Check(SameBits(memo.Measure("repeat text", 16, face with { LetterSpacingPx = 1 }), plain.Measure("repeat text", 16, face with { LetterSpacingPx = 1 }))
+        && SameBits(memo.Measure("repeat text", 16, face with { WordSpacingPx = 1 }), plain.Measure("repeat text", 16, face with { WordSpacingPx = 1 })),
+        "text cache: spaced measurements match uncached bits");
+    var owner = new object();
+    var arial = SkiaSharp.SKTypeface.FromFamilyName("Arial")!;
+    var times = SkiaSharp.SKTypeface.FromFamilyName("Times New Roman")!;
+    var webFace = new FontFace("NctCacheFixtureFont");
+    try
+    {
+        FontResolver.RegisterWebFont(owner, webFace.Family!, 400, 400, "normal", arial);
+        var old = memo.Measure("width width", 24, webFace);
+        memo.Measure("width width", 24, webFace);
+        var count = memo.CacheStatistics.Computations;
+        FontResolver.RegisterWebFont(owner, webFace.Family!, 400, 400, "normal", times);
+        var changed = memo.Measure("width width", 24, webFace);
+        Check(memo.CacheStatistics.Computations == count + 1 && SameBits(changed, plain.Measure("width width", 24, webFace))
+            && BitConverter.DoubleToInt64Bits(old.Size.Width) != BitConverter.DoubleToInt64Bits(changed.Size.Width),
+            "text cache: font registration invalidates and uses newly resolved typeface");
+    }
+    finally { FontResolver.UnregisterWebFonts(owner); arial.Dispose(); }
+    using var small = new HarfBuzzTextMeasurer(true, 2);
+    small.Measure("one", 16, face); small.Measure("two", 16, face); small.Measure("three", 16, face);
+    var stats = small.CacheStatistics;
+    Check(stats.Count == 2 && stats.Evictions == 1, "text cache: forced overflow evicts at the fixed bound");
+    small.Measure("one", 16, face);
+    Check(small.CacheStatistics.Computations == 4, "text cache: least recently used entry is recomputed");
+    var nonAscii = memo.Measure("hello ??", 16, face);
+    Check(SameBits(nonAscii, plain.Measure("hello ??", 16, face)),
+        "text cache: mixed-script excluded path remains bit-identical");
+
+    var doc = new BrowserDocument();
+    var html = doc.CreateElement("html"); doc.Insert(doc.DocumentNode, html);
+    var body = doc.CreateElement("body"); doc.Insert(html, body);
+    for (int i = 0; i < 120; i++)
+    {
+        var div = doc.CreateElement("div"); doc.Insert(body, div);
+        doc.Insert(div, doc.CreateText("repeat words repeat words with spaced text"));
+    }
+    var (styles, pseudos) = Cascade.ComputeWithPseudos(doc, [CssStylesheet.CreateUserAgent()], new CssMediaContext(600, 768));
+    var boxes = BoxGeneration.Generate(doc, styles, null, null, pseudos);
+    using var on = new HarfBuzzTextMeasurer(true);
+    using var off = new HarfBuzzTextMeasurer(false);
+    var cachedLayout = DocumentLayout.Layout(boxes, styles, 600, 768, on);
+    var originalLayout = DocumentLayout.Layout(boxes, styles, 600, 768, off);
+    Check(cachedLayout.Fragments.SequenceEqual(originalLayout.Fragments)
+        && BitConverter.DoubleToInt64Bits(cachedLayout.ContentHeight) == BitConverter.DoubleToInt64Bits(originalLayout.ContentHeight)
+        && on.CacheStatistics.Hits > 0,
+        "text cache: measurement-heavy layout matches uncached fragments and height");
 }
 
 // Test isolation (Gate D completion, advisor's ruling on Report 9):
