@@ -11821,10 +11821,10 @@ internal sealed class DomBindings : IDisposable
     /// <summary>Canvas colors reuse the engine's CSS color parser
     /// (hex incl. #rgba, rgb()/rgba() with % support, hsl(), lab(),
     /// oklch(), color-mix() and the named set). Anything it rejects
-    /// returns null and the assignment is ignored. Consequence of
-    /// the shared parser: a few pilot-accepted names (lime, cyan,
-    /// magenta, pink, ...) no longer parse; canvas now agrees with
-    /// the rest of the cascade instead.</summary>
+    /// returns null and the assignment is ignored. Since section
+    /// 285 the shared named set is the full CSS Color 4 table, so
+    /// canvas agrees with the rest of the cascade on every keyword
+    /// (lime, cyan, magenta, pink included).</summary>
     private static CanvasColor? ParseCanvasColor(string text)
     {
         if (!CssColor.TryParse(text, out var parsed)) return null;
