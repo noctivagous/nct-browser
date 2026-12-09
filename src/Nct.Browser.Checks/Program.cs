@@ -20642,13 +20642,15 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     // sampling machinery the §116 wrappers list. Chrome 158
     // (158.0.8127.88, headless --dump-dom probes) is the reference
     // where the spec text leaves a reading open; each such pin is
-    // marked. Animations start synchronously (no async start task
-    // source), so pending always reads false (flagged).
+    // marked. State changes apply synchronously, but each
+    // play()/pause() (and a fresh animate()) schedules a pending
+    // task the next frame update resolves, so pending reads true
+    // until then (Chrome 158); the getter never flushes.
     using var waView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     var waClock = new ManualClock();
     waView.SetAnimationClock(waClock);
     await waView.LoadBytesAsync(Encoding.UTF8.GetBytes(
-        "<html><head></head><body><div id=\"b\">hi</div></body></html>"));
+        "<html><head><style>@keyframes waCss { from { opacity: 0; } to { opacity: 1; } } #c { animation: waCss 2s linear; }</style></head><body><div id=\"b\">hi</div><div id=\"c\">css</div></body></html>"));
     await waView.RunScriptsAsync();
     waView.Relayout(400, 300);
     string WEv(string script) => waView.Evaluate(script) as string ?? "";
@@ -20661,7 +20663,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         && WB("wa instanceof Animation") == "true", "283: animate returns an Animation (instanceof via Symbol.hasInstance)");
     Check(WEv("wa.constructor.name") == "Object", "283: wrappers keep the prototype JSC gave them (MakeWrapper precedent; identity is hasInstance-based)");
     Check(WEv("wa.playState") == "running" && WNum("wa.currentTime") == 0, "283: a fresh script animation runs from zero");
-    Check(WB("wa.pending") == "false", "283: pending reads false -- synchronous start, no async task source (flagged)");
+    Check(WB("wa.pending") == "true", "283: a fresh animation reports pending until the first frame (Chrome 158)");
     Check(WB("wa.effect instanceof KeyframeEffect") == "true", "283: the effect is a KeyframeEffect");
     Check(WB("wa.effect.target === waEl") == "true", "283: the effect targets the element");
     Check(WNum("wa.effect.getTiming().duration") == 1000 && WEv("wa.effect.getTiming().fill") == "auto"
@@ -20682,6 +20684,33 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: getKeyframes serialises offsets, defaults and stringified values (Chrome 158)");
     Check(WNum("waEl.animate([{opacity: '0.5'}], {duration: 300}).effect.getKeyframes()[0].computedOffset") == 1,
         "283: a lone keyframe computes offset 1 (Chrome 158)");
+    Check(WB("var cssA = document.getElementById('c').getAnimations()[0]; cssA.pending") == "true",
+        "283: a fresh CSS animation reports pending until the next frame (Chrome 158)");
+    Check(WB("var waP0 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP0.pause(); waP0.pending") == "true"
+        && WEv("waP0.playState") == "paused", "283: pause() applies synchronously and pends (Chrome 158)");
+    waView.Relayout(400, 300);
+    Check(WB("waP0.pending") == "false" && WEv("waP0.playState") == "paused",
+        "283: the frame update resolves the pause task");
+    Check(WB("waP0.play(); waP0.pending") == "true" && WEv("waP0.playState") == "running",
+        "283: play() applies synchronously and pends (Chrome 158)");
+    waView.Relayout(400, 300);
+    Check(WB("waP0.pending") == "false", "283: the frame update resolves the play task");
+    Check(WB("var waP1 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP1.pause(); waP1.play(); waP1.pending") == "true"
+        && WEv("waP1.playState") == "running", "283: pause-then-play pends with running state (Chrome 158)");
+    Check(WB("waP1.play(); waP1.pause(); waP1.pending") == "true" && WEv("waP1.playState") == "paused",
+        "283: play-then-pause pends with paused state (Chrome 158)");
+    Check(WB("waP1.cancel(); waP1.pending") == "false" && WEv("waP1.playState") == "idle",
+        "283: cancel() clears pending (Chrome 158)");
+    Check(WB("var waP2 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP2.finish(); waP2.pending") == "false",
+        "283: finish() clears pending (Chrome 158)");
+    Check(WB("cssA.pending") == "false" && WEv("cssA.playState") == "running",
+        "283: the frame resolves the CSS pending task");
+    Check(WB("cssA.pause(); cssA.pending") == "true" && WEv("cssA.playState") == "paused",
+        "283: CSS pause() pends (Chrome 158)");
+    waView.Relayout(400, 300);
+    Check(WB("cssA.pending") == "false"
+        && WB("cssA.play(); cssA.pending") == "true" && WEv("cssA.playState") == "running",
+        "283: CSS play() repends and resumes");
     waClock.Advance(TimeSpan.FromMilliseconds(500));
     waView.Relayout(400, 300);
     Check(WEv("getComputedStyle(waEl).opacity") == "0.5", "283: the script animation samples on the page clock (saw " + WEv("getComputedStyle(waEl).opacity") + ")");

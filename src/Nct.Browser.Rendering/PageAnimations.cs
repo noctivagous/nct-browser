@@ -60,6 +60,13 @@ internal sealed class PageAnimationState
         IReadOnlyDictionary<string, ComputedStyle> baseStyles, TimeSpan now)
     {
         var next = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        // The frame's pending tasks resolve here, after the rAF
+        // callbacks ran (Chrome 158: pending still reads true in the
+        // frame's own rAF, false from the next frame on). Flags
+        // raised before this update clear; records created inside it
+        // keep theirs until the next update.
+        var pendingBefore = new HashSet<ActiveScriptAnimation>(scripts.Values.Where(r => r.PendingTask));
+        var cssPendingBefore = new HashSet<ActiveCssAnimation>(animations.Values.Where(r => r.PendingTask));
 
         // CSS animations: reconcile records with the current specs,
         // then sample the survivors.
@@ -85,7 +92,9 @@ internal sealed class PageAnimationState
                     continue;
                 if (!animations.TryGetValue(key, out var record) || !string.Equals(record.Name, spec.Name, StringComparison.Ordinal))
                 {
-                    record = new ActiveCssAnimation(nodeId, index, spec.Name, now) { Generation = ++sequence };
+                    // A fresh CSS record auto-plays (Chrome 158: pending
+                    // until the next frame, like a fresh animate()).
+                    record = new ActiveCssAnimation(nodeId, index, spec.Name, now) { Generation = ++sequence, PendingTask = true };
                     animations[key] = record;
                 }
                 record.Resync(spec, rule, now);
@@ -125,7 +134,21 @@ internal sealed class PageAnimationState
             previousBase.Remove(nodeId);
 
         overlay = next;
+        foreach (var record in pendingBefore) record.PendingTask = false;
+        foreach (var record in cssPendingBefore) record.PendingTask = false;
         return next;
+    }
+
+    /// <summary>Whether the animation currently has a pending play
+    /// or pause task (Chrome 158: true from the scheduling call
+    /// until the next frame update; transitions never pend --
+    /// their pause/play are no-ops).</summary>
+    public bool GetPending(string id)
+    {
+        if (scripts.TryGetValue(id, out var script)) return script.PendingTask;
+        var css = animations.Values.FirstOrDefault(a => a.Id == id);
+        if (css is not null) return css.PendingTask;
+        return false;
     }
 
     public string? GetAnimatedValue(string nodeId, string property) =>
@@ -217,6 +240,9 @@ internal sealed class PageAnimationState
             ScriptId = data.ScriptId,
             Rate = data.PlaybackRate,
             AnchorTlMs = (now - origin).TotalMilliseconds,
+            // Element.animate() auto-plays: Chrome 158 reads pending
+            // true until the first frame update resolves the task.
+            PendingTask = true,
         };
         ApplyScriptTiming(record, data.Timing);
         record.Keyframes = ScriptKeyframeSampling.Resolve(data.Keyframes.Select(k =>
@@ -379,6 +405,7 @@ internal sealed class PageAnimationState
         double tl = (now - record.TimelineOrigin).TotalMilliseconds;
         record.PositionMs = record.Rate < 0 ? 0 : record.EndMs();
         record.AnchorTlMs = tl;
+        record.PendingTask = false;
         return true;
     }
 
@@ -397,6 +424,7 @@ internal sealed class PageAnimationState
             return false;
         }
         var spec = record.TimingSnapshot();
+        record.PendingTask = false;
         return record.Seek(TimeSpan.FromSeconds(spec.Delay.TotalSeconds + active), now);
     }
 
@@ -449,7 +477,7 @@ internal sealed class PageAnimationState
         var specs = AnimationSpecParser.Parse(baseStyle);
         if (c.Index >= specs.Count || !string.Equals(specs[c.Index].Name, c.Name, StringComparison.Ordinal)) return false;
         if (!keyframes.TryGetValue(c.Name, out var rule)) return false;
-        var record = new ActiveCssAnimation(c.NodeId, c.Index, c.Name, now) { Generation = ++sequence };
+        var record = new ActiveCssAnimation(c.NodeId, c.Index, c.Name, now) { Generation = ++sequence, PendingTask = true };
         record.Resync(specs[c.Index], rule, now);
         animations[(c.NodeId, c.Index)] = record;
         cancelled.Remove(id);
@@ -696,6 +724,10 @@ internal sealed class PageAnimationState
         public double Rate { get; set; } = 1;
         public double PositionMs { get; set; }
         public double AnchorTlMs { get; set; }
+        /// <summary>A play or pause task is scheduled: the state
+        /// change applied synchronously, the task resolving on the
+        /// next frame update (Chrome 158).</summary>
+        public bool PendingTask { get; set; }
         private bool frozen;
         private double hold;
 
@@ -749,11 +781,13 @@ internal sealed class PageAnimationState
         {
             hold = LocalMs((now - TimelineOrigin).TotalMilliseconds);
             frozen = true;
+            PendingTask = true;
             return true;
         }
 
         public bool Play(TimeSpan now)
         {
+            PendingTask = true;
             double tl = (now - TimelineOrigin).TotalMilliseconds;
             // Playing a finished animation restarts it (Chrome 158:
             // play() after finish() reads running from 0) — whether
@@ -842,6 +876,10 @@ internal sealed class PageAnimationState
         private bool frozen;
         private TimeSpan hold;
         private CssKeyframesRule? keyframes;
+        /// <summary>A play or pause task is scheduled (same
+        /// synchronous-apply, frame-resolve contract as the script
+        /// records).</summary>
+        public bool PendingTask { get; set; }
 
         public CssKeyframesRule? KeyframesRule => keyframes;
 
@@ -892,11 +930,13 @@ internal sealed class PageAnimationState
             if (!frozen) hold = Current(now);
             scriptPaused = true;
             frozen = true;
+            PendingTask = true;
             return true;
         }
 
         public bool Play(TimeSpan now)
         {
+            PendingTask = true;
             scriptPaused = false;
             if (!stylePaused)
             {

@@ -27,6 +27,11 @@ public interface IAnimationBridge
 
     bool PauseAnimation(string animationId);
     bool PlayAnimation(string animationId);
+
+    /// <summary>Whether the record has a pending play or pause
+    /// task (scheduled by play()/pause(), resolved by the next
+    /// frame update; false when the record is gone).</summary>
+    bool GetAnimationPending(string animationId);
     bool CancelAnimation(string animationId);
     bool SetAnimationCurrentTime(string animationId, double milliseconds);
 

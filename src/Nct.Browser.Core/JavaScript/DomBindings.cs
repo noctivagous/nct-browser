@@ -7772,9 +7772,15 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr GetAnimationPending(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        // No async start task source exists: animations start
-        // synchronously on the page clock, so nothing is ever
-        // pending (flagged in the checklist).
+        // A play or pause task pends from its scheduling call
+        // until the next frame update resolves it (the state
+        // change itself applies synchronously, Chrome 158). The
+        // getter never flushes: reading pending must not resolve
+        // it, or no script could ever observe true.
+        var target = AnimationTargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (target.Bindings.animations?.GetAnimationPending(target.Bindings.RecordIdOf(target)) == true)
+            return JSValueMakeBoolean(ctx, true);
         return JSValueMakeBoolean(ctx, false);
     }
 
@@ -8270,9 +8276,12 @@ internal sealed class DomBindings : IDisposable
     // animation entry point, so a ManualClock advance followed by
     // any script read settles deterministically. Finish/cancel
     // events dispatch through the one listener registry under a
-    // per-animation bucket. Animations start synchronously on the
-    // page clock (there is no async start task source), so
-    // `pending` always reads false — flagged in the checklist.
+    // per-animation bucket. State changes apply synchronously on
+    // the page clock, but each play()/pause() (and a fresh
+    // animate()) schedules a pending task that the next frame
+    // update resolves, so `pending` reads true until then
+    // (Chrome 158); cancel()/finish() clear it. The pending
+    // getter never flushes, or true would be unobservable.
 
     private IntPtr animationCtorObject;
     private IntPtr keyframeEffectCtorObject;

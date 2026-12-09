@@ -259,9 +259,10 @@ virtual-time waits. Pre-tick/virtual-time artefacts are marked.
 - Group and sequence effects: absent-by-scope, not built.
 - Replace / additive compositing: not built unless the
   sampler gains a composition stage (it has none).
-- `pending`, `replaceState`, `persist()`: not built unless
-  they become honest (they need the composition stage or
-  async task-source semantics the page has no pump for).
+- `pending`: BUILT in the remainders item 1 (honest: the
+  frame update is the task source that resolves it; the state
+  change itself stays synchronous). `replaceState` /
+  `persist()`: item 3 owns `removed`; `persist()` stays as is.
 
 ## Build record (this sweep, on the §116 machinery)
 
@@ -278,8 +279,11 @@ Now BUILT: `Element.animate()` (array + property-indexed forms,
 DocumentTimeline()` (originTime), `document.timeline`
 (singleton, stable identity, `currentTime` on the page clock),
 `effect` / `timeline` / `playbackRate` / `startTime` (setter) /
-`id` (setter) on script animations, `pending` (always false),
-`replaceState` (`active` / `persisted`), `pause` / `play`
+`id` (setter) on script animations, `pending` (true from the
+scheduling call until the next frame update; play/pause apply
+synchronously -- Chrome 158 `wa-pending.html` / `wa-pending2.html`
+probes), `replaceState` (`active` / `persisted`; `removed`
+lands with item 3), `pause` / `play`
 (incl. start-from-effect and restart-after-finish/cancel) /
 `cancel` / `finish` (InvalidStateError on infinite) /
 `reverse` / `persist` / `commitStyles` (script + CSS) /
@@ -300,8 +304,8 @@ CSS `commitStyles()`, `Animation` / `KeyframeEffect` /
 Symbol.hasInstance path. The engine needed no changes.
 
 PARTIAL (works, named gap): composite add/accumulate (accepted,
-sampled replace -- no composition stage); `pending` (always
-false); `replaceState` (`removed` never surfaces -- no replace
+sampled replace -- no composition stage); `replaceState`
+(`removed` never surfaces -- item 3 builds the replace
 machine); CSS `effect` (absent -- the CSS parser drops the
 easing text the serialisation needs); CSS `id` / `startTime` /
 `playbackRate` / effect-assignment setters (no-ops);
@@ -311,12 +315,13 @@ transitions; `timeline` assignment on CSS (no-op);
 `persist()` on CSS (marks `replaceState` only -- the record
 still unlists); restart-after-cancel reissues the `finished`
 promise pair (JS settle-once would otherwise pin the old
-rejection); animations start synchronously on the page clock
-(`pending` never true -- there is no async start task source).
+rejection). State changes apply synchronously on the page
+clock; the async part is the pending task per call, resolved
+by the frame update.
 
 ABSENT (named, not built): scroll timelines and any
 non-document timeline type; group/sequence effects;
-`replaceState: "removed"`; `pending: true`; CSS
+`replaceState: "removed"`; CSS
 animation/transition event dispatch for WAAPI effects (Chrome
 158 fires none for script animations -- verified by probe);
 per-keyframe `composite` blending; iteration-start on the CSS

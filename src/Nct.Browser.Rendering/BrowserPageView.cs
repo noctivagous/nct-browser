@@ -271,6 +271,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     internal bool PausePageAnimation(string id) => current is not null && current.Animations.Pause(id, AnimationNow);
     internal bool PlayPageAnimation(string id) => current is not null && current.Animations.Play(id, AnimationNow);
+    internal bool GetPageAnimationPending(string id) =>
+        current is not null && current.Animations.GetPending(id);
     internal bool CancelPageAnimation(string id) => current is not null && current.Animations.Cancel(id);
     internal bool SeekPageAnimation(string id, double milliseconds) => current is not null && current.Animations.SetCurrentTime(id, milliseconds, AnimationNow);
 
@@ -5402,6 +5404,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public bool PauseAnimation(string animationId) => view.PausePageAnimation(animationId);
 
         public bool PlayAnimation(string animationId) => view.PlayPageAnimation(animationId);
+
+        public bool GetAnimationPending(string animationId) => view.GetPageAnimationPending(animationId);
 
         public bool CancelAnimation(string animationId) => view.CancelPageAnimation(animationId);
 
