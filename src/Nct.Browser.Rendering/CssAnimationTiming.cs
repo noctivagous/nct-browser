@@ -1055,6 +1055,38 @@ internal static class ValueInterpolator
     public static string Discrete(string from, string to, double progress) =>
         progress < 0.5 ? from.Trim() : to.Trim();
 
+    /// <summary>Additive (and accumulative -- the sampler treats
+    /// them identically within one iteration, matching all seven
+    /// Chrome 158 probes) composition of an effect value onto its
+    /// underlying value. Numbers, same-unit lengths and colors add
+    /// channel-wise; anything else (transforms, mixed units,
+    /// unparsable pairs) returns null and the caller falls back to
+    /// replace -- a named gap, not a silent coercion.</summary>
+    internal static string? AddValues(string property, string underlying, string value)
+    {
+        var u = underlying.Trim();
+        var v = value.Trim();
+        if (ColorProperties.Contains(property))
+        {
+            if (!CssColor.TryParse(u, out var a) || !CssColor.TryParse(v, out var b)) return null;
+            double r = Clamp01(a.R + b.R);
+            double g = Clamp01(a.G + b.G);
+            double bl = Clamp01(a.B + b.B);
+            double al = Clamp01(a.A + b.A);
+            return $"rgba({(int)Math.Round(r * 255)}, {(int)Math.Round(g * 255)}, {(int)Math.Round(bl * 255)}, {FormatNumber(al)})";
+        }
+        if (LengthProperties.Contains(property))
+        {
+            if (SameUnit(u, v, out var unit, out var na, out var nb))
+                return FormatNumber(na + nb) + unit;
+            return null;
+        }
+        if (double.TryParse(u, NumberStyles.Float, CultureInfo.InvariantCulture, out var x)
+            && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+            return FormatNumber(x + y);
+        return null;
+    }
+
     private static string? InterpolateNumber(string from, string to, double progress)
     {
         if (!double.TryParse(from.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var a)) return null;
@@ -1292,9 +1324,10 @@ internal sealed record UnresolvedScriptKeyframe(
     string Composite);
 
 /// <summary>A script keyframe with its computed offset and parsed
-/// easing, ready to sample. Composite modes other than replace
-/// sample as replace (the sampler has no composition stage — a
-/// documented approximation, flagged in the checklist).</summary>
+/// easing, ready to sample. Each stop carries its validated
+/// composite ("auto" reads the effect's at sample time); the
+/// composite sampler (item 3) composites each endpoint onto the
+/// underlying value before interpolating.</summary>
 internal sealed record ResolvedScriptKeyframe(
     double Offset,
     double? SpecifiedOffset,
@@ -1352,8 +1385,22 @@ internal static class ScriptKeyframeSampling
     /// whole-effect progress. Segment pacing comes from the lower
     /// keyframe's easing (the interval starting at it); properties
     /// a stop omits hold their neighbour's value, the same
-    /// underlying-value simplification the CSS sampler uses.</summary>
-    public static Dictionary<string, string> Sample(IList<ResolvedScriptKeyframe> stops, double progress)
+    /// underlying-value simplification the CSS sampler uses.
+    /// Replace-only sampling (no underlying to composite onto).</summary>
+    public static Dictionary<string, string> Sample(IList<ResolvedScriptKeyframe> stops, double progress) =>
+        Sample(stops, progress, "replace", _ => null);
+
+    /// <summary>Composite sampling (Chrome 158): each endpoint is
+    /// composited against the underlying value with its own
+    /// composite (`auto` reads the effect's), then the composited
+    /// endpoints interpolate. Uniform intervals reduce to
+    /// interpolate-then-add by linearity; mixed ones composite
+    /// per endpoint (measured: replace/add endpoints lerp 0 and
+    /// underlying+1). `iterationComposite: accumulate` shows no
+    /// compounding in Chrome 158 (seven probes: flat), so
+    /// iterations do not compound here -- documented divergence.</summary>
+    public static Dictionary<string, string> Sample(
+        IList<ResolvedScriptKeyframe> stops, double progress, string effectComposite, Func<string, string?> underlying)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (stops.Count == 0) return result;
@@ -1373,21 +1420,26 @@ internal static class ScriptKeyframeSampling
         foreach (var property in properties)
         {
             if (!ValueInterpolator.IsAnimatable(property)) continue;
-            (int Index, string Raw)? lower = null, upper = null;
+            (int Index, string Raw, string Composite)? lower = null, upper = null;
             for (int i = 0; i < stops.Count; i++)
                 if (stops[i].Declarations.TryGetValue(property, out var raw))
                 {
-                    if (stops[i].Offset <= progress) lower = (i, raw);
-                    if (stops[i].Offset >= progress && upper is null) upper = (i, raw);
+                    var composite = stops[i].Composite == "auto" ? effectComposite : stops[i].Composite;
+                    if (stops[i].Offset <= progress) lower = (i, raw, composite);
+                    if (stops[i].Offset >= progress && upper is null) upper = (i, raw, composite);
                 }
+            var under = underlying(property);
             string? value = (lower, upper) switch
             {
                 (null, null) => null,
-                ({ } lo, null) => lo.Raw,
-                (null, { } hi) => hi.Raw,
-                ({ } lo, { } hi) when lo.Index == hi.Index => hi.Raw,
-                ({ } lo, { } hi) when stops[hi.Index].Offset == stops[lo.Index].Offset => hi.Raw,
-                ({ } lo, { } hi) => ValueInterpolator.Interpolate(property, lo.Raw, hi.Raw,
+                ({ } lo, null) => CompositeOne(lo.Composite, under, property, lo.Raw),
+                (null, { } hi) => CompositeOne(hi.Composite, under, property, hi.Raw),
+                ({ } lo, { } hi) when lo.Index == hi.Index => CompositeOne(hi.Composite, under, property, hi.Raw),
+                ({ } lo, { } hi) when stops[hi.Index].Offset == stops[lo.Index].Offset
+                    => CompositeOne(hi.Composite, under, property, hi.Raw),
+                ({ } lo, { } hi) => ValueInterpolator.Interpolate(property,
+                    CompositeOne(lo.Composite, under, property, lo.Raw),
+                    CompositeOne(hi.Composite, under, property, hi.Raw),
                     stops[lo.Index].Easing.Evaluate(
                         (progress - stops[lo.Index].Offset) / (stops[hi.Index].Offset - stops[lo.Index].Offset))),
             };
@@ -1395,4 +1447,8 @@ internal static class ScriptKeyframeSampling
         }
         return result;
     }
+
+    private static string CompositeOne(string composite, string? under, string property, string raw) =>
+        (composite == "add" || composite == "accumulate") && under is not null
+        && ValueInterpolator.AddValues(property, under, raw) is { } sum ? sum : raw;
 }

@@ -20728,7 +20728,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: ready settles on the microtask checkpoint");
     for (int i = 0; i < 20 && WEv("waReady") != "ok"; i++) { waView.PumpScriptTasks(); await Task.Delay(10); }
     Check(WEv("waReady") == "ok", "283: ready resolves for a running animation");
-    Check(WB("wa.replaceState") == "active", "283: replaceState reads active (no composite ordering; remove never fires -- flagged)");
+    Check(WB("wa.replaceState") == "active", "283: replaceState reads active (generation-ordered replace machine; remove never fires -- Chrome 158)");
     Check(WEv("wa.finish(); wa.playState") == "finished" && WNum("wa.currentTime") == 1000,
         "283: finish() jumps to the end");
     Check(WEv("var waFin = '?'; wa.finished.then(() => waFin = 'ok', e => waFin = 'rej'); waFin") == "?", "283: finished settles async");
@@ -20870,6 +20870,35 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(WNum("getComputedStyle(document.getElementById('d')).opacity") > 0.657
         && WNum("getComputedStyle(document.getElementById('d')).opacity") < 0.659,
         "283: the stop-level easing paces its segment (0.75 reads ~0.658, not linear 0.75)");
+    Check(WEv("var waFx = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 400, composite: 'add', iterationComposite: 'accumulate'}); waFx.effect.composite") == "add"
+        && WEv("waFx.effect.iterationComposite") == "accumulate",
+        "283: effect composite and iterationComposite echo (item 3 samples them)");
+    Check(WEv("var waKc = waEl.animate([{opacity: '0', composite: 'add'}, {opacity: '1'}], {duration: 400}); waKc.effect.getKeyframes()[0].composite") == "add"
+        && WEv("waKc.effect.getKeyframes()[1].composite") == "auto",
+        "283: per-keyframe composite round-trips (auto reads the effect)");
+    Check(WEv("var waOld = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); var waNew = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waOld.replaceState") == "active"
+        && WB("waEl.getAnimations().some(a => a === waNew)") == "true" && WB("waEl.getAnimations().some(a => a === waOld)") == "true",
+        "283: overlap never unlists -- both animations stay listed and replaceState stays active (Chrome 158)");
+    Check(WEv("var waAdd = document.createElement('div'); document.body.appendChild(waAdd); waAdd.style.width = '100px'; 'staged'") == "staged",
+        "283: additive commitStyles fixture stages");
+    waView.Relayout(400, 300);
+    Check(WEv("var waAddA = waAdd.animate([{width: '0px'}, {width: '100px'}], {duration: 1000, composite: 'add'}); waAddA.pause(); waAddA.currentTime = 500; waAddA.commitStyles(); String(waAdd.getAttribute('style')).includes('width: 150px')") == "true",
+        "283: commitStyles writes the composited value (100px base + 50px effect)");
+    Check(WEv("var waSup = document.createElement('div'); document.body.appendChild(waSup); waSup.style.transition = 'width 1s linear'; waSup.style.width = '100px'; 'staged'") == "staged",
+        "283: suppression fixture stages");
+    waView.Relayout(400, 300);
+    Check(WEv("var waSupA = waSup.animate([{width: '150px'}, {width: '150px'}], {duration: 10000}); waSup.style.width = '200px'; 'staged'") == "staged",
+        "283: width change under an applying animation stages");
+    waView.Relayout(400, 300);
+    Check(WB("waSup.getAnimations().some(a => a.transitionProperty === 'width')") == "false",
+        "283: an applying script animation suppresses transition start (Chrome 158)");
+    Check(WEv("var waCtl = document.createElement('div'); document.body.appendChild(waCtl); waCtl.style.transition = 'width 1s linear'; waCtl.style.width = '100px'; 'staged'") == "staged",
+        "283: suppression control stages");
+    waView.Relayout(400, 300);
+    Check(WEv("waCtl.style.width = '200px'; 'staged'") == "staged", "283: control width change stages");
+    waView.Relayout(400, 300);
+    Check(WB("waCtl.getAnimations().some(a => a.transitionProperty === 'width')") == "true",
+        "283: control -- with no animation the transition starts");
     Console.WriteLine("Browser web-animations authoring checks passed");
 }
 else Console.WriteLine("283: skipped (no Lexbor/JSC - web-animations checks not run)");

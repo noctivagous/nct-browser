@@ -110,7 +110,10 @@ internal sealed class PageAnimationState
                     animations.Remove(key);
                     continue;
                 }
-                foreach (var (property, value) in SampleKeyframes(effectiveRule, sample.Progress, record.TimingSnapshot().Timing))
+                var effectComposite = record.OverrideComposite;
+                string? Underlying(string property) => BaseValue(baseStyles, record.NodeId!, property);
+                foreach (var (property, value) in SampleKeyframes(
+                    effectiveRule, sample.Progress, record.TimingSnapshot().Timing, effectComposite, Underlying))
                 {
                     var target = record.NodeId;
                     if (!next.TryGetValue(target, out var props)) next[target] = props = new(StringComparer.OrdinalIgnoreCase);
@@ -128,7 +131,7 @@ internal sealed class PageAnimationState
         // Script animations: sample on the same clock. They apply
         // after the CSS records (a script effect wins its
         // properties over a CSS one).
-        SampleScripts(next, now);
+        SampleScripts(next, baseStyles, now);
 
         // The previous snapshot for the next trigger pass.
         foreach (var (nodeId, style) in baseStyles)
@@ -464,6 +467,7 @@ internal sealed class PageAnimationState
                 new Dictionary<string, string>(k.Declarations, StringComparer.Ordinal),
                 k.EasingText, k.Composite)).ToList());
         record.TimingOverride = CssSpecFrom(timing, record.Name);
+        record.OverrideComposite = timing.Composite == "auto" ? "replace" : timing.Composite;
         record.ApplyEffectiveTiming(record.TimingOverride);
         return true;
     }
@@ -476,6 +480,7 @@ internal sealed class PageAnimationState
         if (record is null) return false;
         record.RuleOverride = null;
         record.TimingOverride = null;
+        record.OverrideComposite = "replace";
         return true;
     }
 
@@ -575,7 +580,9 @@ internal sealed class PageAnimationState
         var sample = AnimationClock.Sample(spec, record.Current(now));
         if (sample.Phase is AnimationPhase.None) return null;
         if (sample.Phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None) return null;
-        return SampleKeyframes(record.KeyframesRule, sample.Progress, spec.Timing);
+        string? Underlying(string property) => PrevBaseValue(record.NodeId, property);
+        return SampleKeyframes(record.KeyframesRule, sample.Progress, spec.Timing,
+            record.OverrideComposite, Underlying);
     }
 
     /// <summary>Resolves script keyframes without a record (a
@@ -592,7 +599,11 @@ internal sealed class PageAnimationState
         WithScript(id, record => record.Reverse(now));
 
     /// <summary>Samples one script record now for commitStyles
-    /// (the view merges the values into the inline style).</summary>
+    /// (the view merges the values into the inline style). Additive
+    /// modes composite onto the last base style (the single-effect
+    /// case matches the live stack; a lower CSS/script effect under
+    /// this record is a named approximation -- commitStyles does
+    /// not re-run the stack).</summary>
     public Dictionary<string, string>? SampleScriptNow(string id, TimeSpan now)
     {
         if (!scripts.TryGetValue(id, out var record) || !record.HasEffect) return null;
@@ -600,7 +611,10 @@ internal sealed class PageAnimationState
         var sample = AnimationClock.Sample(record.TimingSnapshot(), TimeSpan.FromMilliseconds(record.LocalMs(tl)));
         if (sample.Phase is AnimationPhase.None) return null;
         if (sample.Phase == AnimationPhase.After && record.FillBehavior() == AnimationFillMode.None) return null;
-        return ScriptKeyframeSampling.Sample(record.Keyframes, sample.Progress);
+        string? Underlying(string property) =>
+            PrevBaseValue(record.NodeId, property) ?? InitialUnderlying(property);
+        return ScriptKeyframeSampling.Sample(record.Keyframes, sample.Progress,
+            record.Composite, Underlying);
     }
 
     /// <summary>Restarts a script-cancelled CSS animation from its
@@ -637,7 +651,8 @@ internal sealed class PageAnimationState
     // ---- keyframe sampling -------------------------------------------
 
     private static Dictionary<string, string> SampleKeyframes(
-        CssKeyframesRule rule, double progress, TimingFunction fallbackEasing)
+        CssKeyframesRule rule, double progress, TimingFunction fallbackEasing,
+        string effectComposite, Func<string, string?> underlying)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (rule.Stops.Count == 0) return result;
@@ -657,7 +672,7 @@ internal sealed class PageAnimationState
             // The lower stop's own easing paces the segment (CSS: the
             // timing function in a keyframe applies from that
             // keyframe on); stops without one use the animation level.
-            (string? Ease, double Offset, string Raw)? lower = null, upper = null;
+            (string? Ease, double Offset, string Raw, string Composite)? lower = null, upper = null;
             foreach (var stop in rule.Stops)
             {
                 string? raw = stop.Declarations.TryGetValue(property, out var direct) ? direct : null;
@@ -670,16 +685,20 @@ internal sealed class PageAnimationState
                         raw = expanded.Value;
                 }
                 if (raw is null) continue;
-                if (stop.Offset <= progress) lower = (stop.Easing, stop.Offset, raw);
-                if (stop.Offset >= progress && upper is null) upper = (stop.Easing, stop.Offset, raw);
+                var composite = stop.Composite == "auto" ? effectComposite : stop.Composite;
+                if (stop.Offset <= progress) lower = (stop.Easing, stop.Offset, raw, composite);
+                if (stop.Offset >= progress && upper is null) upper = (stop.Easing, stop.Offset, raw, composite);
             }
+            var under = underlying(property);
             string? value = (lower, upper) switch
             {
                 (null, null) => null,
-                ({ } lo, null) => lo.Raw,
-                (null, { } hi) => hi.Raw,
-                ({ } lo, { } hi) when lo.Offset == hi.Offset => hi.Raw,
-                ({ } lo, { } hi) => ValueInterpolator.Interpolate(property, lo.Raw, hi.Raw,
+                ({ } lo, null) => CompositeCss(lo.Composite, under, property, lo.Raw),
+                (null, { } hi) => CompositeCss(hi.Composite, under, property, hi.Raw),
+                ({ } lo, { } hi) when lo.Offset == hi.Offset => CompositeCss(hi.Composite, under, property, hi.Raw),
+                ({ } lo, { } hi) => ValueInterpolator.Interpolate(property,
+                    CompositeCss(lo.Composite, under, property, lo.Raw),
+                    CompositeCss(hi.Composite, under, property, hi.Raw),
                     EaseSegment((progress - lo.Offset) / (hi.Offset - lo.Offset), lo.Ease, fallbackEasing)),
             };
             if (value is not null) result[property] = value;
@@ -694,6 +713,10 @@ internal sealed class PageAnimationState
             return fn.Evaluate(fraction);
         return fallback.Evaluate(fraction);
     }
+
+    private static string CompositeCss(string composite, string? under, string property, string raw) =>
+        (composite == "add" || composite == "accumulate") && under is not null
+        && ValueInterpolator.AddValues(property, under, raw) is { } sum ? sum : raw;
 
     // ---- transitions ---------------------------------------------------
 
@@ -732,6 +755,12 @@ internal sealed class PageAnimationState
                 if (spec.Duration <= TimeSpan.Zero && spec.Delay <= TimeSpan.Zero) continue;
                 var key = (nodeId, property.ToLowerInvariant());
                 wanted.Add(key);
+                // Chrome 158: a transition neither starts nor
+                // retargets while a CSS or script animation is
+                // applying to the property (verified for both).
+                // Once started, a transition is never removed by a
+                // later overlap -- it keeps running and listed.
+                if (AnimationAppliesTo(nodeId, property, now)) continue;
                 if (transitions.TryGetValue(key, out var running) && !running.Finished(now))
                 {
                     // Retargeting: start from the current value. An
@@ -758,6 +787,63 @@ internal sealed class PageAnimationState
                 transitions.Remove(key);
     }
 
+    /// <summary>Whether a CSS or script animation is currently
+    /// applying to a node's property (same Phase gating the
+    /// samplers use). Drives transition-start suppression.</summary>
+    private bool AnimationAppliesTo(string nodeId, string property, TimeSpan now)
+    {
+        foreach (var record in animations.Values)
+        {
+            if (!string.Equals(record.NodeId, nodeId, StringComparison.Ordinal)) continue;
+            var phase = AnimationClock.Sample(record.TimingSnapshot(), record.Current(now)).Phase;
+            if (phase == AnimationPhase.None) continue;
+            if (phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None) continue;
+            if (CssCovers(record, property)) return true;
+        }
+        foreach (var record in scripts.Values)
+        {
+            if (!record.HasEffect) continue;
+            if (!string.Equals(record.NodeId, nodeId, StringComparison.Ordinal)) continue;
+            var tlNow = (now - record.TimelineOrigin).TotalMilliseconds;
+            var phase = AnimationClock.Sample(
+                record.TimingSnapshot(), TimeSpan.FromMilliseconds(record.LocalMs(tlNow))).Phase;
+            if (phase == AnimationPhase.None) continue;
+            if (phase == AnimationPhase.After && record.FillBehavior() == AnimationFillMode.None) continue;
+            if (ScriptCovers(record, property)) return true;
+        }
+        return false;
+    }
+
+    private static bool CssCovers(ActiveCssAnimation record, string property)
+    {
+        var rule = record.KeyframesRule;
+        if (rule is null) return false;
+        foreach (var stop in rule.Stops)
+            foreach (var (prop, value) in stop.Declarations)
+            {
+                var expanded = ValueInterpolator.ExpandShorthand(prop, value);
+                var name = expanded?.Key ?? prop;
+                if (ValueInterpolator.IsAnimatable(name)
+                    && string.Equals(name, property, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        return false;
+    }
+
+    private static bool ScriptCovers(ActiveScriptAnimation record, string property)
+    {
+        foreach (var stop in record.Keyframes)
+            foreach (var (prop, value) in stop.Declarations)
+            {
+                var expanded = ValueInterpolator.ExpandShorthand(prop, value);
+                var name = expanded?.Key ?? prop;
+                if (ValueInterpolator.IsAnimatable(name)
+                    && string.Equals(name, property, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        return false;
+    }
+
     private void SampleTransitions(Dictionary<string, Dictionary<string, string>> next, TimeSpan now)
     {
         foreach (var key in transitions.Keys.ToArray())
@@ -771,9 +857,11 @@ internal sealed class PageAnimationState
         }
     }
 
-    private void SampleScripts(Dictionary<string, Dictionary<string, string>> next, TimeSpan now)
+    private void SampleScripts(
+        Dictionary<string, Dictionary<string, string>> next,
+        IReadOnlyDictionary<string, ComputedStyle> baseStyles, TimeSpan now)
     {
-        foreach (var record in scripts.Values)
+        foreach (var record in scripts.Values.OrderBy(r => r.Generation))
         {
             var tlNow = (now - record.TimelineOrigin).TotalMilliseconds;
             if (!record.HasEffect) continue;
@@ -784,11 +872,46 @@ internal sealed class PageAnimationState
             if (sample.Phase == AnimationPhase.After && record.FillBehavior() == AnimationFillMode.None) continue;
             if (!next.TryGetValue(record.NodeId, out var props)) next[record.NodeId] = props = new(StringComparer.OrdinalIgnoreCase);
             // The replace stack: a script effect wins its properties
-            // over CSS animations and transitions.
-            foreach (var (property, value) in ScriptKeyframeSampling.Sample(record.Keyframes, sample.Progress))
+            // over CSS animations and transitions (composite order:
+            // transitions, CSS, scripts by generation). Additive
+            // modes composite onto the running value: whatever the
+            // CSS records, transitions and lower scripts already
+            // wrote, else the base style, else the CSS initial.
+            string? Underlying(string property) =>
+                props.TryGetValue(property, out var running) ? running
+                : BaseValue(baseStyles, record.NodeId, property)
+                ?? InitialUnderlying(property);
+            foreach (var (property, value) in ScriptKeyframeSampling.Sample(
+                record.Keyframes, sample.Progress, record.Composite, Underlying))
                 props[property] = value;
         }
     }
+
+    private static string? BaseValue(
+        IReadOnlyDictionary<string, ComputedStyle> baseStyles, string nodeId, string property)
+    {
+        if (!baseStyles.TryGetValue(nodeId, out var style)) return null;
+        foreach (var (key, value) in style.Values)
+            if (string.Equals(key, property, StringComparison.OrdinalIgnoreCase))
+                return value;
+        return null;
+    }
+
+    private string? PrevBaseValue(string? nodeId, string property)
+    {
+        if (nodeId is null || !previousBase.TryGetValue(nodeId, out var style)) return null;
+        foreach (var (key, value) in style)
+            if (string.Equals(key, property, StringComparison.OrdinalIgnoreCase))
+                return value;
+        return null;
+    }
+
+    /// <summary>CSS initials used as the additive underlying when
+    /// no base or lower-stack value exists (Chrome 158: opacity
+    /// adds onto 1; properties without a usable initial fall back
+    /// to replace).</summary>
+    private static string? InitialUnderlying(string property) =>
+        string.Equals(property, "opacity", StringComparison.OrdinalIgnoreCase) ? "1" : null;
 
     private static string SampleTransitionValue(ActiveTransition record, TimeSpan now)
     {
@@ -1042,6 +1165,10 @@ internal sealed class PageAnimationState
         /// style-driven pause always stay with the stylesheet.</summary>
         public CssKeyframesRule? RuleOverride { get; set; }
         public AnimationSpec? TimingOverride { get; set; }
+        /// <summary>The override's effect composite (AnimationSpec
+        /// carries no composite text; "auto" normalises to
+        /// "replace" on the way in).</summary>
+        public string OverrideComposite { get; set; } = "replace";
 
         public CssKeyframesRule? KeyframesRule => RuleOverride ?? keyframes;
 

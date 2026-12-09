@@ -7861,8 +7861,11 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = AnimationTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
-        // No composite ordering exists, so nothing is ever removed
-        // (flagged); persist() flips active to persisted.
+        // The replace machine (item 3) orders effects by generation
+        // but never unlists an overlapped animation and never fires
+        // remove -- Chrome 158 never reports "removed" either, so
+        // the state stays active until persist() flips it (recorded
+        // divergence from the spec text, which would remove).
         if (target.Js is { } js) return MakeString(ctx, js.PersistedFlag ? "persisted" : "active");
         var key = $"o:css:{target.AnimationId}#{target.Generation}";
         var persisted = target.Bindings.animationObservers.TryGetValue(key, out var state) && state.PersistedFlag;

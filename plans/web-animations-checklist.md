@@ -35,7 +35,7 @@ carries or should carry the member.
 | AnimationPlaybackEvent | 0 | 0 | 2 |
 | Timing model beyond the sampler | 0 | 0 | 4 |
 
-## Totals now standing (remainders item 2: 57 built, 4 partial, 4 absent)
+## Totals now standing (remainders item 3: 59 built, 2 partial, 4 absent)
 
 Member counting rule (reproduces the 65 exactly): one census
 member per row, except the Animation constructor (2 forms),
@@ -49,9 +49,9 @@ census members.
 | block | built | partial | absent |
 |---|---|---|---|
 | AnimationTimeline / DocumentTimeline | 3 | 0 | 1 |
-| Animation | 19 | 3 | 0 |
+| Animation | 20 | 2 | 0 |
 | AnimationEffect | 3 | 0 | 0 |
-| EffectTiming members | 8 | 1 | 0 |
+| EffectTiming members | 9 | 0 | 0 |
 | ComputedEffectTiming | 5 | 0 | 0 |
 | KeyframeEffect + keyframe dicts | 12 | 0 | 0 |
 | Animatable / Document | 4 | 0 | 0 |
@@ -61,9 +61,8 @@ census members.
 Still absent: the `AnimationTimeline` base interface, the
 `AnimationPlaybackEvent` interface + init dict, non-document
 timelines (item 4 owns the scroll timeline). Still partial:
-`replaceState` and composite (item 3 owns both), transition
-`pause()` and CSS `reverse()` (standing named gaps, outside
-the remainders).
+transition `pause()` and CSS `reverse()` (standing named
+gaps, outside the remainders).
 
 ## AnimationTimeline / DocumentTimeline — 3 BUILT, 1 ABSENT
 
@@ -75,7 +74,7 @@ the remainders).
   (constructible with `originTime`).
 - `Document.timeline`: BUILT (stable singleton identity).
 
-## Animation — 19 BUILT, 3 PARTIAL, 0 ABSENT
+## Animation — 20 BUILT, 2 PARTIAL, 0 ABSENT
 
 - `new Animation()` constructor (both forms): BUILT.
 - `id`: BUILT (getter + setter, round-trips into listings).
@@ -90,13 +89,16 @@ the remainders).
   TypeErrors).
 - `playState`: BUILT (`running` / `paused` / `finished`;
   `idle` when the wrapper's record is gone).
-- `replaceState`: PARTIAL — `active` / `persisted` BUILT;
-  `removed` needs the item-3 replace machine.
+- `replaceState`: BUILT — `active` / `persisted`; `removed`
+  never surfaces (item 3: the replace machine orders effects
+  by generation but never unlists; Chrome 158 never reports
+  `removed` either — recorded divergence, see flags).
 - `pending`: BUILT (true from schedule to frame — item 1).
 - `ready`: BUILT (genuine native deferred promise).
 - `finished`: BUILT (genuine native deferred promise).
 - `onfinish` / `oncancel` / `onremove`: BUILT as handler
-  surface (finish/cancel dispatch; `remove` fires with item 3).
+  surface (finish/cancel dispatch; `remove` never fires --
+  nothing is ever unlisted, Chrome 158).
 - `cancel()`: BUILT (CSS animations and transitions;
   `CallAnimationCancel`).
 - `finish()`: BUILT (script + CSS seek; transitions complete
@@ -121,7 +123,7 @@ the remainders).
   the record mirror).
 - `updateTiming()`: BUILT (script + CSS write path).
 
-## EffectTiming members — 8 BUILT, 1 PARTIAL
+## EffectTiming members — 9 BUILT, 0 PARTIAL
 
 - `delay`: BUILT (`AnimationSpec.Delay`,
   `AnimationClock.Sample`, script surface).
@@ -137,8 +139,12 @@ the remainders).
   `steps()` incl. jump forms, `linear()`; per-keyframe easing
   on script and CSS stops — remainders item 2 captures the
   stop-level `animation-timing-function`).
-- `composite` / `iterationComposite`: PARTIAL — accepted and
-  echoed; sampling stays replace until item 3.
+- `composite` / `iterationComposite`: BUILT — accepted,
+  echoed, and sampled (item 3: each endpoint composites onto
+  the underlying value, then endpoints interpolate;
+  `iterationComposite: accumulate` shows zero compounding in
+  Chrome 158, so iterations do not compound — recorded
+  divergence, see flags).
 
 ## ComputedEffectTiming — 5 BUILT
 
@@ -161,7 +167,7 @@ the remainders).
   (incl. `id`): BUILT.
 - `IterationCompositeOperation`, `CompositeOperation`,
   `CompositeOperationOrAuto`: BUILT as accepted values
-  (sampling stays replace until item 3).
+  (sampled by the item-3 composite sampler).
 
 ## Animatable mixin / Document — 4 BUILT
 
@@ -296,12 +302,14 @@ virtual-time waits. Pre-tick/virtual-time artefacts are marked.
 
 - Scroll timelines and any non-document timeline type: OUT.
 - Group and sequence effects: absent-by-scope, not built.
-- Replace / additive compositing: not built unless the
-  sampler gains a composition stage (it has none).
+- Replace / additive compositing: BUILT in the remainders
+  item 3 (endpoint-composite-then-interpolate; generation
+  order; transition-start suppression both kinds).
 - `pending`: BUILT in the remainders item 1 (honest: the
   frame update is the task source that resolves it; the state
-  change itself stays synchronous). `replaceState` /
-  `persist()`: item 3 owns `removed`; `persist()` stays as is.
+  change itself stays synchronous). `replaceState`: BUILT
+  in item 3 (`active` / `persisted`; `removed` never
+  surfaces -- Chrome 158 divergence, see flags).
 
 ## Build record (this sweep, on the §116 machinery)
 
@@ -322,7 +330,7 @@ DocumentTimeline()` (originTime), `document.timeline`
 scheduling call until the next frame update; play/pause apply
 synchronously -- Chrome 158 `wa-pending.html` / `wa-pending2.html`
 probes), `replaceState` (`active` / `persisted`; `removed`
-lands with item 3), `pause` / `play`
+never surfaces -- Chrome 158, item 3), `pause` / `play`
 (incl. start-from-effect and restart-after-finish/cancel) /
 `cancel` / `finish` (InvalidStateError on infinite) /
 `reverse` / `persist` / `commitStyles` (script + CSS) /
@@ -335,8 +343,9 @@ animation entry point), `finish` / `cancel` events plus
 delay, endDelay, fill (incl. `"auto"` = none), iterationStart,
 iterations (incl. Infinity), direction, easing (keywords,
 cubic-bezier, steps incl. jump-none/jump-both, `linear()`),
-composite values accepted (add/accumulate sample as replace --
-flagged), per-keyframe easing/composite, `iterationComposite`,
+composite add/accumulate sampled (endpoint-composite-then-
+interpolate; `waprove5` 19/19 executed), per-keyframe
+easing/composite, `iterationComposite` (flat -- Chrome 158),
 effect `target` (retargets live records), CSS `finish()` and
 CSS `commitStyles()`, `Animation` / `KeyframeEffect` /
 `DocumentTimeline` `instanceof` via the established
@@ -360,10 +369,27 @@ segment; comma-safe list splitting for function-valued
 shorthands/longhands. Checks §283 pins the new surface;
 `waprove4` executes the record logic (29 checks).
 
-PARTIAL (works, named gap): composite add/accumulate (accepted,
-echoed, sampled replace -- item 3 builds the composition
-stage); `replaceState` (`removed` never surfaces -- item 3
-builds the replace machine); `reverse()` on CSS (no-op);
+Remainders item 3 (replace + composite, same records):
+`ValueInterpolator.AddValues` (numbers, same-unit lengths,
+colors channel-wise; mixed units / transforms / unparsable
+pairs return null and the caller falls back to replace);
+composite `Sample` overloads on the script and CSS samplers
+(each endpoint composites onto the underlying value with
+its own composite, `auto` reading the effect's, then the
+composited endpoints interpolate); underlying threading
+(live running value, else base style, else the CSS initial
+for opacity); generation order for scripts (later wins
+ties); transition-start suppression while a script or CSS
+animation applies to the property (both probe-verified;
+started transitions are never removed); `commitStyles()`
+composites onto the base style (stacked lower effects
+approximated -- named gap); no unlisting on overlap, so
+`replaceState` stays `active` / `persisted` and `remove`
+never fires. §283 pins the surface (compiled -- no working
+realm binary on this machine); `waprove5` executes the
+record logic (19 checks).
+
+PARTIAL (works, named gap): `reverse()` on CSS (no-op);
 `timeline` assignment on CSS (no-op); `persist()` on CSS
 (marks `replaceState` only -- the record still unlists);
 transition `pause()` (records expose no seek; standing gap);
@@ -375,7 +401,8 @@ update.
 
 ABSENT (named, not built): scroll timelines and any
 non-document timeline type; group/sequence effects;
-`replaceState: "removed"` (item 3); CSS
+`replaceState: "removed"` (never surfaces -- Chrome 158
+divergence, see flags); CSS
 animation/transition event dispatch for WAAPI effects (Chrome
 158 fires none for script animations -- verified by probe);
 the `AnimationPlaybackEvent` interface itself; iteration-start
@@ -383,7 +410,21 @@ on the CSS path (no CSS syntax exists for it).
 
 ## Spec-vs-brief flags (diffs taken knowingly)
 
-- None yet. Every divergence the build takes from the spec
+- `replaceState: "removed"` never surfaces and the `remove`
+  event never fires: the spec text removes replaced
+  animations from the effect stack, but 15+ Chrome 158 probes
+  (overlapping script/script, script/CSS, CSS/CSS on one
+  property, finished and filling) never show `removed` and
+  never fire `remove`. The build follows Chrome: overlapped
+  animations all stay listed, `replaceState` stays `active`
+  until `persist()`. (Remainders item 3.)
+- `iterationComposite: accumulate` does not compound:
+  the spec text accumulates each iteration onto the last,
+  but seven Chrome 158 configs (real playback, two
+  iterations, same-phase sampling) read flat. The build
+  follows Chrome: iterations sample identically.
+  (Remainders item 3.)
+- Every further divergence the build takes from the spec
   text will be entered here with its reason before the
   report (standing rule).
 - Standing brief-vs-Chrome rule, pre-accepted: where the
