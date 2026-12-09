@@ -4062,13 +4062,10 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - session-storage checks not run");
 
-// ---- 77. Canvas 2D (P7 pilot, then the full bridge): a canvas
-// element's backing store is created at getContext('2d'), drawn
-// through the host, and painted through the replaced-element
-// image path; toDataURL reads it back as PNG. `cv` pins the
-// pilot behavior unchanged; `cv2` pins the full surface
-// (presence, defaults, state, transforms, styles, paths, pixels,
-// errors) and `cv3` absorbs the no-crash-only sweep.
+// ---- 77. Canvas 2D pilot (P7): a canvas element's backing store
+// is created at getContext('2d'), drawn through the host, and
+// painted through the replaced-element image path; toDataURL
+// reads it back as PNG.
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
     using var canvasView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new CanvasFetcher()), pageCapabilities: networkGrant);
@@ -4094,6 +4091,24 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     var rightPx = cvBitmap.GetPixel((int)(cvBox.X + 75), (int)(cvBox.Y + 25));
     Check(leftPx.Red > 200 && leftPx.Blue < 60, $"canvas: the red fillRect paints (pixel {leftPx})");
     Check(rightPx.Blue > 200 && rightPx.Red < 60, $"canvas: the blue path fill paints (pixel {rightPx})");
+    Console.WriteLine("Browser canvas checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - canvas checks not run");
+
+// ---- 273. Canvas 2D breadth: the full 2D surface on the
+// neutral ICanvasBridge (external-editor candidate/canvas-bridge,
+// integrated here; register MBF-21, WPA-47, LED-111; canvas text
+// LED-132, patterns LED-133). This section supersedes the deferred
+// yt1 section 273 build, whose checks never landed; its header's
+// deferrals are dispositioned in this section's ledger entry. The
+// pilot slice stays pinned at section 77; the breadth is pinned
+// here on the same fetcher page (cv2 exercises the surface and
+// records probe values on window; cv3 absorbs no-crash-only
+// paints so they cannot disturb the asserted pixels).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var s273View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new CanvasFetcher()), pageCapabilities: networkGrant);
+    await s273View.NavigateAsync(new Uri("https://canvas.test/"));
     var canvasMethods = new[] { "fillRect", "strokeRect", "clearRect", "beginPath", "moveTo", "lineTo",
         "quadraticCurveTo", "bezierCurveTo", "arc", "arcTo", "ellipse", "rect", "roundRect", "closePath",
         "save", "restore", "fill", "stroke", "clip", "reset", "isPointInPath", "isPointInStroke",
@@ -4102,81 +4117,88 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "createPattern", "createImageData", "getImageData", "putImageData", "getContextAttributes",
         "drawImage", "fillText", "strokeText", "measureText" };
     foreach (var method in canvasMethods)
-        Check((bool?)canvasView.Evaluate($"typeof document.getElementById('cv2').getContext('2d').{method} === 'function'") == true,
-            $"canvas: the context exposes {method}");
+        Check((bool?)s273View.Evaluate($"typeof document.getElementById('cv2').getContext('2d').{method} === 'function'") == true,
+            $"273: the context exposes {method}");
     var canvasProps = new[] { "canvas", "fillStyle", "strokeStyle", "lineWidth", "lineCap", "lineJoin",
         "miterLimit", "lineDashOffset", "globalAlpha", "globalCompositeOperation", "shadowColor",
         "shadowBlur", "shadowOffsetX", "shadowOffsetY", "font", "textAlign", "textBaseline",
         "direction", "imageSmoothingEnabled", "imageSmoothingQuality", "filter" };
     foreach (var prop in canvasProps)
-        Check((bool?)canvasView.Evaluate($"'{prop}' in document.getElementById('cv2').getContext('2d')") == true,
-            $"canvas: the context exposes {prop}");
-    Check((bool?)canvasView.Evaluate("typeof Path2D === 'function' && typeof ImageData === 'function' && typeof createImageBitmap === 'function'") == true,
-        "canvas: Path2D, ImageData and createImageBitmap globals exist");
-    Check((bool?)canvasView.Evaluate("typeof document.getElementById('cv2').getContext('2d').createImageBitmap === 'undefined'") == true,
-        "canvas: createImageBitmap lives on window, not the context");
-    Check((string?)canvasView.Evaluate("window.__defaults") == "1|butt|miter|10|0|1|source-over|rgba(0, 0, 0, 0)|0|0|0|10px sans-serif|start|alphabetic|inherit|true|low|none",
-        "canvas: spec-shaped defaults");
-    Check((string?)canvasView.Evaluate("window.__invalidKept") == "1|1|10px sans-serif|source-over",
-        "canvas: invalid non-enum assignments keep the previous value");
-    Check((string?)canvasView.Evaluate("window.__enumErr") == "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError",
-        "canvas: invalid enum values and fill rules throw TypeError");
-    Check((string?)canvasView.Evaluate("window.__lineCapKept") == "butt",
-        "canvas: a rejected enum keeps the previous value");
-    Check((bool?)canvasView.Evaluate("window.__savedOk === true") == true, "canvas: save/restore covers the drawing state");
-    Check((bool?)canvasView.Evaluate("window.__transformOk === true && window.__setOk === true") == true, "canvas: transforms apply and report");
-    Check((bool?)canvasView.Evaluate("window.__hitIn === true && window.__hitOut === false") == true, "canvas: isPointInPath hits the Path2D");
-    Check((bool?)canvasView.Evaluate("window.__dashOk === true && window.__pixelsOk === true") == true, "canvas: dash and ImageData round-trips");
-    Check(((double?)canvasView.Evaluate("window.__measureW") > 0) == true, "canvas: measureText reports a positive width");
-    Check((bool?)canvasView.Evaluate("window.__compositeOk === true && window.__filterOk === true && window.__attrsOk === true") == true,
-        "canvas: composite, filter and context attributes round-trip");
-    Check((bool?)canvasView.Evaluate("window.__bitmapIsPromise === true") == true, "canvas: createImageBitmap returns a Promise");
-    Check((string?)canvasView.Evaluate("[window.__arcErr, window.__ellipseErr, window.__arcToErr, window.__radNegErr, window.__stopErr, window.__stopNaNErr, window.__imageDataErr, window.__imageDataErr2, window.__imageDataInfErr, window.__gidNaNErr, window.__gidZeroErr, window.__putNaNErr, window.__fillRuleErr, window.__hitRuleErr, window.__rrNeg, window.__rrEmpty, window.__rrMany].join('|')")
+        Check((bool?)s273View.Evaluate($"'{prop}' in document.getElementById('cv2').getContext('2d')") == true,
+            $"273: the context exposes {prop}");
+    Check((bool?)s273View.Evaluate("typeof Path2D === 'function' && typeof ImageData === 'function' && typeof createImageBitmap === 'function'") == true,
+        "273: Path2D, ImageData and createImageBitmap globals exist");
+    Check((bool?)s273View.Evaluate("typeof document.getElementById('cv2').getContext('2d').createImageBitmap === 'undefined'") == true,
+        "273: createImageBitmap lives on window, not the context");
+    Check((string?)s273View.Evaluate("window.__defaults") == "1|butt|miter|10|0|1|source-over|rgba(0, 0, 0, 0)|0|0|0|10px sans-serif|start|alphabetic|inherit|true|low|none",
+        "273: spec-shaped defaults");
+    Check((string?)s273View.Evaluate("window.__invalidKept") == "1|1|10px sans-serif|source-over",
+        "273: invalid non-enum assignments keep the previous value");
+    Check((string?)s273View.Evaluate("window.__enumErr") == "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError",
+        "273: invalid enum values and fill rules throw TypeError");
+    Check((string?)s273View.Evaluate("window.__lineCapKept") == "butt",
+        "273: a rejected enum keeps the previous value");
+    Check((bool?)s273View.Evaluate("window.__savedOk === true") == true, "273: save/restore covers the drawing state");
+    Check((bool?)s273View.Evaluate("window.__transformOk === true && window.__setOk === true") == true, "273: transforms apply and report");
+    Check((bool?)s273View.Evaluate("window.__hitIn === true && window.__hitOut === false") == true, "273: isPointInPath hits the Path2D");
+    Check((bool?)s273View.Evaluate("window.__dashOk === true && window.__pixelsOk === true") == true, "273: dash and ImageData round-trips");
+    Check(((double?)s273View.Evaluate("window.__measureW") > 0) == true, "273: measureText reports a positive width");
+    Check((bool?)s273View.Evaluate("window.__compositeOk === true && window.__filterOk === true && window.__attrsOk === true") == true,
+        "273: composite, filter and context attributes round-trip");
+    Check((bool?)s273View.Evaluate("window.__bitmapIsPromise === true") == true, "273: createImageBitmap returns a Promise");
+    Check((string?)s273View.Evaluate("[window.__arcErr, window.__ellipseErr, window.__arcToErr, window.__radNegErr, window.__stopErr, window.__stopNaNErr, window.__imageDataErr, window.__imageDataErr2, window.__imageDataInfErr, window.__gidNaNErr, window.__gidZeroErr, window.__putNaNErr, window.__fillRuleErr, window.__hitRuleErr, window.__rrNeg, window.__rrEmpty, window.__rrMany].join('|')")
         == "IndexSizeError|IndexSizeError|IndexSizeError|IndexSizeError|IndexSizeError|TypeError|IndexSizeError|TypeError|TypeError|TypeError|IndexSizeError|TypeError|TypeError|TypeError|RangeError|RangeError|RangeError",
-        "canvas: spec error names for bad arcs, stops, sizes and rules");
-    Check((string?)canvasView.Evaluate("window.__gradErr") == "TypeError|TypeError|TypeError",
-        "canvas: non-finite gradient arguments throw TypeError");
-    Check((bool?)canvasView.Evaluate("window.__dashKept === true && window.__inegOk === true && window.__gnegOk === true") == true,
-        "canvas: silent-ignores keep state, negative sizes use their magnitude, negative getImageData flips the rect");
-    Check((bool?)canvasView.Evaluate("window.__putNegOk === true && window.__nanoTextOk === true && window.__drawZeroOk === true") == true,
-        "canvas: putImageData normalizes dirty rects past the clip, NaN maxWidth draws nothing, zero drawImage sizes paint nothing");
-    Check((bool?)canvasView.Evaluate("window.__rrDom === true && window.__hitRule === true") == true,
-        "canvas: roundRect takes {x, y} corners and isPointInPath takes a rule");
-    Check((bool?)canvasView.Evaluate("window.__zeroCanvasW !== '0' || window.__drawZeroCanvas === 'InvalidStateError'") == true,
-        $"canvas: drawing a zero-size canvas throws InvalidStateError (width {canvasView.Evaluate("window.__zeroCanvasW")}, result {canvasView.Evaluate("window.__drawZeroCanvas")})");
-    Check((bool?)canvasView.Evaluate("window.__noCrashOk === true && window.__errors.length === 0") == true,
-        $"canvas: the no-crash sweep paints clean (errors: {canvasView.Evaluate("window.__errors.join(';')")})");
-    var cv2Node = canvasView.Document!.Descendants(canvasView.Document.DocumentNode).First(n => n.GetAttribute("id") == "cv2");
-    var cv2Box = canvasView.Layout!.Fragments.First(f => f.SourceNodeId == cv2Node.Id && f.Text is null).BorderBox;
-    Check(Math.Abs(cv2Box.Width - 120) < 0.6 && Math.Abs(cv2Box.Height - 80) < 0.6, $"canvas: cv2 lays out at its attribute size (box {cv2Box.Width}x{cv2Box.Height})");
-    SkiaSharp.SKColor C2(int x, int y) => cvBitmap.GetPixel((int)(cv2Box.X + x), (int)(cv2Box.Y + y));
+        "273: spec error names for bad arcs, stops, sizes and rules");
+    Check((string?)s273View.Evaluate("window.__gradErr") == "TypeError|TypeError|TypeError",
+        "273: non-finite gradient arguments throw TypeError");
+    Check((bool?)s273View.Evaluate("window.__dashKept === true && window.__inegOk === true && window.__gnegOk === true") == true,
+        "273: silent-ignores keep state, negative sizes use their magnitude, negative getImageData flips the rect");
+    Check((bool?)s273View.Evaluate("window.__putNegOk === true && window.__nanoTextOk === true && window.__drawZeroOk === true") == true,
+        "273: putImageData normalizes dirty rects past the clip, NaN maxWidth draws nothing, zero drawImage sizes paint nothing");
+    Check((bool?)s273View.Evaluate("window.__rrDom === true && window.__hitRule === true") == true,
+        "273: roundRect takes {x, y} corners and isPointInPath takes a rule");
+    Check((bool?)s273View.Evaluate("window.__zeroCanvasW !== '0' || window.__drawZeroCanvas === 'InvalidStateError'") == true,
+        $"273: drawing a zero-size canvas throws InvalidStateError (width {s273View.Evaluate("window.__zeroCanvasW")}, result {s273View.Evaluate("window.__drawZeroCanvas")})");
+    Check((bool?)s273View.Evaluate("window.__noCrashOk === true && window.__errors.length === 0") == true,
+        $"273: the no-crash sweep paints clean (errors: {s273View.Evaluate("window.__errors.join(';')")})");
+    s273View.Relayout(800, 600);
+    using var s273Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    s273View.Paint(s273Surface.Canvas, 800);
+    s273Surface.Canvas.Flush();
+    using var s273Snapshot = s273Surface.Snapshot();
+    using var s273Bitmap = SkiaSharp.SKBitmap.FromImage(s273Snapshot);
+    var cv2Node = s273View.Document!.Descendants(s273View.Document.DocumentNode).First(n => n.GetAttribute("id") == "cv2");
+    var cv2Box = s273View.Layout!.Fragments.First(f => f.SourceNodeId == cv2Node.Id && f.Text is null).BorderBox;
+    Check(Math.Abs(cv2Box.Width - 120) < 0.6 && Math.Abs(cv2Box.Height - 80) < 0.6, $"273: cv2 lays out at its attribute size (box {cv2Box.Width}x{cv2Box.Height})");
+    SkiaSharp.SKColor C2(int x, int y) => s273Bitmap.GetPixel((int)(cv2Box.X + x), (int)(cv2Box.Y + y));
     var pxGreen = C2(70, 10);
-    Check(pxGreen.Green > 200 && pxGreen.Red < 60, $"canvas: translated fillRect paints (pixel {pxGreen})");
+    Check(pxGreen.Green > 200 && pxGreen.Red < 60, $"273: translated fillRect paints (pixel {pxGreen})");
     var pxPink = C2(100, 10);
-    Check(pxPink.Red > 200 && pxPink.Green is >= 100 and <= 170 && pxPink.Blue is >= 100 and <= 170, $"canvas: globalAlpha blends (pixel {pxPink})");
+    Check(pxPink.Red > 200 && pxPink.Green is >= 100 and <= 170 && pxPink.Blue is >= 100 and <= 170, $"273: globalAlpha blends (pixel {pxPink})");
     var pxArc = C2(10, 50);
-    Check(pxArc.Red > 200 && pxArc.Blue < 60, $"canvas: arc fill paints (pixel {pxArc})");
+    Check(pxArc.Red > 200 && pxArc.Blue < 60, $"273: arc fill paints (pixel {pxArc})");
     var pxP2 = C2(40, 40);
-    Check(pxP2.Blue > 200 && pxP2.Red < 60, $"canvas: Path2D fill paints (pixel {pxP2})");
+    Check(pxP2.Blue > 200 && pxP2.Red < 60, $"273: Path2D fill paints (pixel {pxP2})");
     var pxP3 = C2(95, 35);
-    Check(pxP3.Green > 200 && pxP3.Red < 60, $"canvas: Path2D string form fills (pixel {pxP3})");
+    Check(pxP3.Green > 200 && pxP3.Red < 60, $"273: Path2D string form fills (pixel {pxP3})");
     var pxGradHi = C2(61, 40);
-    Check(pxGradHi.Red > 200, $"canvas: gradient starts light (pixel {pxGradHi})");
+    Check(pxGradHi.Red > 200, $"273: gradient starts light (pixel {pxGradHi})");
     var pxGradLo = C2(79, 40);
-    Check(pxGradLo.Red < 60, $"canvas: gradient ends dark (pixel {pxGradLo})");
+    Check(pxGradLo.Red < 60, $"273: gradient ends dark (pixel {pxGradLo})");
     var pxEllipse = C2(100, 40);
-    Check(pxEllipse.Blue > 200 && pxEllipse.Red < 60, $"canvas: ellipse fill paints (pixel {pxEllipse})");
+    Check(pxEllipse.Blue > 200 && pxEllipse.Red < 60, $"273: ellipse fill paints (pixel {pxEllipse})");
     var pxDrawn = C2(70, 60);
-    Check(pxDrawn.Red > 200 && pxDrawn.Blue < 60, $"canvas: drawImage paints the source (pixel {pxDrawn})");
+    Check(pxDrawn.Red > 200 && pxDrawn.Blue < 60, $"273: drawImage paints the source (pixel {pxDrawn})");
     var pxPurple = C2(10, 70);
-    Check(pxPurple.Red > 90 && pxPurple.Blue > 90 && pxPurple.Green < 90, $"canvas: clip bounds the fill (pixel {pxPurple})");
+    Check(pxPurple.Red > 90 && pxPurple.Blue > 90 && pxPurple.Green < 90, $"273: clip bounds the fill (pixel {pxPurple})");
     var pxKeptWhite = C2(100, 70);
-    Check(pxKeptWhite.Red > 240 && pxKeptWhite.Green > 240 && pxKeptWhite.Blue > 240, $"canvas: restore drops the clip (pixel {pxKeptWhite})");
+    Check(pxKeptWhite.Red > 240 && pxKeptWhite.Green > 240 && pxKeptWhite.Blue > 240, $"273: restore drops the clip (pixel {pxKeptWhite})");
     var pxDot = C2(115, 75);
-    Check(pxDot.Red > 200 && pxDot.Green < 80 && pxDot.Blue < 80, $"canvas: putImageData writes live pixels (pixel {pxDot})");
-    Console.WriteLine("Browser canvas checks passed");
+    Check(pxDot.Red > 200 && pxDot.Green < 80 && pxDot.Blue < 80, $"273: putImageData writes live pixels (pixel {pxDot})");
+    Console.WriteLine("Browser canvas-breadth checks passed");
 }
-else Console.WriteLine("skip: lexbor or JSC unavailable - canvas checks not run");
+else Console.WriteLine("skip: lexbor or JSC unavailable - canvas-breadth checks not run");
+
 
 // ---- 78. Iframe pilot (P7): a same-origin child document is
 // fetched through the checked transport, styled with its own
