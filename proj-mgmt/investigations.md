@@ -4020,3 +4020,175 @@ family as the recorded queue item on intermittent compare
 failures on Wikipedia; three occurrences are added to its
 evidence. Separately, one gated-stylesheet stall regime seen in
 earlier tranches did not recur here.
+
+
+## (m) Re-census on the section 278 build + the collapse-through fix (2026-12-09)
+
+The step-4 re-census of the Groups lane: the controlled
+layout-compare instrument (1280x800, the pinned Chrome 158 UA,
+--settle stable, fixture tolerance 1px, page band 8px) over the
+28-site front-info corpus on browser 63f9714 / engine 7e84fa2
+(the section 278 build), three runs per site, the median run by
+median edge error recorded. The last census-share ordering was
+investigation (j), taken before sections 270-278 closed most of
+what it ranked; this entry rebuilds the ordering, classifies the
+causes, and spends the tranche's fix budget on the largest
+stable layout-attributable step it proves (LED-129, fixed at
+section 279).
+
+### Corpus totals
+
+27 of 28 sites measured (WHATWG produced no measurement in any
+run). 11,414 paired boxes; 2,387 within 1px; 3,585 within the
+8px band (31.4%); 7,829 out of band; 2,941 only in Chrome; 468
+only in NCT. Runs were strikingly stable -- most sites identical
+to the box across all three runs; the wobbles are recorded per
+site below (slashdot only-in-Chrome 74/76 across runs, usa.gov
+paired 285/298/285, arxiv band 95.7-97.4%, sqlite 92.9-98.2%).
+
+### Per-site table (median run)
+
+| site | paired | within 1px | within 8px band | median edge | only in Chrome / only in NCT | verdict |
+|---|---|---|---|---|---|---|
+| gutenberg-org | 334 | 304 | 100.0% | 0.29 | 0 / 0 | mismatch |
+| news-ycombinator-com | 741 | 545 | 100.0% | 0.40 | 0 / 0 | invalid (instrument note below) |
+| kernel-org | 265 | 225 | 99.6% | 0.44 | 0 / 0 | mismatch |
+| archives-gov | 247 | 232 | 98.0% | 0.40 | 2 / 2 | mismatch |
+| arxiv-org | 351 | 282 | 97.4% | 0.42 | 1 / 1 | mismatch |
+| sqlite-org | 112 | 96 | 92.9% | 0.39 | 0 / 0 | mismatch |
+| openstreetmap-org | 36 | 11 | 97.2% | 3.00 | 80 / 0 | mismatch |
+| weather-gov | 204 | 3 | 44.6% | 9.86 | 42 / 42 | mismatch |
+| duckduckgo-com | 127 | 43 | 42.5% | 21.00 | 779 / 13 | mismatch |
+| slashdot-org | 757 | 135 | 34.1% | 8.65 | 74 / 31 | mismatch |
+| apple-com | 1318 | 67 | 33.7% | 15.75 | 46 / 8 | mismatch |
+| commons-wikimedia-org | 1322 | 234 | 28.9% | 261.27 | 95 / 2 | mismatch |
+| debian-org | 196 | 18 | 13.8% | 301.64 | 2 / 0 | mismatch |
+| loc-gov | 253 | 18 | 10.3% | 95.81 | 114 / 68 | mismatch |
+| github-com | 1511 | 91 | 8.7% | 493.47 | 133 / 205 | incomplete (settle timeout; full geometry) |
+| developer-mozilla-org | 233 | 13 | 7.3% | 275.25 | 37 / 1 | mismatch |
+| en-cppreference-com | 709 | 39 | 5.8% | 26.44 | 0 / 0 | mismatch |
+| mozilla-org | 388 | 8 | 4.9% | 338.35 | 2 / 14 | mismatch |
+| usa-gov | 298 | 13 | 4.4% | 849.00 | 1 / 17 | mismatch |
+| gov-uk | 439 | 8 | 2.1% | 41.35 | 1 / 0 | mismatch |
+| rust-lang-org | 176 | 2 | 1.7% | 13.70 | 0 / 0 | mismatch |
+| nasa-gov | 723 | 0 | 1.0% | 42.09 | 10 / 0 | mismatch |
+| archive-org | 1 | 0 | 0.0% | 3196.71 | 1 / 4 | mismatch |
+| en-wikipedia-org | 0 | 0 | 0.0% | 0.00 | 0 / 0 | incomplete (IntrinsicWidths throw) |
+| nps-gov | 236 | 0 | 0.0% | 1127.33 | 45 / 47 | mismatch |
+| python-org | 437 | 0 | 0.0% | 629.14 | 32 / 12 | mismatch |
+| tomshardware-com | 0 | 0 | 0.0% | 0.00 | 1444 / 1 | incomparable (T1) |
+| html-spec-whatwg-org | - | - | - | - | - | no measurement (watchdog, all runs) |
+
+Instrument note (HN): the verdict reads INVALID on an
+instrument quirk, not a geometry failure -- Chrome in quirks
+mode reports documentElement.clientHeight = 1217 (the content
+height) against NCT's 800, tripping the effective-viewport
+gate; widths match (1280) and the paired geometry (741 paired,
+545 within 1px, 741 within band) is sound. Recorded as (j)
+recorded its instrument notes.
+
+### Failure states
+
+- WHATWG: watchdog-killed at 240s in all three runs, peak
+  working set 5,732 / 6,791 / 8,372 MB (growing across runs;
+  (j) saw 9,366 MB at 240.8s). The standing long-document
+  behaviour; Group 6 / LED-89, the objective still the user's.
+- en.wikipedia.org: the compare fails identically in all runs
+  (Main Page) and on the France article (two dedicated runs,
+  20.1s each): "the comparison could not run:
+  ArgumentException: Intrinsic widths must be finite and
+  0 <= min-content <= max-content." The throw site is the
+  IntrinsicWidths constructor (engine IntrinsicSizing.cs:11):
+  some element's intrinsic computation returns min-content >
+  max-content (or a non-finite value) on Wikipedia pages.
+  Pre-existing (first observed at section 277 on the France
+  article, reproduced there on the section 276 build). New
+  register row LED-137; the element is not isolated -- that is
+  the classification the evidence reaches.
+- tomshardware.com: INCOMPARABLE in all runs (0 paired; NCT 1
+  element against Chrome ~1444) -- the T1 document-collapse
+  state (Group 5 / investigation (l)), not a layout cause.
+- archive.org: 1 paired box -- NCT's DOM never builds (script
+  state, Group 5).
+
+### Cause ranking (step sources, not displaced boxes)
+
+The dominant signature corpus-wide is dy: whole subtrees
+displaced by a few step sources per page. Displaced-box counts
+overstate causes, so the ranking counts STEP SOURCES -- the
+boxes where a delta originates, with everything below them
+inheriting it.
+
+1. Script-state DOM divergence (Group 5, not layout): the
+   only-in masses at DDG (779 only-in-Chrome), github (133 /
+   205), openstreetmap (80), loc.gov (114 / 68) and the
+   archive.org / Tom's states. The single largest share of the
+   corpus's remaining delta, and not this lane's mechanism.
+2. Per-page head/header steps (layout): cppreference -14.8
+   (LED-129 -- FIXED at section 279, see below); nps +120.3
+   (USWDS banner/header class); nasa +14.5/+17.5 compound with
+   WordPress column arms (dw 765); gov.uk header dh +15
+   (header 77 NCT against 62 Chrome; distinct from LED-128's
+   cookie buttons, the external editor's candidate); rust nav
+   component dh +28.6 (the section 276-recorded remainder,
+   displacing 173 of 176 boxes at dy +13.7).
+3. Named single-mechanism remainders: debian's flex
+   distribution (median edge 301.64, IDENTICAL to (j) -- the
+   R6 case, unmoved by everything since); apple's section 277
+   flex-distribution residual plus flyout submenu state
+   (clusters of 65-77 boxes); commons' compound (content
+   dh -281, header-table dy -42 -- the section 276 intrinsic
+   residue -- langbar displacement); nps #main dh +1127
+   (CommonSpot gridRow/gridCol columns not engaging -- the
+   (j) R1 remainder (c) class); python's +48.4 head step is
+   the #nojs banner class (script-state; classified, not
+   chased) with #content dh +582 below it (the Masonry family).
+4. cppreference's in-table accumulation (-12.2 inside
+   #bodyContent, in table rows: first table dh -12.0, another
+   row dh -10.2): survives the section 279 fix (the fixed
+   build's #content still reads dh -12.2 with #bodyContent's
+   dy at +0.2). Re-homed to LED-126's index as a named
+   remainder; mechanism unisolated (the per-paragraph losses
+   section 271 recorded do not reproduce as paragraphs -- the
+   accumulation sits in table rows).
+
+### The fix (LED-129, section 279)
+
+The cppreference head-zone step reproduced exactly on the
+census build: #bodyContent dy -14.8 (Chrome top 89.23, NCT
+74.2); #content's top at 66.2 in both; the head-zone gap 23.0
+in Chrome against 8.0 in NCT. Isolation ran against live
+Chrome 158 (CDP probes) and a captured fixture (the live DOM
+with all six stylesheets' text, 127,960 bytes, which
+reproduces the gap standalone): every preceding element is
+display:none in both engines or floats clear of the zone;
+removing each in Chrome changes nothing; emptying
+#bodyContent kills the gap. The producer is #contentSub: an
+empty div (height 0) whose margin-bottom is 15.0528px (the
+skin's margin: 0 0 1.4em 1em at its 10.752px font-size). Per
+CSS 2.1 8.3.1 its own margins adjoin, so the bottom margin
+collapses through #bodyContent and positions it; NCT's margin
+chain stopped at the first child's near margin and the far
+margin applied nowhere. The reduced fixture (eight arms:
+bottom-margin-only, top+bottom, nested empties, non-empty
+control, bordered-parent control, parent-margin competition,
+empty LAST child, consecutive empties) confirmed the shape in
+both engines before the fix and matches Chrome to the pixel
+after it. Live proof on the fixed build: #bodyContent dy
+-14.8 -> +0.2; cppreference within-8px 5.8% -> 19.2% and
+median edge 26.44 -> 11.59 (single run).
+
+### What the corpus's remaining delta is now made of
+
+After section 279: seven sites stand at 92.9% band or better
+(gutenberg at 100%). The rest is, in share order: script-state
+DOM divergence (Group 5's programme, the largest single
+share); a long tail of per-page step sources (header steps,
+flex distribution, grid engagement, the cppreference table
+accumulation) with no further corpus-wide mechanism among
+them -- each is one site's or one component family's cause;
+the page-failure states (WHATWG's long-document cost, the
+Wikipedia IntrinsicWidths family, T1, archive.org's DOM).
+The census's honest headline: the corpus no longer has a
+ranked list of shared layout mechanisms waiting behind
+LED-129; it has Group 5's script programme and a tail.
