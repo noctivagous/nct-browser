@@ -19454,6 +19454,102 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"271: the nowrap row stays on one line inside its cell (l1 y {Y271c("l1")}, l3 y {Y271c("l3")})");
 }
 else Console.WriteLine("271: skipped (native engines unavailable)");
+// 272: the Web Storage interface surface (localStorage tranche,
+// register WPA-23). Section 59 pinned the area behaviour and
+// section 76 the events as delivered; the census behind this
+// section measured the interface shape against Chrome 158 and
+// found it absent: no window.Storage / window.StorageEvent
+// constructors, instances reading [object NctStorage], no brand
+// checks (an extracted method silently served the local store),
+// arity and Symbol conversion left to the string path (a missing
+// removeItem argument was a silent no-op; a Symbol key was
+// stringified and stored), key() truncating through a raw int
+// cast instead of the WebIDL unsigned-long conversion, quota and
+// SecurityError as plain Errors instead of DOMExceptions, and
+// window.onstorage inert. The bindings now carry a real Storage
+// interface (illegal constructor; the five operations and a
+// brand-checked length accessor on the prototype; instances
+// adopted onto it), a constructible StorageEvent, DOMException
+// storage errors, and the onstorage handler property. Two
+// measured residuals stay open in the register: the named-
+// property descriptor JavaScriptCore synthesizes for class-
+// callback objects ({writable:false, enumerable:false} against
+// Chrome's {writable:true, enumerable:true} -- the C API has no
+// descriptor callback), and dispatched storage events reporting
+// the document as target like every window event in this codebase
+// (Chrome: the window). The full census is the ledger entry for
+// this section.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var s272Fetch = new StorageFetcher();
+    using var s272A = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s272Fetch), s272Fetch, networkGrant);
+    using var s272B = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s272Fetch), s272Fetch, networkGrant);
+    await s272A.NavigateAsync(new Uri("https://storage.test/"));
+    await s272B.NavigateAsync(new Uri("https://storage.test/other"));
+    object? EvA(string script) => s272A.Evaluate(script);
+    Check((bool?)EvA("typeof Storage === 'function' && Storage.name === 'Storage' && Storage.length === 0") == true,
+        "272: window.Storage is a function named Storage of length 0");
+    Check((string?)EvA("try { new Storage(); 'no-throw' } catch (e) { e.name }") == "TypeError",
+        "272: the Storage constructor is illegal");
+    Check((bool?)EvA("localStorage instanceof Storage && sessionStorage instanceof Storage") == true,
+        "272: both storage objects are Storage instances");
+    Check((bool?)EvA("Object.getPrototypeOf(localStorage) === Storage.prototype && Object.getPrototypeOf(sessionStorage) === Storage.prototype") == true,
+        "272: the instance prototype is Storage.prototype for both areas");
+    Check((string?)EvA("Object.prototype.toString.call(localStorage)") == "[object Storage]",
+        "272: a storage object stringifies as [object Storage]");
+    Check((bool?)EvA("localStorage.constructor === Storage && typeof localStorage.hasOwnProperty === 'function'") == true,
+        "272: property reads fall through to the prototype chain (constructor, Object.prototype members)");
+    Check((bool?)EvA("localStorage.getItem === Storage.prototype.getItem && localStorage.setItem === Storage.prototype.setItem && localStorage.length === 0") == true,
+        "272: the prototype's operations are the instance's own method objects");
+    Check((bool?)EvA("var d = Object.getOwnPropertyDescriptor(Storage.prototype, 'getItem'); var l = Object.getOwnPropertyDescriptor(Storage.prototype, 'length'); d.writable && d.enumerable && d.configurable && typeof l.get === 'function' && l.enumerable && l.configurable") == true,
+        "272: prototype members carry the WebIDL descriptor shape (data writable/enumerable/configurable; length an enumerable accessor)");
+    Check((string?)EvA("try { Storage.prototype.length; 'no-throw' } catch (e) { e.name }") == "TypeError",
+        "272: the length getter brand-checks its receiver (Storage.prototype itself throws)");
+    Check((string?)EvA("try { Object.getOwnPropertyDescriptor(Storage.prototype, 'length').get.call(Object.getPrototypeOf(localStorage)); 'no-throw' } catch (e) { e.name }") == "TypeError",
+        "272: the length getter rejects the class prototype object as receiver (the private-slot bits there are not a handle; the lookup fails soft, no host crash)");
+    Check((bool?)EvA("typeof StorageEvent === 'function' && Object.getPrototypeOf(StorageEvent.prototype) === Event.prototype") == true,
+        "272: window.StorageEvent is a function whose prototype chains to Event.prototype");
+    Check((bool?)EvA("var e = new StorageEvent('storage', {key: 'k', oldValue: 'o', newValue: 'n', url: 'https://x/', storageArea: localStorage}); e.type === 'storage' && e.key === 'k' && e.oldValue === 'o' && e.newValue === 'n' && e.url === 'https://x/' && e.storageArea === localStorage && e instanceof StorageEvent && e instanceof Event") == true,
+        "272: a constructed StorageEvent carries the init dictionary's fields and identity");
+    Check((bool?)EvA("var e2 = new StorageEvent('storage'); e2.key === null && e2.oldValue === null && e2.newValue === null && e2.url === '' && e2.storageArea === null") == true,
+        "272: a StorageEvent without init defaults to null fields and an empty url");
+    Check((bool?)EvA("try { localStorage.removeItem(); false } catch (e) { e.name === 'TypeError' && e.message.indexOf('1 argument required, but only 0 present') >= 0 }") == true,
+        "272: removeItem with no argument throws the WebIDL arity TypeError");
+    Check((string?)EvA("try { localStorage.setItem('k'); 'no-throw' } catch (e) { e.name }") == "TypeError",
+        "272: setItem with one argument throws TypeError");
+    Check((bool?)EvA("(function(){ try { localStorage.setItem(Symbol('s'), 'v'); return false; } catch (e) { return e.name === 'TypeError'; } })() && localStorage.getItem('Symbol(s)') === null && (function(){ try { localStorage.getItem(Symbol('s')); return false; } catch (e) { return e.name === 'TypeError'; } })()") == true,
+        "272: a Symbol key throws TypeError and stores nothing (no silent stringification)");
+    EvA("localStorage.clear(); localStorage.setItem('a', '1'); localStorage.setItem('b', '2'); localStorage.setItem('c', '3')");
+    Check((bool?)EvA("localStorage.key(4294967297) === localStorage.key(1) && localStorage.key(1.9) === localStorage.key(1) && localStorage.key(-1) === null") == true,
+        "272: key() converts its argument as a WebIDL unsigned long (wrap past 2^32, truncate fractions, negatives read out of range)");
+    Check((bool?)EvA("(function(){ var g = localStorage.getItem; try { g('a'); return false; } catch (e) { return e.name === 'TypeError'; } })() && (function(){ try { localStorage.getItem.call({}); return false; } catch (e) { return e.name === 'TypeError'; } })()") == true,
+        "272: an extracted or foreign-receiver method call throws Illegal invocation instead of serving the local store");
+    Check((string?)EvA("sessionStorage.setItem('x', 'sess'); localStorage.getItem.call(sessionStorage, 'x')") == "sess",
+        "272: a method called with the other area as receiver serves that area");
+    Check((bool?)EvA("try { localStorage.setItem('big', 'x'.repeat(5300000)); false } catch (e) { e instanceof DOMException && e.name === 'QuotaExceededError' && e.code === 22 }") == true,
+        "272: the quota error is a DOMException named QuotaExceededError with legacy code 22");
+    Check((bool?)EvA("localStorage.clear(); localStorage.setItem('length', 'L'); localStorage.getItem('length') === 'L' && localStorage.length === 1 && Object.keys(localStorage).indexOf('length') === -1") == true,
+        "272: a key named 'length' stores and counts but stays out of the own-key enumeration (the interface attribute shadows it)");
+    Check((bool?)EvA("localStorage.clear(); localStorage.length = 'zzz'; localStorage.getItem('length') === null && localStorage.length === 0") == true,
+        "272: assigning to localStorage.length stores nothing");
+    Check((bool?)EvA("window.onstorage === null") == true,
+        "272: window.onstorage starts null");
+    s272B.Evaluate("window.__bIsSE = null; window.addEventListener('storage', function(e) { window.__bIsSE = e instanceof StorageEvent; });");
+    EvA("window.__hits = 0; window.__se = false; window.__k = null; window.onstorage = function(e) { window.__hits++; window.__se = e instanceof StorageEvent; window.__k = e.key; }; 'set'");
+    s272B.Evaluate("localStorage.setItem('from-b', '1')");
+    Check((bool?)EvA("window.__hits === 1 && window.__se === true && window.__k === 'from-b'") == true,
+        "272: window.onstorage fires for another document's mutation, with a StorageEvent");
+    EvA("localStorage.setItem('from-a', '2')");
+    Check((bool?)s272B.Evaluate("window.__bIsSE === true") == true,
+        "272: a dispatched storage event is an instance of StorageEvent in the receiving document");
+    using var s272Opaque = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s272Fetch), s272Fetch, networkGrant);
+    await s272Opaque.NavigateAsync(new Uri("about:blank"));
+    Check((bool?)s272Opaque.Evaluate("try { localStorage.getItem('x'); false } catch (e) { e instanceof DOMException && e.name === 'SecurityError' && e.code === 18 }") == true,
+        "272: the opaque-origin error is a DOMException named SecurityError with legacy code 18");
+    Console.WriteLine("Browser storage-interface checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - storage-interface checks not run");
+
 
 
 

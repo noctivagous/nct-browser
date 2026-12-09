@@ -306,6 +306,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr compositionEventClass;
     private IntPtr animationEventClass;
     private IntPtr mediaQueryListEventClass;
+    private IntPtr storageEventClass;
     private IntPtr mediaQueryListClass;
     private IntPtr attrClass;
     private readonly List<MqlState> mediaQueryLists = [];
@@ -1261,6 +1262,8 @@ internal sealed class DomBindings : IDisposable
     private readonly WebStorage? sessionStorage;
     private readonly ICanvasBridge? canvas;
     private IntPtr storageClass;
+    private IntPtr storagePrototype;
+    private IntPtr symbolCheckHelper;
     private IntPtr localStorageObject;
     private IntPtr sessionStorageObject;
     private Action<WebStorage.StorageMutation>? localStorageMutationHandler;
@@ -1631,6 +1634,7 @@ internal sealed class DomBindings : IDisposable
         compositionEventClass = CreateClass("NctCompositionEvent", CompositionEventValues(), EventFunctions());
         animationEventClass = CreateClass("NctAnimationEvent", AnimationEventValues(), EventFunctions());
         mediaQueryListEventClass = CreateClass("NctMediaQueryListEvent", MediaQueryListEventValues(), EventFunctions());
+        storageEventClass = CreateClass("NctStorageEvent", StorageEventValues(), EventFunctions());
         mediaQueryListClass = CreateClass("NctMediaQueryList", MediaQueryListValues(), MediaQueryListFunctions(), eventTargetClass);
         attrClass = CreateClass("Attr", AttrValues(), []);
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
@@ -1806,6 +1810,7 @@ internal sealed class DomBindings : IDisposable
         if (bindings.disposed) return JSValueMakeUndefined(ctx);
         var args = new IntPtr[count];
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
+        if (host.Name == "storageLengthGet") return bindings.StorageLengthGet(ctx, thisObject, out exception);
         if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
         if (host.Name == "makeTextDecoder") return bindings.MakeTextDecoderObject(ctx, args, out exception);
         if (host.Name == "makeIntersectionObserver") return bindings.MakeIntersectionObserverObject(ctx, args, out exception);
@@ -9995,16 +10000,28 @@ internal sealed class DomBindings : IDisposable
         public bool IsSession = isSession;
     }
 
+
     private static StorageHolder? StorageHolderOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as StorageHolder;
+        if (priv == IntPtr.Zero) return null;
+        // The class prototype object of a callback class carries
+        // non-handle bits in its private slot on this
+        // JavaScriptCore build: resolving them as a GCHandle
+        // throws, and an exception escaping a JSC callback is
+        // process-fatal (measured: reading the Storage prototype
+        // length getter with the class prototype as receiver
+        // killed the host). The lookup therefore fails soft to
+        // "not a storage object" -- the same fail-soft the
+        // codebase's Of() call sites apply around their lookups.
+        try { return GCHandle.FromIntPtr(priv).Target as StorageHolder; }
+        catch (Exception) { return null; }
     }
 
     private void InstallStorage()
     {
         if (storage is null && sessionStorage is null) return;
-        storageClass = CreateStorageClass();
+        if (storageClass == IntPtr.Zero) storageClass = CreateStorageClass();
         if (storage is not null)
         {
             localStorageObject = JSObjectMake(context, storageClass, GCHandle.ToIntPtr(GCHandle.Alloc(new StorageHolder(this, storage, false))));
@@ -10019,6 +10036,7 @@ internal sealed class DomBindings : IDisposable
             sessionStorageMutationHandler = mutation => OnStorageMutated(mutation, isSession: true);
             sessionStorage.Mutated += sessionStorageMutationHandler;
         }
+        InstallOnStorageHandler();
     }
 
     /// <summary>Turns another document's storage mutation into
@@ -10043,14 +10061,14 @@ internal sealed class DomBindings : IDisposable
     private void DispatchStorageEvent(WebStorage.StorageMutation mutation, bool isSession, string url)
     {
         if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("storage", out var list) || list.Count == 0) return;
-        var state = new EventState { Type = "storage", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this };
+        var state = new EventState
+        {
+            Type = "storage", Kind = "StorageEvent", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this,
+            StorageKey = mutation.Key, StorageOldValue = mutation.OldValue, StorageNewValue = mutation.NewValue, StorageUrl = url,
+            StorageAreaValue = isSession ? sessionStorageObject : localStorageObject,
+        };
         var handle = GCHandle.Alloc(state);
-        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
-        SetProp(eventObject, "key", mutation.Key is { } k ? MakeString(context, k) : JSValueMakeNull(context));
-        SetProp(eventObject, "oldValue", mutation.OldValue is { } ov ? MakeString(context, ov) : JSValueMakeNull(context));
-        SetProp(eventObject, "newValue", mutation.NewValue is { } nv ? MakeString(context, nv) : JSValueMakeNull(context));
-        SetProp(eventObject, "url", MakeString(context, url));
-        SetProp(eventObject, "storageArea", isSession ? sessionStorageObject : localStorageObject);
+        var eventObject = JSObjectMake(context, storageEventClass, GCHandle.ToIntPtr(handle));
         var args = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
@@ -10067,12 +10085,201 @@ internal sealed class DomBindings : IDisposable
         finally { Marshal.FreeHGlobal(args); }
     }
 
+    /// <summary>Section 272: the Storage interface object. Until
+    /// this section the two storage objects were bare class
+    /// instances: no window.Storage global existed (feature
+    /// detection threw ReferenceError), instanceof failed, and
+    /// Object.prototype.toString read the JSC class name
+    /// ("[object NctStorage]"). The install follows the house
+    /// pattern (MakeInterface + AdoptClassPrototype, the
+    /// CSSStyleSheet shape): the constructor is the
+    /// illegal-constructor shell, and the storage class's own
+    /// prototype becomes Storage.prototype, carrying the five
+    /// operations (the same cached function objects the class
+    /// callback serves, so identity holds across both reads), the
+    /// length accessor (brand-checked: reading it on the prototype
+    /// itself is an illegal invocation, as Chrome measures) and
+    /// the @@toStringTag.</summary>
+    private void InstallStorageInterface()
+    {
+        if (storageClass == IntPtr.Zero) storageClass = CreateStorageClass();
+        var objectProto = EvaluateFunction("(Object.prototype)");
+        MakeInterface("Storage", IntPtr.Zero, InterfaceKind.Illegal);
+        storagePrototype = AdoptClassPrototype(storageClass, "Storage", objectProto);
+        DefineSymbolProperty(storagePrototype, "Symbol.toStringTag", MakeString(context, "Storage"), writable: false, enumerable: false);
+        foreach (var methodName in new[] { "getItem", "setItem", "removeItem", "clear", "key" })
+            DefinePrototypeValue(storagePrototype, methodName, StorageMethod(methodName));
+        DefinePrototypeAccessor(storagePrototype, "length", MakeHostFunction("storageLengthGet"));
+    }
+
+    /// <summary>window.onstorage as a global accessor backed by
+    /// the window handler registry (the onunhandledrejection
+    /// pattern): the setter registers into the same listener list
+    /// DispatchStorageEvent delivers to, so the handler property
+    /// and addEventListener fire together, in registration
+    /// order.</summary>
+    private void InstallOnStorageHandler()
+    {
+        if (GetGlobalProp("__nctGetWindowHandler") == IntPtr.Zero)
+        {
+            SetGlobal("__nctGetWindowHandler", MakeHostFunction("windowHandlerGet"));
+            SetGlobal("__nctSetWindowHandler", MakeHostFunction("windowHandlerSet"));
+        }
+        var source = JSStringCreateWithUTF8CString(
+            "Object.defineProperty(globalThis, 'onstorage', { get: function () { return __nctGetWindowHandler('storage'); }, set: function (f) { __nctSetWindowHandler('storage', f); }, configurable: true, enumerable: true })");
+        try { JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out _); }
+        finally { JSStringRelease(source); }
+    }
+
+    /// <summary>Defines a WebIDL-shaped data property (writable,
+    /// enumerable, configurable) on an interface prototype, via a
+    /// descriptor object and Object.defineProperty (the canvas
+    /// style accessor's construction, generalized).</summary>
+    private void DefinePrototypeValue(IntPtr obj, string name, IntPtr value)
+    {
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "value", value);
+        SetProp(descriptor, "writable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
+        CallDefineProperty(obj, name, descriptor);
+    }
+
+    /// <summary>Defines a WebIDL-shaped accessor property (get
+    /// only, enumerable, configurable) on an interface
+    /// prototype.</summary>
+    private void DefinePrototypeAccessor(IntPtr obj, string name, IntPtr getter)
+    {
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "get", getter);
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
+        CallDefineProperty(obj, name, descriptor);
+    }
+
+    private void CallDefineProperty(IntPtr obj, string name, IntPtr descriptor)
+    {
+        var objectCtor = GetGlobalProp("Object");
+        var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(args, 0, obj);
+            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, name));
+            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+            JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    /// <summary>The Storage.prototype length getter: the receiver
+    /// is branded (a read on the prototype itself, or any foreign
+    /// receiver, is an illegal invocation), then the count of the
+    /// receiver's own document's area.</summary>
+    private IntPtr StorageLengthGet(IntPtr ctx, IntPtr thisObject, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var holder = StorageHolderOf(thisObject);
+        if (holder is null) { exception = MakeNamedError("TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
+        if (StorageOrigin(holder.Bindings) is not { } origin) { exception = MakeStorageError("SecurityError", "storage is not available for this document's origin."); return JSValueMakeUndefined(ctx); }
+        return JSValueMakeNumber(ctx, holder.Store.Count(origin));
+    }
+
+    /// <summary>Builds a storage error as a real DOMException
+    /// (name, legacy code and instanceof all as Chrome measures:
+    /// SecurityError 18, QuotaExceededError 22), through the
+    /// realm's DOMException constructor; falls back to the
+    /// Error-plus-name shape if the constructor is somehow
+    /// absent. Storage is the measured exception to the house
+    /// MakeNamedError convention: the census (section 272) found
+    /// pages can observe the difference, and the DOMException
+    /// machinery already exists in the realm.</summary>
+    private IntPtr MakeStorageError(string name, string message)
+    {
+        var ctor = GetGlobalProp("DOMException");
+        if (ctor != IntPtr.Zero && JSValueIsObject(context, ctor))
+        {
+            var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            try
+            {
+                Marshal.WriteIntPtr(buffer, 0, MakeString(context, message));
+                Marshal.WriteIntPtr(buffer, IntPtr.Size, MakeString(context, name));
+                var err = JSObjectCallAsConstructor(context, ctor, 2, buffer, out var ctorEx);
+                if (ctorEx == IntPtr.Zero && err != IntPtr.Zero) return err;
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        return MakeNamedError(name, message);
+    }
+
+    private IntPtr StorageArityError(string method, int required, int present) =>
+        MakeNamedError("TypeError", $"Failed to execute '{method}' on 'Storage': {required} argument{(required == 1 ? "" : "s")} required, but only {present} present.");
+
+    private bool IsSymbolValue(IntPtr ctx, IntPtr value)
+    {
+        if (symbolCheckHelper == IntPtr.Zero)
+            symbolCheckHelper = EvaluateFunction("((function (v) { return typeof v === 'symbol'; }))");
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, value);
+            var result = JSObjectCallAsFunction(ctx, symbolCheckHelper, JSContextGetGlobalObject(ctx), 1, buffer, out _);
+            return result != IntPtr.Zero && JSValueToBoolean(ctx, result);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>The WebIDL DOMString conversion for a Storage
+    /// argument: a Symbol is a TypeError (Chrome's message), any
+    /// other value converts with the usual ToString, and a
+    /// throwing toString propagates exactly. Returns null with
+    /// exception set on failure.</summary>
+    private string? StorageConvertArg(IntPtr ctx, IntPtr value, string method, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (IsSymbolValue(ctx, value))
+        {
+            exception = MakeNamedError("TypeError", $"Failed to execute '{method}' on 'Storage': Cannot convert a Symbol value to a string");
+            return null;
+        }
+        var converted = ToManagedStringEx(ctx, value, out exception);
+        return exception != IntPtr.Zero ? null : converted;
+    }
+
+    private static string? InitNullableString(IntPtr ctx, IntPtr init, string name)
+    {
+        var value = GetNamedProp(ctx, init, name);
+        return value == IntPtr.Zero || JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value) ? null : ToManagedString(ctx, value);
+    }
+
+    private static readonly GetPropertyCallback getStorageEventKey = GetStorageEventKey;
+    private static readonly GetPropertyCallback getStorageEventOldValue = GetStorageEventOldValue;
+    private static readonly GetPropertyCallback getStorageEventNewValue = GetStorageEventNewValue;
+    private static readonly GetPropertyCallback getStorageEventUrl = GetStorageEventUrl;
+    private static readonly GetPropertyCallback getStorageEventStorageArea = GetStorageEventStorageArea;
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] StorageEventValues() =>
+    [
+        .. EventValues(),
+        ("key", getStorageEventKey, null, 2),
+        ("oldValue", getStorageEventOldValue, null, 2),
+        ("newValue", getStorageEventNewValue, null, 2),
+        ("url", getStorageEventUrl, null, 2),
+        ("storageArea", getStorageEventStorageArea, null, 2),
+    ];
+
+    private static IntPtr GetStorageEventKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return EventStateOf(obj)?.StorageKey is { } v ? MakeString(ctx, v) : JSValueMakeNull(ctx); }
+    private static IntPtr GetStorageEventOldValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return EventStateOf(obj)?.StorageOldValue is { } v ? MakeString(ctx, v) : JSValueMakeNull(ctx); }
+    private static IntPtr GetStorageEventNewValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return EventStateOf(obj)?.StorageNewValue is { } v ? MakeString(ctx, v) : JSValueMakeNull(ctx); }
+    private static IntPtr GetStorageEventUrl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.StorageUrl ?? ""); }
+    private static IntPtr GetStorageEventStorageArea(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; var area = EventStateOf(obj)?.StorageAreaValue ?? IntPtr.Zero; return area == IntPtr.Zero ? JSValueMakeNull(ctx) : area; }
+
     private IntPtr CreateStorageClass()
     {
         var definition = new JSClassDefinition
         {
             version = 0,
-            className = AllocUtf8("NctStorage"),
+            className = AllocUtf8("Storage"),
             finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
             hasProperty = Marshal.GetFunctionPointerForDelegate(hasStorageProperty),
             getProperty = Marshal.GetFunctionPointerForDelegate(getStorageProperty),
@@ -10112,12 +10319,17 @@ internal sealed class DomBindings : IDisposable
         var name = FromName(propertyName);
         if (name == "length")
         {
-            if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeNamedError("SecurityError", "storage is not available for this document's origin."); return JSValueMakeUndefined(ctx); }
+            if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeStorageError("SecurityError", "storage is not available for this document's origin."); return JSValueMakeUndefined(ctx); }
             return JSValueMakeNumber(ctx, holder.Store.Count(origin));
         }
         if (IsStorageMethod(name)) return bindings.StorageMethod(name);
-        if (StorageOrigin(bindings) is { } o && holder.Store.GetItem(o, name) is { } value) return MakeString(ctx, value);
-        return JSValueMakeUndefined(ctx);
+        if (StorageOrigin(bindings) is not { } o) return JSValueMakeUndefined(ctx);
+        if (holder.Store.GetItem(o, name) is { } value) return MakeString(ctx, value);
+        // Not a stored key: return no value and let the prototype
+        // chain answer (constructor, and Object.prototype's
+        // members) -- the chain now reaches Storage.prototype,
+        // adopted by the storage class in InstallStorageInterface.
+        return IntPtr.Zero;
     }
 
     private static bool StorageHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName)
@@ -10135,9 +10347,16 @@ internal sealed class DomBindings : IDisposable
         var holder = StorageHolderOf(obj);
         if (holder is null) return false;
         var bindings = holder.Bindings;
-        if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeNamedError("SecurityError", "storage is not available for this document's origin."); return true; }
-        try { holder.Store.SetItem(origin, FromName(propertyName), ToManagedString(ctx, value) ?? "", bindings); }
-        catch (WebStorageQuotaException) { exception = bindings.MakeNamedError("QuotaExceededError", "The storage quota for this origin has been exceeded."); }
+        if (StorageOrigin(bindings) is not { } origin) { exception = bindings.MakeStorageError("SecurityError", "storage is not available for this document's origin."); return true; }
+        var name = FromName(propertyName);
+        // 'length' is the interface's readonly attribute: an
+        // assignment to it stores nothing (Chrome's measured
+        // behaviour, with or without a 'length' key in the area).
+        if (name == "length") return true;
+        var converted = bindings.StorageConvertArg(ctx, value, "setItem", out var convertEx);
+        if (convertEx != IntPtr.Zero) { exception = convertEx; return true; }
+        try { holder.Store.SetItem(origin, name, converted!, bindings); }
+        catch (WebStorageQuotaException) { exception = bindings.MakeStorageError("QuotaExceededError", $"Failed to execute 'setItem' on 'Storage': Setting the value of '{name}' exceeded the quota."); }
         return true;
     }
 
@@ -10158,6 +10377,11 @@ internal sealed class DomBindings : IDisposable
         if (holder is null || StorageOrigin(holder.Bindings) is not { } origin) return;
         foreach (var key in holder.Store.Keys(origin))
         {
+            // A 'length' key is hidden from own-property
+            // enumeration: the attribute shadows it (Chrome's
+            // measured behaviour; keys named for the operations
+            // do enumerate).
+            if (key == "length") continue;
             var jsKey = JSStringCreateWithUTF8CString(key);
             JSPropertyNameAccumulatorAddName(propertyNames, jsKey);
             JSStringRelease(jsKey);
@@ -10168,36 +10392,62 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         // The method functions are shared between the two storage
-        // objects; the store is the one the method was called ON
-        // (an unbound call falls back to the local store).
-        var store = StorageHolderOf(thisObject)?.Store ?? storage;
-        if (store is null) return JSValueMakeUndefined(ctx);
-        if (StorageOrigin(this) is not { } origin)
+        // objects; the store is the one the method was called ON.
+        // The receiver is branded (section 272): an unbound or
+        // foreign-receiver call is an illegal invocation, as
+        // Chrome measures, not a fallback to the local store. The
+        // area is the receiver's own document's origin; the
+        // mutation source (for the storage-event echo skip) stays
+        // the executing document.
+        var holder = StorageHolderOf(thisObject);
+        if (holder is null)
         {
-            exception = MakeNamedError("SecurityError", "storage is not available for this document's origin.");
+            exception = MakeNamedError("TypeError", "Illegal invocation");
             return JSValueMakeUndefined(ctx);
         }
-        string? Key(int index) => args.Length > index ? ToManagedString(ctx, args[index]) : null;
+        var store = holder.Store;
+        if (StorageOrigin(holder.Bindings) is not { } origin)
+        {
+            exception = MakeStorageError("SecurityError", "storage is not available for this document's origin.");
+            return JSValueMakeUndefined(ctx);
+        }
         switch (name)
         {
             case "storage.getItem":
-                if (Key(0) is not { } getKey) { exception = MakeNamedError("TypeError", "getItem requires a key argument."); return JSValueMakeUndefined(ctx); }
-                return store.GetItem(origin, getKey) is { } value ? MakeString(ctx, value) : JSValueMakeNull(ctx);
+                if (args.Length == 0) { exception = StorageArityError("getItem", 1, 0); return JSValueMakeUndefined(ctx); }
+                var getKey = StorageConvertArg(ctx, args[0], "getItem", out var getEx);
+                if (getEx != IntPtr.Zero) { exception = getEx; return JSValueMakeUndefined(ctx); }
+                return store.GetItem(origin, getKey!) is { } value ? MakeString(ctx, value) : JSValueMakeNull(ctx);
             case "storage.setItem":
-                if (Key(0) is not { } setKey || Key(1) is not { } setValue) { exception = MakeNamedError("TypeError", "setItem requires key and value arguments."); return JSValueMakeUndefined(ctx); }
-                try { store.SetItem(origin, setKey, setValue, this); }
-                catch (WebStorageQuotaException) { exception = MakeNamedError("QuotaExceededError", "The storage quota for this origin has been exceeded."); }
+                if (args.Length < 2) { exception = StorageArityError("setItem", 2, args.Length); return JSValueMakeUndefined(ctx); }
+                var setKey = StorageConvertArg(ctx, args[0], "setItem", out var setKeyEx);
+                if (setKeyEx != IntPtr.Zero) { exception = setKeyEx; return JSValueMakeUndefined(ctx); }
+                var setValue = StorageConvertArg(ctx, args[1], "setItem", out var setValueEx);
+                if (setValueEx != IntPtr.Zero) { exception = setValueEx; return JSValueMakeUndefined(ctx); }
+                try { store.SetItem(origin, setKey!, setValue!, this); }
+                catch (WebStorageQuotaException) { exception = MakeStorageError("QuotaExceededError", $"Failed to execute 'setItem' on 'Storage': Setting the value of '{setKey}' exceeded the quota."); }
                 return JSValueMakeUndefined(ctx);
             case "storage.removeItem":
-                if (Key(0) is { } removeKey) store.RemoveItem(origin, removeKey, this);
+                if (args.Length == 0) { exception = StorageArityError("removeItem", 1, 0); return JSValueMakeUndefined(ctx); }
+                var removeKey = StorageConvertArg(ctx, args[0], "removeItem", out var removeEx);
+                if (removeEx != IntPtr.Zero) { exception = removeEx; return JSValueMakeUndefined(ctx); }
+                store.RemoveItem(origin, removeKey!, this);
                 return JSValueMakeUndefined(ctx);
             case "storage.clear":
                 store.Clear(origin, this);
                 return JSValueMakeUndefined(ctx);
             case "storage.key":
-                if (args.Length == 0) { exception = MakeNamedError("TypeError", "key requires an index argument."); return JSValueMakeUndefined(ctx); }
-                var index = (int)JSValueToNumber(ctx, args[0], out _);
-                return store.Key(origin, index) is { } keyName ? MakeString(ctx, keyName) : JSValueMakeNull(ctx);
+                if (args.Length == 0) { exception = StorageArityError("key", 1, 0); return JSValueMakeUndefined(ctx); }
+                // The WebIDL unsigned long conversion: NaN is 0,
+                // the number truncates toward zero and wraps
+                // modulo 2^32 (key(2^32 + 1) is key(1), as Chrome
+                // measures; a raw (int) cast overflowed to null).
+                var number = JSValueToNumber(ctx, args[0], out _);
+                var truncated = double.IsNaN(number) ? 0 : Math.Truncate(number);
+                var modulo = truncated % 4294967296.0;
+                if (modulo < 0) modulo += 4294967296.0;
+                if (modulo > int.MaxValue) return JSValueMakeNull(ctx);
+                return store.Key(origin, (int)modulo) is { } keyName ? MakeString(ctx, keyName) : JSValueMakeNull(ctx);
             default: return JSValueMakeUndefined(ctx);
         }
     }
@@ -10705,6 +10955,13 @@ internal sealed class DomBindings : IDisposable
         public string AnimationName = "";
         public double ElapsedTime;
         public string PseudoElement = "";
+        // StorageEvent (section 272): the mutation payload, read by
+        // the storage event class's getters; the area is the
+        // receiving document's own storage object (protected at
+        // construction when it came from page script).
+        public string? StorageKey, StorageOldValue, StorageNewValue;
+        public string StorageUrl = "";
+        public IntPtr StorageAreaValue;
     }
 
     private sealed class AttrState
@@ -12243,6 +12500,7 @@ internal sealed class DomBindings : IDisposable
         MakeInterface("AnimationEvent", eventPrototype, InterfaceKind.AnimationEvent);
         MakeInterface("MediaQueryList", eventTargetPrototype, InterfaceKind.Illegal);
         MakeInterface("MediaQueryListEvent", eventPrototype, InterfaceKind.MediaQueryListEvent);
+        MakeInterface("StorageEvent", eventPrototype, InterfaceKind.StorageEvent);
         InstallElementInterfaces();
         // S3 / S2b: the minimal SVG chain. SVGElement parents on
         // Element.prototype; SVGAElement on SVGElement.prototype
@@ -12263,6 +12521,7 @@ internal sealed class DomBindings : IDisposable
         InstallDOMException();
         InstallCssNamespace();
         InstallCssStyleSheet();
+        InstallStorageInterface();
         InstallWindowInterface(eventTargetPrototype);
         InstallMigratedMembers();
     }
@@ -14091,7 +14350,7 @@ internal sealed class DomBindings : IDisposable
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent, CssStyleSheet }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent, CssStyleSheet, StorageEvent }
 
     /// <summary>Creates an interface constructor and its prototype.
     /// The constructor is a real JavaScript function, evaluated from
@@ -14120,6 +14379,7 @@ internal sealed class DomBindings : IDisposable
             InterfaceKind.InputEvent => "(function InputEvent(type, init) { return __nctConstructEvent(type, init, 'InputEvent'); })",
             InterfaceKind.CompositionEvent => "(function CompositionEvent(type, init) { return __nctConstructEvent(type, init, 'CompositionEvent'); })",
             InterfaceKind.MediaQueryListEvent => "(function MediaQueryListEvent(type, init) { return __nctConstructEvent(type, init, 'MediaQueryListEvent'); })",
+            InterfaceKind.StorageEvent => "(function StorageEvent(type, init) { return __nctConstructEvent(type, init, 'StorageEvent'); })",
             InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
             InterfaceKind.AnimationEvent => "(function AnimationEvent(type, init) { return __nctConstructEvent(type, init, 'AnimationEvent'); })",
             InterfaceKind.DOMException => "(function DOMException(message, name) { if (!new.target) throw new TypeError('DOMException constructor: use new.'); var codes = {IndexSizeError:1,DOMStringSizeError:2,HierarchyRequestError:3,WrongDocumentError:4,InvalidCharacterError:5,NoDataAllowedError:6,NoModificationAllowedError:7,NotFoundError:8,NotSupportedError:9,InUseAttributeError:10,InvalidStateError:11,SyntaxError:12,InvalidModificationError:13,NamespaceError:14,InvalidAccessError:15,ValidationError:16,TypeMismatchError:17,SecurityError:18,NetworkError:19,AbortError:20,URLMismatchError:21,QuotaExceededError:22,TimeoutError:23,InvalidNodeTypeError:24,DataCloneError:25}; var o = {}; Object.setPrototypeOf(o, DOMException.prototype); o.message = message === undefined ? '' : String(message); o.name = name === undefined ? 'Error' : String(name); o.code = codes[o.name] || 0; return o; })",
@@ -14241,6 +14501,19 @@ internal sealed class DomBindings : IDisposable
                 state.ElapsedTime = InitNumber(ctx, init, "elapsedTime", 0);
                 state.PseudoElement = InitString(ctx, init, "pseudoElement", "");
             }
+            if (kind == "StorageEvent")
+            {
+                state.StorageKey = InitNullableString(ctx, init, "key");
+                state.StorageOldValue = InitNullableString(ctx, init, "oldValue");
+                state.StorageNewValue = InitNullableString(ctx, init, "newValue");
+                state.StorageUrl = InitString(ctx, init, "url", "");
+                var area = GetNamedProp(ctx, init, "storageArea");
+                if (area != IntPtr.Zero && JSValueIsObject(ctx, area))
+                {
+                    state.StorageAreaValue = area;
+                    JSValueProtect(ctx, area);
+                }
+            }
         }
         var cls = kind switch
         {
@@ -14254,6 +14527,7 @@ internal sealed class DomBindings : IDisposable
             "CompositionEvent" => compositionEventClass,
             "AnimationEvent" => animationEventClass,
             "MediaQueryListEvent" => mediaQueryListEventClass,
+            "StorageEvent" => storageEventClass,
             _ => eventClass,
         };
         var obj = JSObjectMake(ctx, cls, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
@@ -17529,6 +17803,8 @@ internal sealed class DomBindings : IDisposable
                 _ => false,
             });
         }
+        if (name == "Storage")
+            return JSValueMakeBoolean(ctx, StorageHolderOf(obj) is not null);
         EventState? state = null;
         try { state = EventStateOf(obj); } catch (InvalidCastException) { }
         if (state is not null)
@@ -17547,6 +17823,7 @@ internal sealed class DomBindings : IDisposable
                 "CompositionEvent" => state.Kind == "CompositionEvent",
                 "AnimationEvent" => state.Kind == "AnimationEvent",
                 "MediaQueryListEvent" => state.Kind == "MediaQueryListEvent",
+                "StorageEvent" => state.Kind == "StorageEvent",
                 _ => false
             });
         if (name is "DOMException" or "CustomElementRegistry")
