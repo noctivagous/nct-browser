@@ -20541,6 +20541,141 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("281: skipped (no Lexbor/JSC)");
 
+// ---------------------------------------------------------------------
+// 282: Fetch Headers surface (checklist-fetch-headers.md, live
+// fetch.spec.whatwg.org text 2026-12-09): the §5.1 guard model and
+// method semantics, the §2.2.2 header-list tables, name/value
+// normalisation, and sort-and-combine. Script probes pin the reachable
+// guards (none via Headers, request via Request, response via
+// Response, immutable via Response.error); the unreachable
+// request-no-cors guard and every table are pinned at C# level against
+// FetchHeaderRules, which shares the bridge's exact decision.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var m282 = new MiniHttpServer(path => path switch
+    {
+        "/multi" => (200, "Content-Type: text/plain\r\nX-Multi: 1\r\nX-Multi: 2", "m"),
+        _ => (200, "Content-Type: text/html", "<title>282</title>"),
+    });
+    var fetch282 = new PageFetcher();
+    using var view282 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetch282), fetch282, networkGrant);
+    await view282.NavigateAsync(new Uri($"http://127.0.0.1:{m282.Port}/"));
+    string S282(string s) => view282.Evaluate(s) as string ?? "";
+    async Task<string?> T282(string script)
+    {
+        view282.Evaluate("window.__x282 = 'pending';" + script);
+        for (int i = 0; i < 200; i++)
+        {
+            view282.PumpScriptTasks();
+            if (view282.Evaluate("window.__x282") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check(S282("(function(){var o='';var h=new Headers();try{h.get('bad name');o+='N';}catch(e){o+=e.name;}try{h.has('bad name');o+='N';}catch(e){o+=e.name;}try{h.delete('bad name');o+='N';}catch(e){o+=e.name;}o+='|'+h.get('missing');o+='|'+h.has('missing');return o;})()")
+        == "TypeErrorTypeErrorTypeError|null|false", "282: get/has/delete throw TypeError on an invalid name, null/false when absent");
+    Check(S282("(function(){var h=new Headers();h.append('X-T','  v \\r\\n');var o=h.get('x-t');h.set('X-U','\\t a \\t');o+='|'+h.get('x-u');try{h.append('X-V','a\\nb');o+='|NO-THROW';}catch(e){o+='|'+e.name;}h.set('X-W','\\r\\n');o+='|'+h.get('x-w');return o;})()")
+        == "v|a|TypeError|", "282: values normalize HTTP whitespace at both ends; interior newlines throw");
+    Check(S282("(function(){var h=new Headers();h.append('set-cookie','a=1');h.append('set-cookie','b=2');h.append('x-a','1');var fe=[];h.forEach(function(v,k){fe.push(k+'='+v);});return [...h.entries()].length+'|'+h.get('set-cookie')+'|'+JSON.stringify(h.getSetCookie())+'|'+fe.join(',');})()")
+        == "3|a=1, b=2|[\"a=1\",\"b=2\"]|set-cookie=a=1,set-cookie=b=2,x-a=1", "282: set-cookie stays one entry per value in iteration but combines in get");
+    Check(S282("(function(){var names=['accept-charset','accept-encoding','access-control-request-headers','access-control-request-method','connection','content-length','cookie','cookie2','date','dnt','expect','host','keep-alive','origin','referer','set-cookie','te','trailer','transfer-encoding','upgrade','via','proxy-foo','sec-foo'];var r=new Request('http://127.0.0.1:9/x');var d=0;for(var i=0;i<names.length;i++){r.headers.append(names[i],'1');if(!r.headers.has(names[i]))d++;}var o=''+d;r.headers.append('x-http-method-override','TRACE');o+='|'+r.headers.has('x-http-method-override');r.headers.append('x-http-method-override','GET');o+='|'+r.headers.has('x-http-method-override');r.headers.set('cookie','x=1');o+='|'+r.headers.has('cookie');r.headers.append('x-ok','1');o+='|'+r.headers.has('x-ok');r.headers.delete('x-ok');o+='|'+r.headers.has('x-ok');r.headers.delete('cookie');o+='|no-throw';return o;})()")
+        == "23|false|true|false|true|false|no-throw", "282: the request guard drops every forbidden name (TRACE-override included) and keeps the rest");
+    Check(S282("(function(){var r=new Response('x',{headers:{'set-cookie':'a=1','set-cookie2':'b=2','x-k':'v'}});var o=r.headers.has('set-cookie')+'|'+r.headers.has('set-cookie2')+'|'+r.headers.get('x-k');r.headers.append('set-cookie','c=3');o+='|'+r.headers.has('set-cookie');r.headers.set('x-k','w');o+='|'+r.headers.get('x-k');r.headers.delete('x-k');o+='|'+r.headers.has('x-k');return o;})()")
+        == "false|false|v|false|w|false", "282: the response guard drops set-cookie/set-cookie2 and mutates the rest");
+    Check(S282("(function(){var e=Response.error();var o='';try{e.headers.append('a','b');o+='A';}catch(er){o+=er.name;}try{e.headers.delete('a');o+='D';}catch(er){o+=er.name;}try{e.headers.set('a','b');o+='S';}catch(er){o+=er.name;}return o;})()")
+        == "TypeErrorTypeErrorTypeError", "282: the immutable guard throws on append/delete/set");
+    Check(S282("(function(){var h=new Headers([['x-a','1'],['x-a','2'],['b','3']]);var c=new Headers(h);var o=c.get('x-a')+'|'+[...c.entries()].length+'|'+c.get('b');var q=new Request('http://127.0.0.1:9/x',{headers:new Headers({'cookie':'c=1','x-k':'v'})});o+='|'+q.headers.get('cookie')+'|'+q.headers.get('x-k');return o;})()")
+        == "1, 2|2|3|null|v", "282: a Headers init fills through iteration (combined) and the request guard");
+    Check(S282("(function(){var o='';try{new Headers([['a']]);o+='N1';}catch(e){o+=e.name;}try{new Headers([['a','b','c']]);o+='N2';}catch(e){o+=e.name;}try{new Headers([[ 'a','b' ]]);o+='|ok';}catch(e){o+='|'+e.name;}return o;})()")
+        == "TypeErrorTypeError|ok", "282: sequence init items must be [name, value] pairs");
+    Check(await T282("(function(){var x=new XMLHttpRequest();x.onload=function(){window.__x282=x.getAllResponseHeaders()+'::'+x.getResponseHeader('x-multi');};x.open('GET','/multi');x.send();})()")
+        == "connection: close\r\ncontent-length: 1\r\ncontent-type: text/plain\r\nx-multi: 1, 2\r\n::1, 2", "282: XHR serializes the sort-and-combined list (duplicates combined)");
+    string[] forbidden282 = ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method", "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "via"];
+    Check(forbidden282.All(n => FetchHeaderRules.IsForbiddenRequestHeader(n, "anything"))
+        && FetchHeaderRules.IsForbiddenRequestHeader("proxy-foo", "1") && FetchHeaderRules.IsForbiddenRequestHeader("sec-foo", "1") && FetchHeaderRules.IsForbiddenRequestHeader("proxy-", "1")
+        && !FetchHeaderRules.IsForbiddenRequestHeader("proxy", "1") && !FetchHeaderRules.IsForbiddenRequestHeader("x-proxy-foo", "1") && !FetchHeaderRules.IsForbiddenRequestHeader("accept", "1") && !FetchHeaderRules.IsForbiddenRequestHeader("x-ok", "1"),
+        "282: the forbidden request-header table (21 names plus proxy-/sec- prefixes, near-misses kept)");
+    Check(FetchHeaderRules.IsForbiddenRequestHeader("x-http-method-override", "TRACE")
+        && FetchHeaderRules.IsForbiddenRequestHeader("x-http-method", "track")
+        && FetchHeaderRules.IsForbiddenRequestHeader("x-method-override", "PUT, TRACE")
+        && FetchHeaderRules.IsForbiddenRequestHeader("x-http-method-override", "\"a,b\", CONNECT")
+        && !FetchHeaderRules.IsForbiddenRequestHeader("x-http-method-override", "GET")
+        && !FetchHeaderRules.IsForbiddenRequestHeader("x-http-method-override", "")
+        && !FetchHeaderRules.IsForbiddenRequestHeader("x-http-method-override", "\"TRACE\"")
+        && FetchHeaderRules.SplitHeaderValue("\"a,b\", TRACE").SequenceEqual(["\"a,b\"", "TRACE"]),
+        "282: the X-HTTP-Method-* family is forbidden only with a forbidden method value (quoted commas split correctly)");
+    Check(new[] { "accept", "accept-language", "content-language", "content-type" }.All(FetchHeaderRules.IsNoCorsSafelistedRequestHeaderName)
+        && !FetchHeaderRules.IsNoCorsSafelistedRequestHeaderName("range") && !FetchHeaderRules.IsNoCorsSafelistedRequestHeaderName("x-custom")
+        && FetchHeaderRules.IsPrivilegedNoCorsRequestHeaderName("range") && !FetchHeaderRules.IsPrivilegedNoCorsRequestHeaderName("accept")
+        && new[] { "cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma" }.All(FetchHeaderRules.IsCorsSafelistedResponseHeaderName)
+        && !FetchHeaderRules.IsCorsSafelistedResponseHeaderName("set-cookie") && !FetchHeaderRules.IsCorsSafelistedResponseHeaderName("x-custom"),
+        "282: the no-CORS, privileged no-CORS, and CORS-safelisted response-header name tables");
+    Check(FetchHeaderRules.IsCorsSafelistedRequestHeader("accept", "text/html")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("accept", "a\"b")
+        && FetchHeaderRules.IsCorsSafelistedRequestHeader("accept-language", "en-US")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("accept-language", "en/us")
+        && FetchHeaderRules.IsCorsSafelistedRequestHeader("content-language", "fr")
+        && FetchHeaderRules.IsCorsSafelistedRequestHeader("content-type", "text/plain")
+        && FetchHeaderRules.IsCorsSafelistedRequestHeader("content-type", "TEXT/PLAIN")
+        && FetchHeaderRules.IsCorsSafelistedRequestHeader("content-type", "text/plain;x=y")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("content-type", "application/json")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("content-type", "text/html")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("content-type", new string('a', 129))
+        && FetchHeaderRules.IsCorsSafelistedRequestHeader("range", "bytes=0-100")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("range", "bytes=-500")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("range", "bytes=0-1,2-3")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("range", "items=0-1")
+        && !FetchHeaderRules.IsCorsSafelistedRequestHeader("x-custom", "v"),
+        "282: the CORS-safelisted request-header value conditions (length, unsafe bytes, language alphabet, MIME essence, single range)");
+    Check(FetchHeaderRules.IsCorsUnsafeRequestHeaderByte('"') && FetchHeaderRules.IsCorsUnsafeRequestHeaderByte('(') && FetchHeaderRules.IsCorsUnsafeRequestHeaderByte(':') && FetchHeaderRules.IsCorsUnsafeRequestHeaderByte((char)0x1f) && FetchHeaderRules.IsCorsUnsafeRequestHeaderByte((char)0x7f)
+        && !FetchHeaderRules.IsCorsUnsafeRequestHeaderByte(' ') && !FetchHeaderRules.IsCorsUnsafeRequestHeaderByte('a') && !FetchHeaderRules.IsCorsUnsafeRequestHeaderByte('\t'),
+        "282: the CORS-unsafe request-header byte table (spot checks)");
+    Check(FetchHeaderRules.SortAndCombine([new("b", "2"), new("a", "1"), new("b", "3"), new("set-cookie", "s1"), new("set-cookie", "s2")])
+            .SequenceEqual([new KeyValuePair<string, string>("a", "1"), new("b", "2, 3"), new("set-cookie", "s1"), new("set-cookie", "s2")])
+        && FetchHeaderRules.GetCombined([new KeyValuePair<string, string>("x-multi", "1"), new("X-Multi", "2")], "x-multi") == "1, 2"
+        && FetchHeaderRules.GetCombined([new KeyValuePair<string, string>("a", "1")], "missing") is null,
+        "282: sort-and-combine orders, combines (set-cookie excepted), and get-combines case-insensitively");
+    List<KeyValuePair<string, string>> L282(params (string Name, string Value)[] items) =>
+        items.Select(p => new KeyValuePair<string, string>(p.Name, p.Value)).ToList();
+    var guard282 = L282(("cookie", "c=1"));
+    Check(FetchHeaderRules.TryAppend("immutable", guard282, "a", "b") == FetchHeaderRules.HeaderMutation.Immutable
+        && FetchHeaderRules.TryAppend("none", guard282, "bad name", "b") == FetchHeaderRules.HeaderMutation.InvalidName
+        && FetchHeaderRules.TryAppend("none", guard282, "a", "x\ny") == FetchHeaderRules.HeaderMutation.InvalidValue
+        && FetchHeaderRules.TryAppend("none", guard282, "a", "  v \r\n") == FetchHeaderRules.HeaderMutation.Applied && guard282.Last().Value == "v"
+        && FetchHeaderRules.TryAppend("request", guard282, "cookie", "d=2") == FetchHeaderRules.HeaderMutation.Ignored && guard282.Count(h => h.Key == "cookie") == 1
+        && FetchHeaderRules.TryAppend("request", guard282, "x-http-method-override", "TRACE") == FetchHeaderRules.HeaderMutation.Ignored
+        && FetchHeaderRules.TryAppend("request", guard282, "x-http-method-override", "GET") == FetchHeaderRules.HeaderMutation.Applied
+        && FetchHeaderRules.TryAppend("response", guard282, "set-cookie", "e=3") == FetchHeaderRules.HeaderMutation.Ignored && !guard282.Any(h => h.Key == "set-cookie")
+        && FetchHeaderRules.TrySet("none", guard282, "a", "w") == FetchHeaderRules.HeaderMutation.Applied
+        && FetchHeaderRules.TryDelete("request", guard282, "cookie") == FetchHeaderRules.HeaderMutation.Ignored && guard282.Any(h => h.Key == "cookie")
+        && FetchHeaderRules.TryDelete("response", L282(("set-cookie", "s=1")), "set-cookie") == FetchHeaderRules.HeaderMutation.Ignored
+        && FetchHeaderRules.TryDelete("none", guard282, "bad name") == FetchHeaderRules.HeaderMutation.InvalidName
+        && FetchHeaderRules.TryDelete("immutable", guard282, "a") == FetchHeaderRules.HeaderMutation.Immutable
+        && FetchHeaderRules.TrySet("immutable", guard282, "a", "b") == FetchHeaderRules.HeaderMutation.Immutable,
+        "282: guard plumbing for none/immutable/request/response (validation order, silent ignores keep the list)");
+    var nocors282 = L282(("accept", new string('a', 120)), ("range", "bytes=0-1"));
+    Check(FetchHeaderRules.TryAppend("request-no-cors", nocors282, "accept", "b") == FetchHeaderRules.HeaderMutation.Applied
+        && nocors282.Any(h => h.Key == "accept" && h.Value == new string('a', 120)) && nocors282.Any(h => h.Key == "accept" && h.Value == "b")
+        && !nocors282.Any(h => h.Key == "range")
+        && FetchHeaderRules.TryAppend("request-no-cors", nocors282, "x-custom", "v") == FetchHeaderRules.HeaderMutation.Ignored
+        && FetchHeaderRules.TryAppend("request-no-cors", nocors282, "range", "bytes=2-3") == FetchHeaderRules.HeaderMutation.Ignored,
+        "282: request-no-cors append combines into the temporary value and drops privileged names");
+    var nocorsLen282 = L282(("accept", new string('a', 120)));
+    Check(FetchHeaderRules.TryAppend("request-no-cors", nocorsLen282, "accept", new string('b', 20)) == FetchHeaderRules.HeaderMutation.Ignored && nocorsLen282.Count == 1
+        && FetchHeaderRules.TryAppend("request-no-cors", nocorsLen282, "accept", "bbbbb") == FetchHeaderRules.HeaderMutation.Applied
+        && FetchHeaderRules.TrySet("request-no-cors", L282(), "content-type", "text/plain") == FetchHeaderRules.HeaderMutation.Applied
+        && FetchHeaderRules.TrySet("request-no-cors", L282(), "content-type", "application/json") == FetchHeaderRules.HeaderMutation.Ignored
+        && FetchHeaderRules.TrySet("request-no-cors", L282(), "content-type", new string('c', 200)) == FetchHeaderRules.HeaderMutation.Ignored,
+        "282: request-no-cors enforces the 128-char combined cap on append and the pair check on set");
+    var nocorsDel282 = L282(("content-type", "text/plain"), ("x-custom", "v"), ("range", "bytes=0-1"));
+    Check(FetchHeaderRules.TryDelete("request-no-cors", nocorsDel282, "content-type") == FetchHeaderRules.HeaderMutation.Applied && !nocorsDel282.Any(h => h.Key == "content-type")
+        && FetchHeaderRules.TryDelete("request-no-cors", nocorsDel282, "x-custom") == FetchHeaderRules.HeaderMutation.Ignored && nocorsDel282.Any(h => h.Key == "x-custom")
+        && FetchHeaderRules.TryDelete("request-no-cors", nocorsDel282, "range") == FetchHeaderRules.HeaderMutation.Applied && !nocorsDel282.Any(h => h.Key == "range"),
+        "282: request-no-cors delete keeps unsafelisted names and removes privileged ones");
+    Console.WriteLine("Browser fetch-headers checks passed");
+}
+else Console.WriteLine("282: skipped (no Lexbor/JSC)");
+
 
 
 

@@ -4093,34 +4093,17 @@ internal sealed class DomBindings : IDisposable
         return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as ResponseHolder)?.State;
     }
 
-    /// <summary>A Fetch header name: a non-empty HTTP token.</summary>
-    private static bool IsHeaderName(string name) =>
-        name.Length > 0 && name.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9'
-            or '!' or '#' or '$' or '%' or '&' or '\'' or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~');
-
-    /// <summary>The Fetch forbidden request-header names: silently
-    /// dropped under the "request" guard (and in XHR
-    /// setRequestHeader), never an error.</summary>
-    private static bool IsForbiddenRequestHeader(string lowerName) =>
-        lowerName is "accept-charset" or "accept-encoding" or "access-control-request-headers"
-            or "access-control-request-method" or "connection" or "content-length" or "cookie" or "cookie2"
-            or "date" or "dnt" or "expect" or "host" or "keep-alive" or "origin" or "referer"
-            or "set-cookie" or "te" or "trailer" or "transfer-encoding" or "upgrade" or "via"
-            || lowerName.StartsWith("proxy-", StringComparison.Ordinal)
-            || lowerName.StartsWith("sec-", StringComparison.Ordinal);
-
-    private static string? AppendHeader(HeadersState state, string name, string value)
-    {
-        if (state.Guard == "immutable") return "headers: this Headers list is immutable.";
-        var lower = name.ToLowerInvariant();
-        if (!IsHeaderName(name)) return $"headers: '{name}' is not a valid header name.";
-        if (value.Any(c => c is '\0' or '\r' or '\n')) return "headers: value contains a forbidden byte.";
-        var normalized = value.Trim(' ', '\t');
-        if (state.Guard == "request" && IsForbiddenRequestHeader(lower)) return null;
-        if (state.Guard == "response" && lower is "set-cookie" or "set-cookie2") return null;
-        state.Entries.Add(new(lower, normalized));
-        return null;
-    }
+    /// <summary>Fetch "append a header" over the state's list. Null
+    /// means done or silently ignored; a string is the TypeError
+    /// message. The decision lives in FetchHeaderRules.</summary>
+    private static string? AppendHeader(HeadersState state, string name, string value) =>
+        FetchHeaderRules.TryAppend(state.Guard, state.Entries, name, value) switch
+        {
+            FetchHeaderRules.HeaderMutation.InvalidName => $"headers: '{name}' is not a valid header name.",
+            FetchHeaderRules.HeaderMutation.InvalidValue => "headers: value contains a forbidden byte.",
+            FetchHeaderRules.HeaderMutation.Immutable => "headers: this Headers list is immutable.",
+            _ => null,
+        };
 
     /// <summary>Fills a Headers list from a HeadersInit: a Headers
     /// instance (copied verbatim), a sequence of [name, value]
@@ -4131,7 +4114,10 @@ internal sealed class DomBindings : IDisposable
     {
         if (HeadersOf(init) is { } source)
         {
-            state.Entries.AddRange(source.Entries);
+            // A Headers init fills through iteration (the sorted and
+            // combined pairs), so the target guard filters each entry.
+            foreach (var entry in FetchHeaderRules.SortAndCombine(source.Entries))
+                if (AppendHeader(state, entry.Key, entry.Value) is { } error) return error;
             return null;
         }
         if (!JSValueIsObject(ctx, init)) return "headers (expected an object, a sequence of pairs, or a Headers instance).";
@@ -4143,6 +4129,9 @@ internal sealed class DomBindings : IDisposable
             {
                 var pair = JSObjectGetPropertyAtIndex(ctx, init, (uint)i, out _);
                 if (!JSValueIsObject(ctx, pair)) return "headers (sequence items must be [name, value] pairs).";
+                var pairLength = GetNamedProp(ctx, pair, "length");
+                if (!JSValueIsNumber(ctx, pairLength) || (int)JSValueToNumber(ctx, pairLength, out _) != 2)
+                    return "headers (sequence items must be [name, value] pairs).";
                 var name = ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 0, out _));
                 var value = ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, pair, 1, out _));
                 if (AppendHeader(state, name, value) is { } error) return error;
@@ -4154,13 +4143,11 @@ internal sealed class DomBindings : IDisposable
         return null;
     }
 
-    /// <summary>The Fetch sorted-and-combined view: one entry per
-    /// name, values joined with ", ", ordered by name.</summary>
+    /// <summary>The Fetch sorted-and-combined view over the state's
+    /// list (set-cookie stays one entry per value). Rules live in
+    /// FetchHeaderRules.</summary>
     private static List<KeyValuePair<string, string>> SortedHeaders(HeadersState state) =>
-        state.Entries.GroupBy(h => h.Key, StringComparer.Ordinal)
-            .Select(g => new KeyValuePair<string, string>(g.Key, string.Join(", ", g.Select(h => h.Value))))
-            .OrderBy(h => h.Key, StringComparer.Ordinal)
-            .ToList();
+        FetchHeaderRules.SortAndCombine(state.Entries);
 
     private IntPtr MakeHeadersObject(HeadersState state)
     {
@@ -4236,17 +4223,25 @@ internal sealed class DomBindings : IDisposable
         finally { JSStringRelease(source); }
     }
 
+    /// <summary>Fetch delete: validate (name, "") — an invalid name
+    /// throws — then apply the guard: request/response guards keep
+    /// their forbidden names, request-no-cors keeps names outside its
+    /// safelist and privilege sets.</summary>
     private static IntPtr CallHeadersDelete(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         if (HeadersOf(thisObject) is { } state && count >= 1)
         {
-            if (state.Guard == "immutable")
+            var name = ToManagedString(ctx, ReadArg(arguments, 0));
+            switch (FetchHeaderRules.TryDelete(state.Guard, state.Entries, name))
             {
-                exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: this Headers list is immutable.");
-                return JSValueMakeUndefined(ctx);
+                case FetchHeaderRules.HeaderMutation.InvalidName:
+                    exception = MakeNamedErrorStatic(ctx, "TypeError", $"headers: '{name}' is not a valid header name.");
+                    break;
+                case FetchHeaderRules.HeaderMutation.Immutable:
+                    exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: this Headers list is immutable.");
+                    break;
             }
-            state.Entries.RemoveAll(h => h.Key == ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant());
         }
         return JSValueMakeUndefined(ctx);
     }
@@ -4255,19 +4250,31 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         if (HeadersOf(thisObject) is not { } state || count < 1) return JSValueMakeNull(ctx);
-        var name = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
-        var values = state.Entries.Where(h => h.Key == name).Select(h => h.Value).ToList();
-        return values.Count == 0 ? JSValueMakeNull(ctx) : MakeString(ctx, string.Join(", ", values));
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        if (!FetchHeaderRules.IsHeaderName(name))
+        {
+            exception = MakeNamedErrorStatic(ctx, "TypeError", $"headers: '{name}' is not a valid header name.");
+            return JSValueMakeUndefined(ctx);
+        }
+        return FetchHeaderRules.GetCombined(state.Entries, name) is { } combined
+            ? MakeString(ctx, combined) : JSValueMakeNull(ctx);
     }
 
     private static IntPtr CallHeadersHas(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         if (HeadersOf(thisObject) is not { } state || count < 1) return JSValueMakeBoolean(ctx, false);
-        var name = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
-        return JSValueMakeBoolean(ctx, state.Entries.Any(h => h.Key == name));
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        if (!FetchHeaderRules.IsHeaderName(name))
+        {
+            exception = MakeNamedErrorStatic(ctx, "TypeError", $"headers: '{name}' is not a valid header name.");
+            return JSValueMakeUndefined(ctx);
+        }
+        return JSValueMakeBoolean(ctx, state.Entries.Any(h => h.Key == name.ToLowerInvariant()));
     }
 
+    /// <summary>Fetch set: normalize, validate, apply the guard
+    /// (request-no-cors tests the pair), then replace-first.</summary>
     private static IntPtr CallHeadersSet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -4275,21 +4282,16 @@ internal sealed class DomBindings : IDisposable
         {
             var name = ToManagedString(ctx, ReadArg(arguments, 0));
             var value = ToManagedString(ctx, ReadArg(arguments, 1));
-            var lower = name.ToLowerInvariant();
-            if (!IsHeaderName(name) || value.Any(c => c is '\0' or '\r' or '\n'))
+            switch (FetchHeaderRules.TrySet(state.Guard, state.Entries, name, value))
             {
-                exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: invalid name or value.");
-                return JSValueMakeUndefined(ctx);
+                case FetchHeaderRules.HeaderMutation.InvalidName:
+                case FetchHeaderRules.HeaderMutation.InvalidValue:
+                    exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: invalid name or value.");
+                    break;
+                case FetchHeaderRules.HeaderMutation.Immutable:
+                    exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: this Headers list is immutable.");
+                    break;
             }
-            if (state.Guard == "immutable")
-            {
-                exception = MakeNamedErrorStatic(ctx, "TypeError", "headers: this Headers list is immutable.");
-                return JSValueMakeUndefined(ctx);
-            }
-            if (state.Guard == "request" && IsForbiddenRequestHeader(lower)) return JSValueMakeUndefined(ctx);
-            if (state.Guard == "response" && lower is "set-cookie" or "set-cookie2") return JSValueMakeUndefined(ctx);
-            state.Entries.RemoveAll(h => h.Key == lower);
-            state.Entries.Add(new(lower, value.Trim(' ', '\t')));
         }
         return JSValueMakeUndefined(ctx);
     }
@@ -4906,8 +4908,11 @@ internal sealed class DomBindings : IDisposable
         {
             if (HeadersOf(headersProp) is { } source)
             {
+                // A Headers init fills through the target guard, as the
+                // standard's fill prescribes (forbidden names drop out).
                 state.Headers.Entries.Clear();
-                state.Headers.Entries.AddRange(source.Entries.Where(h => !(state.Headers.Guard == "request" && IsForbiddenRequestHeader(h.Key))));
+                foreach (var entry in FetchHeaderRules.SortAndCombine(source.Entries))
+                    if (AppendHeader(state.Headers, entry.Key, entry.Value) is { } copyError) return copyError;
             }
             else
             {
@@ -20692,9 +20697,9 @@ internal sealed class DomBindings : IDisposable
         }
         var name = ToManagedString(ctx, ReadArg(arguments, 0));
         var value = ToManagedString(ctx, ReadArg(arguments, 1));
-        // Forbidden header names are silently ignored, as with the
-        // Fetch request guard.
-        if (IsForbiddenRequestHeader(name.ToLowerInvariant())) return JSValueMakeUndefined(ctx);
+        // Forbidden request-headers are silently ignored, as with the
+        // Fetch request guard (name and value).
+        if (FetchHeaderRules.IsForbiddenRequestHeader(name, FetchHeaderRules.NormalizeHeaderValue(value))) return JSValueMakeUndefined(ctx);
         var existing = state.RequestHeaders.FindIndex(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase));
         if (existing >= 0) state.RequestHeaders[existing] = new(name, state.RequestHeaders[existing].Value + ", " + value);
         else state.RequestHeaders.Add(new(name, value));
@@ -20737,10 +20742,11 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var state = XhrOf(thisObject);
         if (state is null || state.ReadyState < 2) return MakeString(ctx, "");
-        var text = string.Concat(state.ResponseHeaders
-            .Where(h => !h.Key.Equals("set-cookie", StringComparison.OrdinalIgnoreCase) && !h.Key.Equals("set-cookie2", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(h => h.Key, StringComparer.OrdinalIgnoreCase)
-            .Select(h => $"{h.Key.ToLowerInvariant()}: {h.Value}\r\n"));
+        // XHR serializes the Fetch sort-and-combined list, minus the
+        // forbidden response-header names.
+        var text = string.Concat(FetchHeaderRules.SortAndCombine(state.ResponseHeaders)
+            .Where(h => !FetchHeaderRules.IsForbiddenResponseHeaderName(h.Key))
+            .Select(h => $"{h.Key}: {h.Value}\r\n"));
         return MakeString(ctx, text);
     }
 
