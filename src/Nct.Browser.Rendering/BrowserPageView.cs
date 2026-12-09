@@ -1146,35 +1146,49 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>Diagnostics from child-frame loading (debug surface).</summary>
     public IReadOnlyList<string> FrameDiagnostics => current?.FrameDiagnostics ?? [];
 
-    /// <summary>Starts the iframe pilot's collection pass: each
-    /// iframe with a src is fetched through the parent context's
-    /// checked transport — SAME-ORIGIN children only in this pilot
-    /// (a cross-origin child is diagnosed and left empty) — parsed
-    /// and styled, ready for Relayout to size and paint. Child
-    /// scripts do not run in the pilot, and the child's realm is
-    /// not exposed to the parent (each engine owns a separate
-    /// JavaScript context group, so no live object can cross;
-    /// contentDocument/contentWindow read as null).</summary>
+    /// <summary>Starts the iframe pilot's collection pass. What loads
+    /// is decided by the page's browsing-context bridge
+    /// (PermitsNavigation owns the same-origin/self-URL policy);
+    /// each permitted child is fetched through the parent context's
+    /// checked transport — a refused child is diagnosed and left
+    /// empty — parsed and styled, ready for Relayout to size and
+    /// paint. An iframe with srcdoc (which wins over src) parses
+    /// the attribute bytes inline. Child scripts do not run in the
+    /// pilot, and the child's realm is not exposed to the parent
+    /// (each engine owns a separate JavaScript context group, so no
+    /// live object can cross; contentWindow reads as null while
+    /// contentDocument returns the loaded child document).</summary>
     private void StartFrameCollection(PageContext context)
     {
         if (context.Uri is not { } baseUri || context.Document is not { } document) return;
         var targets = document.Descendants(document.DocumentNode)
             .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "iframe", StringComparison.OrdinalIgnoreCase)
-                && n.GetAttribute("src") is { Length: > 0 })
-            .Select(n => (NodeId: n.Id, Src: n.GetAttribute("src")!))
+                && (n.GetAttribute("src") is { Length: > 0 } || n.GetAttribute("srcdoc") is not null))
+            .Select(n => (NodeId: n.Id, Src: n.GetAttribute("src"), Srcdoc: n.GetAttribute("srcdoc")))
             .ToArray();
         if (targets.Length == 0) return;
         context.FramesTask = Task.Run(async () =>
         {
-            foreach (var (nodeId, src) in targets)
+            foreach (var (nodeId, src, srcdoc) in targets)
             {
                 if (context.Token.IsCancellationRequested) return;
                 try
                 {
-                    var target = new Uri(baseUri, src);
-                    if (!PageOrigin.SameOrigin(baseUri, target))
+                    // srcdoc takes priority when both are specified
+                    // (process the iframe attributes, steps 1-2).
+                    if (srcdoc is not null)
                     {
-                        lock (context.ResourceGate) context.FrameDiagnostics.Add($"iframe not loaded (cross-origin frames are outside the pilot): {target}");
+                        var child = new BrowserDocumentSlot().Load(session.Parser, Encoding.UTF8.GetBytes(srcdoc), "utf-8");
+                        var srcdocSheets = await CollectChildSheetsAsync(context, child.Document, baseUri);
+                        if (context.Token.IsCancellationRequested) return;
+                        context.BrowsingContexts.StoreChild(nodeId, baseUri, child.Document, srcdocSheets);
+                        if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+                        continue;
+                    }
+                    var target = new Uri(baseUri, src!);
+                    if (!context.BrowsingContexts.PermitsNavigation(baseUri, target, out var refusal))
+                    {
+                        context.BrowsingContexts.Diagnose(refusal!);
                         continue;
                     }
                     FetchedPage fetched;
@@ -1187,19 +1201,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                                 throw new UnauthorizedAccessException("Cross-origin iframe redirects are outside the same-origin pilot.");
                         }, context.Token, cookieInitiator: context.Uri, cookieKind: CookieJar.RequestKind.Subresource);
                     }
-                    var child = new BrowserDocumentSlot().Load(session.Parser, fetched.Bytes, fetched.CharacterSet);
-                    var sheets = await CollectChildSheetsAsync(context, child.Document, fetched.FinalUri);
+                    var srcChild = new BrowserDocumentSlot().Load(session.Parser, fetched.Bytes, fetched.CharacterSet);
+                    var sheets = await CollectChildSheetsAsync(context, srcChild.Document, fetched.FinalUri);
                     if (context.Token.IsCancellationRequested) return;
-                    lock (context.ResourceGate)
-                    {
-                        context.ChildFrames[nodeId] = new ChildFrame { Uri = fetched.FinalUri, Document = child.Document, Sheets = sheets };
-                        context.FrameRevision++;
-                    }
+                    context.BrowsingContexts.StoreChild(nodeId, fetched.FinalUri, srcChild.Document, sheets);
                     if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
                 }
                 catch (Exception ex)
                 {
-                    lock (context.ResourceGate) context.FrameDiagnostics.Add($"iframe load failed ({src}): {ex.Message}");
+                    context.BrowsingContexts.Diagnose($"iframe load failed ({src ?? "srcdoc"}): {ex.Message}");
                 }
             }
         });
@@ -1853,7 +1863,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>The one state-creation path: an existing state is
     /// reused; a missing one is created and initialized from the
     /// element's attributes and content.</summary>
-    private static ControlState GetOrCreateControlState(PageContext context, BrowserDocument document, BrowserDocument.Node node, ControlKind kind)
+    private static ControlState GetOrCreateControlState(PageContext context, BrowserDocument document, BrowserDocument.Node node, ControlKind kind, string? key = null)
     {
         // The control-state dictionary is layout-owned state
         // (scrolling programme, Report 7, WS1): it is created here,
@@ -1867,10 +1877,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // path.
         lock (context.LayoutGate)
         {
-            if (context.Controls.TryGetValue(node.Id, out var state)) return state;
-            state = new ControlState { NodeId = node.Id, Kind = kind };
+            key ??= node.Id;
+            if (context.Controls.TryGetValue(key, out var state)) return state;
+            state = new ControlState { NodeId = key, Kind = kind };
             InitializeState(context, state, document, node);
-            context.Controls[node.Id] = state;
+            context.Controls[key] = state;
             return state;
         }
     }
@@ -4251,7 +4262,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this, context), new PageFontBridge(context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this, context), new PageFontBridge(context), context.BrowsingContexts);
         return context.JsEngine;
     }
 
@@ -4997,9 +5008,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private sealed class ControlBridge(BrowserPageView owner, PageContext context) : IControlBridge
     {
+        /// <summary>State for a control key, creating child-store
+        /// control state on first script touch (iframes block-out):
+        /// child controls are never walked by the page's lazy
+        /// creation, so without this their sets silently no-op and
+        /// their gets read the bare attribute. Creation takes the
+        /// LayoutGate like the page path. Page keys keep the
+        /// existing no-create semantics.</summary>
+        private ControlState? StateFor(string nodeId)
+        {
+            if (context.Controls.TryGetValue(nodeId, out var state)) return state;
+            int cut = nodeId.IndexOf('\0');
+            if (cut < 0) return null;
+            if (!context.BrowsingContexts.TryGetChildDocument(nodeId.Substring(0, cut), out var child) || child is null) return null;
+            var node = child.Descendants(child.DocumentNode).FirstOrDefault(n => n.Id == nodeId.Substring(cut + 1));
+            if (node is null || BoxGeneration.ClassifyControlNode(node) is not { } kind) return null;
+            return GetOrCreateControlState(context, child, node, kind, nodeId);
+        }
+
         public string? GetControlValue(string nodeId)
         {
-            if (!context.Controls.TryGetValue(nodeId, out var state)) return null;
+            if (StateFor(nodeId) is not { } state) return null;
             if (state.Kind == ControlKind.File) return state.FileName.Length > 0 ? "C:\\fakepath\\" + state.FileName : "";
             if (state.Kind == ControlKind.Select && context.Document is { } document
                 && document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } select)
@@ -5012,7 +5041,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public void SetControlValue(string nodeId, string value)
         {
-            if (!context.Controls.TryGetValue(nodeId, out var state)) return;
+            if (StateFor(nodeId) is not { } state) return;
             if (state.Kind == ControlKind.Select && context.Document is { } document
                 && document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } select)
             {
@@ -5040,21 +5069,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
 
         public bool? GetControlChecked(string nodeId) =>
-            context.Controls.TryGetValue(nodeId, out var state) && state.Kind is ControlKind.Checkbox or ControlKind.Radio ? state.Checked : null;
+            StateFor(nodeId) is { } state && state.Kind is ControlKind.Checkbox or ControlKind.Radio ? state.Checked : null;
 
         public void SetControlChecked(string nodeId, bool value)
         {
-            if (!context.Controls.TryGetValue(nodeId, out var state)) return;
+            if (StateFor(nodeId) is not { } state) return;
             if (state.Kind == ControlKind.Radio && value) CheckRadio(context, state);
             else state.Checked = value;
         }
 
         public int? GetControlSelectedIndex(string nodeId) =>
-            context.Controls.TryGetValue(nodeId, out var state) && state.Kind == ControlKind.Select ? state.SelectedIndex : null;
+            StateFor(nodeId) is { } state && state.Kind == ControlKind.Select ? state.SelectedIndex : null;
 
         public void SetControlSelectedIndex(string nodeId, int index)
         {
-            if (context.Controls.TryGetValue(nodeId, out var state) && state.Kind == ControlKind.Select)
+            if (StateFor(nodeId) is { } state && state.Kind == ControlKind.Select)
                 state.SelectedIndex = index;
         }
 

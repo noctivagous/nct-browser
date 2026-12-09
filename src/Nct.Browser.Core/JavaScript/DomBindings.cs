@@ -54,6 +54,22 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> wrappers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BrowserDocument.Node> seenNodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> classLists = new(StringComparer.Ordinal);
+    // ---- Child-frame scopes (iframes block-out) -------------------------
+    // Wrappers for nodes of a loaded child document live here, never
+    // in the shared dicts above: node ids are sequential per store,
+    // so a child node id collides with a page node id, and sharing
+    // would return the page's wrapper for the child's node (a
+    // plausible fake). The outer key is the child BrowserDocument;
+    // the inner key is the node id within that store. The child
+    // document objects themselves are cached per iframe node id with
+    // the child document reference they were built from, so a
+    // re-navigation (a new store) drops the stale wrappers.
+    private readonly Dictionary<BrowserDocument, Dictionary<string, IntPtr>> scopedWrappers = new();
+    private readonly Dictionary<BrowserDocument, string> childScopeIds = new();
+    private readonly Dictionary<BrowserDocument.Node, BrowserDocument> creationScopes = new();
+    private readonly Dictionary<string, IntPtr> childDocuments = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, BrowserDocument> childDocumentRefs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IntPtr> sandboxLists = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> liveCollections = new(StringComparer.Ordinal);
     private IntPtr liveCollectionClass;
     private IntPtr allCollectionClass;
@@ -855,7 +871,8 @@ internal sealed class DomBindings : IDisposable
     // Native callback delegates, rooted for the process lifetime: JSC calls
     // through these function pointers whenever script touches a wrapper.
     private static readonly GetPropertyCallback getTagName = GetTagName;
-    private static readonly GetPropertyCallback getIframeRealm = GetIframeRealm;
+    private static readonly GetPropertyCallback getContentDocument = GetContentDocument;
+    private static readonly GetPropertyCallback getContentWindow = GetContentWindow;
     private static readonly GetPropertyCallback getId = GetId;
     private static readonly SetPropertyCallback setId = SetId;
     private static readonly GetPropertyCallback getSrc = GetSrc;
@@ -1008,8 +1025,9 @@ internal sealed class DomBindings : IDisposable
     private static IntPtr GetDocumentCookie(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var bindings = TargetOf(obj)?.Bindings;
-        if (bindings?.cookies is { } jar && bindings.navigation?.CurrentUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        var target = TargetOf(obj);
+        var bindings = target?.Bindings;
+        if (bindings?.cookies is { } jar && target is not null && bindings.BaseUrlString(target) is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri))
             return MakeString(ctx, jar.GetDocumentCookie(uri));
         return MakeString(ctx, "");
     }
@@ -1017,8 +1035,9 @@ internal sealed class DomBindings : IDisposable
     private static bool SetDocumentCookie(IntPtr ctx, IntPtr obj, IntPtr name, IntPtr value, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var bindings = TargetOf(obj)?.Bindings;
-        if (bindings?.cookies is { } jar && bindings.navigation?.CurrentUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        var target = TargetOf(obj);
+        var bindings = target?.Bindings;
+        if (bindings?.cookies is { } jar && target is not null && bindings.BaseUrlString(target) is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri)
             && ToManagedString(ctx, value) is { } cookie)
             jar.SetDocumentCookie(uri, cookie);
         return true;
@@ -1278,6 +1297,13 @@ internal sealed class DomBindings : IDisposable
     private readonly WebStorage? storage;
     private readonly WebStorage? sessionStorage;
     private readonly ICanvasBridge? canvas;
+    // The child-context bridge (iframes block-out): the pilot
+    // backend in the view answers from the page's ChildFrames
+    // records; without it contentDocument reads null (the null
+    // backend refuses every navigation). Never null after
+    // construction (defaults to the null backend, on the
+    // mediaBackend pattern).
+    private readonly IBrowsingContextBridge browsingContexts;
     private IntPtr storageClass;
     private IntPtr storagePrototype;
     private IntPtr symbolCheckHelper;
@@ -1557,7 +1583,7 @@ internal sealed class DomBindings : IDisposable
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
     private bool disposed;
 
-    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null)
+    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IBrowsingContextBridge? browsingContexts = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -1577,6 +1603,7 @@ internal sealed class DomBindings : IDisposable
         this.storage = storage;
         this.sessionStorage = sessionStorage;
         this.canvas = canvas;
+        this.browsingContexts = browsingContexts ?? new NullBrowsingContextBackend();
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         TraceRej("bindings constructed and registered");
         TraceMt("registered");
@@ -2555,13 +2582,16 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        return MakeString(ctx, target?.Bindings.navigation?.CurrentUrl ?? "about:blank");
+        return MakeString(ctx, target is null ? "about:blank" : target.Bindings.BaseUrlString(target) ?? "about:blank");
     }
 
     private static IntPtr GetDocumentLocation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
+        // The child has no Window and therefore no Location
+        // (checklist flag F2): null, never the parent's object.
+        if (target?.Scope is not null) return JSValueMakeNull(ctx);
         var location = target?.Bindings.locationObject ?? IntPtr.Zero;
         return location != IntPtr.Zero ? location : JSValueMakeNull(ctx);
     }
@@ -2570,6 +2600,15 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
+        // A child document navigating would navigate the PARENT
+        // (the only navigation bridge in the pilot) — actively
+        // wrong, and spec navigation of the child is the named
+        // F8 gap. Diagnosed and dropped, never applied.
+        if (target?.Scope is not null)
+        {
+            target.Bindings.browsingContexts.Diagnose("iframe navigation from a child document is outside the pilot (dropped).");
+            return true;
+        }
         if (target?.Bindings.navigation is { } nav && ToManagedString(ctx, value) is { } url) nav.Navigate(url);
         return true;
     }
@@ -5127,10 +5166,127 @@ internal sealed class DomBindings : IDisposable
     {
         public DomBindings Bindings = bindings;
         public BrowserDocument.Node Node = node;
+        // The child document owning this node when the wrapper
+        // reaches into a loaded iframe (iframes block-out); null
+        // for page nodes. Document-scoped operations must resolve
+        // through DocOf, never bindings.document directly — a child
+        // node belongs to a different store, and the page store
+        // would answer for the wrong node (colliding ids) or throw.
+        public BrowserDocument? Scope;
     }
 
-    private IntPtr MakeWrapper(IntPtr jsClass, BrowserDocument.Node node)
+    /// <summary>The store a target's document-scoped operations run
+    /// against: the child document for iframe-reached wrappers, the
+    /// page document otherwise.</summary>
+    private BrowserDocument DocOf(Target target) => DocOfScope(target.Scope);
+
+    /// <summary>The store for an explicit scope: the child document,
+    /// or the page document for the null (page) scope.</summary>
+    internal BrowserDocument DocOfScope(BrowserDocument? scope) => scope ?? document;
+
+    /// <summary>The store owning a bare node: the node's own
+    /// document, resolved by scope. For Attr states, which hold an
+    /// owner node but no target.</summary>
+    internal BrowserDocument DocOfNode(BrowserDocument.Node node) => DocOfScope(ChildScopeOf(node));
+
+    /// <summary>The layout bridge for a target: null for
+    /// iframe-reached wrappers (iframes block-out). Child layout
+    /// lives in the child's own viewport coordinates and composing
+    /// it into the parent viewport is layout work beyond this
+    /// slice, so metrics on scoped nodes read the spec's empty
+    /// (0 / empty rect) rather than the colliding page box.</summary>
+    private IElementLayoutBridge? LayoutFor(Target? target) =>
+        target?.Scope is null ? target?.Bindings.layout : null;
+
+    /// <summary>The document base URL for a target: the child
+    /// record's URI for iframe-reached wrappers (relative URLs in
+    /// child content resolve against the child, never the parent),
+    /// the navigation's current URL for page nodes.</summary>
+    private string? BaseUrlString(Target target)
     {
+        if (target.Scope is not null && childScopeIds.TryGetValue(target.Scope, out var id)
+            && browsingContexts.TryGetChildUri(id, out var uri) && uri is not null)
+            return uri.AbsoluteUri;
+        return navigation?.CurrentUrl;
+    }
+
+    /// <summary>The control-state key for a target: control state is
+    /// per page keyed by node id, and child node ids collide with
+    /// page ids (sequential per store), so a scoped node keys under
+    /// its iframe's node id and never touches the page's entries.</summary>
+    private string ControlKeyOf(Target target) =>
+        target.Scope is null ? target.Node.Id : ChildScopeKey(target.Scope) + "\0" + target.Node.Id;
+
+    /// <summary>The stable per-child scope key: the iframe node id
+    /// whose child document this store is.</summary>
+    private string ChildScopeKey(BrowserDocument scope) =>
+        childScopeIds.TryGetValue(scope, out var id) ? id : throw new InvalidOperationException("Child scope is not registered.");
+
+    /// <summary>The child document owning a node: the store its
+    /// forest root lives in, or — for a parentless node — the store
+    /// that created it. Null means the page store. Cheap when no
+    /// child is loaded (one count check).</summary>
+    internal BrowserDocument? ChildScopeOf(BrowserDocument.Node node)
+    {
+        if (childScopeIds.Count == 0 && creationScopes.Count == 0) return null;
+        var current = node;
+        while (current.Parent is { } parent) current = parent;
+        foreach (var (doc, _) in childScopeIds)
+            if (ReferenceEquals(current, doc.DocumentNode)) return doc;
+        // A parentless node has no ancestor chain to walk: a fresh
+        // scoped node resolves by its creating store (absence means
+        // the page store — page creation records nothing).
+        if (node.Parent is null && creationScopes.TryGetValue(node, out var created)) return created;
+        return null;
+    }
+
+    /// <summary>True when two nodes live in the same store: node ids
+    /// are unique per store only, so every bare-id comparison across
+    /// wrappers must be gated on this first.</summary>
+    internal bool NodesShareStore(BrowserDocument.Node a, BrowserDocument.Node b) =>
+        ReferenceEquals(ChildScopeOf(a), ChildScopeOf(b));
+
+    /// <summary>Records the creating store of a fresh scoped node
+    /// (iframes block-out): without this a parentless child-store
+    /// node would resolve its scope as the page. Called at every
+    /// creation site with the creating target's scope; page-created
+    /// nodes record nothing. The entry is immutable truth — a node
+    /// never changes stores — so re-parenting never updates it.</summary>
+    internal void RecordCreationScope(BrowserDocument? scope, BrowserDocument.Node node)
+    {
+        if (scope is not null) creationScopes[node] = scope;
+    }
+
+    /// <summary>The listener key for a bare node: scope-namespaced
+    /// for child nodes (see ControlKeyOf), the node id otherwise.
+    /// Registration (ResolveEventTargetReceiver) already namespaces
+    /// through ControlKeyOf; dispatch namespaces here.</summary>
+    private string ListenerKeyOf(BrowserDocument.Node node) =>
+        ChildScopeOf(node) is { } scope ? ChildScopeKey(scope) + "\0" + node.Id : node.Id;
+
+    private IntPtr MakeWrapper(IntPtr jsClass, BrowserDocument.Node node) =>
+        MakeWrapper(jsClass, node, ChildScopeOf(node));
+
+    /// <summary>Wraps a node, honoring an explicit child scope (the
+    /// createElement family passes the creating target's scope;
+    /// ChildScopeOf covers every node already parented in a child
+    /// tree). Scoped nodes never touch the shared caches or
+    /// seenNodes: their ids collide with page ids, and sharing
+    /// would hand back the page's wrapper. Null scope is the
+    /// existing page path, unchanged.</summary>
+    private IntPtr MakeWrapper(IntPtr jsClass, BrowserDocument.Node node, BrowserDocument? scope)
+    {
+        if (scope is not null)
+        {
+            if (!scopedWrappers.TryGetValue(scope, out var inner))
+                scopedWrappers[scope] = inner = new(StringComparer.Ordinal);
+            if (inner.TryGetValue(node.Id, out var scoped)) return scoped;
+            var scopedHandle = GCHandle.Alloc(new Target(this, node) { Scope = scope });
+            var scopedObj = JSObjectMake(context, jsClass, GCHandle.ToIntPtr(scopedHandle));
+            JSValueProtect(context, scopedObj);
+            inner[node.Id] = scopedObj;
+            return scopedObj;
+        }
         seenNodes[node.Id] = node;
         if (wrappers.TryGetValue(node.Id, out var cached)) return cached;
         var handle = GCHandle.Alloc(new Target(this, node));
@@ -5248,6 +5404,12 @@ internal sealed class DomBindings : IDisposable
     private void MaybeUpgradeOnWrap(BrowserDocument.Node node)
     {
         if (disposed || node.Kind != BrowserNodeKind.Element || node.Name is null) return;
+        // Child-document nodes are never upgraded (iframes
+        // block-out): definitions live per realm and the child has
+        // no registry, so its elements stay unresolved. (This also
+        // keeps child ids — sequential per store — out of the
+        // page-keyed customizedElements map.)
+        if (ChildScopeOf(node) is not null) return;
         if (customizedElements.ContainsKey(node.Id) || upgradingIds.Contains(node.Id)) return;
         // Template content is inert: its elements are not
         // upgraded while they sit in a contents fragment (no
@@ -5378,6 +5540,7 @@ internal sealed class DomBindings : IDisposable
         // so an in-flight upgrade (upgradingIds, which also covers
         // the lifecycle-callback phase) qualifies alongside the
         // completed state.
+        if (target.Scope is not null) return false;
         if (!target.Bindings.customizedElements.ContainsKey(target.Node.Id)
             && !target.Bindings.upgradingIds.Contains(target.Node.Id)) return false;
         var proto = JSObjectGetPrototype(ctx, obj);
@@ -5668,13 +5831,36 @@ internal sealed class DomBindings : IDisposable
         _ => node.Namespace is null or "http://www.w3.org/1999/xhtml" ? (node.Name?.ToUpperInvariant() ?? "") : (node.Name ?? ""),
     };
 
-    /// <summary>iframe.contentDocument / contentWindow in the
-    /// pilot: the child document renders (the host loads, styles,
-    /// lays out and paints it), but its realm is not exposed —
-    /// every engine owns a separate JavaScript context group, so
-    /// no live object can cross into the parent's realm. Both
-    /// properties read as null on an iframe, undefined elsewhere.</summary>
-    private static IntPtr GetIframeRealm(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    /// <summary>iframe.contentDocument in the block-out: the real
+    /// loaded child document object (SameObject per iframe) when
+    /// the bridge holds a same-origin child, null otherwise —
+    /// cross-origin children are refused at load so never present,
+    /// and an unloaded frame has no content navigable. Document
+    /// members resolve against the child store through the
+    /// wrapper's scope (see Target.Scope); members that cannot
+    /// work without a realm read the spec's null (defaultView,
+    /// activeElement, elementFromPoint) rather than a fake.
+    /// Undefined on non-iframe receivers (existing shape).</summary>
+    private static IntPtr GetContentDocument(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !string.Equals(target.Node.Name, "iframe", StringComparison.OrdinalIgnoreCase))
+            return JSValueMakeUndefined(ctx);
+        return target.Bindings.browsingContexts.TryGetChildDocument(target.Node.Id, out var child) && child is not null
+            ? target.Bindings.WrapChildDocument(target.Node.Id, child)
+            : JSValueMakeNull(ctx);
+    }
+
+    /// <summary>iframe.contentWindow in the block-out: null, always
+    /// (checklist flag F2). A WindowProxy needs a child realm and
+    /// none exists — every engine owns a separate JavaScript context
+    /// group, so no live object can cross into the parent's realm.
+    /// Returning the parent window here would be the plausible fake
+    /// this slice exists to avoid; the bridge is where a future
+    /// shared-context-group realm plugs in. Undefined on
+    /// non-iframe receivers (existing shape).</summary>
+    private static IntPtr GetContentWindow(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
@@ -5700,7 +5886,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "width", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "width", ToManagedString(ctx, value)));
     }
 
     private static IntPtr GetIframeHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -5715,8 +5901,119 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "height", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "height", ToManagedString(ctx, value)));
     }
+
+    // HTMLIFrameElement reflections (iframes block-out): srcdoc,
+    // name, allow, allowFullscreen, referrerPolicy, loading and the
+    // obsolete align/scrolling/frameBorder/longDesc/marginHeight/
+    // marginWidth are content-attribute reflections in the same
+    // shape as the width/height pair above — the brand gate on the
+    // interface table scopes them to iframe receivers, and setters
+    // write through the receiver's own document scope. sandbox is
+    // the parsed token list (GetSandbox), not a string. Setters
+    // store only: dynamic re-navigation on attribute change is the
+    // named F8 gap (the collection pass runs once per navigation).
+    private static IntPtr GetIframeStringAttr(IntPtr ctx, IntPtr obj, string attribute)
+    {
+        var target = TargetOf(obj);
+        return MakeString(ctx, target?.Node.GetAttribute(attribute) ?? "");
+    }
+
+    private static bool SetIframeStringAttr(IntPtr ctx, IntPtr obj, IntPtr value, string attribute, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, attribute, ToManagedString(ctx, value)));
+    }
+
+    private static IntPtr GetIframeSrcdoc(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "srcdoc"); }
+    private static bool SetIframeSrcdoc(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "srcdoc", out exception); }
+    private static IntPtr GetIframeName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "name"); }
+    private static bool SetIframeName(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "name", out exception); }
+    private static IntPtr GetIframeAllow(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "allow"); }
+    private static bool SetIframeAllow(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "allow", out exception); }
+
+    private static IntPtr GetIframeAllowFullscreen(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        return JSValueMakeBoolean(ctx, target?.Node.GetAttribute("allowfullscreen") is not null);
+    }
+
+    private static bool SetIframeAllowFullscreen(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            if (JSValueToBoolean(ctx, value)) target.Bindings.DocOf(target).SetAttribute(target.Node, "allowfullscreen", "");
+            else target.Bindings.DocOf(target).RemoveAttribute(target.Node, "allowfullscreen");
+        });
+    }
+
+    /// <summary>Reflection limited to only known values: the
+    /// attribute reads back only when it case-insensitively names
+    /// a known keyword, else the empty string (missing included).
+    /// referrerPolicy's nine and loading's two keywords were read
+    /// off the standards this slice cites (referrer-policy 3.x,
+    /// urls-and-fetching lazy-loading states).</summary>
+    private static IntPtr GetIframeLimitedAttr(IntPtr ctx, IntPtr obj, string attribute, string[] known)
+    {
+        var target = TargetOf(obj);
+        var raw = target?.Node.GetAttribute(attribute);
+        if (raw is null) return MakeString(ctx, "");
+        foreach (var keyword in known)
+            if (raw.Equals(keyword, StringComparison.OrdinalIgnoreCase)) return MakeString(ctx, raw);
+        return MakeString(ctx, "");
+    }
+
+    private static readonly string[] ReferrerPolicyKeywords =
+        ["", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin",
+            "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"];
+    private static readonly string[] LoadingKeywords = ["lazy", "eager"];
+
+    private static IntPtr GetIframeReferrerPolicy(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeLimitedAttr(ctx, obj, "referrerpolicy", ReferrerPolicyKeywords); }
+    private static bool SetIframeReferrerPolicy(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "referrerpolicy", out exception); }
+    private static IntPtr GetIframeLoading(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeLimitedAttr(ctx, obj, "loading", LoadingKeywords); }
+    private static bool SetIframeLoading(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "loading", out exception); }
+
+    private static IntPtr GetIframeAlign(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "align"); }
+    private static bool SetIframeAlign(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "align", out exception); }
+    private static IntPtr GetIframeScrolling(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "scrolling"); }
+    private static bool SetIframeScrolling(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "scrolling", out exception); }
+    private static IntPtr GetIframeFrameBorder(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "frameborder"); }
+    private static bool SetIframeFrameBorder(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "frameborder", out exception); }
+    private static IntPtr GetIframeLongDesc(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "longdesc"); }
+    private static bool SetIframeLongDesc(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "longdesc", out exception); }
+    private static IntPtr GetIframeMarginHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "marginheight"); }
+    private static bool SetIframeMarginHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "marginheight", out exception); }
+    private static IntPtr GetIframeMarginWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    { exception = IntPtr.Zero; return GetIframeStringAttr(ctx, obj, "marginwidth"); }
+    private static bool SetIframeMarginWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    { return SetIframeStringAttr(ctx, obj, value, "marginwidth", out exception); }
 
     private static IntPtr GetId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
@@ -5730,7 +6027,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "id", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "id", ToManagedString(ctx, value)));
     }
 
     // The src IDL reflection for the elements whose content
@@ -5748,7 +6045,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null || !IsSrcElement(target.Node)) return JSValueMakeUndefined(ctx);
         var attribute = target.Node.GetAttribute("src");
         if (attribute is null) return MakeString(ctx, "");
-        if (target.Bindings.navigation?.CurrentUrl is { } baseUrl
+        if (target.Bindings.BaseUrlString(target) is { } baseUrl
             && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
             && Uri.TryCreate(baseUri, attribute, out var resolved))
             return MakeString(ctx, resolved.AbsoluteUri);
@@ -5760,7 +6057,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsSrcElement(target.Node)) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "src", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "src", ToManagedString(ctx, value)));
     }
 
     // The href IDL reflection for the elements whose content
@@ -5783,7 +6080,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null || !IsHrefElement(target.Node)) return JSValueMakeUndefined(ctx);
         var attribute = target.Node.GetAttribute("href");
         if (attribute is null) return MakeString(ctx, "");
-        if (target.Bindings.navigation?.CurrentUrl is { } baseUrl
+        if (target.Bindings.BaseUrlString(target) is { } baseUrl
             && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
             && Uri.TryCreate(baseUri, attribute, out var resolved))
             return MakeString(ctx, resolved.AbsoluteUri);
@@ -5795,7 +6092,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsHrefElement(target.Node)) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "href", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "href", ToManagedString(ctx, value)));
     }
 
     // S2 correction: the rel gate gains HTMLFormElement (the
@@ -5816,7 +6113,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsRelElement(target.Node)) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "rel", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "rel", ToManagedString(ctx, value)));
     }
 
     // ---- form controls: value / focus / activation through the bridge ----
@@ -5849,10 +6146,10 @@ internal sealed class DomBindings : IDisposable
     /// aggregation), for the value reflections whose IDL value is
     /// text-defined (output, and option when it carries no value
     /// attribute).</summary>
-    private static string TextContentOf(DomBindings bindings, BrowserDocument.Node node)
+    private static string TextContentOf(BrowserDocument document, BrowserDocument.Node node)
     {
         var builder = new StringBuilder();
-        foreach (var descendant in bindings.document.Descendants(node))
+        foreach (var descendant in document.Descendants(node))
             if (descendant.Kind == BrowserNodeKind.Text) builder.Append(descendant.Text);
         return builder.ToString();
     }
@@ -5893,14 +6190,14 @@ internal sealed class DomBindings : IDisposable
             if (valueName.Equals("li", StringComparison.OrdinalIgnoreCase))
                 return JSValueMakeNumber(ctx, ParseLongAttribute(target.Node, "value"));
             if (valueName.Equals("option", StringComparison.OrdinalIgnoreCase))
-                return MakeString(ctx, target.Node.GetAttribute("value") ?? TextContentOf(target.Bindings, target.Node));
+                return MakeString(ctx, target.Node.GetAttribute("value") ?? TextContentOf(target.Bindings.DocOf(target), target.Node));
             if (valueName.Equals("output", StringComparison.OrdinalIgnoreCase))
-                return MakeString(ctx, TextContentOf(target.Bindings, target.Node));
+                return MakeString(ctx, TextContentOf(target.Bindings.DocOf(target), target.Node));
         }
         if (!IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
         // The host's control state is the live value; without a bridge
         // (bare bindings), the value attribute is all there is.
-        var value = target.Bindings.controls?.GetControlValue(target.Node.Id) ?? target.Node.GetAttribute("value") ?? "";
+        var value = target.Bindings.controls?.GetControlValue(target.Bindings.ControlKeyOf(target)) ?? target.Node.GetAttribute("value") ?? "";
         return MakeString(ctx, value);
     }
 
@@ -5912,7 +6209,7 @@ internal sealed class DomBindings : IDisposable
         if (IsGauge(target.Node))
         {
             double number = JSValueToNumber(ctx, value, out _);
-            return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "value",
+            return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "value",
                 number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         }
         // The setter half of the S2 value population extension:
@@ -5921,11 +6218,11 @@ internal sealed class DomBindings : IDisposable
         if (target.Node.Name is { } setName)
         {
             if (setName.Equals("data", StringComparison.OrdinalIgnoreCase) || setName.Equals("option", StringComparison.OrdinalIgnoreCase))
-                return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "value", ToManagedString(ctx, value)));
+                return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "value", ToManagedString(ctx, value)));
             if (setName.Equals("li", StringComparison.OrdinalIgnoreCase))
             {
                 var number = (long)JSValueToNumber(ctx, value, out _);
-                return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "value",
+                return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "value",
                     number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
             }
             if (setName.Equals("output", StringComparison.OrdinalIgnoreCase))
@@ -5933,7 +6230,7 @@ internal sealed class DomBindings : IDisposable
                 var outputText = ToManagedString(ctx, value);
                 return Guard(ctx, ref exception, () =>
                 {
-                    var document = target.Bindings.document;
+                    var document = target.Bindings.DocOf(target);
                     foreach (var child in target.Node.Children) document.Remove(target.Node, child);
                     if (outputText.Length > 0) document.Insert(target.Node, document.CreateText(outputText));
                 });
@@ -5941,8 +6238,8 @@ internal sealed class DomBindings : IDisposable
         }
         if (!IsFormControl(target.Node)) return false;
         var text = ToManagedString(ctx, value);
-        if (target.Bindings.controls is { } bridge) bridge.SetControlValue(target.Node.Id, text);
-        else target.Bindings.document.SetAttribute(target.Node, "value", text);
+        if (target.Bindings.controls is { } bridge) bridge.SetControlValue(target.Bindings.ControlKeyOf(target), text);
+        else target.Bindings.DocOf(target).SetAttribute(target.Node, "value", text);
         return true;
     }
 
@@ -5981,12 +6278,12 @@ internal sealed class DomBindings : IDisposable
         // The setter half of the input max / min string
         // reflection: the attribute is written verbatim.
         if (target is not null && attribute is "max" or "min" && IsInputElement(target.Node))
-            return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute, ToManagedString(ctx, value)));
+            return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, attribute, ToManagedString(ctx, value)));
         if (target is null || !IsGauge(target.Node)) return false;
         bool progress = target.Node.Name.Equals("progress", StringComparison.OrdinalIgnoreCase);
         if (progress && attribute != "max") return false;
         double number = JSValueToNumber(ctx, value, out _);
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, attribute,
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, attribute,
             number.ToString(System.Globalization.CultureInfo.InvariantCulture)));
     }
 
@@ -6019,7 +6316,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null || !IsInputElement(target.Node)) return JSValueMakeUndefined(ctx);
         // The host's control state is the live checked state; without a
         // bridge, the checked attribute is all there is.
-        var value = target.Bindings.controls?.GetControlChecked(target.Node.Id) ?? target.Node.GetAttribute("checked") is not null;
+        var value = target.Bindings.controls?.GetControlChecked(target.Bindings.ControlKeyOf(target)) ?? target.Node.GetAttribute("checked") is not null;
         return JSValueMakeBoolean(ctx, value);
     }
 
@@ -6030,7 +6327,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsFormControl(target.Node)) return MakeString(ctx, "none");
-        if (target.Bindings.controls?.GetSelection(target.Node.Id) is not { } selection) return MakeString(ctx, "none");
+        if (target.Bindings.controls?.GetSelection(target.Bindings.ControlKeyOf(target)) is not { } selection) return MakeString(ctx, "none");
         string direction = selection.Anchor == selection.Caret ? "none" : selection.Caret > selection.Anchor ? "forward" : "backward";
         return MakeString(ctx, direction);
     }
@@ -6039,7 +6336,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target?.Bindings.controls?.GetSelection(target.Node.Id) is { } selection)
+        if (target?.Bindings.controls?.GetSelection(target.Bindings.ControlKeyOf(target)) is { } selection)
             return JSValueMakeNumber(ctx, Math.Min(selection.Anchor, selection.Caret));
         return JSValueMakeUndefined(ctx);
     }
@@ -6048,7 +6345,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target?.Bindings.controls?.GetSelection(target.Node.Id) is { } selection)
+        if (target?.Bindings.controls?.GetSelection(target.Bindings.ControlKeyOf(target)) is { } selection)
             return JSValueMakeNumber(ctx, Math.Max(selection.Anchor, selection.Caret));
         return JSValueMakeUndefined(ctx);
     }
@@ -6057,11 +6354,11 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Node.Id) is { } selection)
+        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Bindings.ControlKeyOf(target)) is { } selection)
         {
             int start = (int)JSValueToNumber(ctx, value, out _);
             int end = Math.Max(selection.Anchor, selection.Caret);
-            bridge.SetSelection(target.Node.Id, start, Math.Max(start, end));
+            bridge.SetSelection(target.Bindings.ControlKeyOf(target), start, Math.Max(start, end));
             return true;
         }
         return false;
@@ -6071,11 +6368,11 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Node.Id) is { } selection)
+        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Bindings.ControlKeyOf(target)) is { } selection)
         {
             int end = (int)JSValueToNumber(ctx, value, out _);
             int start = Math.Min(selection.Anchor, selection.Caret);
-            bridge.SetSelection(target.Node.Id, Math.Min(start, end), end);
+            bridge.SetSelection(target.Bindings.ControlKeyOf(target), Math.Min(start, end), end);
             return true;
         }
         return false;
@@ -6093,8 +6390,8 @@ internal sealed class DomBindings : IDisposable
             int end = (int)JSValueToNumber(ctx, args[1], out _);
             // The optional direction: "backward" anchors at the end
             // and leaves the caret at the start.
-            if (count >= 3 && ToManagedString(ctx, args[2]) == "backward") bridge.SetSelection(target.Node.Id, end, start);
-            else bridge.SetSelection(target.Node.Id, start, end);
+            if (count >= 3 && ToManagedString(ctx, args[2]) == "backward") bridge.SetSelection(target.Bindings.ControlKeyOf(target), end, start);
+            else bridge.SetSelection(target.Bindings.ControlKeyOf(target), start, end);
         }
         return JSValueMakeUndefined(ctx);
     }
@@ -6104,7 +6401,18 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && string.Equals(target.Node.Name, "form", StringComparison.OrdinalIgnoreCase))
-            target.Bindings.controls?.SubmitForm(target.Node.Id);
+        {
+            // A child form has no navigation of its own (checklist
+            // flag F8): submitting must neither navigate the parent
+            // (the only navigation bridge in the pilot) nor vanish
+            // silently, so it is diagnosed and dropped.
+            if (target.Scope is not null)
+            {
+                target.Bindings.browsingContexts.Diagnose("iframe form submission is outside the pilot (dropped).");
+                return JSValueMakeUndefined(ctx);
+            }
+            target.Bindings.controls?.SubmitForm(target.Bindings.ControlKeyOf(target));
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -6112,8 +6420,8 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
-        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Node.Id) is not null)
-            bridge.SetSelection(target.Node.Id, 0, int.MaxValue);
+        if (target?.Bindings.controls is { } bridge && bridge.GetSelection(target.Bindings.ControlKeyOf(target)) is not null)
+            bridge.SetSelection(target.Bindings.ControlKeyOf(target), 0, int.MaxValue);
         return JSValueMakeUndefined(ctx);
     }
 
@@ -6137,11 +6445,15 @@ internal sealed class DomBindings : IDisposable
 
     private static BrowserDocument.Node RootOf(DomBindings bindings, BrowserDocument.Node node, bool composed)
     {
+        // Shadow maps are per store: resolve against the node's own
+        // document (the page store would miss for scoped nodes and
+        // could hit a colliding page id).
+        var doc = bindings.ChildScopeOf(node) ?? bindings.document;
         var current = node;
         while (true)
         {
             if (current.Parent is { } parent) { current = parent; continue; }
-            if (composed && bindings.document.HostOf(current) is { } host) { current = host; continue; }
+            if (composed && doc.HostOf(current) is { } host) { current = host; continue; }
             return current;
         }
     }
@@ -6283,14 +6595,20 @@ internal sealed class DomBindings : IDisposable
                 throw new InvalidOperationException("Node.compareDocumentPosition: the argument is not a Node.");
             var a = target.Node;
             var b = other;
-            if (a.Id == b.Id) { result = 0; return; }
+            // Identity is reference-exact (node ids are unique per
+            // store only — a bare-id compare would equate a child
+            // node with a colliding page node).
+            if (ReferenceEquals(a, b)) { result = 0; return; }
             var rootA = RootOf(target.Bindings, a, composed: false);
             var rootB = RootOf(target.Bindings, b, composed: false);
             // Disconnected: Chrome's measured answer for detached
             // pairs is DISCONNECTED | IMPLEMENTATION_SPECIFIC |
             // FOLLOWING (37); cross-tree ordering beyond that is
-            // implementation-specific by definition.
-            if (rootA.Id != rootB.Id) { result = 1 | 32 | 4; return; }
+            // implementation-specific by definition. Roots are
+            // store-singletons, so reference comparison is
+            // store-safe: nodes from different stores never share
+            // a root object.
+            if (!ReferenceEquals(rootA, rootB)) { result = 1 | 32 | 4; return; }
             var chainA = AncestorChain(a);
             var chainB = AncestorChain(b);
             if (chainB.Any(n => n.Id == a.Id)) { result = 16 | 4; return; } // b is contained by a and follows it
@@ -6404,7 +6722,7 @@ internal sealed class DomBindings : IDisposable
 
     // ---- ChildNode before / after / replaceWith (S5) -----------
 
-    private static List<BrowserDocument.Node> ConvertChildNodeArgs(IntPtr ctx, IntPtr arguments, nuint count, DomBindings bindings)
+    private static List<BrowserDocument.Node> ConvertChildNodeArgs(IntPtr ctx, IntPtr arguments, nuint count, DomBindings bindings, BrowserDocument? scope)
     {
         var nodes = new List<BrowserDocument.Node>();
         for (int i = 0; i < (int)count; i++)
@@ -6415,15 +6733,25 @@ internal sealed class DomBindings : IDisposable
             {
                 try { node = TargetOf(arg)?.Node; } catch (InvalidCastException) { }
             }
-            nodes.Add(node ?? bindings.document.CreateText(ToManagedString(ctx, arg)));
+            if (node is null)
+            {
+                node = bindings.DocOfScope(scope).CreateText(ToManagedString(ctx, arg));
+                bindings.RecordCreationScope(scope, node);
+            }
+            nodes.Add(node);
         }
         return nodes;
     }
 
-    private static bool IsInclusiveAncestor(BrowserDocument.Node candidate, BrowserDocument.Node node)
+    private static bool IsInclusiveAncestor(DomBindings bindings, BrowserDocument.Node candidate, BrowserDocument.Node node)
     {
+        // A cycle is impossible across stores (the engine rejects
+        // the insert), and bare ids collide across stores, so a
+        // foreign candidate never qualifies — without this gate a
+        // coincidental id match would throw for the wrong reason.
+        if (!bindings.NodesShareStore(candidate, node)) return false;
         for (var current = node; current is not null; current = current.Parent)
-            if (current.Id == candidate.Id) return true;
+            if (ReferenceEquals(current, candidate)) return true;
         return false;
     }
 
@@ -6466,14 +6794,14 @@ internal sealed class DomBindings : IDisposable
             var self = target.Node;
             var parent = self.Parent;
             if (parent is null) return;
-            var nodes = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings);
+            var nodes = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings, target.Scope);
             foreach (var node in nodes)
-                if (IsInclusiveAncestor(node, parent))
+                if (IsInclusiveAncestor(target.Bindings, node, parent))
                     throw new InvalidOperationException("ChildNode.before: an argument is an inclusive ancestor of the parent.");
             foreach (var node in nodes)
             {
-                if (node.Id == self.Id) continue;
-                InsertConvertedBefore(target.Bindings.document, parent, node, self, target.Bindings);
+                if (ReferenceEquals(node, self)) continue;
+                InsertConvertedBefore(target.Bindings.DocOf(target), parent, node, self, target.Bindings);
             }
         });
         return JSValueMakeUndefined(ctx);
@@ -6489,15 +6817,15 @@ internal sealed class DomBindings : IDisposable
             var self = target.Node;
             var parent = self.Parent;
             if (parent is null) return;
-            var nodes = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings);
+            var nodes = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings, target.Scope);
             foreach (var node in nodes)
-                if (IsInclusiveAncestor(node, parent))
+                if (IsInclusiveAncestor(target.Bindings, node, parent))
                     throw new InvalidOperationException("ChildNode.after: an argument is an inclusive ancestor of the parent.");
             var reference = FollowingReference(parent, self, new HashSet<string>(nodes.Select(n => n.Id)));
             foreach (var node in nodes)
             {
-                if (node.Id == self.Id) continue;
-                InsertConvertedBefore(target.Bindings.document, parent, node, reference, target.Bindings);
+                if (ReferenceEquals(node, self)) continue;
+                InsertConvertedBefore(target.Bindings.DocOf(target), parent, node, reference, target.Bindings);
             }
         });
         return JSValueMakeUndefined(ctx);
@@ -6513,18 +6841,18 @@ internal sealed class DomBindings : IDisposable
             var self = target.Node;
             var parent = self.Parent;
             if (parent is null) return;
-            var converted = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings);
-            var selfIncluded = converted.Any(n => n.Id == self.Id);
-            var nodes = converted.Where(n => n.Id != self.Id).ToList();
+            var converted = ConvertChildNodeArgs(ctx, arguments, count, target.Bindings, target.Scope);
+            var selfIncluded = converted.Any(n => ReferenceEquals(n, self));
+            var nodes = converted.Where(n => !ReferenceEquals(n, self)).ToList();
             // el.replaceWith(el) leaves el in place (Chrome).
             if (nodes.Count == 0 && selfIncluded) return;
             foreach (var node in nodes)
-                if (IsInclusiveAncestor(node, parent))
+                if (IsInclusiveAncestor(target.Bindings, node, parent))
                     throw new InvalidOperationException("ChildNode.replaceWith: an argument is an inclusive ancestor of the parent.");
             var reference = FollowingReference(parent, self, new HashSet<string>(converted.Select(n => n.Id)));
-            target.Bindings.document.Remove(parent, self);
+            target.Bindings.DocOf(target).Remove(parent, self);
             foreach (var node in nodes)
-                InsertConvertedBefore(target.Bindings.document, parent, node, reference, target.Bindings);
+                InsertConvertedBefore(target.Bindings.DocOf(target), parent, node, reference, target.Bindings);
         });
         return JSValueMakeUndefined(ctx);
     }
@@ -6540,7 +6868,9 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target is null) return JSValueMakeNull(ctx);
         var data = count >= 1 ? ToManagedString(ctx, ReadArg(arguments, 0)) : "";
-        return target.Bindings.WrapNode(target.Bindings.document.CreateComment(data));
+        var comment = target.Bindings.DocOf(target).CreateComment(data);
+        target.Bindings.RecordCreationScope(target.Scope, comment);
+        return target.Bindings.WrapNode(comment);
     }
 
     /// <summary>getElementsByTagNameNS (S5) on Document and
@@ -6569,7 +6899,7 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
         var wanted = ToManagedString(ctx, ReadArg(arguments, 0));
-        var found = target.Bindings.document.Descendants(target.Node)
+        var found = target.Bindings.DocOf(target).Descendants(target.Node)
             .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == wanted);
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(found);
     }
@@ -6618,7 +6948,7 @@ internal sealed class DomBindings : IDisposable
             for (var node = target.Node; node is not null; node = node.Parent)
             {
                 if (node.Kind != BrowserNodeKind.Element) continue;
-                if (selector.Matches(target.Bindings.document, target.Bindings.document.DocumentNode, node)) { found = node; break; }
+                if (selector.Matches(target.Bindings.DocOf(target), target.Bindings.DocOf(target).DocumentNode, node)) { found = node; break; }
             }
         });
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(found);
@@ -6639,7 +6969,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsValidityAccessorTarget(target.Node)) return JSValueMakeUndefined(ctx);
-        var record = target.Bindings.controls?.GetValidity(target.Node.Id);
+        var record = target.Bindings.controls?.GetValidity(target.Bindings.ControlKeyOf(target));
         // The form controls keep the pre-S2 answer when the
         // bridge holds no record (undefined). fieldset and
         // output -- the pair this step's correction adds to the
@@ -6675,7 +7005,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsValidityAccessorTarget(target.Node)) return MakeString(ctx, "");
-        return MakeString(ctx, target.Bindings.controls?.GetValidationMessage(target.Node.Id) ?? "");
+        return MakeString(ctx, target.Bindings.controls?.GetValidationMessage(target.Bindings.ControlKeyOf(target)) ?? "");
     }
 
     private static IntPtr CallCheckValidity(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -6683,7 +7013,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || !IsValidityTarget(target.Node)) return JSValueMakeBoolean(ctx, true);
-        return JSValueMakeBoolean(ctx, target.Bindings.controls?.CheckValidity(target.Node.Id) ?? true);
+        return JSValueMakeBoolean(ctx, target.Bindings.controls?.CheckValidity(target.Bindings.ControlKeyOf(target)) ?? true);
     }
 
     private static IntPtr CallReportValidity(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -6691,7 +7021,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || !IsValidityTarget(target.Node)) return JSValueMakeBoolean(ctx, true);
-        return JSValueMakeBoolean(ctx, target.Bindings.controls?.ReportValidity(target.Node.Id) ?? true);
+        return JSValueMakeBoolean(ctx, target.Bindings.controls?.ReportValidity(target.Bindings.ControlKeyOf(target)) ?? true);
     }
 
     private static IntPtr CallSetCustomValidity(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -6704,7 +7034,7 @@ internal sealed class DomBindings : IDisposable
         {
             var args = new IntPtr[1];
             Marshal.Copy(arguments, args, 0, 1);
-            bridge.SetCustomValidity(target.Node.Id, ToManagedString(ctx, args[0]) ?? "");
+            bridge.SetCustomValidity(target.Bindings.ControlKeyOf(target), ToManagedString(ctx, args[0]) ?? "");
         }
         return JSValueMakeUndefined(ctx);
     }
@@ -6714,7 +7044,15 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && target.Node.Kind == BrowserNodeKind.Element && target.Node.Name.Equals("form", StringComparison.OrdinalIgnoreCase))
-            target.Bindings.controls?.RequestSubmit(target.Node.Id);
+        {
+            // Same refusal as submit: no child navigation exists.
+            if (target.Scope is not null)
+            {
+                target.Bindings.browsingContexts.Diagnose("iframe form submission is outside the pilot (dropped).");
+                return JSValueMakeUndefined(ctx);
+            }
+            target.Bindings.controls?.RequestSubmit(target.Bindings.ControlKeyOf(target));
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -6744,8 +7082,8 @@ internal sealed class DomBindings : IDisposable
         var on = JSValueToBoolean(ctx, value);
         return Guard(ctx, ref exception, () =>
         {
-            if (on) target.Bindings.document.SetAttribute(target.Node, "open", "");
-            else target.Bindings.document.RemoveAttribute(target.Node, "open");
+            if (on) target.Bindings.DocOf(target).SetAttribute(target.Node, "open", "");
+            else target.Bindings.DocOf(target).RemoveAttribute(target.Node, "open");
         });
     }
 
@@ -6777,8 +7115,8 @@ internal sealed class DomBindings : IDisposable
         var on = JSValueToBoolean(ctx, value);
         return Guard(ctx, ref exception, () =>
         {
-            if (on) target.Bindings.document.SetAttribute(target.Node, "hidden", "");
-            else target.Bindings.document.RemoveAttribute(target.Node, "hidden");
+            if (on) target.Bindings.DocOf(target).SetAttribute(target.Node, "hidden", "");
+            else target.Bindings.DocOf(target).RemoveAttribute(target.Node, "hidden");
         });
     }
 
@@ -6787,7 +7125,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsDialog(target.Node)) return JSValueMakeUndefined(ctx);
-        return MakeString(ctx, target.Bindings.dialogReturnValues.TryGetValue(target.Node.Id, out var value) ? value : "");
+        return MakeString(ctx, target.Bindings.dialogReturnValues.TryGetValue(target.Bindings.ControlKeyOf(target), out var value) ? value : "");
     }
 
     private static bool SetReturnValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -6796,7 +7134,7 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null || !IsDialog(target.Node)) return false;
         var text = ToManagedString(ctx, value);
-        return Guard(ctx, ref exception, () => target.Bindings.dialogReturnValues[target.Node.Id] = text);
+        return Guard(ctx, ref exception, () => target.Bindings.dialogReturnValues[target.Bindings.ControlKeyOf(target)] = text);
     }
 
     private static IntPtr CallDialogShow(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -6804,7 +7142,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && IsDialog(target.Node) && target.Node.GetAttribute("open") is null)
-            target.Bindings.document.SetAttribute(target.Node, "open", "");
+            target.Bindings.DocOf(target).SetAttribute(target.Node, "open", "");
         return JSValueMakeUndefined(ctx);
     }
 
@@ -6817,7 +7155,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is not null && IsDialog(target.Node) && target.Node.GetAttribute("open") is null)
-            target.Bindings.document.SetAttribute(target.Node, "open", "");
+            target.Bindings.DocOf(target).SetAttribute(target.Node, "open", "");
         return JSValueMakeUndefined(ctx);
     }
 
@@ -6827,8 +7165,8 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target is not null && IsDialog(target.Node) && target.Node.GetAttribute("open") is not null)
         {
-            if (count >= 1) target.Bindings.dialogReturnValues[target.Node.Id] = ToManagedString(ctx, ReadArg(arguments, 0));
-            target.Bindings.document.RemoveAttribute(target.Node, "open");
+            if (count >= 1) target.Bindings.dialogReturnValues[target.Bindings.ControlKeyOf(target)] = ToManagedString(ctx, ReadArg(arguments, 0));
+            target.Bindings.DocOf(target).RemoveAttribute(target.Node, "open");
             target.Bindings.DispatchEvent(target.Node, "close");
         }
         return JSValueMakeUndefined(ctx);
@@ -6929,9 +7267,9 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null || !IsInputElement(target.Node)) return false;
         var on = JSValueToBoolean(ctx, value);
-        if (target.Bindings.controls is { } bridge) bridge.SetControlChecked(target.Node.Id, on);
-        else if (on) target.Bindings.document.SetAttribute(target.Node, "checked", "");
-        else target.Bindings.document.RemoveAttribute(target.Node, "checked");
+        if (target.Bindings.controls is { } bridge) bridge.SetControlChecked(target.Bindings.ControlKeyOf(target), on);
+        else if (on) target.Bindings.DocOf(target).SetAttribute(target.Node, "checked", "");
+        else target.Bindings.DocOf(target).RemoveAttribute(target.Node, "checked");
         return true;
     }
 
@@ -6941,7 +7279,7 @@ internal sealed class DomBindings : IDisposable
     private static List<BrowserDocument.Node> OptionElements(DomBindings bindings, BrowserDocument.Node select)
     {
         var options = new List<BrowserDocument.Node>();
-        foreach (var node in bindings.document.Descendants(select))
+        foreach (var node in bindings.DocOfNode(select).Descendants(select))
             if (node.Kind == BrowserNodeKind.Element && node.Name is { } name && name.Equals("option", StringComparison.OrdinalIgnoreCase))
                 options.Add(node);
         return options;
@@ -6952,7 +7290,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsSelect(target.Node)) return JSValueMakeUndefined(ctx);
-        if (target.Bindings.controls?.GetControlSelectedIndex(target.Node.Id) is { } live) return JSValueMakeNumber(ctx, live);
+        if (target.Bindings.controls?.GetControlSelectedIndex(target.Bindings.ControlKeyOf(target)) is { } live) return JSValueMakeNumber(ctx, live);
         var options = OptionElements(target.Bindings, target.Node);
         int index = options.FindIndex(o => o.GetAttribute("selected") is not null);
         return JSValueMakeNumber(ctx, index >= 0 ? index : options.Count > 0 ? 0 : -1);
@@ -6964,14 +7302,14 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null || !IsSelect(target.Node)) return false;
         var index = (int)JSValueToNumber(ctx, value, out _);
-        if (target.Bindings.controls is { } bridge) bridge.SetControlSelectedIndex(target.Node.Id, index);
+        if (target.Bindings.controls is { } bridge) bridge.SetControlSelectedIndex(target.Bindings.ControlKeyOf(target), index);
         else
         {
             var options = OptionElements(target.Bindings, target.Node);
             for (int i = 0; i < options.Count; i++)
             {
-                if (i == index) target.Bindings.document.SetAttribute(options[i], "selected", "");
-                else target.Bindings.document.RemoveAttribute(options[i], "selected");
+                if (i == index) target.Bindings.DocOf(target).SetAttribute(options[i], "selected", "");
+                else target.Bindings.DocOf(target).RemoveAttribute(options[i], "selected");
             }
         }
         return true;
@@ -6981,7 +7319,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        var size = target?.Bindings.layout?.GetOffsetSize(target.Node.Id);
+        var size = target?.Bindings.LayoutFor(target)?.GetOffsetSize(target.Node.Id);
         return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Width) : 0);
     }
 
@@ -6989,7 +7327,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        var size = target?.Bindings.layout?.GetOffsetSize(target.Node.Id);
+        var size = target?.Bindings.LayoutFor(target)?.GetOffsetSize(target.Node.Id);
         return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Height) : 0);
     }
 
@@ -7008,7 +7346,7 @@ internal sealed class DomBindings : IDisposable
         // viewport's (below, section 280's note).
         if (target is not null && IsViewportRoot(target))
             return JSValueMakeNumber(ctx, Math.Round(target.Bindings.ViewportMetric("innerWidth")));
-        var size = target?.Bindings.layout?.GetClientSize(target.Node.Id);
+        var size = target?.Bindings.LayoutFor(target)?.GetClientSize(target.Node.Id);
         return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Width) : 0);
     }
 
@@ -7024,8 +7362,9 @@ internal sealed class DomBindings : IDisposable
     // it keeps the box answer -- 0 without layout, as in
     // Chrome.
     private static bool IsViewportRoot(Target target)
-        => target.Node.Parent is { Kind: BrowserNodeKind.Document }
-           && target.Bindings.document.CompatMode != HtmlCompatMode.Quirks;
+        => target.Scope is null
+           && target.Node.Parent is { Kind: BrowserNodeKind.Document }
+           && target.Bindings.DocOf(target).CompatMode != HtmlCompatMode.Quirks;
 
     private static IntPtr GetClientHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
@@ -7033,7 +7372,7 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is not null && IsViewportRoot(target))
             return JSValueMakeNumber(ctx, Math.Round(target.Bindings.ViewportMetric("innerHeight")));
-        var size = target?.Bindings.layout?.GetClientSize(target.Node.Id);
+        var size = target?.Bindings.LayoutFor(target)?.GetClientSize(target.Node.Id);
         return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Height) : 0);
     }
 
@@ -7041,7 +7380,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        var offset = target?.Bindings.layout?.GetClientOffset(target.Node.Id);
+        var offset = target?.Bindings.LayoutFor(target)?.GetClientOffset(target.Node.Id);
         return JSValueMakeNumber(ctx, offset is { } o ? Math.Round(o.X) : 0);
     }
 
@@ -7049,7 +7388,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        var offset = target?.Bindings.layout?.GetClientOffset(target.Node.Id);
+        var offset = target?.Bindings.LayoutFor(target)?.GetClientOffset(target.Node.Id);
         return JSValueMakeNumber(ctx, offset is { } o ? Math.Round(o.Y) : 0);
     }
 
@@ -7140,14 +7479,14 @@ internal sealed class DomBindings : IDisposable
         var text = ToManagedString(ctx, value);
         if (name == "cssText")
         {
-            target.Bindings.document.SetAttribute(target.Node, "style", text);
+            target.Bindings.DocOf(target).SetAttribute(target.Node, "style", text);
             return true;
         }
         var declarations = ParseDeclarations(target.Node.GetAttribute("style"));
         var kebab = CamelToKebab(name);
         declarations.RemoveAll(d => d.Name == kebab);
         if (text.Length > 0) declarations.Add((kebab, text));
-        target.Bindings.document.SetAttribute(target.Node, "style",
+        target.Bindings.DocOf(target).SetAttribute(target.Node, "style",
             string.Join("; ", declarations.Select(d => $"{d.Name}: {d.Value}")));
         return true;
     }
@@ -7187,7 +7526,7 @@ internal sealed class DomBindings : IDisposable
     }
 
     private static void WriteStyleDeclarations(Target target, List<(string Name, string Value)> declarations)
-        => target.Bindings.document.SetAttribute(target.Node, "style",
+        => target.Bindings.DocOf(target).SetAttribute(target.Node, "style",
             string.Join("; ", declarations.Select(d => $"{d.Name}: {d.Value}")));
 
     private static string StripImportant(string value)
@@ -7569,7 +7908,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
-        if (target is not null && IsFormControl(target.Node)) target.Bindings.controls?.FocusControl(target.Node.Id);
+        if (target is not null && IsFormControl(target.Node)) target.Bindings.controls?.FocusControl(target.Bindings.ControlKeyOf(target));
         return JSValueMakeUndefined(ctx);
     }
 
@@ -7581,8 +7920,8 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
-        if (target is not null && target.Bindings.controls?.FocusedControlId == target.Node.Id)
-            target.Bindings.controls?.BlurControl(target.Node.Id);
+        if (target is not null && target.Bindings.controls?.FocusedControlId == target.Bindings.ControlKeyOf(target))
+            target.Bindings.controls?.BlurControl(target.Bindings.ControlKeyOf(target));
         return JSValueMakeUndefined(ctx);
     }
 
@@ -7599,6 +7938,10 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNull(ctx);
+        // Focus is per page in the pilot (see LayoutFor's note on
+        // scope): a child document never holds focus, so its
+        // activeElement is the spec's null rather than the page's.
+        if (target.Scope is not null) return JSValueMakeNull(ctx);
         var bindings = target.Bindings;
         if (bindings.controls?.FocusedControlId is { } focusedId
             && bindings.document.Descendants(bindings.document.DocumentNode).FirstOrDefault(n => n.Id == focusedId) is { } focused)
@@ -7623,6 +7966,10 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNull(ctx);
+        // The child has no Window (checklist flag F2), so its
+        // document has no defaultView: null, on the detached-
+        // document precedent, never the parent's global.
+        if (target.Scope is not null) return JSValueMakeNull(ctx);
         return JSContextGetGlobalObject(ctx);
     }
 
@@ -7633,9 +7980,9 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return MakeString(ctx, "");
         var node = target.Node;
         if (node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment) return MakeString(ctx, node.Text);
-        if (target.Bindings.document.TemplateContentOf(node) is { } textContentOfTemplate) node = textContentOfTemplate;
+        if (target.Bindings.DocOf(target).TemplateContentOf(node) is { } textContentOfTemplate) node = textContentOfTemplate;
         var builder = new StringBuilder();
-        foreach (var descendant in target.Bindings.document.Descendants(node))
+        foreach (var descendant in target.Bindings.DocOf(target).Descendants(node))
             if (descendant.Kind == BrowserNodeKind.Text) builder.Append(descendant.Text);
         return MakeString(ctx, builder.ToString());
     }
@@ -7647,7 +7994,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         return Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             var node = target.Node;
             if (node.Kind is BrowserNodeKind.Text or BrowserNodeKind.Comment)
             {
@@ -7668,8 +8015,8 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return MakeString(ctx, "");
         var builder = new StringBuilder();
         var node = target.Node;
-        if (target.Bindings.document.TemplateContentOf(node) is { } innerOfTemplate) node = innerOfTemplate;
-        foreach (var child in node.Children) SerializeNode(target.Bindings.document, builder, child);
+        if (target.Bindings.DocOf(target).TemplateContentOf(node) is { } innerOfTemplate) node = innerOfTemplate;
+        foreach (var child in node.Children) SerializeNode(target.Bindings.DocOf(target), builder, child);
         return MakeString(ctx, builder.ToString());
     }
 
@@ -7720,7 +8067,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsCharacterData(target.Node)) return true;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, JSValueIsNull(ctx, value) ? "" : ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetText(target.Node, JSValueIsNull(ctx, value) ? "" : ToManagedString(ctx, value)));
     }
 
     private static IntPtr GetData(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -7736,7 +8083,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsCharacterData(target.Node)) return true;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetText(target.Node, ToManagedString(ctx, value)));
     }
 
     private static IntPtr GetDataLength(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -7772,7 +8119,7 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target is null || !IsCharacterData(target.Node) || count < 1) return JSValueMakeUndefined(ctx);
         var extra = ToManagedString(ctx, ReadArg(arguments, 0));
-        Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, target.Node.Text + extra));
+        Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetText(target.Node, target.Node.Text + extra));
         return JSValueMakeUndefined(ctx);
     }
 
@@ -7785,7 +8132,7 @@ internal sealed class DomBindings : IDisposable
         var offset = DataOffset(ctx, arguments, 0, text.Length, out var inRange);
         if (!inRange) { exception = target.Bindings.MakeNamedError("IndexSizeError", "The offset is out of range."); return JSValueMakeUndefined(ctx); }
         var extra = ToManagedString(ctx, ReadArg(arguments, 1));
-        Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, text.Insert(offset, extra)));
+        Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetText(target.Node, text.Insert(offset, extra)));
         return JSValueMakeUndefined(ctx);
     }
 
@@ -7798,7 +8145,7 @@ internal sealed class DomBindings : IDisposable
         var offset = DataOffset(ctx, arguments, 0, text.Length, out var inRange);
         if (!inRange) { exception = target.Bindings.MakeNamedError("IndexSizeError", "The offset is out of range."); return JSValueMakeUndefined(ctx); }
         var length = Math.Max(0L, (long)JSValueToNumber(ctx, ReadArg(arguments, 1), out _));
-        Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node, text.Remove(offset, (int)Math.Min(length, text.Length - offset))));
+        Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetText(target.Node, text.Remove(offset, (int)Math.Min(length, text.Length - offset))));
         return JSValueMakeUndefined(ctx);
     }
 
@@ -7812,7 +8159,7 @@ internal sealed class DomBindings : IDisposable
         if (!inRange) { exception = target.Bindings.MakeNamedError("IndexSizeError", "The offset is out of range."); return JSValueMakeUndefined(ctx); }
         var length = Math.Max(0L, (long)JSValueToNumber(ctx, ReadArg(arguments, 1), out _));
         var extra = ToManagedString(ctx, ReadArg(arguments, 2));
-        Guard(ctx, ref exception, () => target.Bindings.document.SetText(target.Node,
+        Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetText(target.Node,
             text.Remove(offset, (int)Math.Min(length, text.Length - offset)).Insert(offset, extra)));
         return JSValueMakeUndefined(ctx);
     }
@@ -7829,8 +8176,9 @@ internal sealed class DomBindings : IDisposable
         BrowserDocument.Node? created = null;
         Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             created = document.CreateText(text[offset..]);
+            target.Bindings.RecordCreationScope(target.Scope, created);
             document.SetText(node, text[..offset]);
             if (node.Parent is { } parent) document.Insert(parent, created, IndexOfChild(parent, node) + 1);
         });
@@ -7881,7 +8229,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         return Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             var node = target.Node;
             // A template's innerHTML is its contents' innerHTML:
             // clear and fill the contents fragment, parsing in
@@ -7904,7 +8252,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
-        var bbox = target?.Bindings.layout?.GetSvgBBox(target.Node.Id);
+        var bbox = target?.Bindings.LayoutFor(target)?.GetSvgBBox(target.Node.Id);
         var rect = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
         void Set(string name, double value)
         {
@@ -7937,7 +8285,7 @@ internal sealed class DomBindings : IDisposable
             var name = ToManagedString(ctx, ReadArg(arguments, 0));
             var value = ToManagedString(ctx, ReadArg(arguments, 1));
             var oldValue = target.Node.GetAttribute(name);
-            Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, name, value));
+            Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, name, value));
             if (exception == IntPtr.Zero && oldValue != value) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, value);
         }
         return JSValueMakeUndefined(ctx);
@@ -7951,9 +8299,9 @@ internal sealed class DomBindings : IDisposable
         {
             var name = ToManagedString(ctx, ReadArg(arguments, 0));
             var oldValue = target.Node.GetAttribute(name);
-            var foundBefore = target.Bindings.document.FindAttribute(target.Node, name);
+            var foundBefore = target.Bindings.DocOf(target).FindAttribute(target.Node, name);
             var removed = false;
-            Guard(ctx, ref exception, () => removed = target.Bindings.document.RemoveAttribute(target.Node, name));
+            Guard(ctx, ref exception, () => removed = target.Bindings.DocOf(target).RemoveAttribute(target.Node, name));
             if (exception == IntPtr.Zero && removed)
             {
                 if (foundBefore is { } f) target.Bindings.DetachAttr(target.Node, f.Namespace, f.LocalName, f.Value);
@@ -8001,16 +8349,16 @@ internal sealed class DomBindings : IDisposable
         bool? force = count >= 2 && !JSValueIsUndefined(ctx, ReadArg(arguments, 1)) ? JSValueToBoolean(ctx, ReadArg(arguments, 1)) : null;
         var oldValue = target.Node.GetAttribute(name);
         var present = oldValue is not null;
-        var foundBefore = present ? target.Bindings.document.FindAttribute(target.Node, name) : null;
+        var foundBefore = present ? target.Bindings.DocOf(target).FindAttribute(target.Node, name) : null;
         if (present && force != true)
         {
             var removed = false;
-            Guard(ctx, ref exception, () => removed = target.Bindings.document.RemoveAttribute(target.Node, name));
+            Guard(ctx, ref exception, () => removed = target.Bindings.DocOf(target).RemoveAttribute(target.Node, name));
             if (exception == IntPtr.Zero && removed) { if (foundBefore is { } f) target.Bindings.DetachAttr(target.Node, f.Namespace, f.LocalName, f.Value); target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null); present = false; }
         }
         else if (!present && force != false)
         {
-            Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, name, ""));
+            Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, name, ""));
             if (exception == IntPtr.Zero) { target.Bindings.FireAttributeChanged(target.Node, name, null, ""); present = true; }
         }
         return JSValueMakeBoolean(ctx, present);
@@ -8046,7 +8394,12 @@ internal sealed class DomBindings : IDisposable
             foreach (var grand in child.Children.ToArray())
             {
                 document.Insert(parent, grand, at < parent.Children.Count ? at : null);
-                bindings.SetSubtreeDocumentKey(grand, parentKey);
+                // Adoption keys live in the page's bare-id map
+                // (iframes block-out): a scoped parent's subtree
+                // resolves by root-walk instead, and writing its
+                // bare ids would misattribute colliding page nodes.
+                if (!parentKey.StartsWith("child:", StringComparison.Ordinal))
+                    bindings.SetSubtreeDocumentKey(grand, parentKey);
                 at++;
             }
             return;
@@ -8055,7 +8408,8 @@ internal sealed class DomBindings : IDisposable
         else document.Insert(parent, child);
         // Adoption on insertion: the inserted subtree takes the
         // parent's document (key "" is the page document).
-        bindings.SetSubtreeDocumentKey(child, parentKey);
+        if (!parentKey.StartsWith("child:", StringComparison.Ordinal))
+            bindings.SetSubtreeDocumentKey(child, parentKey);
     }
 
     private static IntPtr CallAppendChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -8066,7 +8420,7 @@ internal sealed class DomBindings : IDisposable
         var childObject = ReadArg(arguments, 0);
         var child = TargetOf(childObject);
         if (child is null) return JSValueMakeNull(ctx);
-        Guard(ctx, ref exception, () => InsertChild(target.Bindings.document, target.Node, child.Node, null, target.Bindings));
+        Guard(ctx, ref exception, () => InsertChild(target.Bindings.DocOf(target), target.Node, child.Node, null, target.Bindings));
         return childObject;
     }
 
@@ -8097,14 +8451,14 @@ internal sealed class DomBindings : IDisposable
                 // C) is [B,A,C], not [B,C,A]. (CallReplaceChild
                 // already had the correct shape: it removes
                 // first and computes the index fresh.)
-                if (child.Node.Parent?.Id == target.Node.Id)
+                if (ReferenceEquals(child.Node.Parent, target.Node))
                 {
                     int childAt = IndexOfChild(target.Node, child.Node);
                     if (childAt >= 0 && childAt < at) at--;
                 }
                 index = at;
             }
-            InsertChild(target.Bindings.document, target.Node, child.Node, index, target.Bindings);
+            InsertChild(target.Bindings.DocOf(target), target.Node, child.Node, index, target.Bindings);
         });
         return childObject;
     }
@@ -8119,8 +8473,8 @@ internal sealed class DomBindings : IDisposable
         if (child is null) return JSValueMakeNull(ctx);
         Guard(ctx, ref exception, () =>
         {
-            if (child.Node.Parent?.Id != target.Node.Id) throw new InvalidOperationException("removeChild: the node is not a child of this node.");
-            target.Bindings.document.Remove(target.Node, child.Node);
+            if (!ReferenceEquals(child.Node.Parent, target.Node)) throw new InvalidOperationException("removeChild: the node is not a child of this node.");
+            target.Bindings.DocOf(target).Remove(target.Node, child.Node);
         });
         return childObject;
     }
@@ -8149,14 +8503,14 @@ internal sealed class DomBindings : IDisposable
         if (newChild is null || oldChild is null) return JSValueMakeNull(ctx);
         Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             var parent = target.Node;
-            if (oldChild.Node.Parent?.Id != parent.Id) throw new InvalidOperationException("replaceChild: the node to be replaced is not a child of this node.");
-            if (newChild.Node.Id == oldChild.Node.Id) return;
+            if (!ReferenceEquals(oldChild.Node.Parent, parent)) throw new InvalidOperationException("replaceChild: the node to be replaced is not a child of this node.");
+            if (ReferenceEquals(newChild.Node, oldChild.Node)) return;
             var siblings = parent.Children;
             int oldAt = IndexOfChild(parent, oldChild.Node);
             BrowserDocument.Node? reference = oldAt + 1 < siblings.Count ? siblings[oldAt + 1] : null;
-            if (reference is not null && reference.Id == newChild.Node.Id)
+            if (reference is not null && ReferenceEquals(reference, newChild.Node))
                 reference = oldAt + 2 < siblings.Count ? siblings[oldAt + 2] : null;
             document.Remove(parent, oldChild.Node);
             int? index = reference is null ? null : IndexOfChild(parent, reference);
@@ -8187,8 +8541,11 @@ internal sealed class DomBindings : IDisposable
         if (JSValueIsNull(ctx, arg) || JSValueIsUndefined(ctx, arg)) return JSValueMakeBoolean(ctx, false);
         var other = TargetOf(arg);
         if (other is null) return JSValueMakeBoolean(ctx, false);
+        // Reference-exact: bare ids collide across stores, so a
+        // scoped node would otherwise "contain" a colliding page
+        // node and vice versa.
         for (var current = other.Node; current is not null; current = current.Parent)
-            if (current.Id == target.Node.Id) return JSValueMakeBoolean(ctx, true);
+            if (ReferenceEquals(current, target.Node)) return JSValueMakeBoolean(ctx, true);
         return JSValueMakeBoolean(ctx, false);
     }
 
@@ -8200,8 +8557,9 @@ internal sealed class DomBindings : IDisposable
         BrowserDocument.Node? fragment = null;
         Guard(ctx, ref exception, () =>
         {
-            fragment = target.Bindings.document.CreateElement("#document-fragment");
-            target.Bindings.fragmentIds.Add(fragment.Id);
+            fragment = target.Bindings.DocOf(target).CreateElement("#document-fragment");
+            target.Bindings.RecordCreationScope(target.Scope, fragment);
+            target.Bindings.fragmentIds.Add(target.Bindings.StoreQualifiedId(fragment));
         });
         return fragment is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(fragment);
     }
@@ -8211,7 +8569,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target?.Node.Parent is { } parent)
-            Guard(ctx, ref exception, () => target.Bindings.document.Remove(parent, target.Node));
+            Guard(ctx, ref exception, () => target.Bindings.DocOf(target).Remove(parent, target.Node));
         return JSValueMakeUndefined(ctx);
     }
 
@@ -8254,7 +8612,8 @@ internal sealed class DomBindings : IDisposable
         BrowserDocument.Node? clone = null;
         Guard(ctx, ref exception, () =>
         {
-            clone = CloneNodeTree(target.Bindings.document, target.Node, deep);
+            clone = CloneNodeTree(target.Bindings.DocOf(target), target.Node, deep);
+            target.Bindings.RecordCreationScope(target.Scope, clone);
             target.Bindings.CarryScriptStateToClone(target.Node, clone);
             // S4: the clone's fragment classification carries
             // from the source's classification (the seam), not
@@ -8263,7 +8622,7 @@ internal sealed class DomBindings : IDisposable
             // fragments.
             var sourceClassification = target.Bindings.Classify(target.Node);
             if (sourceClassification.IsFragment || sourceClassification.IsTemplateContent || sourceClassification.IsShadowRoot)
-                target.Bindings.fragmentIds.Add(clone.Id);
+                target.Bindings.fragmentIds.Add(target.Bindings.StoreQualifiedId(clone));
         });
         return clone is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(clone);
     }
@@ -8330,9 +8689,15 @@ internal sealed class DomBindings : IDisposable
     }
 
     /// <summary>The key of the document owning a node: "" for the
-    /// page document, else the detached document's key.</summary>
+    /// page document, "child:" + the iframe node id for a loaded
+    /// child's document, else the detached document's key. The
+    /// child check runs first and skips the page-keyed maps
+    /// entirely: child node ids collide with page ids (sequential
+    /// per store), so consulting those maps would misattribute
+    /// child nodes to page documents and vice versa.</summary>
     internal string DocumentKeyOf(BrowserDocument.Node node)
     {
+        if (ChildScopeOf(node) is { } scope) return "child:" + ChildScopeKey(scope);
         var current = node;
         while (true)
         {
@@ -8367,12 +8732,47 @@ internal sealed class DomBindings : IDisposable
     }
 
     /// <summary>The JS document object owning a node: the detached
-    /// document's object, or the page document's wrapper.</summary>
+    /// document's object, a loaded child's document object, or the
+    /// page document's wrapper.</summary>
     internal IntPtr DocumentObjectFor(BrowserDocument.Node node)
     {
         var key = DocumentKeyOf(node);
+        if (key.StartsWith("child:", StringComparison.Ordinal)
+            && childDocuments.TryGetValue(key["child:".Length..], out var child)) return child;
         if (key.Length > 0 && detachedDocuments.TryGetValue(key, out var state)) return state.Object;
         return WrapNode(document.DocumentNode);
+    }
+
+    /// <summary>The JS wrapper for a loaded child document: the
+    /// child's DocumentNode under the document class, SameObject per
+    /// iframe node id. A re-navigation (a new store for the same
+    /// iframe) drops the previous store's wrappers first, so stale
+    /// wrappers can never resolve against the new tree.</summary>
+    internal IntPtr WrapChildDocument(string iframeNodeId, BrowserDocument child)
+    {
+        if (childDocumentRefs.TryGetValue(iframeNodeId, out var known))
+        {
+            if (ReferenceEquals(known, child) && childDocuments.TryGetValue(iframeNodeId, out var cached)) return cached;
+            DropChildScope(known);
+        }
+        childDocumentRefs[iframeNodeId] = child;
+        childScopeIds[child] = iframeNodeId;
+        var obj = MakeWrapper(documentClass, child.DocumentNode, child);
+        childDocuments[iframeNodeId] = obj;
+        return obj;
+    }
+
+    /// <summary>Forgets one child store's wrappers and scope: called
+    /// when the iframe re-navigates (a new store replaces the old)
+    /// so old wrappers stop resolving. The old wrapper objects stay
+    /// alive against their detached store — the detached-document
+    /// precedent — they just never see the new tree.</summary>
+    private void DropChildScope(BrowserDocument old)
+    {
+        scopedWrappers.Remove(old);
+        childScopeIds.Remove(old);
+        childDocumentRefs.Where(kv => ReferenceEquals(kv.Value, old)).Select(kv => kv.Key).ToList()
+            .ForEach(id => { childDocuments.Remove(id); childDocumentRefs.Remove(id); });
     }
 
     private static IntPtr GetOwnerDocument(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -8395,13 +8795,16 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
-        if (target.Bindings.document.TemplateContentOf(target.Node) is { } content)
+        if (target.Bindings.DocOf(target).TemplateContentOf(target.Node) is { } content)
         {
             // Registering the contents id makes the wrapper a
             // DocumentFragment: nodeType 11 and fragment insertion
             // semantics, so appendChild(content) stamps its
-            // children and leaves it empty.
-            target.Bindings.fragmentIds.Add(content.Id);
+            // children and leaves it empty. Template contents are
+            // never anyone's child, so a scoped one resolves its
+            // store only through this record.
+            target.Bindings.RecordCreationScope(target.Scope, content);
+            target.Bindings.fragmentIds.Add(target.Bindings.StoreQualifiedId(content));
             return target.Bindings.WrapNode(content);
         }
         return JSValueMakeUndefined(ctx);
@@ -8436,7 +8839,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsSlotElement(target.Node)) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "name", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "name", ToManagedString(ctx, value)));
     }
 
     private static IntPtr GetAssignedSlot(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -8582,6 +8985,8 @@ internal sealed class DomBindings : IDisposable
         return result;
     }
 
+    /// <summary>Detached-document import: the adopter shares the page
+    /// store, so the page document and bare-id keys apply unchanged.</summary>
     private IntPtr ImportNodeCore(IntPtr ctx, IntPtr nodeObject, bool deep, string adopterKey, ref IntPtr exception)
     {
         var source = SafeTargetOf(nodeObject);
@@ -8591,17 +8996,43 @@ internal sealed class DomBindings : IDisposable
         {
             clone = CloneNodeTree(document, source.Node, deep);
             CarryScriptStateToClone(source.Node, clone);
-            // S4: as in CallCloneNode, the clone's fragment
-            // classification carries from the source's
-            // classification, not the raw records.
             var sourceClassification = Classify(source.Node);
             if (sourceClassification.IsFragment || sourceClassification.IsTemplateContent || sourceClassification.IsShadowRoot)
-                fragmentIds.Add(clone.Id);
+                fragmentIds.Add(StoreQualifiedId(clone));
             SetSubtreeDocumentKey(clone, adopterKey);
         });
         return clone is null ? JSValueMakeNull(ctx) : WrapNode(clone);
     }
 
+    private IntPtr ImportNodeCore(IntPtr ctx, Target adopter, IntPtr nodeObject, bool deep, ref IntPtr exception)
+    {
+        var source = SafeTargetOf(nodeObject);
+        if (source is null) return JSValueMakeNull(ctx);
+        var adopterDoc = DocOf(adopter);
+        BrowserDocument.Node? clone = null;
+        Guard(ctx, ref exception, () =>
+        {
+            clone = CloneNodeTree(adopterDoc, source.Node, deep);
+            RecordCreationScope(adopter.Scope, clone);
+            CarryScriptStateToClone(source.Node, clone);
+            // S4: as in CallCloneNode, the clone's fragment
+            // classification carries from the source's
+            // classification, not the raw records.
+            var sourceClassification = Classify(source.Node);
+            if (sourceClassification.IsFragment || sourceClassification.IsTemplateContent || sourceClassification.IsShadowRoot)
+                fragmentIds.Add(StoreQualifiedId(clone));
+            // Adoption keys live in the page's bare-id map: a scoped
+            // adopter resolves ownership by root-walk instead, so it
+            // writes nothing (writing would misattribute page nodes).
+            if (adopter.Scope is null) SetSubtreeDocumentKey(clone, "");
+        });
+        return clone is null ? JSValueMakeNull(ctx) : WrapNode(clone);
+    }
+
+    /// <summary>Detached-document adoption: the adopter shares the
+    /// page store, so the page document and bare-id keys apply
+    /// unchanged. Cross-store (scoped) nodes fail closed in the
+    /// engine's remove, as in the Document path.</summary>
     private IntPtr AdoptNodeCore(IntPtr ctx, IntPtr nodeObject, string adopterKey, ref IntPtr exception)
     {
         var target = SafeTargetOf(nodeObject);
@@ -8616,13 +9047,33 @@ internal sealed class DomBindings : IDisposable
         return ok ? nodeObject : JSValueMakeNull(ctx);
     }
 
+    private IntPtr AdoptNodeCore(IntPtr ctx, Target adopter, IntPtr nodeObject, ref IntPtr exception)
+    {
+        var target = SafeTargetOf(nodeObject);
+        if (target is null) return JSValueMakeNull(ctx);
+        var adopterDoc = DocOf(adopter);
+        var ok = Guard(ctx, ref exception, () =>
+        {
+            if (target.Node.Kind == BrowserNodeKind.Document) throw new InvalidOperationException("adoptNode: a document cannot be adopted.");
+            if (adopterDoc.HostOf(target.Node) is not null) throw new InvalidOperationException("adoptNode: a shadow root cannot be adopted.");
+            if (target.Node.Parent is { } parent) adopterDoc.Remove(parent, target.Node);
+            // Cross-store adoption cannot complete (nodes never
+            // change stores — the engine rejects the remove above),
+            // so reaching here means the adopter store owns the
+            // node; page adoption clears keys, scoped adoption
+            // resolves by root-walk and writes nothing.
+            if (adopter.Scope is null) SetSubtreeDocumentKey(target.Node, "");
+        });
+        return ok ? nodeObject : JSValueMakeNull(ctx);
+    }
+
     private static IntPtr CallImportNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
         var deep = count >= 2 && JSValueToBoolean(ctx, ReadArg(arguments, 1));
-        return target.Bindings.ImportNodeCore(ctx, ReadArg(arguments, 0), deep, "", ref exception);
+        return target.Bindings.ImportNodeCore(ctx, target, ReadArg(arguments, 0), deep, ref exception);
     }
 
     private static IntPtr CallAdoptNode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -8630,7 +9081,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
-        return target.Bindings.AdoptNodeCore(ctx, ReadArg(arguments, 0), "", ref exception);
+        return target.Bindings.AdoptNodeCore(ctx, target, ReadArg(arguments, 0), ref exception);
     }
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] DetachedDocumentValues() =>
@@ -8880,7 +9331,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "lang", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "lang", ToManagedString(ctx, value)));
     }
 
     private static int IndexOfChild(BrowserDocument.Node parent, BrowserDocument.Node child)
@@ -8909,7 +9360,7 @@ internal sealed class DomBindings : IDisposable
         {
         Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             var node = target.Node;
             var position = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
             var html = ToManagedString(ctx, ReadArg(arguments, 1));
@@ -8980,11 +9431,16 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return JSValueMakeUndefined(ctx);
         Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             for (int i = 0; i < (int)count; i++)
             {
                 var arg = ReadArg(arguments, i);
-                var child = TargetOf(arg)?.Node ?? document.CreateText(ToManagedString(ctx, arg));
+                var child = TargetOf(arg)?.Node;
+                if (child is null)
+                {
+                    child = document.CreateText(ToManagedString(ctx, arg));
+                    target.Bindings.RecordCreationScope(target.Scope, child);
+                }
                 InsertChild(document, target.Node, child, null, target.Bindings);
             }
         });
@@ -9000,12 +9456,17 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return JSValueMakeUndefined(ctx);
         Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             int at = 0;
             for (int i = 0; i < (int)count; i++)
             {
                 var arg = ReadArg(arguments, i);
-                var child = TargetOf(arg)?.Node ?? document.CreateText(ToManagedString(ctx, arg));
+                var child = TargetOf(arg)?.Node;
+                if (child is null)
+                {
+                    child = document.CreateText(ToManagedString(ctx, arg));
+                    target.Bindings.RecordCreationScope(target.Scope, child);
+                }
                 var childClassification = target.Bindings.Classify(child);
                 int inserted = childClassification.IsFragment || childClassification.IsTemplateContent ? child.Children.Count : 1;
                 InsertChild(document, target.Node, child, at, target.Bindings);
@@ -9026,14 +9487,19 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return JSValueMakeUndefined(ctx);
         Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             var parent = target.Node;
             if (document.TemplateContentOf(parent) is { } content) parent = content;
             foreach (var child in parent.Children.ToArray()) document.Remove(parent, child);
             for (int i = 0; i < (int)count; i++)
             {
                 var arg = ReadArg(arguments, i);
-                var child = TargetOf(arg)?.Node ?? document.CreateText(ToManagedString(ctx, arg));
+                var child = TargetOf(arg)?.Node;
+                if (child is null)
+                {
+                    child = document.CreateText(ToManagedString(ctx, arg));
+                    target.Bindings.RecordCreationScope(target.Scope, child);
+                }
                 InsertChild(document, target.Node, child, null, target.Bindings);
             }
         });
@@ -9081,7 +9547,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNull(ctx);
-        var root = target.Bindings.document.DocumentNode.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+        var root = target.Bindings.DocOf(target).DocumentNode.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
         return root is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(root);
     }
 
@@ -9218,7 +9684,10 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
-        return JSValueMakeBoolean(ctx, target is not null);
+        // A child document's browsing context is never the focused
+        // surface (see GetActiveElement): false, not the page's
+        // answer.
+        return JSValueMakeBoolean(ctx, target is not null && target.Scope is null);
     }
 
     private static IntPtr GetBody(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -9227,7 +9696,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNull(ctx);
-        var body = target.Bindings.document.Descendants(target.Bindings.document.DocumentNode)
+        var body = target.Bindings.DocOf(target).Descendants(target.Bindings.DocOf(target).DocumentNode)
             .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase));
         return body is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(body);
     }
@@ -9251,7 +9720,7 @@ internal sealed class DomBindings : IDisposable
         // otherwise (limited-quirks included, as in Chrome).
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        return MakeString(ctx, target?.Bindings.document.CompatMode == HtmlCompatMode.Quirks ? "BackCompat" : "CSS1Compat");
+        return MakeString(ctx, target is not null && target.Bindings.DocOf(target).CompatMode == HtmlCompatMode.Quirks ? "BackCompat" : "CSS1Compat");
     }
 
     private static IntPtr GetHead(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -9259,7 +9728,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNull(ctx);
-        var head = target.Bindings.document.Descendants(target.Bindings.document.DocumentNode)
+        var head = target.Bindings.DocOf(target).Descendants(target.Bindings.DocOf(target).DocumentNode)
             .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "head", StringComparison.OrdinalIgnoreCase));
         return head is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(head);
     }
@@ -9271,11 +9740,11 @@ internal sealed class DomBindings : IDisposable
         if (target is null || count < 1) return JSValueMakeNull(ctx);
         var wanted = ToManagedString(ctx, ReadArg(arguments, 0));
         BrowserDocument.Node? found;
-        if (target.Bindings.document.HostOf(target.Node) is not null)
-            found = target.Bindings.document.Descendants(target.Node)
+        if (target.Bindings.DocOf(target).HostOf(target.Node) is not null)
+            found = target.Bindings.DocOf(target).Descendants(target.Node)
                 .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == wanted);
         else
-            found = target.Bindings.document.GetElementById(wanted);
+            found = target.Bindings.DocOf(target).GetElementById(wanted);
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(found);
     }
 
@@ -9285,7 +9754,8 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
         BrowserDocument.Node? created = null;
-        Guard(ctx, ref exception, () => created = target.Bindings.document.CreateElement(ToManagedString(ctx, ReadArg(arguments, 0))));
+        Guard(ctx, ref exception, () => created = target.Bindings.DocOf(target).CreateElement(ToManagedString(ctx, ReadArg(arguments, 0))));
+        if (created is not null) target.Bindings.RecordCreationScope(target.Scope, created);
         return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(created);
     }
 
@@ -9301,7 +9771,8 @@ internal sealed class DomBindings : IDisposable
         int colon = name.IndexOf(':');
         if (colon >= 0) name = name[(colon + 1)..];
         BrowserDocument.Node? created = null;
-        Guard(ctx, ref exception, () => created = target.Bindings.document.CreateElement(name, ns.Length == 0 ? null : ns));
+        Guard(ctx, ref exception, () => created = target.Bindings.DocOf(target).CreateElement(name, ns.Length == 0 ? null : ns));
+        if (created is not null) target.Bindings.RecordCreationScope(target.Scope, created);
         return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(created);
     }
 
@@ -9311,7 +9782,8 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target is null) return JSValueMakeNull(ctx);
         BrowserDocument.Node? created = null;
-        Guard(ctx, ref exception, () => created = target.Bindings.document.CreateText(count < 1 ? "" : ToManagedString(ctx, ReadArg(arguments, 0))));
+        Guard(ctx, ref exception, () => created = target.Bindings.DocOf(target).CreateText(count < 1 ? "" : ToManagedString(ctx, ReadArg(arguments, 0))));
+        if (created is not null) target.Bindings.RecordCreationScope(target.Scope, created);
         return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(created);
     }
 
@@ -9325,8 +9797,20 @@ internal sealed class DomBindings : IDisposable
         return false;
     }
 
-    private IntPtr WrapNode(BrowserDocument.Node node) =>
-        ReferenceEquals(node, document.DocumentNode) && wrappers.TryGetValue(node.Id, out var doc) ? doc : WrapElement(node);
+    private IntPtr WrapNode(BrowserDocument.Node node)
+    {
+        if (ReferenceEquals(node, document.DocumentNode))
+            return wrappers.TryGetValue(node.Id, out var doc) ? doc : WrapElement(node);
+        // A loaded child's DocumentNode takes the canonical child
+        // document wrapper — the same SameObject contentDocument
+        // returns (WrapChildDocument), not a second wrapper from
+        // the scope cache. WrapElement would route a Document-kind
+        // node to the element class; every other child node routes
+        // through WrapElement, whose MakeWrapper detects the scope.
+        if (ChildScopeOf(node) is { } scope && ReferenceEquals(node, scope.DocumentNode))
+            return WrapChildDocument(ChildScopeKey(scope), scope);
+        return WrapElement(node);
+    }
 
     private static BrowserDocument.Node? ScopeOf(IntPtr thisObject) => TargetOf(thisObject)?.Node;
 
@@ -9346,7 +9830,7 @@ internal sealed class DomBindings : IDisposable
         Guard(ctx, ref exception, () =>
         {
             var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
-            matched = selector.Matches(target.Bindings.document, target.Bindings.document.DocumentNode, target.Node);
+            matched = selector.Matches(target.Bindings.DocOf(target), target.Bindings.DocOf(target).DocumentNode, target.Node);
         });
         return JSValueMakeBoolean(ctx, matched);
     }
@@ -9360,7 +9844,7 @@ internal sealed class DomBindings : IDisposable
         Guard(ctx, ref exception, () =>
         {
             var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
-            found = selector.QueryAll(target.Bindings.document, target.Node).FirstOrDefault();
+            found = selector.QueryAll(target.Bindings.DocOf(target), target.Node).FirstOrDefault();
         });
         if (QsTraceEnabled)
         {
@@ -9368,7 +9852,7 @@ internal sealed class DomBindings : IDisposable
             if (true)
             {
                 var node = target.Node;
-                var doc = target.Bindings.document;
+                var doc = target.Bindings.DocOf(target);
                 var shadow = node.Kind == BrowserNodeKind.Element ? doc.ShadowRootOf(node) : null;
                 var shadowInfo = "shadow=n/a";
                 if (shadow is not null)
@@ -9376,7 +9860,7 @@ internal sealed class DomBindings : IDisposable
                     var inShadow = BrowserSelector.ParseList(sel).QueryAll(doc, shadow).FirstOrDefault();
                     shadowInfo = $"shadowChildren={shadow.Children.Count} inShadow={(inShadow is null ? "null" : inShadow.Name + "#" + inShadow.Id)}";
                 }
-                BrowserDebugLog.Log("qstrace", $"QS sel={(sel.Length > 40 ? sel.Substring(0, 40) : sel)} recv kind={node.Kind} name={node.Name ?? "<null>"} id={node.Id} isShadow={(doc.HostOf(node) is not null)} isFrag={target.Bindings.fragmentIds.Contains(node.Id)} hasShadow={(shadow is not null)} {shadowInfo} found={(found is null ? "null" : found.Name + "#" + found.Id)}");
+                BrowserDebugLog.Log("qstrace", $"QS sel={(sel.Length > 40 ? sel.Substring(0, 40) : sel)} recv kind={node.Kind} name={node.Name ?? "<null>"} id={node.Id} isShadow={(doc.HostOf(node) is not null)} isFrag={target.Bindings.fragmentIds.Contains(target.Bindings.StoreQualifiedId(node))} hasShadow={(shadow is not null)} {shadowInfo} found={(found is null ? "null" : found.Name + "#" + found.Id)}");
             }
         }
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(found);
@@ -9391,7 +9875,7 @@ internal sealed class DomBindings : IDisposable
         Guard(ctx, ref exception, () =>
         {
             var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
-            found = selector.QueryAll(target.Bindings.document, target.Node);
+            found = selector.QueryAll(target.Bindings.DocOf(target), target.Node);
         });
         if (QsTraceEnabled)
         {
@@ -9437,7 +9921,9 @@ internal sealed class DomBindings : IDisposable
         public IReadOnlyList<BrowserDocument.Node> Current()
         {
             if (Kind == "children") return Scope.Children.Where(n => n.Kind == BrowserNodeKind.Element).ToArray();
-            var all = Bindings.document.Descendants(Scope).Where(n => n.Kind == BrowserNodeKind.Element);
+            // Store-aware (iframes block-out): a scoped collection
+            // searches the child store, never the page store.
+            var all = (Bindings.ChildScopeOf(Scope) ?? Bindings.document).Descendants(Scope).Where(n => n.Kind == BrowserNodeKind.Element);
             if (Kind == "all")
             {
                 // Scoped at the document node this is every element
@@ -9728,8 +10214,11 @@ internal sealed class DomBindings : IDisposable
     // attribute keeps its last value with a null owner.
     private readonly Dictionary<string, IntPtr> attrWrappers = new(StringComparer.Ordinal);
 
-    private static string AttrCacheKey(BrowserDocument.Node node, string? ns, string localName) =>
-        node.Id + "\n" + (ns ?? "") + "\n" + localName;
+    // Store-qualified (iframes block-out): a scoped node's bare
+    // id collides with page ids, so Attr objects would otherwise
+    // be shared across stores. Page nodes keep bare-id keys.
+    private string AttrCacheKey(BrowserDocument.Node node, string? ns, string localName) =>
+        StoreQualifiedId(node) + "\n" + (ns ?? "") + "\n" + localName;
 
     private IntPtr AttrFor(BrowserDocument.Node node, string? ns, string? prefix, string local, string value)
     {
@@ -9763,7 +10252,7 @@ internal sealed class DomBindings : IDisposable
 
     private IntPtr AttrForMapEntry(BrowserDocument.Node node, KeyValuePair<string, string> entry)
     {
-        var found = document.FindAttribute(node, entry.Key);
+        var found = (ChildScopeOf(node) ?? document).FindAttribute(node, entry.Key);
         return found is { } f
             ? AttrFor(node, f.Namespace, f.Prefix, f.LocalName, f.Value)
             : AttrFor(node, null, null, entry.Key, entry.Value);
@@ -9999,7 +10488,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, "class", ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, "class", ToManagedString(ctx, value)));
     }
 
     /// <summary>Node.isConnected (A3.3, new; beyond the 71-save
@@ -10151,7 +10640,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        target.Bindings.document.SetAttribute(target.Node, DatasetKey(propertyName), ToManagedString(ctx, value));
+        target.Bindings.DocOf(target).SetAttribute(target.Node, DatasetKey(propertyName), ToManagedString(ctx, value));
         return true;
     }
 
@@ -10160,7 +10649,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        target.Bindings.document.RemoveAttribute(target.Node, DatasetKey(propertyName));
+        target.Bindings.DocOf(target).RemoveAttribute(target.Node, DatasetKey(propertyName));
         return true;
     }
 
@@ -10333,7 +10822,7 @@ internal sealed class DomBindings : IDisposable
         var target = StyleTargetOf(thisObject, out exception);
         if (target is null) return JSValueMakeUndefined(ctx);
         var text = args.Length > 0 ? ToManagedString(ctx, args[0]) : "";
-        target.Bindings.document.SetAttribute(target.Node, "style", text);
+        target.Bindings.DocOf(target).SetAttribute(target.Node, "style", text);
         return JSValueMakeUndefined(ctx);
     }
 
@@ -10476,6 +10965,11 @@ internal sealed class DomBindings : IDisposable
     private IntPtr StorageLengthGet(IntPtr ctx, IntPtr thisObject, out IntPtr exception)
     {
         exception = IntPtr.Zero;
+        // Callback-class prototypes can have non-GCHandle private bits.
+        // Check identity before reading that slot; dereferencing arbitrary
+        // bits as a GCHandle can terminate the process, not throw.
+        if (thisObject != localStorageObject && thisObject != sessionStorageObject)
+        { exception = MakeNamedError("TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
         var holder = StorageHolderOf(thisObject);
         if (holder is null) { exception = MakeNamedError("TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
         if (StorageOrigin(holder.Bindings) is not { } origin) { exception = MakeStorageError("SecurityError", "storage is not available for this document's origin."); return JSValueMakeUndefined(ctx); }
@@ -10998,7 +11492,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !LabelAssociation.IsLabel(target.Node)) return JSValueMakeNull(ctx);
-        var control = LabelAssociation.LabeledControl(target.Bindings.document, target.Node);
+        var control = LabelAssociation.LabeledControl(target.Bindings.DocOf(target), target.Node);
         return control is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(control);
     }
 
@@ -11009,13 +11503,19 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
-        var labels = LabelAssociation.LabelsFor(target.Bindings.document, target.Node).Select(n => target.Bindings.WrapNode(n)).ToArray();
+        var labels = LabelAssociation.LabelsFor(target.Bindings.DocOf(target), target.Node).Select(n => target.Bindings.WrapNode(n)).ToArray();
         return target.Bindings.MakeArray(labels);
     }
 
-    private sealed class ClassListTarget(Target element)
+    private sealed class ClassListTarget(Target element, string attribute = "class")
     {
         public Target Element = element;
+        // The reflected content attribute: "class" for classList,
+        // "sandbox" for the iframe sandbox token set (block-out).
+        // Reads re-parse the live attribute and writes go through
+        // the element's own document scope, so both lists stay live
+        // and store-correct without a second implementation.
+        public string Attribute = attribute;
         public IntPtr AddFn;
         public IntPtr RemoveFn;
         public IntPtr ContainsFn;
@@ -11036,11 +11536,33 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNull(ctx);
         var bindings = target.Bindings;
-        if (bindings.classLists.TryGetValue(target.Node.Id, out var cached)) return cached;
+        // SameObject per element (iframes block-out): the control
+        // key namespaces scoped nodes, so a child element's list
+        // never collides with a page element's.
+        var key = bindings.ControlKeyOf(target);
+        if (bindings.classLists.TryGetValue(key, out var cached)) return cached;
         var handle = GCHandle.Alloc(new ClassListTarget(target));
         var list = JSObjectMake(ctx, bindings.classListClass, GCHandle.ToIntPtr(handle));
         JSValueProtect(ctx, list);
-        bindings.classLists[target.Node.Id] = list;
+        bindings.classLists[key] = list;
+        return list;
+    }
+
+    /// <summary>The iframe sandbox token set as a live DOMTokenList
+    /// (block-out): parsed tokens as data, on the shared token-list
+    /// machinery. SameObject per element via the control key.</summary>
+    private static IntPtr GetSandbox(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var bindings = target.Bindings;
+        var key = bindings.ControlKeyOf(target);
+        if (bindings.sandboxLists.TryGetValue(key, out var cached)) return cached;
+        var handle = GCHandle.Alloc(new ClassListTarget(target, "sandbox"));
+        var list = JSObjectMake(ctx, bindings.classListClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(ctx, list);
+        bindings.sandboxLists[key] = list;
         return list;
     }
 
@@ -11051,10 +11573,27 @@ internal sealed class DomBindings : IDisposable
     private static List<string> ClassesOf(BrowserDocument.Node node) =>
         (node.GetAttribute("class") ?? "").Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal).ToList();
 
-    private static void SetClasses(DomBindings bindings, BrowserDocument.Node node, List<string> classes)
+    /// <summary>The sandbox token set (iframes block-out): the spec's
+    /// ASCII-whitespace split of the sandbox attribute, deduplicated
+    /// like an ordered set. The full token list (all thirteen
+    /// keywords) parses here; enforcement beyond the de-facto
+    /// script suppression is a named gap (checklist flags F1/F4).</summary>
+    private static List<string> SandboxTokensOf(BrowserDocument.Node node) =>
+        (node.GetAttribute("sandbox") ?? "").Split([' ', '\t', '\n', '\f', '\r'], StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal).ToList();
+
+    /// <summary>The live tokens for a token-list target: class or
+    /// sandbox, re-parsed from the attribute on every access.</summary>
+    private static List<string> TokensOf(ClassListTarget target) =>
+        target.Attribute == "sandbox" ? SandboxTokensOf(target.Element.Node) : ClassesOf(target.Element.Node);
+
+    /// <summary>Writes a token list back to its attribute in the
+    /// element's own document scope (iframes block-out): a scoped
+    /// element's list writes the child store, never the page store.</summary>
+    private static void SetTokenList(ClassListTarget target, List<string> tokens)
     {
-        if (classes.Count == 0) bindings.document.RemoveAttribute(node, "class");
-        else bindings.document.SetAttribute(node, "class", string.Join(" ", classes));
+        var doc = target.Element.Bindings.DocOf(target.Element);
+        if (tokens.Count == 0) doc.RemoveAttribute(target.Element.Node, target.Attribute);
+        else doc.SetAttribute(target.Element.Node, target.Attribute, string.Join(" ", tokens));
     }
 
     // DOMTokenList as a dedicated callback class (the
@@ -11087,7 +11626,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         var prop = FromName(name);
         if (prop is "length" or "item" or "value" or "toString" or "add" or "remove" or "contains" or "toggle") return true;
-        return IsCanonicalIndex(prop, out var index) && index < (uint)ClassesOf(target.Element.Node).Count;
+        return IsCanonicalIndex(prop, out var index) && index < (uint)TokensOf(target).Count;
     }
 
     private static IntPtr ClassListGetProperty(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
@@ -11097,7 +11636,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return IntPtr.Zero;
         var bindings = target.Element.Bindings;
         var prop = FromName(name);
-        var classes = ClassesOf(target.Element.Node);
+        var classes = TokensOf(target);
         switch (prop)
         {
             case "length": return JSValueMakeNumber(ctx, classes.Count);
@@ -11127,7 +11666,7 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         if (FromName(name) != "value") return false;
         var tokens = ToManagedString(ctx, value).Split([' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal).ToList();
-        SetClasses(target.Element.Bindings, target.Element.Node, tokens);
+        SetTokenList(target, tokens);
         return true;
     }
 
@@ -11137,9 +11676,9 @@ internal sealed class DomBindings : IDisposable
         var exception = IntPtr.Zero;
         Guard(ctx, ref exception, () =>
         {
-            var classes = ClassesOf(target.Element.Node);
+            var classes = TokensOf(target);
             var name = ToManagedString(ctx, args[0]);
-            if (!classes.Contains(name)) { classes.Add(name); SetClasses(target.Element.Bindings, target.Element.Node, classes); }
+            if (!classes.Contains(name)) { classes.Add(name); SetTokenList(target, classes); }
         });
         if (exception != IntPtr.Zero) pendingHostException = exception;
         return JSValueMakeUndefined(ctx);
@@ -11151,8 +11690,8 @@ internal sealed class DomBindings : IDisposable
         var exception = IntPtr.Zero;
         Guard(ctx, ref exception, () =>
         {
-            var classes = ClassesOf(target.Element.Node);
-            if (classes.Remove(ToManagedString(ctx, args[0]))) SetClasses(target.Element.Bindings, target.Element.Node, classes);
+            var classes = TokensOf(target);
+            if (classes.Remove(ToManagedString(ctx, args[0]))) SetTokenList(target, classes);
         });
         if (exception != IntPtr.Zero) pendingHostException = exception;
         return JSValueMakeUndefined(ctx);
@@ -11161,7 +11700,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr ClassListContainsCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not ClassListTarget target || args.Length < 1) return JSValueMakeBoolean(ctx, false);
-        return JSValueMakeBoolean(ctx, ClassesOf(target.Element.Node).Contains(ToManagedString(ctx, args[0])));
+        return JSValueMakeBoolean(ctx, TokensOf(target).Contains(ToManagedString(ctx, args[0])));
     }
 
     private IntPtr ClassListToggleCall(IntPtr ctx, HostFunction host, IntPtr[] args)
@@ -11194,18 +11733,18 @@ internal sealed class DomBindings : IDisposable
         var exception = IntPtr.Zero;
         Guard(ctx, ref exception, () =>
         {
-            var classes = ClassesOf(target.Element.Node);
+            var classes = TokensOf(target);
             bool has = classes.Contains(token);
             if (has && (!forceGiven || !force))
             {
                 classes.Remove(token);
-                SetClasses(target.Element.Bindings, target.Element.Node, classes);
+                SetTokenList(target, classes);
                 present = false;
             }
             else if (!has && (!forceGiven || force))
             {
                 classes.Add(token);
-                SetClasses(target.Element.Bindings, target.Element.Node, classes);
+                SetTokenList(target, classes);
                 present = true;
             }
             else present = has;
@@ -11217,7 +11756,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr ClassListItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not ClassListTarget target || args.Length < 1) return JSValueMakeNull(ctx);
-        var classes = ClassesOf(target.Element.Node);
+        var classes = TokensOf(target);
         var index = (int)JSValueToNumber(ctx, args[0], out _);
         return (uint)index < (uint)classes.Count ? MakeString(ctx, classes[index]) : JSValueMakeNull(ctx);
     }
@@ -11225,7 +11764,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr ClassListToStringCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not ClassListTarget target) return MakeString(ctx, "");
-        return MakeString(ctx, string.Join(" ", ClassesOf(target.Element.Node)));
+        return MakeString(ctx, string.Join(" ", TokensOf(target)));
     }
 
     // ---- events -----------------------------------------------------------------
@@ -11444,7 +11983,7 @@ internal sealed class DomBindings : IDisposable
             return bindings is null ? null : new EventTargetReceiver(bindings, WindowListenerKey, thisObject, null);
         }
         if (SafeTargetOf(thisObject) is { } target)
-            return new EventTargetReceiver(target.Bindings, target.Node.Id, thisObject, target.Node);
+            return new EventTargetReceiver(target.Bindings, target.Bindings.ControlKeyOf(target), thisObject, target.Node);
         if (DetachedStateOf(thisObject) is { } detached)
             return new EventTargetReceiver(detached.Bindings, "#doc-" + detached.Key, thisObject, null);
         if (EventTargetStateOf(thisObject) is { } standalone)
@@ -11677,11 +12216,15 @@ internal sealed class DomBindings : IDisposable
     private void DeliverTo(BrowserDocument.Node node, EventState state, IntPtr args, bool? capture)
     {
         state.CurrentNode = node;
-        if (!listeners.TryGetValue(node.Id, out var byType) || !byType.TryGetValue(state.Type, out var list)) return;
+        // Listener keys are scope-namespaced (iframes block-out):
+        // a child node's listeners live under its scope key, never
+        // under the bare node id that may collide with a page node.
+        var key = ListenerKeyOf(node);
+        if (!listeners.TryGetValue(key, out var byType) || !byType.TryGetValue(state.Type, out var list)) return;
         foreach (var entry in list.ToArray())
         {
             if (capture is { } wanted && entry.Capture != wanted) continue;
-            if (entry.Once) RemoveListener(node.Id, state.Type, entry.Function, entry.Capture);
+            if (entry.Once) RemoveListener(key, state.Type, entry.Function, entry.Capture);
             JSObjectCallAsFunction(context, entry.Function, WrapNode(node), 1, args, out var ex);
             if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
             if (state.StoppedImmediate) break;
@@ -12022,15 +12565,32 @@ internal sealed class DomBindings : IDisposable
     /// BrandTarget (the last through the receiver's bindings).
     /// Side-effect free; the answer depends on the node only,
     /// never on wrapper or prototype state.</summary>
-    private NodeInterfaceClassification Classify(BrowserDocument.Node node) => new(
-        node.Kind,
-        node.Name,
-        node.Namespace,
-        InSvgSubtree(node),
-        fragmentIds.Contains(node.Id),
-        document.TemplateHostOf(node) is not null,
-        document.HostOf(node) is not null,
-        BrowserDocument.IsTemplateElement(node));
+    /// <summary>The store-qualified key for a node: scope-namespaced
+    /// for child-store nodes (iframes block-out), whose ids collide
+    /// with page ids — a bare-id set would confuse a scoped node
+    /// with a page node sharing its id, and vice versa. Page nodes
+    /// keep bare ids (unchanged). Used for the fragment record and
+    /// the shadow-mode map.</summary>
+    private string StoreQualifiedId(BrowserDocument.Node node) =>
+        ChildScopeOf(node) is { } scope ? ChildScopeKey(scope) + "\0" + node.Id : node.Id;
+
+    private NodeInterfaceClassification Classify(BrowserDocument.Node node)
+    {
+        // Template/shadow maps are per store: resolve against the
+        // node's own document, never the page store (which would
+        // miss for scoped nodes and — worse — could hit a
+        // colliding page id).
+        var doc = ChildScopeOf(node) ?? document;
+        return new(
+            node.Kind,
+            node.Name,
+            node.Namespace,
+            InSvgSubtree(node),
+            fragmentIds.Contains(StoreQualifiedId(node)),
+            doc.TemplateHostOf(node) is not null,
+            doc.HostOf(node) is not null,
+            BrowserDocument.IsTemplateElement(node));
+    }
 
     /// <summary>One per-interface brand population (S2): an HTML
     /// element (the classification's IsHtmlElement) under one tag
@@ -13184,10 +13744,23 @@ internal sealed class DomBindings : IDisposable
             ("rel", GetRel, SetRel));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLIFrameElement"], ReceiverBrand.HtmlIFrameElement,
             ("src", GetSrc, SetSrc),
+            ("srcdoc", GetIframeSrcdoc, SetIframeSrcdoc),
+            ("name", GetIframeName, SetIframeName),
             ("width", GetIframeWidth, SetIframeWidth),
             ("height", GetIframeHeight, SetIframeHeight),
-            ("contentDocument", GetIframeRealm, null),
-            ("contentWindow", GetIframeRealm, null));
+            ("sandbox", GetSandbox, null),
+            ("allow", GetIframeAllow, SetIframeAllow),
+            ("allowFullscreen", GetIframeAllowFullscreen, SetIframeAllowFullscreen),
+            ("referrerPolicy", GetIframeReferrerPolicy, SetIframeReferrerPolicy),
+            ("loading", GetIframeLoading, SetIframeLoading),
+            ("contentDocument", GetContentDocument, null),
+            ("contentWindow", GetContentWindow, null),
+            ("align", GetIframeAlign, SetIframeAlign),
+            ("scrolling", GetIframeScrolling, SetIframeScrolling),
+            ("frameBorder", GetIframeFrameBorder, SetIframeFrameBorder),
+            ("longDesc", GetIframeLongDesc, SetIframeLongDesc),
+            ("marginHeight", GetIframeMarginHeight, SetIframeMarginHeight),
+            ("marginWidth", GetIframeMarginWidth, SetIframeMarginWidth));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLAnchorElement"], ReceiverBrand.HtmlAnchorElement,
             ("href", GetHref, SetHref),
             ("rel", GetRel, SetRel));
@@ -13600,7 +14173,7 @@ internal sealed class DomBindings : IDisposable
         if (classification.Namespace is not (null or "http://www.w3.org/1999/xhtml")) return false;
         if (KnownHtmlTags.Contains(node.Name)) return false;
         if (IsValidCustomElementName(node.Name)) return false;
-        if (customizedElements.ContainsKey(node.Id)) return false;
+        if (ChildScopeOf(node) is null && customizedElements.ContainsKey(node.Id)) return false;
         return true;
     }
 
@@ -15666,7 +16239,7 @@ internal sealed class DomBindings : IDisposable
         if (state.OwnerNode is { } owner)
         {
             var live = state.NamespaceURI is { } ns
-                ? state.Bindings!.document.GetAttributeNS(owner, ns, state.LocalName)
+                ? state.Bindings!.DocOfNode(owner).GetAttributeNS(owner, ns, state.LocalName)
                 : owner.GetAttribute(state.Name);
             if (live is not null) return MakeString(ctx, live);
         }
@@ -15697,7 +16270,7 @@ internal sealed class DomBindings : IDisposable
         // removal paths detach the state as well; this
         // read-through covers removals that bypass them).
         var present = state.NamespaceURI is { } ns
-            ? state.Bindings!.document.GetAttributeNS(owner, ns, state.LocalName) is not null
+            ? state.Bindings!.DocOfNode(owner).GetAttributeNS(owner, ns, state.LocalName) is not null
             : owner.GetAttribute(state.Name) is not null;
         return present ? state.Bindings!.WrapElement(owner) : JSValueMakeNull(ctx);
     }
@@ -15711,8 +16284,8 @@ internal sealed class DomBindings : IDisposable
         state.Value = text;
         if (state.OwnerNode is { } owner)
         {
-            if (state.NamespaceURI is { } ns) state.Bindings!.document.SetAttributeNS(owner, ns, state.Name, text);
-            else state.Bindings!.document.SetAttribute(owner, state.Name, text);
+            if (state.NamespaceURI is { } ns) state.Bindings!.DocOfNode(owner).SetAttributeNS(owner, ns, state.Name, text);
+            else state.Bindings!.DocOfNode(owner).SetAttribute(owner, state.Name, text);
         }
         return true;
     }
@@ -15771,7 +16344,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var state = SvgAnimatedStringStateOf(obj);
         if (state is null) return true;
-        state.Bindings.document.SetAttribute(state.Node, "href", ToManagedString(ctx, value));
+        state.Bindings.DocOfNode(state.Node).SetAttribute(state.Node, "href", ToManagedString(ctx, value));
         return true;
     }
 
@@ -15861,8 +16434,8 @@ internal sealed class DomBindings : IDisposable
             exception = target.Bindings.MakeNamedError(error, $"Invalid qualified name '{qname}' for namespace '{ns}'.");
             return JSValueMakeUndefined(ctx);
         }
-        if (string.IsNullOrEmpty(ns)) target.Bindings.document.SetAttribute(target.Node, qname, value);
-        else target.Bindings.document.SetAttributeNS(target.Node, ns, qname, value);
+        if (string.IsNullOrEmpty(ns)) target.Bindings.DocOf(target).SetAttribute(target.Node, qname, value);
+        else target.Bindings.DocOf(target).SetAttributeNS(target.Node, ns, qname, value);
         return JSValueMakeUndefined(ctx);
     }
 
@@ -15875,7 +16448,7 @@ internal sealed class DomBindings : IDisposable
         var local = ToManagedString(ctx, ReadArg(arguments, 1));
         var value = string.IsNullOrEmpty(ns)
             ? target.Node.GetAttribute(local)
-            : target.Bindings.document.GetAttributeNS(target.Node, ns, local);
+            : target.Bindings.DocOf(target).GetAttributeNS(target.Node, ns, local);
         return value is null ? JSValueMakeNull(ctx) : MakeString(ctx, value);
     }
 
@@ -15888,7 +16461,7 @@ internal sealed class DomBindings : IDisposable
         var local = ToManagedString(ctx, ReadArg(arguments, 1));
         return JSValueMakeBoolean(ctx, string.IsNullOrEmpty(ns)
             ? target.Node.GetAttribute(local) is not null
-            : target.Bindings.document.GetAttributeNS(target.Node, ns, local) is not null);
+            : target.Bindings.DocOf(target).GetAttributeNS(target.Node, ns, local) is not null);
     }
 
     private static IntPtr CallRemoveAttributeNS(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -15898,9 +16471,9 @@ internal sealed class DomBindings : IDisposable
         if (target is null || count < 2) return JSValueMakeUndefined(ctx);
         var ns = NsArg(ctx, ReadArg(arguments, 0));
         var local = ToManagedString(ctx, ReadArg(arguments, 1));
-        var oldValue = string.IsNullOrEmpty(ns) ? target.Node.GetAttribute(local) : target.Bindings.document.GetAttributeNS(target.Node, ns, local);
-        if (string.IsNullOrEmpty(ns)) { target.Bindings.document.RemoveAttribute(target.Node, local); if (oldValue is not null) target.Bindings.DetachAttr(target.Node, null, local, oldValue); }
-        else { target.Bindings.document.RemoveAttributeNS(target.Node, ns, local); if (oldValue is not null) target.Bindings.DetachAttr(target.Node, ns, local, oldValue); }
+        var oldValue = string.IsNullOrEmpty(ns) ? target.Node.GetAttribute(local) : target.Bindings.DocOf(target).GetAttributeNS(target.Node, ns, local);
+        if (string.IsNullOrEmpty(ns)) { target.Bindings.DocOf(target).RemoveAttribute(target.Node, local); if (oldValue is not null) target.Bindings.DetachAttr(target.Node, null, local, oldValue); }
+        else { target.Bindings.DocOf(target).RemoveAttributeNS(target.Node, ns, local); if (oldValue is not null) target.Bindings.DetachAttr(target.Node, ns, local, oldValue); }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -15909,7 +16482,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
-        var found = target.Bindings.document.FindAttribute(target.Node, ToManagedString(ctx, ReadArg(arguments, 0)));
+        var found = target.Bindings.DocOf(target).FindAttribute(target.Node, ToManagedString(ctx, ReadArg(arguments, 0)));
         if (found is null) return JSValueMakeNull(ctx);
         var (ns, prefix, local, value) = found.Value;
         return target.Bindings.AttrFor(target.Node, ns, prefix, local, value);
@@ -15927,7 +16500,7 @@ internal sealed class DomBindings : IDisposable
             var plain = target.Node.GetAttribute(local);
             return plain is null ? JSValueMakeNull(ctx) : target.Bindings.AttrFor(target.Node, null, null, local, plain);
         }
-        var found = target.Bindings.document.GetAttributeNodeNS(target.Node, ns, local);
+        var found = target.Bindings.DocOf(target).GetAttributeNodeNS(target.Node, ns, local);
         if (found is null) return JSValueMakeNull(ctx);
         var (prefix, qname, value) = found.Value;
         return target.Bindings.AttrFor(target.Node, ns, prefix, local, value);
@@ -15945,7 +16518,7 @@ internal sealed class DomBindings : IDisposable
         IntPtr replaced = JSValueMakeNull(ctx);
         if (attr.NamespaceURI is { } ns)
         {
-            var old = target.Bindings.document.GetAttributeNodeNS(target.Node, ns, attr.LocalName);
+            var old = target.Bindings.DocOf(target).GetAttributeNodeNS(target.Node, ns, attr.LocalName);
             if (old is not null)
             {
                 var (oldPrefix, oldQName, oldValue) = old.Value;
@@ -15955,14 +16528,14 @@ internal sealed class DomBindings : IDisposable
                 replaced = target.Bindings.AttrFor(target.Node, ns, oldPrefix, attr.LocalName, oldValue);
                 target.Bindings.DetachAttr(target.Node, ns, attr.LocalName, oldValue);
             }
-            target.Bindings.document.SetAttributeNS(target.Node, ns, attr.Name, attr.Value);
+            target.Bindings.DocOf(target).SetAttributeNS(target.Node, ns, attr.Name, attr.Value);
         }
         else
         {
             var oldValue = target.Node.GetAttribute(attr.Name);
             if (oldValue is not null && !ReferenceEquals(attr.OwnerNode, target.Node))
             {
-                var foundOld = target.Bindings.document.FindAttribute(target.Node, attr.Name);
+                var foundOld = target.Bindings.DocOf(target).FindAttribute(target.Node, attr.Name);
                 if (foundOld is { } f)
                 {
                     replaced = target.Bindings.AttrFor(target.Node, f.Namespace, f.Prefix, f.LocalName, f.Value);
@@ -15970,7 +16543,7 @@ internal sealed class DomBindings : IDisposable
                 }
                 else replaced = target.Bindings.MakeAttr(new AttrState { Name = attr.Name, LocalName = attr.LocalName, Value = oldValue });
             }
-            target.Bindings.document.SetAttribute(target.Node, attr.Name, attr.Value);
+            target.Bindings.DocOf(target).SetAttribute(target.Node, attr.Name, attr.Value);
         }
         attr.OwnerNode = target.Node;
         // S3: the incoming attribute becomes the canonical object
@@ -16295,9 +16868,13 @@ internal sealed class DomBindings : IDisposable
         if (mode != "open" && mode != "closed")
         { exception = target.Bindings.MakeNamedError("TypeError", "attachShadow requires a mode of 'open' or 'closed'."); return JSValueMakeUndefined(ctx); }
         BrowserDocument.Node? shadow = null;
-        try { shadow = target.Bindings.document.AttachShadowRoot(target.Node); }
+        try { shadow = target.Bindings.DocOf(target).AttachShadowRoot(target.Node); }
         catch (Exception ex) { exception = target.Bindings.MakeNamedError("NotSupportedError", ex.Message); return JSValueMakeUndefined(ctx); }
-        target.Bindings.shadowModes[shadow.Id] = mode;
+        // Shadow roots are never anyone's child: like template
+        // contents, a scoped one resolves its store only through
+        // this record.
+        target.Bindings.RecordCreationScope(target.Scope, shadow);
+        target.Bindings.shadowModes[target.Bindings.StoreQualifiedId(shadow)] = mode;
         return target.Bindings.WrapShadowRoot(shadow);
     }
 
@@ -16306,11 +16883,11 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNull(ctx);
-        var shadow = target.Bindings.document.ShadowRootOf(target.Node);
+        var shadow = target.Bindings.DocOf(target).ShadowRootOf(target.Node);
         if (shadow is null) return JSValueMakeNull(ctx);
         // A closed root reads as null from script, but rendering is
         // identical (box generation never consults the mode).
-        if (!target.Bindings.shadowModes.TryGetValue(shadow.Id, out var mode) || mode != "open") return JSValueMakeNull(ctx);
+        if (!target.Bindings.shadowModes.TryGetValue(target.Bindings.StoreQualifiedId(shadow), out var mode) || mode != "open") return JSValueMakeNull(ctx);
         return target.Bindings.WrapShadowRoot(shadow);
     }
 
@@ -16318,7 +16895,7 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        var host = target is null ? null : target.Bindings.document.HostOf(target.Node);
+        var host = target is null ? null : target.Bindings.DocOf(target).HostOf(target.Node);
         return host is null ? JSValueMakeNull(ctx) : target!.Bindings.WrapElement(host);
     }
 
@@ -16761,7 +17338,10 @@ internal sealed class DomBindings : IDisposable
 
     private void FireAttributeChanged(BrowserDocument.Node node, string name, string? oldValue, string? newValue)
     {
-        if (disposed || !customizedElements.TryGetValue(node.Id, out var definition)) return;
+        // Scoped nodes are never customized (no registry exists for
+        // child documents); without this a colliding page id would
+        // fire the page's callback on a child node.
+        if (disposed || ChildScopeOf(node) is not null || !customizedElements.TryGetValue(node.Id, out var definition)) return;
         if (!definition.ObservedAttributes.Any(a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase))) return;
         var reported = node.Namespace is null or "http://www.w3.org/1999/xhtml" ? name.ToLowerInvariant() : name;
         CallLifecycleMethod(node, "attributeChangedCallback",
@@ -16776,6 +17356,12 @@ internal sealed class DomBindings : IDisposable
     /// reaches the document, or the shadow tree's host does.</summary>
     private bool IsEffectivelyConnected(BrowserDocument.Node node)
     {
+        // "Connected" means in the page tree (iframes block-out): a
+        // scoped node lives in a child store whose root id collides
+        // with the page root's, so the bare-id walk below would call
+        // an attached child node connected. Child scripts never
+        // prepare, so false is both honest and behavior-preserving.
+        if (ChildScopeOf(node) is not null) return false;
         for (var current = node; current is not null; current = current.Parent)
             if (current.Id == document.DocumentNode.Id) return true;
         var top = node;
@@ -17008,6 +17594,12 @@ internal sealed class DomBindings : IDisposable
     /// classified and deferred to DS3's registry work.</summary>
     private void PrepareScript(BrowserDocument.Node node)
     {
+        // Non-page documents never prepare (iframes block-out):
+        // detached documents share the page's execution model and
+        // are handled by their own keys, child documents have no
+        // engine at all. First, so no page-keyed script state is
+        // even created for a colliding scoped id.
+        if (DocumentKeyOf(node).Length != 0) return;
         var state = GetOrCreateScriptState(node);
         if (state.AlreadyStarted) return;
         // Parser-inserted scripts belong to the navigation pass,
@@ -17015,7 +17607,6 @@ internal sealed class DomBindings : IDisposable
         // dynamic (the pass owns its one execution).
         if (state.Provenance == ScriptProvenance.Parser) return;
         if (!IsEffectivelyConnected(node)) return;
-        if (DocumentKeyOf(node).Length != 0) return;
         var typeAttribute = node.GetAttribute("type")?.Trim();
         var isModule = string.Equals(typeAttribute, "module", StringComparison.OrdinalIgnoreCase);
         if (!isModule && !IsClassicScriptType(typeAttribute))
@@ -18021,6 +18612,14 @@ internal sealed class DomBindings : IDisposable
     /// handler) and executes on insertion.</summary>
     private void CarryScriptStateToClone(BrowserDocument.Node source, BrowserDocument.Node clone)
     {
+        // Script state is a page-store structure keyed by bare node
+        // id (iframes block-out): a scoped node's ids collide with
+        // page ids, so carrying across stores would read one node's
+        // state and write it under another's. Scoped clones never
+        // execute (no engine runs child scripts), so they carry
+        // nothing — the default fresh state; page-to-page clones
+        // carry exactly as before.
+        if (ChildScopeOf(source) is not null || ChildScopeOf(clone) is not null) return;
         void Carry(BrowserDocument.Node sourceNode, BrowserDocument.Node cloneNode)
         {
             if (IsScriptElement(sourceNode) && IsScriptElement(cloneNode))
@@ -18064,7 +18663,7 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return false;
-        return Guard(ctx, ref exception, () => target.Bindings.document.SetAttribute(target.Node, name, ToManagedString(ctx, value)));
+        return Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, name, ToManagedString(ctx, value)));
     }
 
     private static IntPtr GetScriptBooleanAttribute(IntPtr ctx, IntPtr obj, string name, out IntPtr exception)
@@ -18081,8 +18680,8 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         return Guard(ctx, ref exception, () =>
         {
-            if (JSValueToBoolean(ctx, value)) target.Bindings.document.SetAttribute(target.Node, name, "");
-            else target.Bindings.document.RemoveAttribute(target.Node, name);
+            if (JSValueToBoolean(ctx, value)) target.Bindings.DocOf(target).SetAttribute(target.Node, name, "");
+            else target.Bindings.DocOf(target).RemoveAttribute(target.Node, name);
         });
     }
 
@@ -18116,8 +18715,8 @@ internal sealed class DomBindings : IDisposable
         return Guard(ctx, ref exception, () =>
         {
             target.Bindings.GetOrCreateScriptState(target.Node).ForceAsync = false;
-            if (JSValueToBoolean(ctx, value)) target.Bindings.document.SetAttribute(target.Node, "async", "");
-            else target.Bindings.document.RemoveAttribute(target.Node, "async");
+            if (JSValueToBoolean(ctx, value)) target.Bindings.DocOf(target).SetAttribute(target.Node, "async", "");
+            else target.Bindings.DocOf(target).RemoveAttribute(target.Node, "async");
         });
     }
 
@@ -18173,11 +18772,16 @@ internal sealed class DomBindings : IDisposable
         if (target is null) return false;
         return Guard(ctx, ref exception, () =>
         {
-            var document = target.Bindings.document;
+            var document = target.Bindings.DocOf(target);
             var node = target.Node;
             foreach (var child in node.Children) document.Remove(node, child);
             var text = ToManagedString(ctx, value);
-            if (text.Length > 0) document.Insert(node, document.CreateText(text));
+            if (text.Length > 0)
+            {
+                var created = document.CreateText(text);
+                target.Bindings.RecordCreationScope(target.Scope, created);
+                document.Insert(node, created);
+            }
         });
     }
 
@@ -18204,11 +18808,11 @@ internal sealed class DomBindings : IDisposable
         return Guard(ctx, ref exception, () =>
         {
             if (JSValueIsNull(ctx, value) || JSValueIsUndefined(ctx, value))
-                target.Bindings.document.RemoveAttribute(target.Node, "crossorigin");
+                target.Bindings.DocOf(target).RemoveAttribute(target.Node, "crossorigin");
             else
             {
                 var text = ToManagedString(ctx, value);
-                target.Bindings.document.SetAttribute(target.Node, "crossorigin",
+                target.Bindings.DocOf(target).SetAttribute(target.Node, "crossorigin",
                     string.Equals(text, "use-credentials", StringComparison.OrdinalIgnoreCase) ? "use-credentials" : "anonymous");
             }
         });
@@ -21960,6 +22564,10 @@ internal sealed class DomBindings : IDisposable
     /// border box shifted into viewport coordinates.</summary>
     private RectD ClientRectOf(BrowserDocument.Node node)
     {
+        // Scoped nodes read the zero rect (see LayoutFor): child
+        // boxes live in the child's own coordinates and are not
+        // composed into the parent viewport in this slice.
+        if (ChildScopeOf(node) is not null) return new RectD(0, 0, 0, 0);
         var viewport = ViewportRectD();
         return layout?.GetBorderBoxRect(node.Id) is { } r
             ? new RectD(r.X - viewport.X, r.Y - viewport.Y, r.Width, r.Height)
@@ -21979,6 +22587,7 @@ internal sealed class DomBindings : IDisposable
         var target = TargetOf(thisObject);
         if (target is null) return JSValueMakeUndefined(ctx);
         var bindings = target.Bindings;
+        if (target.Scope is not null) return bindings.MakeArray([]);
         return bindings.layout?.GetBorderBoxRect(target.Node.Id) is null
             ? bindings.MakeArray([])
             : bindings.MakeArray([bindings.MakeRectObject(bindings.ClientRectOf(target.Node))]);
@@ -22011,6 +22620,10 @@ internal sealed class DomBindings : IDisposable
     private IntPtr CallElementFromPoint(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
+        // Scoped receivers read the spec's null/empty: child boxes
+        // are not composed into the parent viewport (see
+        // LayoutFor), so there is nothing honest to hit-test.
+        if (TargetOf(thisObject)?.Scope is not null) return JSValueMakeNull(ctx);
         var x = count >= 1 ? JSValueToNumber(ctx, ReadArg(arguments, 0), out _) : 0;
         var y = count >= 2 ? JSValueToNumber(ctx, ReadArg(arguments, 1), out _) : 0;
         var hits = ElementsFromPoint(x, y);
@@ -22020,6 +22633,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr CallElementsFromPoint(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
+        if (TargetOf(thisObject)?.Scope is not null) return MakeArray([]);
         var x = count >= 1 ? JSValueToNumber(ctx, ReadArg(arguments, 0), out _) : 0;
         var y = count >= 2 ? JSValueToNumber(ctx, ReadArg(arguments, 1), out _) : 0;
         return MakeArray(ElementsFromPoint(x, y).Select(n => WrapNode(n)).ToArray());
