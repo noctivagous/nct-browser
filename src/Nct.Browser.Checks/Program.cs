@@ -20405,6 +20405,106 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("279: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 280: script-host surface for the corpus's script-state divergence
+// (rendering push step 5; investigations (l) and (m); Group 5).
+// Each item was measured against Chrome for Testing 158 first:
+// classList.toggle(force) per the DOM Standard's toggle steps;
+// document.defaultView identity; navigator.platform; the
+// CSSStyleDeclaration and DOMParser interface globals (the first
+// two named property failures in Tom's Hardware's integrity
+// checklist); the window/screen geometry family; the CSSOM View
+// root client size; and post-script image discovery (S1), whose
+// pin exercises the settle pump the capture path now runs before
+// recording. The DDG boot gate and the rest of the Tom's
+// checklist are investigated in the block record, not pinned here.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var view280 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view280.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<!DOCTYPE html><html><head><title>Section 280</title></head><body><div id=\"t\"></div><p id=\"q\">x</p></body></html>"));
+    await view280.RunScriptsAsync();
+    string S280(string s) => view280.Evaluate(s) as string ?? "";
+    bool B280(string s) => S280(s) == "yes";
+    view280.Relayout(1280, 800);
+    string Toggle280(string initial, string args) => S280("(function(){var e=document.getElementById('t'); e.className='" + initial + "'; var r=e.classList.toggle(" + args + "); return r + '|' + e.className;})()");
+    Check(Toggle280("", "'a'") == "true|a",
+        "280: classList.toggle with force omitted adds an absent token and returns true (DOM Standard toggle steps; Chrome)");
+    Check(Toggle280("", "'a', false") == "false|",
+        "280: classList.toggle with force=false leaves an absent token absent and returns false (the (l) fixture defect: NCT added the class, 333 against Chrome's 111)");
+    Check(Toggle280("", "'a', true") == "true|a",
+        "280: classList.toggle with force=true adds an absent token and returns true (Chrome)");
+    Check(Toggle280("a", "'a'") == "false|",
+        "280: classList.toggle with force omitted removes a present token and returns false (Chrome)");
+    Check(Toggle280("a", "'a', undefined") == "false|",
+        "280: an undefined force is 'not given': a present token is removed (Chrome; WebIDL optional-argument rule)");
+    Check(Toggle280("a", "'a', true") == "true|a",
+        "280: classList.toggle with force=true keeps a present token and returns true (Chrome)");
+    Check(Toggle280("a", "'a', false") == "false|",
+        "280: classList.toggle with force=false removes a present token and returns false (Chrome)");
+    Check(Toggle280("", "'a', null") == "false|",
+        "280: a null force converts to false: an absent token stays absent (Chrome)");
+    Check(Toggle280("", "'a', 'yes'") == "true|a",
+        "280: a truthy force converts to true: an absent token is added (Chrome)");
+    Check(Toggle280("", "123, true") == "true|123",
+        "280: the token argument converts to a string (123 becomes the class '123'; Chrome)");
+    Check(B280("(function(){try{document.getElementById('t').classList.toggle(''); return 'no';}catch(e){return (e.name==='SyntaxError' && e.code===12 && e instanceof DOMException)?'yes':'no';}})()"),
+        "280: toggling an empty token throws a SyntaxError DOMException, code 12 (DOM Standard validation; Chrome)");
+    Check(B280("(function(){try{document.getElementById('t').classList.toggle('a b', true); return 'no';}catch(e){return (e.name==='InvalidCharacterError' && e.code===5 && e instanceof DOMException)?'yes':'no';}})()"),
+        "280: a token containing ASCII whitespace throws InvalidCharacterError, code 5, and validation precedes force handling (Chrome)");
+    Check(B280("(function(){return (document.defaultView===window && document.defaultView===self && document.defaultView===globalThis && document.defaultView===parent && document.defaultView===top && document.defaultView.document===document)?'yes':'no';})()"),
+        "280: document.defaultView is the realm's window (identical to window, self, globalThis, parent and top; Chrome)");
+    Check(B280("(function(){var d=Object.getOwnPropertyDescriptor(Document.prototype, 'defaultView'); return (!document.hasOwnProperty('defaultView') && d && typeof d.get==='function' && d.set===undefined && d.enumerable && d.configurable)?'yes':'no';})()"),
+        "280: defaultView is a get-only enumerable configurable accessor on Document.prototype, not an own property (Chrome)");
+    Check(B280("(function(){return document.implementation.createHTMLDocument('x').defaultView===null?'yes':'no';})()"),
+        "280: a detached document's defaultView is null (DOM Standard; Chrome)");
+    Check(S280("navigator.platform") == "Win32" && B280("(function(){return typeof navigator.platform==='string'?'yes':'no';})()"),
+        "280: navigator.platform is 'Win32', the value Chrome 158 reports for this platform and UA family");
+    Check(S280("typeof CSSStyleDeclaration") == "function",
+        "280: the CSSStyleDeclaration interface global exists (it was undefined; Tom's integrity checklist reads its prototype)");
+    Check(S280("Object.getOwnPropertyNames(CSSStyleDeclaration.prototype).sort().join(',')") == "constructor,cssFloat,cssText,getPropertyPriority,getPropertyValue,item,length,parentRule,removeProperty,setProperty",
+        "280: CSSStyleDeclaration.prototype carries Chrome's own-name set (five methods, cssText/length/parentRule/cssFloat, constructor)");
+    Check(B280("(function(){var p=CSSStyleDeclaration.prototype; function acc(n,s){var d=Object.getOwnPropertyDescriptor(p,n); return d && typeof d.get==='function' && (s ? typeof d.set==='function' : d.set===undefined);} return (acc('cssText',true) && acc('cssFloat',true) && acc('length',false) && acc('parentRule',false))?'yes':'no';})()"),
+        "280: cssText and cssFloat are get+set accessors on the prototype; length and parentRule are get-only (Chrome)");
+    Check(B280("(function(){var e=document.getElementById('t'); e.style.setProperty('color','rgb(1, 2, 3)'); return (e.style instanceof CSSStyleDeclaration && CSSStyleDeclaration.prototype.getPropertyValue===e.style.getPropertyValue && e.style.getPropertyValue('color')==='rgb(1, 2, 3)' && getComputedStyle(e) instanceof CSSStyleDeclaration)?'yes':'no';})()"),
+        "280: style objects are CSSStyleDeclaration instances, the prototype serves the same method objects the instance reads, and computed styles are instances too (Chrome)");
+    Check(S280("typeof DOMParser") == "function" && B280("(function(){return DOMParser.prototype.parseFromString.length===2?'yes':'no';})()"),
+        "280: the DOMParser interface global exists and parseFromString takes two arguments (it was absent; the Tom's checklist's second named failure)");
+    Check(B280("(function(){var d=new DOMParser().parseFromString('<html><head><title>T</title></head><body><p id=\"q\">hi</p></body></html>','text/html'); return (d.documentElement.tagName==='HTML' && d.getElementById('q').textContent==='hi' && d.defaultView===null && d.title==='T')?'yes':'no';})()"),
+        "280: DOMParser parses text/html into a detached document (island surface: getElementById, title, defaultView null; Chrome values, island table per section 169 X5)");
+    Check(B280("(function(){var d=new DOMParser().parseFromString('<svg xmlns=\"http://www.w3.org/2000/svg\"><rect/></svg>','image/svg+xml'); return (d.documentElement.tagName==='svg' && d.documentElement.namespaceURI==='http://www.w3.org/2000/svg' && d.documentElement.firstChild.tagName==='rect')?'yes':'no';})()"),
+        "280: DOMParser parses image/svg+xml with namespaces intact (Chrome)");
+    Check(B280("(function(){var d=new DOMParser().parseFromString('<a><b>1</b></a>','text/xml'); return (d.documentElement.children.length===1 && d.documentElement.children[0].textContent==='1')?'yes':'no';})()"),
+        "280: DOMParser parses well-formed XML into an element tree (Chrome)");
+    Check(B280("(function(){var d=new DOMParser().parseFromString('<a><b></a>','text/xml'); return (d.documentElement.tagName.toLowerCase()==='parsererror')?'yes':'no';})()"),
+        "280: malformed XML yields a parsererror document, not a throw (Chrome's shape; NCT's parser is strict where Chrome's recovers -- recorded)");
+    Check(B280("(function(){try{new DOMParser().parseFromString('<a/>','text/plain'); return 'no';}catch(e){return (e instanceof TypeError)?'yes':'no';}})()"),
+        "280: an unsupported MIME type throws a TypeError (WebIDL enum conversion; Chrome)");
+    Check(B280("(function(){return (window.outerWidth===window.innerWidth && window.outerHeight===window.innerHeight && window.devicePixelRatio===1)?'yes':'no';})()"),
+        "280: window.outerWidth/outerHeight and devicePixelRatio exist and read the window's size at scale 1 (all three were undefined)");
+    Check(B280("(function(){return (screen.width===window.innerWidth && screen.height===window.innerHeight && screen.availWidth===screen.width && screen.availHeight===screen.height && screen.colorDepth===24 && screen.pixelDepth===24 && screen.isExtended===false)?'yes':'no';})()"),
+        "280: window.screen exists with the viewport as its size, full availability, 24-bit depth and one display (screen.width was undefined)");
+    Check(B280("(function(){return (typeof Screen==='function' && screen instanceof Screen && screen.orientation.type==='landscape-primary' && screen.orientation.angle===0)?'yes':'no';})()"),
+        "280: the Screen interface global exists, screen is an instance, and orientation reports the landscape form at 1280x800 (Chrome's values)");
+    Check(B280("(function(){return (document.documentElement.clientWidth===window.innerWidth && document.documentElement.clientHeight===window.innerHeight)?'yes':'no';})()"),
+        "280: the root element's clientWidth/clientHeight are the viewport's (CSSOM View; NCT read the content height, 41 on a near-empty page, against Chrome's viewport height)");
+    var s1Fetch = new Section280Fetcher();
+    using var s1View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s1Fetch), s1Fetch, networkGrant);
+    await s1View.NavigateAsync(new Uri("https://s1-280.test/"));
+    for (var i = 0; i < 300 && s1View.ImageCount < 3; i++) { s1View.PumpScriptTasks(); await Task.Delay(10); }
+    Check(s1Fetch.Hits.Contains("/red.png") && s1Fetch.Hits.Contains("/cyan.png") && s1Fetch.Hits.Contains("/orange.png"),
+        "280: images inserted by script after the initial pass are discovered and fetched (the DOMContentLoaded and timer-0 insertions, not only the parsed static image; S1)");
+    Check(s1View.ImageCount >= 3,
+        "280: all three images reach the image store after the settle pump (S1)");
+    s1View.Relayout(1280, 800);
+    var s1Png = s1View.RenderPng(1280);
+    using var s1Bmp = SkiaSharp.SKBitmap.Decode(s1Png);
+    Check(s1Bmp.GetPixel(50, 50) == new SkiaSharp.SKColor(255, 0, 0) && s1Bmp.GetPixel(50, 150) == new SkiaSharp.SKColor(0, 255, 255) && s1Bmp.GetPixel(50, 250) == new SkiaSharp.SKColor(255, 165, 0),
+        "280: the script-inserted images paint (red static, cyan DOMContentLoaded, orange timer-0 bands; S1's paint proof)");
+    Console.WriteLine("Browser script-host checks passed");
+}
+else Console.WriteLine("280: skipped (native engines unavailable)");
+
 
 
 
@@ -20484,6 +20584,48 @@ static bool Throws<T>(Action action) where T : Exception
 /// <summary>A one-request-per-connection loopback HTTP responder on
 /// an ephemeral port, scripted by path. Records every request's path,
 /// Cookie and Origin headers. The Gated response waits for ReleaseGate.</summary>
+sealed class Section280Fetcher : PageFetcher
+{
+    private readonly List<string> hits = new();
+    public string[] Hits { get { lock (hits) return hits.ToArray(); } }
+
+    private static byte[] Png(int w, int h, SkiaSharp.SKColor color)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(w, h));
+        surface.Canvas.Clear(color);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private const string Html = "<html><head><style>body{margin:0} img{display:block;width:100px;height:100px}</style></head><body>"
+        + "<img id=\"st\" src=\"/red.png\"><div id=\"slot\"></div>"
+        + "<script>"
+        + "function put(id, src) { var im = document.createElement('img'); im.id = id; im.src = src; document.getElementById('slot').appendChild(im); }"
+        + "document.addEventListener('DOMContentLoaded', function () { put('dc', '/cyan.png'); });"
+        + "setTimeout(function () { put('t0', '/orange.png'); }, 0);"
+        + "</script></body></html>";
+
+    private FetchedPage Serve(Uri uri)
+    {
+        lock (hits) hits.Add(uri.AbsolutePath);
+        if (uri.AbsolutePath == "/") return new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html));
+        if (uri.AbsolutePath == "/red.png") return new FetchedPage(uri, 200, "image/png", null, Png(100, 100, SkiaSharp.SKColors.Red));
+        if (uri.AbsolutePath == "/cyan.png") return new FetchedPage(uri, 200, "image/png", null, Png(100, 100, new SkiaSharp.SKColor(0, 255, 255)));
+        if (uri.AbsolutePath == "/orange.png") return new FetchedPage(uri, 200, "image/png", null, Png(100, 100, new SkiaSharp.SKColor(255, 165, 0)));
+        return new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("nope"));
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
 sealed class MiniHttpServer : IDisposable
 {
     public static readonly (int Status, string Headers, string Body) Gated = (-1, "", "");

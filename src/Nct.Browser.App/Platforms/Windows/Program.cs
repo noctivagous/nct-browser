@@ -86,6 +86,22 @@ internal static class Program
         var extraDiagnostics = new List<string>();
         if (options.Screenshot is not null || options.Picture is not null || options.Pdf is not null)
         {
+            // Section 280: a capture records the SETTLED page.
+            // Discovery of script-inserted resources is
+            // pump-driven (the version-gated tail checks run from
+            // the task pump) and image passes land on background
+            // tasks; recording the picture straight after
+            // navigation raced both, so script-inserted images
+            // laid out but never painted in captures (the S1
+            // lead, investigation (l)). The layout-dump path
+            // below has always settled before measuring; the
+            // picture now settles on the same contract first,
+            // then relayouts so the arrivals are in the layout
+            // the picture paints.
+            var captureSettle = LayoutCompare.SettleOptions.From(options.SettleMode, options.SettleTimeoutSeconds, options.SettleMarker);
+            await LayoutCompare.SettleNctAsync(view, captureSettle, options.Width, options.Height);
+            layout = view.Relayout(options.Width, options.Height) ?? layout;
+            height = Math.Max(1, (int)Math.Ceiling(Math.Max(layout.ContentHeight, view.LastViewportHeight)));
             using var picture = view.RecordPicture(options.Width);
             if (options.Picture is { } skp)
             {

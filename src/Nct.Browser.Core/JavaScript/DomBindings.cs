@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 using Nct.Layout.Browser;
 using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.Lexbor;
@@ -924,6 +925,7 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getDocumentAll = GetDocumentAll;
     private static readonly GetPropertyCallback getDetachedAll = GetDetachedAll;
     private static readonly GetPropertyCallback getDetachedReadyState = GetDetachedReadyState;
+    private static readonly GetPropertyCallback getDetachedDefaultView = GetDetachedDefaultView;
     private static readonly FinalizeCallback finalizeCallback = OnFinalize;
     private static readonly CallAsFunctionCallback callQuerySelector = CallQuerySelector;
     private static readonly CallAsFunctionCallback callMatches = CallMatches;
@@ -1025,6 +1027,14 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getNavigatorLanguage = GetNavigatorLanguage;
     private static readonly GetPropertyCallback getNavigatorLanguages = GetNavigatorLanguages;
     private static readonly GetPropertyCallback getNavigatorUserAgent = GetNavigatorUserAgent;
+    private static readonly GetPropertyCallback getNavigatorPlatform = GetNavigatorPlatform;
+    private static readonly GetPropertyCallback getScreenWidth = GetScreenWidth;
+    private static readonly GetPropertyCallback getScreenHeight = GetScreenHeight;
+    private static readonly GetPropertyCallback getScreenAvailLeft = GetScreenAvailLeft;
+    private static readonly GetPropertyCallback getScreenAvailTop = GetScreenAvailTop;
+    private static readonly GetPropertyCallback getScreenColorDepth = GetScreenColorDepth;
+    private static readonly GetPropertyCallback getScreenIsExtended = GetScreenIsExtended;
+    private static readonly GetPropertyCallback getScreenOrientation = GetScreenOrientation;
     private static readonly GetPropertyCallback getValue = GetValue;
     private static readonly SetPropertyCallback setValue = SetValue;
     private static readonly GetPropertyCallback getChecked = GetChecked;
@@ -1243,6 +1253,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr elementClass;
     private IntPtr styleClass;
     private readonly Dictionary<string, IntPtr> styleWrappers = new(StringComparer.Ordinal);
+    private readonly HashSet<IntPtr> computedStyleObjects = [];
     private IntPtr documentClass;
     private IntPtr selectionClass;
     private IntPtr navigatorClass;
@@ -1655,12 +1666,31 @@ internal sealed class DomBindings : IDisposable
             ("languages", getNavigatorLanguages, null, 2),
             ("cookieEnabled", getNavigatorCookieEnabled, null, 2),
             ("userAgent", getNavigatorUserAgent, null, 2),
-            ("appVersion", getNavigatorUserAgent, null, 2)
+            ("appVersion", getNavigatorUserAgent, null, 2),
+            ("platform", getNavigatorPlatform, null, 2)
         ], []);
         var navigatorObject = JSObjectMake(context, navigatorClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
         var navName = JSStringCreateWithUTF8CString("navigator");
         JSObjectSetProperty(context, global, navName, navigatorObject, 0, out _);
         JSStringRelease(navName);
+
+        screenClass = CreateClass("NctScreen",
+        [
+            ("width", getScreenWidth, null, 2),
+            ("height", getScreenHeight, null, 2),
+            ("availWidth", getScreenWidth, null, 2),
+            ("availHeight", getScreenHeight, null, 2),
+            ("availLeft", getScreenAvailLeft, null, 2),
+            ("availTop", getScreenAvailTop, null, 2),
+            ("colorDepth", getScreenColorDepth, null, 2),
+            ("pixelDepth", getScreenColorDepth, null, 2),
+            ("isExtended", getScreenIsExtended, null, 2),
+            ("orientation", getScreenOrientation, null, 2)
+        ], []);
+        screenObject = JSObjectMake(context, screenClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BindingsHolder(this))));
+        var screenName = JSStringCreateWithUTF8CString("screen");
+        JSObjectSetProperty(context, global, screenName, screenObject, 0, out _);
+        JSStringRelease(screenName);
 
         // window is the global object itself; the timer functions and
         // queueMicrotask are the scheduling surface (see JsTaskScheduler).
@@ -1817,6 +1847,13 @@ internal sealed class DomBindings : IDisposable
         var args = new IntPtr[count];
         for (nuint i = 0; i < count; i++) args[i] = Marshal.ReadIntPtr(arguments, (int)i * IntPtr.Size);
         if (host.Name == "storageLengthGet") return bindings.StorageLengthGet(ctx, thisObject, out exception);
+        if (host.Name == "styleCssTextGet") return bindings.StyleCssTextGet(ctx, thisObject, out exception);
+        if (host.Name == "styleCssTextSet") return bindings.StyleCssTextSet(ctx, thisObject, args, out exception);
+        if (host.Name == "styleLengthGet") return bindings.StyleLengthGet(ctx, thisObject, out exception);
+        if (host.Name == "styleParentRuleGet") return bindings.StyleParentRuleGet(ctx, thisObject, out exception);
+        if (host.Name == "styleCssFloatGet") return bindings.StyleCssFloatGet(ctx, thisObject, out exception);
+        if (host.Name == "styleCssFloatSet") return bindings.StyleCssFloatSet(ctx, thisObject, args, out exception);
+        if (host.Name == "domParserParse") return bindings.ParseFromStringCall(ctx, thisObject, args, out exception);
         if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
         if (host.Name == "makeTextDecoder") return bindings.MakeTextDecoderObject(ctx, args, out exception);
         if (host.Name == "makeIntersectionObserver") return bindings.MakeIntersectionObserverObject(ctx, args, out exception);
@@ -4981,6 +5018,96 @@ internal sealed class DomBindings : IDisposable
         return MakeString(ctx, PageFetcher.EffectiveUserAgent);
     }
 
+    // Section 280: navigator.platform was absent (feature probes
+    // read undefined). The value is the platform token of the
+    // operating system this browser runs on, which is what the
+    // user agent already implies: Chrome 158 on Windows reports
+    // "Win32", and that is the honest value here -- it describes
+    // the OS, not a borrowed browser identity.
+    private static IntPtr GetNavigatorPlatform(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, "Win32");
+    }
+
+    // Section 280: the Screen object. window.screen did not
+    // exist at all (nor did window.outerWidth / outerHeight /
+    // devicePixelRatio, above) -- geometry cross-checks like
+    // Tom's Hardware's integrity phase read exactly this family
+    // and found undefined. The values are the ones this build
+    // can state honestly: the display NCT knows is the
+    // viewport it renders into (the App's window content; the
+    // capture size in headless runs), available area equals
+    // the full area (no taskbar is modelled), colour depth is
+    // the universal 24, and there is one display.
+    private IntPtr screenClass;
+    private IntPtr screenObject;
+    private bool screenInterfaceInstalled;
+
+    private static DomBindings? ScreenBindingsOf(IntPtr obj)
+        => JSObjectGetPrivate(obj) is var p && p != IntPtr.Zero
+           && GCHandle.FromIntPtr(p).Target is BindingsHolder holder ? holder.Bindings : null;
+
+    private static IntPtr GetScreenWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, ScreenBindingsOf(obj)?.ViewportMetric("innerWidth") ?? 0);
+    }
+
+    private static IntPtr GetScreenHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, ScreenBindingsOf(obj)?.ViewportMetric("innerHeight") ?? 0);
+    }
+
+    private static IntPtr GetScreenAvailLeft(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, 0);
+    }
+
+    private static IntPtr GetScreenAvailTop(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, 0);
+    }
+
+    private static IntPtr GetScreenColorDepth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, 24);
+    }
+
+    private static IntPtr GetScreenIsExtended(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, false);
+    }
+
+    private static IntPtr GetScreenOrientation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var bindings = ScreenBindingsOf(obj);
+        var width = bindings?.ViewportMetric("innerWidth") ?? 0;
+        var height = bindings?.ViewportMetric("innerHeight") ?? 0;
+        var orientation = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        // A plain object carrying the two read values (a real
+        // ScreenOrientation interface is not built; recorded).
+        bindings?.SetProp(orientation, "type", MakeString(ctx, width >= height ? "landscape-primary" : "portrait-primary"));
+        bindings?.SetProp(orientation, "angle", JSValueMakeNumber(ctx, 0));
+        return orientation;
+    }
+
+    private void InstallScreenInterface()
+    {
+        if (screenInterfaceInstalled) return;
+        screenInterfaceInstalled = true;
+        MakeInterface("Screen", IntPtr.Zero, InterfaceKind.Illegal);
+        var objectProto = GetNamedProp(context, GetGlobalProp("Object"), "prototype");
+        var screenPrototype = AdoptClassPrototype(screenClass, "Screen", objectProto);
+        DefineSymbolProperty(screenPrototype, "Symbol.toStringTag", MakeString(context, "Screen"), writable: false, enumerable: false);
+    }
+
     private static IntPtr GetNavigatorLanguages(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -6877,14 +7004,35 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
+        // CSSOM View: the root element's client size is the
+        // viewport's (below, section 280's note).
+        if (target is not null && IsViewportRoot(target))
+            return JSValueMakeNumber(ctx, Math.Round(target.Bindings.ViewportMetric("innerWidth")));
         var size = target?.Bindings.layout?.GetClientSize(target.Node.Id);
         return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Width) : 0);
     }
+
+    // Section 280: CSSOM View gives the root element's
+    // clientWidth/clientHeight as the VIEWPORT dimensions, not
+    // the root box's own size -- the box is only as tall as its
+    // content, so a short page read back a content height (41px
+    // on a near-empty page) where Chrome reads the viewport
+    // height. Tom's Hardware's integrity check reads exactly
+    // this pair on documentElement. (Quirks mode, where the
+    // body element answers instead, keeps the standing box
+    // behaviour.) A detached document's root is unparented, so
+    // it keeps the box answer -- 0 without layout, as in
+    // Chrome.
+    private static bool IsViewportRoot(Target target)
+        => target.Node.Parent is { Kind: BrowserNodeKind.Document }
+           && target.Bindings.document.CompatMode != HtmlCompatMode.Quirks;
 
     private static IntPtr GetClientHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
+        if (target is not null && IsViewportRoot(target))
+            return JSValueMakeNumber(ctx, Math.Round(target.Bindings.ViewportMetric("innerHeight")));
         var size = target?.Bindings.layout?.GetClientSize(target.Node.Id);
         return JSValueMakeNumber(ctx, size is { } s ? Math.Round(s.Height) : 0);
     }
@@ -7224,6 +7372,7 @@ internal sealed class DomBindings : IDisposable
         var handle = GCHandle.Alloc(new Target(this, node));
         var obj = JSObjectMake(context, computedStyleClass, GCHandle.ToIntPtr(handle));
         JSValueProtect(context, obj);
+        computedStyleObjects.Add(obj);
         return obj;
     }
 
@@ -7457,6 +7606,24 @@ internal sealed class DomBindings : IDisposable
         var body = bindings.document.Descendants(bindings.document.DocumentNode)
             .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase));
         return body is null ? JSValueMakeNull(ctx) : bindings.WrapElement(body);
+    }
+
+    // Section 280: document.defaultView was absent (undefined),
+    // which broke python.org's Modernizr at
+    // document.defaultView.getComputedStyle. The DOM Standard:
+    // a document with a browsing context returns its window
+    // proxy -- here the realm's global object, the same object
+    // window/self/top name (UIEvent.view already returns it);
+    // a document without one (the detached class below) returns
+    // null. Chrome 158 measured: an accessor on
+    // Document.prototype, identity with window, null for
+    // createHTMLDocument documents.
+    private static IntPtr GetDefaultView(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        return JSContextGetGlobalObject(ctx);
     }
 
     private static IntPtr GetTextContent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -8480,7 +8647,8 @@ internal sealed class DomBindings : IDisposable
         ("implementation", getDetachedImplementation, null, 2),
         ("scripts", getDetachedScripts, null, 2),
         ("all", getDetachedAll, null, 2),
-        ("readyState", getDetachedReadyState, null, 2)
+        ("readyState", getDetachedReadyState, null, 2),
+        ("defaultView", getDetachedDefaultView, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] DetachedDocumentFunctions() =>
@@ -8689,6 +8857,16 @@ internal sealed class DomBindings : IDisposable
         });
         return found is null ? JSValueMakeNull(ctx) : state.Bindings.WrapNode(found);
     }
+
+    // Section 280 note: querySelector / querySelectorAll are
+    // deliberately NOT added to the island table above --
+    // section 169 X5 pins the registered Document/Node
+    // surfaces absent on a detached document (the recorded
+    // S4 boundary), so DOMParser documents, which are
+    // island documents, answer queries through the island's
+    // own getElementById, as createHTMLDocument documents
+    // do. Chrome has the selectors there; the island
+    // boundary is the standing record.
 
     private static IntPtr GetLang(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
@@ -9014,6 +9192,14 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         return MakeString(ctx, "complete");
+    }
+
+    // Section 280: a detached document has no browsing context,
+    // so its defaultView is null (Chrome 158 measured).
+    private static IntPtr GetDetachedDefaultView(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNull(ctx);
     }
 
     private static IntPtr GetDocumentVisibilityState(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -10094,6 +10280,95 @@ internal sealed class DomBindings : IDisposable
         finally { Marshal.FreeHGlobal(args); }
     }
 
+    /// <summary>Section 280: the CSSStyleDeclaration interface
+    /// object. Until this section there was no such global at
+    /// all: element.style objects worked (the NctStyle class
+    /// serves the method surface through its property callback),
+    /// but window.CSSStyleDeclaration was undefined, so any page
+    /// reading CSSStyleDeclaration.prototype -- feature probes,
+    /// and Tom's Hardware's integrity check, whose failure
+    /// replaced that page's whole document with an error-report
+    /// iframe -- threw or failed its check. The install follows
+    /// the Storage pattern (MakeInterface + AdoptClassPrototype):
+    /// the style class's own prototype becomes
+    /// CSSStyleDeclaration.prototype, carrying the five methods
+    /// as the same cached shim functions the class callback
+    /// serves (identity holds across both reads) and the four
+    /// structural accessors, brand-checked like Storage.length.
+    /// Chrome 158's prototype own-names: cssText, length,
+    /// parentRule, cssFloat, getPropertyPriority,
+    /// getPropertyValue, item, removeProperty, setProperty,
+    /// constructor.</summary>
+    private void InstallCssStyleDeclarationInterface()
+    {
+        if (styleClass == IntPtr.Zero) styleClass = CreateStyleClass();
+        var objectProto = EvaluateFunction("(Object.prototype)");
+        MakeInterface("CSSStyleDeclaration", IntPtr.Zero, InterfaceKind.Illegal);
+        var declarationPrototype = AdoptClassPrototype(styleClass, "CSSStyleDeclaration", objectProto);
+        DefineSymbolProperty(declarationPrototype, "Symbol.toStringTag", MakeString(context, "CSSStyleDeclaration"), writable: false, enumerable: false);
+        foreach (var methodName in new[] { "getPropertyValue", "getPropertyPriority", "setProperty", "removeProperty", "item" })
+            DefinePrototypeValue(declarationPrototype, methodName, GetStyleMethodFn(methodName));
+        DefinePrototypeAccessor(declarationPrototype, "cssText", MakeHostFunction("styleCssTextGet"), MakeHostFunction("styleCssTextSet"));
+        DefinePrototypeAccessor(declarationPrototype, "length", MakeHostFunction("styleLengthGet"));
+        DefinePrototypeAccessor(declarationPrototype, "parentRule", MakeHostFunction("styleParentRuleGet"));
+        DefinePrototypeAccessor(declarationPrototype, "cssFloat", MakeHostFunction("styleCssFloatGet"), MakeHostFunction("styleCssFloatSet"));
+    }
+
+    private Target? StyleTargetOf(IntPtr thisObject, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) exception = MakeNamedError("TypeError", "Illegal invocation");
+        return target;
+    }
+
+    private IntPtr StyleCssTextGet(IntPtr ctx, IntPtr thisObject, out IntPtr exception)
+    {
+        var target = StyleTargetOf(thisObject, out exception);
+        return target is null ? JSValueMakeUndefined(ctx) : MakeString(ctx, target.Node.GetAttribute("style") ?? "");
+    }
+
+    private IntPtr StyleCssTextSet(IntPtr ctx, IntPtr thisObject, IntPtr[] args, out IntPtr exception)
+    {
+        var target = StyleTargetOf(thisObject, out exception);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var text = args.Length > 0 ? ToManagedString(ctx, args[0]) : "";
+        target.Bindings.document.SetAttribute(target.Node, "style", text);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr StyleLengthGet(IntPtr ctx, IntPtr thisObject, out IntPtr exception)
+    {
+        var target = StyleTargetOf(thisObject, out exception);
+        return target is null ? JSValueMakeUndefined(ctx) : JSValueMakeNumber(ctx, ParseDeclarations(target.Node.GetAttribute("style")).Count);
+    }
+
+    private IntPtr StyleParentRuleGet(IntPtr ctx, IntPtr thisObject, out IntPtr exception)
+    {
+        var target = StyleTargetOf(thisObject, out exception);
+        return target is null ? JSValueMakeUndefined(ctx) : JSValueMakeNull(ctx);
+    }
+
+    private IntPtr StyleCssFloatGet(IntPtr ctx, IntPtr thisObject, out IntPtr exception)
+    {
+        var target = StyleTargetOf(thisObject, out exception);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var (declarations, index) = StyleDeclarationOf(target, "float");
+        return MakeString(ctx, index >= 0 ? StripImportant(declarations[index].Value) : "");
+    }
+
+    private IntPtr StyleCssFloatSet(IntPtr ctx, IntPtr thisObject, IntPtr[] args, out IntPtr exception)
+    {
+        var target = StyleTargetOf(thisObject, out exception);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        var text = args.Length > 0 ? ToManagedString(ctx, args[0]).Trim() : "";
+        var (declarations, index) = StyleDeclarationOf(target, "float");
+        if (index >= 0) declarations.RemoveAt(index);
+        if (text.Length > 0) declarations.Add(("float", text));
+        WriteStyleDeclarations(target, declarations);
+        return JSValueMakeUndefined(ctx);
+    }
+
     /// <summary>Section 272: the Storage interface object. Until
     /// this section the two storage objects were bare class
     /// instances: no window.Storage global existed (feature
@@ -10161,6 +10436,19 @@ internal sealed class DomBindings : IDisposable
     {
         var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
         SetProp(descriptor, "get", getter);
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
+        CallDefineProperty(obj, name, descriptor);
+    }
+
+    /// <summary>The get+set form of DefinePrototypeAccessor
+    /// (CSSStyleDeclaration's cssText and cssFloat, section
+    /// 280).</summary>
+    private void DefinePrototypeAccessor(IntPtr obj, string name, IntPtr getter, IntPtr setter)
+    {
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "get", getter);
+        SetProp(descriptor, "set", setter);
         SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
         SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
         CallDefineProperty(obj, name, descriptor);
@@ -10879,15 +11167,48 @@ internal sealed class DomBindings : IDisposable
     private IntPtr ClassListToggleCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not ClassListTarget target || args.Length < 1) return JSValueMakeBoolean(ctx, false);
+        var token = ToManagedString(ctx, args[0]);
+        // DOM's toggle steps begin with token validation, ahead of
+        // any force handling: the empty token throws a SyntaxError
+        // DOMException and a token containing ASCII whitespace an
+        // InvalidCharacterError (Chrome 158 measured, section 280).
+        // Before this section the force argument was ignored
+        // entirely: toggle(name, false) on an absent class ADDED it
+        // (and toggle(name, true) on a present class removed it).
+        if (token.Length == 0)
+        {
+            pendingHostException = MakeCssomDOMException(ctx, "SyntaxError", "Failed to execute 'toggle' on 'DOMTokenList': The token provided must not be empty.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (token.IndexOfAny([' ', '\t', '\n', '\f', '\r']) >= 0)
+        {
+            pendingHostException = MakeCssomDOMException(ctx, "InvalidCharacterError", $"Failed to execute 'toggle' on 'DOMTokenList': The token provided ('{token}') contains HTML space characters, which are not valid in tokens.");
+            return JSValueMakeUndefined(ctx);
+        }
+        // An undefined force is "not given" (the toggle arm); any
+        // other value converts to boolean (null, 0 and "" are
+        // false; "yes", 1 and {} are true -- Chrome 158 measured).
+        bool forceGiven = args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]);
+        bool force = forceGiven && JSValueToBoolean(ctx, args[1]);
         bool present = false;
         var exception = IntPtr.Zero;
         Guard(ctx, ref exception, () =>
         {
             var classes = ClassesOf(target.Element.Node);
-            var name = ToManagedString(ctx, args[0]);
-            if (classes.Remove(name)) present = false;
-            else { classes.Add(name); present = true; }
-            SetClasses(target.Element.Bindings, target.Element.Node, classes);
+            bool has = classes.Contains(token);
+            if (has && (!forceGiven || !force))
+            {
+                classes.Remove(token);
+                SetClasses(target.Element.Bindings, target.Element.Node, classes);
+                present = false;
+            }
+            else if (!has && (!forceGiven || force))
+            {
+                classes.Add(token);
+                SetClasses(target.Element.Bindings, target.Element.Node, classes);
+                present = true;
+            }
+            else present = has;
         });
         if (exception != IntPtr.Zero) pendingHostException = exception;
         return JSValueMakeBoolean(ctx, present);
@@ -12247,6 +12568,7 @@ internal sealed class DomBindings : IDisposable
         InstallStructuredClone();
         InstallTraversal();
         InstallMessageChannel();
+        InstallDOMParser();
 
         var cryptoClass = CreateClass("NctCrypto", [], []);
         var crypto = JSObjectMake(context, cryptoClass, IntPtr.Zero);
@@ -12531,6 +12853,8 @@ internal sealed class DomBindings : IDisposable
         InstallCssNamespace();
         InstallCssStyleSheet();
         InstallStorageInterface();
+        InstallCssStyleDeclarationInterface();
+        InstallScreenInterface();
         InstallWindowInterface(eventTargetPrototype);
         InstallMigratedMembers();
     }
@@ -12622,7 +12946,8 @@ internal sealed class DomBindings : IDisposable
             ("firstElementChild", GetFirstElementChild, null),
             ("lastElementChild", GetLastElementChild, null),
             ("childElementCount", GetChildElementCount, null),
-            ("activeElement", GetActiveElement, null));
+            ("activeElement", GetActiveElement, null),
+            ("defaultView", GetDefaultView, null));
         DefineRegisteredMethods(documentPrototype, ReceiverBrand.Document,
             ("importNode", CallImportNode, 1),
             ("getElementById", CallGetElementById, 1),
@@ -18047,6 +18372,8 @@ internal sealed class DomBindings : IDisposable
         var obj = args[0];
         if (obj == JSContextGetGlobalObject(ctx))
             return JSValueMakeBoolean(ctx, name is "EventTarget" or "Window");
+        if (name == "Screen")
+            return JSValueMakeBoolean(ctx, obj == screenObject);
         if (name == "NodeList")
         {
             if (JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctNodeList")))
@@ -18114,6 +18441,10 @@ internal sealed class DomBindings : IDisposable
         try { target = TargetOf(obj); } catch (InvalidCastException) { }
         if (target is not null)
         {
+            if (name == "CSSStyleDeclaration")
+                return JSValueMakeBoolean(ctx,
+                    (target.Bindings.styleWrappers.TryGetValue(target.Node.Id, out var styleObject) && styleObject == obj)
+                    || target.Bindings.computedStyleObjects.Contains(obj));
             var node = target.Node;
             // Every membership population below is composed from
             // the S0 classification (Classify) -- the same fields
@@ -21537,7 +21868,7 @@ internal sealed class DomBindings : IDisposable
     /// go stale.</summary>
     private void InstallWindowMetrics()
     {
-        foreach (var name in new[] { "innerWidth", "innerHeight", "scrollX", "scrollY", "pageXOffset", "pageYOffset" })
+        foreach (var name in new[] { "innerWidth", "innerHeight", "scrollX", "scrollY", "pageXOffset", "pageYOffset", "outerWidth", "outerHeight", "devicePixelRatio" })
         {
             var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
             SetProp(descriptor, "get", MakeHostFunction("metric." + name));
@@ -21565,6 +21896,15 @@ internal sealed class DomBindings : IDisposable
         {
             "innerWidth" => viewport.Item3,
             "innerHeight" => viewport.Item4,
+            // Section 280: the window-geometry family. The
+            // shell's window IS the viewport (no separate
+            // chrome thickness is modelled), so the outer size
+            // is the viewport size -- the equality headless
+            // Chrome reports. devicePixelRatio is 1: layout,
+            // paint and captures all run at scale 1.
+            "outerWidth" => viewport.Item3,
+            "outerHeight" => viewport.Item4,
+            "devicePixelRatio" => 1,
             "scrollX" or "pageXOffset" => viewport.Item1,
             "scrollY" or "pageYOffset" => viewport.Item2,
             _ => 0,
@@ -22387,6 +22727,149 @@ internal sealed class DomBindings : IDisposable
     return makeIterator(root, whatToShow === undefined ? 4294967295 : whatToShow, filter === undefined ? null : filter);
   };
 })";
+
+    // ---- DOMParser ---------------------------------------------------
+    // Section 280: the DOMParser global was absent entirely
+    // (feature probes threw ReferenceError; Tom's Hardware's
+    // integrity check names DOMParser.prototype.parseFromString
+    // as a failed property). The constructor follows the
+    // MessageChannel JS-install shape; parseFromString itself is
+    // host work: text/html goes through the Lexbor document
+    // parser and the subtree import the fragment path uses, and
+    // the XML types through a managed XML reader -- both land
+    // as detached documents in the page store, the
+    // createHTMLDocument shape. A malformed XML input yields
+    // the parsererror document, as in Chrome.
+    private void InstallDOMParser()
+    {
+        SetGlobal("__nctParseFromString", MakeHostFunction("domParserParse"));
+        var installer = EvaluateFunction(DOMParserSetupSource);
+        if (installer == IntPtr.Zero) return;
+        JSObjectCallAsFunction(context, installer, JSContextGetGlobalObject(context), 0, IntPtr.Zero, out _);
+    }
+
+    private const string DOMParserSetupSource = @"(function () {
+  function DOMParser() {}
+  DOMParser.prototype.parseFromString = function (string, type) { return __nctParseFromString(string, type); };
+  Object.defineProperty(DOMParser.prototype, Symbol.toStringTag, { value: 'DOMParser', configurable: true });
+  globalThis.DOMParser = DOMParser;
+})";
+
+    private IntPtr ParseFromStringCall(IntPtr ctx, IntPtr thisObject, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (args.Length < 2)
+        {
+            exception = MakeNamedError("TypeError", $"Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only {args.Length} present.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var str = ToManagedString(ctx, args[0]);
+        var type = ToManagedString(ctx, args[1]).Trim().ToLowerInvariant();
+        if (type is not ("text/html" or "text/xml" or "application/xml" or "application/xhtml+xml" or "image/svg+xml"))
+        {
+            exception = MakeNamedError("TypeError", $"Failed to execute 'parseFromString' on 'DOMParser': The provided value '{type}' is not a valid enum value.");
+            return JSValueMakeUndefined(ctx);
+        }
+        IntPtr result = JSValueMakeNull(ctx);
+        Guard(ctx, ref exception, () => { result = BuildParsedDocument(str, type); });
+        return result;
+    }
+
+    private IntPtr BuildParsedDocument(string str, string type)
+    {
+        BrowserDocument.Node html, head, body;
+        if (type == "text/html")
+        {
+            var parsed = new LexborHtmlParser().Parse(Encoding.UTF8.GetBytes(str), null);
+            var diagnostics = new List<string>(parsed.Diagnostics);
+            var source = parsed.Nodes.FirstOrDefault(n => n.Kind == ImportedHtmlKind.Element && n.Name == "html")
+                ?? parsed.Nodes.FirstOrDefault(n => n.Kind == ImportedHtmlKind.Element);
+            var imported = source is null ? null : HtmlImport.ImportSubtree(document, source, diagnostics);
+            foreach (var diagnostic in diagnostics) BrowserDebugLog.Log("dom", $"DOMParser: {diagnostic}");
+            if (imported is null)
+            {
+                html = document.CreateElement("html");
+                head = document.CreateElement("head");
+                body = document.CreateElement("body");
+                document.Insert(html, head);
+                document.Insert(html, body);
+            }
+            else
+            {
+                html = imported;
+                head = html.Children.FirstOrDefault(c => c.Kind == BrowserNodeKind.Element && c.Name == "head") ?? document.CreateElement("head");
+                body = html.Children.FirstOrDefault(c => c.Kind == BrowserNodeKind.Element && c.Name == "body") ?? document.CreateElement("body");
+            }
+        }
+        else
+        {
+            (html, head, body) = BuildXmlDocument(str);
+        }
+        var key = Guid.NewGuid().ToString("N");
+        var detached = new DetachedDocumentState(this, key, html, head, body);
+        detachedDocuments[key] = detached;
+        detachedRoots[html.Id] = detached;
+        SetSubtreeDocumentKey(html, key);
+        return MakeDetachedDocumentObject(detached);
+    }
+
+    private (BrowserDocument.Node Html, BrowserDocument.Node Head, BrowserDocument.Node Body) BuildXmlDocument(string str)
+    {
+        XDocument? xdoc = null;
+        string? error = null;
+        try
+        {
+            var settings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Ignore, XmlResolver = null };
+            using var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(str), settings);
+            xdoc = XDocument.Load(reader, LoadOptions.PreserveWhitespace);
+        }
+        catch (System.Xml.XmlException ex) { error = ex.Message; }
+        BrowserDocument.Node root;
+        if (xdoc?.Root is { } xroot) root = ImportXmlElement(xroot);
+        else
+        {
+            root = document.CreateElement("parsererror", "http://www.mozilla.org/newlayout/xml/parsererror.xml");
+            document.Insert(root, document.CreateText(error ?? "error"));
+        }
+        // A detached XML document has no head or body element;
+        // the state carries unparented placeholders so the
+        // detached shape holds. Chrome reads null for both --
+        // the one recorded divergence of this surface.
+        return (root, document.CreateElement("head"), document.CreateElement("body"));
+    }
+
+    private BrowserDocument.Node ImportXmlElement(XElement element)
+    {
+        var node = document.CreateElement(XmlQualifiedName(element.Name, element), element.Name.NamespaceName.Length > 0 ? element.Name.NamespaceName : null);
+        foreach (var attribute in element.Attributes())
+            document.SetAttribute(node, XmlAttributeName(attribute), attribute.Value);
+        foreach (var child in element.Nodes())
+        {
+            BrowserDocument.Node? created = child switch
+            {
+                XElement e => ImportXmlElement(e),
+                XText t => document.CreateText(t.Value),
+                XComment c => document.CreateComment(c.Value),
+                _ => null,
+            };
+            if (created is not null) document.Insert(node, created);
+        }
+        return node;
+    }
+
+    private static string XmlQualifiedName(XName name, XElement context)
+    {
+        var prefix = context.GetPrefixOfNamespace(name.Namespace);
+        return string.IsNullOrEmpty(prefix) ? name.LocalName : prefix + ":" + name.LocalName;
+    }
+
+    private static string XmlAttributeName(XAttribute attribute)
+    {
+        if (attribute.IsNamespaceDeclaration)
+            return attribute.Name.LocalName == "xmlns" ? "xmlns" : "xmlns:" + attribute.Name.LocalName;
+        var prefix = attribute.Parent?.GetPrefixOfNamespace(attribute.Name.Namespace);
+        return string.IsNullOrEmpty(prefix) ? attribute.Name.LocalName : prefix + ":" + attribute.Name.LocalName;
+    }
 
     // ---- MessageChannel / MessagePort -------------------------------------
     // Entangled port pairs in script over the one host primitive
