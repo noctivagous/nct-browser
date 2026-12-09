@@ -251,9 +251,13 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
 
     // Records an arc/ellipse sweep: lines from the current point
     // to the sweep start (matching the spec's implicit lineto), a
-    // full oval for a closed sweep, else the arc. Rotated ellipses
-    // go through a temp path so SKPath.AddArc's axis-aligned oval
-    // never constrains them.
+    // full oval for a closed sweep, else the arc. Arcs always land
+    // in a temp path appended with Extend: SKPath.AddArc starts a
+    // fresh contour instead of joining the current one, which left
+    // every multi-arc path (roundRect, partial ellipse sweeps) as
+    // disconnected fragments. Rotated ellipses additionally go
+    // through the temp path so the axis-aligned oval never
+    // constrains them.
     private static void AddArcSegment(SKPath path, ref bool hasPoint,
         float cx, float cy, float rx, float ry, float rot, double start, double end, bool ccw)
     {
@@ -278,17 +282,11 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
             path.AddPath(oval, SKPathAddMode.Append);
             return;
         }
-        if (rot == 0)
-        {
-            path.AddArc(SKRect.Create(cx - rx, cy - ry, rx * 2, ry * 2),
-                (float)(start * 180 / Math.PI), (float)(sweep * 180 / Math.PI));
-            return;
-        }
         using var arc = new SKPath();
         arc.AddArc(SKRect.Create(cx - rx, cy - ry, rx * 2, ry * 2),
             (float)(start * 180 / Math.PI), (float)(sweep * 180 / Math.PI));
-        arc.Transform(SKMatrix.CreateRotationDegrees(rot * 180f / (float)Math.PI, cx, cy));
-        path.AddPath(arc, SKPathAddMode.Append);
+        if (rot != 0) arc.Transform(SKMatrix.CreateRotationDegrees(rot * 180f / (float)Math.PI, cx, cy));
+        path.AddPath(arc, SKPathAddMode.Extend);
     }
 
     private static SKPoint EllipsePoint(float cx, float cy, float rx, float ry, float rot, double t)
@@ -349,8 +347,18 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         else if (form == 5) { source = new SKRect(0, 0, bitmap.Width, bitmap.Height); dest = NormRect(dx, dy, dw, dh); }
         else { source = new SKRect(0, 0, bitmap.Width, bitmap.Height); dest = NormRect(dx, dy, intrinsicW, intrinsicH); }
         if (source.Width <= 0 || source.Height <= 0 || dest.Width <= 0 || dest.Height <= 0) return;
+        // A source rectangle hanging off the image clips to the
+        // image, and the destination clips in the same proportion.
+        var requested = source;
         source.Intersect(new SKRect(0, 0, bitmap.Width, bitmap.Height));
         if (source.Width <= 0 || source.Height <= 0) return;
+        var fx0 = (source.Left - requested.Left) / requested.Width;
+        var fx1 = (source.Right - requested.Left) / requested.Width;
+        var fy0 = (source.Top - requested.Top) / requested.Height;
+        var fy1 = (source.Bottom - requested.Top) / requested.Height;
+        dest = SKRect.Create(
+            dest.Left + fx0 * dest.Width, dest.Top + fy0 * dest.Height,
+            (fx1 - fx0) * dest.Width, (fy1 - fy0) * dest.Height);
         using var skPaint = FillBrush(paint);
         if (skPaint is null) return;
         // SKPaint.FilterQuality is the only sampling route in

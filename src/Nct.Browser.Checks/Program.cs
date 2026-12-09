@@ -4022,8 +4022,12 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "canvas: createImageBitmap lives on window, not the context");
     Check((string?)canvasView.Evaluate("window.__defaults") == "1|butt|miter|10|0|1|source-over|rgba(0, 0, 0, 0)|0|0|0|10px sans-serif|start|alphabetic|inherit|true|low|none",
         "canvas: spec-shaped defaults");
-    Check((string?)canvasView.Evaluate("window.__invalidKept") == "1|1|butt|10px sans-serif|source-over",
-        "canvas: invalid assignments keep the previous value");
+    Check((string?)canvasView.Evaluate("window.__invalidKept") == "1|1|10px sans-serif|source-over",
+        "canvas: invalid non-enum assignments keep the previous value");
+    Check((string?)canvasView.Evaluate("window.__enumErr") == "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError",
+        "canvas: invalid enum values and fill rules throw TypeError");
+    Check((string?)canvasView.Evaluate("window.__lineCapKept") == "butt",
+        "canvas: a rejected enum keeps the previous value");
     Check((bool?)canvasView.Evaluate("window.__savedOk === true") == true, "canvas: save/restore covers the drawing state");
     Check((bool?)canvasView.Evaluate("window.__transformOk === true && window.__setOk === true") == true, "canvas: transforms apply and report");
     Check((bool?)canvasView.Evaluate("window.__hitIn === true && window.__hitOut === false") == true, "canvas: isPointInPath hits the Path2D");
@@ -4032,9 +4036,19 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check((bool?)canvasView.Evaluate("window.__compositeOk === true && window.__filterOk === true && window.__attrsOk === true") == true,
         "canvas: composite, filter and context attributes round-trip");
     Check((bool?)canvasView.Evaluate("window.__bitmapIsPromise === true") == true, "canvas: createImageBitmap returns a Promise");
-    Check((string?)canvasView.Evaluate("[window.__arcErr, window.__ellipseErr, window.__dashErr, window.__stopErr, window.__imageDataErr, window.__imageDataErr2].join('|')")
-        == "IndexSizeError|IndexSizeError|SyntaxError|SyntaxError|IndexSizeError|IndexSizeError",
-        "canvas: spec error names for bad arcs, dashes, stops and ImageData");
+    Check((string?)canvasView.Evaluate("[window.__arcErr, window.__ellipseErr, window.__arcToErr, window.__radNegErr, window.__stopErr, window.__stopNaNErr, window.__imageDataErr, window.__imageDataErr2, window.__imageDataInfErr, window.__gidNaNErr, window.__gidZeroErr, window.__putNaNErr, window.__fillRuleErr, window.__hitRuleErr, window.__rrNeg, window.__rrEmpty, window.__rrMany].join('|')")
+        == "IndexSizeError|IndexSizeError|IndexSizeError|IndexSizeError|IndexSizeError|TypeError|IndexSizeError|TypeError|TypeError|TypeError|IndexSizeError|TypeError|TypeError|TypeError|RangeError|RangeError|RangeError",
+        "canvas: spec error names for bad arcs, stops, sizes and rules");
+    Check((string?)canvasView.Evaluate("window.__gradErr") == "TypeError|TypeError|TypeError",
+        "canvas: non-finite gradient arguments throw TypeError");
+    Check((bool?)canvasView.Evaluate("window.__dashKept === true && window.__inegOk === true && window.__gnegOk === true") == true,
+        "canvas: silent-ignores keep state, negative sizes use their magnitude, negative getImageData flips the rect");
+    Check((bool?)canvasView.Evaluate("window.__putNegOk === true && window.__nanoTextOk === true && window.__drawZeroOk === true") == true,
+        "canvas: putImageData normalizes dirty rects past the clip, NaN maxWidth draws nothing, zero drawImage sizes paint nothing");
+    Check((bool?)canvasView.Evaluate("window.__rrDom === true && window.__hitRule === true") == true,
+        "canvas: roundRect takes {x, y} corners and isPointInPath takes a rule");
+    Check((bool?)canvasView.Evaluate("window.__zeroCanvasW !== '0' || window.__drawZeroCanvas === 'InvalidStateError'") == true,
+        $"canvas: drawing a zero-size canvas throws InvalidStateError (width {canvasView.Evaluate("window.__zeroCanvasW")}, result {canvasView.Evaluate("window.__drawZeroCanvas")})");
     Check((bool?)canvasView.Evaluate("window.__noCrashOk === true && window.__errors.length === 0") == true,
         $"canvas: the no-crash sweep paints clean (errors: {canvasView.Evaluate("window.__errors.join(';')")})");
     var cv2Node = canvasView.Document!.Descendants(canvasView.Document.DocumentNode).First(n => n.GetAttribute("id") == "cv2");
@@ -21878,8 +21892,14 @@ sealed class CanvasFetcher : PageFetcher
             + " c2.globalCompositeOperation, c2.shadowColor, c2.shadowBlur, c2.shadowOffsetX, c2.shadowOffsetY,"
             + " c2.font, c2.textAlign, c2.textBaseline, c2.direction, c2.imageSmoothingEnabled, c2.imageSmoothingQuality, c2.filter].join('|');"
             + "c2.lineWidth = 0; c2.lineWidth = -2; c2.globalAlpha = 2; c2.globalAlpha = -1;"
-            + " c2.lineCap = 'bogus'; c2.font = 'bogus'; c2.globalCompositeOperation = 'bogus';"
-            + "window.__invalidKept = [c2.lineWidth, c2.globalAlpha, c2.lineCap, c2.font, c2.globalCompositeOperation].join('|');"
+            + " c2.font = 'bogus'; c2.globalCompositeOperation = 'bogus';"
+            + "window.__invalidKept = [c2.lineWidth, c2.globalAlpha, c2.font, c2.globalCompositeOperation].join('|');"
+            + "function __enumTry(fn) { try { fn(); return 'none'; } catch (e) { return e.name; } }"
+            + "window.__enumErr = [__enumTry(function() { c2.lineCap = 'bogus'; }), __enumTry(function() { c2.lineJoin = 'bogus'; }),"
+            + " __enumTry(function() { c2.textAlign = 'bogus'; }), __enumTry(function() { c2.textBaseline = 'bogus'; }),"
+            + " __enumTry(function() { c2.direction = 'bogus'; }), __enumTry(function() { c2.imageSmoothingQuality = 'bogus'; }),"
+            + " __enumTry(function() { c2.fill('bogus'); })].join('|');"
+            + "window.__lineCapKept = c2.lineCap;"
             + "c2.save(); c2.translate(60, 0);"
             + "window.__transformOk = c2.getTransform().e === 60 && c2.getTransform().a === 1;"
             + "c2.restore();"
@@ -21895,7 +21915,7 @@ sealed class CanvasFetcher : PageFetcher
             + "window.__savedOk = c2.fillStyle === '#ff0000' && c2.lineWidth === 5 && c2.globalAlpha === 0.5;"
             + "c2.save(); c2.beginPath(); c2.rect(0, 60, 30, 20); c2.clip();"
             + "c2.fillStyle = '#800080'; c2.globalAlpha = 1; c2.fillRect(0, 0, 120, 80); c2.restore();"
-            + "c2.save(); c2.translate(60, 0); c2.fillStyle = '#00ff00'; c2.fillRect(0, 0, 20, 20); c2.restore();"
+            + "c2.save(); c2.translate(60, 0); c2.globalAlpha = 1; c2.fillStyle = '#00ff00'; c2.fillRect(0, 0, 20, 20); c2.restore();"
             + "c2.globalAlpha = 0.5; c2.fillStyle = '#ff0000'; c2.fillRect(90, 0, 20, 20); c2.globalAlpha = 1;"
             + "c2.beginPath(); c2.arc(10, 50, 8, 0, Math.PI * 2); c2.fillStyle = '#ff0000'; c2.fill();"
             + "var __p2 = new Path2D(); __p2.rect(30, 30, 20, 20); c2.fillStyle = '#0000ff'; c2.fill(__p2);"
@@ -21921,10 +21941,46 @@ sealed class CanvasFetcher : PageFetcher
             + "window.__attrsOk = c2.getContextAttributes().colorSpace === 'srgb';"
             + "try { c2.arc(0, 0, -1, 0, 1); } catch (e) { window.__arcErr = e.name; }"
             + "try { c2.ellipse(0, 0, -1, 2, 0, 0, 1); } catch (e) { window.__ellipseErr = e.name; }"
-            + "try { c2.setLineDash([-1]); } catch (e) { window.__dashErr = e.name; }"
+            + "try { c2.arcTo(0, 0, 1, 1, -1); } catch (e) { window.__arcToErr = e.name; }"
+            + "try { c2.createRadialGradient(0, 0, -1, 0, 0, 5); } catch (e) { window.__radNegErr = e.name; }"
+            + "c2.setLineDash([4, 4]);"
+            + "try { c2.setLineDash([-1]); c2.setLineDash([NaN]); } catch (e) { window.__dashErr = e.name; }"
+            + "window.__dashKept = window.__dashErr === undefined && c2.getLineDash().join(',') === '4,4';"
             + "try { __g.addColorStop(2, 'red'); } catch (e) { window.__stopErr = e.name; }"
+            + "try { __g.addColorStop(NaN, 'red'); } catch (e) { window.__stopNaNErr = e.name; }"
             + "try { c2.createImageData(0, 5); } catch (e) { window.__imageDataErr = e.name; }"
             + "try { c2.createImageData(new Uint8ClampedArray(3), 2, 2); } catch (e) { window.__imageDataErr2 = e.name; }"
+            + "try { var __ineg = c2.createImageData(-3, -2); window.__inegOk = __ineg.width === 3 && __ineg.height === 2; } catch (e) { window.__inegOk = false; }"
+            + "try { c2.createImageData(Infinity, 5); } catch (e) { window.__imageDataInfErr = e.name; }"
+            + "try { c2.createLinearGradient(0, 0, 1, NaN); } catch (e) { window.__gradErr0 = e.name; }"
+            + "try { c2.createRadialGradient(0, 0, 1, 0, 0, NaN); } catch (e) { window.__gradErr1 = e.name; }"
+            + "try { c2.createConicGradient(NaN, 0, 0); } catch (e) { window.__gradErr2 = e.name; }"
+            + "window.__gradErr = [window.__gradErr0, window.__gradErr1, window.__gradErr2].join('|');"
+            + "try { c2.getImageData(NaN, 0, 1, 1); } catch (e) { window.__gidNaNErr = e.name; }"
+            + "try { c2.getImageData(0, 0, 0, 5); } catch (e) { window.__gidZeroErr = e.name; }"
+            + "var __gneg = c2.getImageData(61, 31, -2, -2); var __gpos = c2.getImageData(59, 29, 2, 2);"
+            + "window.__gnegOk = __gneg.width === 2 && __gneg.height === 2 && __gneg.data.join(',') === __gpos.data.join(',');"
+            + "try { c2.putImageData(__dot, NaN, 0); } catch (e) { window.__putNaNErr = e.name; }"
+            + "c2.save(); c2.beginPath(); c2.rect(0, 0, 1, 1); c2.clip();"
+            + "var __pdn = c2.createImageData(4, 4); for (var __pi = 0; __pi < __pdn.data.length; __pi += 4) { __pdn.data[__pi] = 255; __pdn.data[__pi + 3] = 255; }"
+            + "c2.putImageData(__pdn, 100, 60, -2, -2, 4, 4); c2.restore();"
+            + "var __pgot = c2.getImageData(100, 60, 3, 3).data;"
+            + "window.__putNegOk = __pgot[0] === 255 && __pgot[4] === 255 && __pgot[8] === 0 && __pgot[12] === 255 && __pgot[20] === 0;"
+            + "c2.save(); c2.fillStyle = '#ff0000'; c2.fillText('Hi', 5, 10, NaN); c2.restore();"
+            + "var __ntotal = 0; var __ndata = c2.getImageData(5, 2, 20, 12).data; for (var __ni = 0; __ni < __ndata.length; __ni++) __ntotal += __ndata[__ni];"
+            + "window.__nanoTextOk = __ntotal === 0;"
+            + "try { c2.drawImage(document.getElementById('cv'), 60, 55, 0, 10); c2.drawImage(document.getElementById('cv'), 0, 0, 50, 0, 60, 55, 20, 10); window.__drawZeroOk = true; } catch (e) { window.__drawZeroOk = false; }"
+            + "window.__zeroCanvasW = '?'; window.__drawZeroCanvas = 'setup-failed';"
+            + "try { var __zc = document.createElement('canvas'); __zc.setAttribute('width', '0'); __zc.setAttribute('height', '0'); var __zx = __zc.getContext('2d'); window.__zeroCanvasW = __zc.getAttribute('width');"
+            + " try { c2.drawImage(__zc, 0, 0); window.__drawZeroCanvas = 'none'; } catch (e) { window.__drawZeroCanvas = e.name; } } catch (e) { }"
+            + "try { c2.roundRect(0, 0, 10, 10, -2); } catch (e) { window.__rrNeg = e.name; }"
+            + "try { c2.roundRect(0, 0, 10, 10, []); } catch (e) { window.__rrEmpty = e.name; }"
+            + "try { c2.roundRect(0, 0, 10, 10, [1, 2, 3, 4, 5]); } catch (e) { window.__rrMany = e.name; }"
+            + "c2.beginPath(); c2.roundRect(0, 0, 10, 10, {x: 3, y: 4});"
+            + "window.__rrDom = c2.isPointInPath(0.5, 0.5) === false && c2.isPointInPath(5, 5) === true;"
+            + "try { c2.fill('bogus'); } catch (e) { window.__fillRuleErr = e.name; }"
+            + "window.__hitRule = c2.isPointInPath(__hp, 5, 5, 'evenodd');"
+            + "try { c2.isPointInPath(__hp, 5, 5, 'bogus'); } catch (e) { window.__hitRuleErr = e.name; }"
             + "window.__bitmapIsPromise = createImageBitmap(document.getElementById('cv')) instanceof Promise;"
             + "var c3 = document.getElementById('cv3').getContext('2d');"
             + "__ok('radial', function() { var rg = c3.createRadialGradient(15, 15, 2, 15, 15, 12); rg.addColorStop(0, 'red'); rg.addColorStop(1, 'blue'); c3.fillStyle = rg; c3.fillRect(0, 0, 30, 30); });"
